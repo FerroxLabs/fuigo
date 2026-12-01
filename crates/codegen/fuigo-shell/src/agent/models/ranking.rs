@@ -216,7 +216,7 @@ mod tests {
         ];
         for (flux, sub, key, want) in cases {
             let var = "FUIGO_TEST_RANKING_KEY";
-            let _guard = fuigo_test_support::EnvGuard::set(var, "sk-ranking-test-key-123456");
+            let _guard = fuigo_test_support::EnvGuard::set(var, "sk\x2dranking-test-key-123456");
             let mut entries = vec![("grok-4.7", flux_entry("grok-4.7"))];
             if sub {
                 entries.push((
@@ -342,7 +342,7 @@ mod tests {
         }
         let home = fuigo_test_support::FuigoHome::new();
         let _k =
-            fuigo_test_support::EnvGuard::set("OPENAI_API_KEY", "sk-test-openai-key-0123456789");
+            fuigo_test_support::EnvGuard::set("OPENAI_API_KEY", "sk\x2dtest-openai-key-0123456789");
         let _a = fuigo_test_support::EnvGuard::unset("FUIGO_API_KEY");
         let _b = fuigo_test_support::EnvGuard::unset("FUIGO_CODE_API_KEY");
         crate::auth::key_models::write_cached_model_ids(

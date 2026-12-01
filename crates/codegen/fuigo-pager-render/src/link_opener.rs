@@ -182,6 +182,7 @@ fn spawn_url_opener(url: &str) -> bool {
 /// and bundles (shell-command documents, application bundles, installer packages, terminal profiles, scripts and
 /// installers by extension) and any regular file with an execute bit. Such a file is revealed in the file manager
 /// instead of opened, so a modifier-click on a painted path never executes repo content.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn opens_by_launching(path: &std::path::Path) -> bool {
     const LAUNCHER_EXTENSIONS: &[&str] = &[
         "command", "tool", "terminal", "app", "pkg", "mpkg", "dmg", "scpt", "scptd", "workflow",

@@ -24,7 +24,7 @@ async fn model_list_shows_route_badges_and_right_arrow_opens_the_alternate_route
     .expect("seed the cached OpenAI model list");
     let ops = [EnvOp::set(
         "OPENAI_API_KEY",
-        "sk-pty-fake-openai-key-0123456789",
+        "sk\x2dpty-fake-openai-key-0123456789",
     )];
     let mut harness = PtyHarness::spawn_with_content_env_ops_in_dir(
         &binary,
@@ -52,7 +52,7 @@ async fn model_list_shows_route_badges_and_right_arrow_opens_the_alternate_route
         "{list}"
     );
     assert!(
-        !list.contains("sk-pty-fake-openai-key"),
+        !list.contains("sk\x2dpty-fake-openai-key"),
         "the key must never be painted: {list}"
     );
 

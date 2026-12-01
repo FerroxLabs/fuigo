@@ -162,8 +162,10 @@ fn reap_process_group(_child: &Child) {
 mod tests {
     use super::*;
     use std::process::Stdio;
+    #[cfg(unix)]
     use std::time::Instant;
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn detached(mut cmd: Command) -> Command {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())

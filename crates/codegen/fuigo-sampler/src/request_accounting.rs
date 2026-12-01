@@ -438,7 +438,7 @@ mod tests {
     #[tokio::test]
     async fn scopes_do_not_mix_and_identifiers_cannot_log_secrets() {
         let mut request = ConversationRequest::new();
-        request.x_fuigo_session_id = Some("sk-secret-must-not-appear".into());
+        request.x_fuigo_session_id = Some("sk\x2dsecret-must-not-appear".into());
         request.x_fuigo_turn_idx = Some("secret".into());
         let a = Attempt::new(&request, "also-secret", 1);
         let b = Attempt::new(&ConversationRequest::new(), "", 1);

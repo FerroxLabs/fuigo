@@ -174,6 +174,33 @@ impl SessionActor {
             || self.client_hooks.borrow().contains_key(&event.canonical())
     }
 
+    /// Whether an enabled `event` hook would fire on `tool`, by the matcher rule the dispatcher and the client-hook
+    /// gate apply (round-3 R3-7: a Bash-only matcher never runs on read_file).
+    pub(super) fn has_enabled_hooks_matching(&self, event: HookEventName, tool: &str) -> bool {
+        let canonical = event.canonical();
+        self.hook_registry
+            .borrow()
+            .as_ref()
+            .is_some_and(|registry| {
+                let disabled = fuigo_hooks::trust::DisabledHooks::load();
+                registry
+                    .hooks_for_canonical(canonical)
+                    .into_iter()
+                    .any(|spec| {
+                        !disabled.blocks(spec)
+                            && fuigo_hooks::matcher::matcher_allows(
+                                spec.matcher.as_ref(),
+                                Some(tool),
+                            )
+                    })
+            })
+            || self
+                .client_hooks
+                .borrow()
+                .get(&canonical)
+                .is_some_and(|groups| !matching_callback_ids(groups, Some(tool)).is_empty())
+    }
+
     pub(super) fn fire_hook(
         &self,
         hook_event_name: HookEventName,

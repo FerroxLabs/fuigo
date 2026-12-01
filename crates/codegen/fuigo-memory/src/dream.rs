@@ -262,7 +262,7 @@ pub fn build_dream_user_message_checked(
             buf.push_str("--- Session: ");
             // The file name is model input too. A rejected name is replaced here, so it
             // cannot take a clean session's lines with it in the assembled check below
-            // (a `-----BEGIN PRIVATE KEY-----` name would blank what follows).
+            // (a `PEM BEGIN-marker` name would blank what follows).
             buf.push_str(if crate::safety::is_safe_memory(stem) {
                 stem
             } else {

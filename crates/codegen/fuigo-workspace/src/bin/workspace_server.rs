@@ -292,6 +292,7 @@ fn server_sandbox_profile(cwd: &std::path::Path) -> fuigo_sandbox::ProfileName {
 
 /// Whether the server must not run without this profile applied: the built-in `minimal` and any profile that
 /// makes the launch folder read-only (`workspace_write = false`). Others warn loudly instead of refusing.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn profile_requires_boundary(profile: &fuigo_sandbox::ProfileName, cwd: &std::path::Path) -> bool {
     *profile == fuigo_sandbox::ProfileName::Minimal
         || profile.denies_workspace_write(&fuigo_sandbox::load_sandbox_config(cwd))
@@ -421,6 +422,7 @@ fn main() -> anyhow::Result<()> {
 /// Whether to set `FUIGO_TOOLS_RESET_CHILD_OOM` after the always-on protect attempt.
 /// Always-on success must set it so children do not inherit -900.
 /// `--oom-protect` forces the env even when the early write failed (pre-unshare may still have left the score at -900).
+#[cfg_attr(not(unix), allow(dead_code))]
 fn should_set_reset_child_oom(early_protect_ok: bool, oom_protect_flag: bool) -> bool {
     early_protect_ok || oom_protect_flag
 }

@@ -489,6 +489,7 @@ pub fn apply_shell_environment_policy(
     reason = "test code: fixtures create, corrupt and remove files in test-owned temp dirs or a test FUIGO_HOME; no product session writer runs there"
 )]
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn t05_fresh_process(test_name: &str) -> bool {
     if std::env::var("T05_CHILD_TEST").as_deref() == Ok(test_name) {
         return false;
@@ -520,6 +521,7 @@ pub(crate) fn t05_fresh_process(test_name: &str) -> bool {
 /// denylist was emptied, and pass. `FLUX_API_KEY` (FluxRouter, the lead provider) and
 /// `ANTHROPIC_AUTH_TOKEN` are the two CB-1 found missing.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const P86_PLANTED: &[&str] = &[
     "FLUX_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -531,11 +533,13 @@ pub(crate) const P86_PLANTED: &[&str] = &[
 /// A name no provider uses: on the denylist only because the probe child registers it, the way
 /// the config loader registers a user's `env_key`.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const P86_CONFIGURED: &str = "P86_CORP_KEY";
 
 /// Shell test a P86 probe child runs: the benign parent variable arrived (so the probe really
 /// inherits the parent environment) and none of [`P86_PLANTED`] did.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const P86_CHILD_CHECK: &str = "test \"$P86_BENIGN\" = kept && test -z \"${FLUX_API_KEY+x}${ANTHROPIC_AUTH_TOKEN+x}${FUIGO_API_KEY+x}${OPENAI_API_KEY+x}${P86_CORP_KEY+x}\"";
 
 /// Re-run `test_name` in a fresh test process whose OWN environment holds every
@@ -545,11 +549,19 @@ pub(crate) const P86_CHILD_CHECK: &str = "test \"$P86_BENIGN\" = kept && test -z
 /// so the login-capture and persistent routes see an rc-only credential too.
 /// The parent asserts the child ran exactly one test, so a filter that matched nothing cannot
 /// pass vacuously.
+/// Registering a credential name bumps the process-wide denylist generation, and a persistent shell drops the dump of
+/// a command that ran under an older generation (P86). The tests of this binary share the process, so a test that
+/// registers a name while another runs a multi-command persistent-shell session makes that session lose its state.
+/// Registering tests hold the write side; a session test that carries state across commands holds the read side.
+#[cfg(test)]
+pub(crate) static DENYLIST_TEST_GATE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 #[allow(
     clippy::disallowed_methods,
     reason = "test code: fixtures create, corrupt and remove files in test-owned temp dirs or a test FUIGO_HOME; no product session writer runs there"
 )]
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn p86_parent_env(test_name: &str) -> bool {
     if std::env::var("P86_CHILD_TEST").as_deref() == Ok(test_name) {
         register_credential_env_names([P86_CONFIGURED]);

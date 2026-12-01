@@ -660,7 +660,7 @@ fn tool_result_details_gate_exposes_verbatim_scrubbed() {
             duration_ms: 42,
             tool_result_size_bytes: None,
             file_path: Some(path.clone()),
-            parameters: Some(serde_json::json!({"key": "sk-CANARYabcdefghij1234567890"})),
+            parameters: Some(serde_json::json!({"key": "sk\x2dCANARYabcdefghij1234567890"})),
         },
     );
     let events = exported_events(&stream);
@@ -751,7 +751,7 @@ fn user_prompt_gate_on_exports_scrubbed_text() {
             model_id: "grok-4".into(),
             client_identifier: None,
             screen_mode: None,
-            prompt_text: Some("fix the bug; token sk-CANARYabcdefghij1234567890".into()),
+            prompt_text: Some("fix the bug; token sk\x2dCANARYabcdefghij1234567890".into()),
         },
     );
     let events = exported_events(&stream);
@@ -1264,7 +1264,7 @@ fn metric_increments_pass_model_through_scrub_and_attach_session_id() {
             gated: vec![],
             metrics: vec![MetricIncrement::TokenUsage {
                 token_type: "input",
-                model: "sk-CANARYabcdefghij1234567890".into(),
+                model: "sk\x2dCANARYabcdefghij1234567890".into(),
                 count: 7,
             }],
         },

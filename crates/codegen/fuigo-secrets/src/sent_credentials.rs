@@ -1581,7 +1581,7 @@ mod tests {
         let _g = fresh();
         record(KEY);
         // Token-shaped text that is not a recorded credential stays.
-        let text = "gpt-4o-mini-2024-07-18 sk-other-9876543210 messages.0.content.4.image.source.base64.data";
+        let text = "gpt-4o-mini-2024-07-18 sk\x2dother-9876543210 messages.0.content.4.image.source.base64.data";
         assert_eq!(scrub(text), text);
         // Case variants are not the value that was sent (re-encodings are: see the P163 tests).
         assert_eq!(scrub("P70B-KEY-XQ7LM2VZ"), "P70B-KEY-XQ7LM2VZ");

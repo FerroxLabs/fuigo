@@ -6,7 +6,7 @@ R099: six MEDIUM findings remain at `89451a69`. This was a read-only review of t
 
    Exact input:
    ```text
-   > -----BEGIN PRIVATE KEY-----
+   > <PEM BEGIN marker>
    > MIIEowIBAAKCAQEAsyntheticbodyline1
    > Q29udGludWVkc3ludGhldGljYm9keQ==
    > -----END PRIVATE KEY-----
@@ -52,7 +52,7 @@ R099: six MEDIUM findings remain at `89451a69`. This was a read-only review of t
 
 6. **MEDIUM — removing the filename guard can exclude an entirely clean dream session.** [dream.rs:264](<project>/Fuigo/wt-p92/crates/codegen/fuigo-memory/src/dream.rs:264)
 
-   Exact filename: `-----BEGIN PRIVATE KEY-----.md`  
+   Exact filename: `<PEM BEGIN marker>.md`  
    Exact contents: `"SQLite\nRedis\n"`
 
    With this sole stem and no existing memory, the assembled header opens private-key suppression. Both clean lines qualify as base64-shaped body lines, so the entire input becomes blank and returns `ContentFiltered`. The previous filename guard preserved these contents. With another retained session, the omitted session’s snapshot also remains eligible for marking as processed.

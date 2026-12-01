@@ -3,7 +3,9 @@
 
 use crate::credential_env::read_first_party_key_references;
 use crate::expand_env_vars_in_string;
+#[cfg(unix)]
 use crate::key_naming::{RefusedKeyReference, source_may_name_saved_key_at};
+#[cfg(unix)]
 use std::path::Path;
 
 const KEY: &str = "p147-key-FAKE-3e9a";

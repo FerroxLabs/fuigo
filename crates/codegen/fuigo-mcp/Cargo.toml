@@ -25,9 +25,13 @@ fuigo-version = { workspace = true }
 # - `query`/`form` opt-in features stay off; rmcp transports don't use them.
 reqwest = { version = "0.13", default-features = false, features = [
     "blocking",
+    "brotli",
+    "deflate",
+    "gzip",
     "json",
     "rustls",
     "stream",
+    "zstd",
 ] }
 
 # Deps for credentials.rs + oauth.rs.

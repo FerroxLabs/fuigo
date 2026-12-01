@@ -733,6 +733,8 @@ pub async fn cli_login(provider: SubscriptionProvider) -> Result<()> {
             _ = tokio::signal::ctrl_c() => { cancel.cancel(); finish.await },
         }
     };
+    #[cfg_attr(not(unix), allow(clippy::drop_non_drop))]
+    // only the unix prompt owns a tty guard; this still ends its scope
     drop(prompt);
     outcome?;
     // Sign-in is the only step: fetch the model list now so `/model` and the welcome screen

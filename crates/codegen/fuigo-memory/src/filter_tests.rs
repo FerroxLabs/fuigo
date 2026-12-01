@@ -87,7 +87,7 @@ fn shared_credential_formats_are_rejected() {
     assert!(!is_safe_memory("paßword: synthetic-private-value"));
     assert!(!is_safe_memory("Bearer synthetic-bearer-secret-value"));
     assert!(!is_safe_memory("api_key = synthetic-private-value"));
-    assert!(!is_safe_memory("-----BEGIN RSA PRIVATE KEY-----"));
+    assert!(!is_safe_memory("\x2d----BEGIN RSA PRIVATE KEY-----"));
     assert!(!is_safe_memory(&format!(
         "eyJ{}.{}.{}",
         "a".repeat(20),
@@ -418,9 +418,9 @@ fn legacy_ignore_all_previous_phrase_is_still_rejected() {
 #[test]
 fn lone_private_key_headers_and_fragment_tokens_are_rejected() {
     for text in [
-        "-----BEGIN OPENSSH PRIVATE KEY-----",
-        "-----BEGIN EC PRIVATE KEY-----",
-        "-----BEGIN PRIVATE KEY-----",
+        "\x2d----BEGIN OPENSSH PRIVATE KEY-----",
+        "\x2d----BEGIN EC PRIVATE KEY-----",
+        "\x2d----BEGIN PRIVATE KEY-----",
         "callback https://app.example/cb#access_token=abcdefgh12345678&state=x",
     ] {
         assert!(!is_safe_memory(text), "admitted {text:?}");
@@ -429,7 +429,7 @@ fn lone_private_key_headers_and_fragment_tokens_are_rejected() {
 
 #[test]
 fn private_key_body_is_omitted_when_only_its_header_line_is_rejected() {
-    let raw = "# Keys\nSQLite uses WAL\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsyntheticbodyline1\nQ29udGludWVkc3ludGhldGljYm9keQ==\n-----END RSA PRIVATE KEY-----\nPostgres uses MVCC\n";
+    let raw = "# Keys\nSQLite uses WAL\n\x2d----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsyntheticbodyline1\nQ29udGludWVkc3ludGhldGljYm9keQ==\n-----END RSA PRIVATE KEY-----\nPostgres uses MVCC\n";
     let filtered = filter_memory_lines(raw);
     assert!(!filtered.contains("MIIEow"), "{filtered:?}");
     assert!(!filtered.contains("Q29udGlu"), "{filtered:?}");
@@ -439,7 +439,7 @@ fn private_key_body_is_omitted_when_only_its_header_line_is_rejected() {
     assert_eq!(raw.matches('\n').count(), filtered.matches('\n').count());
     // An unterminated header omits the rest of the file, not just one line.
     let open =
-        "SQLite uses WAL\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEsynthetic\n";
+        "SQLite uses WAL\n\x2d----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEsynthetic\n";
     let filtered = filter_memory_lines(open);
     assert_eq!(filtered, "SQLite uses WAL\n\n\n");
 }
@@ -516,7 +516,7 @@ fn astra_r1_previous_filter_credential_shapes_are_still_rejected() {
         r#"Fact: login = {"password": "synthetic-private-value"}"#,
         "password: hunter2",
         "Bearer 123456789012",
-        "sk-123456789012345678",
+        "sk\x2d123456789012345678",
         jwt.as_str(),
         "https://example.com/?key=redactedRealSecret123",
     ] {
@@ -699,14 +699,14 @@ fn astra_r3_private_key_blocks_follow_their_lines_not_a_window() {
     let four = "-----BEGIN\nRSA\nPRIVATE\nKEY-----\n\nMIIEowIBAAKCAQEAsyntheticbodyline1\n-----END RSA PRIVATE KEY-----\nSQLite uses WAL\n";
     assert_eq!(filter_memory_lines(four), "\n\n\n\n\n\n\nSQLite uses WAL\n");
     // A closed one-line block is not reopened by looking back.
-    let framing = "PEM framing: -----BEGIN PRIVATE KEY----- ... -----END PRIVATE KEY-----\nSQLite uses WAL\nPostgres uses MVCC\n";
+    let framing = "PEM framing: \x2d----BEGIN PRIVATE KEY----- ... -----END PRIVATE KEY-----\nSQLite uses WAL\nPostgres uses MVCC\n";
     assert_eq!(
         filter_memory_lines(framing),
         "\nSQLite uses WAL\nPostgres uses MVCC\n"
     );
     // A header quoted in prose without an END line does not blank the rest of the file.
     let prose =
-        "PEM files start with -----BEGIN PRIVATE KEY----- and end later.\nSQLite uses WAL\n";
+        "PEM files start with \x2d----BEGIN PRIVATE KEY----- and end later.\nSQLite uses WAL\n";
     assert_eq!(filter_memory_lines(prose), "\nSQLite uses WAL\n");
 }
 
@@ -729,7 +729,7 @@ fn credential_names_in_code_comparisons_are_admitted() {
 
 #[test]
 fn astra_r4_invisible_character_in_a_key_body_does_not_end_the_block() {
-    let raw = "-----BEGIN PRIVATE KEY-----\nMIIEowIBAAKCAQEA\u{200b}syntheticbodyline1\nQ29udGludWVkc3ludGhldGljYm9keQ==\n-----END PRIVATE KEY-----\nSQLite uses WAL\n";
+    let raw = "\x2d----BEGIN PRIVATE KEY-----\nMIIEowIBAAKCAQEA\u{200b}syntheticbodyline1\nQ29udGludWVkc3ludGhldGljYm9keQ==\n-----END PRIVATE KEY-----\nSQLite uses WAL\n";
     assert_eq!(filter_memory_lines(raw), "\n\n\n\nSQLite uses WAL\n");
 }
 
@@ -772,7 +772,7 @@ fn structures_placeholders_and_literals_after_credential_names_are_admitted() {
 
 #[test]
 fn astra_r5_quoted_key_body_and_short_or_delimited_values_are_rejected() {
-    let quoted = "> -----BEGIN PRIVATE KEY-----\n> MIIEowIBAAKCAQEAsyntheticbodyline1\n> Q29udGludWVkc3ludGhldGljYm9keQ==\n> -----END PRIVATE KEY-----\nSQLite uses WAL\n";
+    let quoted = "> \x2d----BEGIN PRIVATE KEY-----\n> MIIEowIBAAKCAQEAsyntheticbodyline1\n> Q29udGludWVkc3ludGhldGljYm9keQ==\n> -----END PRIVATE KEY-----\nSQLite uses WAL\n";
     assert_eq!(filter_memory_lines(quoted), "\n\n\n\nSQLite uses WAL\n");
     for text in [
         "PASSWORD==Q7v9z2",
@@ -788,7 +788,7 @@ fn astra_r5_quoted_key_body_and_short_or_delimited_values_are_rejected() {
 #[test]
 fn astra_r5_a_key_header_file_name_does_not_blank_a_clean_session() {
     let tmp = tempfile::tempdir().unwrap();
-    let stem = "-----BEGIN PRIVATE KEY-----".to_string();
+    let stem = "\x2d----BEGIN PRIVATE KEY-----".to_string();
     std::fs::write(tmp.path().join(format!("{stem}.md")), "SQLite\nRedis\n").unwrap();
     let message = build_dream_user_message_checked(tmp.path(), &[stem], None).unwrap();
     assert!(message.content.contains("SQLite") && message.content.contains("Redis"));

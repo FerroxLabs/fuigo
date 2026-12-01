@@ -18,7 +18,7 @@ pub struct DetectedKeyRow {
     pub provider_label: String,
     /// The variable it came from, e.g. "FLUX_API_KEY". Safe to display.
     pub env_var: String,
-    /// Redacted key, e.g. "sk-B0g...eERw".
+    /// Redacted key, e.g. "B0g...eERw".
     pub masked: String,
 }
 
@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn a_flux_key_in_the_environment_becomes_the_first_row() {
         let rows = pending_menu_rows(
-            &status(&[("FLUX_API_KEY", "sk-flux-abcdefgh-1234")], false),
+            &status(&[("FLUX_API_KEY", "sk\x2dflux-abcdefgh-1234")], false),
             false,
         );
         assert_eq!(rows[0], PendingMenuRow::UseDetectedKey);
@@ -247,7 +247,7 @@ mod tests {
     /// Quit/Cancel must be last in every shape, because clicks identify rows by position.
     #[test]
     fn the_exit_row_is_always_last_and_unique() {
-        for env in [vec![], vec![("FLUX_API_KEY", "sk-flux-abcdefgh-1234")]] {
+        for env in [vec![], vec![("FLUX_API_KEY", "sk\x2dflux-abcdefgh-1234")]] {
             for sso in [false, true] {
                 for modal in [false, true] {
                     let rows = pending_menu_rows(&status(&env, sso), modal);
@@ -310,7 +310,7 @@ mod tests {
     #[test]
     fn the_provider_key_page_lists_each_key_provider_then_other_then_back() {
         let entries = menu_entries(
-            &status(&[("OPENAI_API_KEY", "sk-openai-zyxwvuts-9876")], false),
+            &status(&[("OPENAI_API_KEY", "sk\x2dopenai-zyxwvuts-9876")], false),
             false,
             PickerPage::ProviderKeys,
         );

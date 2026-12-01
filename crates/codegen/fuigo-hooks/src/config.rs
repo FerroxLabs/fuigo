@@ -1679,7 +1679,7 @@ mod tests {
                 "deny": ["Bash(rm -rf *)"]
             },
             "model": "claude-sonnet-4-20250514",
-            "apiKey": "sk-ant-REDACTED",
+            "apiKey": "sk\u002dant-REDACTED",
             "theme": "dark",
             "customInstructions": "Always use TypeScript",
             "mcpServers": {

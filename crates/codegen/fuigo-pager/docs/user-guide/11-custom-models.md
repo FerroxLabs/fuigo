@@ -214,7 +214,7 @@ api_key = "my-api-key"
 # Override temperature and add a custom API key
 [model.grok-4.6]
 temperature = 0.5
-api_key = "sk-custom"
+api_key = "YOUR_API_KEY"
 ```
 
 When you override a built-in model, Fuigo starts with the default configuration (including the correct `base_url`), then applies only the fields you specify. Unspecified fields inherit from the default.

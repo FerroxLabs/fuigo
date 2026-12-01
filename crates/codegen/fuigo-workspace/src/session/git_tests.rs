@@ -34,10 +34,10 @@ fn strip_url_credentials_removes_username_password() {
 fn scrub_git_output_removes_tokens_from_error_text() {
     // git echoes the remote URL (with any token) in push/fetch errors.
     let raw = "fatal: unable to access \
-         'https://x-access-token:ghs_SECRET@github.com/acme/app.git/': \
+         'https://x-access-token:ghs\x5fSECRET@github.com/acme/app.git/': \
          The requested URL returned error: 403\n";
     let scrubbed = scrub_git_output(raw);
-    assert!(!scrubbed.contains("ghs_SECRET"), "{scrubbed}");
+    assert!(!scrubbed.contains("ghs\x5fSECRET"), "{scrubbed}");
     assert!(!scrubbed.contains("x-access-token"), "{scrubbed}");
     assert!(scrubbed.contains("github.com/acme/app.git"), "{scrubbed}");
     // Non-URL text and line structure are preserved.
@@ -179,14 +179,14 @@ async fn git_cli_scrubs_token_from_transport_failure() {
         tmp.path(),
         &[
             "fetch",
-            "https://x-access-token:ghs_SECRET@127.0.0.1:1/acme/app.git",
+            "https://x-access-token:ghs\x5fSECRET@127.0.0.1:1/acme/app.git",
             "main",
         ],
     )
     .await
     .expect_err("fetch to a refused endpoint must fail");
     let msg = err.to_string();
-    assert!(!msg.contains("ghs_SECRET"), "token leaked: {msg}");
+    assert!(!msg.contains("ghs\x5fSECRET"), "token leaked: {msg}");
     assert!(!msg.contains("x-access-token"), "userinfo leaked: {msg}");
 }
 

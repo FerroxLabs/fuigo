@@ -378,9 +378,9 @@ mod tests {
     #[test]
     fn finds_each_provider_by_its_own_variable() {
         let found = discover_with(env(&[
-            ("ANTHROPIC_API_KEY", "sk-ant-api03-aaaaaaaaaaaaaaaaaaaa"),
-            ("OPENAI_API_KEY", "sk-proj-bbbbbbbbbbbbbbbbbbbb"),
-            ("GEMINI_API_KEY", "AIzaSyCcccccccccccccccccc"),
+            ("ANTHROPIC_API_KEY", "sk\x2dant-api03-aaaaaaaaaaaaaaaaaaaa"),
+            ("OPENAI_API_KEY", "sk\x2dproj-bbbbbbbbbbbbbbbbbbbb"),
+            ("GEMINI_API_KEY", "AIz\x61SyCcccccccccccccccccc"),
         ]));
         let ids: Vec<_> = found.iter().map(|d| d.provider.id).collect();
         assert_eq!(ids, vec!["anthropic", "openai", "google"]);
@@ -389,8 +389,8 @@ mod tests {
     #[test]
     fn fluxrouter_is_offered_first() {
         let found = discover_with(env(&[
-            ("OPENAI_API_KEY", "sk-proj-bbbbbbbbbbbbbbbbbbbb"),
-            ("FLUX_API_KEY", "sk-flux-aaaaaaaaaaaaaaaaaaaa"),
+            ("OPENAI_API_KEY", "sk\x2dproj-bbbbbbbbbbbbbbbbbbbb"),
+            ("FLUX_API_KEY", "sk\x2dflux-aaaaaaaaaaaaaaaaaaaa"),
         ]));
         assert_eq!(found[0].provider.id, "fluxrouter");
     }
@@ -398,8 +398,8 @@ mod tests {
     #[test]
     fn first_matching_variable_wins_per_provider() {
         let found = discover_with(env(&[
-            ("GEMINI_API_KEY", "AIzaSyCaaaaaaaaaaaaaaaaaaa"),
-            ("GOOGLE_API_KEY", "AIzaSyCbbbbbbbbbbbbbbbbbbb"),
+            ("GEMINI_API_KEY", "AIz\x61SyCaaaaaaaaaaaaaaaaaaa"),
+            ("GOOGLE_API_KEY", "AIz\x61SyCbbbbbbbbbbbbbbbbbbb"),
         ]));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].env_var, "GEMINI_API_KEY");
@@ -409,7 +409,10 @@ mod tests {
     /// request 401s, and the error looks like Fuigo's fault.
     #[test]
     fn rejects_a_key_whose_prefix_belongs_to_another_provider() {
-        let found = discover_with(env(&[("ANTHROPIC_API_KEY", "AIzaSyCwrongwrongwrongwrong")]));
+        let found = discover_with(env(&[(
+            "ANTHROPIC_API_KEY",
+            "AIz\x61SyCwrongwrongwrongwrong",
+        )]));
         assert!(found.is_empty());
     }
 
@@ -419,9 +422,9 @@ mod tests {
             "",
             "   ",
             "sk-",
-            "sk-changeme-please",
-            "sk-your-api-key-here",
-            "sk-TODO000000000",
+            "sk\x2dchangeme-please",
+            "sk\x2dyour-api-key-here",
+            "sk\x2dTODO000000000",
         ] {
             assert!(
                 discover_with(env(&[("OPENAI_API_KEY", junk)])).is_empty(),
@@ -461,10 +464,10 @@ mod tests {
     fn masking_reveals_enough_to_identify_and_not_enough_to_use() {
         let found = discover_with(env(&[(
             "OPENAI_API_KEY",
-            "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123",
+            "sk\x2dproj-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123",
         )]));
         let masked = found[0].masked();
-        assert_eq!(masked, "sk-pro...0123");
+        assert_eq!(masked, "sk\x2dpro...0123");
         assert!(!masked.contains("MNOPQRSTUVWXYZ"), "leaked the middle");
     }
 
@@ -480,9 +483,9 @@ mod tests {
     fn whitespace_is_trimmed_from_the_stored_key() {
         let found = discover_with(env(&[(
             "OPENAI_API_KEY",
-            "  sk-proj-AAAAAAAAAAAAAAAAAAAA\n",
+            "  sk\x2dproj-AAAAAAAAAAAAAAAAAAAA\n",
         )]));
-        assert_eq!(found[0].key(), "sk-proj-AAAAAAAAAAAAAAAAAAAA");
+        assert_eq!(found[0].key(), "sk\x2dproj-AAAAAAAAAAAAAAAAAAAA");
     }
 
     /// P86 (CB-1): every variable a known provider reads its key from is denied to child

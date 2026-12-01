@@ -1506,9 +1506,13 @@ fn build_content_blocks_with_prefixes_and_caps_ref(
             ImageContent::new(data, mime_type)
                 .uri(uri)
                 // Record the `[Image #N]` display number so the server resolves the token by number, not list position. See `AttachedImages`.
-                .meta(Some(fuigo_shared::placeholder_images::display_number_meta(
-                    img.display_number,
-                ))),
+                // The original path too: the uri names the session copy, and the server applies Read rules to the source.
+                .meta(Some(
+                    fuigo_shared::placeholder_images::display_number_meta_with_source(
+                        img.display_number,
+                        img.source_path.as_deref(),
+                    ),
+                )),
         ));
     }
 
@@ -1653,9 +1657,13 @@ fn resolve_orphan_placeholders(
                     ImageContent::new(data, loaded.mime_type)
                         .uri(uri)
                         // Same `[Image #N]` display-number mapping as inline images
-                        .meta(Some(fuigo_shared::placeholder_images::display_number_meta(
-                            ph.display_number,
-                        ))),
+                        // The placeholder's own path too, so the server's Read check sees it and not only `uri`
+                        .meta(Some(
+                            fuigo_shared::placeholder_images::display_number_meta_with_source(
+                                ph.display_number,
+                                Some(std::path::Path::new(&ph.path)),
+                            ),
+                        )),
                 );
                 tracing::info!(
                     path = ?ph.path,
@@ -4198,6 +4206,46 @@ mod tests {
         };
         assert_eq!(ic.mime_type, "image/png");
         assert!(!ic.data.is_empty(), "inline image must carry base64 bytes");
+    }
+
+    /// u50-rm2 (low): a pasted file's original path rides on its image block under `imageSourcePath`, so the server can
+    /// apply Read rules to the file the image came from (the uri names the session copy); a clipboard image has none.
+    #[test]
+    fn build_blocks_record_the_pasted_image_source_path() {
+        use fuigo_shared::placeholder_images::{IMAGE_SOURCE_PATH_META_KEY, image_read_path};
+        let mut from_file = make_real_image(40, 30);
+        from_file.display_number = 1;
+        let source = std::path::PathBuf::from("/Users/me/Desktop/shot.png");
+        from_file.source_path = Some(source.clone());
+        let mut clipboard = make_real_image(40, 30);
+        clipboard.display_number = 2;
+        let blocks = build_content_blocks_with_prefixes(
+            "[Image #1] [Image #2]".to_owned(),
+            vec![from_file, clipboard],
+            Some(&[]),
+        );
+        let images: Vec<_> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                agent_client_protocol::ContentBlock::Image(image) => Some(image),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), 2);
+        let recorded = |image: &agent_client_protocol::ImageContent| {
+            image
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get(IMAGE_SOURCE_PATH_META_KEY))
+                .and_then(|value| value.as_str())
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            recorded(images[0]).as_deref(),
+            Some("/Users/me/Desktop/shot.png")
+        );
+        assert_eq!(image_read_path(images[0]), Some(source));
+        assert_eq!(recorded(images[1]), None);
     }
 
     #[test]

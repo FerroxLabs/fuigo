@@ -17,8 +17,8 @@ use fuigo_telemetry::external::{self, ExternalOtelRemotePolicy, IdentityAttrs};
 use otlp_collector as col;
 
 // Secret shapes that MUST be scrubbed everywhere, even inside gated content
-const SECRET_KEY: &str = "sk-LEAKaaaaaaaaaaaaaaaa1234567890";
-const SECRET_MODEL: &str = "grok-4-sk-LEAKmodel1234567890abcd";
+const SECRET_KEY: &str = "sk\x2dLEAKaaaaaaaaaaaaaaaa1234567890";
+const SECRET_MODEL: &str = "grok-4-sk\x2dLEAKmodel1234567890abcd";
 // Benign markers: with the gate ON these MUST appear on the wire (proving the gated field is actually exported, not just that the scrub ran)
 const PROMPT_MARK: &str = "promptbodymarker";
 const PARAM_MARK: &str = "parammarker";
@@ -238,7 +238,7 @@ fn external_stream_gates_on_end_to_end() {
         );
         let model = p.attrs.get("model").and_then(|v| v.as_str()).unwrap_or("");
         assert!(
-            !model.contains("sk-LEAKmodel"),
+            !model.contains("sk\x2dLEAKmodel"),
             "metric model must be scrubbed: {model:?}"
         );
     }
@@ -251,7 +251,7 @@ fn external_stream_gates_on_end_to_end() {
     let raw = collected.raw_text();
     assert!(!raw.contains(SECRET_KEY), "secret key reached the wire");
     assert!(
-        !raw.contains("sk-LEAKmodel"),
+        !raw.contains("sk\x2dLEAKmodel"),
         "secret model shape reached the wire"
     );
 

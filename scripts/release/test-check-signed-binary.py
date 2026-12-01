@@ -15,23 +15,28 @@ csb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(csb)
 
 
-def make_pe(cert=b"", pe32plus=True, stack=8 * 1024 * 1024):
+def make_pe(cert=b"", pe32plus=True, stack=8 * 1024 * 1024, debug_types=(2, 16)):
     opt_size = 240 if pe32plus else 224
     dos = bytearray(0x40)
     dos[:2] = b"MZ"
     struct.pack_into("<I", dos, 0x3C, 0x40)
-    coff = b"PE\0\0" + struct.pack("<HHIIIHH", 0x8664, 0, 0, 0, 0, opt_size, 0x22)
+    coff = b"PE\0\0" + struct.pack("<HHIIIHH", 0x8664, 1, 0, 0, 0, opt_size, 0x22)
     opt = bytearray(opt_size)
     struct.pack_into("<H", opt, 0, 0x20B if pe32plus else 0x10B)
     struct.pack_into("<Q" if pe32plus else "<I", opt, 72, stack)
     dd = 112 if pe32plus else 96
     struct.pack_into("<I", opt, dd - 4, 16)
-    body = bytes(dos) + coff + bytes(opt) + b"\0" * 64
+    # One section whose RVA equals its file offset holds the debug directory (one 28-byte entry per type).
+    dbg_off = 0x40 + len(coff) + opt_size + 40
+    dbg = b"".join(struct.pack("<IIHHIIII", 0, 0, 0, 0, ty, 0, 0, 0) for ty in debug_types)
+    sec = struct.pack("<8sIIIIIIHHI", b".rdata", len(dbg), dbg_off, len(dbg), dbg_off, 0, 0, 0, 0, 0x40000040)
+    struct.pack_into("<II", opt, dd + 6 * 8, dbg_off, len(dbg))
+    body = bytes(dos) + coff + bytes(opt) + sec + dbg
     if cert:
         wc = struct.pack("<IHH", 8 + len(cert), 0x200, 2) + cert
         wc += b"\0" * (-len(wc) % 8)
         struct.pack_into("<II", opt, dd + 32, len(body), len(wc))
-        body = bytes(dos) + coff + bytes(opt) + b"\0" * 64
+        body = bytes(dos) + coff + bytes(opt) + sec + dbg
         body += wc
     return body
 
@@ -98,6 +103,10 @@ class T(unittest.TestCase):
             with self.assertRaisesRegex(csb.Fail, "stack reserve"):
                 self.run_check(make_pe(cert=der, stack=1024 * 1024))
             self.assertIn("stack reserve 8388608", self.run_check(make_pe(cert=der)))
+            # Linked without /Brepro (the 1.0.49 exes: CodeView, VC feature and POGO entries only), or no debug directory.
+            for types in ((2, 12, 13), ()):
+                with self.assertRaisesRegex(csb.Fail, "/Brepro"):
+                    self.run_check(make_pe(cert=der, debug_types=types))
         finally:
             shutil.rmtree(d)
 
@@ -105,6 +114,21 @@ class T(unittest.TestCase):
         for plus in (True, False):
             self.assertEqual(csb.pe_stack_reserve(make_pe(pe32plus=plus)), 8 * 1024 * 1024)
             self.assertEqual(csb.pe_stack_reserve(make_pe(pe32plus=plus, stack=1024 * 1024)), 1024 * 1024)
+
+    def test_pe_debug_types_for_both_header_kinds(self):
+        for plus in (True, False):
+            self.assertEqual(csb.pe_debug_types(make_pe(pe32plus=plus)), [2, 16])
+            self.assertEqual(csb.pe_debug_types(make_pe(pe32plus=plus, debug_types=(2, 12, 13))), [2, 12, 13])
+            self.assertEqual(csb.pe_debug_types(make_pe(pe32plus=plus, debug_types=())), [])
+
+    @unittest.skipUnless(os.environ.get("FUIGO_PE_REPRO_CONTROL"), "set FUIGO_PE_REPRO_CONTROL=<exe>:<0|1>,...")
+    def test_pe_real_exes(self):
+        # Real linker output: each listed exe must (1) or must not (0) carry the /Brepro entry.
+        for item in os.environ["FUIGO_PE_REPRO_CONTROL"].split(","):
+            path, want = item.rsplit(":", 1)
+            with open(path, "rb") as f:
+                has = csb.IMAGE_DEBUG_TYPE_REPRO in csb.pe_debug_types(f.read())
+            self.assertEqual(has, want == "1", path)
 
     def test_macho_unsigned(self):
         with self.assertRaisesRegex(csb.Fail, "unsigned"):

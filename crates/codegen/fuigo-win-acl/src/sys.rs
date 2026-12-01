@@ -126,14 +126,19 @@ pub fn owner_and_dacl(handle: HANDLE) -> Result<(String, DaclSummary), u32> {
     if status.0 != 0 {
         return Err(status.0);
     }
-    let r = read_owner_dacl(sd, owner, dacl);
+    // SAFETY: `owner` and `dacl` were just filled in by GetSecurityInfo and point into `sd`, which is freed only below.
+    let r = unsafe { read_owner_dacl(sd, owner, dacl) };
     // SAFETY: `sd` was allocated by GetSecurityInfo with LocalAlloc and nothing borrowed from it is used again.
     let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
     r
 }
 
 /// The part of [`owner_and_dacl`] that borrows from the descriptor. `dacl` NULL (no DACL = everyone) is an error.
-pub fn read_owner_dacl(
+///
+/// # Safety
+/// `sd` must be the live descriptor that `owner` and `dacl` point into (as returned by `GetSecurityInfo`), and
+/// `owner` and `dacl` must each be NULL or valid (a SID and an ACL) for the duration of the call.
+pub unsafe fn read_owner_dacl(
     sd: PSECURITY_DESCRIPTOR,
     owner: PSID,
     dacl: *mut ACL,

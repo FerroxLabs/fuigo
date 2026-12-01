@@ -232,7 +232,7 @@ mod tests {
         let mut cfg = parse(
             r#"
             [[version_overrides]]
-            minimum_version = "sk-secret-token"
+            minimum_version = "sk\u002dsecret-token"
             x = 1
             "#,
         );

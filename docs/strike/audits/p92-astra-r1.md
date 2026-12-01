@@ -15,7 +15,7 @@ R099: audited `fc3ccb94..8735c062` statically. No builds, tests, probes, or edit
    ```text
    password: hunter2
    Bearer 123456789012
-   sk-123456789012345678
+   <18-digit sk key>
    ```
    These result from increased value-length floors. The JWT detector also loses coverage when a segment is shorter than eight characters, despite the complete token exceeding the old 50-character threshold.
 

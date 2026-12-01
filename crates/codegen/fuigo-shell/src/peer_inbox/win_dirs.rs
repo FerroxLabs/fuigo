@@ -239,7 +239,8 @@ fn read_security(h: &DirHandle, me: &Me) -> Result<DirSecurity, u32> {
             dacl: None,
         });
     }
-    let (_owner_text, summary) = super::win_pipe::sys::read_owner_dacl(sd, owner, dacl)?;
+    // SAFETY: `sd` is held live by `_guard`; `owner` and `dacl` (non-null, checked above) point into it.
+    let (_owner_text, summary) = unsafe { super::win_pipe::sys::read_owner_dacl(sd, owner, dacl) }?;
     let parsed = raw_aces_from_summary(&summary).ok_or(0u32)?;
     Ok(DirSecurity {
         owner_is_us,
@@ -544,6 +545,10 @@ impl CheckedDir {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures create, corrupt and remove files in test-owned temp dirs or a test FUIGO_HOME; no product session writer runs there"
+)]
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;

@@ -600,6 +600,9 @@ const PROTECTED_NEEDLES: &[&str] = &[
 ];
 
 pub(super) const BRACE_CAP: usize = 256;
+/// Nested brace groups one word may expand through. Each level recurses and copies the word, so unbounded nesting (a
+/// 4000-deep `{{{{...`) overflowed the stack; the shared normaliser caps its own depth at 8, this one is generous.
+const BRACE_DEPTH_CAP: usize = 64;
 const GLOB_CAP: usize = 64;
 
 /// P166 r12: an undecodable word whose text still shows a protected name (`"$x/.git/hooks/pre-commit"`).
@@ -845,88 +848,160 @@ fn parse_sequence(body: &str, budget: usize) -> Sequence {
 /// `Err(())`: over the cap, so the word cannot be fully expanded and the caller must fail closed (the real path may
 /// be spelled across alternatives). A group that is neither is returned unchanged, braces literal.
 pub(super) fn brace_expand(word: &str, budget: &mut usize) -> Result<Vec<String>, ()> {
-    let chars: Vec<char> = word.chars().collect();
-    // Find the first `{` whose matching `}` closes a group.
-    let mut start = 0;
-    while start < chars.len() {
-        if chars[start] == '{' {
-            let mut depth = 0usize;
-            let mut commas = Vec::new();
-            let mut end = None;
-            for (at, ch) in chars.iter().enumerate().skip(start) {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = Some(at);
-                            break;
-                        }
-                    }
-                    ',' if depth == 1 => commas.push(at),
-                    _ => {}
-                }
-            }
-            if let Some(end) = end {
-                let prefix: String = chars[..start].iter().collect();
-                let suffix: String = chars[end + 1..].iter().collect();
-                let alternatives: Vec<String> = if !commas.is_empty() {
-                    let mut bounds = vec![start];
-                    bounds.extend(commas);
-                    bounds.push(end);
-                    bounds
-                        .windows(2)
-                        .map(|pair| chars[pair[0] + 1..pair[1]].iter().collect())
-                        .collect()
-                } else {
-                    let body: String = chars[start + 1..end].iter().collect();
-                    match parse_sequence(&body, *budget) {
-                        Sequence::Literal => {
-                            start += 1;
-                            continue;
-                        }
-                        Sequence::Values(values) => values,
-                        Sequence::OverCapInts => vec!["0".to_owned()],
-                        Sequence::OverCapChars => return Err(()),
-                    }
-                };
-                let mut out = Vec::new();
-                for alternative in alternatives {
-                    for expanded in brace_expand(&format!("{prefix}{alternative}{suffix}"), budget)?
-                    {
-                        if *budget == 0 {
-                            return Err(());
-                        }
-                        *budget -= 1;
-                        out.push(expanded);
-                    }
-                }
-                return Ok(out);
-            }
-        }
-        start += 1;
-    }
-    Ok(vec![word.to_owned()])
+    brace_expand_at(word, budget, 0)
 }
 
+/// `level` counts the multi-value groups above this word (the recursion that grows the stack) and rescans. A one-value
+/// group (`{1..1}`) is replaced in place in the same left-to-right pass, so it neither recurses nor counts.
+fn brace_expand_at(word: &str, budget: &mut usize, level: usize) -> Result<Vec<String>, ()> {
+    if level > BRACE_DEPTH_CAP {
+        return Err(());
+    }
+    let chars: Vec<char> = word.chars().collect();
+    // Prefix counts of braces and of `..` starts, so a group's body is copied only when it could be a sequence (a `..`,
+    // at most the two braces of a `{..}` range): copying every nested body was quadratic (32k `{` then 32k `}`).
+    let mut braces = vec![0u32; chars.len() + 1];
+    let mut dots = vec![0u32; chars.len() + 1];
+    for (at, ch) in chars.iter().enumerate() {
+        braces[at + 1] = braces[at] + u32::from(matches!(ch, '{' | '}'));
+        dots[at + 1] = dots[at] + u32::from(*ch == '.' && chars.get(at + 1) == Some(&'.'));
+    }
+    // The text before the next group still to look at, one-value groups already replaced in it.
+    let mut head = String::new();
+    let mut consumed = 0;
+    // Where the latest group left literal (neither a comma group nor a sequence) ends: a replacement inside it can
+    // make it a sequence, so the result is expanded again.
+    let mut literal_until = 0;
+    let mut rescan = false;
+    for (start, end, commas) in brace_groups(&chars) {
+        if start < consumed {
+            continue;
+        }
+        let alternatives: Vec<String> = if !commas.is_empty() {
+            let mut bounds = vec![start];
+            bounds.extend(commas);
+            bounds.push(end);
+            bounds
+                .windows(2)
+                .map(|pair| chars[pair[0] + 1..pair[1]].iter().collect())
+                .collect()
+        } else {
+            let sequence_like = end >= start + 3
+                && dots[end - 1] > dots[start + 1]
+                && braces[end] - braces[start + 1] <= 2;
+            let body: String = if sequence_like {
+                chars[start + 1..end].iter().collect()
+            } else {
+                String::new()
+            };
+            match parse_sequence(&body, *budget) {
+                Sequence::Literal => {
+                    literal_until = literal_until.max(end);
+                    continue;
+                }
+                Sequence::Values(values) => values,
+                Sequence::OverCapInts => vec!["0".to_owned()],
+                Sequence::OverCapChars => return Err(()),
+            }
+        };
+        head.extend(&chars[consumed..start]);
+        if let [only] = alternatives.as_slice() {
+            // A brace from a character range would pair differently once written in: fail closed.
+            if only.contains(['{', '}']) {
+                return Err(());
+            }
+            head.push_str(only);
+            consumed = end + 1;
+            rescan |= start < literal_until;
+            continue;
+        }
+        let suffix: String = chars[end + 1..].iter().collect();
+        let mut out = Vec::new();
+        for alternative in alternatives {
+            for expanded in
+                brace_expand_at(&format!("{head}{alternative}{suffix}"), budget, level + 1)?
+            {
+                if *budget == 0 {
+                    return Err(());
+                }
+                *budget -= 1;
+                out.push(expanded);
+            }
+        }
+        return Ok(out);
+    }
+    head.extend(&chars[consumed..]);
+    if rescan {
+        return brace_expand_at(&head, budget, level + 1);
+    }
+    Ok(vec![head])
+}
+
+/// Every matched brace group of `chars` as `(open, close, commas at its own depth)`, in order of `open`: one pass
+/// with a stack (a scan to the end per `{` was quadratic in unmatched braces). A `}` with no open `{` is literal.
+fn brace_groups(chars: &[char]) -> Vec<(usize, usize, Vec<usize>)> {
+    let mut groups = Vec::new();
+    // Each open `{` and where its commas start in `commas`.
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut commas: Vec<usize> = Vec::new();
+    for (at, ch) in chars.iter().enumerate() {
+        match ch {
+            '{' => open.push((at, commas.len())),
+            '}' => {
+                if let Some((start, mark)) = open.pop() {
+                    groups.push((start, at, commas.split_off(mark)));
+                }
+            }
+            ',' if !open.is_empty() => commas.push(at),
+            _ => {}
+        }
+    }
+    groups.sort_unstable_by_key(|group| group.0);
+    groups
+}
+
+/// Whether `name` matches the glob `pattern` (`*`, `?`, `[set]`, `[!set]`, ranges; a `[` with no `]` two or more
+/// places on is literal). Iterative two-pointer matching: on a mismatch only the latest `*` takes one more character, so
+/// the work is O(pattern x name) whatever the pattern (the recursive matcher it replaces was exponential in `*`s).
 fn glob_match(pattern: &[char], name: &[char]) -> bool {
-    match pattern.first() {
-        None => name.is_empty(),
-        Some('*') => (0..=name.len()).any(|skip| glob_match(&pattern[1..], &name[skip..])),
-        Some('?') => !name.is_empty() && glob_match(&pattern[1..], &name[1..]),
-        Some('[') => {
+    let (mut p, mut n) = (0, 0);
+    // The pattern position after the latest `*` and the name position that `*` currently stops at.
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        if pattern.get(p) == Some(&'*') {
+            p += 1;
+            star = Some((p, n));
+            continue;
+        }
+        if let Some(next) = glob_step(pattern, p, name[n]) {
+            p = next;
+            n += 1;
+            continue;
+        }
+        let Some((after, at)) = star else {
+            return false;
+        };
+        p = after;
+        n = at + 1;
+        star = Some((after, n));
+    }
+    pattern[p..].iter().all(|c| *c == '*')
+}
+
+/// The pattern position after the single-character token at `p`, when it matches `c`.
+fn glob_step(pattern: &[char], p: usize, c: char) -> Option<usize> {
+    match *pattern.get(p)? {
+        '?' => Some(p + 1),
+        '[' => {
             let Some(close) = pattern
                 .iter()
-                .skip(2)
-                .position(|c| *c == ']')
-                .map(|at| at + 2)
+                .skip(p + 2)
+                .position(|x| *x == ']')
+                .map(|at| at + p + 2)
             else {
-                return !name.is_empty() && name[0] == '[' && glob_match(&pattern[1..], &name[1..]);
+                return (c == '[').then_some(p + 1);
             };
-            let Some(&first) = name.first() else {
-                return false;
-            };
-            let set = &pattern[1..close];
+            let set = &pattern[p + 1..close];
             let (negate, set) = match set.first() {
                 Some('!' | '^') => (true, &set[1..]),
                 _ => (false, set),
@@ -935,16 +1010,16 @@ fn glob_match(pattern: &[char], name: &[char]) -> bool {
             let mut at = 0;
             while at < set.len() {
                 if at + 2 < set.len() && set[at + 1] == '-' {
-                    hit |= set[at] <= first && first <= set[at + 2];
+                    hit |= set[at] <= c && c <= set[at + 2];
                     at += 3;
                 } else {
-                    hit |= set[at] == first;
+                    hit |= set[at] == c;
                     at += 1;
                 }
             }
-            hit != negate && glob_match(&pattern[close + 1..], &name[1..])
+            (hit != negate).then_some(close + 1)
         }
-        Some(c) => name.first() == Some(c) && glob_match(&pattern[1..], &name[1..]),
+        literal => (literal == c).then_some(p + 1),
     }
 }
 
@@ -1283,4 +1358,240 @@ pub(super) fn tripwire(
     }
     tw.tokens.extend(own.tokens);
     tw
+}
+
+#[cfg(test)]
+mod u50_rm2_tripwire_tests {
+    use super::{BRACE_CAP, GLOB_NAMES, brace_expand, glob_match};
+
+    /// The recursive matcher `glob_match` replaced, kept to show both agree.
+    fn reference(pattern: &[char], name: &[char]) -> bool {
+        match pattern.first() {
+            None => name.is_empty(),
+            Some('*') => (0..=name.len()).any(|skip| reference(&pattern[1..], &name[skip..])),
+            Some('?') => !name.is_empty() && reference(&pattern[1..], &name[1..]),
+            Some('[') => {
+                let Some(close) = pattern
+                    .iter()
+                    .skip(2)
+                    .position(|c| *c == ']')
+                    .map(|at| at + 2)
+                else {
+                    return !name.is_empty()
+                        && name[0] == '['
+                        && reference(&pattern[1..], &name[1..]);
+                };
+                let Some(&first) = name.first() else {
+                    return false;
+                };
+                let set = &pattern[1..close];
+                let (negate, set) = match set.first() {
+                    Some('!' | '^') => (true, &set[1..]),
+                    _ => (false, set),
+                };
+                let mut hit = false;
+                let mut at = 0;
+                while at < set.len() {
+                    if at + 2 < set.len() && set[at + 1] == '-' {
+                        hit |= set[at] <= first && first <= set[at + 2];
+                        at += 3;
+                    } else {
+                        hit |= set[at] == first;
+                        at += 1;
+                    }
+                }
+                hit != negate && reference(&pattern[close + 1..], &name[1..])
+            }
+            Some(c) => name.first() == Some(c) && reference(&pattern[1..], &name[1..]),
+        }
+    }
+
+    fn chars(text: &str) -> Vec<char> {
+        text.chars().collect()
+    }
+
+    fn expand(word: &str) -> Result<Vec<String>, ()> {
+        let mut budget = BRACE_CAP;
+        brace_expand(word, &mut budget)
+    }
+
+    /// Review M2: a 4,000-deep word expands on a default 2 MiB thread without overflowing, and fails closed.
+    #[test]
+    fn deep_brace_words_fail_closed_on_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(|| {
+                let nested = format!("{}x{}", "{a,".repeat(4000), "}".repeat(4000));
+                assert_eq!(expand(&nested), Err(()));
+                let sequential = "{a,b}".repeat(4000);
+                assert_eq!(expand(&sequential), Err(()));
+                // One-value groups are replaced in place: no recursion, no cap.
+                let single = "{1..1}".repeat(4000);
+                assert_eq!(expand(&single), Ok(vec!["1".repeat(4000)]));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Review M2: the cap is 64 levels of multi-value groups; level 65 fails closed, and ordinary words are unchanged.
+    #[test]
+    fn brace_depth_cap_is_sixty_four_levels() {
+        let nested = |levels: usize| format!("{}x{}", "{a,".repeat(levels), "}".repeat(levels));
+        // With no output budget in the way, the level cap alone: 64 levels expand, 65 fail closed.
+        let unbudgeted = |word: &str| {
+            let mut budget = usize::MAX;
+            brace_expand(word, &mut budget)
+        };
+        assert_eq!(unbudgeted(&nested(64)).map(|list| list.len()), Ok(65));
+        assert_eq!(unbudgeted(&nested(65)), Err(()));
+        // Under the real budget a word deep enough to reach the cap is over the budget anyway: each level k of one
+        // expansion path has a second alternative whose output is counted k times on its way up (sum > BRACE_CAP).
+        assert_eq!(expand(&nested(65)), Err(()));
+        assert_eq!(expand(&"{a,b}".repeat(65)), Err(()));
+        assert_eq!(
+            expand("a/{b,c}"),
+            Ok(vec!["a/b".to_owned(), "a/c".to_owned()])
+        );
+        assert_eq!(
+            expand("mkdir -p a/{b,c}"),
+            Ok(vec!["mkdir -p a/b".to_owned(), "mkdir -p a/c".to_owned()])
+        );
+        assert_eq!(
+            expand("{1..3}"),
+            Ok(vec!["1".to_owned(), "2".to_owned(), "3".to_owned()])
+        );
+        // Sixty-five sequential one-value groups are not levels.
+        assert_eq!(expand(&"{1..1}".repeat(65)), Ok(vec!["1".repeat(65)]));
+    }
+
+    /// Review I: a 4 MB word of unmatched `{` is read in linear time (no length cap any more, so it is scanned in full),
+    /// and so are 32k nested literal groups. Each is timed against a quarter of itself, not the wall clock, so a loaded
+    /// host slows both sizes alike: 4x the input must stay well under the 16x a quadratic scan takes.
+    #[test]
+    fn unmatched_braces_are_scanned_linearly() {
+        // Best of three runs damps scheduler noise.
+        let best = |word: &str| {
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    assert_eq!(expand(word), Ok(vec![word.to_owned()]));
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let linear = |small: &str, large: &str| {
+            let (small_time, large_time) = (best(small), best(large));
+            assert!(
+                large_time < small_time * 8,
+                "4x input: {small_time:?} -> {large_time:?}"
+            );
+        };
+        let huge = "{".repeat(4 << 20);
+        linear(&"{".repeat(1 << 20), &huge);
+        // Round 2 M3: nested groups whose bodies are never sequences do not copy each body.
+        let nested = |n: usize| format!("{}{}", "{".repeat(n), "}".repeat(n));
+        linear(&nested(8 * 1024), &nested(32 * 1024));
+        // A sequence inside a literal group is still expanded.
+        assert_eq!(
+            expand("{{a..c}}"),
+            Ok(vec!["{a}".to_owned(), "{b}".to_owned(), "{c}".to_owned()])
+        );
+        // No length cap: a long word with a real group still expands, and a long literal group stays literal.
+        assert_eq!(
+            expand(&format!("{huge}a,b}}")).map(|list| list.len()),
+            Ok(2)
+        );
+        let letters = format!("{{{}}}", "a".repeat(2 << 20));
+        assert_eq!(expand(&letters), Ok(vec![letters.clone()]));
+    }
+
+    /// Round 3 #2: 30,000 nested literal pairs around `x` (60 KB) never copy or rescan the enclosing bodies.
+    #[test]
+    fn nested_literal_pairs_around_a_word_are_linear() {
+        let word = format!("{}x{}", "{".repeat(30_000), "}".repeat(30_000));
+        let started = std::time::Instant::now();
+        assert_eq!(expand(&word), Ok(vec![word.clone()]));
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    }
+
+    /// Review I: an integer range over the budget is judged by one representative `0`. That is exact because no
+    /// protected needle or glob name holds a digit, so no member can complete or break one.
+    #[test]
+    fn over_cap_integer_ranges_hide_no_protected_name() {
+        for name in super::PROTECTED_NEEDLES.iter().chain(GLOB_NAMES) {
+            assert!(!name.bytes().any(|b| b.is_ascii_digit()), "{name}");
+        }
+        assert_eq!(
+            expand(".git/hooks{1..99999999}"),
+            Ok(vec![".git/hooks0".to_owned()])
+        );
+        // A replacement inside a literal group that turns it into a sequence is expanded again (conservative).
+        assert_eq!(
+            expand("{f..{h..h}}"),
+            Ok(vec!["f".to_owned(), "g".to_owned(), "h".to_owned()])
+        );
+    }
+
+    /// Review M4: a pathological pattern (`.`, forty `*`, `x`) against every protected name is fast.
+    #[test]
+    fn glob_match_is_linear_on_many_stars() {
+        let pattern = chars(&format!(".{}x", "*".repeat(40)));
+        let names: Vec<Vec<char>> = GLOB_NAMES
+            .iter()
+            .map(|name| chars(&format!("{name}{}", "a".repeat(40))))
+            .collect();
+        let started = std::time::Instant::now();
+        for name in &names {
+            let _ = glob_match(&pattern, name);
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Review M4: the new matcher agrees with the old one on every short pattern over a small alphabet.
+    #[test]
+    fn glob_match_agrees_with_the_recursive_matcher() {
+        let alphabet = ['*', '?', '[', ']', '!', '-', 'a', 'b', '.'];
+        let mut patterns = vec![String::new()];
+        for _ in 0..4 {
+            let longer: Vec<String> = patterns
+                .iter()
+                .flat_map(|p| alphabet.iter().map(move |c| format!("{p}{c}")))
+                .collect();
+            patterns.extend(longer);
+        }
+        patterns.sort();
+        patterns.dedup();
+        let mut names: Vec<String> = vec![String::new()];
+        for _ in 0..3 {
+            let longer: Vec<String> = names
+                .iter()
+                .flat_map(|n| ['a', 'b', '.', '[', '-'].map(|c| format!("{n}{c}")))
+                .collect();
+            names.extend(longer);
+        }
+        names.extend(GLOB_NAMES.iter().map(|name| (*name).to_owned()));
+        for extra in [
+            ".git", ".g*t", "[.]git", ".[!a]it", "*.pem", "[a-c]?", "**x", "[]]", "[!]]x",
+        ] {
+            patterns.push(extra.to_owned());
+        }
+        for pattern in &patterns {
+            let p = chars(pattern);
+            for name in &names {
+                let n = chars(name);
+                assert_eq!(
+                    glob_match(&p, &n),
+                    reference(&p, &n),
+                    "{pattern:?} vs {name:?}"
+                );
+            }
+        }
+    }
 }

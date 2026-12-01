@@ -283,6 +283,7 @@ impl BearerTokenFile {
     }
 
     #[cfg(all(test, any(unix, windows)))]
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn with_timeout(mut self, timeout: Duration) -> Self {
         self.read_timeout = timeout;
         self

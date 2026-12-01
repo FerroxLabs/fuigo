@@ -516,6 +516,7 @@ async fn r2_no_session_persistence_matrix_cold_and_warm_home_by_sandbox_mode_wri
                 if warm { "warm" } else { "cold" }
             );
             let (server, sandbox) = fixture().await;
+            #[cfg_attr(not(unix), allow(unused_variables))]
             let sessions = sandbox.fuigo_home().join("sessions");
             if warm {
                 let bucket = fuigo_config::sessions_cwd_dir_in(

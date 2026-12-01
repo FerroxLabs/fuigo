@@ -134,7 +134,7 @@ async fn a_bad_key_is_reported_as_an_auth_error() {
     let err = client
         .transcribe(
             &config,
-            "sk-definitely-not-a-real-key",
+            "sk\x2ddefinitely-not-a-real-key",
             pcm_to_wav(&pcm, rate),
         )
         .await

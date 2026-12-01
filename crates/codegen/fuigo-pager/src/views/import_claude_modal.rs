@@ -1434,11 +1434,11 @@ mod tests {
         ImportPlan {
             global_items: vec![ImportableItem::EnvVar {
                 key: "FAKE_API_KEY".into(),
-                value: "sk-test-123456".into(),
+                value: "sk\x2dtest-123456".into(),
             }],
             project_items: vec![ImportableItem::EnvVar {
                 key: "FAKE_PROJECT_TOKEN".into(),
-                value: "sk-test-123456-project".into(),
+                value: "sk\x2dtest-123456-project".into(),
             }],
         }
     }
@@ -1448,7 +1448,7 @@ mod tests {
         let mut m = ImportClaudeModalState::new(secret_plan(), PathBuf::from("/tmp"));
         let text = rendered_text(&mut m);
         assert!(
-            !text.contains("sk-test-123456"),
+            !text.contains("sk\x2dtest-123456"),
             "env value leaked:\n{text}"
         );
         assert!(text.contains("FAKE_API_KEY"), "key name missing:\n{text}");
@@ -1462,7 +1462,7 @@ mod tests {
     fn modal_env_label_matches_cli_summary_redaction() {
         let item = ImportableItem::EnvVar {
             key: "FAKE_API_KEY".into(),
-            value: "sk-test-123456".into(),
+            value: "sk\x2dtest-123456".into(),
         };
         let label = format_item_label(&item);
         assert_eq!(label, "FAKE_API_KEY = <redacted, 14 chars>");

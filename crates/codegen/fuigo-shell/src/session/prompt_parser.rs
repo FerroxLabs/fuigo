@@ -1,8 +1,9 @@
 use crate::session::user_message::user_query;
 use agent_client_protocol::{self as acp, ImageContent};
 use fuigo_workspace::file_system::{
-    FileReference, render_embedded_resource, render_file_reference,
+    FileReference, open_before_check, read_same_file, render_embedded_resource, render_file_bytes,
 };
+use fuigo_workspace::permission::{AccessKind, Decision, PermissionHandle};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 /// Some templates put `<user_query>` last (context first); Fuigo puts it first.
@@ -21,6 +22,8 @@ pub struct ParsedPrompt {
     pub images: Vec<ImageContent>,
     /// Whether the prompt was parsed in query-last mode.
     pub is_cursor: bool,
+    /// One line per `@file` mention a Read rule kept out of the context, for the user to see.
+    pub read_notices: Vec<String>,
 }
 impl ParsedPrompt {
     pub fn assemble(&self) -> String {
@@ -77,6 +80,7 @@ pub async fn parse_prompt(
         verbatim,
         is_cursor,
         String::new(),
+        None,
     )
     .await
 }
@@ -94,6 +98,8 @@ pub(crate) async fn parse_prompt_with_skills(
     verbatim: bool,
     is_cursor: bool,
     skill_information: String,
+    // The session's permission manager: `@file` mentions take the read_file tool's Read deny/ask rules.
+    read_gate: Option<ReadGate<'_>>,
 ) -> Result<ParsedPrompt, acp::Error> {
     let allows_file_expansion = file_expansion_allowed(authority);
     let mut message_parts: Vec<String> = Vec::new();
@@ -129,16 +135,59 @@ pub(crate) async fn parse_prompt_with_skills(
         Vec::new()
     };
     let mut file_ref_contents = Vec::new();
+    let mut read_notices = Vec::new();
     for token in file_ref_tokens {
         let Some(mut file_ref) = FileReference::parse(&token) else {
             continue;
         };
+        // Unix: `HOME`, or the user database's home looked up off this task and bounded (Grok round-4 H). Windows:
+        // the profile home 1.0.50 used (`USERPROFILE`, round-5 L5).
+        #[cfg(unix)]
+        let home = fuigo_workspace::permission::tilde_home_bounded().await;
+        #[cfg(not(unix))]
+        let home = fuigo_dirs::home_dir();
         file_ref.path = resolve_reference_path(
             &file_ref.path.to_string_lossy(),
             &working_directory,
-            fuigo_dirs::home_dir().as_deref(),
+            home.as_deref(),
         );
-        let rendered_file = render_file_reference(file_ref, is_cursor).await;
+        // The check runs whether or not the path exists, and a restricted mention is never attached, so a file
+        // created between the check and the read below cannot slip in. Only an entry that exists (a dangling symlink
+        // included) gets a notice: prose like `@eN` or `@scope/pkg` names nothing. The file the mention resolves to
+        // now is checked as well and is the one read, through a handle opened before the check that must still be the
+        // file the target names after it, so a link retargeted (or a file replaced) meanwhile inlines nothing.
+        // File I/O on the blocking pool, as the read below (round-4 L3).
+        let path = file_ref.path.clone();
+        let (target, opened) = tokio::task::spawn_blocking(move || {
+            let target = dunce::canonicalize(&path).ok();
+            let opened = target.as_deref().and_then(open_before_check);
+            (target, opened)
+        })
+        .await
+        .unwrap_or((None, None));
+        let mut notice =
+            read_restricted_notice(read_gate, &file_ref.path, &working_directory).await;
+        if notice.is_none()
+            && let Some(target) = target.as_deref().filter(|target| *target != file_ref.path)
+        {
+            notice = read_restricted_notice(read_gate, target, &working_directory).await;
+        }
+        if let Some(notice) = notice {
+            if std::fs::symlink_metadata(&file_ref.path).is_ok() {
+                read_notices.push(notice);
+            }
+            continue;
+        }
+        let bytes = match (target, opened) {
+            (Some(target), Some(opened)) => {
+                tokio::task::spawn_blocking(move || read_same_file(&target, opened))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            _ => None,
+        };
+        let rendered_file = render_file_bytes(&file_ref, bytes, is_cursor);
         let success = rendered_file.is_some();
         tracing::info_span!("at_mention", mention_type = "file", success).in_scope(|| {});
         if let Some(rendered_file) = rendered_file {
@@ -165,7 +214,97 @@ pub(crate) async fn parse_prompt_with_skills(
         skill_information,
         images: image_parts,
         is_cursor,
+        read_notices,
     })
+}
+
+/// The permission manager an `@file` mention or a pasted image is checked against, and whether a PreToolUse hook may
+/// run on the real read: such a hook could ask, so an ask is then never waived (always-approve, prompt policy allow).
+#[derive(Clone, Copy)]
+pub(crate) struct ReadGate<'a> {
+    pub(crate) handle: &'a PermissionHandle,
+    pub(crate) hook_may_ask: bool,
+}
+
+impl<'a> From<&'a PermissionHandle> for ReadGate<'a> {
+    /// No hook can ask.
+    fn from(handle: &'a PermissionHandle) -> Self {
+        Self {
+            handle,
+            hook_may_ask: false,
+        }
+    }
+}
+
+/// The notice to show instead of attaching `path` when a Read rule denies it or asks for it: the same decide-only
+/// evaluation the read_file tool's policy check runs, with no prompt. An ask is not inlined (no prompt exists here).
+async fn read_restricted_notice(
+    gate: Option<ReadGate<'_>>,
+    path: &Path,
+    cwd: &Path,
+) -> Option<String> {
+    let access = AccessKind::Read(Some(path.to_string_lossy().into_owned()));
+    let gate = gate?;
+    let why = match gate
+        .handle
+        .configured_restriction(access, cwd.to_path_buf(), gate.hook_may_ask)
+        .await?
+    {
+        // The policy also asks when a symlink on the path cannot be followed, with no rule matched.
+        Decision::Ask if unresolvable_symlink(&cwd.join(path)) => {
+            "its symlink target could not be resolved, so reading it requires approval".to_owned()
+        }
+        Decision::Ask => "a Read rule requires approval to read it".to_owned(),
+        Decision::Reject(reason) => format!("the permission check could not run ({reason})"),
+        _ => "a Read rule denies it".to_owned(),
+    };
+    Some(format!("{} was not attached: {why}.", path.display()))
+}
+
+/// Whether `path` is a symlink, or runs through one, that does not resolve.
+fn unresolvable_symlink(path: &Path) -> bool {
+    dunce::canonicalize(path).is_err()
+        && path
+            .ancestors()
+            .any(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
+}
+
+/// Drop every image read from a file a Read rule denies or asks for (pasted, dropped or recovered from a placeholder),
+/// returning one notice per dropped image.
+pub(crate) async fn drop_read_restricted_images(
+    images: &mut Vec<ImageContent>,
+    gate: ReadGate<'_>,
+    cwd: &Path,
+) -> Vec<String> {
+    let mut notices = Vec::new();
+    let mut kept = Vec::with_capacity(images.len());
+    for image in images.drain(..) {
+        // The path the image was named by, its canonical target now, and the target recorded in its `file://` uri when it
+        // was loaded (a link retargeted since must not hide what was read): a rule on any one keeps it out.
+        let written = fuigo_shared::placeholder_images::image_read_path(&image);
+        let canonical = written
+            .as_deref()
+            .and_then(|path| dunce::canonicalize(path).ok());
+        let loaded = image
+            .uri
+            .as_deref()
+            .and_then(fuigo_shared::placeholder_images::canonical_from_file_uri);
+        let mut paths: Vec<PathBuf> = written.into_iter().chain(canonical).chain(loaded).collect();
+        paths.dedup();
+        let mut notice = None;
+        for path in &paths {
+            notice = read_restricted_notice(Some(gate), path, cwd).await;
+            if notice.is_some() {
+                break;
+            }
+        }
+        match notice {
+            Some(notice) => notices.push(notice),
+            None => kept.push(image),
+        }
+    }
+    *images = kept;
+    notices
 }
 /// Returns `(context, query)`, the two halves of the prompt kept separate.
 /// The caller can truncate context without searching for the query boundary.
@@ -472,7 +611,7 @@ mod tests {
         let token = format!("{}/n.txt:2", home.path().display());
         let file = FileReference::parse(&token).unwrap();
         assert_eq!((file.start_line, file.end_line), (Some(2), Some(2)));
-        let rendered = render_file_reference(file, false)
+        let rendered = fuigo_workspace::file_system::render_file_reference(file, false)
             .await
             .expect("file renders");
         assert!(
@@ -614,6 +753,7 @@ mod tests {
             false,
             false,
             String::new(),
+            None,
         )
         .await
         .unwrap();
@@ -644,6 +784,7 @@ mod tests {
             false,
             false,
             String::new(),
+            None,
         )
         .await
         .unwrap();
@@ -673,6 +814,7 @@ mod tests {
             false,
             false,
             String::new(),
+            None,
         )
         .await
         .unwrap();
@@ -802,6 +944,7 @@ mod tests {
             true,
             false,
             String::new(),
+            None,
         )
         .await
         .unwrap();
@@ -846,6 +989,7 @@ mod tests {
                 true,
                 false,
                 String::new(),
+                None,
             )
         };
         let peer = run(super::super::InputAuthority::PeerUntrusted)
@@ -865,5 +1009,559 @@ mod tests {
             "unchanged for the user"
         );
         assert_eq!(human.images.len(), 1);
+    }
+
+    /// u50-perm witness: a Read deny or ask rule keeps an `@file` mention (and a pasted image's source) out of the
+    /// prompt, with a notice; a file no rule covers still inlines.
+    fn read_gate_for(dir: &Path) -> fuigo_workspace::permission::PermissionHandle {
+        read_gate_with(dir, false)
+    }
+    fn read_gate_with(
+        dir: &Path,
+        always_approve: bool,
+    ) -> fuigo_workspace::permission::PermissionHandle {
+        use fuigo_workspace::permission::types::RuleAction;
+        read_gate_rules(
+            dir,
+            always_approve,
+            false,
+            &[
+                ("Read(.env)", RuleAction::Deny),
+                ("Read(ask.txt)", RuleAction::Ask),
+                ("Read(shot.png)", RuleAction::Deny),
+                ("Read(secret.png)", RuleAction::Deny),
+            ],
+        )
+    }
+    fn read_gate_rules(
+        dir: &Path,
+        always_approve: bool,
+        prompt_allow: bool,
+        rules: &[(&str, fuigo_workspace::permission::types::RuleAction)],
+    ) -> fuigo_workspace::permission::PermissionHandle {
+        use fuigo_workspace::permission::rules::parse_permission_rule;
+        use fuigo_workspace::permission::types::{PermissionConfig, PromptPolicy};
+        let rules = rules
+            .iter()
+            .map(|(rule, action)| parse_permission_rule(rule, *action).unwrap())
+            .collect();
+        let mut config = PermissionConfig::new(rules);
+        if prompt_allow {
+            config.prompt_policy = PromptPolicy::Allow;
+        }
+        let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+        std::mem::forget(_gateway_rx);
+        fuigo_workspace::permission::spawn_permission_manager(
+            agent_client_protocol::SessionId::new("u50-perm"),
+            fuigo_acp_lib::AcpAgentGatewaySender::new(gateway_tx),
+            fuigo_paths::AbsPathBuf::new(dir.to_path_buf()).unwrap(),
+            fuigo_workspace::permission::ClientType::Generic,
+            Some(config),
+            vec![],
+            vec![],
+            always_approve,
+            None,
+        )
+        .0
+    }
+    /// u50-rm2 item 7: under always-approve the read_file tool reads a file an ask rule covers without a prompt, so an
+    /// `@ask.txt` mention and a pasted image from such a file attach too. A deny rule still keeps them out.
+    #[tokio::test(flavor = "current_thread")]
+    async fn u50_rm2_always_approve_attaches_an_ask_rule_mention_and_image() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join(".env"), "DENIED_SECRET_MARKER").unwrap();
+                std::fs::write(dir.path().join("ask.txt"), "ASK_FILE_MARKER").unwrap();
+                let gate = read_gate_with(dir.path(), true);
+                let blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(
+                    "see @.env @ask.txt",
+                ))];
+                let info = crate::session::info::Info {
+                    id: agent_client_protocol::SessionId::new("test"),
+                    cwd: dir.path().display().to_string(),
+                };
+                let parsed = parse_prompt_with_skills(
+                    &blocks,
+                    dir.path().to_path_buf(),
+                    &info,
+                    super::super::InputAuthority::HumanIntent,
+                    false,
+                    false,
+                    String::new(),
+                    Some((&gate).into()),
+                )
+                .await
+                .unwrap();
+                let assembled = parsed.assemble();
+                assert!(assembled.contains("ASK_FILE_MARKER"), "{assembled}");
+                assert!(!assembled.contains("DENIED_SECRET_MARKER"), "{assembled}");
+                assert_eq!(parsed.read_notices.len(), 1, "{:?}", parsed.read_notices);
+                assert!(parsed.read_notices[0].contains("a Read rule denies it"));
+
+                let image = acp::ImageContent::new("aGVsbG8=", "image/png")
+                    .uri(Some("file:///session/images/1.png".to_owned()))
+                    .meta(Some(
+                        fuigo_shared::placeholder_images::display_number_meta_with_source(
+                            1,
+                            Some(&dir.path().join("ask.txt")),
+                        ),
+                    ));
+                let mut images = vec![image];
+                let notices =
+                    drop_read_restricted_images(&mut images, (&gate).into(), dir.path()).await;
+                assert_eq!(images.len(), 1, "{notices:?}");
+                // Without always-approve the same ask keeps both out (the base behaviour).
+                let asking = read_gate_for(dir.path());
+                let notices =
+                    drop_read_restricted_images(&mut images, (&asking).into(), dir.path()).await;
+                assert!(images.is_empty(), "{notices:?}");
+            })
+            .await;
+    }
+    /// u50-rm2: an `@eN` that names nothing on disk (text such as "accessibility tree with @eN refs") attaches nothing
+    /// and gives no notice, even under a Read rule that asks for everything; real denied and asked files still notify.
+    #[tokio::test(flavor = "current_thread")]
+    async fn u50_rm2_mention_of_a_missing_file_gives_no_notice() {
+        use fuigo_workspace::permission::types::RuleAction;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join(".env"), "DENIED_SECRET_MARKER").unwrap();
+                std::fs::write(dir.path().join("ask.txt"), "ASK_SECRET_MARKER").unwrap();
+                let gate = read_gate_rules(
+                    dir.path(),
+                    false,
+                    false,
+                    &[
+                        ("Read(.env)", RuleAction::Deny),
+                        ("Read(*)", RuleAction::Ask),
+                        ("Read(eN)", RuleAction::Ask),
+                    ],
+                );
+                // The Murage system-prompt text, verbatim, as its own block.
+                let blocks = vec![
+                    acp::ContentBlock::Text(acp::TextContent::new(
+                        "returns its accessibility tree with @eN refs",
+                    )),
+                    // The other @words in Murage prompt text.
+                    acp::ContentBlock::Text(acp::TextContent::new(
+                        "npm install -g @oh-my-pi/pi-coding-agent; npx -y @scope/server; An @name; Use @Name; \
+                         Messaged @target; by @ref; optionally with @version",
+                    )),
+                    acp::ContentBlock::Text(acp::TextContent::new("see @.env @ask.txt")),
+                ];
+                let info = crate::session::info::Info {
+                    id: agent_client_protocol::SessionId::new("test"),
+                    cwd: dir.path().display().to_string(),
+                };
+                let parsed = parse_prompt_with_skills(
+                    &blocks,
+                    dir.path().to_path_buf(),
+                    &info,
+                    super::super::InputAuthority::HumanIntent,
+                    false,
+                    false,
+                    String::new(),
+                    Some((&gate).into()),
+                )
+                .await
+                .unwrap();
+                let notices = parsed.read_notices.join("\n");
+                for word in ["eN", "oh-my-pi", "scope", "name", "Name", "target", "ref", "version"] {
+                    assert!(!notices.contains(&format!("/{word}")), "{word}: {notices}");
+                }
+                assert!(
+                    notices.contains(".env was not attached: a Read rule denies it"),
+                    "{notices}"
+                );
+                assert!(
+                    notices.contains("ask.txt was not attached: a Read rule requires approval"),
+                    "{notices}"
+                );
+                assert_eq!(parsed.read_notices.len(), 2, "{notices}");
+                let assembled = parsed.assemble();
+                assert!(!assembled.contains("DENIED_SECRET_MARKER"), "{assembled}");
+                assert!(!assembled.contains("ASK_SECRET_MARKER"), "{assembled}");
+                // Nothing is attached at all: no block names a path under the cwd.
+                assert!(!assembled.contains(&dir.path().display().to_string()), "{assembled}");
+            })
+            .await;
+    }
+    async fn parse_text(
+        dir: &Path,
+        gate: &fuigo_workspace::permission::PermissionHandle,
+        text: &str,
+    ) -> ParsedPrompt {
+        let blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(text))];
+        let info = crate::session::info::Info {
+            id: agent_client_protocol::SessionId::new("test"),
+            cwd: dir.display().to_string(),
+        };
+        parse_prompt_with_skills(
+            &blocks,
+            dir.to_path_buf(),
+            &info,
+            super::super::InputAuthority::HumanIntent,
+            false,
+            false,
+            String::new(),
+            Some(gate.into()),
+        )
+        .await
+        .unwrap()
+    }
+    /// Review L1: the allow prompt policy approves a rule-ask read without a prompt, so `@ask.txt` attaches as the
+    /// read_file tool would read it; a deny rule still keeps `.env` out.
+    #[tokio::test(flavor = "current_thread")]
+    async fn u50_rm2_prompt_policy_allow_attaches_an_ask_rule_mention() {
+        use fuigo_workspace::permission::types::RuleAction;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join(".env"), "DENIED_SECRET_MARKER").unwrap();
+                std::fs::write(dir.path().join("ask.txt"), "ASK_FILE_MARKER").unwrap();
+                let rules = [
+                    ("Read(.env)", RuleAction::Deny),
+                    ("Read(ask.txt)", RuleAction::Ask),
+                ];
+                let allow = read_gate_rules(dir.path(), false, true, &rules);
+                let parsed = parse_text(dir.path(), &allow, "see @.env @ask.txt").await;
+                let assembled = parsed.assemble();
+                assert!(assembled.contains("ASK_FILE_MARKER"), "{assembled}");
+                assert!(!assembled.contains("DENIED_SECRET_MARKER"), "{assembled}");
+                assert_eq!(parsed.read_notices.len(), 1, "{:?}", parsed.read_notices);
+                // The ask prompt policy keeps the ask binding.
+                let asking = read_gate_rules(dir.path(), false, false, &rules);
+                let parsed = parse_text(dir.path(), &asking, "see @ask.txt").await;
+                assert!(!parsed.assemble().contains("ASK_FILE_MARKER"));
+            })
+            .await;
+    }
+    /// Review A: a PreToolUse hook may ask on the real read_file call, so under always-approve or the allow prompt
+    /// policy a rule-ask mention and image are still kept out (the hook is not run for a mention).
+    #[tokio::test(flavor = "current_thread")]
+    async fn u50_rm2_hook_that_may_ask_keeps_a_waived_ask() {
+        use fuigo_workspace::permission::types::RuleAction;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join(".env"), "ASK_ENV_MARKER").unwrap();
+                let rules = [("Read(.env)", RuleAction::Ask)];
+                for (yolo, allow) in [(true, false), (false, true)] {
+                    let gate = read_gate_rules(dir.path(), yolo, allow, &rules);
+                    let hooked = ReadGate {
+                        handle: &gate,
+                        hook_may_ask: true,
+                    };
+                    let blocks = vec![acp::ContentBlock::Text(acp::TextContent::new("see @.env"))];
+                    let info = crate::session::info::Info {
+                        id: agent_client_protocol::SessionId::new("test"),
+                        cwd: dir.path().display().to_string(),
+                    };
+                    let parsed = parse_prompt_with_skills(
+                        &blocks,
+                        dir.path().to_path_buf(),
+                        &info,
+                        super::super::InputAuthority::HumanIntent,
+                        false,
+                        false,
+                        String::new(),
+                        Some(hooked),
+                    )
+                    .await
+                    .unwrap();
+                    assert!(
+                        !parsed.assemble().contains("ASK_ENV_MARKER"),
+                        "yolo {yolo} allow {allow}"
+                    );
+                    assert_eq!(parsed.read_notices.len(), 1, "{:?}", parsed.read_notices);
+                    let image = acp::ImageContent::new("aGVsbG8=", "image/png").meta(Some(
+                        fuigo_shared::placeholder_images::display_number_meta_with_source(
+                            1,
+                            Some(&dir.path().join(".env")),
+                        ),
+                    ));
+                    let mut images = vec![image];
+                    let _ = drop_read_restricted_images(&mut images, hooked, dir.path()).await;
+                    assert!(images.is_empty(), "yolo {yolo} allow {allow}");
+                    // Without a hook the same ask is waived, as the tool waives it.
+                    let parsed = parse_text(dir.path(), &gate, "see @.env").await;
+                    assert!(
+                        parsed.assemble().contains("ASK_ENV_MARKER"),
+                        "yolo {yolo} allow {allow}"
+                    );
+                }
+            })
+            .await;
+    }
+    /// Review H: the allow prompt policy approves a read through a link that cannot be followed (the tool does), so the
+    /// mention check does not ask; always-approve still asks for it, as the tool does.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn u50_rm2_allow_policy_matches_the_tool_on_an_unresolvable_link() {
+        use fuigo_workspace::permission::types::RuleAction;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dunce::canonicalize(dir.path()).unwrap();
+                std::os::unix::fs::symlink(root.join("loop.txt"), root.join("dangling.txt"))
+                    .unwrap();
+                std::os::unix::fs::symlink(root.join("dangling.txt"), root.join("loop.txt"))
+                    .unwrap();
+                let rules = [("Read(.env)", RuleAction::Deny)];
+                let allow = read_gate_rules(&root, false, true, &rules);
+                let notice =
+                    read_restricted_notice(Some((&allow).into()), Path::new("dangling.txt"), &root)
+                        .await;
+                assert_eq!(notice, None);
+                let yolo = read_gate_rules(&root, true, false, &rules);
+                let notice =
+                    read_restricted_notice(Some((&yolo).into()), Path::new("dangling.txt"), &root)
+                        .await;
+                assert!(notice.is_some_and(|n| n.contains("symlink target could not be resolved")));
+            })
+            .await;
+    }
+    /// Review M1: a restricted mention of a path that does not exist yet attaches nothing and shows no notice, and the
+    /// check still ran for it (the same mention is kept out once the file exists, with its notice).
+    #[tokio::test(flavor = "current_thread")]
+    async fn u50_rm2_restricted_missing_mention_is_checked_not_skipped() {
+        use fuigo_workspace::permission::types::RuleAction;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let gate = read_gate_rules(
+                    dir.path(),
+                    false,
+                    false,
+                    &[("Read(late.txt)", RuleAction::Deny)],
+                );
+                let parsed = parse_text(dir.path(), &gate, "see @late.txt").await;
+                assert!(parsed.read_notices.is_empty(), "{:?}", parsed.read_notices);
+                assert!(
+                    !parsed.assemble().contains("<file_contents"),
+                    "{}",
+                    parsed.assemble()
+                );
+                std::fs::write(dir.path().join("late.txt"), "LATE_MARKER").unwrap();
+                let parsed = parse_text(dir.path(), &gate, "see @late.txt").await;
+                assert!(!parsed.assemble().contains("LATE_MARKER"));
+                assert_eq!(parsed.read_notices.len(), 1, "{:?}", parsed.read_notices);
+            })
+            .await;
+    }
+    /// Review L2: a mention of a dangling (looping) symlink gets its notice through the whole prompt parse.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn u50_rm2_dangling_symlink_mention_gets_a_notice() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dunce::canonicalize(dir.path()).unwrap();
+                let gate = read_gate_for(&root);
+                std::os::unix::fs::symlink(root.join("loop.txt"), root.join("dangling.txt"))
+                    .unwrap();
+                std::os::unix::fs::symlink(root.join("dangling.txt"), root.join("loop.txt"))
+                    .unwrap();
+                let parsed = parse_text(&root, &gate, "see @dangling.txt").await;
+                let notices = parsed.read_notices.join("\n");
+                assert_eq!(parsed.read_notices.len(), 1, "{notices}");
+                assert!(
+                    notices.contains("dangling.txt was not attached"),
+                    "{notices}"
+                );
+                assert!(
+                    notices.contains("symlink target could not be resolved"),
+                    "{notices}"
+                );
+            })
+            .await;
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn u50_perm_at_mention_honours_read_deny_and_ask_rules() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join(".env"), "DENIED_SECRET_MARKER").unwrap();
+                std::fs::write(dir.path().join("ask.txt"), "ASK_SECRET_MARKER").unwrap();
+                std::fs::write(dir.path().join("ok.txt"), "PLAIN_FILE_MARKER").unwrap();
+                let gate = read_gate_for(dir.path());
+                let blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(
+                    "see @.env @ask.txt @ok.txt",
+                ))];
+                let info = crate::session::info::Info {
+                    id: agent_client_protocol::SessionId::new("test"),
+                    cwd: dir.path().display().to_string(),
+                };
+                let parsed = parse_prompt_with_skills(
+                    &blocks,
+                    dir.path().to_path_buf(),
+                    &info,
+                    super::super::InputAuthority::HumanIntent,
+                    false,
+                    false,
+                    String::new(),
+                    Some((&gate).into()),
+                )
+                .await
+                .unwrap();
+                let assembled = parsed.assemble();
+                assert!(
+                    !assembled.contains("DENIED_SECRET_MARKER"),
+                    "deny rule bypassed: {assembled}"
+                );
+                assert!(
+                    !assembled.contains("ASK_SECRET_MARKER"),
+                    "ask rule bypassed: {assembled}"
+                );
+                assert!(
+                    assembled.contains("PLAIN_FILE_MARKER"),
+                    "unrestricted file must inline"
+                );
+                assert!(
+                    parsed.query.contains("@.env"),
+                    "the prompt itself is not refused"
+                );
+                let notices = parsed.read_notices.join("\n");
+                assert!(
+                    notices.contains(".env was not attached: a Read rule denies it"),
+                    "{notices}"
+                );
+                assert!(
+                    notices.contains("ask.txt was not attached: a Read rule requires approval"),
+                    "{notices}"
+                );
+                assert_eq!(parsed.read_notices.len(), 2, "{notices}");
+            })
+            .await;
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn u50_perm_pasted_image_from_read_denied_file_is_dropped() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let gate = read_gate_for(dir.path());
+                let denied = dir.path().join("shot.png");
+                let allowed = dir.path().join("fine.png");
+                let image = |source: &Path| {
+                    acp::ImageContent::new("aGVsbG8=", "image/png")
+                        .uri(Some("file:///session/images/1.png".to_owned()))
+                        .meta(Some(
+                            fuigo_shared::placeholder_images::display_number_meta_with_source(
+                                1,
+                                Some(source),
+                            ),
+                        ))
+                };
+                let mut images = vec![image(&denied), image(&allowed)];
+                let notices =
+                    drop_read_restricted_images(&mut images, (&gate).into(), dir.path()).await;
+                assert_eq!(
+                    images.len(),
+                    1,
+                    "the denied image is dropped, the other kept"
+                );
+                assert_eq!(
+                    fuigo_shared::placeholder_images::image_read_path(&images[0]).as_deref(),
+                    Some(allowed.as_path())
+                );
+                assert_eq!(notices.len(), 1, "{notices:?}");
+                assert!(
+                    notices[0].contains("shot.png was not attached"),
+                    "{notices:?}"
+                );
+            })
+            .await;
+    }
+    /// u50-perm H6 witness: a `[Image #1: <path>]` placeholder recovered from disk keeps the path it was written with, so a
+    /// Read rule on that path (here a symlink to an uncovered file) still drops the image.
+    /// u50-perm L1: an Ask with no rule matched (an unresolvable symlink) says so in the notice.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn u50_perm_notice_wording_when_no_rule_matched() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dunce::canonicalize(dir.path()).unwrap();
+                let gate = read_gate_for(&root);
+                // A link loop: the target can never be resolved.
+                std::os::unix::fs::symlink(root.join("loop.txt"), root.join("dangling.txt"))
+                    .unwrap();
+                std::os::unix::fs::symlink(root.join("dangling.txt"), root.join("loop.txt"))
+                    .unwrap();
+                let notice =
+                    read_restricted_notice(Some((&gate).into()), Path::new("dangling.txt"), &root)
+                        .await
+                        .expect("an unresolvable link is not inlined");
+                assert!(
+                    notice.contains("symlink target could not be resolved"),
+                    "{notice}"
+                );
+            })
+            .await;
+    }
+    /// u50-perm r3 (Astra H): a placeholder recovered through `snap.png -> secret.png` is still dropped after the link is
+    /// retargeted to `fine.png`, because the target recorded at load time is checked too.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn u50_perm_recovered_placeholder_checks_its_load_time_target() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dunce::canonicalize(dir.path()).unwrap();
+                let gate = read_gate_for(&root);
+                let png = image::ImageBuffer::from_pixel(8, 8, image::Rgba([1u8, 2, 3, 255]));
+                png.save(root.join("secret.png")).unwrap();
+                png.save(root.join("fine.png")).unwrap();
+                std::os::unix::fs::symlink(root.join("secret.png"), root.join("snap.png")).unwrap();
+                let query = format!("look [Image #1: {}]", root.join("snap.png").display());
+                let mut images = Vec::new();
+                let recovered =
+                    fuigo_shared::placeholder_images::recover_orphan_placeholders_with_prefixes(
+                        &query,
+                        &mut images,
+                        std::slice::from_ref(&root),
+                    );
+                assert_eq!(recovered, 1, "the placeholder loads");
+                std::fs::remove_file(root.join("snap.png")).unwrap();
+                std::os::unix::fs::symlink(root.join("fine.png"), root.join("snap.png")).unwrap();
+                let notices = drop_read_restricted_images(&mut images, (&gate).into(), &root).await;
+                assert!(
+                    images.is_empty(),
+                    "the secret bytes passed after a retarget"
+                );
+                assert_eq!(notices.len(), 1, "{notices:?}");
+            })
+            .await;
+    }
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn u50_perm_recovered_placeholder_through_a_symlink_keeps_its_path() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dunce::canonicalize(dir.path()).unwrap();
+                let gate = read_gate_for(&root);
+                let png = image::ImageBuffer::from_pixel(8, 8, image::Rgba([1u8, 2, 3, 255]));
+                png.save(root.join("fine.png")).unwrap();
+                std::os::unix::fs::symlink(root.join("fine.png"), root.join("shot.png")).unwrap();
+                let query = format!("look [Image #1: {}]", root.join("shot.png").display());
+                let mut images = Vec::new();
+                let recovered =
+                    fuigo_shared::placeholder_images::recover_orphan_placeholders_with_prefixes(
+                        &query,
+                        &mut images,
+                        std::slice::from_ref(&root),
+                    );
+                assert_eq!(recovered, 1, "the placeholder loads");
+                let notices = drop_read_restricted_images(&mut images, (&gate).into(), &root).await;
+                assert!(
+                    images.is_empty(),
+                    "Read(shot.png) deny bypassed through the symlink target"
+                );
+                assert_eq!(notices.len(), 1, "{notices:?}");
+            })
+            .await;
     }
 }

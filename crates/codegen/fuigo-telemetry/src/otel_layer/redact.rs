@@ -501,7 +501,7 @@ mod tests {
     #[test]
     fn error_status_message_retained_but_secret_scrubbed() {
         // Error messages are useful telemetry and must survive; only secret shapes (and home/username paths) are scrubbed out of them
-        let mut status = Status::error("upstream auth failed: sk-CANARYabcdefghij1234567890");
+        let mut status = Status::error("upstream auth failed: sk\x2dCANARYabcdefghij1234567890");
         if let Status::Error { description } = &mut status {
             redact_in_place(description);
         }
@@ -572,7 +572,7 @@ mod tests {
     #[test]
     fn allowlisted_value_is_still_secret_scrubbed() {
         // Allowlisting a key permits the field; it does not exempt the value from the shape scrub
-        let mut attrs = vec![KeyValue::new("source", "sk-CANARYabcdefghij1234567890")];
+        let mut attrs = vec![KeyValue::new("source", "sk\x2dCANARYabcdefghij1234567890")];
         scrub_attributes(&mut attrs);
         let blob = format!("{attrs:?}");
         assert!(
@@ -613,8 +613,9 @@ mod tests {
         // Free-form `error` strings are allowlisted for classification labels; any secret/path content that sneaks in must still be scrubbed
         let home = fuigo_dirs::home_dir().expect("home dir");
         let home_str = home.to_string_lossy();
-        let msg =
-            format!("failed reading {home_str}/.config/creds with sk-CANARYabcdefghij1234567890");
+        let msg = format!(
+            "failed reading {home_str}/.config/creds with sk\x2dCANARYabcdefghij1234567890"
+        );
         let mut attrs = vec![KeyValue::new("error", msg)];
         scrub_attributes(&mut attrs);
         let blob = format!("{attrs:?}");

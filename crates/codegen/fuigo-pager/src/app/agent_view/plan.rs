@@ -462,12 +462,22 @@ impl AgentView {
         }
         if !is_commenting
             && shortcuts_armed
+            && !self
+                .plan_approval_view
+                .as_ref()
+                .is_some_and(|pav| pav.note_started)
             && key.code == KeyCode::Char('a')
             && key.modifiers.is_empty()
             && self.prompt.text_without_image_chips().trim().is_empty()
             && !self.prompt.file_search_visible()
         {
             return self.approve_plan();
+        }
+        if !is_commenting
+            && matches!(key.code, KeyCode::Char(_))
+            && let Some(ref mut pav) = self.plan_approval_view
+        {
+            pav.note_started = true;
         }
         match self.prompt.route_enter(key) {
             EnterOutcome::NewlineInserted => return InputOutcome::Changed,
@@ -1161,6 +1171,42 @@ mod plan_approval_enter_tests {
         }
         assert!(agent.plan_approval_view.is_some());
         assert_eq!(agent.prompt.text(), "add tests");
+    }
+    /// Once a note has been started, a leading `a` after backspace emptied the box is text, not approve.
+    #[test]
+    fn a_after_typing_and_erasing_still_types_into_notes() {
+        let mut agent = agent_with_revise_prompt();
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+        let _ = agent.handle_plan_feedback_key(&key(KeyCode::Char('b')));
+        let _ = agent.handle_plan_feedback_key(&key(KeyCode::Backspace));
+        assert_eq!(agent.prompt.text(), "");
+        let _ = agent.handle_plan_feedback_key(&key(KeyCode::Char('a')));
+        assert!(
+            agent.plan_approval_view.is_some(),
+            "`a` must not approve once the user started a note"
+        );
+        assert_eq!(agent.prompt.text(), "a");
+    }
+    /// Typing a line comment is not starting a note: after saving it, `a` still approves.
+    #[test]
+    fn a_after_saving_a_line_comment_still_approves() {
+        let mut agent = agent_with_revise_prompt();
+        let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+        if let Some(ref mut pav) = agent.plan_approval_view {
+            pav.commenting_range = Some(0..1);
+            pav.focus = PlanApprovalFocus::Commenting;
+        }
+        let _ = agent.handle_plan_feedback_key(&key(KeyCode::Char('x')));
+        let _ = agent.handle_plan_feedback_key(&key(KeyCode::Enter));
+        assert_eq!(
+            agent.plan_approval_view.as_ref().map(|p| p.comments.len()),
+            Some(1)
+        );
+        let _ = agent.handle_plan_feedback_key(&key(KeyCode::Char('a')));
+        assert!(
+            agent.plan_approval_view.is_none(),
+            "`a` must approve after a saved comment"
+        );
     }
     #[test]
     fn a_with_nonempty_freeform_types_letter() {

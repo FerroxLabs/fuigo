@@ -17,7 +17,7 @@ Audited `d9eb19dd..451ae5a8` at clean HEAD `cc0167a4`. Source inspection only; n
 4. **MEDIUM — PEM state now erases unrelated ordinary JSON text.**  
    [feedback_archive.rs:412](<project>/Fuigo/wt-p113/crates/codegen/fuigo-shell/src/upload/feedback_archive.rs:412) treats any sufficiently long string containing only alphanumerics, whitespace, `+`, `/`, or `=` as body material. For:
    ```json
-   ["-----BEGIN PRIVATE KEY-----\nQUJD\nrequest failed: timeout",
+   ["<PEM BEGIN marker>\nQUJD\nrequest failed: timeout",
     "the token count is 12345678"]
    ```
    the second string becomes `[REDACTED_SECRET]`. The first string’s ordinary diagnostic ends the regex’s body match, but [line 430](<project>/Fuigo/wt-p113/crates/codegen/fuigo-shell/src/upload/feedback_archive.rs:430) still leaves the cross-string state open. Previously the second string survived.  

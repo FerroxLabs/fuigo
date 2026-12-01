@@ -62,6 +62,10 @@ mod peer_auth_tests;
 pub(crate) mod peer_check;
 pub mod protocol;
 pub(crate) mod server;
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures create, corrupt and remove files in test-owned temp dirs or a test FUIGO_HOME; no product session writer runs there"
+)]
 #[cfg(all(test, windows))]
 mod starter_identity_tests;
 #[allow(

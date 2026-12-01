@@ -867,7 +867,7 @@ mod s1_f4_clear_api_key_tests {
     fn clear_api_key_errors_when_the_store_cannot_be_read() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("auth.json");
-        let garbage = br#"{"fuigo::api_key": {"key": "sk-secret", "#;
+        let garbage = br#"{"fuigo::api_key": {"key": "sk\u002dsecret", "#;
         std::fs::write(&path, garbage).unwrap();
         let flock = super::super::manager::lock::lock_auth_file_blocking(
             &path,

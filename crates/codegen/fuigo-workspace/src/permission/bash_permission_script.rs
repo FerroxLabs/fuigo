@@ -185,6 +185,21 @@ impl PermissionScript {
             .collect()
     }
 
+    /// Per [`Self::projections`] word: whether it is a source spelling (an unresolved argument, quotes included) rather
+    /// than a decoded literal.
+    pub(crate) fn projection_spelled(&self) -> Vec<Vec<bool>> {
+        self.commands
+            .iter()
+            .filter(|words| matches!(words.first(), Some(PermissionWord::Literal(_))))
+            .map(|words| {
+                words
+                    .iter()
+                    .map(|word| matches!(word, PermissionWord::UnresolvedArgument(_)))
+                    .collect()
+            })
+            .collect()
+    }
+
     pub fn projections(&self) -> Vec<Vec<String>> {
         self.commands
             .iter()

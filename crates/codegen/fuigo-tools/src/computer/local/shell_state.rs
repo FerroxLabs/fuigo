@@ -1976,6 +1976,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn p86_configured_names_reach_the_scrub_as_literal_patterns() {
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE.blocking_write();
         // Registered names are upper-cased, so the payloads use no letters: unquoted, each would
         // create a file named by its digit in the working directory.
         let hostile = ["P86_$(:>9)", "P86_`:>8`", "P86_) :>7;; *(", "P86_'; :>6; '"];

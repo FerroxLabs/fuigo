@@ -727,6 +727,10 @@ fn atomic_create_new(target: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(windows)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "Windows twin of atomic_create_new: publishes a workflow script under <workspace>/.fuigo/workflows (project tree); not inside a session folder"
+)]
 fn atomic_rename_noreplace_windows(source: &Path, target: &Path) -> io::Result<()> {
     if target.exists() {
         return Err(io::Error::new(

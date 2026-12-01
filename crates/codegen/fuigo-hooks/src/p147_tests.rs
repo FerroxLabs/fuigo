@@ -6,9 +6,12 @@
 
 use crate::discovery::{HookSource, load_from_source_in};
 use crate::env_expand::{hook_child_env, references_first_party_key};
-use crate::test_support::{P70A_TEST_KEY, install_p70a_key_resolver};
+use crate::test_support::P70A_TEST_KEY;
+#[cfg(unix)]
+use crate::test_support::install_p70a_key_resolver;
 use std::path::Path;
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn hook_json(command: &str) -> String {
     serde_json::json!({ "hooks": { "SessionStart": [ { "hooks": [
         { "type": "command", "command": command, "env": { "TOKEN": "${FUIGO_API_KEY}" } }
@@ -16,6 +19,7 @@ fn hook_json(command: &str) -> String {
     .to_string()
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 /// Load `source` as a GLOBAL source and return what one hook's child would get: (parsed command, FUIGO_API_KEY in the
 /// child env, TOKEN in the child env).
 fn child_of(source: &HookSource<'_>, user: &Path) -> (String, Option<String>, String) {
@@ -36,6 +40,7 @@ fn child_of(source: &HookSource<'_>, user: &Path) -> (String, Option<String>, St
     )
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn assert_refused(
     label: &str,
     (command, key, token): (String, Option<String>, String),

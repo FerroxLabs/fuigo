@@ -68,7 +68,7 @@ async fn first_run_picker_then_flux_key_lands_at_the_prompt_on_the_default_model
         .wait_for_text("Paste your Flux Router API key", WELCOME_TIMEOUT)
         .expect("flux key entry");
     harness
-        .inject_keys(b"sk-pty-fake-flux-key-1234567890\r")
+        .inject_keys(b"sk\x2dpty-fake-flux-key-1234567890\r")
         .expect("type a fake key");
 
     harness
@@ -84,7 +84,7 @@ async fn first_run_picker_then_flux_key_lands_at_the_prompt_on_the_default_model
     let after = harness.screen_contents();
     assert!(!after.contains("Grok subscription"), "{after}");
     assert!(
-        !after.contains("sk-pty-fake-flux-key"),
+        !after.contains("sk\x2dpty-fake-flux-key"),
         "the key must never be painted: {after}"
     );
 

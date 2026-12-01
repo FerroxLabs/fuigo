@@ -120,6 +120,8 @@ wait-timeout = { workspace = true }
 # walker's rlimit guard, and the envrc reader.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+# `~name` operands of rm rules resolve through the user database.
+nix = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { workspace = true, features = ["signal", "process"] }

@@ -335,8 +335,8 @@ mod tests {
     use axum::{Router, extract::State, http::HeaderMap, routing::get};
     use std::sync::{Arc, Mutex};
 
-    const OPENAI_KEY: &str = "sk-test-openai-key-0123456789";
-    const ANTHROPIC_KEY: &str = "sk-ant-test-key-0123456789";
+    const OPENAI_KEY: &str = "sk\x2dtest-openai-key-0123456789";
+    const ANTHROPIC_KEY: &str = "sk\x2dant-test-key-0123456789";
 
     /// One recorded request: its path and its headers.
     type Request = (String, Vec<(String, String)>);

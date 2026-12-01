@@ -165,6 +165,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct InjectedOps {
         attach_fails: bool,
         wait_fails: bool,

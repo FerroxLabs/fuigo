@@ -52,7 +52,10 @@ mod jj_status;
 pub use jj_status::jj_status;
 
 mod attach_file;
-pub use attach_file::{FileReference, render_embedded_resource, render_file_reference};
+pub use attach_file::{
+    FileIdentity, FileReference, file_identity, open_before_check, read_same_file,
+    render_embedded_resource, render_file_bytes, render_file_reference,
+};
 
 pub use fuigo_fuzzy_file_search::{
     FuzzyFileMatcher, FuzzyFileMatcherDaemon, FuzzyMatchResult, FuzzyMatcherDaemonResults,

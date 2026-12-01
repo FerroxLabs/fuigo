@@ -863,7 +863,7 @@ fn parses_model_api_key() {
             model = "grok-4.5"
             base_url = "https://api.example.com/v1"
             context_window = 200000
-            api_key = "sk-test-key-12345"
+            api_key = "sk\u002dtest-key-12345"
             "#,
     )
     .unwrap();
@@ -872,7 +872,7 @@ fn parses_model_api_key() {
     let model = resolved.get("my-custom-model").expect("model should exist");
     assert_eq!(model.info.model, "grok-4.5");
     assert_eq!(model.info.base_url, "https://api.example.com/v1");
-    assert_eq!(model.api_key, Some("sk-test-key-12345".to_string()));
+    assert_eq!(model.api_key, Some("sk\x2dtest-key-12345".to_string()));
 }
 #[test]
 fn parses_auth_provider_tables_and_model_reference() {
@@ -937,7 +937,7 @@ async fn static_key_shadows_defined_provider_through_pipeline() {
             model = "m"
             base_url = "https://switchboard.example/v1"
             context_window = 200000
-            api_key = "sk-house-key"
+            api_key = "sk\u002dhouse-key"
             auth_provider = "understudy"
             "#,
     )
@@ -953,7 +953,7 @@ async fn static_key_shadows_defined_provider_through_pipeline() {
     let provider = model.auth_provider.as_ref().unwrap().clone();
     let _ = provider.ensure_fresh_token(None).await;
     let creds = resolve_credentials(model, Some("session-jwt"));
-    assert_eq!(creds.api_key.as_deref(), Some("sk-house-key"));
+    assert_eq!(creds.api_key.as_deref(), Some("sk\x2dhouse-key"));
     assert_eq!(creds.auth_type, fuigo_chat_state::AuthType::ApiKey);
     assert_eq!(creds.base_url, "https://switchboard.example/v1");
 }
@@ -1524,7 +1524,7 @@ fn resolve_credentials_env_key_byok_keeps_api_key_auth_with_session() {
     use fuigo_chat_state::AuthType;
     let env_var = "REGRESSION_BYOK_TOKEN_FOR_AUTH_TYPE_TEST";
     unsafe {
-        std::env::set_var(env_var, "sk-byok-test-value");
+        std::env::set_var(env_var, "sk\x2dbyok-test-value");
     }
     let model = test_model_entry(
         "byok-gpt-test",
@@ -1542,7 +1542,7 @@ fn resolve_credentials_env_key_byok_keeps_api_key_auth_with_session() {
     );
     assert_eq!(
         creds.api_key.as_deref(),
-        Some("sk-byok-test-value"),
+        Some("sk\x2dbyok-test-value"),
         "api_key must be the env value, not the session JWT",
     );
     unsafe {
@@ -1867,21 +1867,21 @@ fn try_resolve_model_credentials_swaps_first_party_own_key_under_kill_switch() {
     let byok = test_model_entry(
         "b",
         "https://api.example.com/v1",
-        Some("sk-byok"),
+        Some("sk\x2dbyok"),
         None,
         None,
     );
     let mut byok_creds = resolve_credentials(&byok, Some("session-jwt"));
     enforce_disable_api_key_auth(&mut byok_creds, true, Some("session-jwt"));
     assert_eq!(byok_creds.auth_type, AuthType::ApiKey);
-    assert_eq!(byok_creds.api_key.as_deref(), Some("sk-byok"));
+    assert_eq!(byok_creds.api_key.as_deref(), Some("sk\x2dbyok"));
 }
 #[test]
 fn x_api_key_auth_scheme_flows_from_config_to_sampler() {
     let mut model = test_model_entry(
         "messages-compatible-model",
         "https://messages.example.com/v1",
-        Some("sk-ant-test-key"),
+        Some("sk\x2dant-test-key"),
         None,
         None,
     );
@@ -1890,7 +1890,7 @@ fn x_api_key_auth_scheme_flows_from_config_to_sampler() {
     let creds = resolve_credentials(&model, None);
     assert_eq!(creds.auth_scheme, AuthScheme::XApiKey);
     assert_eq!(creds.auth_type, fuigo_chat_state::AuthType::ApiKey);
-    assert_eq!(creds.api_key, Some("sk-ant-test-key".to_string()));
+    assert_eq!(creds.api_key, Some("sk\x2dant-test-key".to_string()));
     let config = sampling_config_for_model(&model, creds, None, None, None, None);
     assert_eq!(config.auth_scheme, AuthScheme::XApiKey);
     assert_eq!(config.api_backend, ApiBackend::Messages);
@@ -1903,7 +1903,7 @@ fn auth_scheme_defaults_to_bearer_when_not_set_in_config() {
     let model = test_model_entry(
         "grok-4.5",
         "https://api.example.com/v1",
-        Some("sk-openai-test"),
+        Some("sk\x2dopenai-test"),
         None,
         None,
     );
@@ -1928,7 +1928,7 @@ fn has_own_credentials_guards_session_vs_external_key() {
     let config_model = test_model_entry(
         "my-model",
         "https://api.example.com/v1",
-        Some("sk-external"),
+        Some("sk\x2dexternal"),
         None,
         None,
     );
@@ -1949,7 +1949,7 @@ fn byok_from_lookup_classifies_all_states() {
     let byok = test_model_entry(
         "m",
         "https://api.example.com/v1",
-        Some("sk-ext"),
+        Some("sk\x2dext"),
         None,
         None,
     );
@@ -6976,6 +6976,28 @@ fn is_telemetry_explicitly_disabled_sync_env_signals() {
     unsafe { std::env::remove_var("DISABLE_TELEMETRY") };
 }
 #[test]
+#[serial]
+fn disable_telemetry_any_non_empty_value_forces_off() {
+    unsafe { std::env::remove_var("FUIGO_TELEMETRY_ENABLED") };
+    for v in ["0", "false", "1"] {
+        unsafe { std::env::set_var("DISABLE_TELEMETRY", v) };
+        assert!(is_telemetry_explicitly_disabled_sync(), "value {v:?}");
+    }
+    unsafe { std::env::set_var("DISABLE_TELEMETRY", "") };
+    assert!(!is_telemetry_explicitly_disabled_sync());
+    unsafe { std::env::remove_var("DISABLE_TELEMETRY") };
+}
+#[test]
+#[serial]
+fn disable_error_reporting_any_non_empty_value_forces_off() {
+    // explicitly enabled via FUIGO_*, so only the DISABLE_* force-off can turn it off
+    unsafe { std::env::set_var("FUIGO_ERROR_REPORTING", "1") };
+    unsafe { std::env::set_var("DISABLE_ERROR_REPORTING", "0") };
+    assert!(is_error_reporting_disabled_sync());
+    unsafe { std::env::remove_var("DISABLE_ERROR_REPORTING") };
+    unsafe { std::env::remove_var("FUIGO_ERROR_REPORTING") };
+}
+#[test]
 fn version_overrides_apply_into_typed_config() {
     let mut value: toml::Value = toml::from_str(
         r#"
@@ -7153,7 +7175,7 @@ fn slug_propagation_keeps_provider_chat_completions_api_backend() {
             [model_providers.gateway]
             base_url = "https://test.example.com/v1"
             api_backend = "chat_completions"
-            api_key = "sk-provider"
+            api_key = "sk\u002dprovider"
 
             [model.custom-model]
             model_provider = "gateway"

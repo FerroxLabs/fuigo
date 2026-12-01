@@ -2459,6 +2459,7 @@ async fn fake_stdio_client_with_overrides(overrides: McpClientTimeoutOverrides) 
 
 /// A real ACP client: in-process bridge, so it probes but has no server-side session to fall back
 /// for. The invoker never answers; none of these tests drive a handshake through it.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn fake_acp_client_with_overrides(overrides: McpClientTimeoutOverrides) -> Arc<McpClient> {
     use crate::acp_transport::AcpReverseInvoker;
 
@@ -2616,6 +2617,7 @@ fn the_retry_window_leaves_the_caller_a_proportional_margin() {
 /// An OAuth-capable client, for the budget arithmetic. The manager only has to EXIST for
 /// [`McpClient::handshake_worst_case_secs`] to admit a refresh retry, so it is pointed at a closed
 /// port: construction must not touch the network.
+#[cfg_attr(not(unix), allow(dead_code))]
 async fn fake_http_auth_client_with_startup(url: &str, startup_timeout_sec: u64) -> Arc<McpClient> {
     let overrides = McpClientTimeoutOverrides {
         startup_timeout_sec: Some(startup_timeout_sec),
@@ -2626,10 +2628,12 @@ async fn fake_http_auth_client_with_startup(url: &str, startup_timeout_sec: u64)
 }
 
 /// The OAuth client of [`fake_http_auth_client_with_startup`], sized from a caller deadline.
+#[cfg_attr(not(unix), allow(dead_code))]
 async fn fake_http_auth_client_with_deadline(url: &str, deadline_secs: u64) -> Arc<McpClient> {
     fake_http_auth_client_with_overrides(url, deadline_overrides(deadline_secs)).await
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 async fn fake_http_auth_client_with_overrides(
     url: &str,
     overrides: McpClientTimeoutOverrides,
@@ -6493,11 +6497,13 @@ async fn p151_unfetchable_metadata_is_explained_as_retryable_and_plain_servers_a
 
 /// A complete consent run against an authorization server whose metadata (origin A) names a token endpoint on origin B:
 /// registration and consent happen on A, and the code exchange is refused before anything reaches B.
+#[cfg_attr(not(unix), allow(dead_code))]
 struct SplitOriginRig {
     url: String,
     b_hits: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 async fn spawn_split_origin_rig() -> SplitOriginRig {
     spawn_oauth_rig(true).await
 }
@@ -6505,6 +6511,7 @@ async fn spawn_split_origin_rig() -> SplitOriginRig {
 /// `split`: the token endpoint is on origin B (refused). Otherwise it is A/token, which rejects every code with an
 /// error_description that echoes the whole request body (code, client secret, PKCE verifier), as a hostile or careless
 /// provider might.
+#[cfg_attr(not(unix), allow(dead_code))]
 async fn spawn_oauth_rig(split: bool) -> SplitOriginRig {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let b_hits = Arc::new(AtomicUsize::new(0));

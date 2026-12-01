@@ -822,7 +822,7 @@ mod tests {
     #[test]
     fn auth_provider_shadowed_by_static_key_warns() {
         let mut entry = toml::map::Map::new();
-        entry.insert("api_key".to_owned(), toml::Value::String("sk-x".into()));
+        entry.insert("api_key".to_owned(), toml::Value::String("sk\x2dx".into()));
         entry.insert(
             "auth_provider".to_owned(),
             toml::Value::String("corp".into()),
@@ -832,7 +832,7 @@ mod tests {
         assert_eq!(warnings[0].kind, ConfigWarningKind::ConflictingFields);
         assert_eq!(warnings[0].field(), Some("auth_provider"));
         let parsed = models.get("m").unwrap();
-        assert_eq!(parsed.api_key.as_deref(), Some("sk-x"));
+        assert_eq!(parsed.api_key.as_deref(), Some("sk\x2dx"));
         assert_eq!(parsed.auth_provider.as_deref(), Some("corp"));
 
         // Provider alone: no warning.

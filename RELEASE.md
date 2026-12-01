@@ -304,6 +304,10 @@ fails on an unsplit vendor-shaped token in tracked source (`sk_live_`, `rk_live_
 `github_pat_`, `xoxb-`, `AKIA`, `AIza`, `glpat-`, `npm_`, `sk-ant-`, ...). Fake fixtures must be split, for
 example `concat!("sk_", "live_...")`, so push protection never sees a token. Lines that predate the guard are
 listed by hash in `scripts/release/token-leak-baseline.txt`; editing one puts it back under the guard.
+Token-shaped fuzz inputs are stored ROT13 (`*.rot13`) and decoded at run time. On the publish GO, push the squash
+with `scripts/release/check-push-protection.sh <squash> <remote-url> refs/heads/main`: it reruns the leak guard,
+pushes, and on a push-protection rejection lists each flagged type and path:line. Never bypass or allowlist: fix the
+tree and rebuild the squash.
 
 ---
 

@@ -18,6 +18,7 @@ mod peer_denials_mutant_tests;
 pub mod peer_guard;
 pub(crate) mod plain_text_gate;
 mod policy;
+pub use policy::tilde_home_bounded;
 #[cfg(test)]
 mod policy_bash_recovery_tests;
 mod prompter;

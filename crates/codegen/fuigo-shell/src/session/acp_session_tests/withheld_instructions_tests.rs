@@ -8,7 +8,10 @@ use futures::FutureExt as _;
 
 use super::super::support::{create_test_actor, user_item};
 use super::*;
-use crate::agent::folder_trust::{TrustRequestInFlight, VERDICT_READS, record_for_test};
+// Bound "did not wait" by the wait itself, not a fixed 1 s: a loaded box adds over a second to any turn.
+use crate::agent::folder_trust::{
+    TRUST_REPLY_WAIT, TrustRequestInFlight, VERDICT_READS, record_for_test,
+};
 use fuigo_workspace::trust::workspace_key;
 
 const CANARY: &str = "MARMALADE-38-UNIT";
@@ -446,7 +449,7 @@ fn a_trusted_session_reads_no_verdict_and_never_waits_at_start() {
             "no verdict read at start"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            started.elapsed() < TRUST_REPLY_WAIT,
             "a trusted session never waits"
         );
         assert_eq!(live.running().await.as_deref(), Some("p1"));
@@ -636,10 +639,7 @@ fn no_reply_waits_once_on_the_first_turn_only() {
         live.stop_turn().await;
         live.queue("p2").await;
         let second = elapsed_first_kick(&live).await;
-        assert!(
-            second < Duration::from_secs(1),
-            "turn 2 never waits: {second:?}"
-        );
+        assert!(second < TRUST_REPLY_WAIT, "turn 2 never waits: {second:?}");
         live.stop_turn().await;
     });
 }
@@ -680,7 +680,7 @@ fn a_reject_ends_the_wait_early_and_stays_gated() {
         });
         live.queue("p1").await;
         let waited = elapsed_first_kick(&live).await;
-        assert!(waited < Duration::from_secs(1), "{waited:?}");
+        assert!(waited < TRUST_REPLY_WAIT, "{waited:?}");
         assert_eq!(copies(&live.conversation().await), 0);
         live.stop_turn().await;
     });
@@ -694,7 +694,7 @@ fn the_wait_is_per_workspace() {
         let live = live_actor(planted(), true, None).await;
         live.grant(false);
         live.queue("p1").await;
-        assert!(elapsed_first_kick(&live).await < Duration::from_secs(1));
+        assert!(elapsed_first_kick(&live).await < TRUST_REPLY_WAIT);
         live.stop_turn().await;
     });
 }

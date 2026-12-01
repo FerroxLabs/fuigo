@@ -1845,6 +1845,7 @@ mod test_rg {
         PROGRAM.with(|program| program.borrow().clone())
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) fn set(program: Option<PathBuf>) {
         PROGRAM.with(|slot| *slot.borrow_mut() = program);
     }
@@ -3185,6 +3186,7 @@ mod tests {
     }
 
     /// Everything the fuigo-build grep prints for `FAKE` in all three output modes.
+    #[cfg_attr(not(unix), allow(dead_code))]
     async fn grep_all_modes(
         cwd: std::path::PathBuf,
         path: Option<String>,

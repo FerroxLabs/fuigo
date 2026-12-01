@@ -8,7 +8,7 @@ sibling `p92-astra-r1-brief.md`; findings R3/R4 in
 
 Round 1 findings and what the gate did (verify each fix, and look for what the fix broke):
 1. MEDIUM credential regressions vs the old filter (JSON `"password": "..."`, `password: hunter2`, `Bearer 123456789012`,
-   `sk-123456789012345678`, a >50-char JWT with a short segment): new `SHAPED` rule in `contains_credentials` with
+   `<18-digit sk key>`, a >50-char JWT with a short segment): new `SHAPED` rule in `contains_credentials` with
    value predicates; `sk-` added to `EXTRA`. Bare `secret`/`token` keep the shared 8-char floor; `...` placeholders pass.
 2. MEDIUM private-key header with an invisible character left the body readable: block tracking now uses every
    reading (`Readings::any_folded`).

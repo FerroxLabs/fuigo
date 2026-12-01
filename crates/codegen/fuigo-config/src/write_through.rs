@@ -1057,6 +1057,7 @@ pub mod fault {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
     /// Until its commit (which runs under the writer's lock), a staged temp is

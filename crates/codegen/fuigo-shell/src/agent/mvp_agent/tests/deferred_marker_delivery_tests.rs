@@ -199,3 +199,53 @@ fn a_marker_that_lands_after_the_replay_is_delivered_live_once() {
 fn test_session_writer(dir: &std::path::Path) -> fuigo_session_writer::SessionWriter {
     fuigo_session_writer::SessionWriter::try_claim(uuid::Uuid::now_v7().to_string(), dir).expect("claim")
 }
+
+/// One invalid UTF-8 byte in `updates.jsonl` must not empty the replay: the reader reports the whole file as read.
+#[test]
+#[allow(clippy::disallowed_methods, reason = "test code: fixture file in a test-owned temp dir")]
+fn one_invalid_utf8_byte_does_not_empty_the_replay() {
+    run_local_for_bridge_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let updates = dir.path().join("updates.jsonl");
+        let line = |n: u32| {
+            format!(r#"{{"method":"_fuigo/session/update","params":{{"sessionId":"{SID}","update":{{"replay_witness":{n}}}}}}}"#)
+        };
+        let mut bytes = format!("{}\n", line(1)).into_bytes();
+        bytes.extend_from_slice(b"{\"timestamp\":2,\"bad\":\"\xff\"}\n");
+        bytes.extend_from_slice(format!("{}\n", line(3)).as_bytes());
+        std::fs::write(&updates, &bytes).expect("updates");
+        let (agent, gw_rx) = build_agent_with_gateway_rx();
+        let replayed = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&replayed);
+        tokio::task::spawn_local(async move {
+            let mut gw_rx = gw_rx;
+            while let Some(message) = gw_rx.recv().await {
+                if let fuigo_acp_lib::AcpClientMessage::ExtNotification(args) = message {
+                    if let Ok(params) = serde_json::from_str::<Value>(args.request.params.get())
+                        && let Some(n) = params["update"]["replay_witness"].as_u64()
+                    {
+                        sink.borrow_mut().push(n);
+                    }
+                    let _ = args.response_tx.send(Ok(()));
+                }
+            }
+        });
+        let cwd = fuigo_paths::AbsPathBuf::new(dir.path().to_path_buf()).expect("abs cwd");
+        let (_tokens, end_offset, _unfinished) = agent
+            .replay_session_updates(
+                &acp::SessionId::new(SID),
+                &cwd,
+                &Some(updates),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("replay");
+        assert_eq!(end_offset, bytes.len() as u64);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(*replayed.borrow(), vec![1, 3], "the valid lines around the bad byte are replayed");
+    });
+}

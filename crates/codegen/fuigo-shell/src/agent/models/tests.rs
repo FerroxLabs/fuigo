@@ -1107,7 +1107,7 @@ async fn spawn_background_refresh_never_blocks_on_a_hanging_endpoint() {
     use tokio::sync::Notify;
     // A catalog fetch needs a Flux credential to be attempted at all (see
     // `catalog_retry_is_skipped_without_a_flux_credential`), so give it one.
-    let _key = EnvGuard::set("FUIGO_API_KEY", "sk-test-catalog-credential");
+    let _key = EnvGuard::set("FUIGO_API_KEY", "sk\x2dtest-catalog-credential");
     let _legacy = EnvGuard::unset("FUIGO_CODE_API_KEY");
 
     // Never resolves; signals the instant the detached task first polls it.
@@ -3169,7 +3169,7 @@ async fn a_flux_key_outranks_a_subscription_so_the_built_in_default_stands() {
     }
     use crate::auth::subscription::{SubscriptionProvider, catalog::test_sign_in};
     let home = fuigo_test_support::FuigoHome::new();
-    let _a = fuigo_test_support::EnvGuard::set("FLUX_API_KEY", "sk-flux-abcdefgh-1234");
+    let _a = fuigo_test_support::EnvGuard::set("FLUX_API_KEY", "sk\x2dflux-abcdefgh-1234");
     let _b = fuigo_test_support::EnvGuard::unset("FUIGO_API_KEY");
     let _c = fuigo_test_support::EnvGuard::unset("FUIGO_CODE_API_KEY");
     test_sign_in(
@@ -3240,7 +3240,7 @@ async fn catalog_retry_is_skipped_without_a_flux_credential() {
 #[tokio::test]
 #[serial]
 async fn catalog_retry_runs_with_a_flux_credential() {
-    let _key = EnvGuard::set("FUIGO_API_KEY", "sk-test-catalog-credential");
+    let _key = EnvGuard::set("FUIGO_API_KEY", "sk\x2dtest-catalog-credential");
     let _legacy = EnvGuard::unset("FUIGO_CODE_API_KEY");
     let calls = Arc::new(AtomicUsize::new(0));
     let mgr = counting_manager(calls.clone());

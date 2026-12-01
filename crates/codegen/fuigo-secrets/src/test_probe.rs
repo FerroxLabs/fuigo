@@ -6,7 +6,7 @@
 //! every secret (and `P120_BENIGN=kept`) and returns `true`; the child (`false`) runs the body, then checks what its
 //! own child wrote with [`assert_clean`].
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Fuigo's own secret variables (the registry's built-in list).
 pub const SECRETS: &[&str] = &[
@@ -76,7 +76,7 @@ pub fn scratch_dir(label: &str) -> PathBuf {
 
 /// A shell script that dumps its environment to `out`, as `path`, executable.
 #[cfg(unix)]
-pub fn write_env_dump_script(path: &Path, out: &Path) {
+pub fn write_env_dump_script(path: &std::path::Path, out: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::write(path, format!("#!/bin/sh\nenv > '{}'\n", out.display())).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();

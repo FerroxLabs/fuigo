@@ -45,6 +45,7 @@ fn append_line_with(path: &Path, lock: &Path, line: &str) -> Result<(), EditErro
 }
 
 /// Set `path`'s mtime `ago` in the past.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn age(path: &Path, ago: Duration) {
     let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
     f.set_modified(std::time::SystemTime::now() - ago).unwrap();

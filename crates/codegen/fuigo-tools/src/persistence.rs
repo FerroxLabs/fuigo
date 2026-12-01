@@ -515,6 +515,10 @@ impl ResourcesPersistence {
     }
 
     #[cfg(windows)]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "Windows twin of replace_state_path: removes a directory squatting on resources_state.json (workspace daemon tree or headless state folder) before the MoveFileExW replace. Rests on ctx.state_path never naming a session folder, per code comment, not verified; not inside a session folder"
+    )]
     async fn publish_durable(path: &Path, tmp_path: &Path) -> io::Result<()> {
         use windows::Win32::Storage::FileSystem::MoveFileExW;
         use windows::core::PCWSTR;

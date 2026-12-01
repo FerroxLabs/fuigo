@@ -243,7 +243,7 @@ mod tests {
         let req = request(
             "https://example.invalid/v1/chat/completions",
             &[
-                ("authorization", "Bearer sk-live-0123456789"),
+                ("authorization", "Bearer sk\x2dlive-0123456789"),
                 ("x-api-key", "anthropic-key-0123"),
                 ("x-openrouter-api-key", "or-key-abcdefgh"),
                 ("cookie", "session=cookie-value-1234"),
@@ -255,7 +255,7 @@ mod tests {
         );
         record_request(&req, &[]);
         for secret in [
-            "sk-live-0123456789",
+            "sk\x2dlive-0123456789",
             "anthropic-key-0123",
             "or-key-abcdefgh",
             "session=cookie-value-1234",

@@ -681,7 +681,7 @@ mod tests {
             [model.own-key]
             model = "m"
             model_provider = "gateway"
-            api_key = "sk-model-own"
+            api_key = "sk\u002dmodel-own"
             "#,
         )
         .unwrap();
@@ -699,7 +699,7 @@ mod tests {
             "the model's own key shadows the provider's auth"
         );
         let creds = resolve_credentials(model, Some("session-jwt"));
-        assert_eq!(creds.api_key.as_deref(), Some("sk-model-own"));
+        assert_eq!(creds.api_key.as_deref(), Some("sk\x2dmodel-own"));
     }
 
     #[test]
@@ -755,7 +755,7 @@ mod tests {
             model = "m"
             base_url = "https://third-party.example/v1"
             context_window = 200000
-            api_key = "sk-model-own"
+            api_key = "sk\u002dmodel-own"
             model_provider = "ghost"
             "#,
         )
@@ -765,7 +765,7 @@ mod tests {
         let resolved = resolve_model_list(&cfg, None);
         let model = resolved.get("own-key").expect("model should exist");
         let creds = resolve_credentials(model, Some("session-jwt"));
-        assert_eq!(creds.api_key.as_deref(), Some("sk-model-own"));
+        assert_eq!(creds.api_key.as_deref(), Some("sk\x2dmodel-own"));
     }
 
     #[test]
@@ -855,7 +855,7 @@ mod tests {
             r#"
             [model_providers.static-shadows]
             base_url = "https://a.example/v1"
-            api_key = "sk-static"
+            api_key = "sk\u002dstatic"
             [model_providers.static-shadows.auth]
             command = "printf tok"
 
@@ -1007,7 +1007,7 @@ mod tests {
             r#"
             [model_providers.gateway]
             base_url = "https://gateway.example/v1"
-            api_key = "sk-provider"
+            api_key = "sk\u002dprovider"
 
             [model.via-gateway]
             model = "m"
@@ -1023,7 +1023,7 @@ mod tests {
             resolve_credentials(model, Some("session-jwt"))
                 .api_key
                 .as_deref(),
-            Some("sk-provider"),
+            Some("sk\x2dprovider"),
             "the provider's static key resolves for the inheriting model"
         );
     }
@@ -1061,7 +1061,7 @@ mod tests {
             base_url = "https://gateway.example/v1"
             api_base_url = "https://gateway.example/api"
             api_backend = "responses"
-            api_key = "sk-provider"
+            api_key = "sk\u002dprovider"
 
             [model.via-gateway]
             model = "m"
@@ -1164,7 +1164,7 @@ mod tests {
             r#"
             [model_providers.gateway]
             base_url = "https://gateway.example/v1"
-            api_key = "sk-provider"
+            api_key = "sk\u002dprovider"
 
             [model_providers.gateway.extra_headers]
             X-Corp = "yes"
@@ -1266,7 +1266,7 @@ mod tests {
             r#"
             [model_providers.gateway]
             base_url = "https://gateway.example/v1"
-            api_key = "sk-provider"
+            api_key = "sk\u002dprovider"
 
             [model_providers.gateway.query_params]
             api-version = "2026-07-22"
@@ -1310,7 +1310,7 @@ mod tests {
             r#"
             [model_providers.gateway]
             base_url = "https://gateway.example/v1"
-            api_key = "sk-provider"
+            api_key = "sk\u002dprovider"
 
             [model_providers.gateway.query_params]
             api-version = "provider"

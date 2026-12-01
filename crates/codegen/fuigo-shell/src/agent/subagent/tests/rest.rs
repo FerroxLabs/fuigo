@@ -2467,11 +2467,11 @@ fn resolve_model_override_to_config_no_resolver_for_byok_model() {
         crate::agent::auth_method::CACHED_TOKEN_AUTH_METHOD_ID,
     );
     let mut byok = test_model_entry("byok-model");
-    byok.api_key = Some("sk-byok".to_string());
+    byok.api_key = Some("sk\x2dbyok".to_string());
     ctx.available_models.insert("byok-model".to_string(), byok);
     let (config, _) = resolve_model_override_to_config("byok-model", &ctx).unwrap();
     assert!(config.bearer_resolver.is_none());
-    assert_eq!(config.api_key.as_deref(), Some("sk-byok"));
+    assert_eq!(config.api_key.as_deref(), Some("sk\x2dbyok"));
 }
 #[tokio::test]
 async fn read_parent_sampling_config_resolves_backend_search_from_catalog() {

@@ -135,6 +135,7 @@ pub const DEFAULT_OUTPUT_BYTE_LIMIT: usize = 30_000;
 /// On Unix uses the `fuigo_config` cascade (`$FUIGO_SHELL` > `$SHELL` > `which` > common dirs > `/bin/bash`), cached process-wide.
 /// On non-Unix returns `"/bin/bash"`.
 /// Every caller in this crate is gated behind `#[cfg(unix)]`, so the non-Unix value should not be observed in practice.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn default_shell_path() -> &'static str {
     #[cfg(unix)]
     {

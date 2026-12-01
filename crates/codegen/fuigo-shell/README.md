@@ -1844,7 +1844,7 @@ api_key = "my-api-key"
 # Override temperature and add a custom API key
 [model.grok-4.20-0309-reasoning]
 temperature = 0.5
-api_key = "sk-custom"
+api_key = "YOUR_API_KEY"
 ```
 
 **How it works:** When you override a built-in model, Fuigo starts with the default configuration (including the correct `base_url` from your `[endpoints]` setting), then applies only the fields you specify. Unspecified fields inherit from the default.
@@ -2047,7 +2047,7 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/allowed/direc
 [mcp_servers.github]
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-github"]
-env = { GITHUB_PERSONAL_ACCESS_TOKEN = "ghp_xxxxxxxxxxxx" }
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "<your-github-token>" }
 ```
 
 **Postgres database:**

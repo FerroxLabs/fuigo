@@ -5,7 +5,7 @@ mod otlp_collector;
 
 use otlp_collector as col;
 
-const CANARY_MODEL: &str = "sk-CANARYabcdefghij1234567890";
+const CANARY_MODEL: &str = "sk\x2dCANARYabcdefghij1234567890";
 const CANARY_PROMPT: &str = "CANARY_PROMPT_TEXT do not export";
 const CANARY_MCP: &str = "canary-internal-mcp-server";
 

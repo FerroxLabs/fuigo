@@ -1197,6 +1197,7 @@ mod tests {
     }
 
     /// What the OpenCode `grep` tool prints for `FAKE`.
+    #[cfg_attr(not(unix), allow(dead_code))]
     async fn oc_grep_text(
         cwd: std::path::PathBuf,
         path: Option<String>,

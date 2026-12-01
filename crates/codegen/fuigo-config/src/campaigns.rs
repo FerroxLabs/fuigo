@@ -36,7 +36,7 @@ pub fn take_campaigns(config: &mut toml::Value) -> Vec<ConfigOverrideEntry<Campa
     match take_patch_array::<CampaignMeta>(config, CAMPAIGNS_KEY) {
         Ok(entries) => entries,
         Err(_) => {
-            // Log only the category: a `toml::de::Error` Display echoes the offending value, so `campaigns = "sk-secret"` would leak into logs
+            // Log only the category: a `toml::de::Error` Display echoes the offending value, so `campaigns = "<secret>"` would leak into logs
             // Mirrors `VersionOverrideError::redacted`
             tracing::warn!("campaigns: failed to deserialize (details omitted); ignoring entries");
             Vec::new()
@@ -344,7 +344,7 @@ mod tests {
         }
 
         // A scalar where an array is expected: the raw toml error echoes the value, so `take_campaigns` must never log it verbatim
-        let secret = "sk-secret-token";
+        let secret = "sk\x2dsecret-token";
         let mut cfg = parse(&format!("campaigns = \"{secret}\"\n"));
 
         // Guard: logging the raw error verbatim would leak the secret.

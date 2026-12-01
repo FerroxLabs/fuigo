@@ -860,12 +860,14 @@ async fn no_leader_flag_keeps_the_agent_standalone_when_config_enables_leader() 
 /// Runs on every exit path, including unwinding.
 struct LeaderReaper {
     fuigo_home: std::path::PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
     follower_pid: Option<u32>,
 }
 
 impl LeaderReaper {
     /// Live processes that belong to this sandbox.
     fn strays(&self) -> Vec<u32> {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut pids: Vec<u32> = std::fs::read_to_string(self.fuigo_home.join("leader.lock"))
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -3364,6 +3366,7 @@ done
 
 /// A loopback HTTP listener that records the head of every request it receives and answers each with a 404. Dropping
 /// it stops and joins its thread (Astra f4 #2).
+#[cfg_attr(not(unix), allow(dead_code))]
 struct RecordingHttpListener {
     url: String,
     heads: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -3383,6 +3386,7 @@ impl Drop for RecordingHttpListener {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn recording_http_listener() -> RecordingHttpListener {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -3424,6 +3428,7 @@ fn recording_http_listener() -> RecordingHttpListener {
 }
 
 /// Poll `read` until it returns `Some` or `timeout` (scaled) passes.
+#[cfg_attr(not(unix), allow(dead_code))]
 async fn poll_for<T>(timeout: Duration, mut read: impl FnMut() -> Option<T>) -> Option<T> {
     let deadline = std::time::Instant::now() + scaled(timeout);
     loop {

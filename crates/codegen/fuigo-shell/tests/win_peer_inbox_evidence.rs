@@ -29,6 +29,11 @@
 //! `Start-Process -Credential -LoadUserProfile`. The account running the test needs rights to create tasks (an
 //! administrator) and the password is passed to `schtasks` on its command line (a test machine only).
 #![cfg(all(windows, debug_assertions))]
+#![allow(
+    clippy::print_stdout,
+    clippy::disallowed_methods,
+    reason = "manual Windows evidence run (#[ignore] or interactive): prints the evidence lines and builds a temp fixture dir outside any session folder"
+)]
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -243,10 +248,10 @@ fn run_as_user2(pipe: &str) -> Result<i32, String> {
     schtasks(&["/Run", "/TN", &tag])?;
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while std::time::Instant::now() < deadline {
-        if let Ok(t) = std::fs::read_to_string(&result) {
-            if let Ok(code) = t.trim().parse::<i32>() {
-                return Ok(code);
-            }
+        if let Ok(t) = std::fs::read_to_string(&result)
+            && let Ok(code) = t.trim().parse::<i32>()
+        {
+            return Ok(code);
         }
         if let Some(last) = task_last_result(&tag) {
             // The task ended. Give the result file a moment, then report the task's own code (e.g. 0xC0000142).

@@ -2568,6 +2568,7 @@ mod tests {
             other => panic!("plain link must read, got {other:?}"),
         }
     }
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn p166_assert_not_regular(output: ReadFileOutput, what: &str) {
         match output {
             ReadFileOutput::FileReadError(msg) => {

@@ -6,6 +6,7 @@
 //! history file was not replaced, and that the next request carries the whole history.
 //!
 //! One `#[test]` per binary (the harness env is process-global).
+#![cfg(unix)]
 #[allow(dead_code)]
 mod acp_harness;
 

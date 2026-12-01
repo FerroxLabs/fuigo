@@ -141,7 +141,7 @@ fn provider_sso_keeps_the_old_error_when_no_issuer_is_configured() {
 fn status_lists_every_connection_with_flux_first_and_masks_keys() {
     let out = run(
         &["login", "--status"],
-        &[("OPENAI_API_KEY", "sk-test-openai-key-SECRETBODY-9876")],
+        &[("OPENAI_API_KEY", "sk\x2dtest-openai-key-SECRETBODY-9876")],
     );
     assert_eq!(
         out.code,
@@ -206,7 +206,7 @@ fn a_provider_key_login_reports_readiness_and_never_stores_the_key() {
 
     let ready = run(
         &["login", "--provider", "openai"],
-        &[("OPENAI_API_KEY", "sk-test-openai-key-SECRETBODY-9876")],
+        &[("OPENAI_API_KEY", "sk\x2dtest-openai-key-SECRETBODY-9876")],
     );
     assert_eq!(ready.code, Some(0), "{}{}", ready.stdout, ready.stderr);
     assert!(

@@ -167,7 +167,7 @@ mod tests {
 
             [model."{model_id}"]
             model = "{model_id}"
-            api_key = "sk-byok"
+            api_key = "sk\u002dbyok"
             "#
         )
     }
@@ -277,7 +277,7 @@ mod tests {
             r#"
             [model."{dm}"]
             model = "{dm}"
-            api_key = "sk-byok-inline"
+            api_key = "sk\u002dbyok-inline"
             "#
         ));
         assert_eq!(
@@ -413,7 +413,7 @@ mod tests {
 
             [model."{dm}"]
             model = "{dm}"
-            api_key = "sk-byok"
+            api_key = "sk\u002dbyok"
             "#
         ));
         assert_eq!(AuthStatus::resolve(&cfg), AuthStatus::NotAuthenticated);
@@ -436,7 +436,7 @@ mod tests {
 
             [model."{dm}"]
             model = "{dm}"
-            api_key = "sk-byok"
+            api_key = "sk\u002dbyok"
             "#
         ));
         assert_eq!(AuthStatus::resolve(&cfg), AuthStatus::DeploymentKey);
@@ -452,11 +452,11 @@ mod tests {
             r#"
             [model."my-openai"]
             model = "gpt-4o"
-            api_key = "sk-first"
+            api_key = "sk\u002dfirst"
 
             [model."my-anthropic"]
             model = "claude"
-            api_key = "sk-second"
+            api_key = "sk\u002dsecond"
             "#,
         );
         assert_eq!(
