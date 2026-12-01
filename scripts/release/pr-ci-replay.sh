@@ -54,6 +54,10 @@ negative() { # dispatch lint negative control: must fail, and name all four disa
   done
   return "$rc"
 }
+at_rest() { # dispatch-policy.yml "Prove the at-rest path inventory": negative controls, inventory, schema-word list
+  python3 scripts/ci/at-rest-roots.py --selftest && python3 scripts/ci/at-rest-roots.py \
+    && python3 scripts/ci/at-rest-schema-words.py --check
+}
 deny() {
   command -v cargo-deny > /dev/null || { echo 'cargo-deny not installed'; return 1; }
   run cargo deny check advisories bans sources
@@ -67,6 +71,7 @@ step dispatch-positive run cargo clippy --locked -p fuigo-extra-ca --example dis
 step dispatch-negative negative
 step session-writer-crates scripts/ci/session-writer-crates.sh
 step session-writer-controls run scripts/ci/session-writer-controls.sh "$RECEIPTS/controls"
+step at-rest at_rest
 step shipping run cargo clippy --locked --workspace --lib --bins --no-deps -- -D clippy::disallowed_methods
 step compatibility run cargo test --locked -p fuigo-extra-ca -p ptyctl-cli -- --test-threads=1
 step crossterm run cargo test --locked -p crossterm --lib -- --test-threads=1
