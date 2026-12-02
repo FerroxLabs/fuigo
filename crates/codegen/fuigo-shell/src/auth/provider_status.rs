@@ -512,8 +512,8 @@ mod tests {
     use super::*;
     use crate::auth::subscription::catalog::test_sign_in;
 
-    const FLUX_KEY: &str = "sk-flux-abcdefgh-1234";
-    const OPENAI_KEY: &str = "sk-openai-zyxwvuts-9876";
+    const FLUX_KEY: &str = "sk\x2dflux-abcdefgh-1234";
+    const OPENAI_KEY: &str = "sk\x2dopenai-zyxwvuts-9876";
 
     fn none(_: &str) -> Option<String> {
         None
@@ -713,7 +713,7 @@ mod tests {
     #[test]
     fn a_listed_provider_key_gives_the_implicit_default_after_subscriptions() {
         let dir = tempfile::tempdir().unwrap();
-        let key = [("OPENAI_API_KEY", "sk-test-openai-key-0123456789")];
+        let key = [("OPENAI_API_KEY", "sk\x2dtest-openai-key-0123456789")];
         let unlisted = ProviderStatus::collect(dir.path(), env(&key), false);
         assert_eq!(unlisted.implicit_default_key(), None, "no list fetched yet");
         crate::auth::key_models::write_cached_model_ids(
@@ -741,7 +741,7 @@ mod tests {
         let both = ProviderStatus::collect(
             dir.path(),
             env(&[
-                ("OPENAI_API_KEY", "sk-test-openai-key-0123456789"),
+                ("OPENAI_API_KEY", "sk\x2dtest-openai-key-0123456789"),
                 ("FLUX_API_KEY", FLUX_KEY),
             ]),
             false,

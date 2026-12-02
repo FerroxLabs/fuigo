@@ -4,14 +4,15 @@
 Fake fixtures must be split so secret scanners and push protection never see a token:
     concat!("sk_", "live_...")   "sk_" + "live_..."   printf '%s%s' sk_ live_...
 A bare prefix (a regex, a redaction list, a comment) is not a token and is not flagged.
+Short fakes (a hyphenated sk key, ghp plus four characters, a PEM private-key BEGIN marker) are flagged too. In Rust write "sk\\x2dtest"
+(or "sk\\u002dtest" inside a raw TOML/JSON string), split a PEM marker the same way, and use a placeholder in docs.
 
     check-token-leaks.py              scan the tracked files of the working tree (git ls-files)
     check-token-leaks.py <tree-ish>   scan that tree (public-squash.sh passes the release tree)
     check-token-leaks.py --files F..  scan the listed files (self-test)
 
 Exit 0 clean, 1 found, 2 tool error. The matched text is never printed: only path:line.
-Skipped: a line containing "leak-guard: allow", AWS's documented example key id, vendored third_party/,
-historical docs/strike/audits/, and the lines in token-leak-baseline.txt (sha256 of the line text, written
+Skipped: a line containing "leak-guard: allow", AWS documented example key id, vendored third_party/, and the lines in token-leak-baseline.txt (sha256 of the line text, written
 when this guard was introduced for fixtures that predate it; editing such a line puts it back under the guard,
 so split it then). Use `--print-baseline` to regenerate the baseline from the current tree.
 """
@@ -22,17 +23,25 @@ PATTERNS = [
     r"shp(?:at|ss|ca|pa)_[0-9a-fA-F]{24,}",
     r"gh[pousr]_[0-9A-Za-z]{30,}",
     r"github_pat_[0-9A-Za-z_]{40,}",
-    r"xox[abeoprs]-[0-9A-Za-z-]{20,}",
+    r"xox[abeoprs]-[0-9A-Za-z-]{10,}",
+    r"ya29\.[0-9A-Za-z_-]{20,}",
+    r"gsk_[0-9A-Za-z]{20,}",
     r"(?:AKIA|ASIA)[0-9A-Z]{16}",
     r"AIza[0-9A-Za-z_-]{35}",
     r"glpat-[0-9A-Za-z_-]{20,}",
     r"npm_[0-9A-Za-z]{36}",
     r"sk-ant-[0-9A-Za-z_-]{30,}",
     r"sk-(?:proj-)?[0-9A-Za-z_]{40,}",
+    # loose shapes: a short fake is still a vendor shape to a scanner. A bare prefix such as "sk-ant-" is not one.
+    r"(?<![0-9A-Za-z])sk-[0-9A-Za-z_-]*[0-9A-Za-z_](?![0-9A-Za-z_-])",
+    r"(?<![0-9A-Za-z])gh[pousr]_[0-9A-Za-z]{4,}",
+    r"(?<![0-9A-Za-z])(?:AKIA|ASIA)[0-9A-Z]{6,}",
+    r"(?<![0-9A-Za-z])AIza[0-9A-Za-z_-]{6,}",
+    r"-----BEGIN [A-Z ]*PRIVATE KEY",
 ]
 TOKEN = re.compile("|".join(PATTERNS))
-ALLOW = re.compile(r"AKIAIOSFODNN7EXAMPLE|leak-guard: allow")
-SKIP_DIRS = ("third_party/", "docs/strike/audits/")
+ALLOW = re.compile(r"AKIA" r"IOSFODNN7EXAMPLE|leak-guard: allow")  # split: the example key id is itself a token shape
+SKIP_DIRS = ("third_party/",)
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASELINE = os.path.join(HERE, "token-leak-baseline.txt")
 

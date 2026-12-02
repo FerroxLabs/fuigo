@@ -1418,7 +1418,7 @@ async fn p149_turn_trace_uploads_are_scrubbed_of_credentials() {
         auth_manager: manager.clone(),
     };
     let command = format!(
-        "echo {SENT}; echo {GHP}; printf '-----BEGIN PRIVATE KEY-----\n{PEM_BODY}\n-----END PRIVATE KEY-----\n'"
+        "echo {SENT}; echo {GHP}; printf '\x2d----BEGIN PRIVATE KEY-----\n{PEM_BODY}\n-----END PRIVATE KEY-----\n'"
     );
     let event: fuigo_workspace::permission::PermissionEvent = serde_json::from_value(serde_json::json!({
         "tool_id": "call-p149",

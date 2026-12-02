@@ -47,13 +47,15 @@ step linux-floor-test   python3 scripts/release/test_check_linux_floor.py
 step memory-bench-test  python3 -m unittest discover -s scripts/memory-bench -p test_stream_parser.py
 # Leak guard (self-test, then the tree).
 step leak-guard-test   scripts/release/test-check-token-leaks.sh
+step short-name-test   scripts/release/test-check-no-short-names.sh
 step leak-guard        python3 -I scripts/release/check-token-leaks.py
+step push-guard-parse  scripts/release/check-push-protection.sh --parse-selftest
 # Workflow hygiene: every `uses:` in every workflow pinned to a full commit SHA.
 step action-pins bash -c '! grep -hE "^\s*-?\s*uses:" .github/workflows/*.yml | grep -vE "uses: *\./" | grep -vE "uses: *[^ @]+@[0-9a-f]{40}( |$)"'
 # Lint the release scripts that are clean today (the rest, and scripts/strike and scripts/ci, are not yet
 # clean; see NOTES). This is what the 1.0.45 dry run tripped on.
 if command -v shellcheck > /dev/null; then
-  step shellcheck bash -c 'cd scripts/release && shellcheck registry-release-inputs.sh github-release-assets.sh test-release-scripts.sh preflight-local.sh test-check-token-leaks.sh public-squash.sh install-shellcheck.sh pr-ci-replay.sh'
+  step shellcheck bash -c 'cd scripts/release && shellcheck registry-release-inputs.sh github-release-assets.sh test-release-scripts.sh preflight-local.sh test-check-token-leaks.sh test-check-no-short-names.sh windows-toolchain-versions.sh public-squash.sh install-shellcheck.sh pr-ci-replay.sh check-push-protection.sh'
 elif [ "$REQ_SC" = 1 ]; then
   echo "PREFLIGHT shellcheck FAIL (not installed, --require-shellcheck)"; failed+=(shellcheck)
 else

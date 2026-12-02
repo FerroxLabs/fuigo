@@ -884,3 +884,65 @@ async fn a_flushed_parent_fallback_row_is_not_promoted_again() {
         })
         .await;
 }
+
+/// u50-perm H5 witness: an image pasted mid-turn from a file a Read rule denies is dropped from the interjection (the
+/// same check as a turn-start prompt); an image no rule covers still attaches.
+#[tokio::test]
+async fn drain_interjection_drops_image_from_read_denied_file() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            use fuigo_workspace::permission::rules::parse_permission_rule;
+            use fuigo_workspace::permission::types::{PermissionConfig, RuleAction};
+            let (gateway_tx, _gateway_rx) =
+                tokio::sync::mpsc::unbounded_channel::<fuigo_acp_lib::AcpClientMessage>();
+            let (persistence_tx, _prx) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let mut actor =
+                create_test_actor(0, 256_000, 85, gateway_tx.clone(), persistence_tx).await;
+            let cwd = actor.tool_context.cwd.to_path_buf();
+            actor.permissions = fuigo_workspace::permission::spawn_permission_manager(
+                actor.session_info.id.clone(),
+                fuigo_acp_lib::AcpAgentGatewaySender::new(gateway_tx),
+                actor.tool_context.cwd.clone(),
+                fuigo_workspace::permission::ClientType::Generic,
+                Some(PermissionConfig::new(vec![
+                    parse_permission_rule("Read(shot.png)", RuleAction::Deny).unwrap(),
+                ])),
+                vec![],
+                vec![],
+                false,
+                None,
+            )
+            .0;
+            let with_source = |name: &str| {
+                test_image_content().meta(Some(
+                    fuigo_shared::placeholder_images::display_number_meta_with_source(
+                        1,
+                        Some(&cwd.join(name)),
+                    ),
+                ))
+            };
+            actor.pending_interjections.push(PendingInterjection {
+                text: "look at [Image #1] and [Image #2]".to_string(),
+                attachments: vec![with_source("shot.png"), with_source("fine.png")],
+                ..Default::default()
+            });
+
+            assert!(actor.drain_pending_interjections().await);
+
+            let conversation = actor.chat_state_handle.get_conversation().await;
+            let Some(ConversationItem::User(user_item)) = conversation.last() else {
+                panic!("conversation tail must be a user item");
+            };
+            let image_count = user_item
+                .content
+                .iter()
+                .filter(|p| matches!(p, fuigo_sampling_types::ContentPart::Image { .. }))
+                .count();
+            assert_eq!(
+                image_count, 1,
+                "the Read-denied image must not reach the model"
+            );
+        })
+        .await;
+}

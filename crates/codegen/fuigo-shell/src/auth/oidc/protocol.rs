@@ -1199,7 +1199,8 @@ mod tests {
             jsonwebtoken::encode(
                 &header,
                 &claims,
-                &jsonwebtoken::EncodingKey::from_secret(b"test-secret"),
+                &jsonwebtoken::EncodingKey::from_secret(b"test-secret")
+                    .expect("non-empty hmac key"),
             )
             .unwrap()
         }
@@ -1240,7 +1241,8 @@ mod tests {
             jsonwebtoken::encode(
                 &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
                 &claims,
-                &jsonwebtoken::EncodingKey::from_secret(b"test-secret"),
+                &jsonwebtoken::EncodingKey::from_secret(b"test-secret")
+                    .expect("non-empty hmac key"),
             )
             .unwrap()
         }

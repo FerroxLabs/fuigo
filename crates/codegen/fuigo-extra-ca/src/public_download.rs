@@ -88,8 +88,17 @@ pub struct PublicDownloadClient(reqwest::Client);
 
 impl PublicDownloadClient {
     pub fn new(timeout: Duration) -> reqwest::Result<Self> {
-        crate::build_reqwest_client(|b| b.timeout(timeout).referer(false).redirect(policy()))
-            .map(Self)
+        // Downloads are hash-checked: the bytes must arrive as the server sent them, never transparently decoded
+        crate::build_reqwest_client(|b| {
+            b.timeout(timeout)
+                .referer(false)
+                .redirect(policy())
+                .no_gzip()
+                .no_brotli()
+                .no_zstd()
+                .no_deflate()
+        })
+        .map(Self)
     }
 
     pub async fn get(&self, url: &str) -> Result<reqwest::Response, DownloadError> {
@@ -137,7 +146,13 @@ pub struct BlockingPublicDownloadClient(reqwest::blocking::Client);
 impl BlockingPublicDownloadClient {
     pub fn new(timeout: Duration) -> reqwest::Result<Self> {
         crate::build_blocking_reqwest_client(|b| {
-            b.timeout(timeout).referer(false).redirect(policy())
+            b.timeout(timeout)
+                .referer(false)
+                .redirect(policy())
+                .no_gzip()
+                .no_brotli()
+                .no_zstd()
+                .no_deflate()
         })
         .map(Self)
     }

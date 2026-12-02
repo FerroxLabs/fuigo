@@ -3036,6 +3036,7 @@ pub(crate) mod test_hooks {
     }
 
     /// Run `hook` on this thread after each optimistic stage, before the lock.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn set_after_stage(hook: Hook) {
         AFTER_STAGE.with(|h| *h.borrow_mut() = hook);
     }
@@ -3045,6 +3046,7 @@ pub(crate) mod test_hooks {
     }
 
     /// Run `hook` on this thread right after each optimistic snapshot, before `edit`.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn set_after_snapshot(hook: Hook) {
         AFTER_SNAPSHOT.with(|h| *h.borrow_mut() = hook);
     }
@@ -3421,6 +3423,7 @@ mod tests {
 
     /// An outside writer: plain read-append-rename (no lock, so it can land
     /// inside another writer's unlocked window).
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn sneak_in(path: &Path, line: &str) {
         let mut s = std::fs::read_to_string(path).unwrap_or_default();
         s.push_str(line);

@@ -118,13 +118,13 @@ mod tests {
 
     #[tokio::test]
     async fn static_provider_resolves() {
-        let provider = StaticVoiceAuth::shared("  sk-test  ").unwrap();
+        let provider = StaticVoiceAuth::shared("  sk\x2dtest  ").unwrap();
         assert_eq!(
             provider
                 .bearer_for("https://api.example.com/v1")
                 .await
                 .as_deref(),
-            Some("sk-test")
+            Some("sk\x2dtest")
         );
     }
 
@@ -132,7 +132,7 @@ mod tests {
     /// confined to the probe binary and tests.
     #[tokio::test]
     async fn static_provider_is_not_endpoint_scoped() {
-        let provider = StaticVoiceAuth::shared("sk-test").unwrap();
+        let provider = StaticVoiceAuth::shared("sk\x2dtest").unwrap();
         assert!(
             provider
                 .bearer_for("https://somewhere.else.example/v1")

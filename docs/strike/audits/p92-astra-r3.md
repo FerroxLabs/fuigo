@@ -49,7 +49,7 @@ Audited `fc3ccb94..900d7434`, focusing on `a71654f0..900d7434`. **Four MEDIUM fi
 4. **MEDIUM — Lookback reopens an already closed key block and blanks the remaining file.** [safety.rs:278](<project>/Fuigo/wt-p92/crates/codegen/fuigo-memory/src/safety.rs:278), [safety.rs:286](<project>/Fuigo/wt-p92/crates/codegen/fuigo-memory/src/safety.rs:286)
 
    ```text
-   PEM framing: -----BEGIN PRIVATE KEY----- ... -----END PRIVATE KEY-----
+   PEM framing: <PEM BEGIN marker> ... -----END PRIVATE KEY-----
    SQLite uses WAL
    Postgres uses MVCC
    ```

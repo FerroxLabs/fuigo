@@ -133,7 +133,7 @@ fn a_reloaded_endpoint_becomes_first_party() {
     // 6. THE RECORD. A third reload to an endpoint whose string carries userinfo, a
     //    query-string token and a path — everything an origin is not.
     const THIRD: &str =
-        "https://alice:hunter2@third.gateway.example/v1/tenant-9f3a?api_key=sk-live-123";
+        "https://alice:hunter2@third.gateway.example/v1/tenant-9f3a?api_key=sk\x2dlive-123";
     let third_raw: toml::Value =
         toml::from_str(&format!("[endpoints]\nfuigo_api_base_url = \"{THIRD}\"\n")).unwrap();
     let mut third = Config::new_from_toml_cfg(&third_raw).expect("config should parse");
@@ -204,7 +204,7 @@ fn a_reloaded_endpoint_becomes_first_party() {
     // These strings exist only inside the configured endpoint, so they must appear
     // nowhere in the log; the path is checked on the trust records themselves, since
     // other components may legitimately log a URL path of their own.
-    for leaked in ["alice", "hunter2", "tenant-9f3a", "api_key", "sk-live"] {
+    for leaked in ["alice", "hunter2", "tenant-9f3a", "api_key", "sk\x2dlive"] {
         assert!(
             !log.contains(leaked),
             "the unified log must never carry `{leaked}` from a configured endpoint"

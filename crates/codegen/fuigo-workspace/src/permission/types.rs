@@ -463,11 +463,14 @@ pub enum PermissionCommand {
         /// Prompt scope (1.0.48): the caller's (promptId, originPromptId); the prompt it causes carries it.
         scope: Option<fuigo_acp_lib::PromptScope>,
     },
-    /// Read-only: the configured deny verdict for `access`, never a prompt, a grant or a state change (bang-controls).
+    /// Read-only: the configured deny or ask verdict for `access` (`Reject`/`Ask`, else `None`), never a prompt, a grant
+    /// or a state change (bang-controls, `@file` mentions).
     DecideOnly {
         access: AccessKind,
         cwd: std::path::PathBuf,
-        respond_to: oneshot::Sender<Option<String>>,
+        /// A PreToolUse hook may run on the real call (and could ask), so an ask is never waived.
+        hook_may_ask: bool,
+        respond_to: oneshot::Sender<Option<Decision>>,
     },
     SetYoloMode(bool),
     SetAutoMode(bool),

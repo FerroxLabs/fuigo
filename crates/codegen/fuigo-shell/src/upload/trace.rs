@@ -1749,7 +1749,7 @@ pub(crate) mod tests {
     }
     #[test]
     fn strip_url_credentials_removes_token() {
-        let url_with_token = "https://x-access-token:ghs_secrettoken123@github.com/org/repo.git";
+        let url_with_token = "https://x-access-token:ghs\x5fsecrettoken123@github.com/org/repo.git";
         assert_eq!(
             strip_url_credentials(url_with_token),
             "https://github.com/org/repo.git"

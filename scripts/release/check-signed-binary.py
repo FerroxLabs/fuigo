@@ -8,7 +8,8 @@ Runs on ubuntu with no network. For each file it auto-detects PE or Mach-O:
           --windows-subject (default "Ferrox Labs"). Certificates are listed with
           `openssl pkcs7 -print_certs`; if openssl is absent, a raw DER substring search
           for the subject text is used (weaker, and said so in the output).
-          The optional header's stack reserve must be at least 8 MiB (the /STACK link argument).
+          The optional header's stack reserve must be at least 8 MiB (the /STACK link argument),
+          and the debug directory must hold an IMAGE_DEBUG_TYPE_REPRO entry (the /Brepro link argument).
   Mach-O  (thin or fat) every slice must have an LC_CODE_SIGNATURE whose CodeDirectory has
           the hardened-runtime flag, is not ad-hoc, and has team id --team-id
           (default PX6SP9GPWJ).
@@ -97,12 +98,47 @@ def pe_stack_reserve(data):
     return reserve
 
 
+# The debug directory entry type link.exe writes under /Brepro (`link-arg=/Brepro` in .cargo/config.toml), which makes the
+# PE timestamp and PDB GUID a hash of the output, so two builds of the same source give the same bytes.
+IMAGE_DEBUG_TYPE_REPRO = 16
+
+
+def pe_debug_types(data):
+    """The Type of every IMAGE_DEBUG_DIRECTORY entry (data directory 6, an RVA mapped through the section table)."""
+    (e_lfanew,) = struct.unpack_from("<I", data, 0x3C)
+    (nsec,) = struct.unpack_from("<H", data, e_lfanew + 6)
+    (opt_size,) = struct.unpack_from("<H", data, e_lfanew + 20)
+    opt = e_lfanew + 24
+    (magic,) = struct.unpack_from("<H", data, opt)
+    if magic not in (0x10B, 0x20B):
+        raise Fail("unknown PE optional header magic 0x%x" % magic)
+    dd = opt + (112 if magic == 0x20B else 96)
+    (nrva,) = struct.unpack_from("<I", data, dd - 4)
+    if nrva < 7:
+        return []
+    rva, size = struct.unpack_from("<II", data, dd + 6 * 8)
+    if rva == 0 or size == 0:
+        return []
+    for i in range(nsec):
+        va, raw_size, raw_ptr = struct.unpack_from("<III", data, opt + opt_size + 40 * i + 12)
+        if va <= rva and rva + size <= va + raw_size:
+            off = rva - va + raw_ptr
+            break
+    else:
+        raise Fail("PE debug directory is outside every section")
+    if off + size > len(data):
+        raise Fail("PE debug directory points outside the file")
+    return [struct.unpack_from("<I", data, off + 28 * i + 12)[0] for i in range(size // 28)]
+
+
 def check_pe(data, subject):
     blob = pe_certificate_blob(data)
     reserve = pe_stack_reserve(data)
     if reserve < MIN_PE_STACK_RESERVE:
         raise Fail("PE stack reserve is %d bytes; expected at least %d (the /STACK link argument is missing)"
                    % (reserve, MIN_PE_STACK_RESERVE))
+    if IMAGE_DEBUG_TYPE_REPRO not in pe_debug_types(data):
+        raise Fail("PE has no IMAGE_DEBUG_TYPE_REPRO debug entry (the /Brepro link argument is missing)")
     subs = pe_subjects(blob)
     if subs is None:
         # Fail closed: a raw byte search for the subject text would accept a forged certificate table.
@@ -110,7 +146,7 @@ def check_pe(data, subject):
     hit = [s for s in subs if subject in s]
     if not hit:
         raise Fail("no certificate subject contains %r; subjects: %s" % (subject, subs))
-    return "certificate table %d bytes; signer subject: %s; stack reserve %d" % (len(blob), hit[0], reserve)
+    return "certificate table %d bytes; signer subject: %s; stack reserve %d; /Brepro" % (len(blob), hit[0], reserve)
 
 
 # ---------------------------------------------------------------- Mach-O

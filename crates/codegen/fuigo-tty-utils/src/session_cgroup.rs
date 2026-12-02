@@ -277,6 +277,7 @@ mod stub {
         ) -> Result<std::process::Child, SpawnError> {
             Err(SpawnError::Closed)
         }
+        #[allow(dead_code)]
         pub(crate) fn place(
             &self,
             _cmd: &mut std::process::Command,

@@ -71,13 +71,16 @@ impl GatePreflight {
         cwd: &Path,
         auto_mode: bool,
     ) -> Self {
+        // One filesystem wait and one new-form budget for the whole preflight, the launch policy's pass included
+        // (round-6 Astra H1).
+        let _scope = crate::permission::policy::decision_scope();
         let (direct, native_symlink_fail_closed) = match policy {
             Some(policy) => policy.evaluate_with_cwd_details(access, Some(cwd)),
             None => (None, false),
         };
         let (bash_command, shell_file) = match (policy, access) {
             (Some(policy), AccessKind::Bash(cmd)) => (
-                policy.evaluate_bash_command_gate(cmd),
+                policy.evaluate_bash_command_gate_in(cmd, Some(cwd)),
                 policy.evaluate_shell_file_access_gate(cmd, cwd),
             ),
             _ => (None, None),

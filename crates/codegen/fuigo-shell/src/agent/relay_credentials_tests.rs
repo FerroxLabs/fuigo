@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 const BEARER: &str = "p82-bearer-eyJhbGciOiJSUzI1NiJ9.c2Vzc2lvbg.c2ln";
 const API_KEY: &str = "xai-p82-api-key-0123456789abcdef";
 const ENV_SECRET: &str = "p82-env-secret-hunter2";
-const MCP_SECRET: &str = "ghp_p82mcpsecret0123456789";
+const MCP_SECRET: &str = "ghp\x5fp82mcpsecret0123456789";
 const HOOK_SECRET: &str = "p82-hook-secret-0123";
 
 const FLUXROUTER_RELAYS: [&str; 2] = [

@@ -23,9 +23,17 @@ pub struct PlainCommand {
     /// u35 r2: [`Self::words`] with every word the normaliser could not pin (an expansion, a glob of any kind, an
     /// over-cap brace group) replaced by [`crate::permission::exec_surface::UNRESOLVED_WORD`], for the floor checks.
     floor_words: Vec<String>,
+    /// Per word of [`Self::words`]: kept as its source spelling (quotes included) because it could not be normalised,
+    /// rather than decoded. Only such a word may be read for an expansion; a decoded word is literal text.
+    spelled: Vec<bool>,
 }
 
 impl PlainCommand {
+    /// Per word: whether it is the source spelling of a word that could not be normalised (see [`Self::words`]).
+    pub(crate) fn spelled(&self) -> &[bool] {
+        &self.spelled
+    }
+
     /// The command name and args, env assignments stripped.
     pub fn words(&self) -> &[String] {
         &self.words
@@ -1403,6 +1411,7 @@ fn parse_plain_command_from_node(cmd: Node, src: &str) -> Option<PlainCommand> {
     let mut words = Vec::new();
     let mut floor_words = Vec::new();
     let mut globbed = Vec::new();
+    let mut spelled = Vec::new();
     let mut unresolved = false;
     let mut cursor = cmd.walk();
 
@@ -1441,11 +1450,13 @@ fn parse_plain_command_from_node(cmd: Node, src: &str) -> Option<PlainCommand> {
                         UNRESOLVED_WORD.to_owned()
                     });
                     words.push(word.text);
+                    spelled.push(false);
                 }
             }
             Err(_) => {
                 unresolved = true;
                 globbed.push(true);
+                spelled.push(true);
                 floor_words.push(UNRESOLVED_WORD.to_owned());
                 words.push(word_node.utf8_text(src.as_bytes()).ok()?.to_owned());
             }
@@ -1463,6 +1474,7 @@ fn parse_plain_command_from_node(cmd: Node, src: &str) -> Option<PlainCommand> {
         span_end,
         unresolved,
         floor_words,
+        spelled,
     })
 }
 

@@ -1399,6 +1399,7 @@ fn temp_sibling(path: &Path) -> PathBuf {
 }
 
 fn create_one_dir_owner_only(path: &Path) -> io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

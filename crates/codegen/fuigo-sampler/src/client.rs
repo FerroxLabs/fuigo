@@ -780,6 +780,8 @@ pub struct SamplingClient {
     /// Awaited before a request is dispatched (not yet used; see the park dispatch gate).
     #[allow(dead_code)] // awaited by the dispatch point once WP-C lands
     dispatch_gate: Option<crate::config::SharedDispatchGate>,
+    /// Longest a streaming request waits for response headers; the stream idle timer only starts after them.
+    header_timeout: std::time::Duration,
     /// Endpoint URL builder, resolved once from `base_url` and `query_params`.
     endpoint: EndpointTemplate,
     /// Whether every request body carries [`CacheBypass`]: only for FluxRouter's API host, and never on a subscription transport.
@@ -1288,6 +1290,7 @@ impl SamplingClient {
             bearer_resolver: config.bearer_resolver,
             header_injector: config.header_injector,
             dispatch_gate: config.dispatch_gate,
+            header_timeout: std::time::Duration::from_secs(config.idle_timeout_secs.unwrap_or(300)),
             endpoint,
             fluxrouter_cache_bypass,
             identity_disclosure: identity,
@@ -1374,6 +1377,7 @@ impl SamplingClient {
                     self.subscription_resolver.as_ref(),
                     self.dispatch_gate.as_ref(),
                     admitted,
+                    streaming.then_some(self.header_timeout),
                     request,
                 )
                 .await;
@@ -1384,9 +1388,14 @@ impl SamplingClient {
             // point never sent anything and refunds the slot once. From here the attempt counts as sent.
             admitted.disarm();
             crate::request_accounting::dispatched();
-            fuigo_extra_ca::dispatch::execute(&self.http, request)
-                .await
-                .map_err(|error| dispatch_error(error, streaming))
+            // A provider that accepts the connection and never answers would otherwise hang the turn forever.
+            // It surfaces as an idle timeout, which the retry ladder resends once on a rebuilt client.
+            crate::subscription::within(
+                streaming.then_some(self.header_timeout),
+                fuigo_extra_ca::dispatch::execute(&self.http, request),
+            )
+            .await?
+            .map_err(|error| dispatch_error(error, streaming))
         };
         let mut result = if let Some(receipt) = fallback {
             let result = receipt.scope(dispatch).await;
@@ -1854,6 +1863,10 @@ impl SamplingClient {
                 })
             });
 
+        // A provider that closes right after its last event (no blank line) must not lose it: the SSE parser drops an unterminated event at EOF
+        let byte_stream = byte_stream.chain(futures_util::stream::once(async {
+            Ok(tokio_util::bytes::Bytes::from_static(b"\n\n"))
+        }));
         let event_stream = byte_stream.eventsource();
         let refusal_gate = self.dispatch_gate.clone();
 
@@ -1861,6 +1874,12 @@ impl SamplingClient {
         // Uses `scan` so that `[DONE]` and transport errors both terminate the stream (`None`)
         // The first transport error is emitted to the consumer, then subsequent polls return `None`
         // This prevents an infinite busy-loop when the HTTP/2 connection drops and h2 keeps producing errors
+        // A proper end is `[DONE]` or a `finish_reason` (either alone is enough); anything else is a cut-short body
+        let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ended_in = ended.clone();
+        // A body with no chunk at all stays on the empty-response path
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_in = seen.clone();
         let chunks = event_stream
             .scan(false, move |had_transport_error, event_res| {
                 if *had_transport_error {
@@ -1870,6 +1889,7 @@ impl SamplingClient {
                     Ok(event) => {
                         let data = &event.data;
                         if data == "[DONE]" {
+                            ended_in.store(true, std::sync::atomic::Ordering::Relaxed);
                             return std::future::ready(None);
                         }
 
@@ -1880,6 +1900,7 @@ impl SamplingClient {
                             data = %data,
                         );
 
+                        seen_in.store(true, std::sync::atomic::Ordering::Relaxed);
                         if let Some(stream_error) = parse_boundary_stream_error(
                             data,
                             upstream_headers.flux_routed,
@@ -1888,9 +1909,20 @@ impl SamplingClient {
                             Some(Err(stream_error))
                         } else {
                             Some(
-                                serde_json::from_str::<ChatCompletionChunk>(data).map_err(|e| {
-                                    serde_failure("ChatCompletionChunk from stream", &e, data.len())
-                                }),
+                                serde_json::from_str::<ChatCompletionChunk>(data)
+                                    .inspect(|chunk| {
+                                        if chunk.choices.iter().any(|c| c.finish_reason.is_some()) {
+                                            ended_in
+                                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                    })
+                                    .map_err(|e| {
+                                        serde_failure(
+                                            "ChatCompletionChunk from stream",
+                                            &e,
+                                            data.len(),
+                                        )
+                                    }),
                             )
                         }
                     }
@@ -1899,8 +1931,24 @@ impl SamplingClient {
                         Some(Err(SamplingError::EventStreamError(e.to_string())))
                     }
                 };
+                // The consumer stops at the first error, so none may be chained after it
+                if matches!(item, Some(Err(_))) {
+                    ended_in.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 std::future::ready(item)
             })
+            .chain(
+                futures_util::stream::once(async move {
+                    (seen.load(std::sync::atomic::Ordering::Relaxed)
+                        && !ended.load(std::sync::atomic::Ordering::Relaxed))
+                    .then(|| {
+                        Err(SamplingError::EventStreamError(
+                            "stream ended without finish_reason or [DONE] (truncated)".into(),
+                        ))
+                    })
+                })
+                .filter_map(std::future::ready),
+            )
             .boxed();
 
         Ok((chunks, model_metadata))

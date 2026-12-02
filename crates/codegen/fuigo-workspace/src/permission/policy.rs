@@ -74,6 +74,10 @@ struct CompiledRule<'a> {
     matcher: Option<&'a glob::Pattern>,
 }
 
+/// A recovered script: each command's words, per word whether it is a source spelling, and whether allow rules
+/// cover every command.
+type RecoveredCommands = (Vec<Vec<String>>, Vec<Vec<bool>>, bool);
+
 /// Permission policy with pre-compiled glob patterns.
 pub struct CompiledPolicy {
     config: PermissionConfig,
@@ -183,29 +187,43 @@ impl CompiledPolicy {
     /// [`Self::evaluate_bash_command_policy`] with `Ask` provenance kept.
     /// A rule-match Ask stays binding while the manager may defer a fail-closed Ask to the auto-mode classifier.
     pub(crate) fn evaluate_bash_command_gate(&self, cmd: &str) -> Option<GateDecision> {
+        self.evaluate_bash_command_gate_in(cmd, None)
+    }
+
+    /// [`Self::evaluate_bash_command_gate`] for a command run in `cwd`: deny/ask rules on `rm` also see each operand
+    /// respelled with `..` collapsed and symlinks followed, relative to the cwd (see `rm_operands::rm_operand_gate`).
+    pub(crate) fn evaluate_bash_command_gate_in(
+        &self,
+        cmd: &str,
+        cwd: Option<&Path>,
+    ) -> Option<GateDecision> {
         if !self.has_bash_command_restrictions {
             return None;
         }
-        self.evaluate_bash_command_segments(cmd, MAX_INLINE_SHELL_DEPTH)
+        // One filesystem wait and one new-form check budget for every rm segment (round-5 M1, L6).
+        let _scope = rm_operands::decision_scope();
+        self.evaluate_bash_command_segments(cmd, MAX_INLINE_SHELL_DEPTH, cwd)
     }
 
     fn evaluate_bash_command_segments(
         &self,
         cmd: &str,
         inline_depth_remaining: usize,
+        cwd: Option<&Path>,
     ) -> Option<GateDecision> {
         let Some(segments) = all_commands_from_script(cmd) else {
             // Word-only decomposition failed. A recovered script (quoted filename variables) still has its commands
             // checked against deny/ask rules; anything not covered by an allow rule stays a fail-closed Ask.
-            let Some((projections, covered)) = self.recovered_commands(cmd, AllowRuleScope::Any)
+            let Some((projections, spelled, covered)) =
+                self.recovered_commands(cmd, AllowRuleScope::Any)
             else {
                 return Some(GateDecision::AskFailClosed);
             };
             let mut decision = (!covered).then_some(GateDecision::AskFailClosed);
-            for words in &projections {
+            for (words, spelled) in projections.iter().zip(&spelled) {
                 decision = combine_gate_decisions(
                     decision,
-                    self.evaluate_command_words(words, inline_depth_remaining),
+                    self.evaluate_command_words(words, spelled, inline_depth_remaining, cwd),
                 );
             }
             return decision;
@@ -214,18 +232,26 @@ impl CompiledPolicy {
         for parsed in &segments {
             decision = combine_gate_decisions(
                 decision,
-                self.evaluate_command_words(parsed.words(), inline_depth_remaining),
+                self.evaluate_command_words(
+                    parsed.words(),
+                    parsed.spelled(),
+                    inline_depth_remaining,
+                    cwd,
+                ),
             );
         }
         decision
     }
 
     /// Rule-check ONE decomposed command's argv: raw and wrapper-normalized forms, with inline `-c` and packed `env -S` recursion.
+    /// `spelled[i]` says `raw_words[i]` is the parser's source spelling of a word it could not pin, not a decoded literal.
     /// Escalation only.
     fn evaluate_command_words(
         &self,
         raw_words: &[String],
+        spelled: &[bool],
         inline_depth_remaining: usize,
+        cwd: Option<&Path>,
     ) -> Option<GateDecision> {
         let escalate = |segment: &str| match self.evaluate(&AccessKind::Bash(segment.to_owned())) {
             Some(Decision::Reject(reason)) => Some(GateDecision::Reject(reason)),
@@ -246,6 +272,19 @@ impl CompiledPolicy {
         for words in forms {
             decision = combine_gate_decisions(decision, escalate(&words.join(" ")));
         }
+        // Escalation only (deny and ask rules alone), so a respelled operand can add a deny or ask, never an allow.
+        if let Some(cwd) = cwd {
+            // 1.0.50's forms, every one, with its prefix test; then the forms new here (see `rm_operands`).
+            let rc_forms = rm_operand_forms(inner_words, cwd);
+            for form in &rc_forms {
+                decision = combine_gate_decisions(decision, escalate(form));
+            }
+            let inner_spelled = rm_operands::suffix_flags(raw_words, spelled, inner_words);
+            decision = combine_gate_decisions(
+                decision,
+                rm_operands::rm_operand_gate(self, inner_words, inner_spelled, cwd, &rc_forms),
+            );
+        }
         let shell_words: Vec<ShellWord<'_>> = inner_words.iter().map(ShellWord::from).collect();
         match shell_dash_c_script(&shell_words) {
             InlineShellScript::Literal(index) if inline_depth_remaining > 0 => {
@@ -254,6 +293,7 @@ impl CompiledPolicy {
                     self.evaluate_bash_command_segments(
                         inner_words[index].as_str(),
                         inline_depth_remaining - 1,
+                        cwd,
                     ),
                 );
             }
@@ -269,7 +309,7 @@ impl CompiledPolicy {
             if inline_depth_remaining > 0 {
                 decision = combine_gate_decisions(
                     decision,
-                    self.evaluate_bash_command_segments(&script, inline_depth_remaining - 1),
+                    self.evaluate_bash_command_segments(&script, inline_depth_remaining - 1, cwd),
                 );
             } else {
                 decision = combine_gate_decisions(decision, Some(GateDecision::AskFailClosed));
@@ -462,26 +502,7 @@ impl CompiledPolicy {
                 continue;
             }
             match rule.action {
-                RuleAction::Deny => {
-                    let tool_label = match &rule.tool {
-                        ToolFilter::Any => "any tool",
-                        ToolFilter::Bash => "bash",
-                        ToolFilter::Edit => "edit",
-                        ToolFilter::Read => "read",
-                        ToolFilter::Grep => "grep",
-                        ToolFilter::Mcp => "mcp",
-                        ToolFilter::WebFetch => "web_fetch",
-                        ToolFilter::WebSearch => "web_search",
-                        ToolFilter::AgentMessage => "agent_message",
-                    };
-                    let reason = match &rule.pattern {
-                        Some(pattern) => format!(
-                            "Denied by permission policy: deny rule on {tool_label} matching \"{pattern}\""
-                        ),
-                        None => format!("Denied by permission policy: deny rule on {tool_label}"),
-                    };
-                    return Some(Decision::Reject(reason));
-                }
+                RuleAction::Deny => return Some(Decision::Reject(deny_reason(rule))),
                 RuleAction::Ask => matched_ask = true,
                 RuleAction::Allow => matched_allow = true,
             }
@@ -547,7 +568,7 @@ impl CompiledPolicy {
         let Some(segments) = all_commands_from_script(cmd) else {
             return self
                 .recovered_commands(cmd, scope)
-                .is_some_and(|(_, covered)| covered);
+                .is_some_and(|(_, _, covered)| covered);
         };
         if segments.is_empty() {
             return false;
@@ -586,11 +607,7 @@ impl CompiledPolicy {
     /// Recovered command projections of a script the word-only splitter could not decompose, and whether allow rules in
     /// `scope` cover every one of them; `None` when nothing parses. Coverage needs an eligible script (reviewed readers
     /// over quoted filename variables, see `PermissionScript`), never a guessed variable value.
-    fn recovered_commands(
-        &self,
-        cmd: &str,
-        scope: AllowRuleScope,
-    ) -> Option<(Vec<Vec<String>>, bool)> {
+    fn recovered_commands(&self, cmd: &str, scope: AllowRuleScope) -> Option<RecoveredCommands> {
         let tree = try_parse_shell(cmd)?;
         let script = PermissionScript::analyze(&tree, cmd);
         let projections = script.projections();
@@ -598,7 +615,7 @@ impl CompiledPolicy {
             && projections
                 .iter()
                 .all(|words| self.bash_words_allowed(words, scope));
-        Some((projections, covered))
+        Some((projections, script.projection_spelled(), covered))
     }
 
     fn bash_words_allowed(&self, words: &[String], scope: AllowRuleScope) -> bool {
@@ -793,6 +810,27 @@ pub(crate) fn shell_dash_c_script(words: &[ShellWord<'_>]) -> InlineShellScript 
 /// for the side-effecting tools (scheduler, workflow, media generation); otherwise `deny = ["Edit"]` would be bypassed by them.
 /// It never allows one: an `Edit` allow (including the acceptEdits synthetic rule) leaves the tool to prompt. A path-scoped
 /// `Edit(src/**)` is a path, never compared to a tool id, so it does not reach a tool either.
+/// The reason a matching deny rule gives.
+fn deny_reason(rule: &PermissionRule) -> String {
+    let tool_label = match &rule.tool {
+        ToolFilter::Any => "any tool",
+        ToolFilter::Bash => "bash",
+        ToolFilter::Edit => "edit",
+        ToolFilter::Read => "read",
+        ToolFilter::Grep => "grep",
+        ToolFilter::Mcp => "mcp",
+        ToolFilter::WebFetch => "web_fetch",
+        ToolFilter::WebSearch => "web_search",
+        ToolFilter::AgentMessage => "agent_message",
+    };
+    match &rule.pattern {
+        Some(pattern) => {
+            format!("Denied by permission policy: deny rule on {tool_label} matching \"{pattern}\"")
+        }
+        None => format!("Denied by permission policy: deny rule on {tool_label}"),
+    }
+}
+
 fn rule_reaches(access: &AccessKind, rule: &PermissionRule) -> bool {
     if matches!(access, AccessKind::Tool(_)) && rule.tool == ToolFilter::Edit {
         return matches!(rule.action, RuleAction::Deny | RuleAction::Ask)
@@ -855,6 +893,120 @@ const EXEC_VEHICLE_HEADS: &[&str] = &[
 /// Interpreter families with versioned spellings: `python` also covers `python3`, `python3.13`, and `python3.13t` (free-threaded).
 /// Only a version-like suffix counts; a bare prefix match would match unrelated tools (`nodemon`, `phpunit`) and cost their narrow rules the bypass.
 const EXEC_VEHICLE_HEAD_FAMILIES: &[&str] = &["python", "node", "ruby", "perl", "php", "lua"];
+
+/// An `rm` command's argv with each operand respelled the ways that name the same file: absolute with `..` collapsed,
+/// symlinks followed, and relative to the cwd (written and physical; absolute only outside the cwd). So
+/// `rm ./x/../secret` and `rm /physical/cwd/secret` also read as `rm secret` for a `Bash(rm secret*)` rule. Only `rm`,
+/// the command upstream normalises; other heads return nothing, and so does an `rm` past [`RM_OPERAND_CAP`] operands
+/// (its raw text is still matched, as before the respelling).
+pub(crate) fn rm_operand_forms(words: &[String], cwd: &Path) -> Vec<String> {
+    let Some(head) = words.first() else {
+        return Vec::new();
+    };
+    if normalized_command_head(words).as_deref() != Some("rm") {
+        return Vec::new();
+    }
+    let base = RuleBase::new(cwd);
+    let roots: Vec<PathBuf> = std::iter::once(base.lexical_normalized.clone())
+        .chain(base.resolved_physical())
+        .collect();
+    // The head and option words, in order, and each operand's index with its respellings.
+    let mut others: Vec<&str> = vec![head.as_str()];
+    let mut operands: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut options_done = false;
+    for (index, word) in words.iter().enumerate().skip(1) {
+        if !options_done && word.starts_with('-') {
+            options_done = word == "--";
+            others.push(word);
+            continue;
+        }
+        if operands.len() == RM_OPERAND_CAP {
+            return Vec::new();
+        }
+        operands.push((
+            index,
+            rm_operand_spellings(word, cwd, &roots, &mut resolve_following_symlinks),
+        ));
+    }
+    let mut forms = Vec::new();
+    // Every operand respelled together, one form per spelling rank (an operand with fewer spellings keeps its last), so
+    // `rm ./secret ./other` reads as `rm secret other`.
+    let ranks = operands
+        .iter()
+        .map(|(_, spellings)| spellings.len())
+        .max()
+        .unwrap_or(0);
+    for rank in 0..ranks {
+        let mut respelled = words.to_vec();
+        for (index, spellings) in &operands {
+            respelled[*index] = spellings[rank.min(spellings.len() - 1)].clone();
+        }
+        forms.push(respelled.join(" "));
+    }
+    // With several operands, each one (as written and respelled) also stands alone, so `rm keep ./x/../secret` reads
+    // as `rm secret` for a single-operand `Bash(rm secret*)` rule.
+    if operands.len() > 1 {
+        let prefix = others.join(" ");
+        for (index, spellings) in &operands {
+            for spelling in std::iter::once(&words[*index]).chain(spellings) {
+                forms.push(format!("{prefix} {spelling}"));
+            }
+        }
+    }
+    let raw = words.join(" ");
+    forms.retain(|form| *form != raw);
+    forms.sort();
+    forms.dedup();
+    forms
+}
+
+/// Most `rm` operands [`rm_operand_forms`] respells; past it only the raw text is matched, so the cost stays bounded.
+const RM_OPERAND_CAP: usize = 256;
+
+/// One `rm` operand's spellings relative to the cwd roots (`..` collapsed, symlinks above the last component followed),
+/// absolute only when the path lies outside every root; the first is the written path relative to the written cwd
+/// when it is inside.
+/// `resolve` is [`resolve_following_symlinks`] (cached by the caller: operands share directories).
+fn rm_operand_spellings(
+    word: &str,
+    cwd: &Path,
+    roots: &[PathBuf],
+    resolve: &mut dyn FnMut(&Path) -> Option<PathBuf>,
+) -> Vec<String> {
+    let written = cwd.join(word);
+    // `rm` unlinks a final-component symlink itself, so only its parent is followed (all of it for a trailing `/`).
+    let physical = match (written.parent(), written.file_name()) {
+        (Some(parent), Some(name)) if !word.ends_with('/') => {
+            resolve(parent).map(|parent| parent.join(name))
+        }
+        _ => resolve(&written),
+    };
+    let mut spellings: Vec<String> = Vec::new();
+    for absolute in std::iter::once(normalize_lexically(&written)).chain(physical) {
+        // Inside the cwd only the cwd-relative spellings: an absolute one would put a plain `rm -rf build` under a
+        // `Bash(rm -rf /*)` deny. A path outside every cwd root keeps its absolute spelling.
+        let mut found: Vec<String> = roots
+            .iter()
+            .filter_map(|root| absolute.strip_prefix(root).ok())
+            .map(|relative| {
+                if relative.as_os_str().is_empty() {
+                    ".".to_owned()
+                } else {
+                    path_match_string(relative)
+                }
+            })
+            .collect();
+        if found.is_empty() {
+            found.push(path_match_string(&absolute));
+        }
+        for spelling in found {
+            if !spellings.contains(&spelling) {
+                spellings.push(spelling);
+            }
+        }
+    }
+    spellings
+}
 
 /// Whether the command's program head executes code handed to it.
 /// Head is the basename, lowercased with a `.exe` suffix stripped.
@@ -3040,6 +3192,19 @@ mod alias_rule_tests;
 #[cfg(test)]
 #[path = "policy_read_rule_scope_tests.rs"]
 mod read_rule_scope_tests;
+
+#[path = "policy_rm_operands.rs"]
+mod rm_operands;
+pub use rm_operands::tilde_home_bounded;
+pub(crate) use rm_operands::{decision_scope, prefetch_tilde_users};
+
+#[cfg(all(test, unix))]
+#[path = "policy_rm_operand_tests.rs"]
+mod rm_operand_tests;
+
+#[cfg(all(test, unix))]
+#[path = "policy_rm_differential_tests.rs"]
+mod rm_differential_tests;
 
 /// Windows and WSL spellings are untouched by the physical-cwd forms (P156): a cwd that does not resolve to a
 /// different absolute path adds nothing, so these paths match exactly as before.

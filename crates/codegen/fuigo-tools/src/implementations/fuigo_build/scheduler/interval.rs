@@ -12,7 +12,7 @@ pub fn parse_interval(s: &str) -> Result<u64, SchedulerError> {
         ));
     }
 
-    let (digits, suffix) = s.split_at(s.len() - 1);
+    let (digits, suffix) = s.split_at(s.char_indices().next_back().map_or(0, |(i, _)| i));
     let value: u64 = digits.parse().map_err(|_| {
         SchedulerError::InvalidInterval(format!(
             "invalid interval format: {s:?} (expected e.g. 5m, 2h, 1d)"
@@ -78,6 +78,16 @@ pub fn interval_to_human(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multibyte_unit_is_an_error_not_a_panic() {
+        for bad in ["5分", "分", "5\u{1f600}"] {
+            assert!(
+                matches!(parse_interval(bad), Err(SchedulerError::InvalidInterval(_))),
+                "{bad:?}"
+            );
+        }
+    }
 
     #[test]
     fn parse_minutes() {

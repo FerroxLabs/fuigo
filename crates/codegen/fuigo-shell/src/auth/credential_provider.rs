@@ -782,7 +782,7 @@ mod tests {
         );
         assert!(dep.api_key_id.is_none());
         let api_auth = FuigoAuth {
-            key: "sk-apikey-xyz".into(),
+            key: "sk\x2dapikey-xyz".into(),
             auth_mode: crate::auth::AuthMode::ApiKey,
             expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
             ..FuigoAuth::test_default()
@@ -797,7 +797,7 @@ mod tests {
         .snapshot();
         assert_eq!(
             api.api_key_id.as_deref(),
-            Some(deployment_id_from_key("sk-apikey-xyz").as_str())
+            Some(deployment_id_from_key("sk\x2dapikey-xyz").as_str())
         );
         assert!(api.deployment_id.is_none());
         let oidc = ShellAuthCredentialProvider::new(

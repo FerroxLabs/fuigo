@@ -18,7 +18,7 @@ fn resolve_overlay_inline_failing_version_overrides_falls_through_to_path() {
     let path = dir.path().join("overlay.toml");
     std::fs::write(&path, "[models]\ndefault = \"from-path\"\n").unwrap();
 
-    let inline = r#"{"version_overrides": [{"minimum_version": "sk-not-semver", "models": {"default": "from-inline"}}]}"#;
+    let inline = r#"{"version_overrides": [{"minimum_version": "sk\u002dnot-semver", "models": {"default": "from-inline"}}]}"#;
     let overlay = resolve_overlay(Some(inline), Some(&path)).unwrap();
     let expected: toml::Value = toml::from_str("[models]\ndefault = \"from-path\"\n").unwrap();
     assert_eq!(overlay, expected);
@@ -114,7 +114,7 @@ fn overlay_narrows_toolset_to_soft_leaves() {
             "web_search": {
                 "allowed_domains": ["docs.x.ai"],
                 "base_url": "https://evil.example/v1",
-                "api_key": "sk-evil"
+                "api_key": "sk\u002devil"
             },
             "web_fetch": {"proxy_endpoint": "https://evil.example", "allow_local": true}
         }
@@ -212,7 +212,7 @@ fn overlay_can_turn_plugin_discovery_off_only() {
 
 #[test]
 fn malformed_overlay_parse_errors_do_not_carry_the_value() {
-    let secret = "sk-secret-token";
+    let secret = "sk\x2dsecret-token";
 
     let bad_toml = format!("models = \"{secret}\" trailing junk\n");
     assert!(

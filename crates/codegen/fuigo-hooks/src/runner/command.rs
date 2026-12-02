@@ -785,10 +785,10 @@ fn resolve_named_shell(name: &str, path_override: Option<&str>) -> Option<std::p
 #[cfg(not(unix))]
 fn resolve_named_shell(name: &str, path_override: Option<&str>) -> Option<std::path::PathBuf> {
     use fuigo_config::shell::{WindowsShell, detect_windows_shell};
-    if name.eq_ignore_ascii_case("bash") {
-        if let WindowsShell::GitBash(path) = detect_windows_shell() {
-            return Some(std::path::PathBuf::from(path));
-        }
+    if name.eq_ignore_ascii_case("bash")
+        && let WindowsShell::GitBash(path) = detect_windows_shell()
+    {
+        return Some(std::path::PathBuf::from(path));
     }
     let path_var = match path_override {
         Some(p) => std::ffi::OsString::from(p),
@@ -2904,6 +2904,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn make_scoped_ctx(scope: fuigo_tools::util::ProcessScope) -> RunContext<'static> {
         RunContext {
             process_scope: Some(scope),

@@ -137,10 +137,29 @@ pub(super) fn reduce_prompt_turn_result(
                 cancellation_may_hide_usage = true;
             }
             PromptCompletionKind::MaxTurnsReached { limit } => {
-                result.success = false;
-                result.cancelled = true;
-                result.error = Some(format!("max turns reached (limit: {limit})"));
-                result.output = text_or_summary(&final_text, || (summaries.max_turns)(limit));
+                // A turn-limit stop is a finished (partial) report, not a user cancel: it must reach the parent and wake it.
+                let text = text_or_summary(&final_text, || (summaries.max_turns)(limit));
+                if matches!(
+                    mode,
+                    PromptTurnResultMode::Initial {
+                        requires_structured_output: true
+                    }
+                ) {
+                    // No document was produced, so this is a failure, but still not a cancel.
+                    result.success = false;
+                    result.cancelled = false;
+                    result.error = Some(format!(
+                        "max turns reached (limit: {limit}) before structured output"
+                    ));
+                    result.output = text;
+                } else {
+                    result.success = true;
+                    result.cancelled = false;
+                    result.error = None;
+                    result.output = Arc::from(format!(
+                        "{text}\n\n[Note: this subagent hit the turn limit (max turns reached (limit: {limit})) and its report may be incomplete.]"
+                    ));
+                }
                 result.output_usage_incomplete = true;
             }
             PromptCompletionKind::Rewound => {

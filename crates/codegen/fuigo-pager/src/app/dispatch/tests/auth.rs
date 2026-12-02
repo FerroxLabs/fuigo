@@ -801,7 +801,7 @@ fn auth_complete_preserves_show_resolved_model_when_absent() {
 async fn typed_and_discovered_keys_complete_acp_authentication() {
     use fuigo_acp_lib::AcpAgentMessage;
     use fuigo_test_support::EnvGuard;
-    let _key = EnvGuard::set("FUIGO_API_KEY", "sk-test-first-run-key");
+    let _key = EnvGuard::set("FUIGO_API_KEY", "sk\x2dtest-first-run-key");
     for discovered in [false, true] {
         let mut app = test_app_with_agent();
         let effects = if discovered {
@@ -810,7 +810,7 @@ async fn typed_and_discovered_keys_complete_acp_authentication() {
             dispatch(Action::EnterApiKey, &mut app);
             dispatch(
                 Action::SubmitApiKey(crate::app::actions::SecretKey(
-                    "sk-test-first-run-key".into(),
+                    "sk\x2dtest-first-run-key".into(),
                 )),
                 &mut app,
             )

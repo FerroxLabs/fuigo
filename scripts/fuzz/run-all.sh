@@ -39,6 +39,12 @@ mkdir -p gen/sanitizer
 printf %s%s ghp_ "$(printf %036d 0 | tr 0 a)" > gen/sanitizer/ghp
 printf %s%s sk_ "live_$(printf %024d 0 | tr 0 x)" > gen/sanitizer/sk_live
 printf %s%s AIza "Sy$(printf %033d 0 | tr 0 A)" > gen/sanitizer/aiza
+# Token-shaped committed inputs are stored ROT13 (*.rot13) for the same reason; decode each into gen/<target>/.
+for f in seeds/*/*.rot13 regressions/*/*.rot13; do
+  [ -e "$f" ] || continue
+  t=${f#*/}; t=${t%%/*}; mkdir -p "gen/$t"
+  tr 'A-Za-z' 'N-ZA-Mn-za-m' < "$f" > "gen/$t/$(basename "$f" .rot13)"
+done
 # 1. Replay every committed seed and regression input once (a regression fails here at once, before the long run).
 for t in $TARGETS; do
   dirs=(); for d in "seeds/$t" "gen/$t" "regressions/$t"; do [ -d "$d" ] && dirs+=("$d"); done

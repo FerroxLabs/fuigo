@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use super::*;
 
 /// The file renamed into place must be the inode the writer created: one swapped in under the

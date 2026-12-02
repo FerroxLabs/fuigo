@@ -2296,10 +2296,10 @@ fn retrying_events(events: &[SamplingEvent]) -> Vec<(u32, u32, String)> {
         .collect()
 }
 
-/// A think-only chain of up to five captured replies is resent unchanged until the model's tool-call reply completes the turn.
+/// A think-only chain of up to five captured replies is resent, each resend with one numbered nudge, until the model's tool-call reply completes the turn.
 /// The reasoning in ollama's `reasoning` field is recognised: it streams on the reasoning channel and labels each resend.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ollama_think_only_chain_of_up_to_five_is_resent_unchanged_then_completes() {
+async fn ollama_think_only_chain_of_up_to_five_is_resent_with_a_nudge_then_completes() {
     for think_only in [1, 5] {
         let mut bodies = think_only_chain(think_only);
         bodies.push(B20_13_TOOLS.to_string());
@@ -2348,15 +2348,7 @@ async fn ollama_think_only_chain_of_up_to_five_is_resent_unchanged_then_complete
             }
             other => panic!("expected Completed, got {other:?}"),
         }
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), think_only + 1);
-        for body in seen.iter() {
-            assert_eq!(
-                serde_json::to_vec(body).unwrap(),
-                serde_json::to_vec(&seen[0]).unwrap(),
-                "every resend is byte-identical to the first request"
-            );
-        }
+        assert_each_resend_carries_one_nudge(&seen.lock().unwrap(), think_only + 1);
     }
 }
 
@@ -2401,7 +2393,7 @@ async fn ollama_think_only_six_times_surfaces_think_only_after_six_attempts() {
         }
         other => panic!("expected Failed, got {other:?}"),
     }
-    assert_six_unchanged_then_one_nudge(&seen.lock().unwrap());
+    assert_each_resend_carries_one_nudge(&seen.lock().unwrap(), 7);
 }
 
 /// The words only the think-only nudge carries.
@@ -2432,32 +2424,33 @@ async fn think_only_run(
     (events, seen)
 }
 
-/// The six budgeted attempts are byte-identical; the one after them is the first request plus the nudge alone.
-fn assert_six_unchanged_then_one_nudge(seen: &[serde_json::Value]) {
-    assert_eq!(
-        seen.len(),
-        7,
-        "six budgeted attempts, then one nudged resend"
-    );
-    assert!(
-        seen[..6].iter().all(|b| *b == seen[0]),
-        "the six budgeted attempts stay byte-identical"
-    );
-    assert!(
-        !seen[..6].iter().any(carries_nudge),
-        "no nudge before the budget is spent"
-    );
-    let (first, last) = (messages(&seen[0]), messages(&seen[6]));
-    assert_eq!(last.len(), first.len() + 1, "the nudge adds one message");
-    assert_eq!(last[..first.len()], first[..], "and changes nothing else");
-    assert!(
-        carries_nudge(&last[first.len()]),
-        "the added message is the nudge"
-    );
+/// Request 0 carries no nudge; every later request is request 0 plus exactly one nudge message (never a growing stack),
+/// and no two requests are byte-identical (a fixed-seed backend would replay the reply to a repeat).
+fn assert_each_resend_carries_one_nudge(seen: &[serde_json::Value], expected: usize) {
+    assert_eq!(seen.len(), expected, "request count");
+    assert!(!carries_nudge(&seen[0]), "no nudge on the first request");
+    let first = messages(&seen[0]);
+    for i in 1..seen.len() {
+        let cur = messages(&seen[i]);
+        assert_eq!(
+            cur.len(),
+            first.len() + 1,
+            "request {i} carries one nudge, not a stack"
+        );
+        assert_eq!(cur[..first.len()], first[..], "and changes nothing else");
+        assert!(
+            carries_nudge(&cur[first.len()]),
+            "the added message is the nudge"
+        );
+        assert!(
+            !seen[..i].contains(&seen[i]),
+            "request {i} differs from every earlier request"
+        );
+    }
 }
 
-/// det1: a deterministic model replays the same think-only reply to the same request, so unchanged resends cannot recover.
-/// After the six unchanged attempts, one resend that carries the nudge gets the planned tool calls in the same turn.
+/// det1: a deterministic model replays the same think-only reply to the same request, so every resend carries one nudge, numbered so no two requests match.
+/// After the six budgeted attempts, one more nudged resend gets the planned tool calls in the same turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn six_think_only_replies_get_one_nudged_resend_that_completes() {
     let mut bodies = think_only_chain(6);
@@ -2473,23 +2466,19 @@ async fn six_think_only_replies_get_one_nudged_resend_that_completes() {
         other => panic!("expected Completed, got {other:?}"),
     }
     let retrying = retrying_events(&events);
-    assert_eq!(
-        retrying.len(),
-        6,
-        "five unchanged resends and the nudged one"
-    );
+    assert_eq!(retrying.len(), 6, "five resends and the nudged one");
     assert_eq!(
         (retrying[5].0, retrying[5].1),
         (6, 7),
         "the nudged resend is announced as the last attempt"
     );
-    assert_six_unchanged_then_one_nudge(&seen);
+    assert_each_resend_carries_one_nudge(&seen, 7);
 }
 
-/// A stuck model replays the same think-only reply until it is told to answer. The second identical reply skips the
-/// plain resends left: the nudge goes out as resend 2 (attempt 3), not after six attempts, and gets the visible reply.
+/// A stuck model replays the same think-only reply until it is told to answer. Every resend carries the nudge, so the
+/// first one already gets the visible reply.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stuck_model_that_answers_only_when_nudged_is_nudged_on_resend_2() {
+async fn a_stuck_model_that_answers_only_when_nudged_is_nudged_on_resend_1() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_handler = Arc::clone(&seen);
     let app = Router::new().route(
@@ -2522,29 +2511,12 @@ async fn a_stuck_model_that_answers_only_when_nudged_is_nudged_on_resend_2() {
         }
         other => panic!("expected Completed, got {other:?}"),
     }
-    let retrying = retrying_events(&events);
-    let announced: Vec<(u32, u32)> = retrying.iter().map(|(a, m, _)| (*a, *m)).collect();
-    assert_eq!(
-        announced,
-        vec![(1, 6), (2, 3)],
-        "one plain resend, then the nudged one"
-    );
-    assert_eq!(
-        seen.len(),
-        3,
-        "two identical think-only replies, then the nudged request"
-    );
-    assert!(
-        seen[1] == seen[0] && !carries_nudge(&seen[1]),
-        "the first resend is plain"
-    );
-    let (first, last) = (messages(&seen[0]), messages(&seen[2]));
-    assert_eq!(last.len(), first.len() + 1, "the nudge adds one message");
-    assert_eq!(last[..first.len()], first[..], "and changes nothing else");
-    assert!(
-        carries_nudge(&last[first.len()]),
-        "the added message is the nudge"
-    );
+    let announced: Vec<(u32, u32)> = retrying_events(&events)
+        .iter()
+        .map(|(a, m, _)| (*a, *m))
+        .collect();
+    assert_eq!(announced, vec![(1, 6)], "one resend, and it is nudged");
+    assert_each_resend_carries_one_nudge(&seen, 2);
 }
 
 /// The stuck model never answers: a think-only reply to the nudged resend ends the turn there, after three attempts.
@@ -2563,8 +2535,7 @@ async fn a_stuck_model_still_think_only_after_the_nudge_ends_after_three_attempt
         }
         other => panic!("expected Failed, got {other:?}"),
     }
-    assert_eq!(seen.len(), 3);
-    assert!(carries_nudge(&seen[2]) && !carries_nudge(&seen[1]));
+    assert_each_resend_carries_one_nudge(&seen, 3);
 }
 
 /// A stop after the second think-only reply ends the turn during the resend wait: no third request is made.
@@ -2740,7 +2711,7 @@ async fn stop_during_the_second_think_only_resend_stream_makes_no_further_reques
 
 /// The extra think-only resends end at the 180 s window from the first think-only reply, end to end on a mocked clock.
 /// Resend #3 starts 120 s after the first think-only reply and is allowed; its reply is evaluated 190 s in, so the turn
-/// spends the unchanged resends after 4 requests instead of 6; one nudged resend follows, then the think-only failure.
+/// spends the plain resends after 4 requests instead of 6; one nudged resend follows, then the think-only failure.
 #[tokio::test]
 async fn think_only_resends_stop_at_the_wall_cap_from_the_first_think_only_reply() {
     think_only_wall_cap_chain().await;
@@ -2829,16 +2800,7 @@ async fn think_only_wall_cap_chain() {
         other => panic!("expected Failed, got {other:?}"),
     }
     let seen = seen.lock().unwrap();
-    assert_eq!(
-        seen.len(),
-        5,
-        "no unchanged resend after the window, one nudged resend"
-    );
-    assert!(seen[..4].iter().all(|b| *b == seen[0] && !carries_nudge(b)));
-    assert!(
-        carries_nudge(&seen[4]),
-        "the last request carries the nudge"
-    );
+    assert_each_resend_carries_one_nudge(&seen, 5);
 }
 
 /// An attempt that streamed visible text after its reasoning is a reply, never a think-only one: one request, no resend.
@@ -3164,7 +3126,7 @@ async fn think_only_chain_under_fuigo_max_retries_3_gets_its_own_six_attempts() 
         }
         other => panic!("expected Failed, got {other:?}"),
     }
-    assert_six_unchanged_then_one_nudge(&seen.lock().unwrap());
+    assert_each_resend_carries_one_nudge(&seen.lock().unwrap(), 7);
 }
 
 /// Under `FUIGO_MAX_RETRIES=3`, a dead Router still ends in bounded time: a refused connection and a 5xx each stop at
@@ -3258,4 +3220,65 @@ async fn fuigo_max_retries_0_turns_think_only_resends_off() {
         other => panic!("expected Failed, got {other:?}"),
     }
     assert_eq!(seen.lock().unwrap().len(), 1, "one request");
+}
+
+/// u50 witness: a backend with a fixed seed replays byte-identical output for a byte-identical request, so every resend must differ.
+/// The fake answers think-only (with reasoning that depends only on the request) to the first two distinct requests and to any
+/// repeat, and the planned tool calls to the third distinct request. An unchanged resend is a wasted draw.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fixed_seed_backend_gets_a_different_request_on_every_think_only_resend() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_handler = Arc::clone(&seen);
+    let distinct = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let seen = Arc::clone(&seen_handler);
+            let distinct = Arc::clone(&distinct);
+            async move {
+                let key = body.to_string();
+                let idx = {
+                    let mut d = distinct.lock().unwrap();
+                    match d.iter().position(|k| *k == key) {
+                        Some(i) => i,
+                        None => {
+                            d.push(key);
+                            d.len() - 1
+                        }
+                    }
+                };
+                let reply = if idx >= 2 && seen.lock().unwrap().iter().all(|b| *b != body) {
+                    B20_13_TOOLS.to_string()
+                } else {
+                    ollama_body(&[
+                        (
+                            json!({"role": "assistant", "content": "", "reasoning": format!("draw {idx}")}),
+                            None,
+                        ),
+                        (json!({}), Some("stop")),
+                    ])
+                };
+                seen.lock().unwrap().push(body);
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    reply,
+                )
+            }
+        }),
+    );
+    let (events, seen) = think_only_run(MockServer::spawn(app).await, seen).await;
+
+    let unchanged = (1..seen.len())
+        .filter(|i| seen[..*i].contains(&seen[*i]))
+        .count();
+    assert_eq!(
+        unchanged, 0,
+        "{unchanged} resend(s) were byte-identical to an earlier request"
+    );
+    match events.last().unwrap() {
+        SamplingEvent::Completed { response, .. } => {
+            assert_eq!(response.assistant().expect("assistant").tool_calls.len(), 2);
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
 }

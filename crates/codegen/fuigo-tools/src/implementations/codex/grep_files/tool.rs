@@ -720,6 +720,7 @@ mod tests {
     }
 
     /// What the codex `grep_files` tool prints (match list, no-match text or error) for `FAKE`.
+    #[cfg_attr(not(unix), allow(dead_code))]
     async fn grep_files_text(
         cwd: std::path::PathBuf,
         path: Option<String>,

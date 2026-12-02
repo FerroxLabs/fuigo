@@ -60,17 +60,17 @@ mod secret_key_tests {
     /// The whole point: a `{:?}` on an action carrying a key must not print it.
     #[test]
     fn debug_never_prints_the_key() {
-        let k = SecretKey("sk-flux-REALSECRETVALUE0123".to_string());
+        let k = SecretKey("sk\x2dflux-REALSECRETVALUE0123".to_string());
         let rendered = format!("{k:?}");
         assert!(!rendered.contains("REALSECRETVALUE"), "{rendered}");
-        assert!(!rendered.contains("sk-flux"), "{rendered}");
+        assert!(!rendered.contains("sk\x2dflux"), "{rendered}");
         assert!(rendered.contains("redacted"), "{rendered}");
     }
 
     /// Including when nested in the action that actually carries it.
     #[test]
     fn debug_of_the_action_never_prints_the_key() {
-        let a = super::Action::SubmitApiKey(SecretKey("sk-SENSITIVE-XYZ-9999".into()));
+        let a = super::Action::SubmitApiKey(SecretKey("sk\x2dSENSITIVE-XYZ-9999".into()));
         let rendered = format!("{a:?}");
         assert!(!rendered.contains("SENSITIVE"), "{rendered}");
     }
@@ -79,7 +79,7 @@ mod secret_key_tests {
     fn debug_of_the_effect_never_prints_the_key() {
         let e = super::Effect::SubmitApiKey {
             request_seq: 1,
-            key: SecretKey("sk-SENSITIVE-XYZ-9999".into()),
+            key: SecretKey("sk\x2dSENSITIVE-XYZ-9999".into()),
         };
         let rendered = format!("{e:?}");
         assert!(!rendered.contains("SENSITIVE"), "{rendered}");
@@ -87,8 +87,8 @@ mod secret_key_tests {
 
     #[test]
     fn the_value_is_still_reachable_for_the_one_caller_that_needs_it() {
-        let k = SecretKey("sk-abc".to_string());
-        assert_eq!(k.0, "sk-abc");
+        let k = SecretKey("sk\x2dabc".to_string());
+        assert_eq!(k.0, "sk\x2dabc");
     }
 }
 

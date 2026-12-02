@@ -452,13 +452,46 @@ impl SessionActor {
     /// Run the image-normalization pipeline (re-encode caps, min-side and integrity checks) and return the surviving images.
     /// Compression, re-encode-fallback, and dropped notices are appended to `text_out` and mirrored as `ImageCompressed`/`ImageDropped`.
     /// Only text is appended; image data never enters a string.
+    /// The session's permission manager for `@file` mentions and pasted images; a PreToolUse hook that may run on the
+    /// real read_file call keeps their asks binding.
+    /// Every name the read tool can go by is tested: `read_file`, its aliases (`hashline_read`) and the session's
+    /// client-facing name after any rename (round-4 M3).
+    async fn read_gate(&self) -> crate::session::prompt_parser::ReadGate<'_> {
+        let renamed = self
+            .tool_bridge_handle()
+            .tool_for_kind(fuigo_tools::types::tool::ToolKind::Read)
+            .await;
+        let hooked = |name: &str| {
+            self.has_enabled_hooks_matching(fuigo_hooks::event::HookEventName::PreToolUse, name)
+        };
+        let hook_may_ask = std::iter::once("read_file")
+            .chain(fuigo_tools::types::fuigo_names_for("Read"))
+            .any(hooked)
+            || renamed.as_deref().is_some_and(hooked);
+        crate::session::prompt_parser::ReadGate {
+            handle: &self.permissions,
+            hook_may_ask,
+        }
+    }
+
     /// Single owner of the notice/notify wiring, shared by the prompt path and the interjection drain.
+    /// Images read from a file a Read rule denies or asks for are dropped first, with a notice, on every path.
     pub(crate) async fn normalize_images_with_notices(
         &self,
         text_out: &mut String,
-        images: Vec<acp::ImageContent>,
+        mut images: Vec<acp::ImageContent>,
         is_cursor: bool,
     ) -> Vec<acp::ImageContent> {
+        for message in crate::session::prompt_parser::drop_read_restricted_images(
+            &mut images,
+            self.read_gate().await,
+            self.tool_context.cwd.as_path(),
+        )
+        .await
+        {
+            self.send_fuigo_notification(FuigoSessionUpdate::ConfigNotice { message })
+                .await;
+        }
         let mut norm_result =
             crate::session::image_normalize::normalize_images(images, is_cursor).await;
         let user_images = std::mem::take(&mut norm_result.images);
@@ -1315,6 +1348,7 @@ impl SessionActor {
                 skill_information: skill_info,
                 images: mut raw_images,
                 is_cursor,
+                mut read_notices,
             } = match parse_prompt_with_skills(
                 &prompt_blocks,
                 self.tool_context.cwd.to_path_buf(),
@@ -1324,6 +1358,7 @@ impl SessionActor {
                 verbatim,
                 self.is_cursor_harness(),
                 pending_skill_information.take().unwrap_or_default(),
+                Some(self.read_gate().await),
             )
             .await
             {
@@ -1361,6 +1396,10 @@ impl SessionActor {
             } else {
                 query
             };
+            for message in read_notices {
+                self.send_fuigo_notification(FuigoSessionUpdate::ConfigNotice { message })
+                    .await;
+            }
             let user_images = self
                 .normalize_images_with_notices(&mut context, raw_images, is_cursor)
                 .await;
@@ -5297,4 +5336,112 @@ pub(super) fn user_prompt_text(blocks: &[acp::ContentBlock]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod u50_rm2_read_gate_tests {
+    /// Round 2 L3: `read_gate()` carries the session's PreToolUse hook state (enabled hooks only, not any registry).
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_gate_passes_the_session_hook_state() {
+        use fuigo_hooks::event::HookEventName;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+                let actor = crate::session::acp_session::support::create_test_actor(
+                    0,
+                    256_000,
+                    85,
+                    gateway_tx,
+                    persistence_tx,
+                )
+                .await;
+                assert!(!actor.read_gate().await.hook_may_ask);
+                *actor.hook_registry.borrow_mut() = Some(std::sync::Arc::new(
+                    fuigo_hooks::discovery::HookRegistry::default(),
+                ));
+                assert!(
+                    !actor.read_gate().await.hook_may_ask,
+                    "a registry with no PreToolUse hook"
+                );
+                // Round 3 #4: a registry holding only an enabled Stop hook does not keep a waived `@file` ask.
+                let spec = |event: HookEventName| fuigo_hooks::config::HookSpec {
+                    name: format!("test/u50-rm2-{event:?}"),
+                    event,
+                    handler_type: fuigo_hooks::config::HandlerType::Command,
+                    configured_matcher: None,
+                    matcher: None,
+                    enabled: true,
+                    command: Some(std::path::PathBuf::from("/bin/true")),
+                    command_raw: Some("/bin/true".to_string()),
+                    args: None,
+                    shell: None,
+                    url: None,
+                    url_raw: None,
+                    timeout_ms: 5000,
+                    fail_closed: false,
+                    source_dir: std::path::PathBuf::from("/tmp"),
+                    extra_env: std::collections::HashMap::new(),
+                    layer: fuigo_hooks::config::HookProvenance::File,
+                    mcp_tool: None,
+                };
+                let mut stop_only = fuigo_hooks::discovery::HookRegistry::default();
+                stop_only.append_specs(vec![spec(HookEventName::Stop)]);
+                assert!(stop_only.has_enabled_hooks_for_canonical(HookEventName::Stop));
+                *actor.hook_registry.borrow_mut() = Some(std::sync::Arc::new(stop_only));
+                assert!(
+                    !actor.read_gate().await.hook_may_ask,
+                    "a Stop-only registry"
+                );
+                let mut pre_tool = fuigo_hooks::discovery::HookRegistry::default();
+                pre_tool.append_specs(vec![spec(HookEventName::PreToolUse)]);
+                *actor.hook_registry.borrow_mut() = Some(std::sync::Arc::new(pre_tool));
+                assert!(
+                    actor.read_gate().await.hook_may_ask,
+                    "an enabled PreToolUse hook"
+                );
+                // Round-3 R3-7: only a matcher that fires on read_file keeps the ask.
+                let matched = |pattern: &str| {
+                    let mut registry = fuigo_hooks::discovery::HookRegistry::default();
+                    let mut hook = spec(HookEventName::PreToolUse);
+                    hook.matcher = Some(fuigo_hooks::matcher::HookMatcher::new(pattern).unwrap());
+                    registry.append_specs(vec![hook]);
+                    std::sync::Arc::new(registry)
+                };
+                *actor.hook_registry.borrow_mut() = Some(matched("Bash"));
+                assert!(!actor.read_gate().await.hook_may_ask, "a Bash-only matcher");
+                // Round-4 M3: `hashline_read` (the hashline toolset's read tool) is the read tool too.
+                for pattern in ["read_file", "Read", "*", "hashline_read"] {
+                    *actor.hook_registry.borrow_mut() = Some(matched(pattern));
+                    assert!(actor.read_gate().await.hook_may_ask, "{pattern}");
+                }
+                *actor.hook_registry.borrow_mut() = None;
+                let group = |matcher: Option<&str>, ids: &[&str]| {
+                    vec![crate::extensions::hooks::ClientHookGroup {
+                        matcher: matcher
+                            .map(|m| fuigo_hooks::matcher::HookMatcher::new(m).unwrap()),
+                        callback_ids: ids.iter().map(|id| id.to_string()).collect(),
+                        timeout: None,
+                    }]
+                };
+                for (matcher, ids, asks) in [
+                    (Some("run_terminal_command"), &["cb_0"][..], false),
+                    (None, &[][..], false),
+                    (Some("read_file"), &["cb_0"][..], true),
+                    (Some("hashline_read"), &["cb_0"][..], true),
+                    (None, &["cb_0"][..], true),
+                ] {
+                    actor
+                        .client_hooks
+                        .borrow_mut()
+                        .insert(HookEventName::PreToolUse, group(matcher, ids));
+                    assert_eq!(
+                        actor.read_gate().await.hook_may_ask,
+                        asks,
+                        "{matcher:?} {ids:?}"
+                    );
+                }
+            })
+            .await;
+    }
 }

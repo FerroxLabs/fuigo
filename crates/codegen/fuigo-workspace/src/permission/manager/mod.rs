@@ -2588,6 +2588,21 @@ impl PermissionHandle {
         access: AccessKind,
         cwd: std::path::PathBuf,
     ) -> Option<String> {
+        match self.configured_restriction(access, cwd, false).await {
+            Some(Decision::Reject(reason) | Decision::PolicyDeny(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// Decide only: the configured rules/policy verdict for `access` when it is a rule's deny (`PolicyDeny`) or an ask
+    /// the request path would put to the user (`Ask`), else `None`. The same evaluation as [`Self::configured_deny`]; it
+    /// never prompts or grants. Fails closed (`Reject`, with the failure) if the manager is gone.
+    pub async fn configured_restriction(
+        &self,
+        access: AccessKind,
+        cwd: std::path::PathBuf,
+        hook_may_ask: bool,
+    ) -> Option<Decision> {
         match self {
             PermissionHandle::AllowAll(_) => None,
             PermissionHandle::Actor { cmd_tx, .. } => {
@@ -2595,14 +2610,19 @@ impl PermissionHandle {
                 let msg = PermissionCommand::DecideOnly {
                     access,
                     cwd,
+                    hook_may_ask,
                     respond_to: tx,
                 };
                 if cmd_tx.send(msg).is_err() {
-                    return Some("permission manager unavailable".to_owned());
+                    return Some(Decision::Reject(
+                        "permission manager unavailable".to_owned(),
+                    ));
                 }
                 match rx.await {
                     Ok(verdict) => verdict,
-                    Err(_) => Some("failed to receive permission decision".to_owned()),
+                    Err(_) => Some(Decision::Reject(
+                        "failed to receive permission decision".to_owned(),
+                    )),
                 }
             }
         }
@@ -3444,17 +3464,33 @@ fn spawn_permission_manager_with_pin(
                 PermissionCommand::DecideOnly {
                     access,
                     cwd: decide_cwd,
+                    hook_may_ask,
                     respond_to,
                 } => {
-                    let verdict = match GatePreflight::evaluate(
+                    crate::permission::policy::prefetch_tilde_users(
+                        policies.project.as_ref(),
+                        &access,
+                    )
+                    .await;
+                    let preflight = GatePreflight::evaluate(
                         policies.project.as_ref(),
                         &access,
                         &decide_cwd,
                         false,
-                    )
-                    .policy_decision()
-                    {
-                        Some(Decision::Reject(reason)) => Some(reason),
+                    );
+                    // An ask is waived exactly where the request path approves the call without a prompt: always-approve
+                    // unless a symlink cannot be followed (4095), or the allow prompt policy (4786). A hook that could ask
+                    // (it is not run here) and a launch-policy ask bind on both paths, as they do for the tool.
+                    let approved_without_prompt = !hook_may_ask
+                        && !preflight.launch_ask_match()
+                        && ((yolo_mode && !preflight.shell_forced_prompt())
+                            || policies.prompt_policy_for(false) == PromptPolicy::Allow);
+                    let verdict = match preflight.policy_decision() {
+                        // A rule's own deny, told apart from the manager failing (`Reject`).
+                        Some(Decision::Reject(reason) | Decision::PolicyDeny(reason)) => {
+                            Some(Decision::PolicyDeny(reason))
+                        }
+                        Some(Decision::Ask) if !approved_without_prompt => Some(Decision::Ask),
                         _ => None,
                     };
                     let _ = respond_to.send(verdict);
@@ -3949,12 +3985,20 @@ fn spawn_permission_manager_with_pin(
                                     auto_mode,
                                 )
                             }
-                            (None, _) => GatePreflight::evaluate(
-                                compiled_policy.as_ref(),
-                                &access,
-                                request_cwd,
-                                auto_mode,
-                            ),
+                            (None, _) => {
+                                // `~name` homes come from the user database: looked up on the blocking pool, bounded.
+                                crate::permission::policy::prefetch_tilde_users(
+                                    compiled_policy.as_ref(),
+                                    &access,
+                                )
+                                .await;
+                                GatePreflight::evaluate(
+                                    compiled_policy.as_ref(),
+                                    &access,
+                                    request_cwd,
+                                    auto_mode,
+                                )
+                            }
                         };
                         let policy_decision = preflight.policy_decision();
                         // 1.0.36 item a (R3): a launch-policy ask; the clamp after this block makes sure the client answers it.

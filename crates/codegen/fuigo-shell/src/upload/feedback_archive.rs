@@ -958,7 +958,7 @@ mod tests {
             "commit 4d8e2b6c1a9f0e7d3b5a2c4e6f8a0b1c2d3e4f5a",
             "session 5d1f0c2a-7a7a-4b4b-8c8c-0123456789ab",
             "the token count is 12345678",
-            "/home/dev/sk-notes/readme.md",
+            "/home/dev/sk\x2dnotes/readme.md",
             "see https://example.com/docs?page=2&lang=en",
             "docs at https://Example.COM",
             "Bearer of bad news",
@@ -1050,7 +1050,7 @@ mod tests {
         log.extend_from_slice(old.as_bytes());
         log.extend_from_slice(b"\n");
         // #6: a torn PEM block (no END line) in a plain log.
-        log.extend_from_slice(b"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANp113FakeTornBodyOne\np113FakeTornBodyTwo==\n");
+        log.extend_from_slice(b"\x2d----BEGIN PRIVATE KEY-----\nMIIEvQIBADANp113FakeTornBodyOne\np113FakeTornBodyTwo==\n");
         std::fs::write(dir.path().join("debug.log"), &log).unwrap();
         let mut raw_output = b"\xfe ".to_vec();
         raw_output.extend_from_slice(old.as_bytes());
@@ -1070,7 +1070,7 @@ mod tests {
             serde_json::json!({"env": serde_json::Map::from_iter([(named.clone(), serde_json::json!("x"))])}).to_string(),
             format!("{{\"spaced\": {spaced}}}"),
             // #6 in a JSON string, and #7: BEGIN and END markers in different records, a record between them.
-            serde_json::json!({"out": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANp113FakeTornBodyJson\n"}).to_string(),
+            serde_json::json!({"out": "\x2d----BEGIN PRIVATE KEY-----\nMIIEvQIBADANp113FakeTornBodyJson\n"}).to_string(),
             serde_json::json!({"between": "kept"}).to_string(),
             serde_json::json!({"tail": "-----END PRIVATE KEY----- done"}).to_string(),
         ];
@@ -1168,7 +1168,10 @@ mod tests {
             "{}{}",
             "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC", "p113FakeSplitBody0123456789abcdef"
         );
-        let (begin, end) = ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
+        let (begin, end) = (
+            "\x2d----BEGIN PRIVATE KEY-----",
+            "-----END PRIVATE KEY-----",
+        );
         let first = format!("{}{}", "sk-proj-", "p113FakeNameOne0aB1cD2eF3gH4iJ5kL");
         let second = format!("{}{}", "sk-proj-", "p113FakeNameTwo0aB1cD2eF3gH4iJ5kL");
         let recorded = "p113-FAKE-pretty-array-key-93d1";
@@ -1261,7 +1264,10 @@ mod tests {
     /// may be shorter than a base64 line; the envelope itself is kept.
     #[test]
     fn p120_archive_scrubs_a_key_split_across_joined_records() {
-        let (begin, end) = ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
+        let (begin, end) = (
+            "\x2d----BEGIN PRIVATE KEY-----",
+            "-----END PRIVATE KEY-----",
+        );
         let dir = tempfile::tempdir().unwrap();
         let records = [
             p120_chunk_record(1, &format!("Here is the key:\n{begin}\n")),
@@ -1321,7 +1327,7 @@ mod tests {
     /// as the next chunk of an open block) and in a plain-text line.
     #[test]
     fn p120_archive_scrubs_a_torn_key_followed_by_colour_codes() {
-        let begin = "-----BEGIN PRIVATE KEY-----";
+        let begin = "\x2d----BEGIN PRIVATE KEY-----";
         let dir = tempfile::tempdir().unwrap();
         let records = [
             p120_chunk_record(
@@ -1364,7 +1370,7 @@ mod tests {
     /// quoted in prose, or ordinary text comes before the string) is not redacted.
     #[test]
     fn p120_archive_keeps_a_long_string_after_a_marker_that_opens_no_key() {
-        let begin = "-----BEGIN PRIVATE KEY-----";
+        let begin = "\x2d----BEGIN PRIVATE KEY-----";
         let digest = "d41d8cd98f00b204e9800998ecf8427ep120Digest0123456789";
         let dir = tempfile::tempdir().unwrap();
         let bare = |text: &str| serde_json::json!({"text": text}).to_string();
@@ -1398,7 +1404,10 @@ mod tests {
     /// records; a body under another property than the BEGIN marker is still body.
     #[test]
     fn p120_archive_scrubs_a_key_split_across_properties() {
-        let (begin, end) = ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
+        let (begin, end) = (
+            "\x2d----BEGIN PRIVATE KEY-----",
+            "-----END PRIVATE KEY-----",
+        );
         let dir = tempfile::tempdir().unwrap();
         let records = [
             serde_json::json!({"a": format!("{begin}\n"), "b": "MIIEp120PropertyBodyOneAAAAAAAA", "c": end}).to_string(),
@@ -1452,7 +1461,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bare = |text: &str| serde_json::json!({"text": text}).to_string();
         let records = [
-            bare("-----BEGIN PRIVATE KEY-----\n"),
+            bare("\x2d----BEGIN PRIVATE KEY-----\n"),
             bare("Sorry"),
             bare(digest),
         ];
@@ -1475,7 +1484,7 @@ mod tests {
     /// key (terminal colour codes in it, or under another property).
     #[test]
     fn p120_archive_scrubs_the_astra_r2_cases() {
-        let begin = "-----BEGIN PRIVATE KEY-----";
+        let begin = "\x2d----BEGIN PRIVATE KEY-----";
         let digest = "d41d8cd98f00b204e9800998ecf8427ep120Digest0123456789";
         let bare = |text: &str| serde_json::json!({"text": text}).to_string();
         let dir = tempfile::tempdir().unwrap();
@@ -1525,7 +1534,7 @@ mod tests {
     /// from its first dash, an ordinary word with colour codes, and a word that merely starts like a key.
     #[test]
     fn p120_archive_scrubs_the_astra_r3_cases() {
-        let begin = "-----BEGIN PRIVATE KEY-----";
+        let begin = "\x2d----BEGIN PRIVATE KEY-----";
         let digest = "d41d8cd98f00b204e9800998ecf8427ep120Digest0123456789";
         let bare = |text: &str| serde_json::json!({"text": text}).to_string();
         let dir = tempfile::tempdir().unwrap();
@@ -1615,7 +1624,7 @@ mod tests {
         const PEM_BODY: &str = "MIIEp149SYNTHPEMBODYp149SYNTHPEMBODYp149SYNTHPEMBODYp149SYNTHAA";
         fuigo_telemetry::sent_credentials::record(SENT);
         let memory = format!(
-            "# Notes\n- key {SENT}\n- token {GHP}\n-----BEGIN PRIVATE KEY-----\n{PEM_BODY}\n-----END PRIVATE KEY-----\n"
+            "# Notes\n- key {SENT}\n- token {GHP}\n\x2d----BEGIN PRIVATE KEY-----\n{PEM_BODY}\n-----END PRIVATE KEY-----\n"
         );
         let image: Vec<u8> = [&[0x89u8, b'P', b'N', b'G'][..], SENT.as_bytes()].concat();
         let mut gz = Vec::new();

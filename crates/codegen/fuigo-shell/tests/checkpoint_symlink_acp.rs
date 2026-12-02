@@ -7,6 +7,7 @@
 //!
 //! Real path: a session compacted by an agent over ACP, damaged on disk once that agent is gone, then loaded cold
 //! (`session/load`) and forked by a fresh agent. One `#[test]` per binary (the harness env is process-global).
+#![cfg(unix)]
 #[allow(dead_code)]
 mod acp_harness;
 

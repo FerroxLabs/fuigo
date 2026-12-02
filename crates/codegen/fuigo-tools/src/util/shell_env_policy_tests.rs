@@ -274,6 +274,7 @@ async fn default_shell_policy_keeps_credentials_out_of_child_processes() {
 /// would break every child or are not variable names are never registered.
 #[test]
 fn p86_registered_names_join_the_denylist_and_core_names_never_do() {
+    let _gate = super::DENYLIST_TEST_GATE.blocking_write();
     super::register_credential_env_names([
         "P86_UNIT_corp_key",
         " P86_UNIT_SPACED ",
@@ -570,6 +571,7 @@ mod u35_winenv {
     /// entries, each with the resolved secret, and the ASCII-only credential check dropped only one.
     #[test]
     fn windows_unicode_case_alias_cannot_carry_a_registered_credential() {
+        let _gate = super::super::DENYLIST_TEST_GATE.blocking_write();
         super::super::register_credential_env_names(["\u{d6}AUTH_U35W"]);
         let block = vars(&[
             ("\u{d6}AUTH_U35W", "secret"),

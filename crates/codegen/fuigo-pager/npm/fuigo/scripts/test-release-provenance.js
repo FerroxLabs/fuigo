@@ -164,13 +164,17 @@ console.error('fake registry: unsupported ' + args.join(' ')); process.exit(1);
 }
 
 /** A platform tarball like the registry serves. `shell` is the 'native' executable the verifier runs. */
-function makeFixtureTarball(platform, {repository, shell} = {}) {
+// The binary stamp is the first 12 hex of the source TREE id (build.rs), never the commit id.
+const gitOut = ref => execFileSync('git', ['-C', REPO_ROOT, 'rev-parse', ref], {encoding: 'utf8'}).trim();
+const TREE12 = gitOut('HEAD^{tree}').slice(0, 12);
+const COMMIT12 = gitOut('HEAD').slice(0, 12);
+function makeFixtureTarball(platform, {repository, shell, stamp = TREE12} = {}) {
     const dir = tmp('pkg');
     const [os_, arch] = platform.split('-');
     const m = {name: `@fuigo/${platform}`, version, os: [os_], cpu: [arch]};
     if (repository !== null) m.repository = repository || meta.repositoryFor(`fuigo-${platform}`);
     write(path.join(dir, 'package/package.json'), JSON.stringify(m));
-    const exe = shell || `#!/bin/sh\necho "fuigo ${version} (abcdef123456)"\n`;
+    const exe = shell || `#!/bin/sh\necho "fuigo ${version} (${stamp})"\n`;
     write(path.join(dir, 'package/bin', `${os_ === 'win32' ? 'fuigo.exe' : 'fuigo'}.br`), zlib.brotliCompressSync(Buffer.from(exe)));
     const tgz = path.join(tmp('tgz'), `fuigo-${platform}-${version}.tgz`);
     execFileSync('tar', ['-czf', tgz, '-C', dir, 'package']);
@@ -334,6 +338,23 @@ test('fails when the registry tarball differs from the integrity the registry ad
     const {r} = runVerifier('darwin-x64', {...fx, viewIntegrity: 'sha512-AAAA'});
     assert.notEqual(r.status, 0);
     assert.match(r.stderr, /the registry says sha512-AAAA/);
+}, {skip: !posixOnly});
+test('source stamp: a tree-stamped binary passes (default), and a full tree id override is compared by its first 12 hex', () => {
+    assert.equal(runVerifier('darwin-x64', makeFixtureTarball('darwin-x64')).r.status, 0);
+    const fx = makeFixtureTarball('darwin-x64', {stamp: 'aaaaaaaaaaaa'});
+    assert.equal(runVerifier('darwin-x64', fx, [], {FUIGO_EXPECTED_RELEASE_COMMIT: 'aaaaaaaaaaaa' + 'b'.repeat(28)}).r.status, 0);
+}, {skip: !posixOnly});
+test('source stamp: a commit-stamped binary fails, and GITHUB_SHA is not the expected stamp', () => {
+    assert.notEqual(TREE12, COMMIT12);
+    const fx = makeFixtureTarball('darwin-x64', {stamp: COMMIT12});
+    const {r} = runVerifier('darwin-x64', fx, [], {GITHUB_SHA: gitOut('HEAD')});
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /Wrong source stamp/);
+}, {skip: !posixOnly});
+test('source stamp: fails loudly when git cannot give the tree id', () => {
+    const {r} = runVerifier('darwin-x64', makeFixtureTarball('darwin-x64'), [], {GIT_DIR: tmp('nogit')});
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /cannot read the source tree id/);
 }, {skip: !posixOnly});
 test('fails when the published package.json has no repository', () => {
     const fx = makeFixtureTarball('darwin-x64', {repository: null});

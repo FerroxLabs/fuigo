@@ -270,16 +270,6 @@ fn every_completion_kind_maps_to_the_terminal_contract() {
             (false, true, Some("Subagent turn was cancelled"), true, true),
         ),
         (
-            PromptCompletionKind::MaxTurnsReached { limit: 4 },
-            (
-                false,
-                true,
-                Some("max turns reached (limit: 4)"),
-                true,
-                false,
-            ),
-        ),
-        (
             PromptCompletionKind::Rewound,
             (false, true, Some("Subagent turn was rewound"), true, true),
         ),
@@ -314,6 +304,92 @@ fn every_completion_kind_maps_to_the_terminal_contract() {
         );
         assert_eq!(output.result.output.as_ref(), "partial");
     }
+}
+
+#[test]
+fn max_turns_reached_is_a_completed_result_with_a_turn_limit_note() {
+    let output = reduce(
+        Ok(Ok(prompt_turn_ok(
+            PromptCompletionKind::MaxTurnsReached { limit: 4 },
+            None,
+        ))),
+        schema_free_initial(),
+        "partial",
+        false,
+    );
+    assert!(output.result.success && !output.result.cancelled);
+    assert_eq!(output.result.error, None);
+    assert!(output.result.output_usage_incomplete);
+    assert!(output.result.output.starts_with("partial"));
+    assert!(output.result.output.contains("hit the turn limit"));
+    assert!(
+        output
+            .result
+            .output
+            .contains("max turns reached (limit: 4)")
+    );
+}
+
+#[test]
+fn schema_bound_max_turns_fails_but_still_wakes_the_parent() {
+    let output = reduce(
+        Ok(Ok(prompt_turn_ok(
+            PromptCompletionKind::MaxTurnsReached { limit: 4 },
+            None,
+        ))),
+        PromptTurnResultMode::Initial {
+            requires_structured_output: true,
+        },
+        "partial",
+        false,
+    );
+    assert!(!output.result.success && !output.result.cancelled);
+    assert_eq!(
+        output.result.error.as_deref(),
+        Some("max turns reached (limit: 4) before structured output")
+    );
+    assert!(crate::agent::subagent::spawn::should_auto_wake_subagent(
+        crate::agent::subagent::spawn::AutoWakeInputs {
+            run_in_background: true,
+            cancelled: output.result.cancelled,
+            auto_wake_enabled: true,
+            block_waited: false,
+            explicitly_killed: false,
+            goal_loop_active: false,
+            parent_channel_open: true,
+        }
+    ));
+}
+
+#[test]
+fn max_turns_completion_wakes_a_backgrounded_parent_but_a_cancel_does_not() {
+    let wake = |cancelled| {
+        crate::agent::subagent::spawn::should_auto_wake_subagent(
+            crate::agent::subagent::spawn::AutoWakeInputs {
+                run_in_background: true,
+                cancelled,
+                auto_wake_enabled: true,
+                block_waited: false,
+                explicitly_killed: false,
+                goal_loop_active: false,
+                parent_channel_open: true,
+            },
+        )
+    };
+    let max_turns = reduce(
+        Ok(Ok(prompt_turn_ok(
+            PromptCompletionKind::MaxTurnsReached { limit: 4 },
+            None,
+        ))),
+        schema_free_initial(),
+        "partial",
+        false,
+    );
+    assert!(
+        wake(max_turns.result.cancelled),
+        "turn-limit stop must wake the parent"
+    );
+    assert!(!wake(true), "a cancel never wakes");
 }
 
 #[tokio::test]

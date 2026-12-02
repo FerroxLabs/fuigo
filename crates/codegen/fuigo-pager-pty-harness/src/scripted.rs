@@ -1555,18 +1555,33 @@ fn assert_request_contains(
     );
 }
 
+/// How long an in-flight atomic write (temp sibling, fsync, rename: `usage.json.<pid>.<n>.tmp`) may take to settle.
+const TEMP_SETTLE: Duration = Duration::from_secs(10);
+
+/// No `*.tmp` under `home`. The app writes its state atomically and may be mid-write when the step runs (a loaded host
+/// stretches that window), so the check polls until none remains; a temp still present at the deadline fails.
 fn assert_no_temp_artifacts(home: &Path) -> Result<()> {
-    let mut offenders = Vec::new();
-    collect_tmp_files(home, &mut offenders)?;
-    if !offenders.is_empty() {
-        bail!(
-            "found {} leftover *.tmp file(s) under {}: {:?}",
-            offenders.len(),
-            home.display(),
-            offenders
-        );
+    assert_no_temp_artifacts_within(home, TEMP_SETTLE)
+}
+
+fn assert_no_temp_artifacts_within(home: &Path, settle: Duration) -> Result<()> {
+    let deadline = Instant::now() + settle;
+    loop {
+        let mut offenders = Vec::new();
+        collect_tmp_files(home, &mut offenders)?;
+        if offenders.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "found {} leftover *.tmp file(s) under {} after {settle:?}: {:?}",
+                offenders.len(),
+                home.display(),
+                offenders
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    Ok(())
 }
 
 fn collect_tmp_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -2198,7 +2213,20 @@ mod tests {
         assert_no_temp_artifacts(dir.path()).expect("non-tmp file is clean");
 
         fs::write(nested.join("leftover.tmp"), b"x").expect("write tmp");
-        assert!(assert_no_temp_artifacts(dir.path()).is_err());
+        assert!(assert_no_temp_artifacts_within(dir.path(), Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn assert_no_temp_artifacts_waits_for_an_in_flight_write_to_settle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tmp = dir.path().join("usage.json.1.2.tmp");
+        fs::write(&tmp, b"x").expect("write tmp");
+        let gone = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            fs::remove_file(tmp).expect("rename stand-in");
+        });
+        assert_no_temp_artifacts_within(dir.path(), Duration::from_secs(10)).expect("settles");
+        gone.join().expect("join");
     }
 
     #[test]

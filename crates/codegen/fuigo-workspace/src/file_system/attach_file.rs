@@ -51,12 +51,17 @@ impl FileReference {
 ///
 /// Content over [`MAX_FILE_TOKENS`] estimated tokens is replaced by a metadata-only stub so the model still knows the file exists.
 pub async fn render_file_reference(file_ref: FileReference, is_cursor: bool) -> Option<String> {
-    let read_file = tokio::fs::read(&file_ref.path).await;
-    let file_content = if let Ok(read_file_output) = read_file {
-        String::from_utf8(read_file_output).ok()
-    } else {
-        None
-    };
+    let bytes = tokio::fs::read(&file_ref.path).await.ok();
+    render_file_bytes(&file_ref, bytes, is_cursor)
+}
+
+/// [`render_file_reference`] over bytes the caller read (`file_ref.path` is only shown).
+pub fn render_file_bytes(
+    file_ref: &FileReference,
+    bytes: Option<Vec<u8>>,
+    is_cursor: bool,
+) -> Option<String> {
+    let file_content = bytes.and_then(|bytes| String::from_utf8(bytes).ok());
     let path = file_ref.path.to_string_lossy();
     let start_line = file_ref.start_line;
     let end_line = file_ref.end_line;
@@ -93,6 +98,160 @@ pub async fn render_file_reference(file_ref: FileReference, is_cursor: bool) -> 
         )
         })
 }
+/// What [`file_identity`] captures: (device, inode) on unix; on Windows an open handle, which `same_file` compares
+/// by volume and file index.
+#[cfg(unix)]
+pub type FileIdentity = (u64, u64);
+#[cfg(windows)]
+pub type FileIdentity = same_file::Handle;
+
+/// The identity of the entry `path` names, its last component not followed.
+#[cfg(unix)]
+pub fn file_identity(path: &std::path::Path) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()))
+}
+
+/// Open the reparse point itself rather than what it points to.
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+/// Lets a directory (a junction's own entry included) open too.
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+/// The identity of the entry `path` names, its last component not followed.
+#[cfg(windows)]
+pub fn file_identity(path: &std::path::Path) -> Option<FileIdentity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    same_file::Handle::from_file(file).ok()
+}
+
+/// `path` opened before it is permission-checked, for [`read_same_file`] after the check: its leaf is not followed, and
+/// opening a FIFO does not block.
+pub fn open_before_check(path: &std::path::Path) -> Option<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    // The handle names the same entry [`file_identity`] does (a reparse point itself, not followed), so the two agree
+    // and a leaf swapped to a link reads nothing (Grok round-4 M).
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // The same flags as [`file_identity`], so a junction opens here as it does there (round-5).
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    // A reparse point that is no link is opened again followed only in [`read_same_file`], after the check, so a
+    // denied mention never hydrates a cloud placeholder (round-6 L7).
+    options.open(path).ok()
+}
+
+/// The bit of a reparse tag that marks a name surrogate (a symlink, a junction, a mount point): a link to another path.
+#[cfg(windows)]
+const IO_REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+/// The bytes of `path` opened again followed (through a reparse point's filter), only while that is still the file
+/// `first` holds (round-5 L4). Any other file, a DFS link's target included, reads nothing (round-7 M3: no swap window).
+#[cfg(windows)]
+fn read_followed(path: &std::path::Path, first: &same_file::Handle) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::windows::fs::OpenOptionsExt;
+    let followed = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let second = same_file::Handle::from_file(followed).ok()?;
+    if *first != second {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    second.as_file().read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// The reparse tag of the entry `file` is open on (itself, not followed), when it is a reparse point.
+#[cfg(windows)]
+fn reparse_tag(file: &std::fs::File) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct FileAttributeTagInfo {
+        file_attributes: u32,
+        reparse_tag: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: *mut std::ffi::c_void,
+            class: i32,
+            info: *mut std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+    const FILE_ATTRIBUTE_TAG_INFO: i32 = 9;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let mut info = FileAttributeTagInfo {
+        file_attributes: 0,
+        reparse_tag: 0,
+    };
+    // SAFETY: the handle is open for the call, and `info` is a writable FILE_ATTRIBUTE_TAG_INFO of the size passed.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_ATTRIBUTE_TAG_INFO,
+            (&raw mut info).cast(),
+            u32::try_from(std::mem::size_of::<FileAttributeTagInfo>()).ok()?,
+        )
+    };
+    (ok != 0 && info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+        .then_some(info.reparse_tag)
+}
+
+/// The bytes of `file` (from [`open_before_check`]), only when it is still the file `path` names now, after the check
+/// (see [`file_identity`]): a path swapped since the open (its leaf for a symlink, or a directory on the way) reads
+/// nothing. The open handle pins the file, so its identity cannot be reused in between (round-3 R3-5).
+pub fn read_same_file(path: &std::path::Path, file: std::fs::File) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let identity = file_identity(path)?;
+    let handle = same_file::Handle::from_file(file).ok()?;
+    #[cfg(unix)]
+    let same = (handle.dev(), handle.ino()) == identity;
+    #[cfg(windows)]
+    let same = handle == identity;
+    if !same {
+        return None;
+    }
+    // A reparse point that is no link (a cloud placeholder, a deduplicated file) is the file itself: read it through
+    // its filter, followed, as 1.0.50 did (round-5 L4, round-6 L7, L9).
+    #[cfg(windows)]
+    let tag = reparse_tag(handle.as_file());
+    #[cfg(windows)]
+    if let Some(tag) = tag.filter(|tag| tag & IO_REPARSE_TAG_NAME_SURROGATE == 0) {
+        return read_followed(path, &handle);
+    }
+    let mut bytes = Vec::new();
+    let read = handle.as_file().read_to_end(&mut bytes);
+    // A placeholder whose tag Windows hides may read nothing through the reparse-point handle: read it followed, if
+    // still the same file (round-6 L8); a different file reads nothing, never the empty first read (round-7). A link's
+    // own entry (a visible name-surrogate tag) reads nothing.
+    #[cfg(windows)]
+    if tag.is_none() && (read.is_err() || bytes.is_empty()) {
+        return read_followed(path, &handle);
+    }
+    read.ok()?;
+    Some(bytes)
+}
+
 const FILE_REGEX: &str = r"^(?:file://)?([^#]+)(?:#L(\d+)-L?(\d+))?$";
 /// When `is_cursor` is true, renders `<code_selection>` tags. Otherwise uses `<file_contents>`.
 /// Parses URIs in the format: `file://[path]#L[start]-[end]` or `file://[path]#L[start]-L[end]`
@@ -264,6 +423,98 @@ async fn write_to_session_subdir(subdir: &str, filename: &str, content: &[u8]) -
 }
 #[cfg(test)]
 mod tests {
+    /// Round 3 #9, round-3 R3-5: a file swapped for a symlink after it was opened reads nothing; the same file reads;
+    /// a symlink leaf is never opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_swapped_path_reads_nothing() {
+        use super::{open_before_check, read_same_file};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ok.txt");
+        std::fs::write(&file, "OK").unwrap();
+        std::fs::write(dir.path().join("secret"), "SECRET").unwrap();
+        let opened = || open_before_check(&file).unwrap();
+        assert_eq!(read_same_file(&file, opened()).as_deref(), Some(&b"OK"[..]));
+        let before = opened();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("secret"), &file).unwrap();
+        assert_eq!(read_same_file(&file, before), None);
+        assert!(open_before_check(&file).is_none());
+    }
+
+    /// Round-3 R3-5: a file unlinked and replaced (so its inode may be reused) after the open reads nothing, and a
+    /// FIFO opens without blocking.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_reads_nothing_and_a_fifo_does_not_block() {
+        use super::{open_before_check, read_same_file};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ok.txt");
+        std::fs::write(&file, "OK").unwrap();
+        let before = open_before_check(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, "SECRET").unwrap();
+        assert_eq!(read_same_file(&file, before), None);
+        let fifo = dir.path().join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(open_before_check(&fifo).is_some());
+    }
+
+    /// u50-rm2: a directory swapped mid-path after the open reads nothing. Where the swap cannot happen
+    /// at all (an open handle beneath a Windows directory pins it) there is nothing to read wrongly.
+    #[test]
+    fn a_directory_swapped_mid_path_reads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file = sub.join("ok.txt");
+        std::fs::write(&file, "OK").unwrap();
+        let opened = || super::open_before_check(&file).unwrap();
+        assert_eq!(
+            super::read_same_file(&file, opened()).as_deref(),
+            Some(&b"OK"[..])
+        );
+        let before = opened();
+        if std::fs::rename(&sub, dir.path().join("old")).is_err() {
+            return;
+        }
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(&file, "SECRET").unwrap();
+        assert_eq!(super::read_same_file(&file, before), None);
+    }
+
+    /// Grok round-4 M: an allowed `@link` (the mention resolves to its target) attaches, because the open and the
+    /// identity name the same entry on every platform; the link itself opened as a leaf never reads the target.
+    #[test]
+    fn a_link_mention_reads_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.txt");
+        let link = dir.path().join("link.txt");
+        std::fs::write(&target, "OK").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+            // No symlink privilege on this host: nothing to check.
+            return;
+        }
+        let resolved = dunce::canonicalize(&link).unwrap();
+        let opened = super::open_before_check(&resolved).unwrap();
+        assert_eq!(
+            super::read_same_file(&resolved, opened).as_deref(),
+            Some(&b"OK"[..])
+        );
+        let through_leaf =
+            super::open_before_check(&link).and_then(|file| super::read_same_file(&link, file));
+        assert!(through_leaf.is_none_or(|bytes| bytes != b"OK"));
+    }
+
     use super::*;
     #[test]
     fn test_file_url_regex() {

@@ -800,3 +800,36 @@ async fn subscription_sent_attempt_is_not_refunded() {
     assert_eq!(slots.admits.load(Ordering::SeqCst), 1);
     assert_eq!(slots.refunds.load(Ordering::SeqCst), 0);
 }
+
+/// The subscription transport returns before the shared send, so it needs its own bound on the wait for headers.
+#[tokio::test]
+async fn subscription_stream_times_out_when_headers_never_arrive() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/responses", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            held.push(sock);
+        }
+    });
+    let resolver = Arc::new(Resolver {
+        endpoint,
+        calls: AtomicUsize::new(0),
+        expired: false,
+    });
+    let client = SamplingClient::new(SamplerConfig {
+        idle_timeout_secs: Some(1),
+        ..config(SubscriptionKind::Chatgpt, resolver)
+    })
+    .unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        client.create_response_stream(request(serde_json::json!([{"role":"user","content":"hi"}]))),
+    )
+    .await
+    .expect("subscription request hung waiting for response headers");
+    assert!(
+        matches!(result, Err(SamplingError::IdleTimeout { .. })),
+        "expected an idle timeout"
+    );
+}

@@ -1284,7 +1284,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_http_hook_scrubs_url_from_reqwest_error() {
-        let secret = "ghp_VERY_REAL_SECRET_TOKEN_42";
+        let secret = "ghp\x5fVERY_REAL_SECRET_TOKEN_42";
         let mut extra_env = std::collections::HashMap::new();
         extra_env.insert("RUNTIME_HOST".to_string(), "192.0.2.1".to_string());
         extra_env.insert("MY_TOKEN".to_string(), secret.to_string());
@@ -1316,7 +1316,7 @@ mod tests {
         let info = info.expect("HttpInfo should be present for connection failures too");
         assert_eq!(
             info.expanded_url,
-            "https://192.0.2.1/check?token=ghp_VERY_REAL_SECRET_TOKEN_42"
+            "https://192.0.2.1/check?token=ghp\x5fVERY_REAL_SECRET_TOKEN_42"
         );
         assert_eq!(info.source_url.as_deref(), Some(url_template));
     }

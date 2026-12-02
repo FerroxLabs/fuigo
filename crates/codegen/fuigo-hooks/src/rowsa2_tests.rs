@@ -4,6 +4,7 @@
 use crate::config::{HandlerType, HookProvenance, HookSpec, parse_hook_file};
 use crate::error::HookError;
 use crate::event::{HookEventEnvelope, HookEventName, HookPayload};
+#[cfg(unix)]
 use crate::runner::command::run_command_hook;
 use crate::runner::http::run_http_hook;
 use crate::runner::{GateKind, HookRunnerResult, RunContext};

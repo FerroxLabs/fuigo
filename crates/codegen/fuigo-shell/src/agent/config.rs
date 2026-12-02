@@ -4003,7 +4003,7 @@ impl SyncBoolFlag {
         }
     }
     /// Force-off env name (e.g. `"DISABLE_TELEMETRY"`).
-    /// Truthy at this name in `managed_settings.json` or process env disables the flag.
+    /// Any non-empty value (including `0` and `false`) at this name in `managed_settings.json` or process env disables the flag.
     pub(crate) const fn disable_env(mut self, name: &'static str) -> Self {
         self.disable_env = Some(name);
         self
@@ -4036,7 +4036,7 @@ impl SyncBoolFlag {
             return false;
         }
         if let Some(name) = self.disable_env
-            && env_bool(name) == Some(true)
+            && std::env::var_os(name).is_some_and(|v| !v.is_empty())
         {
             return false;
         }
@@ -4299,7 +4299,10 @@ fn managed_settings_env_flag(key: &str) -> Option<bool> {
         fuigo_config::ManagedSettingsJson::Absent => None,
         fuigo_config::ManagedSettingsJson::Broken(_) => Some(true),
         fuigo_config::ManagedSettingsJson::Loaded(json) => {
-            fuigo_workspace::permission::resolution::json_env_flag(json.get("env"), key)
+            match json.get("env").and_then(|e| e.get(key)) {
+                Some(serde_json::Value::String(s)) => Some(!s.is_empty()),
+                _ => fuigo_workspace::permission::resolution::json_env_flag(json.get("env"), key),
+            }
         }
     }
 }

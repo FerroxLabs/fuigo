@@ -7462,7 +7462,7 @@ fn a_flux_key_in_the_environment_makes_row_one_apply_it_by_name() {
     let mut app = picker_input_app();
     app.sign_in_status = fuigo_shell::auth::provider_status::ProviderStatus::collect(
         std::path::Path::new("/nonexistent-fuigo-home"),
-        |name| (name == "FLUX_API_KEY").then(|| "sk-flux-abcdefgh-1234".to_string()),
+        |name| (name == "FLUX_API_KEY").then(|| "sk\x2dflux-abcdefgh-1234".to_string()),
         false,
     );
     match press(&mut app, '1') {

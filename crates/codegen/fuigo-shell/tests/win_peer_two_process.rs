@@ -13,6 +13,11 @@
 //! `FUIGO_PEER_MESSAGING=1`, and each has its own mock model endpoint on 127.0.0.1 with a fake key. Nothing leaves the machine.
 //! Each child is killed by its own handle in a drop guard. Output lines: `P15D-EVIDENCE <step> PASS|FAIL <detail>`.
 #![cfg(windows)]
+#![allow(
+    clippy::print_stdout,
+    clippy::disallowed_methods,
+    reason = "manual Windows evidence run (#[ignore] or interactive): prints the evidence lines and builds a temp fixture dir outside any session folder"
+)]
 #[allow(dead_code)]
 mod acp_harness;
 

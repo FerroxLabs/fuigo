@@ -186,11 +186,27 @@ fn authorize_request(
     Ok(())
 }
 
+/// Bounds the wait for response headers; `None` leaves it unbounded (non-streaming calls).
+pub(crate) async fn within<T>(
+    limit: Option<std::time::Duration>,
+    send: impl std::future::Future<Output = T>,
+) -> Result<T> {
+    let Some(limit) = limit else {
+        return Ok(send.await);
+    };
+    tokio::time::timeout(limit, send)
+        .await
+        .map_err(|_| SamplingError::IdleTimeout {
+            elapsed_secs: limit.as_secs(),
+        })
+}
+
 pub(crate) async fn dispatch(
     kind: SubscriptionKind,
     resolver: Option<&SharedSubscriptionResolver>,
     gate: Option<&crate::config::SharedDispatchGate>,
     admitted: crate::request_accounting::Admitted,
+    header_timeout: Option<std::time::Duration>,
     mut request: Request,
 ) -> Result<Response> {
     // Reject a changed recipient before reading/refreshing credentials.
@@ -250,9 +266,12 @@ pub(crate) async fn dispatch(
         }
         admitted.disarm();
         crate::request_accounting::dispatched();
-        let response = fuigo_extra_ca::dispatch::execute(&client, request)
-            .await
-            .unwrap();
+        let response = within(
+            header_timeout,
+            fuigo_extra_ca::dispatch::execute(&client, request),
+        )
+        .await?
+        .unwrap();
         return classify(response, flux_routed).await;
     }
     // The resolver awaits above may have outlasted a park: re-check right before the send.
@@ -262,9 +281,13 @@ pub(crate) async fn dispatch(
     }
     admitted.disarm();
     crate::request_accounting::dispatched();
-    let response = client.execute(request).await.map_err(|_| {
-        SamplingError::InvalidConfiguration("subscription transport failed; no API-key fallback")
-    })?;
+    let response = within(header_timeout, client.execute(request))
+        .await?
+        .map_err(|_| {
+            SamplingError::InvalidConfiguration(
+                "subscription transport failed; no API-key fallback",
+            )
+        })?;
     match classify(response, flux_routed).await {
         Err(mut error) => {
             error.assert_boundary_classified();

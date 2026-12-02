@@ -1030,7 +1030,11 @@ fn pretend_kernel(dir: &Path) {
     std::thread::spawn(move || {
         for _ in 0..800 {
             if std::fs::read_to_string(d.join("cgroup.kill")).is_ok_and(|s| s == "1") {
-                let _ = std::fs::write(d.join("cgroup.events"), "populated 0\n");
+                // Atomic like the kernel's generated file: write-then-rename, so the probe never reads it
+                // between a truncate and the rewrite (a bare fs::write truncates first).
+                let tmp = d.join("cgroup.events.tmp");
+                std::fs::write(&tmp, "populated 0\n").unwrap();
+                std::fs::rename(&tmp, d.join("cgroup.events")).unwrap();
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));

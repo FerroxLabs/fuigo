@@ -25,10 +25,18 @@ mk good.rs 'let t = concat!("sk_", "live_ABCDEFGHIJKLMNOPQRSTUVWX");'
 expect "split token is clean" 0 "${G[@]}" --files "$W/good.rs"
 mk good2.rs 'const PREFIXES: &[&str] = &["sk_live_", "rk_live_", "shpat_", "ghp_", "github_pat_", "xoxb-", "AKIA", "AIza", "glpat-"];'
 expect "bare prefixes are clean" 0 "${G[@]}" --files "$W/good2.rs"
-mk aws.md 'AKIAIOSFODNN7EXAMPLE'
+printf '%s%s\n' AKIA IOSFODNN7EXAMPLE > "$W/aws.md"
 expect "AWS documented example is clean" 0 "${G[@]}" --files "$W/aws.md"
 mk allow.rs "let t = \"gh\"; // gh${body} leak-guard: allow"
 expect "allow marker is honoured" 0 "${G[@]}" --files "$W/allow.rs"
+# loose shapes: short fakes are flagged, bare prefixes and escaped forms are not
+for pair in "sk-:test-key" "sk-:byok" "gh:s_SECRET" "gh:p_abcd1234" "AIz:aSyCshortkey" "AKIA:SHORT12" \
+            "-----BEGIN :PRIVATE KEY-----" "-----BEGIN RSA :PRIVATE KEY-----"; do
+  mk bad.rs "let t = \"${pair%%:*}${pair#*:}\";"
+  expect "loose ${pair%%:*}${pair#*:} is flagged" 1 "${G[@]}" --files "$W/bad.rs"
+done
+mk good3.rs 'let a = "sk\x2dtest"; let b = "sk-ant-"; let c = "task-id-1"; let d = "ghp\x5fabcd1234"; let e = "\x2d----BEGIN PRIVATE KEY-----";'
+expect "escaped forms, bare prefixes and task-ids are clean" 0 "${G[@]}" --files "$W/good3.rs"
 # the report names path:line and never the token
 mk bad.rs "let t = \"ghp_${body}\";"
 expect "report omits the token" 1 "${G[@]}" --files "$W/bad.rs"

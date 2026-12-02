@@ -212,15 +212,16 @@ impl MvpAgent {
 
         // Inline blocking I/O: spawn_blocking has multi-second latency on LocalSet.
         let bytes = crate::session::storage::updates_cache::read(updates_path).unwrap_or_default();
-        let raw_contents = match crate::session::storage::updates_cache::utf8(&bytes) {
-            Ok(s) if !s.is_empty() => s,
-            _ => return Ok((0, 0, Vec::new())),
-        };
-        let end_offset = raw_contents.len() as u64;
+        // Lossy: one invalid byte spoils only its own line, not the whole transcript.
+        let raw_contents = String::from_utf8_lossy(&bytes);
+        if raw_contents.is_empty() {
+            return Ok((0, 0, Vec::new()));
+        }
+        let end_offset = bytes.len() as u64;
 
         let mut prepared = {
             let _timer = crate::instrumentation_timer!("session.replay.read_and_filter");
-            crate::session::storage::prepare_replay_lines(raw_contents, cursor)
+            crate::session::storage::prepare_replay_lines(&raw_contents, cursor)
         };
         let unfinished_subagents = std::mem::take(&mut prepared.unfinished_subagents);
 

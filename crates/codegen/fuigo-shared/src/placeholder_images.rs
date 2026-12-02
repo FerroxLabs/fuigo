@@ -65,6 +65,35 @@ pub fn display_number_meta(display_number: usize) -> agent_client_protocol::Meta
     meta
 }
 
+/// `_meta` key under which a pasted or dropped image's original file path is recorded on its ACP image block, so the
+/// server can apply Read rules to the file the image came from (its `uri` names the session copy).
+pub const IMAGE_SOURCE_PATH_META_KEY: &str = "fuigo.dev/imageSourcePath";
+
+/// [`display_number_meta`] plus the image's original file path under [`IMAGE_SOURCE_PATH_META_KEY`], when it has one.
+pub fn display_number_meta_with_source(
+    display_number: usize,
+    source_path: Option<&Path>,
+) -> agent_client_protocol::Meta {
+    let mut meta = display_number_meta(display_number);
+    if let Some(path) = source_path {
+        meta.insert(
+            IMAGE_SOURCE_PATH_META_KEY.to_owned(),
+            serde_json::json!(path.to_string_lossy()),
+        );
+    }
+    meta
+}
+
+/// The file an image block was read from: its recorded source path, else its `file://` uri.
+pub fn image_read_path(image: &agent_client_protocol::ImageContent) -> Option<PathBuf> {
+    image
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get(IMAGE_SOURCE_PATH_META_KEY)?.as_str())
+        .map(PathBuf::from)
+        .or_else(|| image.uri.as_deref().and_then(canonical_from_file_uri))
+}
+
 /// Read the `[Image #N]` display number recorded in an image block's `_meta`, if present.
 pub fn display_number_from_meta(meta: Option<&agent_client_protocol::Meta>) -> Option<usize> {
     meta?
@@ -520,7 +549,11 @@ pub fn recover_orphan_placeholders_with_prefixes_and_caps(
                         .uri(format!("file://{}", canonical.display()))
                         // Record the real `[Image #N]` number so it resolves by number
                         // TUI-attached images set it too, so position-based collisions are avoided
-                        .meta(display_number_meta(ph.display_number)),
+                        // The placeholder's own path too: Read rules see it, not only the canonical target in `uri`
+                        .meta(display_number_meta_with_source(
+                            ph.display_number,
+                            Some(Path::new(&ph.path)),
+                        )),
                 );
                 recovered += 1;
             }

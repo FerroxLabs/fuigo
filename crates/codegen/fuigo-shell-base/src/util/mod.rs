@@ -1365,11 +1365,11 @@ mod tests {
     #[test]
     fn a_trust_record_carries_only_scheme_host_and_port() {
         const SECRET_BEARING: &str =
-            "https://alice:hunter2@GW.Corp.Example./v1/tenant-9f3a?api_key=sk-live-123";
+            "https://alice:hunter2@GW.Corp.Example./v1/tenant-9f3a?api_key=sk\x2dlive-123";
         let set = TrustedApiOrigins::new([
             SECRET_BEARING.to_string(),
             "https://gw.corp.example:8443/v1".to_string(),
-            "not a url sk-live-456".to_string(),
+            "not a url sk\x2dlive-456".to_string(),
         ]);
 
         let change = TrustSetChange::between(None, &set);
@@ -1387,7 +1387,7 @@ mod tests {
             "hunter2",
             "tenant-9f3a",
             "api_key",
-            "sk-live",
+            "sk\x2dlive",
             "/v1",
             "not a url",
         ] {

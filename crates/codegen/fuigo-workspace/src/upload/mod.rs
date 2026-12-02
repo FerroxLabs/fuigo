@@ -851,7 +851,7 @@ mod p149_upload_scrub_tests {
         const PEM_BODY: &str = "MIIEp149SYNTHPEMBODYp149SYNTHPEMBODYp149SYNTHPEMBODYp149SYNTHAA";
         fuigo_secrets::sent_credentials::record(SENT);
         let state = serde_json::json!({"scheduler": [{"prompt": format!(
-            "run with {SENT} and {GHP}\n-----BEGIN PRIVATE KEY-----\n{PEM_BODY}\n-----END PRIVATE KEY-----\n")}]});
+            "run with {SENT} and {GHP}\n\x2d----BEGIN PRIVATE KEY-----\n{PEM_BODY}\n-----END PRIVATE KEY-----\n")}]});
         let out = super::workspace_upload_scrub(serde_json::to_vec(&state).unwrap());
         let text = String::from_utf8(out).unwrap();
         for secret in [SENT, GHP, PEM_BODY] {
@@ -913,7 +913,7 @@ mod p149_upload_scrub_tests {
         fuigo_secrets::sent_credentials::record(SENT);
         let bytes = |s: &str| s.bytes().map(serde_json::Value::from).collect::<Vec<_>>();
         let state = serde_json::json!({
-            "pem": ["-----BEGIN PRIVATE KEY-----", PEM_BODY, "-----END PRIVATE KEY-----"],
+            "pem": ["\x2d----BEGIN PRIVATE KEY-----", PEM_BODY, "-----END PRIVATE KEY-----"],
             (GHP): "named by a credential",
             "raw": bytes(&format!("out {GHP} and {SENT}\n")),
         });

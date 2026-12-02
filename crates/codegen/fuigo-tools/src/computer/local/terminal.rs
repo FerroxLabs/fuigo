@@ -592,6 +592,7 @@ struct LocalTerminalActor {
 
     persistent_shell: bool,
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     login_shell_capture: bool,
 
     /// Baked in at construction, not read from a process-global, so a subagent
@@ -1771,6 +1772,7 @@ impl LocalTerminalActor {
         }
     }
 
+    #[cfg_attr(not(unix), allow(unused_variables))]
     async fn collect_shell_state_dumps(&mut self, task_ids: &[String]) {
         #[cfg(unix)]
         if self.persistent_shell {
@@ -3099,6 +3101,7 @@ mod actor_trace {
             .or_insert_with(Instant::now);
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) fn get(event: Event, task_id: &str) -> Option<Instant> {
         let events = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
         events.as_ref()?.get(&(event, task_id.to_owned())).copied()
@@ -3837,7 +3840,7 @@ fn spawn_shell_command(
     };
 
     #[cfg(not(unix))]
-    let mut build_cmd = |with_breakaway: bool| -> std::io::Result<tokio::process::Command> {
+    let build_cmd = |with_breakaway: bool| -> std::io::Result<tokio::process::Command> {
         use windows::Win32::System::Threading::{
             CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
         };
@@ -4080,6 +4083,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn t05_login_capture_and_replay() {
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE
+            .read()
+            .await;
         if crate::util::shell_env_policy::t05_fresh_process("t05_login_capture_and_replay") {
             return;
         }
@@ -4103,6 +4109,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn p86_bash_tool_children_never_see_parent_credentials() {
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE
+            .read()
+            .await;
         if crate::util::shell_env_policy::p86_parent_env(
             "p86_bash_tool_children_never_see_parent_credentials",
         ) {
@@ -5929,6 +5938,9 @@ mod tests {
     /// environment the next command runs under, though that command's `Command` never sets it.
     #[tokio::test]
     async fn the_persistent_shell_hands_the_sandbox_hook_what_its_snapshot_exports() {
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE
+            .read()
+            .await;
         let hook = Arc::new(RestoredRecordingHook::default());
         let backend = LocalTerminalBackend::new_inner(LocalTerminalConfig {
             persistent_shell: true,
@@ -5958,11 +5970,13 @@ mod tests {
 
     /// u46 r2: a hook that leaves every command alone and reports the receipt set for its call (none: `off`).
     #[derive(Default)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct ConfinementHook {
         receipts: std::sync::Mutex<HashMap<String, crate::sandbox_launch::LaunchReceipt>>,
     }
 
     impl ConfinementHook {
+        #[cfg_attr(not(unix), allow(dead_code))]
         fn sandbox(&self, call: &str, grants: &[&str]) {
             self.receipts.lock().unwrap().insert(
                 crate::sandbox_launch::CallId::tool(call).to_string(),
@@ -6002,6 +6016,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn u46_functions_from_a_sandboxed_command_skip_a_less_sandboxed_one() {
+        // The state it carries from call to call must not be dropped by another test registering a credential name.
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE
+            .read()
+            .await;
         let hook = Arc::new(ConfinementHook::default());
         let backend = LocalTerminalBackend::new_inner(LocalTerminalConfig {
             persistent_shell: true,
@@ -6066,6 +6084,9 @@ mod tests {
     /// approved by a grant or an answer runs.
     #[tokio::test]
     async fn u35_persistent_shell_export_that_steers_refuses_every_no_grant_call() {
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE
+            .read()
+            .await;
         crate::sandbox_launch::install_env_judge(crate::sandbox_launch::u35_test_child_judge);
         let backend = LocalTerminalBackend::new_inner(LocalTerminalConfig {
             persistent_shell: true,
@@ -6304,6 +6325,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_persistent_shell_cd_persists() {
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE
+            .read()
+            .await;
         let backend = LocalTerminalBackend::with_persistent_shell();
 
         let result = backend.run(make_request("cd /tmp")).await.unwrap();
@@ -6321,6 +6345,9 @@ mod tests {
     /// A foreground command that runs longer than the dump-read timeout must still leave its state behind.
     #[tokio::test]
     async fn test_persistent_shell_state_survives_long_command() {
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE
+            .read()
+            .await;
         let backend = LocalTerminalBackend::with_persistent_shell();
 
         let result = backend
@@ -6349,6 +6376,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn r1h1_term_ignoring_timeout_does_not_wedge_the_actor() {
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE
+            .read()
+            .await;
         let backend = LocalTerminalBackend::with_persistent_shell();
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("pid");
@@ -6401,6 +6431,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_persistent_shell_env_var_persists() {
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE
+            .read()
+            .await;
         let backend = LocalTerminalBackend::with_persistent_shell();
 
         let result = backend
@@ -6423,6 +6456,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_persistent_shell_clears_gpg_tty() {
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE
+            .read()
+            .await;
         let backend = LocalTerminalBackend::with_persistent_shell();
 
         let mut req = make_request("echo \"[$GPG_TTY]\"");
@@ -6441,6 +6477,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_persistent_shell_function_persists() {
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE
+            .read()
+            .await;
         let backend = LocalTerminalBackend::with_persistent_shell();
 
         let result = backend
@@ -6460,6 +6499,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_persistent_shell_variable_capture() {
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE
+            .read()
+            .await;
         let backend = LocalTerminalBackend::with_persistent_shell();
 
         let result = backend
@@ -6479,6 +6521,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_persistent_shell_deleted_cwd_falls_back_to_request_cwd() {
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE
+            .read()
+            .await;
         let backend = LocalTerminalBackend::with_persistent_shell();
 
         let scratch = tempfile::TempDir::new().unwrap();
@@ -6513,6 +6558,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_persistent_shell_spawn_error_names_missing_cwd() {
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE
+            .read()
+            .await;
         let backend = LocalTerminalBackend::with_persistent_shell();
 
         let scratch = tempfile::TempDir::new().unwrap();
@@ -6541,6 +6589,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_persistent_shell_does_not_inherit_dump_errexit() {
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE
+            .read()
+            .await;
         let backend = LocalTerminalBackend::with_persistent_shell();
 
         let result = backend.run(make_request("true")).await.unwrap();
@@ -7376,6 +7427,9 @@ mod tests {
     /// parallel commands from other tool calls finish normally (checked on both the static and the persistent shell).
     #[tokio::test]
     async fn a_command_timeout_leaves_parallel_commands_running() {
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE
+            .read()
+            .await;
         for persistent in [false, true] {
             let backend = if persistent {
                 LocalTerminalBackend::with_persistent_shell()
@@ -7422,6 +7476,9 @@ mod tests {
     /// owner's commands; another session's and an unowned parallel command finish normally.
     #[tokio::test]
     async fn killing_one_owners_commands_leaves_parallel_commands_of_others_running() {
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE
+            .read()
+            .await;
         for persistent in [false, true] {
             let backend = if persistent {
                 LocalTerminalBackend::with_persistent_shell()
@@ -7482,6 +7539,9 @@ mod tests {
     /// foreground command running to its normal end. (A live foreground command has no task id to kill by.)
     #[tokio::test]
     async fn kill_task_on_one_background_task_leaves_a_parallel_foreground_command_running() {
+        let _gate = crate::util::shell_env_policy::DENYLIST_TEST_GATE
+            .read()
+            .await;
         for persistent in [false, true] {
             let backend = if persistent {
                 LocalTerminalBackend::with_persistent_shell()

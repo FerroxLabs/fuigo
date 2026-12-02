@@ -1,4 +1,6 @@
 // Per-test-case module for the `pty_e2e` integration test crate.
+// Every test here is unix-only, so on other targets its helpers and imports are unused.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 #[allow(unused_imports)]
 use super::common::*;
 

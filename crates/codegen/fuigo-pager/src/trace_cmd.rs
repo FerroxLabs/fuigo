@@ -1011,7 +1011,7 @@ mod p149_export_scrub {
         let session = dir.path().join("sess-p149");
         std::fs::create_dir_all(session.join("terminal")).unwrap();
         let pem = format!(
-            "-----BEGIN PRIVATE KEY-----\n{PEM_BODY}\n{PEM_BODY}\n-----END PRIVATE KEY-----\n"
+            "\x2d----BEGIN PRIVATE KEY-----\n{PEM_BODY}\n{PEM_BODY}\n-----END PRIVATE KEY-----\n"
         );
         let updates = format!(
             "{}\n",

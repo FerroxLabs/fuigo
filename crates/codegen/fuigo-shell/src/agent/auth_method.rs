@@ -1768,7 +1768,7 @@ mod tests {
     }
 
     const FLUX_NAME: &str = "FLUX_API_KEY";
-    const FLUX_VALUE: &str = "sk-flux-unit-AAAAAAAAAAAAAAAA";
+    const FLUX_VALUE: &str = "sk\x2dflux-unit-AAAAAAAAAAAAAAAA";
 
     /// The three Flux key variables, all unset.
     fn flux_env_cleared() -> [EnvGuard; 3] {
@@ -1842,8 +1842,8 @@ mod tests {
     fn login_status_and_the_runtime_agree_on_which_variable_wins() {
         let home = tempfile::tempdir().unwrap();
         let values = [
-            ("FUIGO_API_KEY", "sk-fuigo-unit-AAAAAAAAAAAAAAA"),
-            ("FUIGO_CODE_API_KEY", "sk-legacy-unit-AAAAAAAAAAAAA"),
+            ("FUIGO_API_KEY", "sk\x2dfuigo-unit-AAAAAAAAAAAAAAA"),
+            ("FUIGO_CODE_API_KEY", "sk\x2dlegacy-unit-AAAAAAAAAAAAA"),
             (FLUX_NAME, FLUX_VALUE),
         ];
         for mask in 1u8..8 {

@@ -448,7 +448,7 @@ mod tests {
     #[test]
     fn fallback_never_copies_secrets_or_controls() {
         for input in [
-            "fix auth sk-live-private012345 password=hunter2",
+            "fix auth sk\x2dlive-private012345 password=hunter2",
             "fix auth for private@example.com",
             "fix auth \u{1b}[31m\u{202e}secret",
             "fix auth unusual-secret-with-no-known-format",

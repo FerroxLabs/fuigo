@@ -122,7 +122,14 @@ fn bundle_fd() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let bytes: Vec<u8> = {
-        let resp = reqwest::blocking::get(&url).map_err(|e| {
+        let resp = reqwest::blocking::Client::builder()
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate()
+            .build()?
+            .get(&url)
+            .send().map_err(|e| {
             format!(
                 "Failed to download fd: {e}\nSet FUIGO_TOOLS_BUNDLE_FD_PATH to a local fd for offline builds."
             )
@@ -340,7 +347,14 @@ fn bundle_rg() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let bytes: Vec<u8> = {
-        let resp = reqwest::blocking::get(&url).map_err(|e| {
+        let resp = reqwest::blocking::Client::builder()
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate()
+            .build()?
+            .get(&url)
+            .send().map_err(|e| {
             format!(
                 "Failed to download ripgrep: {}\nSet FUIGO_TOOLS_BUNDLE_RG_PATH to a local rg for offline builds.",
                 e

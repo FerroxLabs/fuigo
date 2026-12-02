@@ -6,7 +6,7 @@ Static review of `6cdc2bec`; no builds, tests, or application code executed. Thr
 
    Exact input, expressed as a Rust string:
    ```rust
-   "-----BEGIN PRIVATE KEY-----\nMIIEowIBAAKCAQEA\u{200b}syntheticbodyline1\nQ29udGludWVkc3ludGhldGljYm9keQ==\n-----END PRIVATE KEY-----\nSQLite uses WAL\n"
+   "<PEM BEGIN marker>\nMIIEowIBAAKCAQEA\u{200b}syntheticbodyline1\nQ29udGludWVkc3ludGhldGljYm9keQ==\n-----END PRIVATE KEY-----\nSQLite uses WAL\n"
    ```
 
    `private_key_body_line` checks raw bytes, so U+200B ends the block. Setting `floor = i` prevents rediscovering its header. Both body lines and the END line then survive: their isolated contents pass `is_safe_memory`. The filtered view can consequently reach the index, embeddings, retrieval and dream input with the key body intact. This is introduced by round 3.

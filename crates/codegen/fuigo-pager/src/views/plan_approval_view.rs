@@ -70,6 +70,8 @@ pub struct PlanApprovalViewState {
     /// Whether a key has reached this review since it opened.
     /// The first key is taken as text for the notes, so a keystroke already in flight when the review appears (the user was typing) cannot fire a one-key shortcut such as `a` (approve).
     pub shortcuts_armed: bool,
+    /// Whether a character key has already been typed into the notes; from then on `a` is text, even if backspace emptied the box.
+    pub note_started: bool,
 }
 
 impl PlanApprovalViewState {
@@ -108,6 +110,7 @@ impl PlanApprovalViewState {
             commenting_range: None,
             stashed_feedback_prompt: None,
             shortcuts_armed: false,
+            note_started: false,
         }
     }
 

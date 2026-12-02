@@ -570,6 +570,10 @@ mod imp {
         })
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "Windows twin of the unix pinned-dir renameat: the persistence sweep renames a direct child of the pinned sessions directory (sweep/pin protocol); not a write inside a session folder"
+    )]
     pub(super) fn rename_child(dir: &PinnedDir, from: &OsStr, to: &OsStr) -> io::Result<()> {
         std::fs::rename(dir.os_path.join(from), dir.os_path.join(to))
     }
@@ -753,6 +757,10 @@ mod imp {
         Some(file)
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "F5-A lock sidecar (5.6): the sweep lock lives next to the session folder, never inside it"
+    )]
     fn open_lock_handle(path: &Path, create_new: bool) -> io::Result<std::fs::File> {
         use std::os::windows::fs::OpenOptionsExt as _;
         // GENERIC_READ | GENERIC_WRITE | DELETE: DELETE so a file created in the wrong place can be removed again

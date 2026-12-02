@@ -48,8 +48,17 @@ try {
     const result = execFileSync(binary, ['--version'], {timeout: 60000, encoding: 'utf8',
         env: {...process.env, HOME: dir, USERPROFILE: dir, FUIGO_HOME: path.join(dir, 'home')}}).trim();
     assert(result.includes(` ${version} `), `Unexpected version: ${result}`);
-    const expectedCommit = process.env.FUIGO_EXPECTED_RELEASE_COMMIT || process.env.GITHUB_SHA;
-    if (expectedCommit) assert(result.includes(expectedCommit.slice(0, 12)), `Wrong source stamp: ${result}`);
+    // `--version` stamps the first 12 hex of the source TREE id, not the commit id. FUIGO_EXPECTED_RELEASE_COMMIT
+    // optionally overrides it and holds an expected source tree id (full or 12 hex); otherwise HEAD^{tree} of this checkout.
+    let expectedTree = process.env.FUIGO_EXPECTED_RELEASE_COMMIT;
+    if (!expectedTree) {
+        try {
+            expectedTree = execFileSync('git', ['-C', path.resolve(__dirname, '../../../../../..'), 'rev-parse', 'HEAD^{tree}'],
+                {encoding: 'utf8'}).trim();
+        } catch (e) { throw new Error(`cannot read the source tree id with git: ${e.message}`); }
+    }
+    assert(/^[0-9a-f]{12,}$/i.test(expectedTree), `bad expected source tree id: ${expectedTree}`);
+    assert(result.includes(`(${expectedTree.slice(0, 12).toLowerCase()})`), `Wrong source stamp: ${result}`);
     // The github-release job lays out the raw binary from this same registry
     // tarball; logging its sha256 lets the release be matched to this run.
     const sha256 = crypto.createHash('sha256').update(raw).digest('hex');

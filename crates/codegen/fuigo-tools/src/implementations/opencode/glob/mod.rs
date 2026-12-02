@@ -1012,6 +1012,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     async fn glob_text(
         cwd: std::path::PathBuf,
         path: Option<String>,

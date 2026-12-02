@@ -43,9 +43,22 @@ use crate::types::RequestId;
 /// That is long enough for cold-start reasoning and short enough to detect dead streams before the user gives up.
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 
-/// Appended once, to the one resend made after the think-only budget is spent.
+/// Carried by every think-only resend, numbered so no resend repeats an earlier request.
 /// An unchanged resend to a deterministic model (temperature 0, fixed seed) replays the same think-only reply.
 const THINK_ONLY_NUDGE: &str = "Your last reply ended after reasoning, with no answer and no tool call. Reply to the user now with a visible answer, or make the tool call you planned.";
+
+/// Replace any earlier think-only nudge with one numbered for this resend, so the request carries exactly one nudge.
+fn set_think_only_nudge(items: &mut Vec<fuigo_sampling_types::ConversationItem>, resend: usize) {
+    use fuigo_sampling_types::conversation::{ContentPart, ConversationItem, SyntheticReason};
+    items.retain(|item| {
+        !matches!(item, ConversationItem::User(u)
+            if u.synthetic_reason == Some(SyntheticReason::SystemReminder)
+                && matches!(u.content.first(), Some(ContentPart::Text { text }) if text.starts_with(THINK_ONLY_NUDGE)))
+    });
+    items.push(ConversationItem::system_reminder(format!(
+        "{THINK_ONLY_NUDGE} (resend {resend})"
+    )));
+}
 
 /// Provider reports are cumulative within an attempt, additive between attempts.
 #[derive(Default)]
@@ -231,6 +244,7 @@ pub(crate) async fn run_request_task(
     let mut doom_retry_count: u32 = 0;
     let mut first_think_only_at: Option<tokio::time::Instant> = None;
     let mut think_only_nudged = false;
+    let mut think_only_nudges = 0usize;
     let mut last_think_only_hash: Option<u64> = None;
     let output_observed = Arc::new(AtomicBool::new(false));
 
@@ -428,11 +442,8 @@ pub(crate) async fn run_request_task(
                         ))
                 {
                     think_only_nudged = true;
-                    request
-                        .items
-                        .push(fuigo_sampling_types::ConversationItem::system_reminder(
-                            THINK_ONLY_NUDGE,
-                        ));
+                    think_only_nudges += 1;
+                    set_think_only_nudge(&mut request.items, think_only_nudges);
                     let attempt = retry_counts.record_resend(true, false);
                     tracing::warn!(
                         target: crate::sampling_log::TARGET,
@@ -443,6 +454,10 @@ pub(crate) async fn run_request_task(
                     emit_retrying(&event_tx, &request_id, attempt, attempt + 1, &err);
                     hand_off_attempt(true, &receipt, &cancel_token).await;
                     continue;
+                }
+                if think_only && !streamed_output {
+                    think_only_nudges += 1;
+                    set_think_only_nudge(&mut request.items, think_only_nudges);
                 }
                 let resent = apply_retry_decision(
                     &err,

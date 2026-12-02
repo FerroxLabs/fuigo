@@ -202,6 +202,29 @@ jobs:
               "$RUNNER_TEMP/protoc/bin/protoc" --version ;;
           esac
 
+      # aws-lc-sys's build script hands cl.exe its source dir in 8.3 short form (GetShortPathNameW), and those
+      # paths end up in the exe as assert/error strings. aws-lc-rs-1.19.0 and aws-lc-sys-0.47.0 both shorten
+      # to AWS-LC~N.0, and N depends on which crate cargo unpacks first, so x64 release bytes changed from run
+      # to run even with /Brepro. The default cargo home also sits under C:\Users\RUNNER~1. So cargo home and
+      # temp move to the workspace drive, with 8.3 creation turned off there, before any crate is unpacked or
+      # restored from cache: GetShortPathNameW then returns the long, stable path. The target dir is already
+      # in the workspace, and target paths are not embedded.
+      - name: Cargo home and temp without 8.3 short names (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          drive="${GITHUB_WORKSPACE:0:2}"
+          [[ "$drive" =~ ^[A-Za-z]:$ ]] || { echo "::error::no drive letter in GITHUB_WORKSPACE=$GITHUB_WORKSPACE"; exit 1; }
+          fsutil 8dot3name set "$drive" 1
+          q="$(fsutil 8dot3name query "$drive" | tr -d '\r')"; echo "$q"
+          # The effective line (fsutil quotes the drive), not the volume-state line: a registry override can still
+          # enable creation.
+          grep -q "^Based on the above settings, 8dot3 name creation is DISABLED on \"$drive\"" <<<"$q" || {
+            echo "::error::8dot3 name creation is not effectively disabled on $drive"; exit 1; }
+          mkdir -p "$drive/a/cargo-home" "$drive/a/tmp"
+          printf '%s\n' "CARGO_HOME=$drive\\a\\cargo-home" "TEMP=$drive\\a\\tmp" "TMP=$drive\\a\\tmp" >> "$GITHUB_ENV"
+
       # No restored target directory under a real release (tag push or dry_run == false): release
       # bytes must be compiled from source, not on top of a cache entry. Dry runs keep the cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -210,10 +233,18 @@ jobs:
           # Linux builds run in the glibc-2.28 container (P199); their cache must not mix
           # with the old ubuntu-24.04 build-script binaries, which need glibc 2.39 and
           # would fail to execute inside the container.
-          key: ${{ matrix.target }}${{ runner.os == 'Linux' && '-glibc228' || '' }}
+          # Windows: '-longpath' drops entries from before cargo home left C:, whose aws-lc objects carry
+          # RUNNER~1/AWS-LC~N.0 paths.
+          key: ${{ matrix.target }}${{ runner.os == 'Linux' && '-glibc228' || '' }}${{ runner.os == 'Windows' && '-longpath' || '' }}
           # Cache the release profile; the default only covers debug.
           cache-targets: true
           cache-on-failure: true
+
+      # Toolchain versions next to the build, so a future byte mismatch between two builds can be attributed.
+      - name: Windows toolchain versions
+        if: runner.os == 'Windows'
+        shell: bash
+        run: scripts/release/windows-toolchain-versions.sh ${{ matrix.target }}
 
       # FUIGO_VERSION marks the binary as a release build. Without it
       # `fuigo_version::IS_DEV_BUILD` is true and the folder-trust gate
@@ -236,6 +267,16 @@ jobs:
             export CARGO_PROFILE_RELEASE_DIST_SPLIT_DEBUGINFO=packed
           fi
           cargo build --profile release-dist --target ${{ matrix.target }} -p fuigo-pager-bin
+
+      # A short-name path in the unsigned exe means the 8.3 step above did not hold (or a cache brought old objects):
+      # those ~N names are not stable across runs, so the release would not be byte-reproducible.
+      - name: No 8.3 short-name paths in the exe (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHON=python scripts/release/test-check-no-short-names.sh
+          python -I scripts/release/check-no-short-names.py "target/${{ matrix.target }}/release-dist/${{ matrix.bin }}"
 
       # Linux: the runner is native, but the build runs in a manylinux_2_28 container
       # (AlmaLinux 8, glibc 2.28, image pinned by digest inside the script) so the binary

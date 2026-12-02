@@ -1,12 +1,17 @@
 //! P118 (backlog row P103): config source tracking for the saved key `FUIGO_API_KEY`, and the two K13 expansion
 //! holes. Red first: every test here fails against the stub / the P70a expanders.
 
+#[cfg(unix)]
+use crate::key_naming::source_may_name_saved_key_at;
 use crate::key_naming::{
     RefusedKeyReference, refusal_notes, refuse_key_references_in_json,
-    refuse_key_references_in_str, refuse_key_references_in_toml, source_may_name_saved_key_at,
+    refuse_key_references_in_str, refuse_key_references_in_toml,
 };
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn p(s: &str) -> PathBuf {
     PathBuf::from(s)
 }

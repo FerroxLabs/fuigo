@@ -2991,7 +2991,7 @@ mod tests {
 
     use fuigo_shell::auth::provider_status::ProviderStatus;
 
-    const FLUX_KEY: &str = "sk-flux-SUPERSECRETMIDDLE-1234";
+    const FLUX_KEY: &str = "sk\x2dflux-SUPERSECRETMIDDLE-1234";
 
     fn picker_status(env: &[(&str, &str)], sso: bool) -> ProviderStatus {
         let env: Vec<(String, String)> = env

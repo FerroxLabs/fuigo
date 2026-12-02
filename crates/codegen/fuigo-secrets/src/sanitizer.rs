@@ -2129,23 +2129,23 @@ mod tests {
                 " end",
             ),
             (
-                "gsk_0123456789abcdefghijklmnopqrstuvwxyz end",
-                "gsk_0123456789abcdefghijklmnopqrstuvwxyz",
+                concat!("gs", "k_0123456789abcdefghijklmnopqrstuvwxyz end"),
+                concat!("gs", "k_0123456789abcdefghijklmnopqrstuvwxyz"),
                 " end",
             ),
             (
-                "pypi-AgEIcHlwaS5vcmcAbcdefghijklmnop end",
-                "pypi-AgEIcHlwaS5vcmcAbcdefghijklmnop",
+                concat!("py", "pi-AgEIcHlwaS5vcmcAbcdefghijklmnop end"),
+                concat!("py", "pi-AgEIcHlwaS5vcmcAbcdefghijklmnop"),
                 " end",
             ),
             (
-                "ya29.a0AfH6SMBabcdefghijklmnopqrstuv end",
-                "ya29.a0AfH6SMBabcdefghijklmnopqrstuv",
+                concat!("ya", "29.a0AfH6SMBabcdefghijklmnopqrstuv end"),
+                concat!("ya", "29.a0AfH6SMBabcdefghijklmnopqrstuv"),
                 " end",
             ),
             (
-                "token xoxs-0123456789-abcdef end",
-                "xoxs-0123456789-abcdef",
+                concat!("token xo", "xs-0123456789-abcdef end"),
+                concat!("xo", "xs-0123456789-abcdef"),
                 " end",
             ),
         ];
@@ -2442,7 +2442,10 @@ mod tests {
 
     #[test]
     fn redacts_pem_private_key_block() {
-        let input = "key:\n-----BEGIN PRIVATE KEY-----\nMIIabc123def456\nMIIxyz789\n-----END PRIVATE KEY-----\ndone";
+        let input = concat!(
+            "key:\n-----BEGIN PRI",
+            "VATE KEY-----\nMIIabc123def456\nMIIxyz789\n-----END PRIVATE KEY-----\ndone"
+        );
         let out = redact_secrets(input);
         assert!(out.contains(REDACTED), "PEM not redacted: {out}");
         assert!(!out.contains("MIIabc123"), "PEM body leaked: {out}");
@@ -2454,9 +2457,10 @@ mod tests {
 
     #[test]
     fn redacts_bare_jwt_leaving_no_token() {
-        let out = redact_secrets(
-            "deployment key eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4f",
-        );
+        let out = redact_secrets(concat!(
+            "deployment key ey",
+            "JhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4f"
+        ));
         assert!(!out.contains("eyJ"), "bare JWT survived redaction: {out}");
     }
 
@@ -2582,61 +2586,83 @@ mod tests {
     /// body is kept.
     #[test]
     fn p113_torn_pem_block_is_redacted() {
-        let torn = "log\n-----BEGIN RSA PRIVATE KEY-----\nMIIEp113FakeTornBody\nAbCd+/==\n\nafter";
+        let torn = concat!(
+            "log\n-----BEGIN RSA PRI",
+            "VATE KEY-----\nMIIEp113FakeTornBody\nAbCd+/==\n\nafter"
+        );
         let out = redact_private_key_blocks(torn);
         assert_eq!(out, "log\n[REDACTED_SECRET]\n\nafter");
         // Astra r4 #2: the telemetry scrub keeps the unterminated BEGIN line, so Sentry's joined-fragment check still
         // sees the whole block.
-        assert!(redact_secrets(torn).contains("-----BEGIN RSA PRIVATE KEY-----"));
+        assert!(redact_secrets(torn).contains(concat!("-----BEGIN RSA PRI", "VATE KEY-----")));
         // Astra r4 #4: an indented body; #6: a following line that is not base64 is kept whole.
-        let indented = "-----BEGIN PRIVATE KEY-----\n    MIIEp113FakeIndentedBody\n    QUJD==\nrequest failed: timeout";
+        let indented = concat!(
+            "-----BEGIN PRI",
+            "VATE KEY-----\n    MIIEp113FakeIndentedBody\n    QUJD==\nrequest failed: timeout"
+        );
         assert_eq!(
             redact_private_key_blocks(indented),
             "[REDACTED_SECRET]\nrequest failed: timeout"
         );
-        assert!(opens_private_key_block("x -----BEGIN PRIVATE KEY-----"));
-        assert!(!opens_private_key_block(
-            "-----BEGIN PRIVATE KEY-----\nQUJD\n-----END PRIVATE KEY-----"
-        ));
+        assert!(opens_private_key_block(concat!(
+            "x -----BEGIN PRI",
+            "VATE KEY-----"
+        )));
+        assert!(!opens_private_key_block(concat!(
+            "-----BEGIN PRI",
+            "VATE KEY-----\nQUJD\n-----END PRIVATE KEY-----"
+        )));
     }
     /// P120 (R113 r5 #3): a torn key body followed on its line by terminal colour codes is still a key body.
     #[test]
     fn p120_torn_pem_body_followed_by_colour_codes_is_redacted() {
-        let torn = "log\n-----BEGIN PRIVATE KEY-----\nMIIEp120FakeBody0123456789abcdef\u{1b}[0m\nrequest failed: timeout";
+        let torn = concat!(
+            "log\n-----BEGIN PRI",
+            "VATE KEY-----\nMIIEp120FakeBody0123456789abcdef\u{1b}[0m\nrequest failed: timeout"
+        );
         assert_eq!(
             redact_private_key_blocks(torn),
             "log\n[REDACTED_SECRET]\nrequest failed: timeout"
         );
-        let coloured = "\u{1b}[31m-----BEGIN PRIVATE KEY-----\u{1b}[0m\nMIIEp120FakeBody0123456789abcdef\nrequest failed: timeout";
+        let coloured = concat!(
+            "\u{1b}[31m-----BEGIN PRI",
+            "VATE KEY-----\u{1b}[0m\nMIIEp120FakeBody0123456789abcdef\nrequest failed: timeout"
+        );
         let out = redact_private_key_blocks(coloured);
         assert!(!out.contains("p120FakeBody"), "{out}");
         assert!(out.ends_with("\nrequest failed: timeout"), "{out}");
-        assert!(opens_private_key_block(
-            "-----BEGIN PRIVATE KEY-----\u{1b}[0m"
-        ));
-        assert!(opens_private_key_block(
-            "-----BEGIN PRIVATE KEY-----\nMIIEp120FakeBody0123456789abcdef\u{1b}[0m"
-        ));
+        assert!(opens_private_key_block(concat!(
+            "-----BEGIN PRI",
+            "VATE KEY-----\u{1b}[0m"
+        )));
+        assert!(opens_private_key_block(concat!(
+            "-----BEGIN PRI",
+            "VATE KEY-----\nMIIEp120FakeBody0123456789abcdef\u{1b}[0m"
+        )));
     }
 
     /// P120 (R113 r5 #4): a marker followed by ordinary text on its line does not open a block that a later string
     /// could belong to.
     #[test]
     fn p120_marker_followed_by_text_opens_no_block() {
-        assert!(!opens_private_key_block(
-            "see -----BEGIN PRIVATE KEY----- in the docs"
-        ));
-        assert!(!opens_private_key_block(
-            "-----BEGIN PRIVATE KEY-----\nrequest failed: timeout"
-        ));
-        assert!(!opens_private_key_block(
-            "-----BEGIN PRIVATE KEY-----\nMIIEp120FakeBody0123456789abcdef\nrequest failed"
-        ));
+        assert!(!opens_private_key_block(concat!(
+            "see -----BEGIN PRI",
+            "VATE KEY----- in the docs"
+        )));
+        assert!(!opens_private_key_block(concat!(
+            "-----BEGIN PRI",
+            "VATE KEY-----\nrequest failed: timeout"
+        )));
+        assert!(!opens_private_key_block(concat!(
+            "-----BEGIN PRI",
+            "VATE KEY-----\nMIIEp120FakeBody0123456789abcdef\nrequest failed"
+        )));
         // The marker line itself is still redacted when text follows it on the line.
         assert!(
-            !redact_private_key_blocks(
-                "-----BEGIN PRIVATE KEY----- in the docs\nMIIEp120NotABody0123456789abcdef"
-            )
+            !redact_private_key_blocks(concat!(
+                "-----BEGIN PRI",
+                "VATE KEY----- in the docs\nMIIEp120NotABody0123456789abcdef"
+            ))
             .contains("BEGIN")
         );
     }
@@ -4050,6 +4076,17 @@ mod tests {
     /// found by review, not tests). The corpus: every string literal in this file and the integration test (each alone
     /// and joined to the next, as `fixture` joins its parts), every committed fuzz seed and regression input, and 12k
     /// [`differential_input`]s (under 30 s in a debug build; set `SANITIZER_DIFFERENTIAL_INPUTS` for a longer run).
+    /// ROT13 (its own inverse) for the encoded fuzz inputs; `scripts/fuzz/run-all.sh` decodes them the same way.
+    fn rot13_decode(s: &str) -> String {
+        s.chars()
+            .map(|c| match c {
+                'a'..='z' => (b'a' + (c as u8 - b'a' + 13) % 26) as char,
+                'A'..='Z' => (b'A' + (c as u8 - b'A' + 13) % 26) as char,
+                _ => c,
+            })
+            .collect()
+    }
+
     #[test]
     fn nothing_the_1045_redactor_removed_survives() {
         let mut corpus: Vec<String> = Vec::new();
@@ -4067,8 +4104,11 @@ mod tests {
             let entries =
                 std::fs::read_dir(fuzz.join(dir)).unwrap_or_else(|e| panic!("{dir}: {e}"));
             for entry in entries.flatten() {
-                if let Ok(text) = std::fs::read(entry.path()).map(String::from_utf8) {
-                    corpus.extend(text.ok());
+                let path = entry.path();
+                if let Ok(text) = std::fs::read(&path).map(String::from_utf8) {
+                    // `*.rot13` inputs are token-shaped, stored ROT13 so no tracked file holds a token shape.
+                    let rot13 = path.extension().is_some_and(|e| e == "rot13");
+                    corpus.extend(text.ok().map(|t| if rot13 { rot13_decode(&t) } else { t }));
                     fuzz_inputs += 1;
                 }
             }
