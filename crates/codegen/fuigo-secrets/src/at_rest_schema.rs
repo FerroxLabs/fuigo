@@ -1141,6 +1141,8 @@ pub(crate) const WORDS: &[&str] = &[
     "optional_pending_attempts",
     "originClient",
     "originFamily",
+    "originPromptId",
+    "origin_prompt_id",
     "originalBytes",
     "originalHeadWithheld",
     "originalHeight",
