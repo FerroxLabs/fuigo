@@ -8,9 +8,12 @@
   clients can bind them to the right turn. Every MCP `tools/call` made inside a prompt already carried `_meta.promptId`
   and `originPromptId` (since 1.0.48), but a subagent's calls sent `originPromptId: null`. A client that ties a shared
   engine's tool calls to its own prompt could not attribute them.
-  - The origin is now recorded when the work is asked for. This covers direct and nested subagents, a message sent to a
-    running subagent, and agents started by a workflow.
+  - The origin is now recorded when the work is asked for. This covers direct and nested subagents, and agents started by
+    a workflow.
   - A finished subagent that is woken by a new message names the prompt that woke it, not the one that first started it.
+  - Known limit: if a later prompt sends a message to a subagent that is still working, the calls in that running turn
+    keep the `originPromptId` of the prompt that started the turn. If that turn ends before it takes the message in, the
+    message runs as its own turn, and the calls in that turn still send `originPromptId: null`.
   - The new field names, `originPromptId` and `origin_prompt_id`, are on the list of Fuigo's own field names that the
     secret scrubber leaves unchanged in saved sessions.
 
