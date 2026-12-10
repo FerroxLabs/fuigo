@@ -23,6 +23,8 @@ pub struct ActiveAgentMessageRequest {
     subagent_id: String,
     text: Arc<str>,
     operation: ActiveAgentMessageOperation,
+    /// Design A7: the sending turn's client prompt, captured when the message is sent.
+    origin_prompt_id: Option<String>,
 }
 
 impl ActiveAgentMessageRequest {
@@ -59,6 +61,7 @@ impl ActiveAgentMessageRequest {
             subagent_id: subagent_id.trim().to_owned(),
             text,
             operation,
+            origin_prompt_id: None,
         })
     }
 
@@ -72,6 +75,7 @@ impl ActiveAgentMessageRequest {
             subagent_id: String::new(),
             text: Arc::from(""),
             operation: ActiveAgentMessageOperation::Queue,
+            origin_prompt_id: None,
         }
     }
 
@@ -85,6 +89,17 @@ impl ActiveAgentMessageRequest {
 
     pub fn operation(&self) -> ActiveAgentMessageOperation {
         self.operation
+    }
+
+    /// Names the client prompt the message's work belongs to (design A7).
+    #[must_use]
+    pub fn with_origin_prompt_id(mut self, origin_prompt_id: Option<String>) -> Self {
+        self.origin_prompt_id = origin_prompt_id;
+        self
+    }
+
+    pub fn origin_prompt_id(&self) -> Option<&str> {
+        self.origin_prompt_id.as_deref()
     }
 }
 
@@ -102,6 +117,8 @@ pub struct ActiveAgentMessageDelivery {
     message: ActiveAgentMessage,
     operation: ActiveAgentMessageOperation,
     admission_lease: Arc<ActiveMessageAdmissionLease>,
+    /// Design A7: the sending turn's client prompt; a message that runs as its own turn names it as its origin.
+    origin_prompt_id: Option<String>,
 }
 
 impl ActiveAgentMessageDelivery {
@@ -109,12 +126,18 @@ impl ActiveAgentMessageDelivery {
         message: ActiveAgentMessage,
         operation: ActiveAgentMessageOperation,
         admission_lease: Arc<ActiveMessageAdmissionLease>,
+        origin_prompt_id: Option<String>,
     ) -> Self {
         Self {
             message,
             operation,
             admission_lease,
+            origin_prompt_id,
         }
+    }
+
+    pub fn origin_prompt_id(&self) -> Option<&str> {
+        self.origin_prompt_id.as_deref()
     }
 
     pub fn message(&self) -> &ActiveAgentMessage {

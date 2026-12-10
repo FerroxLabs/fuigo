@@ -948,6 +948,9 @@ impl SessionActor {
                     agent_budget: None,
                     effort: None,
                     resume_run_id: None,
+                    // Design A7: a slash-command launch runs in the user's prompt turn.
+                    origin_prompt_id:
+                        fuigo_tools::implementations::fuigo_build::task::types::current_origin_prompt_id(),
                 };
                 let launched = self.workflow_manager.lock().await.launch(resolved, spec);
                 match launched {

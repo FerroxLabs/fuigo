@@ -17,6 +17,12 @@ impl SessionActor {
         completion_tx: mpsc::UnboundedSender<super::turn_task::TurnCompletionMsg>,
     ) {
         let message = delivery.message().clone();
+        // Design A7: a message that runs as its own turn names the sending turn's client prompt as its origin
+        // (`prompt_scope_for_turn` reads it for a `ParentAgentMessage`).
+        self.tool_context.prompt_scope.set_internal_origin(
+            &parent_message_prompt_id(&message.message_id),
+            delivery.origin_prompt_id().map(str::to_owned),
+        );
         self.admit_parent_agent_message_with(
             message,
             receipt_sink,
@@ -50,7 +56,7 @@ impl SessionActor {
         };
 
         self.ensure_prefix_ready().await;
-        let prompt_id = format!("parent-message-{}", message.message_id);
+        let prompt_id = parent_message_prompt_id(&message.message_id);
         let committed_message_id = message.message_id.clone();
         let input_origin = InputOrigin::new(super::PromptOrigin::ParentAgentMessage {
             message_id: message.message_id,
@@ -153,6 +159,10 @@ impl SessionActor {
         )
         .await;
     }
+}
+
+fn parent_message_prompt_id(message_id: &str) -> String {
+    format!("parent-message-{message_id}")
 }
 
 #[cfg(test)]

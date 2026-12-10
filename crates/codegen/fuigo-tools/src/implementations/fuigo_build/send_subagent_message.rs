@@ -265,7 +265,9 @@ impl fuigo_tool_runtime::Tool for SendSubagentMessageTool {
             input.text,
             operation,
         ) {
-            Ok(request) => request,
+            Ok(request) => request.with_origin_prompt_id(
+                crate::implementations::fuigo_build::task::types::current_origin_prompt_id(),
+            ),
             Err(outcome) => return Ok(outcome.into()),
         };
 

@@ -1743,6 +1743,7 @@ pub(crate) async fn spawn_session_actor(
                     continue;
                 }
                 let input = req.input;
+                let origin_prompt_id = req.origin_prompt_id;
                 if let Err(detail) = input.validate() {
                     let _ = ack.send(WorkflowLaunchAck::Rejected {
                         code: "workflow_invalid_input",
@@ -1860,6 +1861,7 @@ pub(crate) async fn spawn_session_actor(
                     agent_budget: input.agent_budget,
                     effort: None,
                     resume_run_id,
+                    origin_prompt_id,
                 };
                 let launch_outcome = {
                     let mut mgr = manager.lock().await;

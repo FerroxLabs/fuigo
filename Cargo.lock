@@ -5527,6 +5527,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "fs2",
+ "fuigo-acp-lib",
  "fuigo-auth",
  "fuigo-computer-hub-core",
  "fuigo-computer-hub-sdk",

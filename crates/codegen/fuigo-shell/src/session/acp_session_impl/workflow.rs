@@ -57,6 +57,9 @@ impl SessionActor {
             agent_budget: parsed.agent_budget,
             effort: parsed.effort,
             resume_run_id: None,
+            // Design A7: a slash-command launch runs in the user's prompt turn.
+            origin_prompt_id:
+                fuigo_tools::implementations::fuigo_build::task::types::current_origin_prompt_id(),
         };
         let launched = self.workflow_manager.lock().await.launch(resolved, spec);
         match launched {
@@ -251,6 +254,8 @@ impl SessionActor {
                     agent_budget,
                     effort: None,
                     resume_run_id: Some(full_id.clone()),
+                    // Design A7: a slash-command launch runs in the user's prompt turn.
+                    origin_prompt_id: fuigo_tools::implementations::fuigo_build::task::types::current_origin_prompt_id(),
                 };
                 match self.workflow_manager.lock().await.launch(resolved, spec) {
                     Ok((rid, outcome_rx)) => {

@@ -82,6 +82,8 @@ pub(crate) struct WorkflowHostParams {
         fuigo_tools::implementations::fuigo_build::task::types::SubagentEvent,
     >,
     pub parent_session_id: String,
+    /// Design A7: the launching turn's client prompt, carried to every agent the run spawns.
+    pub origin_prompt_id: Option<String>,
     pub allow_fork_context: bool,
     pub effort: Option<fuigo_sampling_types::ReasoningEffort>,
     pub templates: std::collections::HashMap<String, String>,
@@ -554,6 +556,7 @@ impl HostService {
                         capability_mode,
                         isolation,
                         output_schema: None,
+                        origin_prompt_id: self.params.origin_prompt_id.clone(),
                         ..Default::default()
                     },
                     run_in_background: false,
@@ -1034,6 +1037,7 @@ mod tests {
                 notify,
                 subagent_event_tx,
                 parent_session_id: "parent".into(),
+                origin_prompt_id: None,
                 allow_fork_context: false,
                 effort: None,
                 templates: Default::default(),
