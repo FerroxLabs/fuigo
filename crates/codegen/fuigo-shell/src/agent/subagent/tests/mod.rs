@@ -341,6 +341,52 @@ async fn task_prompt_is_sent_with_the_subagent_task_origin() {
     }
     assert!(seen, "the task prompt command was sent");
 }
+/// Design A7 (Murage P15): a subagent's turn is an internal turn rooted in the parent prompt that spawned it, so every
+/// MCP `tools/call` the child makes carries `originPromptId` = the parent client prompt (its `promptId` is the child's own).
+#[tokio::test(start_paused = true)]
+async fn a_subagent_turn_is_rooted_in_the_parent_prompt() {
+    use crate::session::prompt_scope::{self as ps, PromptScope};
+    let parent = std::sync::Arc::new(ps::PromptScopeRegistry::default());
+    ps::register_session("a7-parent", &parent);
+    parent.begin_turn(&PromptScope::client("a7-p1"));
+    let child = std::sync::Arc::new(ps::PromptScopeRegistry::default());
+    ps::register_session("a7-child", &child);
+    let (child_handle, mut cmd_rx, _signals_actor) = wedged_child_handle();
+    let cancel_token = CancellationToken::new();
+    cancel_token.cancel();
+    let mut request = auto_wake_test_request("a7-child");
+    request.parent_session_id = "a7-parent".into();
+    request.parent_prompt_id = Some("a7-p1".into());
+    let _ = tokio::time::timeout(
+        20 * CHILD_ACTOR_ACK_TIMEOUT,
+        run_one_turn_attempt(OneTurnAttemptInput {
+            child_handle: &child_handle,
+            request: &request,
+            worktree_path: None,
+            task_prompt_text: "task",
+            inherited_tool_overrides: None,
+            gcs_bucket_url: None,
+            gcs_upload_method: None,
+            cancel_token,
+            child_run_started_at: std::time::Instant::now(),
+            prompt_admitted: tokio::sync::oneshot::channel().0,
+        }),
+    )
+    .await;
+    let mut child_prompt_id = None;
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if let SessionCommand::Prompt { prompt_id, .. } = cmd {
+            child_prompt_id = Some(prompt_id);
+        }
+    }
+    let child_prompt_id = child_prompt_id.expect("the task prompt command was sent");
+    // what `prompt_scope_for_turn` reads when the child turn starts (its origin is `SubagentTask`)
+    assert_eq!(
+        child.take_internal_origin(&child_prompt_id),
+        Some(Some("a7-p1".to_string())),
+        "the child turn names the parent prompt as its root"
+    );
+}
 /// Regression: a wedged child actor must not park teardown on the
 /// streaming-capture take; the capture is skipped in bounded time.
 #[tokio::test(start_paused = true)]

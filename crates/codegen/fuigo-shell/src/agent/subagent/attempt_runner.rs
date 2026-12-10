@@ -85,6 +85,21 @@ pub(super) async fn run_one_turn_attempt(
     }
     let (prompt_tx, prompt_rx) = oneshot::channel::<SubagentPromptTurnResult>();
     let child_prompt_id = uuid::Uuid::now_v7().to_string();
+    // Design A7: the child turn's work (its MCP `tools/call` included) names the parent prompt's root as its origin.
+    if let Some(child) = crate::session::prompt_scope::registry_for_session(&input.request.id) {
+        let origin = input
+            .request
+            .parent_prompt_id
+            .as_deref()
+            .and_then(|parent| {
+                crate::session::prompt_scope::registry_for_session(
+                    &input.request.parent_session_id,
+                )?
+                .turn_origin(parent)
+                .flatten()
+            });
+        child.set_internal_origin(&child_prompt_id, origin);
+    }
     let turn_started_at = chrono::Utc::now().to_rfc3339();
     let _ = input.child_handle.cmd_tx.send(SessionCommand::Prompt {
         prompt_id: child_prompt_id.clone(),

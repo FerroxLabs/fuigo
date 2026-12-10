@@ -488,3 +488,62 @@ async fn dropping_a_call_as_it_times_out_still_sends_one_cancel() {
         assert_eq!(ids.len(), 1);
     }
 }
+
+/// Design A7 (Murage P15, mounted engine reuse): every outgoing `tools/call` made by the agent's own tool path carries the
+/// prompt scope bound where its work started, in `params._meta`, so Murage's relay can refuse a call from an earlier prompt's
+/// background work after it hands this process to the owner's next turn. Murage refuses a call that carries no origin.
+#[tokio::test]
+async fn an_agent_tool_call_carries_the_prompt_scope_bound_at_its_origin() {
+    let (client, tool, received) = ready_tool_client(None, /* reply */ true).await;
+    let ew = fuigo_session_events::EventWriter::noop();
+    let (mut reconnect, mut is_timeout) = (false, false);
+    // outside any prompt: no pair at all
+    tool.try_call_tool(
+        &client,
+        &serde_json::json!({}),
+        &mut reconnect,
+        &mut is_timeout,
+        &ew,
+    )
+    .await
+    .expect("the recording server answers");
+    fuigo_acp_lib::prompt_scope::PromptScope::client("p1")
+        .scope(tool.try_call_tool(
+            &client,
+            &serde_json::json!({}),
+            &mut reconnect,
+            &mut is_timeout,
+            &ew,
+        ))
+        .await
+        .expect("the recording server answers");
+    // background work of p1 that runs on as an internal turn: its own id, rooted in p1
+    fuigo_acp_lib::prompt_scope::PromptScope::internal("bg-1", Some("p1".to_string()))
+        .scope(tool.try_call_tool(
+            &client,
+            &serde_json::json!({}),
+            &mut reconnect,
+            &mut is_timeout,
+            &ew,
+        ))
+        .await
+        .expect("the recording server answers");
+    // `_meta` also carries the MCP protocol keys (protocolVersion, clientInfo, ...): only the pair is asserted
+    let pair =
+        |m: serde_json::Value| (m.get("promptId").cloned(), m.get("originPromptId").cloned());
+    assert_eq!(
+        messages_with_method(&received, "tools/call", "/params/_meta")
+            .into_iter()
+            .map(pair)
+            .collect::<Vec<_>>(),
+        vec![
+            (None, None),
+            (Some(serde_json::json!("p1")), Some(serde_json::json!("p1"))),
+            (
+                Some(serde_json::json!("bg-1")),
+                Some(serde_json::json!("p1"))
+            ),
+        ],
+        "each call in a prompt names the prompt whose work made it; a call outside one carries no pair"
+    );
+}
