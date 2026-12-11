@@ -2152,6 +2152,13 @@ impl MvpAgent {
     ) {
         let session_id = session_id.clone();
         let persisted_model = summary.current_model_id.clone();
+        // The choice below is made before a list that can still come: not without a credential to ask for it, and a custom
+        // address takes a key only. Read before the catalog, so a list that lands in between does not save a stale choice.
+        let list_missing = !self.models_manager.has_fetched_real_catalog()
+            && crate::util::config::resolve_remote_fetch_enabled()
+            && self.models_manager.catalog_fetch_has_credential()
+            && (!self.models_manager.endpoints().has_custom_endpoint()
+                || crate::agent::auth_method::has_fuigo_api_key_env());
         let models = self.models_manager.models();
         let available = self.models_manager.available();
         self.session_registry.take_unavailable_model(&session_id);
@@ -2264,6 +2271,7 @@ impl MvpAgent {
             final_model_id = %model_id.0,
             "load_session: resolved final model_id for set_session_model"
         );
+        let temporary = list_missing && model_id != summary.current_model_id;
         {
             let _timer = crate::instrumentation_timer!("session.restore_model");
             let restore_effort = initial_reasoning_effort.or(summary.reasoning_effort);
@@ -2296,6 +2304,19 @@ impl MvpAgent {
                     session_id = %session_id.0,
                     error = ?err,
                     "load_session: restoring persisted model/effort failed; session keeps spawn defaults"
+                );
+            }
+            // For this process only: with the list, the next load finds the saved model again.
+            if temporary
+                && let Some(handle) = self.resident_handle(&session_id)
+            {
+                let _ = handle.persistence_tx.send(
+                    crate::session::persistence::PersistenceMsg::CurrentModel {
+                        model_id: summary.current_model_id.clone(),
+                        agent_name: summary.agent_name.clone(),
+                        reasoning_effort: Some(restore_effort),
+                        context_window: Some(summary.context_window),
+                    },
                 );
             }
         }

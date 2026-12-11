@@ -281,10 +281,10 @@ pub(crate) fn resolve_prefetch_env_from_parts(
 
     let model_fetch_auth = ModelFetchAuth::resolve(&endpoints, auth.is_some());
 
-    if auth.is_none()
-        && !endpoints.has_custom_endpoint()
-        && model_fetch_auth == ModelFetchAuth::Session
-    {
+    // A custom address takes an API key only: without one the fetch fails unsent, and spends the boot's one wait for the list.
+    let no_credential = model_fetch_auth == ModelFetchAuth::Session
+        || (endpoints.has_custom_endpoint() && !crate::agent::auth_method::has_fuigo_api_key_env());
+    if auth.is_none() && no_credential {
         return None;
     }
 

@@ -2065,6 +2065,7 @@ fn prefetch_env_none_when_remote_fetch_disabled_despite_credentials() {
 #[test]
 #[serial]
 fn prefetch_env_resolves_when_remote_fetch_enabled() {
+    let _unset_flux = EnvGuard::unset("FLUX_API_KEY");
     let _unset = EnvGuard::unset("FUIGO_API_KEY");
     let _unset_legacy = EnvGuard::unset("FUIGO_CODE_API_KEY");
     let endpoints = config::EndpointsConfig {
@@ -2076,6 +2077,16 @@ fn prefetch_env_resolves_when_remote_fetch_enabled() {
         resolve_prefetch_env_from_parts(None, config::EndpointsConfig::default(), true).is_none(),
         "no credentials and no custom endpoint must stay a no-prefetch launch",
     );
+    let custom = config::EndpointsConfig {
+        models_base_url: Some("https://custom.example.com".to_owned()),
+        ..config::EndpointsConfig::default()
+    };
+    assert!(
+        resolve_prefetch_env_from_parts(None, custom.clone(), true).is_none(),
+        "a custom endpoint takes a key only: without one nothing is sent, and the boot's wait is kept for the saved key",
+    );
+    let _key = EnvGuard::set("FUIGO_API_KEY", "test-key");
+    assert!(resolve_prefetch_env_from_parts(None, custom, true).is_some());
 }
 
 #[tokio::test]

@@ -831,8 +831,8 @@ impl ModelsManager {
         self.inner.catalog.read().prefetched.clone()
     }
 
-    #[cfg(test)]
-    fn has_fetched_real_catalog(&self) -> bool {
+    /// Whether the catalog came from a fetch or a fresh disk copy, not the bundled defaults.
+    pub(crate) fn has_fetched_real_catalog(&self) -> bool {
         self.inner.catalog.read().has_fetched_real_catalog
     }
 
