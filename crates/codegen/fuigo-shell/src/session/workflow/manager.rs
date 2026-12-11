@@ -32,6 +32,8 @@ pub(crate) struct LaunchSpec {
     pub agent_budget: Option<u64>,
     pub effort: Option<ReasoningEffort>,
     pub resume_run_id: Option<String>,
+    /// Design A7: the launching turn's client prompt; the run's agents name it as their origin.
+    pub origin_prompt_id: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -304,6 +306,7 @@ impl WorkflowManager {
                 notify: self.notify.clone(),
                 subagent_event_tx: self.subagent_event_tx.clone(),
                 parent_session_id: self.session_id.clone(),
+                origin_prompt_id: spec.origin_prompt_id.clone(),
                 allow_fork_context,
                 effort: spec.effort,
                 templates: self.templates.clone(),
@@ -1208,6 +1211,7 @@ mod tests {
             agent_budget: None,
             effort: None,
             resume_run_id: None,
+            origin_prompt_id: None,
         }
     }
 

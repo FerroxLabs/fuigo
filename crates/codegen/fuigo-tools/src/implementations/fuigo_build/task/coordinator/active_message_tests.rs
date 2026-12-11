@@ -620,6 +620,35 @@ async fn woken_child_completion_surfaces_to_the_parent() {
     );
 }
 
+/// Design A7: a woken child's turn names the WAKING prompt as its origin, captured when the message was sent. The wake
+/// clones the completed request, so the spawning prompt's origin must not ride along (nor stay when the sender has
+/// none), and `parent_prompt_id` stays cleared so cancelling the sender does not cancel the wake.
+#[tokio::test]
+async fn a_wake_carries_the_waking_prompt_as_its_origin() {
+    for (waking, want) in [(Some("p2"), Some("p2")), (None, None)] {
+        let (mut coordinator, command_tx, admission_tx, _admissions, mut wake) =
+            wake_fixture_with_config(CoordinatorConfig::default());
+        insert_child(&mut coordinator, admission_tx, "child", "parent");
+        if let Some(child) = coordinator.active.get_mut("child") {
+            child.request.runtime_overrides.origin_prompt_id = Some("p1".to_owned());
+        }
+        finish_child(&mut coordinator, "child");
+        let response = begin_send_from(&mut coordinator, &command_tx, "child", "parent", waking);
+        run_until_started(&mut coordinator).await;
+        let woken = wake.runs.try_recv().expect("wake incarnation ran");
+        assert!(matches!(
+            response_outcome(response).await,
+            ActiveAgentMessageOutcome::Accepted { .. }
+        ));
+        assert_eq!(
+            woken.runtime_overrides.origin_prompt_id.as_deref(),
+            want,
+            "waking prompt {waking:?}"
+        );
+        assert_eq!(woken.parent_prompt_id, None);
+    }
+}
+
 /// A child whose completion cannot surface (`surface_completion: false` — a
 /// reparented grandchild, or a harness-internal spawn the model must never
 /// see) still passes every ownership check, so without an explicit refusal a
@@ -798,9 +827,22 @@ fn begin_send<R: TestChildRunner>(
     id: &str,
     parent: &str,
 ) -> oneshot::Receiver<ActiveAgentMessageOutcome> {
+    begin_send_from(coordinator, command_tx, id, parent, None)
+}
+
+/// [`begin_send`] from a turn of client prompt `origin` (design A7).
+fn begin_send_from<R: TestChildRunner>(
+    coordinator: &mut SubagentCoordinator<R>,
+    command_tx: &crate::implementations::fuigo_build::task::backend::SubagentCoordinatorSender,
+    id: &str,
+    parent: &str,
+    origin: Option<&str>,
+) -> oneshot::Receiver<ActiveAgentMessageOutcome> {
     let (respond_to, response_rx) = oneshot::channel();
     let request = SubagentActiveMessageRequest {
-        request: ActiveAgentMessageRequest::try_new(id, "follow up").unwrap(),
+        request: ActiveAgentMessageRequest::try_new(id, "follow up")
+            .unwrap()
+            .with_origin_prompt_id(origin.map(str::to_owned)),
         parent_session_id: parent.to_owned(),
         respond_to,
     };

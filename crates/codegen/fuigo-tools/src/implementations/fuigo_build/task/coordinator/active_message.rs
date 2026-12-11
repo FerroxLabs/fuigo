@@ -573,6 +573,10 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         wake_request.resume_from = Some(subagent_id.clone());
         wake_request.fork_context = false;
         wake_request.parent_prompt_id = None;
+        // Design A7: the woken turn's origin is the WAKING prompt (assigned even when `None`, so a later wake never
+        // inherits an earlier prompt's id from the cloned request).
+        wake_request.runtime_overrides.origin_prompt_id =
+            request.origin_prompt_id().map(str::to_owned);
         // No caller awaits a wake: it is background work whose completion
         // reports through the usual background-completion notice.
         wake_request.run_in_background = true;
@@ -745,6 +749,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 },
                 request.operation(),
                 Arc::clone(&lease),
+                request.origin_prompt_id().map(str::to_owned),
             ));
         self.active_messages.push(ActiveMessageFuture {
             subagent_id: request.subagent_id().to_owned(),

@@ -682,6 +682,7 @@ impl fuigo_tool_runtime::Tool for TaskTool {
                 output_token_budget: None,
                 output_schema: None,
                 loop_task_id: None,
+                origin_prompt_id: types::current_origin_prompt_id(),
             },
             run_in_background: input.run_in_background,
             // Model-spawned subagents must still appear in the idle reminder.

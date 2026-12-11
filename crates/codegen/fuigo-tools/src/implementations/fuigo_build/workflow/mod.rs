@@ -253,6 +253,8 @@ impl WorkflowToolInput {
 #[derive(Debug)]
 pub struct WorkflowLaunchRequest {
     pub input: WorkflowToolInput,
+    /// Design A7: the launching turn's client prompt; the run's agents name it as their origin.
+    pub origin_prompt_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -409,7 +411,14 @@ impl fuigo_tool_runtime::Tool for WorkflowTool {
 
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<WorkflowLaunchAck>();
         sender
-            .send((WorkflowLaunchRequest { input }, ack_tx))
+            .send((
+                WorkflowLaunchRequest {
+                    input,
+                    origin_prompt_id:
+                        crate::implementations::fuigo_build::task::types::current_origin_prompt_id(),
+                },
+                ack_tx,
+            ))
             .map_err(|_| {
                 fuigo_tool_runtime::ToolError::custom(
                     "workflow_channel_closed",

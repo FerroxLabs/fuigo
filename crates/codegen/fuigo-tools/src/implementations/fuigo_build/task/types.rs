@@ -213,6 +213,14 @@ pub struct SubagentRuntimeOverrides {
     pub output_token_budget: Option<u64>,
     pub output_schema: Option<serde_json::Value>,
     pub loop_task_id: Option<String>,
+    /// Design A7: the client prompt whose work made this spawn (the `originPromptId` of the turn that asked for it),
+    /// captured when it was asked for. The child's turn names it as its origin. `None` outside a prompt.
+    pub origin_prompt_id: Option<String>,
+}
+
+/// Design A7: the client prompt the calling work belongs to (the bound scope's `originPromptId`), `None` outside one.
+pub fn current_origin_prompt_id() -> Option<String> {
+    fuigo_acp_lib::PromptScope::current().and_then(|scope| scope.origin_prompt_id)
 }
 
 /// Re-export of [`fuigo_tool_types::is_not_sentinel`] for existing call sites.

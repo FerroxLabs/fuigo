@@ -839,9 +839,8 @@ impl SessionActor {
                 model,
                 ..
             } => {
-                if let Some(parent_id) = resumed_from {
-                    debug_assert_ne!(parent_id, subagent_id, "subagent cannot resume itself");
-                }
+                // A wake continues a completed child under its OWN id (`resumed_from == subagent_id`), so no
+                // self-resume assertion here: it panicked the parent session on every wake in a debug build.
                 {
                     let goal_id = self
                         .goal_tracker
@@ -863,8 +862,10 @@ impl SessionActor {
                             }
                         })
                         .unwrap_or(0);
+                    // A wake re-announces its own id; its record is re-anchored above, not duplicated.
                     debug_assert!(
-                        !records.contains_key(subagent_id),
+                        resumed_from.as_deref() == Some(subagent_id.as_str())
+                            || !records.contains_key(subagent_id),
                         "duplicate SubagentSpawned for {subagent_id}"
                     );
                     records.insert(

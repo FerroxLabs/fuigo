@@ -341,6 +341,81 @@ async fn task_prompt_is_sent_with_the_subagent_task_origin() {
     }
     assert!(seen, "the task prompt command was sent");
 }
+/// Design A7 (Murage P15): a subagent's turn is an internal turn whose origin is the client prompt captured when the
+/// spawn (or wake) was asked for, so every MCP `tools/call` the child makes carries `originPromptId` = that prompt (its
+/// `promptId` is the child's own). Returns what `prompt_scope_for_turn` reads when the child turn starts.
+async fn a7_recorded_origin(
+    child_id: &str,
+    parent_session_id: &str,
+    parent_prompt_id: Option<&str>,
+    origin_prompt_id: Option<&str>,
+) -> Option<Option<String>> {
+    use crate::session::prompt_scope as ps;
+    let child = std::sync::Arc::new(ps::PromptScopeRegistry::default());
+    ps::register_session(child_id, &child);
+    let (child_handle, mut cmd_rx, _signals_actor) = wedged_child_handle();
+    let cancel_token = CancellationToken::new();
+    cancel_token.cancel();
+    let mut request = auto_wake_test_request(child_id);
+    request.parent_session_id = parent_session_id.into();
+    request.parent_prompt_id = parent_prompt_id.map(Into::into);
+    request.runtime_overrides.origin_prompt_id = origin_prompt_id.map(Into::into);
+    let _ = tokio::time::timeout(
+        20 * CHILD_ACTOR_ACK_TIMEOUT,
+        run_one_turn_attempt(OneTurnAttemptInput {
+            child_handle: &child_handle,
+            request: &request,
+            worktree_path: None,
+            task_prompt_text: "task",
+            inherited_tool_overrides: None,
+            gcs_bucket_url: None,
+            gcs_upload_method: None,
+            cancel_token,
+            child_run_started_at: std::time::Instant::now(),
+            prompt_admitted: tokio::sync::oneshot::channel().0,
+        }),
+    )
+    .await;
+    let mut child_prompt_id = None;
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if let SessionCommand::Prompt { prompt_id, .. } = cmd {
+            child_prompt_id = Some(prompt_id);
+        }
+    }
+    child.take_internal_origin(&child_prompt_id.expect("the task prompt command was sent"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_subagent_turn_is_rooted_in_the_client_prompt_captured_at_spawn() {
+    use crate::session::prompt_scope::{self as ps, PromptScope};
+    // The root session runs client prompt `a7-root`; its child runs internal turn `a7-mid`.
+    let root = std::sync::Arc::new(ps::PromptScopeRegistry::default());
+    ps::register_session("a7-root-session", &root);
+    root.begin_turn(&PromptScope::client("a7-root"));
+    // A grandchild spawned from `a7-mid` is reparented to the root session, which never ran `a7-mid`: only the origin
+    // captured at spawn names the root.
+    assert_eq!(
+        a7_recorded_origin("a7-grandchild", "a7-root-session", Some("a7-mid"), Some("a7-root")).await,
+        Some(Some("a7-root".to_string())),
+        "a nested child names the ROOT client prompt"
+    );
+    // A woken child: the wake clears `parent_prompt_id` and carries the waking prompt.
+    assert_eq!(
+        a7_recorded_origin("a7-woken", "a7-root-session", None, Some("a7-p2")).await,
+        Some(Some("a7-p2".to_string())),
+        "a woken child names the prompt that woke it"
+    );
+    // A harness spawn that carries none falls back to its parent turn's root.
+    assert_eq!(
+        a7_recorded_origin("a7-harness", "a7-root-session", Some("a7-root"), None).await,
+        Some(Some("a7-root".to_string())),
+    );
+    // Outside any prompt: no origin is invented.
+    assert_eq!(
+        a7_recorded_origin("a7-unrooted", "a7-root-session", None, None).await,
+        Some(None),
+    );
+}
 /// Regression: a wedged child actor must not park teardown on the
 /// streaming-capture take; the capture is skipped in bounded time.
 #[tokio::test(start_paused = true)]
