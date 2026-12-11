@@ -7,6 +7,8 @@
 #[path = "pty_e2e/common.rs"]
 mod common;
 
+#[path = "pty_e2e/a_sign_in_beside_a_saved_key_uses_its_list.rs"]
+mod a_sign_in_beside_a_saved_key_uses_its_list;
 #[path = "pty_e2e/agent_type_mismatch_modal_on_model_switch.rs"]
 mod agent_type_mismatch_modal_on_model_switch;
 #[path = "pty_e2e/agent_type_mismatch_no_keeps_current_session.rs"]

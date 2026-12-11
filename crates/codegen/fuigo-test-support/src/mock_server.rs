@@ -257,6 +257,7 @@ enum StartupFetchStall {
     None,
     Delay(Duration),
     Hang,
+    Held,
 }
 
 pub struct MockInferenceServer {
@@ -455,6 +456,14 @@ impl MockInferenceServer {
 
     pub fn set_startup_fetch_delay(&self, delay: Duration) {
         *self.startup_fetch_stall.write().unwrap() = StartupFetchStall::Delay(delay);
+    }
+
+    /// Like [`Self::set_hang`], but [`Self::clear_startup_fetch_stall`] then answers the requests that are waiting.
+    pub fn hold_startup_fetch(&self) {
+        *self
+            .startup_fetch_stall
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = StartupFetchStall::Held;
     }
 
     pub fn clear_startup_fetch_stall(&self) {
@@ -701,11 +710,25 @@ impl MockInferenceServer {
         agent_turns.lock().unwrap().pop_front()
     }
 
-    async fn apply_startup_fetch_stall(stall: StartupFetchStall) {
+    async fn apply_startup_fetch_stall(
+        stall: StartupFetchStall,
+        now: &std::sync::RwLock<StartupFetchStall>,
+    ) {
         match stall {
             StartupFetchStall::None => {}
             StartupFetchStall::Delay(delay) => tokio::time::sleep(delay).await,
             StartupFetchStall::Hang => std::future::pending().await,
+            StartupFetchStall::Held => {
+                let held = || {
+                    let now = now
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    matches!(*now, StartupFetchStall::Held)
+                };
+                while held() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
         }
     }
 
@@ -990,8 +1013,9 @@ impl MockInferenceServer {
                         let served = served_models.clone();
                         async move {
                             log.record("GET", "/v1/models", None, None, Vec::new());
-                            let stall = *stall.read().unwrap();
-                            Self::apply_startup_fetch_stall(stall).await;
+                            let now = stall;
+                            let stall = *now.read().unwrap();
+                            Self::apply_startup_fetch_stall(stall, &now).await;
                             if !matches!(stall, StartupFetchStall::None) {
                                 served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
@@ -1018,8 +1042,9 @@ impl MockInferenceServer {
                         let served = served_settings.clone();
                         async move {
                             log.record("GET", "/v1/settings", None, None, Vec::new());
-                            let stall = *stall.read().unwrap();
-                            Self::apply_startup_fetch_stall(stall).await;
+                            let now = stall;
+                            let stall = *now.read().unwrap();
+                            Self::apply_startup_fetch_stall(stall, &now).await;
                             if !matches!(stall, StartupFetchStall::None) {
                                 served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }

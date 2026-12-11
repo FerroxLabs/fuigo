@@ -82,6 +82,14 @@ pub fn begin_with_auth(auth: Option<FuigoAuth>) -> bool {
     begin_inner(move || auth)
 }
 
+/// Whether a fetch was begun and not yet consumed.
+pub(crate) fn begun() -> bool {
+    INFLIGHT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some()
+}
+
 /// True when a fetch is in flight after the call (started or joined).
 /// Auth is lazy so tests reach the guard without touching disk.
 fn begin_inner(auth: impl FnOnce() -> Option<FuigoAuth>) -> bool {
