@@ -5750,7 +5750,7 @@ dependencies = [
 
 [[package]]
 name = "fuigo-version"
-version = "1.0.51"
+version = "1.0.52"
 dependencies = [
  "semver",
 ]
