@@ -2685,18 +2685,24 @@ pub(crate) mod tests {
     }
     #[test]
     fn classify_workspace_non_project_for_tmp() {
-        let tmp = tempfile::tempdir().unwrap();
-        let stray = tmp
-            .path()
-            .ancestors()
-            .skip(1)
-            .find(|p| p.join(".git").exists());
+        // A fixed temp path, not `tempdir()`: the classifier treats only the platform's own temp folders as non-project, so
+        // a TMPDIR elsewhere (a build folder) would read "project". `/tmp` on unix; the TEMP folder on Windows.
+        let tmp = if cfg!(unix) {
+            std::path::PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        }
+        .join("fuigo-classify-probe");
+        let stray = tmp.ancestors().skip(1).find(|p| p.join(".git").exists());
         assert!(
             stray.is_none(),
             "environment: {stray:?} holds a .git above the temp dir, so every temp dir classifies as git; remove it or run the suite with a private /tmp"
         );
+        assert_eq!(classify_workspace(&tmp.to_string_lossy()), "non_project");
+        // macOS: the per-user temp folder `tempdir()` used to land in (`$TMPDIR` is under `/var/folders/`).
+        #[cfg(target_os = "macos")]
         assert_eq!(
-            classify_workspace(&tmp.path().to_string_lossy()),
+            classify_workspace("/var/folders/fz/fuigo-classify-probe/T/fuigo-classify-probe"),
             "non_project"
         );
     }

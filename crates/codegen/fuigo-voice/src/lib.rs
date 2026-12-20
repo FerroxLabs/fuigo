@@ -1,6 +1,4 @@
-//! Voice input for Fuigo CLI: an Ferrox Labs streaming STT client and the [`run_voice_pipeline`] task that emits [`VoiceEvent`]s for the pager.
-//!
-//! Voice is dictation only: the mic streams to STT and the transcript lands in the prompt box.
+//! Voice input and spoken replies for Fuigo CLI. Dictation emits [`VoiceEvent`]s for the pager.
 //!
 //! On macOS and Linux the mic is opened in a short-lived subprocess, so the long-lived TUI never pays the audio stack's permanent memory cost.
 //! See [`audio`] and [`maybe_run_capture_subprocess`].
@@ -16,6 +14,8 @@ pub mod pipeline;
 pub mod probe;
 pub mod speech;
 pub mod stt;
+#[cfg(feature = "audio")]
+pub mod tts;
 
 pub use auth::{SharedVoiceAuth, StaticVoiceAuth, VoiceAuthProvider};
 pub use config::{SttMode, VoiceConfig};
@@ -61,11 +61,24 @@ pub const AUDIO_SUPPORTED: bool = cfg!(feature = "audio");
 /// Intercepted via [`maybe_run_capture_subprocess`] at the very top of `main`, before any TUI/agent/tokio init, so the child stays minimal.
 pub const MIC_CAPTURE_SUBCOMMAND: &str = "__mic-capture";
 
-/// If this process was re-exec'd as the hidden mic-capture helper, run it and return `Some(exit_code)`; otherwise `None` (a normal invocation).
+/// macOS re-execs the pager with this argument to keep CoreAudio in a short-lived process.
+pub const SPEAKER_PLAY_SUBCOMMAND: &str = "__speaker-play";
+
+fn is_speaker_subcommand(argv: &[std::ffi::OsString]) -> bool {
+    argv.get(1).and_then(|a| a.to_str()) == Some(SPEAKER_PLAY_SUBCOMMAND)
+}
+
+/// If this process was re-exec'd as a hidden audio helper, run it and return `Some(exit_code)`; otherwise `None` (a normal invocation).
 /// Call at the very top of `main` in every binary that links this crate with `audio` (the pager composition root and `voice-probe`).
 /// This mirrors the pager's mermaid render child intercept.
 pub fn maybe_run_capture_subprocess() -> Option<i32> {
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if is_speaker_subcommand(&argv) {
+        #[cfg(all(feature = "audio", not(target_os = "linux")))]
+        return Some(audio::playback::run_speaker_child());
+        #[cfg(not(all(feature = "audio", not(target_os = "linux"))))]
+        return Some(2);
+    }
     if !is_capture_subcommand(&argv) {
         return None;
     }
@@ -105,6 +118,17 @@ mod intercept_tests {
 
     fn argv(items: &[&str]) -> Vec<std::ffi::OsString> {
         items.iter().map(std::ffi::OsString::from).collect()
+    }
+
+    #[test]
+    fn speaker_subcommand_matches_only_argv1() {
+        assert!(is_speaker_subcommand(&argv(&["fuigo", "__speaker-play"])));
+        assert!(!is_speaker_subcommand(&argv(&[
+            "fuigo",
+            "chat",
+            "__speaker-play"
+        ])));
+        assert!(!is_speaker_subcommand(&argv(&["fuigo", "__mic-capture"])));
     }
 
     #[test]

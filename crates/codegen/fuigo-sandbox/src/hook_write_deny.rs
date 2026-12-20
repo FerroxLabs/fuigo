@@ -243,9 +243,56 @@ pub fn prepare_hook_write_deny(
     }
     let fuigo = fuigo_home();
     ensure_fuigo_hook_slots(fuigo.as_path())?;
+    let remote = fuigo.join(fuigo_config::REMOTE_PAIRING_DIR);
+    // R-396(1): while Remote is off its slot never stops a start; the Remote stores keep their strict checks.
+    if let Err(problem) = prepare_remote_slot(&remote) {
+        if fuigo_config::remote_control_enabled() {
+            return Err(problem);
+        }
+        fuigo_tty_utils::cli_eprintln!(
+            "warning: the Remote pairing folder is not bound read-only for commands: {}",
+            fuigo_tty_utils::untrusted(&problem)
+        );
+    }
     let sources = resolve_hook_write_deny_snapshot()?;
     let plan = build_bwrap_plan(&sources)?;
     Ok(HookWriteDenyPrepare::Plan(plan))
+}
+
+/// The empty slot that keeps a command from planting Remote pairings before Remote is used: any real directory owned
+/// by this user (the read-only bind does not depend on its mode). A directory created here gets mode 0700, which a
+/// setgid parent would otherwise widen to 02700; a mount that shows fixed modes keeps its own.
+#[cfg(target_os = "linux")]
+fn prepare_remote_slot(remote: &Path) -> Result<(), HookWriteDenyError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let slot_error = |error: std::io::Error| HookWriteDenyError::VerifyIo {
+        path: remote.to_path_buf(),
+        detail: error.to_string(),
+    };
+    match fuigo_secrets::owner_only::create_owner_only_dir(remote) {
+        Ok(()) => restrict_created_slot(remote),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(slot_error(error)),
+    }
+    let meta = std::fs::symlink_metadata(remote).map_err(slot_error)?;
+    // SAFETY: geteuid has no preconditions.
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(HookWriteDenyError::IdentityChanged {
+            path: remote.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn restrict_created_slot(remote: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    #[cfg(test)]
+    if tests::MODELESS_MOUNT.get() {
+        return tests::show_fixed_mount_mode(remote);
+    }
+    // A mount without modes refuses or ignores this; the read-only bind does not need it.
+    let _ = std::fs::set_permissions(remote, std::fs::Permissions::from_mode(0o700));
 }
 
 pub fn profile_hook_write_deny(profile: &ProfileName) -> anyhow::Result<Vec<GlobalHookSource>> {
@@ -312,7 +359,7 @@ pub fn build_bwrap_plan(
         if seen.insert(src.path.clone()) {
             leaves.push(capture_path_identity(&src.path)?);
         }
-        if src.is_dir() && src.path.is_dir() {
+        if src.is_discovery_source() && src.is_dir() && src.path.is_dir() {
             let snap = capture_dir_json_snapshot(&src.path)?;
             for f in &snap.files {
                 if seen.insert(f.path.clone()) {

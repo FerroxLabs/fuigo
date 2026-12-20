@@ -739,3 +739,650 @@ async fn a_blocking_pre_tool_use_hook_stops_send_message_in_default_and_always_a
         })
         .await;
 }
+
+#[tokio::test]
+async fn skill_fork_task_hook_stops_auto_approved_spawn() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for (script, prompts) in [(ASK_HOOK, 1), ("echo denied >&2; exit 2", 0)] {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                let actor = actor_with_hooks(
+                    vec![],
+                    vec![pre_tool_use_spec("test/task", Some("^task$"), script)],
+                    true,
+                    tx,
+                )
+                .await;
+                let gateway = RecordingGateway::spawn(rx, PromptAnswer::Select("reject-once"));
+                let mut backend = install_fork_skill(&actor).await;
+                actor.pending_interjections.push(PendingInterjection {
+                    text: "/check-files src".into(),
+                    ..Default::default()
+                });
+                tokio::select! {
+                    _ = next_skill_spawn(&mut backend) => panic!("fork bypassed Task PreToolUse"),
+                    drained = actor.drain_pending_interjections() => {
+                        if prompts == 1 {
+                            assert!(matches!(drained, Err(ToolLoop::PermissionReject { .. })));
+                        } else {
+                            assert!(drained.unwrap());
+                        }
+                    }
+                }
+                assert_eq!(gateway.prompts(), prompts);
+                assert!(actor.pending_interjections.is_empty());
+                assert!(
+                    actor
+                        .chat_state_handle
+                        .get_conversation()
+                        .await
+                        .iter()
+                        .any(|item| item.text_content().contains("/check-files src"))
+                );
+                assert!(backend.try_recv().is_err());
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn skill_fork_opencode_uses_registered_task_and_its_hooks() {
+    use fuigo_tools::implementations::fuigo_build::task::types::SubagentResult;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let tools = fuigo_agent::AgentDefinition::opencode().tool_config.tools;
+            let mut actor = actor_with_hooks(tools, vec![], true, tx).await;
+            let gateway = RecordingGateway::spawn(rx, PromptAnswer::Select("reject-once"));
+            let mut backend = seed_fork_skill(&actor).await;
+            let call = |id: &str| ToolCallResponse {
+                id: id.into(),
+                kind: "function".into(),
+                function: crate::sampling::types::ToolCallFunction::from_json(
+                    "skill",
+                    &serde_json::json!({"name":"check-files","args":"src"}),
+                ),
+            };
+            let respond = async {
+                let spawn = next_skill_spawn(&mut backend).await;
+                assert_eq!(spawn.prompt, "Inspect src");
+                spawn
+                    .result_tx
+                    .send(SubagentResult {
+                        success: true,
+                        output: "verified".into(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(actor.execute_tool_calls(vec![call("ok")]), respond)
+            })
+            .await
+            .unwrap();
+            result.unwrap();
+            let text = tool_result_text(&actor, "ok").await;
+            assert!(text.contains("verified"));
+            assert!(!text.contains("Inspect"));
+            install_pre_tool_use_hooks(
+                &mut actor,
+                vec![pre_tool_use_spec(
+                    "test/task",
+                    Some("spawn_subagent"),
+                    ASK_HOOK,
+                )],
+            );
+            tokio::select! {
+                _ = next_skill_spawn(&mut backend) => panic!("OpenCode bypassed Task PreToolUse"),
+                result = actor.execute_tool_calls(vec![call("deny")]) => { result.unwrap(); },
+            }
+            assert_eq!(gateway.prompts(), 1);
+            assert!(gateway.hook_ask().is_some());
+            assert!(!tool_result_text(&actor, "deny").await.contains("Inspect"));
+        })
+        .await;
+}
+
+use crate::session::events::CancellationCategory::{
+    self, HookDenied, PermissionCancelled, PermissionRejected,
+};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ForkSource {
+    Slash,
+    OpenCode,
+    Interjection,
+}
+
+fn check_terminal_fork(source: ForkSource, expected: CancellationCategory) {
+    use super::disk_full_tests::{
+        actor_with_mock_sampler_configured, block_on_session, current_thread_local,
+        spawn_persistence_stub,
+    };
+    use fuigo_test_support::sse::responses_api_reasoning_then_tool_call_events;
+    use fuigo_test_support::{MockInferenceServer, ScriptedResponse};
+    use serde_json::json;
+
+    block_on_session(move || {
+        current_thread_local(async move {
+            let server = MockInferenceServer::start().await.unwrap();
+            let opencode = source == ForkSource::OpenCode;
+            if opencode {
+                let args = |id| json!({"name":"check-files","args":id}).to_string();
+                let mut events = responses_api_reasoning_then_tool_call_events(
+                    "Check both",
+                    "first",
+                    "skill",
+                    &args("first"),
+                    "test",
+                );
+                for event in &mut events {
+                    if event.data.contains("response.completed") {
+                        let mut frame: serde_json::Value =
+                            serde_json::from_str(&event.data).unwrap();
+                        frame["response"]["output"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({
+                                "type":"function_call", "call_id":"second", "name":"skill",
+                                "arguments":args("second")
+                            }));
+                        event.data = frame.to_string();
+                    }
+                }
+                server.enqueue_response("/v1/responses", ScriptedResponse::sse(events));
+            }
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (persist, writes) = tokio::sync::mpsc::unbounded_channel();
+            spawn_persistence_stub(writes, || Ok(()));
+            let answer = if expected == PermissionCancelled {
+                PromptAnswer::Cancel
+            } else {
+                PromptAnswer::Select("reject-once")
+            };
+            let gateway = RecordingGateway::spawn(rx, answer);
+            let task = if opencode { "spawn_subagent" } else { "task" };
+            let decision = if expected == HookDenied {
+                r#"echo '{"continue":false,"stopReason":"stop first"}'"#
+            } else {
+                ASK_HOOK
+            };
+            // The second Task would be auto-approved if the first decision were lost.
+            let script = format!("grep -q 'Inspect first' || exit 0; {decision}");
+            let session = format!("fork-{source:?}-{expected:?}");
+            let actor = actor_with_mock_sampler_configured(
+                &server,
+                &session,
+                persist,
+                tx.clone(),
+                None,
+                None,
+                |actor| {
+                    install_permission_manager(actor, true, AcpAgentGatewaySender::new(tx));
+                    install_pre_tool_use_hooks(
+                        actor,
+                        vec![pre_tool_use_spec(
+                            "test/task",
+                            Some(&format!("^{task}$")),
+                            &script,
+                        )],
+                    );
+                },
+            )
+            .await;
+            let mut backend = if opencode {
+                *actor.agent.borrow_mut() = test_agent_with_tools(
+                    fuigo_agent::AgentDefinition::opencode().tool_config.tools,
+                )
+                .await;
+                seed_fork_skill(&actor).await
+            } else {
+                install_fork_skill(&actor).await
+            };
+            let slashes = "/check-files first /check-files second";
+            if source == ForkSource::Interjection {
+                for arg in ["first", "second"] {
+                    actor.pending_interjections.push(PendingInterjection {
+                        text: format!("/check-files {arg}").into(),
+                        ..Default::default()
+                    });
+                }
+            }
+            let prompt = super::prompt_gate_tests::text_prompt(if source == ForkSource::Slash {
+                slashes
+            } else {
+                "check files"
+            });
+            let turn = Box::pin(actor.handle_prompt(
+                &session,
+                prompt,
+                PromptMode::Agent,
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                None,
+                None,
+                None,
+            ));
+            let completion = tokio::select! {
+                spawn = next_skill_spawn(&mut backend) => panic!("unexpected fork launched: {}", spawn.prompt),
+                result = tokio::time::timeout(Duration::from_secs(15), turn) => result.unwrap().unwrap().completion_kind,
+            };
+            let PromptCompletionKind::Cancelled { category, context } = completion else {
+                panic!("expected a cancelled turn, got {completion:?}")
+            };
+            assert_eq!(category, Some(expected));
+            assert_eq!(gateway.prompts(), usize::from(expected != HookDenied));
+            match expected {
+                HookDenied => {
+                    let context = context.unwrap();
+                    assert_eq!(context.hook_name.as_deref(), Some("test/task"));
+                    assert_eq!(context.reason.as_deref(), Some("stop first"));
+                }
+                PermissionRejected => assert_eq!(context.unwrap().tool_name.as_deref(), Some(task)),
+                PermissionCancelled => assert!(context.is_none()),
+                _ => unreachable!(),
+            }
+            assert!(backend.try_recv().is_err());
+            assert_eq!(server.requests().len(), usize::from(opencode));
+            if opencode {
+                for id in ["first", "second"] {
+                    assert!(!tool_result_text(&actor, id).await.is_empty());
+                }
+            }
+        })
+    });
+}
+
+#[test]
+fn skill_fork_slash_hook_stop() {
+    check_terminal_fork(ForkSource::Slash, HookDenied);
+}
+
+#[test]
+fn skill_fork_slash_rejected() {
+    check_terminal_fork(ForkSource::Slash, PermissionRejected);
+}
+
+#[test]
+fn skill_fork_slash_cancelled() {
+    check_terminal_fork(ForkSource::Slash, PermissionCancelled);
+}
+
+#[test]
+fn skill_fork_opencode_hook_stop() {
+    check_terminal_fork(ForkSource::OpenCode, HookDenied);
+}
+
+#[test]
+fn skill_fork_opencode_rejected() {
+    check_terminal_fork(ForkSource::OpenCode, PermissionRejected);
+}
+
+#[test]
+fn skill_fork_opencode_cancelled() {
+    check_terminal_fork(ForkSource::OpenCode, PermissionCancelled);
+}
+
+#[test]
+fn skill_fork_interjection_hook_stop() {
+    check_terminal_fork(ForkSource::Interjection, HookDenied);
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ForkFollowup {
+    Image,
+    HookNote,
+    FailedHookNote,
+}
+
+/// R-422: a fork skill's nested Task yields a follow-up (an extracted image or a hook note). It is stored after every
+/// result of the outer batch, so each call keeps its one real result directly after the assistant item, and the next
+/// request carries no synthetic "cancelled by the user" result.
+fn check_fork_followup_order(followup: ForkFollowup, parallel: bool) {
+    check_fork_followup_order_with(followup, parallel, false);
+}
+
+/// With `compact`, the first response reports a context far over the window, so automatic compaction runs after the
+/// batch and before the next model request; the assertions then read that request (the third one, after the summary).
+fn check_fork_followup_order_with(followup: ForkFollowup, parallel: bool, compact: bool) {
+    use super::disk_full_tests::{
+        actor_with_mock_sampler_configured, block_on_session, current_thread_local,
+        spawn_persistence_stub,
+    };
+    use base64::Engine as _;
+    use fuigo_sampling_types::ConversationItem;
+    use fuigo_test_support::sse::{
+        responses_api_reasoning_then_tool_call_events, responses_api_script_exact,
+    };
+    use fuigo_test_support::{MockInferenceServer, ScriptedResponse};
+    use fuigo_tools::implementations::fuigo_build::task::types::SubagentResult;
+    use serde_json::json;
+
+    block_on_session(move || {
+        current_thread_local(async move {
+            let ids: &[&str] = if parallel {
+                &["first", "second"]
+            } else {
+                &["first"]
+            };
+            let server = MockInferenceServer::start().await.unwrap();
+            let args = |id: &str| json!({"name":"check-files","args":id}).to_string();
+            let mut events = responses_api_reasoning_then_tool_call_events(
+                "Check",
+                "first",
+                "skill",
+                &args("first"),
+                "test",
+            );
+            for event in &mut events {
+                if compact && event.data.contains("response.completed") {
+                    let mut frame: serde_json::Value = serde_json::from_str(&event.data).unwrap();
+                    // Just over the 256k window, on top of the seeded bulk below, so the budget stays honest.
+                    frame["response"]["usage"]["input_tokens"] = json!(260_000);
+                    frame["response"]["usage"]["total_tokens"] = json!(260_005);
+                    event.data = frame.to_string();
+                }
+                if parallel && event.data.contains("response.completed") {
+                    let mut frame: serde_json::Value = serde_json::from_str(&event.data).unwrap();
+                    frame["response"]["output"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({
+                            "type":"function_call", "call_id":"second", "name":"skill",
+                            "arguments":args("second")
+                        }));
+                    event.data = frame.to_string();
+                }
+            }
+            server.enqueue_response("/v1/responses", ScriptedResponse::sse(events));
+            if compact {
+                server.enqueue_response(
+                    "/v1/responses",
+                    ScriptedResponse::sse(responses_api_script_exact(
+                        &format!(
+                            "SUMMARY-SENTINEL-R422 {}",
+                            "Summary of prior work. ".repeat(30)
+                        ),
+                        "test",
+                    )),
+                );
+            }
+            server.enqueue_response(
+                "/v1/responses",
+                ScriptedResponse::sse(responses_api_script_exact("done", "test")),
+            );
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (persist, writes) = tokio::sync::mpsc::unbounded_channel();
+            spawn_persistence_stub(writes, || Ok(()));
+            let _gateway = RecordingGateway::spawn(rx, PromptAnswer::Select("allow-once"));
+            let hooks = if followup == ForkFollowup::Image {
+                vec![]
+            } else {
+                vec![pre_tool_use_spec(
+                    "test/task",
+                    Some("^spawn_subagent$"),
+                    r#"echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"fork-noted"}}'"#,
+                )]
+            };
+            let session = format!("fork-followup-{followup:?}-{parallel}-{compact}");
+            let actor = actor_with_mock_sampler_configured(
+                &server,
+                &session,
+                persist,
+                tx.clone(),
+                None,
+                None,
+                |actor| {
+                    install_permission_manager(actor, true, AcpAgentGatewaySender::new(tx));
+                    install_pre_tool_use_hooks(actor, hooks);
+                },
+            )
+            .await;
+            *actor.agent.borrow_mut() =
+                test_agent_with_tools(fuigo_agent::AgentDefinition::opencode().tool_config.tools)
+                    .await;
+            let mut backend = seed_fork_skill(&actor).await;
+            let png = {
+                use image::{ImageBuffer, Rgba};
+                // Noise, so the PNG stays above the extractor's minimum payload size.
+                let mut seed = 7u32;
+                let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(64, 64, |_, _| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    let [a, b, c, _] = seed.to_le_bytes();
+                    Rgba([a, b, c, 255])
+                });
+                let mut buf = Vec::new();
+                img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+                    .unwrap();
+                base64::engine::general_purpose::STANDARD.encode(buf)
+            };
+            let respond = async {
+                for id in ids {
+                    let spawn = next_skill_spawn(&mut backend).await;
+                    assert_eq!(spawn.prompt, format!("Inspect {id}"));
+                    let output = match followup {
+                        ForkFollowup::Image => {
+                            format!("checked {id} data:image/png;base64,{png}")
+                        }
+                        _ => format!("checked {id}"),
+                    };
+                    spawn
+                        .result_tx
+                        .send(SubagentResult {
+                            success: followup != ForkFollowup::FailedHookNote,
+                            error: (followup == ForkFollowup::FailedHookNote)
+                                .then(|| format!("checked {id}")),
+                            output: output.into(),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                }
+            };
+            if compact {
+                // A real session always has a system prompt (compaction refuses without one), and about 150k estimated
+                // tokens of earlier work, under the 85% threshold, so the first request goes out.
+                actor.chat_state_handle.replace_conversation(vec![
+                    ConversationItem::system("You are a coding agent."),
+                    ConversationItem::user("earlier work"),
+                    ConversationItem::assistant("x".repeat(600_000)),
+                ]);
+            }
+            let turn = actor.handle_prompt(
+                &session,
+                super::prompt_gate_tests::text_prompt("check files"),
+                PromptMode::Agent,
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                None,
+                None,
+                None,
+            );
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::join!(turn, respond)
+            })
+            .await
+            .unwrap();
+            result.unwrap();
+
+            let requests: Vec<_> = server
+                .requests()
+                .into_iter()
+                .filter(|entry| entry.path == "/v1/responses")
+                .collect();
+            assert_eq!(
+                requests.len(),
+                2 + usize::from(compact),
+                "paths: {:?}",
+                server
+                    .requests()
+                    .iter()
+                    .map(|entry| entry.path.clone())
+                    .collect::<Vec<_>>()
+            );
+            let body = requests.last().unwrap().body.as_ref().unwrap();
+            if compact {
+                // Premise: the compaction committed. The model's next request is built on the
+                // summary, so an aborted compaction (history untouched) cannot pass.
+                assert!(
+                    !requests[0]
+                        .body
+                        .as_ref()
+                        .unwrap()
+                        .to_string()
+                        .contains("SUMMARY-SENTINEL-R422"),
+                    "the sentinel is only in the scripted summary"
+                );
+                assert!(
+                    body.to_string().contains("SUMMARY-SENTINEL-R422"),
+                    "{body:#}"
+                );
+            }
+            let input = body["input"].as_array().unwrap();
+            assert!(
+                !body.to_string().contains("cancelled by the user"),
+                "{body:#}"
+            );
+            for id in ids {
+                let outputs: Vec<_> = input
+                    .iter()
+                    .filter(|item| item["type"] == "function_call_output" && item["call_id"] == *id)
+                    .collect();
+                assert_eq!(outputs.len(), 1, "{id}: {body:#}");
+                assert!(
+                    outputs[0].to_string().contains(&format!("checked {id}")),
+                    "{id}: {body:#}"
+                );
+            }
+            let first_output = input
+                .iter()
+                .position(|item| item["type"] == "function_call_output")
+                .unwrap();
+            let last_call = input
+                .iter()
+                .rposition(|item| item["type"] == "function_call")
+                .unwrap();
+            assert_eq!(first_output, last_call + 1, "{body:#}");
+            assert!(
+                input[first_output..first_output + ids.len()]
+                    .iter()
+                    .all(|item| item["type"] == "function_call_output"),
+                "{body:#}"
+            );
+            if compact {
+                // The history was replaced by the compaction; the real request above is the witness. The follow-ups
+                // follow the last result, once per skill call.
+                let marker = match followup {
+                    ForkFollowup::Image => "[Image extracted from tool result above]",
+                    _ => "fork-noted",
+                };
+                let last_output = input
+                    .iter()
+                    .rposition(|item| item["type"] == "function_call_output")
+                    .unwrap();
+                let at: Vec<_> = input
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| item.to_string().contains(marker))
+                    .map(|(at, _)| at)
+                    .collect();
+                assert_eq!(at.len(), ids.len(), "{body:#}");
+                if followup == ForkFollowup::Image {
+                    for at in &at {
+                        assert!(
+                            input[*at]["content"].to_string().contains("input_image"),
+                            "the image itself, not only its note: {body:#}"
+                        );
+                    }
+                }
+                assert!(at.iter().all(|at| *at > last_output), "{body:#}");
+                return;
+            }
+            let conversation = actor.chat_state_handle.get_conversation().await;
+            let assistant = conversation
+                .iter()
+                .position(|item| matches!(item, ConversationItem::Assistant(_)))
+                .expect("the assistant item with the skill calls");
+            for (offset, id) in ids.iter().enumerate() {
+                let results: Vec<_> = conversation
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(at, item)| match item {
+                        ConversationItem::ToolResult(result) if result.tool_call_id == *id => {
+                            Some((at, result.content.to_string()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(results.len(), 1, "{id}: {conversation:#?}");
+                let (at, text) = &results[0];
+                assert_eq!(*at, assistant + 1 + offset, "{id}: {conversation:#?}");
+                assert!(text.contains(&format!("checked {id}")), "{id}: {text}");
+                assert!(!text.contains("cancelled"), "{id}: {text}");
+            }
+            let followups = &conversation[assistant + 1 + ids.len()..];
+            let marker = match followup {
+                ForkFollowup::Image => "[Image extracted from tool result above]",
+                _ => "fork-noted",
+            };
+            assert_eq!(
+                followups
+                    .iter()
+                    .filter(|item| item.text_content().contains(marker))
+                    .count(),
+                ids.len(),
+                "{conversation:#?}"
+            );
+        })
+    });
+}
+
+#[test]
+fn skill_fork_image_followup_lands_after_the_skill_result() {
+    check_fork_followup_order(ForkFollowup::Image, false);
+}
+
+#[test]
+fn skill_fork_hook_note_lands_after_the_skill_result() {
+    check_fork_followup_order(ForkFollowup::HookNote, false);
+}
+
+#[test]
+fn skill_fork_failed_task_hook_note_lands_after_the_skill_result() {
+    check_fork_followup_order(ForkFollowup::FailedHookNote, false);
+}
+
+#[test]
+fn skill_fork_image_followup_waits_for_the_parallel_batch() {
+    check_fork_followup_order(ForkFollowup::Image, true);
+}
+
+#[test]
+fn skill_fork_hook_note_waits_for_the_parallel_batch() {
+    check_fork_followup_order(ForkFollowup::HookNote, true);
+}
+
+#[test]
+fn skill_fork_image_followup_survives_automatic_compaction() {
+    // Its own process: in the shared test process, other tests' forks stalled this turn's allocations (r51-stall).
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    check_fork_followup_order_with(ForkFollowup::Image, true, true);
+}
+
+#[test]
+fn skill_fork_hook_note_survives_automatic_compaction() {
+    // Its own process, as above.
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    check_fork_followup_order_with(ForkFollowup::HookNote, true, true);
+}

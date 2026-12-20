@@ -2,7 +2,6 @@ use crate::types::requirements::{Expr, ToolRequirement};
 
 use crate::types::tool::{ToolKind, ToolNamespace};
 
-use super::interval::interval_to_human;
 use super::types::{SchedulerCommand, SchedulerHandle};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -14,7 +13,8 @@ pub struct ScheduledTaskSummary {
     pub id: String,
     pub prompt: String,
     pub interval_human: String,
-    pub next_fire_at: String,
+    pub next: Option<String>,
+    pub paused: bool,
     pub created_at: String,
     pub recurring: bool,
 }
@@ -39,7 +39,7 @@ impl crate::types::tool_metadata::ToolMetadata for SchedulerListTool {
     }
 
     fn description_template(&self) -> &str {
-        "List all active scheduled tasks with their IDs, prompts, intervals, and next fire times."
+        "List all active scheduled tasks with their IDs, prompts, schedules, pause state, and next fire times."
     }
 
     fn requires_expr(&self) -> Expr<ToolRequirement> {
@@ -122,7 +122,8 @@ impl fuigo_tool_runtime::Tool for SchedulerListTool {
             .tasks
             .into_iter()
             .map(|t| {
-                let next_fire = t.next_fire_at().to_rfc3339();
+                let next = t.next_fire_at().map(|next| next.to_rfc3339());
+                let interval_human = t.human_schedule();
                 let created = t.created_at.to_rfc3339();
                 let prompt = if t.prompt.len() > 80 {
                     let cut = crate::util::floor_char_boundary(&t.prompt, 80);
@@ -133,8 +134,9 @@ impl fuigo_tool_runtime::Tool for SchedulerListTool {
                 ScheduledTaskSummary {
                     id: t.id,
                     prompt,
-                    interval_human: interval_to_human(t.interval_secs),
-                    next_fire_at: next_fire,
+                    interval_human,
+                    next,
+                    paused: t.paused,
                     created_at: created,
                     recurring: t.recurring,
                 }

@@ -16,6 +16,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Test the pull request review action (github-action/review)
+        run: |
+          github-action/review/test/prepare_test.sh
+          github-action/review/test/post_test.sh
+      - name: Test the release scripts and the package distribution
+        run: scripts/release/test-release-scripts.sh
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (action default toolchain: stable)
       # rust-toolchain.toml pins the channel; rustup honours it for cargo run inside the repo.
       - name: Install rustfmt for the pinned toolchain

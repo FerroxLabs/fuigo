@@ -453,7 +453,7 @@ fn clone_repo(
     tracing::info!(url, target = %target.display(), "cloning plugin repo");
 
     let output = cmd.output().map_err(|e| InstallError::InstallFailed {
-        detail: format!("failed to run git clone: {e}"),
+        detail: git_spawn_error("git clone", &e),
     })?;
 
     if !output.status.success() {
@@ -510,6 +510,15 @@ fn clone_repo_at_sha(url: &str, sha: &str, target: &Path) -> Result<(), InstallE
     Ok(())
 }
 
+/// What a failed `git` spawn says. A missing git binary gets one plain instruction instead of an OS error.
+pub fn git_spawn_error(what: &str, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        "git is not installed. Install git, then restart Fuigo.".to_string()
+    } else {
+        format!("failed to run {what}: {e}")
+    }
+}
+
 fn run_git_in(cwd: &Path, args: &[&str]) -> Result<(), String> {
     run_git_in_capture(cwd, args).map(|_| ())
 }
@@ -522,7 +531,7 @@ fn run_git_in_capture(cwd: &Path, args: &[&str]) -> Result<std::process::Output,
     cmd.args(args);
     let output = cmd
         .output()
-        .map_err(|e| format!("failed to run git {}: {e}", args.first().unwrap_or(&"")))?;
+        .map_err(|e| git_spawn_error(&format!("git {}", args.first().unwrap_or(&"")), &e))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -795,7 +804,7 @@ pub fn update_repo(
             restrict_git_protocols(&mut cmd);
             cmd.args(["pull", "--ff-only"]);
             let output = cmd.output().map_err(|e| InstallError::InstallFailed {
-                detail: format!("failed to run git pull: {e}"),
+                detail: git_spawn_error("git pull", &e),
             })?;
 
             if !output.status.success() {

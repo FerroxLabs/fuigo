@@ -68,6 +68,8 @@ pub enum AuthStartMode {
 
 /// Result of connecting to an agent.
 pub struct AcpConnection {
+    pub(crate) direct_machine_peers: bool,
+    pub(crate) machine_owners: Option<tokio::sync::watch::Sender<leader_bridge::MachineOwners>>,
     /// Send requests to the agent.
     pub tx: AcpAgentTx,
     /// Receive notifications from the agent.
@@ -138,6 +140,9 @@ pub struct ConnectFlags {
     pub storage_mode: Option<String>,
     /// Whether this client will draw a status row, advertised as `fuigo/statusLine` so the agent can skip an unpainted payload.
     pub status_line: bool,
+    /// R-449: this client draws MCP image thumbnails (a full-screen or inline TUI on a Kitty-protocol terminal),
+    /// advertised as `fuigo/inlineImagePreviews` so the agent saves a preview only for a client that shows it.
+    pub inline_image_previews: bool,
     /// Client identifier for ACP Initialize metadata.
     pub client_identifier: Option<String>,
     /// Hunk tracker mode for ACP Initialize capabilities.
@@ -250,7 +255,7 @@ pub async fn connect(cancel: &CancellationToken, flags: ConnectFlags) -> Result<
             login_method_id,
             auth_start_mode,
         )
-        .await;
+        .await?;
 
     Ok(AcpConnection {
         tx,
@@ -267,6 +272,8 @@ pub async fn connect(cancel: &CancellationToken, flags: ConnectFlags) -> Result<
         auth_start_mode,
         auth_meta,
         leader_status_rx: None,
+        direct_machine_peers: spawned.machine_peers,
+        machine_owners: None,
         cancel_rewind_enabled,
         session_recap_available,
         feedback_trace_offer,
@@ -291,6 +298,7 @@ pub(crate) fn tui_leader_capabilities(
         fs_write: flags.fs_write,
         status_line: flags.status_line,
         user_message_echo: true,
+        inline_image_previews: flags.inline_image_previews,
         // P125: the TUI wants the leader's relay-refusal state on every (re)registration.
         relay_refusal_state: true,
         // P142: the TUI shows the leader process's one-off notices (`fuigo/leader/notice`).
@@ -303,6 +311,12 @@ pub(crate) fn tui_leader_capabilities(
 /// The leader provides the ACP transport via IPC (raw JSON strings over a Unix socket).
 /// This function bridges that transport into the same typed `(AcpAgentTx, AcpClientRx)` pair that `connect()` produces.
 /// It then runs the standard initialize and authenticate sequence.
+/// The leader bridge's machine handoff runs only for the pager with `features.machine_peers` and the machine switch
+/// (R-459 (2)); otherwise the bridge never probes the leader.
+fn machine_bridge_wanted(client_type: &str, feature_on: bool) -> bool {
+    client_type == PAGER_CLIENT_TYPE && feature_on && fuigo_shell::phone::machines_enabled()
+}
+
 pub async fn connect_via_leader(
     cancel: &CancellationToken,
     flags: ConnectFlags,
@@ -348,11 +362,21 @@ pub async fn connect_via_leader(
         capabilities,
         status_tx,
     );
-    let bridge = leader_bridge::bridge_leader_connection(
+    let (machine_owners, owners_rx) = if machine_bridge_wanted(
+        client_type,
+        agent_config.is_feature_enabled(fuigo_shell::agent::config::Feature::MachinePeers),
+    ) {
+        let (tx, rx) = tokio::sync::watch::channel(leader_bridge::MachineOwners::new());
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    let bridge = leader_bridge::bridge_with_owners(
         conn,
         cancel.clone(),
         Some(reconnector),
         ReconnectPolicy::unbounded(),
+        owners_rx,
     )?;
     let (tx, rx) = (bridge.channel.tx, bridge.channel.rx);
 
@@ -382,7 +406,7 @@ pub async fn connect_via_leader(
             login_method_id,
             auth_start_mode,
         )
-        .await;
+        .await?;
 
     // Leader mode runs the agent in a separate process, so there's no shared in-process `AuthManager`
     // Build a dedicated *non-refreshing* one over the same `auth.json`: skip `configure_refresher` so only the agent rotates the token
@@ -416,6 +440,8 @@ pub async fn connect_via_leader(
         auth_start_mode,
         auth_meta,
         leader_status_rx: Some(status_rx),
+        direct_machine_peers: false,
+        machine_owners,
         cancel_rewind_enabled,
         session_recap_available,
         feedback_trace_offer,
@@ -580,6 +606,7 @@ fn build_initialize_meta(flags: &ConnectFlags) -> serde_json::Value {
         "clientType": client_type,
         "clientVersion": PAGER_CLIENT_VERSION,
     });
+    meta[fuigo_shell::session::POST_TURN_DISPLAY_CAPABILITY] = true.into();
     if let Some(spo) = &flags.system_prompt_override {
         meta["systemPromptOverride"] = serde_json::Value::String(spo.clone());
     }
@@ -602,6 +629,8 @@ fn client_capabilities_meta(flags: &ConnectFlags) -> serde_json::Value {
     });
     meta[fuigo_status_line::STATUS_LINE_CAPABILITY] = flags.status_line.into();
     meta[fuigo_shell::session::USER_MESSAGE_ECHO_CAPABILITY] = true.into();
+    meta[fuigo_shell::session::notifications::INLINE_IMAGE_PREVIEWS_CAPABILITY] =
+        flags.inline_image_previews.into();
     meta[crate::app::folder_trust_reload::CAPABILITY] =
         crate::app::folder_trust_reload::capability_value();
     meta
@@ -789,9 +818,16 @@ pub fn find_interactive_login_method(
     }
 }
 
-/// Attempt eager auth; on failure fall back to the interactive login screen.
-///
-/// Errors from `authenticate` are caught so the connection still succeeds.
+type EagerAuth = (
+    bool,
+    Option<String>,
+    Option<acp::AuthMethodId>,
+    AuthStartMode,
+    Option<serde_json::Value>,
+);
+
+/// Launch runs surface authentication failures. Flagless runs retain the interactive fallback.
+/// When possible, the connection succeeds so the flagless pager can present its login screen.
 /// When `fuigo.api_key` was advertised, non-interactive credentials were available: do not promote to interactive auto-Login.
 /// The shell owns unpinned fallthrough, and a failed api_key must not open a browser.
 /// Otherwise hand the interactive method for the login screen.
@@ -807,46 +843,46 @@ async fn eager_auth_or_login_fallback(
     login_label: Option<String>,
     login_method_id: Option<acp::AuthMethodId>,
     auth_start_mode: AuthStartMode,
-) -> (
-    bool,
-    Option<String>,
-    Option<acp::AuthMethodId>,
-    AuthStartMode,
-    Option<serde_json::Value>,
-) {
+) -> Result<EagerAuth> {
+    if fuigo_shell::auth::is_launch_run() {
+        let meta = authenticate(tx, auth_methods, default_auth_method_id).await?;
+        return Ok((false, None, None, AuthStartMode::Pending, meta));
+    }
     if auth_methods.is_empty() {
         // preferred_method pin unavailable: fail closed, no invented method
-        return (true, None, None, AuthStartMode::Pending, None);
+        return Ok((true, None, None, AuthStartMode::Pending, None));
     }
     if needs_login {
-        return (
+        return Ok((
             needs_login,
             login_label,
             login_method_id,
             auth_start_mode,
             None,
-        );
+        ));
     }
-    match authenticate(tx, auth_methods, default_auth_method_id).await {
-        Ok(meta) => (
-            needs_login,
-            login_label,
-            login_method_id,
-            auth_start_mode,
-            meta,
-        ),
-        Err(_) => {
-            // Non-interactive credentials were advertised; shell fallthrough already preferred them, so do not auto-open browser login
-            let has_api_key = auth_methods
-                .iter()
-                .any(|m| AuthMethodKind::from_id(m.id()) == AuthMethodKind::FuigoApiKey);
-            if has_api_key {
-                return (false, login_label, login_method_id, auth_start_mode, None);
+    Ok(
+        match authenticate(tx, auth_methods, default_auth_method_id).await {
+            Ok(meta) => (
+                needs_login,
+                login_label,
+                login_method_id,
+                auth_start_mode,
+                meta,
+            ),
+            Err(_) => {
+                // Non-interactive credentials were advertised; shell fallthrough already preferred them, so do not auto-open browser login
+                let has_api_key = auth_methods
+                    .iter()
+                    .any(|m| AuthMethodKind::from_id(m.id()) == AuthMethodKind::FuigoApiKey);
+                if has_api_key {
+                    return Ok((false, login_label, login_method_id, auth_start_mode, None));
+                }
+                let (label, method_id, mode) = find_interactive_login_method(auth_methods);
+                (true, label, method_id, mode, None)
             }
-            let (label, method_id, mode) = find_interactive_login_method(auth_methods);
-            (true, label, method_id, mode, None)
-        }
-    }
+        },
+    )
 }
 
 /// [`eager_auth_or_login_fallback`] bounded by `STARTUP_AUTH_REFRESH_TIMEOUT`, so a hung agent cannot gate the first draw.
@@ -859,13 +895,7 @@ async fn bounded_eager_auth(
     login_label: Option<String>,
     login_method_id: Option<acp::AuthMethodId>,
     auth_start_mode: AuthStartMode,
-) -> (
-    bool,
-    Option<String>,
-    Option<acp::AuthMethodId>,
-    AuthStartMode,
-    Option<serde_json::Value>,
-) {
+) -> Result<EagerAuth> {
     match tokio::time::timeout(
         fuigo_shell::http::STARTUP_AUTH_REFRESH_TIMEOUT,
         eager_auth_or_login_fallback(
@@ -881,13 +911,14 @@ async fn bounded_eager_auth(
     .await
     {
         Ok(resolved) => resolved,
-        Err(_) => (
+        Err(timeout) if fuigo_shell::auth::is_launch_run() => Err(timeout.into()),
+        Err(_) => Ok((
             needs_login,
             login_label,
             login_method_id,
             auth_start_mode,
             None,
-        ),
+        )),
     }
 }
 
@@ -1253,6 +1284,13 @@ mod tests {
         assert_eq!(meta["rules"], "Always reply in French.");
     }
 
+    /// The dashboard shows the turn summary and the refreshed title; undeclared, the agent stops making them.
+    #[test]
+    fn build_initialize_meta_declares_the_post_turn_display() {
+        let meta = build_initialize_meta(&ConnectFlags::default());
+        assert_eq!(meta["fuigo/postTurnDisplay"], serde_json::json!(true));
+    }
+
     #[test]
     fn build_initialize_meta_omits_rules_when_unset() {
         let flags = ConnectFlags::default();
@@ -1301,6 +1339,23 @@ mod tests {
         assert_eq!(meta["fuigo/folderTrust"]["reload"], serde_json::json!(true));
     }
 
+    /// R-449: only a client that draws MCP thumbnails asks for them, on a direct connect and through a leader.
+    #[test]
+    fn client_capabilities_meta_advertises_inline_image_previews_only_when_drawn() {
+        let key = fuigo_shell::session::notifications::INLINE_IMAGE_PREVIEWS_CAPABILITY;
+        for drawn in [false, true] {
+            let flags = ConnectFlags {
+                inline_image_previews: drawn,
+                ..Default::default()
+            };
+            assert_eq!(client_capabilities_meta(&flags)[key], drawn);
+            assert_eq!(
+                tui_leader_capabilities(&flags, None).inline_image_previews,
+                drawn
+            );
+        }
+    }
+
     #[test]
     fn client_capabilities_meta_always_requests_user_message_echo() {
         let meta = client_capabilities_meta(&ConnectFlags::default());
@@ -1333,5 +1388,61 @@ mod tests {
             });
             assert_eq!(meta["fuigo/hunkTracker"]["mode"], "off", "raw={raw}");
         }
+    }
+
+    #[tokio::test]
+    async fn k1_eager_failure_uses_main_picker_only_without_launch() {
+        let Some(_) = fuigo_test_support::env::fresh_process_home(
+            "acp::tests::k1_eager_failure_uses_main_picker_only_without_launch",
+        ) else {
+            return;
+        };
+        use fuigo_acp_lib::AcpAgentMessage;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let methods = [
+            acp::AuthMethod::Agent(acp::AuthMethodAgent::new(
+                acp::AuthMethodId::new("cached_token"),
+                "Cached session",
+            )),
+            acp::AuthMethod::Agent(acp::AuthMethodAgent::new(
+                acp::AuthMethodId::new("oidc"),
+                "Enterprise SSO",
+            )),
+        ];
+        let serve = async {
+            for _ in 0..2 {
+                let Some(AcpAgentMessage::Authenticate(args)) = rx.recv().await else {
+                    panic!("expected authenticate");
+                };
+                assert!(args.method_id.0.as_ref() == "cached_token");
+                args.response_tx
+                    .send(Err(acp::Error::internal_error()))
+                    .unwrap();
+            }
+        };
+        let attempt = || {
+            bounded_eager_auth(
+                &tx,
+                &methods,
+                Some(methods[0].id()),
+                false,
+                None,
+                None,
+                AuthStartMode::Pending,
+            )
+        };
+        tokio::join!(serve, async {
+            let (needs_login, label, _, _, _) = attempt().await.unwrap();
+            assert!(needs_login && label.as_deref() == Some("Enterprise SSO"));
+            let token = uuid::Uuid::new_v4().to_string();
+            fuigo_shell::auth::set_launch_credential(
+                fuigo_shell::auth::LaunchCredential::from_launch_values(None, Some(token)).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                attempt().await.is_err(),
+                "launch failure opened interactive login"
+            );
+        });
     }
 }

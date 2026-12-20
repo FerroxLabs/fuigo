@@ -4,6 +4,7 @@ pub mod file_state;
 pub mod git;
 pub(crate) mod git_gate;
 pub mod jj;
+pub mod shell_snapshot;
 pub(crate) mod swap_policy;
 pub mod tool_config;
 use crate::capability::CapabilityMode;

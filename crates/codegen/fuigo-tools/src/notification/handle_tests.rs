@@ -16,6 +16,8 @@ fn created(task_id: &str) -> ScheduledTaskCreated {
         prompt: task_id.into(),
         human_schedule: "every 5 minutes".into(),
         next_fire_at: None,
+        paused: false,
+        warnings: Vec::new(),
         generation: String::new(),
         revision: 0,
     }

@@ -51,7 +51,7 @@ async fn a_session_entry_merges_the_mcp_sources_once() {
     agent.ensure_plugin_registry();
     let loaded = Arc::new(AtomicUsize::new(0));
     let _guard = tracing_subscriber::registry().with(CountLoaded(loaded.clone())).set_default();
-    let (_seed, merged) = agent.resolve_mcp_servers(forwarded, cwd.path()).await;
+    let (_seed, merged, _) = agent.resolve_mcp_servers(forwarded, cwd.path(), Vec::new(), None).await.expect("merge");
     drop(_guard);
     assert!(merged.iter().any(|s| crate::session::managed_mcp::mcp_server_name(s) == "p141-once"), "the user's server runs");
     assert_eq!(loaded.load(Ordering::SeqCst), 1, "the MCP sources were merged more than once for one session entry");

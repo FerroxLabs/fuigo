@@ -6,13 +6,19 @@ Headless mode runs Fuigo non-interactively from the command line. It accepts a s
 
 ## Basic Usage
 
-Passing a prompt non-interactively triggers headless mode. The most common way is the `-p` flag (short for `--single`); `--prompt-json` and `--prompt-file` also trigger it:
+Use `-p` (or `--single`) to run one prompt. Options can follow `-p`. Fuigo joins any extra prompt words with spaces, starting with the value of `-p`. For example, `fuigo "a" -p "b"` sends `b a`.
 
 ```bash
 fuigo -p "Your prompt here"
+fuigo -p --model flux-auto fix the bug
+fuigo -p "Describe the change" --image before.png --image after.png
 ```
 
+With a positional prompt alone, Fuigo opens the interactive session when stdout is a terminal. Piping or redirecting stdout runs the prompt headlessly. For example, `fuigo explain this project > notes.txt` sends `explain this project` once.
+
 Fuigo processes the prompt, runs any necessary tools, and prints the result to stdout. The process exits when the response is complete.
+
+`-p` always runs its own agent in this process, even while Fuigo is already running; a script that wants to drive a Fuigo that already runs uses `fuigo agent --leader stdio`, which speaks ACP on stdin and stdout and connects to the running leader (or starts one). That command stays standalone, in its own process, when the `FUIGO_CONFIG` overlay carries `permission.deny` rules (it says `--leader is ignored`) or a confining sandbox profile is set; under a launch permission policy (`FUIGO_POLICY_PATH`) it refuses `--leader` and exits with code 78.
 
 ---
 
@@ -22,7 +28,7 @@ Arguments that are not valid UTF-8 no longer crash Fuigo at startup. A path such
 
 | Flag                    | Description                                           |
 | ----------------------- | ----------------------------------------------------- |
-| `-p, --single <PROMPT>` | The prompt to send (or use `--prompt-json` / `--prompt-file`) |
+| `-p, --single [PROMPT]` | Send a prompt or read it from piped stdin when omitted |
 | `-m, --model <MODEL>`   | Model to use (e.g., `grok-4.6`)              |
 | `-s, --session-id <ID>` | Create a **new** session with this **UUID** (errors if invalid UUID or already in use under the target session directory; does not resume, use `-r`/`-c`) |
 | `--fork-session`        | With `-r`/`-c`, fork into a new session ID instead of appending to the original |
@@ -31,11 +37,14 @@ Arguments that are not valid UTF-8 no longer crash Fuigo at startup. A path such
 | `-c, --continue`        | Continue the most recent session in current directory  |
 | `--cwd <PATH>`          | Set working directory                                 |
 | `--output-format <FMT>` | Output format: `plain`, `json`, `streaming-json`, `streaming-messages-json` |
-| `--include-partial-messages` | Emit raw `stream_event` deltas. Only affects `--output-format streaming-messages-json`; ignored (with a warning) otherwise. |
+| `--include-partial-messages`, `--stream-partial-output` | Emit raw `stream_event` deltas. Only affects `--output-format streaming-messages-json`; ignored (with a warning) otherwise. |
 | `--yolo`                | Auto-approve all tool executions                      |
+| `--system-prompt <TEXT>`, `--system-prompt-override <TEXT>` | Use literal text, even when it names a file |
+| `--system-prompt-file <PATH>` | Read a UTF-8 system prompt up to 1 MiB. Cannot be combined with a literal override |
+| `--image <PATH>` | Append an image to the prompt. Repeat for multiple images. An interactive run warns once and ignores the images |
 | `--rules <TEXT>`        | Custom rules for the system prompt                    |
-| `--tools <TOOLS>`       | Allowlist of built-in tools (comma-separated). MCP meta-tools remain available unless denied. Headless only. |
-| `--disallowed-tools <TOOLS>` | Denylist of built-in tools to remove (comma-separated). Supports `Agent` entries. Headless only. |
+| `--tools <TOOLS>`       | Allowlist of built-in tools (comma-separated). MCP meta-tools remain available unless denied. Also works as `fuigo --tools <TOOLS> agent stdio`; ignored, with a warning, in leader mode. |
+| `--disallowed-tools <TOOLS>` | Denylist of built-in tools to remove (comma-separated). Supports `Agent` entries. Also works as `fuigo --disallowed-tools <TOOLS> agent stdio`; ignored, with a warning, in leader mode. To remove tools everywhere, set [`[toolset] disabled`](05-configuration.md#tool-configuration). |
 | `--max-turns <N>`       | Maximum number of agentic turns before stopping. Headless only. |
 | `--reasoning-effort` / `--effort <LEVEL>` | Reasoning effort for reasoning models. Canonical levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (each a distinct tier; a model only accepts the levels its menu advertises). Also accepts per-model menu option ids (e.g. `deep` → mapped wire value), same as `/effort`. Works in TUI and headless. |
 | `--permission-mode <MODE>` | Permission mode. `bypassPermissions` enables always-approve (see [Permissions and safety](22-permissions-and-safety.md#permission-modes)); `acceptEdits` approves file edits inside the working folder in a headless run, as it does under `defaultMode`; shell commands and edits outside the folder are still refused unless an `--allow` rule covers them. `plan` is refused in a headless run (exit 1, before any model request): plan mode ends by asking you to approve the plan and `-p` has nobody to ask. For deny-by-default use `defaultMode` in `.claude/settings.json`. |
@@ -48,7 +57,11 @@ Arguments that are not valid UTF-8 no longer crash Fuigo at startup. A path such
 | `--sandbox <PROFILE>`   | Sandbox profile for filesystem/network access         |
 | `--timeout <SECS>`      | Hard cap on the whole run, in seconds. **Off by default.** Headless only (see [Run timeout](#run-timeout)). |
 
-> **Note:** `--tools`, `--disallowed-tools`, `--max-turns`, and `--agents` are headless-only flags. If used in the interactive TUI, a warning is printed and the flag is ignored. `--reasoning-effort`/`--effort`, `--permission-mode`, `--allow`, and `--deny` work in both modes. For more flags (agents and worktrees), see [Additional Headless Flags](#additional-headless-flags).
+You can repeat switches. For a single value such as `--model`, the last value wins. Repeated `--tools`, `--disallowed-tools`, `--allow` and `--deny` add to their respective lists.
+
+With `agent stdio`, you can put the model before the subcommand, as in `fuigo -m flux-auto agent stdio`. A model given after `agent` takes precedence. Fuigo reports incompatible options before starting the agent.
+
+> **Note:** `--max-turns` and `--agents` are headless-only flags. If used in the interactive TUI, a warning is printed and the flag is ignored. `--reasoning-effort`/`--effort`, `--permission-mode`, `--allow`, and `--deny` work in both modes. For more flags (agents and worktrees), see [Additional Headless Flags](#additional-headless-flags).
 
 ### Run Timeout
 
@@ -195,6 +208,9 @@ When the prompt reached the model, the same object also carries spend fields
 ACP/Messages token (`end_turn`, `max_tokens`, …). When a tool permission was
 refused, it also carries a `permissionDenied` record (see
 [The denial record, per format](#the-denial-record-per-format)).
+When a run fails after part of the answer arrived, the `error` object carries that part in `text`.
+`text` and `thought` hold only the main agent's output, never a subagent's (see
+[Subagent output, per format](#subagent-output-per-format)).
 
 ```json
 {
@@ -298,6 +314,11 @@ Event types:
 | `end`              | Final event with metadata and spend fields when available, plus `permissionDenied` when a permission was refused |
 | `error`            | An error occurred (carries `message`, spend fields if any, and `permissionDenied` when a permission was refused) |
 
+All lines are the main agent's, except a subagent's `tool_call` and `tool_call_update` lines. Those carry an extra
+`subagentSessionId` and, when a tool call started the subagent, `parentToolCallId` with the `toolCallId` of that call. The main
+agent's lines have neither field. A subagent's other lines are not printed, so the `usage` lines add up to the main agent's
+share only: read the run's totals from `end`.
+
 `end` is always the last event. Spend fields on `end` match the json object
 shape (snake_case uncached `input_tokens`, safe cost floats). `end.stopReason`
 is the turn stop reason in snake_case (`end_turn`, `max_tokens`,
@@ -332,7 +353,7 @@ Message types:
 | `user`      | Tool results, as `tool_result` blocks inside `message.content[]`         |
 | `result`    | Terminal message with final text, stop reason, and spend fields         |
 
-The `assistant` and `user` messages carry `session_id`, `uuid`, and `parent_tool_use_id` (`null` for the main conversation). The `system`/`init` and terminal `result` lines carry `session_id` and `uuid` but no `parent_tool_use_id`.
+The `assistant`, `user` and `stream_event` messages carry `session_id`, `uuid`, and `parent_tool_use_id`: `null` for the main conversation, and for a subagent's message the `id` of the `tool_use` block that started it. `stream_event` lines exist for the main conversation only; a subagent's messages come as complete `assistant` and `user` lines. `session_id` is the run's own session on every line. The `system`/`init` and terminal `result` lines carry `session_id` and `uuid` but no `parent_tool_use_id`.
 
 The `uuid` on each line is freshly generated per emitted line. It is not a provider, message, or event id, and not a correlation key. It does not match the provider `message.id` (that value rides `assistant.message.id`). It is unique per line, even for lines that describe the same message, and it carries no cross-line or cross-run identity. Do not use it to correlate or deduplicate.
 
@@ -385,6 +406,33 @@ Fidelity caveats apply to a few fields.
 `modelUsage` carries the per-model token and cost fields fuigo tracks, plus `webSearchRequests` attributed to the active model. The reducer tracks a single global web-search count rather than per-model, so the whole count lands on the current or last model and other rows stay `0`. A per-model `modelUsage.*.costUSD` is `0` when that model's cost is unknown or withheld. This is the same fail-closed-to-zero behavior as the top-level `total_cost_usd`. The `json` format omits cost floats entirely when partial, but this stream keeps the field present and `0`. `contextWindow` is the current model's real total context window (the same value fuigo uses for auto-compaction), and it appears only on the current model's row. Other rows omit it, and so does the current row when the window is unknown. `maxOutputTokens` has no fuigo catalog, so that key is omitted entirely. `modelUsage` is `{}` when no per-model breakdown is available.
 
 Like `streaming-json`, this stream is read only. Tool approvals and other bidirectional flows use the ACP interface (`fuigo agent`).
+
+### Subagent output, per format
+
+The answer is always the main agent's. What a subagent writes reaches the main agent as the result of the tool call that started it.
+
+| Format | What a subagent adds to stdout |
+| --- | --- |
+| `plain`, `json` | Nothing |
+| `streaming-json` | Its `tool_call` and `tool_call_update` lines, with `subagentSessionId`, and `parentToolCallId` when a tool call started it |
+| `streaming-messages-json` | Its complete `assistant` and `user` messages, with `parent_tool_use_id`. No `stream_event` lines. `result.result` is the main agent's |
+
+A nested subagent names the call that its own parent subagent made. No tool call starts an agent of a workflow, a goal or a
+schedule, and a leader from an older version does not send the id of the call. `streaming-json` still prints the tool calls of these agents, without
+`parentToolCallId`. `streaming-messages-json` has no field that could name such an agent, so it leaves out the agent and every
+subagent the agent starts.
+
+A `parent_tool_use_id` normally leads back to the main conversation. When a leader delivers a subagent's start notice or tool call late, a
+message can come before the one with the call it names, or name a call that is not in the stream. Up to 64 complete messages of a
+subagent wait for its start notice. Later ones, and all of them when the notice never comes, are left out, and one line on stderr says so.
+
+The totals on the final line (`usage`, `modelUsage`) include the subagents that finished before the turn ended. A background subagent
+that finishes later may be missing from them; `usage_is_incomplete` in `json` and `streaming-json` marks totals that are known to be too low.
+`num_turns` counts the main agent's rounds only.
+
+Versions 1.0.50 to 1.0.52 printed subagent text as part of the main answer in all four formats. A script written for them no longer sees, in
+`streaming-json`, a subagent's `text`, `thought`, `plan` and `usage` lines, and in `streaming-messages-json` a subagent's `stream_event` lines
+and messages with `parent_tool_use_id: null`.
 
 ---
 
@@ -456,9 +504,11 @@ fuigo -p "List files" --output-format json | jq -r '.text'
 
 ### Standard Input
 
-Headless mode does not read piped stdin into the prompt. Pass external content through command substitution or `--prompt-file`:
+Use bare `-p` to read a prompt from a pipe. With a terminal on stdin, bare `-p` reports an empty prompt. If you supply prompt text, Fuigo leaves stdin alone.
 
 ```bash
+printf '%s\n' "Explain this project" | fuigo -p
+
 # Include git diff as context via command substitution
 fuigo -p "Write a concise commit message for these changes:
 
@@ -493,6 +543,18 @@ for file in src/*.js; do
   fuigo -p "Migrate $file from CommonJS to ES modules." --yolo
 done
 ```
+
+### Reviewing in CI
+
+The built-in `/review` skill runs headless, so a scripted review of a checkout you trust needs no new flag:
+
+```bash
+fuigo --trust -p "/review" --output-format json | jq -r '.text'
+```
+
+`/review` with no target reviews the whole branch against its merge base with the default branch (see [`/review`](04-slash-commands.md#review-grades-levels-reviewmd-and---diff-file)). Add an effort level (`quick`, `standard`, `deep`) or `--max-findings n` as you would interactively. Pass `--json-schema` to get the findings as `structuredOutput`. To review a diff you already have, without git, use `/review --diff-file <path>`.
+
+Do **not** use `--trust` on pull request code you did not write (a fork PR, an outside contributor's branch): `--trust` loads that repository's own skills, hooks, MCP servers and instructions, and lets them run next to your model key. For those, use the review GitHub Action (`FerroxLabs/fuigo/github-action/review`), which runs without `--trust`, with read-only tools and no credential readable on disk.
 
 ---
 

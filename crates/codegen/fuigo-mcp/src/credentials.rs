@@ -128,20 +128,31 @@ impl McpCredentialStore {
         Ok(store)
     }
 
-    fn locked_mutate_and_save(&mut self, mutate: &dyn Fn(&mut Self)) -> Result<()> {
+    fn locked_mutate_and_save(
+        &mut self,
+        bad_path_aside: bool,
+        mutate: &dyn Fn(&mut Self),
+    ) -> Result<()> {
         let path = Self::default_path().ok_or_else(|| {
             McpCredentialError::Other("no user fuigo home (set $FUIGO_HOME or $HOME)".into())
         })?;
-        self.locked_mutate_and_save_at(&path, mutate)
+        self.locked_mutate_and_save_at(&path, bad_path_aside, mutate)
     }
 
     /// One read-modify-write of `path` under the store lock, on every platform.
     ///
-    /// Only a MISSING file is an empty store. Any other read error fails the write with the file untouched.
+    /// Only a MISSING file is an empty store. Any other read error fails the write with the file untouched, except
+    /// that `bad_path_aside` (a sign-in's save, L-292) first renames a store whose path itself is bad out of the way
+    /// (see [`path_itself_is_bad`]).
     /// An unparsable file is copied aside (see [`copy_corrupt_aside`]) and then treated as empty,
     /// so a damaged store never silently overwrites tokens and never blocks sign-in.
     /// If the lock cannot be taken the write fails; there is no unlocked fallback.
-    fn locked_mutate_and_save_at(&mut self, path: &Path, mutate: &dyn Fn(&mut Self)) -> Result<()> {
+    fn locked_mutate_and_save_at(
+        &mut self,
+        path: &Path,
+        bad_path_aside: bool,
+        mutate: &dyn Fn(&mut Self),
+    ) -> Result<()> {
         use fuigo_config::fs_atomic::{Edit, EditError, edit_under_lock, stage_atomically};
 
         // The edit closure runs exactly once, under the lock (`edit_under_lock`): the aside copy it makes is a side
@@ -160,6 +171,10 @@ impl McpCredentialStore {
                             Self::default()
                         }
                     },
+                    Err(e) if bad_path_aside && store_path_is_bad(path, e) => {
+                        move_bad_path_aside(path, &e.to_string())?;
+                        Self::default()
+                    }
                     Err(e) => {
                         return Err(McpCredentialError::Io(std::io::Error::new(
                             e.kind(),
@@ -198,7 +213,7 @@ impl McpCredentialStore {
         creds: rmcp::transport::auth::StoredCredentials,
     ) -> Result<()> {
         let key = Self::key(server_name, server_url);
-        self.locked_mutate_and_save(&move |store: &mut Self| {
+        self.locked_mutate_and_save(true, &move |store: &mut Self| {
             if disk_entry_is_newer(store.entries.get(&key), &creds) {
                 tracing::info!(
                     key = key.as_str(),
@@ -250,7 +265,7 @@ impl McpCredentialStore {
     /// An unlocked whole-file rewrite can drop other processes' concurrent writes for unrelated servers.
     pub fn remove_and_save(&mut self, server_name: &str, server_url: &Url) -> Result<()> {
         let key = Self::key(server_name, server_url);
-        self.locked_mutate_and_save(&move |store: &mut Self| {
+        self.locked_mutate_and_save(false, &move |store: &mut Self| {
             store.entries.remove(&key);
         })
     }
@@ -356,22 +371,107 @@ fn disk_entry_is_newer(
 /// `<name>.corrupt-<unix-nanos>` and log a warning. The damaged file itself is not renamed or chmodded (it may be a
 /// symlink); the caller's normal atomic write replaces it. An existing aside copy is never replaced.
 fn copy_corrupt_aside(path: &Path, bytes: &[u8], reason: &str) -> Result<()> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let aside = write_aside_copy(path, nanos, bytes)?;
+    let aside = write_aside_copy(path, unix_nanos(), bytes)?;
     prune_aside_copies(path, &aside, KEEP_ASIDE_COPIES);
-    fuigo_config::mcp_bearer_file::record_note(format!(
-        "the saved MCP sign-in file could not be read, so MCP servers will ask you to sign in again. A copy of the damaged file was kept next to it as {}",
-        aside
-            .file_name()
-            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-    ));
+    record_aside_note("A copy of the damaged file was kept next to it as", &aside);
     tracing::warn!(
         path = %path.display(),
         aside = %aside.display(),
         reason,
         "mcp credentials: store could not be parsed; a copy was kept aside and the store starts empty (re-authenticate MCP servers)"
+    );
+    Ok(())
+}
+
+fn unix_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+fn record_aside_note(what_was_done: &str, aside: &Path) {
+    fuigo_config::mcp_bearer_file::record_note(format!(
+        "the saved MCP sign-in file could not be read, so MCP servers will ask you to sign in again. {what_was_done} {}",
+        aside
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+    ));
+}
+
+/// R-169: `true` when the store path itself is bad (a link loop, a directory or other non-file, a file of another user),
+/// so no sign-in can ever be read from it. Permission denied on a file we own may be a sandbox hiding a good store, and
+/// other I/O errors may pass: those are `false`, as is every permission error on Windows. `file` is (is a regular file,
+/// owner uid) from a link-following stat, `None` when that failed too.
+fn path_itself_is_bad(
+    read_error: &std::io::Error,
+    file: Option<(bool, Option<u32>)>,
+    our_uid: Option<u32>,
+    windows: bool,
+) -> bool {
+    let denied = read_error.kind() == std::io::ErrorKind::PermissionDenied;
+    if windows && denied {
+        return false;
+    }
+    #[cfg(unix)]
+    const LINK_LOOP: i32 = libc::ELOOP;
+    #[cfg(not(unix))]
+    const LINK_LOOP: i32 = 1921; // ERROR_CANT_RESOLVE_FILENAME
+    if read_error.raw_os_error() == Some(LINK_LOOP) {
+        return true;
+    }
+    match file {
+        None => false,
+        Some((is_file, owner)) => {
+            !is_file || (denied && owner.is_some() && our_uid.is_some() && owner != our_uid)
+        }
+    }
+}
+
+fn store_path_is_bad(path: &Path, read_error: &std::io::Error) -> bool {
+    let meta = std::fs::metadata(path).ok();
+    #[cfg(unix)]
+    let (file, our_uid) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            meta.map(|m| (m.is_file(), Some(m.uid()))),
+            // SAFETY: `geteuid` has no preconditions and cannot fail.
+            Some(unsafe { libc::geteuid() }),
+        )
+    };
+    #[cfg(not(unix))]
+    let (file, our_uid) = (meta.map(|m| (m.is_file(), None)), None);
+    path_itself_is_bad(read_error, file, our_uid, cfg!(windows))
+}
+
+/// Rename the bad store path (a link is renamed, not followed) to a free `<name>.corrupt-<unix-nanos>`. Runs under the
+/// store lock, before the caller writes the new store.
+fn move_bad_path_aside(path: &Path, reason: &str) -> Result<()> {
+    let mut stamp = unix_nanos();
+    let aside = loop {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".corrupt-{stamp}"));
+        let aside = PathBuf::from(name);
+        // `rename` would replace an existing aside.
+        if aside.symlink_metadata().is_err() {
+            break aside;
+        }
+        stamp += 1;
+    };
+    std::fs::rename(path, &aside).map_err(|e| {
+        McpCredentialError::Io(std::io::Error::new(
+            e.kind(),
+            format!(
+                "cannot read {} ({reason}) and cannot move it aside: {e}",
+                path.display()
+            ),
+        ))
+    })?;
+    record_aside_note("It was moved aside as", &aside);
+    tracing::warn!(
+        path = %path.display(),
+        aside = %aside.display(),
+        reason,
+        "mcp credentials: the store path cannot be read; it was moved aside and the store starts empty (re-authenticate MCP servers)"
     );
     Ok(())
 }
@@ -827,7 +927,7 @@ mod tests {
         let mut store = McpCredentialStore::default();
         let url = Url::parse("https://example.com/mcp").unwrap();
         store
-            .locked_mutate_and_save_at(&path, &|s: &mut McpCredentialStore| {
+            .locked_mutate_and_save_at(&path, false, &|s: &mut McpCredentialStore| {
                 s.insert_rmcp("new", &url, test_stored_creds("new"));
             })
             .unwrap();
@@ -876,7 +976,7 @@ mod tests {
             std::fs::write(&path, &garbage).unwrap();
             let mut store = McpCredentialStore::default();
             store
-                .locked_mutate_and_save_at(&path, &|s: &mut McpCredentialStore| {
+                .locked_mutate_and_save_at(&path, false, &|s: &mut McpCredentialStore| {
                     s.insert_rmcp("n", &url, test_stored_creds("n"));
                 })
                 .unwrap();
@@ -977,7 +1077,9 @@ mod tests {
         std::fs::write(&path, b"{ broken").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let mut store = McpCredentialStore::default();
-        store.locked_mutate_and_save_at(&path, &|_| {}).unwrap();
+        store
+            .locked_mutate_and_save_at(&path, false, &|_| {})
+            .unwrap();
         let asides = aside_files(dir.path());
         assert_eq!(asides.len(), 1);
         let mode = std::fs::metadata(&asides[0]).unwrap().permissions().mode() & 0o777;
@@ -997,7 +1099,9 @@ mod tests {
         std::os::unix::fs::symlink(&target, &path).unwrap();
 
         let mut store = McpCredentialStore::default();
-        store.locked_mutate_and_save_at(&path, &|_| {}).unwrap();
+        store
+            .locked_mutate_and_save_at(&path, false, &|_| {})
+            .unwrap();
 
         assert_eq!(std::fs::read(&target).unwrap(), b"{ broken");
         assert_eq!(
@@ -1022,7 +1126,7 @@ mod tests {
         let path = dir.path().join(CREDENTIALS_FILENAME);
         let url = Url::parse("https://example.com/mcp").unwrap();
         let mut seed = McpCredentialStore::default();
-        seed.locked_mutate_and_save_at(&path, &|s: &mut McpCredentialStore| {
+        seed.locked_mutate_and_save_at(&path, false, &|s: &mut McpCredentialStore| {
             s.insert_rmcp("a", &url, test_stored_creds("a"));
             s.insert_rmcp("b", &url, test_stored_creds("b"));
         })
@@ -1030,7 +1134,7 @@ mod tests {
         let mut snapshot = McpCredentialStore::load_from(&path).unwrap();
         let mut other = McpCredentialStore::default();
         other
-            .locked_mutate_and_save_at(&path, &|s: &mut McpCredentialStore| {
+            .locked_mutate_and_save_at(&path, false, &|s: &mut McpCredentialStore| {
                 s.insert_rmcp("c", &url, test_stored_creds("c"));
             })
             .unwrap();
@@ -1063,7 +1167,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unreadable_store_fails_the_write_and_stays_untouched() {
+    fn unreadable_store_fails_every_write_but_a_sign_in_and_stays_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(CREDENTIALS_FILENAME);
         // A symlink loop: reading it fails with ELOOP (not NotFound, and independent of root),
@@ -1072,9 +1176,10 @@ mod tests {
 
         let mut store = McpCredentialStore::default();
         let url = Url::parse("https://example.com/mcp").unwrap();
-        let result = store.locked_mutate_and_save_at(&path, &|s: &mut McpCredentialStore| {
-            s.insert_rmcp("new", &url, test_stored_creds("new"));
-        });
+        let result =
+            store.locked_mutate_and_save_at(&path, false, &|s: &mut McpCredentialStore| {
+                s.insert_rmcp("new", &url, test_stored_creds("new"));
+            });
         assert!(result.is_err(), "an unreadable store must fail the write");
         assert_eq!(
             std::fs::read_link(&path).unwrap(),
@@ -1087,7 +1192,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn adapter_clear_and_save_fail_on_unreadable_store_and_keep_it() {
+    async fn adapter_clear_fails_on_a_looped_store_and_save_moves_it_aside() {
         use rmcp::transport::auth::CredentialStore;
         crate::isolate_fuigo_home_for_tests();
         let path = McpCredentialStore::default_path().unwrap();
@@ -1098,16 +1203,101 @@ mod tests {
         let url = Url::parse("https://example.com/mcp").unwrap();
         let adapter = McpCredentialStoreAdapter::new("srv".into(), url);
         assert!(adapter.clear().await.is_err(), "clear must error");
-        assert!(
-            adapter.save(test_stored_creds("c")).await.is_err(),
-            "save must error"
-        );
         assert_eq!(
             std::fs::read_link(&path).unwrap(),
             path,
-            "the unreadable path is left untouched"
+            "a failed clear leaves the unreadable path untouched"
         );
+        // L-292 (R-169): the sign-in itself completes; the bad path is kept aside.
+        adapter.save(test_stored_creds("c")).await.unwrap();
+        assert!(
+            adapter.load().await.unwrap().is_some(),
+            "the token is saved"
+        );
+        let asides = asides_of(&path);
+        assert_eq!(asides.len(), 1, "{asides:?}");
+        assert_eq!(std::fs::read_link(&asides[0]).unwrap(), path);
+        std::fs::remove_file(&asides[0]).unwrap();
         std::fs::remove_file(&path).unwrap();
+    }
+
+    fn asides_of(path: &Path) -> Vec<PathBuf> {
+        let prefix = format!("{}.corrupt-", path.file_name().unwrap().to_string_lossy());
+        std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|e| e.path())
+            .collect()
+    }
+
+    /// R-180 (6): a sign-in saves through a store path that is a dangling link, whether or not the link's folder exists.
+    #[cfg(unix)]
+    #[test]
+    fn a_sign_in_save_works_on_a_dangling_link() {
+        for target in ["gone.json", "no-such-dir/gone.json"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(CREDENTIALS_FILENAME);
+            std::os::unix::fs::symlink(dir.path().join(target), &path).unwrap();
+            let url = Url::parse("https://example.com/mcp").unwrap();
+            McpCredentialStore::default()
+                .locked_mutate_and_save_at(&path, true, &|s: &mut McpCredentialStore| {
+                    s.insert_rmcp("new", &url, test_stored_creds("new"));
+                })
+                .unwrap_or_else(|e| panic!("{target}: {e}"));
+            let loaded = McpCredentialStore::load_from(&path).unwrap();
+            assert!(loaded.has_credentials("new", &url), "{target}");
+            // The store replaces the link, which held no token; nothing is written where it pointed.
+            assert!(path.symlink_metadata().unwrap().is_file(), "{target}");
+            assert!(!dir.path().join(target).exists(), "{target}");
+        }
+    }
+
+    /// L-292 (R-169): a directory at the store path is moved aside whole, with what it holds.
+    #[test]
+    fn a_sign_in_save_moves_a_directory_at_the_store_path_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CREDENTIALS_FILENAME);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), b"kept").unwrap();
+        let url = Url::parse("https://example.com/mcp").unwrap();
+        McpCredentialStore::default()
+            .locked_mutate_and_save_at(&path, true, &|s: &mut McpCredentialStore| {
+                s.insert_rmcp("new", &url, test_stored_creds("new"));
+            })
+            .unwrap();
+        let loaded = McpCredentialStore::load_from(&path).unwrap();
+        assert!(loaded.has_credentials("new", &url));
+        let asides = asides_of(&path);
+        assert_eq!(asides.len(), 1, "{asides:?}");
+        assert_eq!(std::fs::read(asides[0].join("inside")).unwrap(), b"kept");
+    }
+
+    /// R-169: which unreadable stores a sign-in may move aside (pure: the tests run as root, which is never denied).
+    #[cfg(unix)]
+    #[test]
+    fn only_a_bad_path_is_moved_aside() {
+        let err = |code| std::io::Error::from_raw_os_error(code);
+        let (denied, io) = (err(libc::EACCES), err(libc::EIO));
+        let file = |owner| Some((true, Some(owner)));
+        let bad = |e: &std::io::Error, f| path_itself_is_bad(e, f, Some(501), false);
+        assert!(bad(&err(libc::ELOOP), None), "a link loop");
+        assert!(
+            bad(&err(libc::EISDIR), Some((false, Some(501)))),
+            "a directory"
+        );
+        assert!(bad(&denied, file(0)), "another user's file");
+        assert!(!bad(&denied, file(501)), "our file: a sandbox may hide it");
+        assert!(!bad(&denied, None), "denied and nothing known about it");
+        assert!(!bad(&io, file(501)), "a transient error");
+        assert!(
+            !bad(&io, file(0)),
+            "a transient error on another user's file"
+        );
+        assert!(
+            !path_itself_is_bad(&denied, Some((false, None)), None, true),
+            "Windows: reading a directory is a permission error"
+        );
     }
 
     /// Audit S11-F4: an OAuth access token the adapter serves or saves is recorded as sent, so an upstream that echoes
@@ -1162,7 +1352,7 @@ mod tests {
                     let mut store = McpCredentialStore::default();
                     let name = format!("srv{i}");
                     store
-                        .locked_mutate_and_save_at(&path, &|s: &mut McpCredentialStore| {
+                        .locked_mutate_and_save_at(&path, false, &|s: &mut McpCredentialStore| {
                             s.insert_rmcp(&name, &url, test_stored_creds("c"));
                         })
                         .unwrap();

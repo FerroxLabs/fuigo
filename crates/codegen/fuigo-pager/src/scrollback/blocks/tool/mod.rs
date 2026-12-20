@@ -94,20 +94,32 @@ pub enum VerbGroupKind {
     IntegrationSearch,
     /// Subagent lifecycle rows (`RenderBlock::Subagent`).
     Subagent,
-    /// Shell commands. Label-only: commands never fold eagerly ([`ToolCallBlock::verb_group_kind`] excludes them).
+    /// Shell commands. An action kind ([`Self::is_action`]): a run folds them only when two or more are consecutive (W-TUI-120).
     /// A truncation header describing hidden rows still buckets them ("Ran 6 commands").
     Command,
-    /// File edits. Label-only, like [`Self::Command`].
+    /// File edits. An action kind, like [`Self::Command`].
     EditFile,
-    /// MCP tool dispatches (`use_tool`). Label-only, like [`Self::Command`].
+    /// MCP tool dispatches (`use_tool`). An action kind, like [`Self::Command`].
     McpCall,
-    /// Sent subagent messages. Label-only, like [`Self::Command`].
+    /// Sent subagent messages. Label-only: never folds eagerly ([`ToolCallBlock::verb_group_kind`] excludes them).
     Message,
-    /// Unclassified tools. Label-only, like [`Self::Command`].
+    /// Unclassified tools. An action kind, like [`Self::Command`].
     OtherTool,
 }
 
 impl VerbGroupKind {
+    /// Action kinds fold only in a run of two or more (so a lone command row looks as before) and only while collapsed.
+    pub fn is_action(self) -> bool {
+        matches!(
+            self,
+            VerbGroupKind::Command
+                | VerbGroupKind::EditFile
+                | VerbGroupKind::McpCall
+                | VerbGroupKind::Message
+                | VerbGroupKind::OtherTool
+        )
+    }
+
     /// Verb-group row verb: present tense while running, past otherwise.
     pub fn verb(self, running: bool) -> &'static str {
         let (past, present) = match self {
@@ -274,6 +286,10 @@ impl BlockContent for ToolCallBlock {
 
     fn inline_media(&self) -> Option<crate::prompt_images::InlineMediaInfo> {
         delegate_tool!(self, inline_media())
+    }
+
+    fn estimate_extra_rows(&self) -> u16 {
+        delegate_tool!(self, estimate_extra_rows())
     }
 
     fn inline_open_button(&self) -> Option<(std::path::PathBuf, bool)> {
@@ -589,11 +605,22 @@ impl ToolCallBlock {
             ToolCallBlock::IntegrationSearch(_) => Some(VerbGroupKind::IntegrationSearch),
             ToolCallBlock::MemorySearch(_) => Some(VerbGroupKind::MemorySearch),
             ToolCallBlock::Skill(_) => Some(VerbGroupKind::Skill),
+            // W-TUI-120: agent commands, edits, MCP calls and other tools fold too (two or more in a row)
+            // A user's own `!` command stays standalone
+            ToolCallBlock::Execute(b) if !b.bash_mode => Some(VerbGroupKind::Command),
+            ToolCallBlock::Edit(_) => Some(VerbGroupKind::EditFile),
+            // An MCP call showing an image thumbnail stays standalone so a folded run never hides the image
+            ToolCallBlock::UseTool(b) if b.inline_media().is_some() => None,
+            ToolCallBlock::Other(b)
+                if b.mcp_preview.is_some()
+                    && crate::terminal::image::scrollback_inline_overlay_active() =>
+            {
+                None
+            }
+            ToolCallBlock::UseTool(_) => Some(VerbGroupKind::McpCall),
+            ToolCallBlock::Other(_) => Some(VerbGroupKind::OtherTool),
             ToolCallBlock::Execute(_)
-            | ToolCallBlock::Edit(_)
-            | ToolCallBlock::UseTool(_)
             | ToolCallBlock::SentMessage(_)
-            | ToolCallBlock::Other(_)
             | ToolCallBlock::Lifecycle(_) => None,
         }
     }
@@ -716,11 +743,12 @@ mod tests {
                 ToolCallBlock::IntegrationSearch(_) => Some(VerbGroupKind::IntegrationSearch),
                 ToolCallBlock::MemorySearch(_) => Some(VerbGroupKind::MemorySearch),
                 ToolCallBlock::Skill(_) => Some(VerbGroupKind::Skill),
+                ToolCallBlock::Execute(b) if !b.bash_mode => Some(VerbGroupKind::Command),
+                ToolCallBlock::Edit(_) => Some(VerbGroupKind::EditFile),
+                ToolCallBlock::UseTool(_) => Some(VerbGroupKind::McpCall),
+                ToolCallBlock::Other(_) => Some(VerbGroupKind::OtherTool),
                 ToolCallBlock::Execute(_)
-                | ToolCallBlock::Edit(_)
-                | ToolCallBlock::UseTool(_)
                 | ToolCallBlock::SentMessage(_)
-                | ToolCallBlock::Other(_)
                 | ToolCallBlock::Lifecycle(_) => None,
             };
             assert_eq!(block.verb_group_kind(), expected, "block: {block:?}");

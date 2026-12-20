@@ -21,6 +21,9 @@ fn envelope() -> HookEventEnvelope {
         client_identifier: None,
         prompt_id: None,
         permission_mode: None,
+        run_kind: None,
+        run_id: None,
+        parent_session_id: None,
         payload: HookPayload::Stop {
             reason: "test".into(),
             stop_hook_active: false,
@@ -37,6 +40,7 @@ fn ctx() -> RunContext<'static> {
         workspace_root: "/tmp",
         process_scope: None,
         mcp: None,
+        model: None,
     }
 }
 
@@ -60,6 +64,11 @@ fn spec_with(handler_type: HandlerType) -> HookSpec {
         extra_env: Default::default(),
         layer: HookProvenance::File,
         mcp_tool: None,
+        prompt: None,
+        model: None,
+        continue_on_block: false,
+        source_file: None,
+        folder: None,
     }
 }
 

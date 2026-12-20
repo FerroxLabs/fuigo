@@ -20,6 +20,8 @@ pub enum GlobalHookSourceKind {
     ConfiguredSource,
     /// `$FUIGO_HOME` trust-boundary file (protected; never hook JSON or a discovery source).
     TrustBoundaryFile,
+    /// An owner-controlled directory, bound as one leaf and excluded from hook discovery.
+    TrustBoundaryDir,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +33,7 @@ pub struct GlobalHookSource {
 impl GlobalHookSource {
     pub fn is_dir(&self) -> bool {
         match self.kind {
-            GlobalHookSourceKind::HookDirectory => true,
+            GlobalHookSourceKind::HookDirectory | GlobalHookSourceKind::TrustBoundaryDir => true,
             GlobalHookSourceKind::RegistryFile | GlobalHookSourceKind::TrustBoundaryFile => false,
             GlobalHookSourceKind::ConfiguredSource => {
                 if self.path.exists() {
@@ -43,11 +45,13 @@ impl GlobalHookSource {
         }
     }
 
-    /// False for the registry file and trust-boundary files.
+    /// False for the registry file and trust-boundary paths.
     pub fn is_discovery_source(&self) -> bool {
         !matches!(
             self.kind,
-            GlobalHookSourceKind::RegistryFile | GlobalHookSourceKind::TrustBoundaryFile
+            GlobalHookSourceKind::RegistryFile
+                | GlobalHookSourceKind::TrustBoundaryFile
+                | GlobalHookSourceKind::TrustBoundaryDir
         )
     }
 }
@@ -379,7 +383,14 @@ pub const TRUST_BOUNDARY_FILENAMES: &[&str] = &[
     MANAGED_CONFIG_FILENAME,
     REQUIREMENTS_FILENAME,
     SANDBOX_CONFIG_FILENAME,
+    MCP_APPROVALS_FILENAME,
 ];
+
+/// The held MCP definition approvals under `$FUIGO_HOME` (W-SEC-21): a sandboxed command must not approve a definition
+/// it planted, so the store is a trust-boundary file.
+pub const MCP_APPROVALS_FILENAME: &str = "mcp_approved_definitions.json";
+pub const REMOTE_PAIRING_DIR: &str = "remote";
+pub const REMOTE_AUTH_DIR: &str = "auth-remote";
 
 /// Ensure real regular files for [`TRUST_BOUNDARY_FILENAMES`] (create if missing).
 /// Files are created if absent and never truncated, the same contract as `hooks-paths`.
@@ -397,7 +408,7 @@ pub(crate) fn ensure_fuigo_trust_boundary_slots(
     Ok(())
 }
 
-/// Resolve `$FUIGO_HOME` trust-boundary files (symlink-rejected for sandbox).
+/// Resolve `$FUIGO_HOME` trust-boundary paths (symlink-rejected for sandbox).
 pub fn resolve_trust_boundary_sources(
     fuigo_home: &Path,
 ) -> Result<Vec<GlobalHookSource>, GlobalHookSourceError> {
@@ -415,6 +426,14 @@ pub fn resolve_trust_boundary_sources(
         out.push(GlobalHookSource {
             path,
             kind: GlobalHookSourceKind::TrustBoundaryFile,
+        });
+    }
+    // Only a real directory is bound; with Remote off a missing, linked or foreign slot is not a reason to stop.
+    let path = fuigo_home.join(REMOTE_PAIRING_DIR);
+    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+        out.push(GlobalHookSource {
+            path,
+            kind: GlobalHookSourceKind::TrustBoundaryDir,
         });
     }
     Ok(out)
@@ -538,6 +557,49 @@ pub fn missing_configured_sources(sources: &[GlobalHookSource]) -> Vec<PathBuf> 
         .collect()
 }
 
+/// The one folder under `$FUIGO_HOME/hooks` that holds the per-run env files of command hooks. Its name is not a hook
+/// file name (no `.json`), so discovery never loads it, and the peer integrity check leaves out exactly this name
+/// (and only while it is a real directory).
+pub const HOOK_RUN_DIR: &str = "fuigo-hook-runs";
+
+/// Create `<hooks>/HOOK_RUN_DIR` if absent and return it: a real directory (never a link), owned by the user, mode 0700.
+/// A file, link or foreign-owned directory in its place is an error (the caller warns and runs the hook without an env
+/// file); a wrong mode on our own directory is set back to 0700.
+pub fn ensure_hook_run_dir(hooks: &Path) -> io::Result<PathBuf> {
+    let run = hooks.join(HOOK_RUN_DIR);
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    match builder.create(&run) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(&run)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(io::Error::other(format!(
+            "{} is not a real directory",
+            run.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Err(io::Error::other(format!(
+                "{} is not owned by the current user",
+                run.display()
+            )));
+        }
+        if meta.mode() & 0o777 != 0o700 {
+            std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(run)
+}
+
 /// Discovery filename filter: `*.json`, not hidden, not editor temps.
 pub fn is_direct_hook_json_name(name: &str) -> bool {
     if !name.ends_with(".json") || name.len() <= 5 {
@@ -610,7 +672,7 @@ pub fn validated_hook_json_files_for_sources(
 ) -> Result<Vec<PathBuf>, GlobalHookSourceError> {
     let mut files = Vec::new();
     for s in sources {
-        if !s.is_dir() || !s.path.is_dir() {
+        if !s.is_discovery_source() || !s.is_dir() || !s.path.is_dir() {
             continue;
         }
         let listed = list_direct_hook_json_files(&s.path).map_err(|source| {

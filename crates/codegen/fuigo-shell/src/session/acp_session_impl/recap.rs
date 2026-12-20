@@ -813,6 +813,10 @@ impl SessionActor {
                 return None;
             };
             sampling_config.model = wire_model;
+            // R-181: the lifetime belongs to the model entry, not to the session.
+            sampling_config.prompt_cache_ttl = suggest_entry
+                .as_ref()
+                .and_then(|entry| entry.prompt_cache_ttl);
         }
         sampling_config.reasoning_effort = None;
         let suggest_reasoning = prompt_suggest::resolve_suggest_reasoning(

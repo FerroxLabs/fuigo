@@ -16,7 +16,7 @@ fn sent_prompts(effects: &[Effect]) -> Vec<(AgentId, String, String)> {
                 session_id,
                 text,
                 ..
-            } => Some((*agent_id, session_id.0.to_string(), text.clone())),
+            } => Some((*agent_id, session_id.0.to_string(), text.text.clone())),
             _ => None,
         })
         .collect()
@@ -149,4 +149,56 @@ fn r1m2_an_unsaved_decline_says_the_folder_is_still_trusted() {
     assert!(toast.contains("still trusted"), "{toast}");
     assert!(toast.contains("read-only home"), "{toast}");
     assert!(!toast.starts_with("Stopped trusting"), "{toast}");
+}
+
+#[test]
+fn recently_blocked_is_scoped_to_the_session_and_one_open() {
+    let mut app = test_app_with_agent();
+    let open = |app: &mut AppView| {
+        let effects = dispatch(Action::OpenFolderTrust, app);
+        let [
+            Effect::FetchRecentlyBlocked {
+                agent_id,
+                session_id,
+                request_id,
+            },
+        ] = effects.as_slice()
+        else {
+            panic!("expected the session history request");
+        };
+        (*agent_id, session_id.clone(), *request_id)
+    };
+    let (id, session, first) = open(&mut app);
+    let deliver = |app: &mut AppView, session_id, request_id| {
+        dispatch(
+            Action::TaskComplete(TaskResult::RecentlyBlockedLoaded {
+                agent_id: id,
+                session_id,
+                request_id,
+                rows: vec!["new".into(), "old".into()],
+            }),
+            app,
+        );
+    };
+    app.agents.get_mut(&id).unwrap().active_modal = None;
+    deliver(&mut app, session.clone(), first);
+    assert!(app.agents[&id].active_modal.is_none());
+    let (_, _, second) = open(&mut app);
+    deliver(&mut app, session.clone(), first);
+    deliver(
+        &mut app,
+        agent_client_protocol::SessionId::new("other"),
+        second,
+    );
+    let rows = |app: &AppView| {
+        let Some(crate::views::modal::ActiveModal::FolderTrust { state }) =
+            &app.agents[&id].active_modal
+        else {
+            panic!("trust closed");
+        };
+        state.blocked.clone()
+    };
+    assert!(rows(&app).is_empty());
+    deliver(&mut app, session, second);
+    assert_eq!(rows(&app), ["new", "old"]);
 }

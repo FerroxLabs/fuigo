@@ -8,7 +8,7 @@ Reference for key bindings in the Fuigo TUI. Bindings are built in and cannot cu
 
 Fuigo has two input modes that control how you navigate the scrollback:
 
-- **Simple mode** (default): Arrow keys for navigation, `Shift+Arrow` for turn navigation, `Space` to focus the prompt, and any letter key auto-focuses the prompt.
+- **Simple mode** (default): Arrow keys for navigation, `Shift+Arrow` for turn navigation, `Space` to focus the prompt, and any letter key auto-focuses the prompt. While a permission card, a question or a plan approval waits behind the scrollback, only `Tab` goes back to it.
 - **Vim mode** (opt-in): `j`/`k` for navigation, `H`/`L` for turn navigation, `J`/`K` for response navigation, `h`/`l` for fold, `e`/`E` for expand/collapse, and `i`/`Tab`/`Space` to focus the prompt.
 
 Simple mode is active by default. To switch to Vim mode, set `vim_mode = true` under `[ui]` in `~/.fuigo/config.toml`, or toggle it at runtime with `/vim-mode`. See [Configuration](05-configuration.md) for details.
@@ -80,6 +80,7 @@ prompt. `⇧E` clears all pins, and `Ctrl+E` clears pins on thinking blocks.
 |-----|--------|
 | `y` | Copy block content to clipboard |
 | `⇧Y` | Copy block metadata (e.g., the shell command) to clipboard |
+| `v` | Start a line selection at the selected entry (vim mode); `↑`/`↓` or `j`/`k` extend it, `y` copies it, `Esc` drops it |
 | `Enter` | Open block content in fullscreen viewer |
 | `Ctrl+F` | Open block content in fullscreen viewer (alt binding) |
 
@@ -154,12 +155,38 @@ They share one contract:
   turn (and any subagents) running. Enter or `1`–`4` still pick a
   cancel-and-subagent choice.
 - With the keyboard parked, the shortcuts bar shows the scrollback's own keys,
-  and its focus hint names the card rather than the prompt: `Tab/Space:
-  question`. That hint is pinned, so a narrow bar can never trim away the only
+  and its focus hint names the card rather than the prompt:
+  `Tab: question`. That hint is pinned, so a narrow bar can never trim away the only
   route back.
 - Inside the dashboard's session overlay there is one more rung: once the
   keyboard is parked, the next `Esc` returns to the dashboard, leaving the card
   pending. (`Ctrl+\` still leaves from any state.)
+- An approval needs a fresh key press or click made after the card was on the screen
+  for a moment, and after you stopped typing or answering another card. Anything
+  that arrived earlier, a held-down key, or a key with a modifier (`Alt+2`) never
+  approves, so what you meant for something else cannot answer it. Pause for a
+  second, then answer: repeating the key without a pause keeps it held. Choosing
+  a reject row, sending rejection feedback, or pressing `Ctrl+C` is never held.
+- An approval option counts only when it is on the screen, and an "always" rule only when all
+  of it is. If the terminal is too small to show any option, the card says so;
+  `Ctrl+C` still cancels.
+
+### Permission prompt
+
+| Key | Action |
+|-----|--------|
+| `↑` / `↓`, `Tab` | Move between options (`j` / `k` too with `vim_mode` on) |
+| `1`–`9` | Answer with that option. An "always" option only takes the cursor; `Enter` confirms it |
+| `Enter` | Answer with the focused option |
+| Any other text | Feedback for the agent: it goes to the reject row, and `Enter` rejects the call and sends it |
+| `←` / `→` | Narrow or widen an "always" option, where the card offers it |
+| `e` | Edit the always-allow pattern, where the card offers it |
+| `Ctrl+F` | Expand or collapse the details. In auto mode this also shows why the call was sent to you |
+| `Esc` | Step back, then park focus in the scrollback |
+| `Ctrl+C` | Cancel the request |
+
+On a short terminal the options scroll with the cursor, and `▴` / `▾` mark rows
+above or below. Only an option that is on the screen can be chosen.
 
 ### MCP elicitation card (`fuigo/mcp/elicit`)
 
@@ -185,6 +212,7 @@ The title always includes the MCP server name.
 | `Tab` / `Shift+Tab` | Walk this question's answers in a loop — off the last answer back to the first. It never carries you into another question |
 | `←` / `→`, `h` / `l`, `[` / `]` | Previous / next question |
 | `1`–`9`, `a`–`f` | Pick that answer directly |
+| Typing or pasting text | Start the free-text answer. A single letter from this table keeps its action; a key typed right after it is text |
 | `z` | Jump to the free-text row and start typing |
 | `Space` | Toggle the focused answer (multi-select), or start typing on the free-text row |
 | `Enter` | Select and advance, submit on the last question, or edit the free-text row |
@@ -233,6 +261,7 @@ sends it and `Esc` returns to the options.
 | State | Gesture | Effect |
 |--------|---------|--------|
 | Turn running (every mode and pane) | `Esc` | Does **not** cancel. Shows a "Press Ctrl+c to cancel the turn" toast (a one-time scrollback line per turn in minimal mode); the draft is untouched. Use `Ctrl+C` (or palette / other cancel entry points). |
+| Empty prompt with a prompt of yours still queued, prompt focused, turn running or not | `Esc` | Take the last queued prompt back into the composer. Press again for the one before it once the composer is empty. |
 | Turn cancelling | `Esc` | Swallowed no-op. `Ctrl+C` in this state escalates toward quit. |
 | Idle + non-empty prompt (text or image chips), **prompt focused** | **2× `Esc` within 800ms** | Clear the prompt; the cleared draft is stashed (`Ctrl+S` or `Alt+S` restores it, images included) and its text ranks first in the `↑` history browse. First press shows “press again to clear”. |
 | Idle + empty prompt + conversation messages, **prompt or scrollback focused** | **2× `Esc` within 800ms** | Open the rewind picker (same as `/rewind`). First press is silent (no toast). |
@@ -256,7 +285,7 @@ Actions that affect the agent session, available from the agent screen.
 | `?` (Shift+/) | Agent screen | Open the command palette (alt binding) |
 | `Ctrl+M` | Agent screen | Open the model picker / switch model |
 | `Ctrl+M` | Prompt focused | Toggle multiline input mode |
-| `Ctrl+C` | Agent screen | Cancel the current turn (or clear non-empty draft first; see Escape table) |
+| `Ctrl+C` | Agent screen | Cancel the current turn (or clear non-empty draft first; see Escape table). A second press within a second of a cancel asks to quit instead of cancelling the next queued prompt. If your terminal reports key releases, release the key before pressing again. Otherwise, holding it may count as a double press and quit |
 | `Ctrl+O` | Agent screen | Toggle always-approve (YOLO) mode |
 | `F3` | Agent screen | Open the session picker (resume a previous session, same as `/resume`) |
 | `Ctrl+;` (alt: `Ctrl+'`) | Agent screen | Toggle the prompt queue pane (when non-empty). **Local macOS** VS Code family only: primary **`Ctrl+4`** (`;` / `'` still alts). SSH and non-Mac keep **`Ctrl+;`** / **`Ctrl+'`**. |
@@ -396,6 +425,13 @@ Bindings while the [Agent Dashboard](23-dashboard.md) is focused (`Ctrl+\` or `/
 | `Esc` | Step back (cancel search → close peek → clear filter → unfocus → unselect → exit) |
 | `Ctrl+\` | Exit the dashboard (or return from an attached agent) |
 | `Ctrl+.` (alt: `?`) | Shortcuts cheatsheet |
+
+In a session opened from the dashboard:
+
+| Key | Action |
+|-----|--------|
+| `Ctrl+[` | Previous session |
+| `Ctrl+]` | Next session. Terminals that send this key as `Ctrl+5` work too |
 
 Details (peek vs dispatch, search prefixes, persistence): [Agent Dashboard](23-dashboard.md).
 

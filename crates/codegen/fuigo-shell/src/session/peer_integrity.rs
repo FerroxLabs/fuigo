@@ -82,6 +82,17 @@ pub(crate) struct Roots {
     pub fuigo_home: Option<PathBuf>,
 }
 
+impl Roots {
+    /// The roots of a live session: the OS home and the Fuigo home of this process.
+    pub(crate) fn production(cwd: PathBuf) -> Self {
+        Self {
+            cwd,
+            home: fuigo_dirs::home_dir(),
+            fuigo_home: Some(fuigo_dirs::fuigo_home()),
+        }
+    }
+}
+
 /// What a watched path is, from `symlink_metadata` (never following a link).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -155,6 +166,8 @@ impl Change {
 #[derive(Debug, Clone)]
 struct DirEntry {
     path: PathBuf,
+    /// This is the Fuigo home `hooks` directory: its [`fuigo_config::HOOK_RUN_DIR`] folder is not listed.
+    skip_run: bool,
     names: Vec<PathBuf>,
     hash: String,
     /// The directory's own (mtime, ctime, inode). Compared only when the listing was cut at [`MAX_PRESENT`] names, where a name
@@ -435,13 +448,21 @@ fn read_capped(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// The first [`MAX_PRESENT`] names of a directory (the read stops there, so a huge directory is not read whole), sorted.
-fn capped_names(dir: &Path) -> Option<Vec<PathBuf>> {
+///
+/// With `skip_run` the one real directory named [`fuigo_config::HOOK_RUN_DIR`] is left out (before the cap): command hooks
+/// of any session make their run files there. A file or link of that name is listed like any other name.
+fn capped_names(dir: &Path, skip_run: bool) -> Option<Vec<PathBuf>> {
     if !std::fs::symlink_metadata(dir).ok()?.file_type().is_dir() {
         return None; // a symlinked directory is never listed through
     }
     let rd = std::fs::read_dir(dir).ok()?;
     let mut names: Vec<PathBuf> = rd
         .filter_map(Result::ok)
+        .filter(|e| {
+            !(skip_run
+                && e.file_name() == fuigo_config::HOOK_RUN_DIR
+                && e.file_type().is_ok_and(|t| t.is_dir()))
+        })
         .take(MAX_PRESENT)
         .map(|e| e.path())
         .collect();
@@ -451,16 +472,22 @@ fn capped_names(dir: &Path) -> Option<Vec<PathBuf>> {
 
 /// List a directory: its path goes to `dirs` (its name set is recorded; an added or removed name is a change) and its
 /// entries to `out`. With `skills`, each entry is a skill directory and its `SKILL.md` is listed instead.
-fn list_files(dir: &Path, skills: bool, out: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
+fn list_files(
+    dir: &Path,
+    skills: bool,
+    skip_run: bool,
+    out: &mut Vec<PathBuf>,
+    dirs: &mut Vec<(PathBuf, bool)>,
+) {
     // A symlinked directory is watched as the link itself (never listed through).
     if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
         out.push(dir.to_path_buf());
         return;
     }
-    let Some(names) = capped_names(dir) else {
+    let Some(names) = capped_names(dir, skip_run) else {
         return;
     };
-    dirs.push(dir.to_path_buf());
+    dirs.push((dir.to_path_buf(), skip_run));
     out.extend(names.into_iter().map(|n| {
         if skills && std::fs::symlink_metadata(&n).is_ok_and(|m| m.file_type().is_dir()) {
             n.join("SKILL.md")
@@ -474,39 +501,53 @@ fn list_files(dir: &Path, skills: bool, out: &mut Vec<PathBuf>, dirs: &mut Vec<P
 ///
 /// Over the file cap the later `listed` entries are dropped first (reported by [`Watch::skipped`]): the order is the working
 /// directory and its ancestors (nearest first), then the Fuigo home, then `~/.claude/...`, then the memory directory last.
-fn candidates(roots: &Roots) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+fn candidates(roots: &Roots) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<(PathBuf, bool)>) {
     let mut fixed = Vec::new();
     let mut listed = Vec::new();
     let mut dirs = Vec::new();
+    // R-430: a listing leaves out the run folder when its REAL path is the Fuigo home `hooks`, however it was reached (an
+    // ancestor's `.fuigo/hooks`, a link, another spelling). A path that does not resolve is "not the same".
+    let hooks_real = roots
+        .fuigo_home
+        .as_ref()
+        .and_then(|f| dunce::canonicalize(f.join("hooks")).ok());
+    let is_hooks = |p: &Path| {
+        hooks_real
+            .as_deref()
+            .is_some_and(|h| dunce::canonicalize(p).is_ok_and(|c| c == h))
+    };
     for dir in roots.cwd.ancestors().take(MAX_ANCESTORS) {
         fixed.extend(DIR_FILES.iter().map(|f| dir.join(f)));
         for d in DIR_LISTS {
-            list_files(&dir.join(d), false, &mut listed, &mut dirs);
+            let p = dir.join(d);
+            list_files(&p, false, is_hooks(&p), &mut listed, &mut dirs);
         }
         for d in SKILL_LISTS {
-            list_files(&dir.join(d), true, &mut listed, &mut dirs);
+            list_files(&dir.join(d), true, false, &mut listed, &mut dirs);
         }
     }
     if let Some(f) = &roots.fuigo_home {
         fixed.extend(FUIGO_HOME_FILES.iter().map(|n| f.join(n)));
         for d in FUIGO_HOME_LISTS {
-            list_files(&f.join(d), false, &mut listed, &mut dirs);
+            let p = f.join(d);
+            list_files(&p, false, is_hooks(&p), &mut listed, &mut dirs);
         }
         for d in FUIGO_HOME_SKILLS {
-            list_files(&f.join(d), true, &mut listed, &mut dirs);
+            list_files(&f.join(d), true, false, &mut listed, &mut dirs);
         }
     }
     if let Some(h) = &roots.home {
         fixed.extend(HOME_FILES.iter().map(|f| h.join(f)));
         for d in HOME_LISTS {
-            list_files(&h.join(d), false, &mut listed, &mut dirs);
+            let p = h.join(d);
+            list_files(&p, false, is_hooks(&p), &mut listed, &mut dirs);
         }
         for d in HOME_SKILLS {
-            list_files(&h.join(d), true, &mut listed, &mut dirs);
+            list_files(&h.join(d), true, false, &mut listed, &mut dirs);
         }
     }
     if let Some(f) = &roots.fuigo_home {
-        list_files(&f.join("memory"), false, &mut listed, &mut dirs);
+        list_files(&f.join("memory"), false, false, &mut listed, &mut dirs);
     }
     (fixed, listed, dirs)
 }
@@ -530,18 +571,30 @@ fn only_permission_mode_differs(old: &[u8], new: &[u8]) -> bool {
 impl Watch {
     /// Record the current state of every candidate. Reads at most [`MAX_PRESENT`] files of at most [`MAX_FILE_BYTES`].
     pub(crate) fn snapshot(roots: &Roots) -> Self {
+        // R-430: the run folder exists before the first listing, so its own birth is never a change. A failure is ignored:
+        // the watch goes on as it did before.
+        // Only in the real hooks folder of the Fuigo home: a `hooks` that is a link elsewhere is never written through,
+        // the same check the command runner makes before it uses the folder.
+        if let Some(f) = &roots.fuigo_home {
+            let hooks = f.join("hooks");
+            let real = dunce::canonicalize(&hooks).ok();
+            if real.is_some() && real == dunce::canonicalize(f).ok().map(|f| f.join("hooks")) {
+                let _ = fuigo_config::ensure_hook_run_dir(&hooks);
+            }
+        }
         let (fixed, listed, dirs) = candidates(roots);
         let mut w = Self {
             config_toml: roots.fuigo_home.as_ref().map(|f| f.join("config.toml")),
             ledger_floor: crate::util::config::current_seq(),
             ..Self::default()
         };
-        for d in dirs {
-            if let Some(names) = capped_names(&d) {
+        for (d, skip_run) in dirs {
+            if let Some(names) = capped_names(&d, skip_run) {
                 let hash = names_hash(&names);
                 let stat = dir_stat(&d);
                 w.dirs.push(DirEntry {
                     path: d,
+                    skip_run,
                     names,
                     hash,
                     stat,
@@ -636,7 +689,7 @@ impl Watch {
         let mut out = Vec::new();
         let mut added: Vec<PathBuf> = Vec::new();
         for d in &mut self.dirs {
-            let names = capped_names(&d.path).unwrap_or_default();
+            let names = capped_names(&d.path, d.skip_run).unwrap_or_default();
             let hash = names_hash(&names);
             let stat = dir_stat(&d.path);
             // A listing cut at the cap can miss a new or removed name: then the directory's own times decide.

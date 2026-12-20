@@ -1,7 +1,8 @@
 //! Wire contracts for the unix inbox (Fuigo 1.0.25, packet 8a): types only, inert.
 //!
 //! One connection carries one [`Hello`] each way and then exactly one [`Op`] and its [`Reply`] (S3.2). The
-//! op set is closed: `list`, `send`, `notice`. Anything else is a decode error (a watch is the `watch` field of `send`, packet 11). No op and
+//! op set is closed: `list`, `send`, `notice`, and the dashboard's `roster` and `stop` (F1 lane A; sent by the dashboard UI,
+//! never by a model tool). Anything else is a decode error (a watch is the `watch` field of `send`, packet 11). No op and
 //! no field can express a human origin, an authority, a mode override or a tool approval (S2.6): a received
 //! `Send` carries the same [`Envelope`] a local send does, and the receiver decides everything from its own
 //! state. Serialization is serde JSON; a frame is at most [`MAX_FRAME_BYTES`]. This module does no IO and
@@ -12,7 +13,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::address::{Address, HOST_ID_LEN, is_valid_display_name};
+use crate::address::{Address, BIDI_CONTROLS, HOST_ID_LEN, is_valid_display_name};
 use crate::bounds::{BoundsError, max_bytes};
 use crate::envelope::Envelope;
 use crate::limits::{LIST_PAGE_ROWS, MAX_FRAME_BYTES, MAX_ID_BYTES, MAX_LIST_ROWS};
@@ -25,6 +26,17 @@ pub const WIRE_VERSION: u32 = 1;
 pub const MAX_REASON_BYTES: usize = 256;
 /// Pages a `list` can address (`MAX_LIST_ROWS / LIST_PAGE_ROWS`).
 pub const MAX_LIST_PAGES: u32 = (MAX_LIST_ROWS / LIST_PAGE_ROWS) as u32;
+/// Rows per `roster` page. 16 rows at their caps fit one frame (a test pins it); `roster` pages use [`MAX_LIST_PAGES`] too.
+pub const ROSTER_PAGE_ROWS: usize = 16;
+/// Caps of the [`RosterRow`] text fields, in wire bytes ([`wire_len`]).
+pub const ROSTER_TITLE_BYTES: usize = 200;
+pub const ROSTER_CWD_BYTES: usize = 1024;
+pub const ROSTER_REPO_NAME_BYTES: usize = 128;
+pub const ROSTER_MODEL_BYTES: usize = 128;
+pub const ROSTER_PENDING_BYTES: usize = 200;
+pub const ROSTER_SUMMARY_BYTES: usize = 200;
+/// A `repo_key` is exactly this many lower-case hex characters.
+pub const ROSTER_REPO_KEY_LEN: usize = 16;
 
 /// Why a frame or a value was refused. Sizes and field names only, never peer bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,7 +144,7 @@ impl<'de> Deserialize<'de> for BoundedId {
 }
 
 /// A short human-readable reason, at most [`MAX_REASON_BYTES`] bytes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct ReasonText(String);
 
@@ -215,13 +227,18 @@ pub enum Op {
         message_id: BoundedId,
         kind: NoticeKind,
     },
+    /// One page of the host's dashboard rows, 0-based. A 1.0.50 host cannot decode it and closes; the dialer falls back to
+    /// `List`.
+    Roster { page: u32 },
+    /// Cancel the named session's current turn and its foreground children (the Esc path). Never delivers text.
+    Stop { session_ref: BoundedId },
 }
 
 impl Op {
     /// Checks beyond what decoding already enforces (the page range).
     pub fn validate(&self) -> Result<(), WireError> {
         match self {
-            Self::List { page } if *page >= MAX_LIST_PAGES => {
+            Self::List { page } | Self::Roster { page } if *page >= MAX_LIST_PAGES => {
                 Err(WireError::OutOfRange { field: "page" })
             }
             Self::Send { envelope, .. } => Ok(envelope.validate()?),
@@ -240,6 +257,142 @@ pub struct SessionRow {
     pub session_ref: String,
 }
 
+/// Coarse activity of a session, as the dashboard's status column shows it. The shell re-exports it
+/// (`agent::roster::RosterActivity`), so the leader roster and the registry speak one enum.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RosterActivity {
+    /// A turn (user-originated or autonomous) is running.
+    Working,
+    /// Resident, no turn in flight.
+    Idle,
+    /// A permission / question / plan-approval is pending.
+    NeedsInput,
+    /// On disk, not resident.
+    Dormant,
+    /// Finished and resumable.
+    Completed,
+    /// Actor panicked / load failed.
+    Dead,
+}
+
+/// One dashboard row of a host (`roster`). A display claim like [`SessionRow`]: every text is capped and holds no control,
+/// bidi or invisible character ([`roster_text`] makes it so; [`Reply::validate`] refuses anything else).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RosterRow {
+    pub address: Address,
+    /// The session id.
+    pub session_ref: String,
+    pub title: String,
+    pub cwd: String,
+    /// 16-hex hash of the repository's common git directory: worktrees of one repository share it.
+    pub repo_key: Option<String>,
+    pub repo_name: Option<String>,
+    pub is_worktree: bool,
+    pub model_id: Option<String>,
+    pub activity: RosterActivity,
+    /// The pending question or permission title while `NeedsInput`.
+    pub pending: Option<String>,
+    pub last_turn_summary: Option<String>,
+    pub last_change_unix_ms: i64,
+    /// Display only, as in a locator row.
+    pub pid: u32,
+}
+
+/// Bytes `text` takes inside a JSON string: control characters are refused, so only `\` and `"` grow (to two bytes each).
+/// The roster caps count these bytes, so a page at its caps fits a frame whatever the text.
+pub fn wire_len(text: &str) -> usize {
+    text.len() + text.bytes().filter(|b| matches!(b, b'\\' | b'"')).count()
+}
+
+/// True for a character that a roster text may never hold raw (the set `host::display_escape` escapes as `&#x..;`).
+fn is_hidden_char(c: char) -> bool {
+    c.is_control()
+        || c == '\u{2028}'
+        || c == '\u{2029}'
+        || BIDI_CONTROLS.contains(&c)
+        || matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}')
+}
+
+/// A roster text from local data: control, bidi and invisible characters written as `&#x..;` (as `host::display_escape`
+/// does), then cut at `cap` wire bytes with an ellipsis. Other characters stay as they are: the dashboard is a terminal view.
+pub fn roster_text(text: &str, cap: usize) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is_hidden_char(c) {
+            escaped.push_str(&format!("&#x{:X};", c as u32));
+        } else {
+            escaped.push(c);
+        }
+    }
+    if wire_len(&escaped) <= cap {
+        return escaped;
+    }
+    let budget = cap.saturating_sub('…'.len_utf8());
+    let (mut out, mut used) = (String::new(), 0);
+    for c in escaped.chars() {
+        used += wire_len(c.encode_utf8(&mut [0; 4]));
+        if used > budget {
+            break;
+        }
+        out.push(c);
+    }
+    if cap >= '…'.len_utf8() {
+        out.push('…');
+    }
+    out
+}
+
+fn check_roster_text(field: &'static str, text: &str, cap: usize) -> Result<(), WireError> {
+    if wire_len(text) > cap {
+        return Err(BoundsError::TooLong {
+            field,
+            unit: "bytes",
+            max: cap,
+            got: wire_len(text),
+        }
+        .into());
+    }
+    if text.chars().any(is_hidden_char) {
+        return Err(BoundsError::BadName { field }.into());
+    }
+    Ok(())
+}
+
+impl RosterRow {
+    /// Caps and character checks; a row that fails one is never shown.
+    pub fn validate(&self) -> Result<(), WireError> {
+        check_roster_text("rows.session_ref", &self.session_ref, MAX_ID_BYTES)?;
+        check_roster_text("rows.title", &self.title, ROSTER_TITLE_BYTES)?;
+        check_roster_text("rows.cwd", &self.cwd, ROSTER_CWD_BYTES)?;
+        if let Some(key) = &self.repo_key
+            && (key.len() != ROSTER_REPO_KEY_LEN
+                || !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        {
+            return Err(WireError::OutOfRange {
+                field: "rows.repo_key",
+            });
+        }
+        let optional = [
+            ("rows.repo_name", &self.repo_name, ROSTER_REPO_NAME_BYTES),
+            ("rows.model_id", &self.model_id, ROSTER_MODEL_BYTES),
+            ("rows.pending", &self.pending, ROSTER_PENDING_BYTES),
+            (
+                "rows.last_turn_summary",
+                &self.last_turn_summary,
+                ROSTER_SUMMARY_BYTES,
+            ),
+        ];
+        for (field, text, cap) in optional {
+            if let Some(text) = text {
+                check_roster_text(field, text, cap)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The one reply after the op.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "reply", rename_all = "snake_case", deny_unknown_fields)]
@@ -253,6 +406,15 @@ pub enum Reply {
     },
     /// Acknowledges a notice. Carries nothing.
     Notice {},
+    /// One page of dashboard rows and whether more follow.
+    Roster {
+        rows: Vec<RosterRow>,
+        more: bool,
+    },
+    /// Whether a turn of the named session was asked to stop (false: no such session here).
+    Stop {
+        stopped: bool,
+    },
     /// The host cannot serve this (feature off, version mismatch, sandbox, stale incarnation).
     Unavailable {
         reason: ReasonText,
@@ -262,6 +424,19 @@ pub enum Reply {
 impl Reply {
     /// Row count and name checks that decoding alone does not do.
     pub fn validate(&self) -> Result<(), WireError> {
+        if let Self::Roster { rows, .. } = self {
+            if rows.len() > ROSTER_PAGE_ROWS {
+                return Err(BoundsError::TooMany {
+                    field: "rows",
+                    max: ROSTER_PAGE_ROWS,
+                    got: rows.len(),
+                }
+                .into());
+            }
+            for r in rows {
+                r.validate()?;
+            }
+        }
         if let Self::List { rows, .. } = self {
             if rows.len() > LIST_PAGE_ROWS {
                 return Err(BoundsError::TooMany {

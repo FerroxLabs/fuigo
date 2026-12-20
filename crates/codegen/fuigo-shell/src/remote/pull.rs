@@ -156,6 +156,10 @@ pub(crate) mod hydrate {
             None
         };
         let title_is_manual = generated_title.is_some();
+        // The remote copy carries the marker, so a pulled side line stays replaceable; a manual title never is
+        let side_title = !title_is_manual && remote_title.is_some() && remote_side_title(meta);
+        // One sample, so both recorded cutoffs are the same instant.
+        let pulled_at = chrono::Utc::now();
 
         let mut summary = Summary {
             info: info.clone(),
@@ -175,6 +179,10 @@ pub(crate) mod hydrate {
             next_trace_turn: 0,
             chat_format_version: CHAT_FORMAT_VERSION,
             prompt_display_cwd: None,
+            workflow_child: meta
+                .and_then(|m| m.get("workflow_child"))
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()?,
             session_kind: None,
             fork_context_source: None,
             fork_parent_prompt_id: None,
@@ -191,16 +199,34 @@ pub(crate) mod hydrate {
             last_active_at: None,
             generated_title,
             title_is_manual,
+            side_title,
             worktree_label: None,
-            agent_name: None,
-            // Hydrated locally: record the profile this process runs under
-            sandbox_profile: fuigo_sandbox::configured_profile_name().map(String::from),
+            agent_name: meta
+                .and_then(|m| m.get("agent_name")?.as_str())
+                .map(String::from),
+            session_tool_policy: meta
+                .and_then(|m| m.get("session_tool_policy"))
+                .map(|v| {
+                    serde_json::from_value(v.clone())
+                        .unwrap_or(crate::session::tool_policy::ToolPolicy::Pending)
+                })
+                .unwrap_or_default(),
+            // Hydrated locally: record the profile this process saves for its sessions (R-90)
+            sandbox_profile: fuigo_sandbox::session_profile_stamp().0.map(String::from),
+            sandbox_profile_explicit: fuigo_sandbox::session_profile_stamp().1,
+            permission_mode: None,
             reasoning_effort: None,
             context_window: None,
             last_turn_summary: None,
             last_turn_summary_prompt_id: None,
             last_recap: None,
             permission_policy: None,
+            // R-98: a session made here by a pull is trusted from the pull, not from the remote's creation time.
+            rules_cutoff: Some(pulled_at),
+            project_rules_cutoff: Some(pulled_at),
+            project_rules_root: None,
+            model_pinned: false,
+            auto_window: false,
         };
         if let Some(identity) = crate::session::worktree::worktree_identity_for_cwd(&info.cwd) {
             summary.stamp_worktree_identity(&identity);
@@ -365,6 +391,16 @@ pub(crate) mod hydrate {
         s.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|dt| dt.with_timezone(&chrono::Utc))
             .unwrap_or_else(chrono::Utc::now)
+    }
+
+    /// Absent (a file from an older Fuigo) reads as false.
+    fn remote_side_title(meta: Option<&serde_json::Value>) -> bool {
+        meta.and_then(|m| {
+            m.get("side_title")
+                .or_else(|| m.get("sideTitle"))
+                .and_then(|v| v.as_bool())
+        })
+        .unwrap_or(false)
     }
 
     fn remote_title_is_manual(meta: Option<&serde_json::Value>) -> bool {
@@ -688,6 +724,40 @@ mod tests {
         assert_eq!(summary.manual_title_opt().as_deref(), Some("Pinned hop"));
     }
 
+    /// A side line survives export and pull as a side line (the first real title still replaces it); without the marker
+    /// in the export it would come back as a real title for good. A manual title never carries it, and a file
+    /// without the field reads as not a side line.
+    #[test]
+    fn export_and_pull_round_trip_the_side_title_marker() {
+        use crate::session::export::ExportedMetadata;
+        use crate::session::{info::Info, persistence::Summary};
+        use agent_client_protocol as acp;
+        let info = Info {
+            id: acp::SessionId::new("side-round-trip"),
+            cwd: "/tmp".into(),
+        };
+        let mut side = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
+        side.session_summary = "what is the status?".into();
+        side.side_title = true;
+        let exported = serde_json::to_value(ExportedMetadata::from_summary(&side)).unwrap();
+        assert_eq!(exported["side_title"], true);
+        let pulled = hydrate_summary(Some("what is the status?"), Some(exported.clone()));
+        assert!(pulled.side_title);
+        assert_eq!(pulled.display_title(), "what is the status?");
+
+        let mut manual = exported;
+        manual["title_is_manual"] = serde_json::json!(true);
+        assert!(!hydrate_summary(Some("Mine"), Some(manual)).side_title);
+
+        let plain = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
+        let plain = serde_json::to_value(ExportedMetadata::from_summary(&plain)).unwrap();
+        assert_eq!(
+            plain["side_title"], false,
+            "a snapshot clears an old marker on a merge-style server"
+        );
+        assert!(!hydrate_summary(Some("Auto"), Some(plain)).side_title);
+    }
+
     #[test]
     fn hydrate_accepts_camel_case_title_is_manual() {
         let summary = hydrate_summary(
@@ -696,6 +766,36 @@ mod tests {
         );
         assert!(summary.title_is_manual);
         assert_eq!(summary.generated_title.as_deref(), Some("Camel"));
+    }
+
+    #[test]
+    fn r334_export_and_pull_keep_the_workflow_child_binding() {
+        let binding = serde_json::json!({"run_id": "creator", "child_guard": "read_files"});
+        let summary = hydrate_summary(None, Some(serde_json::json!({"workflow_child": binding})));
+        let exported = crate::session::export::ExportedMetadata::from_summary(&summary);
+        assert_eq!(
+            serde_json::to_value(exported).unwrap()["workflow_child"],
+            binding
+        );
+    }
+
+    #[test]
+    fn r330_export_and_pull_keep_the_profile_and_disabled_ids() {
+        use crate::session::export::ExportedMetadata;
+        use crate::session::tool_policy::ToolPolicy;
+        let mut summary = hydrate_summary(None, None);
+        summary.agent_name = Some("custom".into());
+        summary.session_tool_policy = ToolPolicy::Restricted {
+            denied: vec!["run_terminal_cmd".into()],
+            grant: std::sync::Arc::new(ToolPolicy::empty("custom").profile_grant().unwrap()),
+        };
+        let metadata = serde_json::to_value(ExportedMetadata::from_summary(&summary)).unwrap();
+        let pulled = hydrate_summary(None, Some(metadata.clone()));
+        assert_eq!(pulled.agent_name, summary.agent_name);
+        assert_eq!(
+            serde_json::to_value(pulled.session_tool_policy).unwrap(),
+            metadata["session_tool_policy"]
+        );
     }
 
     #[test]
@@ -815,7 +915,7 @@ mod tests {
             Some(&dirty),
             Some(serde_json::json!({ "title_is_manual": true })),
         );
-        const PREFIX: &str = "]0;PWNED";
+        const PREFIX: &str = "";
         let expected = format!(
             "{PREFIX}{}",
             "é".repeat(MAX_TITLE_SCALARS - PREFIX.chars().count())

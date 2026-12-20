@@ -1,4 +1,5 @@
 use super::*;
+use crate::remote::DEFAULT_CONTEXT_WINDOW;
 
 /// A URL that `is_cli_chat_proxy_url` accepts, for the tests that exercise the
 /// proxy-specific header and auth behaviour.
@@ -34,6 +35,26 @@ const A_CLI_CHAT_PROXY_URL: &str = "http://localhost:18080/v1";
 const A_CONFIGURED_ORIGIN_URL: &str = "https://api.x.ai/v1";
 use fuigo_test_support::EnvGuard;
 use serial_test::serial;
+#[test]
+fn round2_cli_denies_add_without_duplicates_and_tools_replace() {
+    let mut def = AgentDefinition::default_fuigo_build();
+    def.tools = vec!["grep".into()];
+    def.disallowed_tools = vec!["run_terminal_cmd".into()];
+    let overrides = CliAgentOverrides {
+        tools: Some(vec!["read_file".into()]),
+        disallowed_tools: Some(vec![
+            "grep".into(),
+            "run_terminal_cmd".into(),
+            "grep".into(),
+        ]),
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        overrides.apply_to_definition(&mut def);
+        assert_eq!(def.tools, ["read_file"]);
+        assert_eq!(def.disallowed_tools, ["run_terminal_cmd", "grep"]);
+    }
+}
 #[test]
 fn main_cli_tools_override_preserves_profile_injection_policy() {
     let overrides = CliAgentOverrides {
@@ -1151,6 +1172,8 @@ fn test_model_entry(
             price: None,
             stream_tool_calls: None,
             laziness_detector: LazinessDetectorPerModelConfig::default(),
+            window_unknown: false,
+            window_user: false,
             variants: Vec::new(),
             rate_limit_retry_threshold: None,
             reasoning_summary: None,
@@ -1160,6 +1183,7 @@ fn test_model_entry(
         auth_provider: None,
         api_base_url: api_base_url.map(|s| s.to_string()),
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
     }
 }
 /// The effective-model RE-support lookup must use the model ACTUALLY used: the resolved aux model when present, else the session model.
@@ -2453,6 +2477,7 @@ fn model_info_from_config_propagates_use_concise() {
         price: None,
         stream_tool_calls: None,
         laziness_detector: LazinessDetectorPerModelConfig::default(),
+        window_unknown: false,
         variants: Vec::new(),
         rate_limit_retry_threshold: None,
         reasoning_summary: None,
@@ -2622,6 +2647,7 @@ fn model_info_from_config_propagates_agent_type() {
         price: None,
         stream_tool_calls: None,
         laziness_detector: LazinessDetectorPerModelConfig::default(),
+        window_unknown: false,
         variants: Vec::new(),
         rate_limit_retry_threshold: None,
         reasoning_summary: None,
@@ -3083,6 +3109,7 @@ fn inference_idle_timeout_propagates_to_model_info() {
         price: None,
         stream_tool_calls: None,
         laziness_detector: LazinessDetectorPerModelConfig::default(),
+        window_unknown: false,
         variants: Vec::new(),
         rate_limit_retry_threshold: None,
         reasoning_summary: None,
@@ -3249,6 +3276,12 @@ fn force_login_team_uuid_parses_string_and_array() {
 /// Requirements clamping is covered in `auth::config`.
 #[test]
 fn force_login_team_id_env_overrides_user_config() {
+    // The pin is read by every login in the process, and a child test spawned meanwhile inherits it: with the pin set,
+    // `r7_1_headless_inline_auth_on_fresh_home_starts` finds its inline token rejected and falls through to "No OAuth2
+    // issuer is configured". So the variable is set in a process of its own.
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
     use crate::auth::ForceLoginTeam;
     let _guard = crate::env::EnvVarGuard::set("FUIGO_FORCE_LOGIN_TEAM_ID", "env-team");
     assert!(
@@ -4071,9 +4104,8 @@ fn non_boolean_value_fails_the_load_for_a_key_with_no_field() {
 }
 /// What no list could cover: a key this build has never heard of is typed all the same.
 /// That means the next boolean added to `[features]` is checked before anyone writes it down.
-/// `image_edit` takes the same path, which is why it is kept out of the list that only suppresses the unrecognized-key warning.
 #[test]
-fn non_boolean_value_fails_the_load_for_an_unregistered_key() {
+fn quoted_boolean_fails_the_load_for_known_and_unknown_keys() {
     for key in ["image_edit", "a_key_no_build_has_ever_had"] {
         let raw: toml::Value = toml::from_str(&format!("[features]\n{key} = \"false\"\n")).unwrap();
         let err = Config::new_from_toml_cfg(&raw)
@@ -4184,6 +4216,48 @@ fn a_turn_summary_pin_moves_the_title_default_and_the_environment_lifts_it() {
     let r = cfg.resolve_title_refresh();
     assert!(r.value, "the environment outranks a derived default");
     assert_eq!(r.source, ConfigSource::Env);
+}
+/// R-158: an explicit value decides alone; the default and remote settings also need a client that displays the result.
+#[test]
+#[serial]
+fn post_turn_gates_tell_an_explicit_value_from_a_default() {
+    use crate::session::post_turn_display::PostTurnGate;
+    let _title = EnvGuard::unset("FUIGO_TITLE_REFRESH");
+    let gates = |cfg: &Config| (cfg.turn_summary_gate(), cfg.title_refresh_gate());
+    let model_titles = |mut cfg: Config| {
+        cfg.session.title_policy = Some(TitlePolicy::Model);
+        cfg
+    };
+    let remote = model_titles(Config {
+        remote_settings: Some(crate::util::config::RemoteSettings {
+            turn_summary: Some(true),
+            title_refresh: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    {
+        let _env = EnvGuard::unset("FUIGO_TURN_SUMMARY");
+        for cfg in [&model_titles(Config::default()), &remote] {
+            assert_eq!(
+                gates(cfg),
+                (PostTurnGate::WhenDisplayed, PostTurnGate::WhenDisplayed)
+            );
+        }
+    }
+    {
+        // The title follows an explicit turn summary.
+        let _env = EnvGuard::set("FUIGO_TURN_SUMMARY", "1");
+        assert_eq!(
+            gates(&model_titles(Config::default())),
+            (PostTurnGate::Always, PostTurnGate::Always)
+        );
+    }
+    let _env = EnvGuard::set("FUIGO_TURN_SUMMARY", "0");
+    assert_eq!(
+        gates(&model_titles(Config::default())),
+        (PostTurnGate::Off, PostTurnGate::Off)
+    );
 }
 /// The tier that closes it.
 /// Not a registry row, so the sweep in `requirement_pin_outranks_a_hostile_environment` never reaches this key.
@@ -5574,8 +5648,8 @@ fn known_non_serde_config_paths_are_not_reported_unused() {
         "slash_command_tags is a real table: {unused:?}"
     );
     assert!(
-        unused.iter().any(|k| k == "features.image_edit"),
-        "only a pin sets image_edit, so a config entry stays unrecognized: {unused:?}"
+        !unused.iter().any(|k| k == "features.image_edit"),
+        "image_edit must be recognized: {unused:?}"
     );
     assert!(
         unused.iter().any(|k| k == "features.not_a_real_feature"),
@@ -7047,6 +7121,8 @@ fn slug_propagation_enterprise_managed_config_key_mismatch() {
         None,
     );
     entry.info.context_window = NonZeroU64::new(default_cw).unwrap();
+    // R-54(b): "reported no size" is the flag, not the 256000 value.
+    entry.info.window_unknown = true;
     prefetched.insert("grok-4.5".to_owned(), entry);
     let resolved = resolve_model_list(&cfg, Some(prefetched));
     let by_key = resolved
@@ -7147,6 +7223,8 @@ fn resolve_custom_model_with_alias_donor(extra_toml: &str) -> ModelEntry {
         None,
     );
     entry.info.context_window = NonZeroU64::new(DEFAULT_CONTEXT_WINDOW).unwrap();
+    // R-54(b): "reported no size" is the flag, not the 256000 value.
+    entry.info.window_unknown = true;
     prefetched.insert("custom-model".to_owned(), entry);
     resolve_model_list(&cfg, Some(prefetched))
         .shift_remove("custom-model")
@@ -7265,6 +7343,8 @@ fn prefetch_model_entry(slug: &str, context_window: u64, api_backend: ApiBackend
             price: None,
             stream_tool_calls: None,
             laziness_detector: LazinessDetectorPerModelConfig::default(),
+            window_unknown: false,
+            window_user: false,
             auto_compact_threshold_percent: None,
             system_prompt_label: None,
             variants: Vec::new(),
@@ -7276,6 +7356,7 @@ fn prefetch_model_entry(slug: &str, context_window: u64, api_backend: ApiBackend
         auth_provider: None,
         api_base_url: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
     }
 }
 #[test]
@@ -7696,19 +7777,22 @@ fn resolve_model_list_config_reasoning_efforts_beats_remote() {
 }
 #[test]
 fn resolve_model_list_inherits_context_window_from_default_when_prefetched_has_fallback() {
+    // R-54(b, c): an unsized row (the flag, not 256000) on the bundled row's own endpoint takes that pair's report.
     let cfg = Config::default();
     let dm = crate::models::default_model();
-    let default_cw = DEFAULT_CONTEXT_WINDOW;
-    let entry = prefetch_model_entry(dm, default_cw, ApiBackend::default());
+    let mut entry = prefetch_model_entry(dm, 200_000, ApiBackend::default());
+    entry.info.window_unknown = true;
+    entry.info.base_url = cfg.endpoints.resolve_inference_base_url();
     let mut prefetched = IndexMap::new();
     prefetched.insert(dm.to_owned(), entry);
+    let bundled = resolve_model_list(&cfg, None)[dm].info.context_window;
     let resolved = resolve_model_list(&cfg, Some(prefetched));
     let entry = resolved.get(dm).expect("model must exist");
-    assert_ne!(
-        entry.info.context_window.get(),
-        default_cw,
-        "context_window should have been inherited from hardcoded default, not left at DEFAULT_CONTEXT_WINDOW"
+    assert_eq!(
+        entry.info.context_window, bundled,
+        "an unsized row takes its own pair's bundled report"
     );
+    assert!(!entry.info.window_unknown);
 }
 #[test]
 fn resolve_model_list_does_not_override_explicitly_set_context_window() {
@@ -9540,8 +9624,9 @@ fn benchmark_style_custom_gpt_responses_entry_resolves_to_codex_harness() {
 }
 
 /// The bundled `gpt-5.6-*` catalog entries are the donors a custom entry inherits from when it names the same slug:
-/// a benchmark-style `[model.x] model = "gpt-5.6-sol"` entry without `context_window` resolves to the real 1.05M window
-/// (not the 200K fallback), the Responses backend and the inferred codex harness.
+/// a benchmark-style `[model.x] model = "gpt-5.6-sol"` entry without `context_window` gets the Responses backend and the
+/// inferred codex harness. Its window is not copied across endpoints: a custom proxy with no report keeps the 200K
+/// working window (R-51, R-54(c)).
 #[test]
 #[serial]
 fn custom_gpt_5_6_entry_inherits_catalog_window_and_infers_codex() {
@@ -9568,8 +9653,8 @@ fn custom_gpt_5_6_entry_inherits_catalog_window_and_infers_codex() {
             .info;
         assert_eq!(
             info.context_window.get(),
-            1_050_000,
-            "{key}: context window must come from the gpt-5.6 catalog entry"
+            200_000,
+            "{key}: a custom proxy with no report keeps the working window (R-51, R-54(c))"
         );
         assert_eq!(info.api_backend, ApiBackend::Responses, "{key}");
         assert_eq!(info.agent_type, OPENAI_DEFAULT_AGENT_TYPE, "{key}");
@@ -9586,7 +9671,7 @@ fn custom_gpt_5_6_entry_inherits_catalog_window_and_infers_codex() {
 }
 
 /// An explicit `api_backend = "chat_completions"` on a custom entry that names a catalog slug is the user's choice:
-/// the same-slug catalog sibling still donates its context window, but must not overwrite the backend.
+/// the same-slug catalog sibling must not overwrite the backend (and donates no window across endpoints, R-54(c)).
 /// The reverse keeps working: an entry that leaves `api_backend` unset inherits the sibling's Responses backend.
 #[test]
 #[serial]
@@ -9611,8 +9696,8 @@ fn explicit_chat_completions_backend_survives_same_slug_catalog_sibling() {
     );
     assert_eq!(
         cc.context_window.get(),
-        1_050_000,
-        "the sibling still donates its window to an entry without context_window"
+        200_000,
+        "no window is copied from a sibling on another endpoint (R-54(c))"
     );
     assert_eq!(cc.base_url, "https://proxy.example.com/v1");
     let inferred = &resolved
@@ -9624,7 +9709,7 @@ fn explicit_chat_completions_backend_survives_same_slug_catalog_sibling() {
         ApiBackend::Responses,
         "an entry with no backend still inherits the sibling's backend"
     );
-    assert_eq!(inferred.context_window.get(), 1_050_000);
+    assert_eq!(inferred.context_window.get(), 200_000);
 }
 
 /// P86 (CB-1): an `env_key` resolved as a credential -- including one a remote model catalogue
@@ -9952,10 +10037,7 @@ fn hostile_model_notice_is_one_filtered_capped_line_in_config_and_meta() {
                 || c == '\u{2029}'),
             "{t:?}"
         );
-        assert!(
-            t.starts_with("[2J ]0;pwn Allow? [y/n] system: evil"),
-            "{t:?}"
-        );
+        assert!(t.starts_with("Allow? [y/n] system: evil"), "{t:?}");
     }
 }
 
@@ -10105,4 +10187,1379 @@ fn a_bad_sandbox_field_does_not_drop_the_profile() {
     let config = SandboxSettingsConfig::from_config_value(&value);
     assert_eq!(None, config.profile);
     assert_eq!(Some(true), config.auto_allow_bash);
+}
+
+// ---- R-36: the window a remote row or a subscription reports survives resolve_model_list ----
+
+fn remote_catalog(row: serde_json::Value) -> IndexMap<String, ModelEntry> {
+    let cfg = crate::remote::client::parse_remote_model_value(&row, "https://x.test/v1").unwrap();
+    IndexMap::from([(cfg.model.clone(), ModelEntry::from_config_entry(&cfg))])
+}
+
+#[test]
+#[serial]
+fn a_remote_row_with_no_size_resolves_to_200k_and_is_marked_unknown() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let prefetched = remote_catalog(serde_json::json!({"id": "zz-no-size-model"}));
+    let resolved = resolve_model_list(&Config::default(), Some(prefetched));
+    let info = &resolved["zz-no-size-model"].info;
+    assert_eq!(info.context_window.get(), 200_000);
+    assert!(info.window_unknown);
+}
+
+#[test]
+#[serial]
+fn a_users_context_window_wins_over_an_unknown_remote_row() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let mut cfg = Config::default();
+    cfg.config_models.insert(
+        "zz-no-size-model".to_string(),
+        ConfigModelOverride {
+            context_window: Some(123_000),
+            ..Default::default()
+        },
+    );
+    let prefetched = remote_catalog(serde_json::json!({"id": "zz-no-size-model"}));
+    let resolved = resolve_model_list(&cfg, Some(prefetched));
+    let info = &resolved["zz-no-size-model"].info;
+    assert_eq!(info.context_window.get(), 123_000);
+    assert!(!info.window_unknown);
+}
+
+#[test]
+#[serial]
+fn a_user_table_without_context_window_keeps_the_reported_remote_window() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let mut cfg = Config::default();
+    cfg.config_models.insert(
+        "zz-sized-model".to_string(),
+        ConfigModelOverride {
+            name: Some("mine".into()),
+            ..Default::default()
+        },
+    );
+    let prefetched =
+        remote_catalog(serde_json::json!({"id": "zz-sized-model", "max_input_tokens": 500_000}));
+    let resolved = resolve_model_list(&cfg, Some(prefetched));
+    assert_eq!(
+        resolved["zz-sized-model"].info.context_window.get(),
+        500_000
+    );
+    assert!(!resolved["zz-sized-model"].info.window_unknown);
+}
+
+#[tokio::test]
+#[serial]
+async fn a_user_table_without_context_window_keeps_the_cached_subscription_window() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    use crate::auth::subscription::SubscriptionProvider;
+    use crate::auth::subscription::catalog::{CatalogModel, test_sign_in, write_cached_model_ids};
+    let home = fuigo_test_support::FuigoHome::new();
+    test_sign_in(
+        home.path(),
+        SubscriptionProvider::Chatgpt,
+        "acct",
+        &["gpt-6.2-astra"],
+    )
+    .await;
+    // The provider's own number (872K) differs from the bundled snapshot's (922K), so this also proves the cache wins.
+    write_cached_model_ids(
+        home.path(),
+        SubscriptionProvider::Chatgpt,
+        &[CatalogModel {
+            id: "gpt-6.2-astra".into(),
+            context_window: Some(872_000),
+        }],
+    )
+    .unwrap();
+    let key = "chatgpt/gpt-6.2-astra";
+    let table = |context_window| {
+        let mut cfg = Config::default();
+        cfg.config_models.insert(
+            key.to_string(),
+            ConfigModelOverride {
+                model: Some("gpt-6.2-astra".into()),
+                base_url: Some(SubscriptionProvider::Chatgpt.endpoint().to_string()),
+                context_window,
+                ..Default::default()
+            },
+        );
+        resolve_model_list(&cfg, None)[key]
+            .info
+            .context_window
+            .get()
+    };
+    assert_eq!(table(None), 872_000);
+    assert_eq!(table(Some(64_000)), 64_000);
+}
+
+// ---- R-39 fix pass 2 ----
+
+#[test]
+#[serial]
+fn a_routed_flux_lane_keeps_its_bundled_floor_and_pins_take_the_reported_window() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let mut prefetched =
+        remote_catalog(serde_json::json!({"id": "flux-auto", "max_input_tokens": 1_000_000}));
+    prefetched.extend(remote_catalog(
+        serde_json::json!({"id": "flux-pinned-gpt-5-1", "max_input_tokens": 922_000}),
+    ));
+    let resolved = resolve_model_list(&Config::default(), Some(prefetched));
+    assert_eq!(resolved["flux-auto"].info.context_window.get(), 129_024);
+    // A pin is not floored at 128K; the snapshot's input limit for gpt-5.1 (272K) still caps it (R-48).
+    assert_eq!(
+        resolved["flux-pinned-gpt-5-1"].info.context_window.get(),
+        272_000
+    );
+}
+
+#[test]
+#[serial]
+fn a_flux_row_of_500k_with_threshold_75_compacts_at_375k_through_resolution() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let _env = EnvGuard::unset("FUIGO_AUTO_COMPACT_THRESHOLD_PERCENT");
+    let prefetched = remote_catalog(serde_json::json!({
+        "id": "zz-500k", "max_input_tokens": 500_000, "auto_compact_threshold_percent": 75
+    }));
+    let cfg = Config::default();
+    let resolved = resolve_model_list(&cfg, Some(prefetched));
+    let info = &resolved["zz-500k"].info;
+    assert_eq!(info.context_window.get(), 500_000);
+    let pct = crate::util::config::resolve_auto_compact_threshold(&cfg, "zz-500k", Some(info))
+        .effective(info.context_window.get(), false);
+    assert_eq!(pct, 75);
+    assert!(fuigo_token_estimation::exceeds_threshold(
+        375_000, 500_000, pct
+    ));
+    assert!(!fuigo_token_estimation::exceeds_threshold(
+        374_999, 500_000, pct
+    ));
+}
+
+/// R-277: without a live list the defaults decide for the bundled rows too.
+#[test]
+#[serial]
+fn bundled_rows_compact_at_the_defaults_without_a_live_list() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let _env = EnvGuard::unset("FUIGO_AUTO_COMPACT_THRESHOLD_PERCENT");
+    let cfg = Config::default();
+    let resolved = resolve_model_list(&cfg, None);
+    let percent = |id: &str| {
+        let info = &resolved[id].info;
+        crate::util::config::resolve_auto_compact_threshold(&cfg, id, Some(info))
+            .effective(info.context_window.get(), true)
+    };
+    assert_eq!(percent("flux-auto"), 75);
+    let large: Vec<_> = resolved
+        .iter()
+        .filter(|(_, entry)| entry.info.context_window.get() >= 800_000)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    assert!(large.contains(&"claude-opus"), "{large:?}");
+    for id in large {
+        assert_eq!(percent(id), 40, "{id}");
+    }
+}
+
+/// Sign in to ChatGPT with a cached 872K window for `gpt-6.2-astra`, then resolve with the user's `table`.
+async fn resolve_with_cached_subscription_window(
+    table: ConfigModelOverride,
+) -> std::num::NonZeroU64 {
+    use crate::auth::subscription::SubscriptionProvider;
+    use crate::auth::subscription::catalog::{CatalogModel, test_sign_in, write_cached_model_ids};
+    let home = fuigo_test_support::FuigoHome::new();
+    test_sign_in(
+        home.path(),
+        SubscriptionProvider::Chatgpt,
+        "acct",
+        &["gpt-6.2-astra"],
+    )
+    .await;
+    write_cached_model_ids(
+        home.path(),
+        SubscriptionProvider::Chatgpt,
+        &[CatalogModel {
+            id: "gpt-6.2-astra".into(),
+            context_window: Some(872_000),
+        }],
+    )
+    .unwrap();
+    let key = "chatgpt/gpt-6.2-astra";
+    let mut cfg = Config::default();
+    cfg.config_models.insert(key.to_string(), table);
+    resolve_model_list(&cfg, None)[key].info.context_window
+}
+
+#[tokio::test]
+#[serial]
+async fn a_user_table_with_only_context_windows_does_not_take_the_cached_window_as_default() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let cw = resolve_with_cached_subscription_window(ConfigModelOverride {
+        model: Some("gpt-6.2-astra".into()),
+        base_url: Some(
+            crate::auth::subscription::SubscriptionProvider::Chatgpt
+                .endpoint()
+                .to_string(),
+        ),
+        context_windows: Some(vec![
+            std::num::NonZeroU64::new(200_000).unwrap(),
+            std::num::NonZeroU64::new(400_000).unwrap(),
+        ]),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(cw.get(), 200_000);
+}
+
+#[tokio::test]
+#[serial]
+async fn the_cached_subscription_window_is_inherited_only_for_the_same_model_and_endpoint() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    // A different wire model on the same key: the cached 872K belongs to gpt-6.2-astra, not this one.
+    let cw = resolve_with_cached_subscription_window(ConfigModelOverride {
+        model: Some("some-small-model".into()),
+        base_url: Some("http://127.0.0.1:9/v1".into()),
+        ..Default::default()
+    })
+    .await;
+    assert_ne!(cw.get(), 872_000);
+}
+
+// ---- R-48: one window invariant at the resolved (wire model, endpoint) pair ----
+
+const ASTRA_KEY: &str = "chatgpt/gpt-6.2-astra";
+
+/// Sign in to ChatGPT with `gpt-6.2-astra` listed; `window` is its cached size (`None` = ids-only cache).
+async fn chatgpt_signed_in(window: Option<u64>) -> fuigo_test_support::FuigoHome {
+    use crate::auth::subscription::SubscriptionProvider;
+    use crate::auth::subscription::catalog::{CatalogModel, test_sign_in, write_cached_model_ids};
+    let home = fuigo_test_support::FuigoHome::new();
+    test_sign_in(
+        home.path(),
+        SubscriptionProvider::Chatgpt,
+        "acct",
+        &["gpt-6.2-astra"],
+    )
+    .await;
+    write_cached_model_ids(
+        home.path(),
+        SubscriptionProvider::Chatgpt,
+        &[CatalogModel {
+            id: "gpt-6.2-astra".into(),
+            context_window: window,
+        }],
+    )
+    .unwrap();
+    home
+}
+
+/// One remote row under `key`, parsed from `row` the way the live catalog is.
+fn remote_row_as(key: &str, row: serde_json::Value) -> IndexMap<String, ModelEntry> {
+    let (_, entry) = remote_catalog(row).pop().unwrap();
+    IndexMap::from([(key.to_string(), entry)])
+}
+
+#[tokio::test]
+#[serial]
+async fn r48_a_table_omitting_model_and_base_url_keeps_its_base_rows_window() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = chatgpt_signed_in(Some(872_000)).await;
+    let mut cfg = Config::default();
+    cfg.config_models.insert(
+        ASTRA_KEY.to_string(),
+        ConfigModelOverride {
+            name: Some("mine".into()),
+            ..Default::default()
+        },
+    );
+    let prefetched = remote_row_as(
+        ASTRA_KEY,
+        serde_json::json!({"id": "gpt-5", "max_input_tokens": 272_000}),
+    );
+    let resolved = resolve_model_list(&cfg, Some(prefetched));
+    assert_eq!(resolved[ASTRA_KEY].info.model, "gpt-5");
+    assert_eq!(resolved[ASTRA_KEY].info.context_window.get(), 272_000);
+}
+
+#[tokio::test]
+#[serial]
+async fn r48_a_model_provider_endpoint_takes_its_own_smaller_window_not_the_subscriptions() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = chatgpt_signed_in(Some(872_000)).await;
+    let resolve = |provider_window: Option<u64>, prefetched| {
+        let mut cfg = Config::default();
+        cfg.model_providers.insert(
+            "proxy".to_string(),
+            crate::agent::model_providers::ModelProviderConfig {
+                base_url: Some("https://proxy.test/v1".into()),
+                context_window: provider_window,
+                ..Default::default()
+            },
+        );
+        cfg.config_models.insert(
+            ASTRA_KEY.to_string(),
+            ConfigModelOverride {
+                model: Some("gpt-6.2-astra".into()),
+                model_provider: Some("proxy".into()),
+                ..Default::default()
+            },
+        );
+        resolve_model_list(&cfg, prefetched)[ASTRA_KEY]
+            .info
+            .context_window
+            .get()
+    };
+    // The proxy's own catalog lists this exact pair at 272K.
+    let prefetched = remote_catalog(serde_json::json!({
+        "id": "gpt-6.2-astra", "base_url": "https://proxy.test/v1", "max_input_tokens": 272_000
+    }));
+    assert_eq!(resolve(None, Some(prefetched)), 272_000);
+    // The user's provider-level window wins outright.
+    assert_eq!(resolve(Some(272_000), None), 272_000);
+    // A table naming only the provider, over a same-key catalog row at 272K on another endpoint: that 272K
+    // is no report for the proxy pair (R-54(c)), so the row keeps the 200K working window.
+    let mut cfg = Config::default();
+    cfg.model_providers.insert(
+        "proxy".to_string(),
+        crate::agent::model_providers::ModelProviderConfig {
+            base_url: Some("https://proxy.test/v1".into()),
+            ..Default::default()
+        },
+    );
+    cfg.config_models.insert(
+        ASTRA_KEY.to_string(),
+        ConfigModelOverride {
+            model_provider: Some("proxy".into()),
+            ..Default::default()
+        },
+    );
+    let prefetched = remote_row_as(
+        ASTRA_KEY,
+        serde_json::json!({"id": "gpt-6.2-astra", "max_input_tokens": 272_000}),
+    );
+    assert_eq!(
+        resolve_model_list(&cfg, Some(prefetched))[ASTRA_KEY]
+            .info
+            .context_window
+            .get(),
+        200_000
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn r48_an_xai_subscription_with_no_listed_size_takes_the_snapshot_input_limit() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    use crate::auth::subscription::SubscriptionProvider;
+    let home = fuigo_test_support::FuigoHome::new();
+    crate::auth::subscription::catalog::test_sign_in(
+        home.path(),
+        SubscriptionProvider::Xai,
+        "acct",
+        &["grok-4.5"],
+    )
+    .await;
+    let resolved = resolve_model_list(&Config::default(), None);
+    assert_eq!(resolved["xai/grok-4.5"].info.context_window.get(), 500_000);
+}
+
+#[tokio::test]
+#[serial]
+async fn r48_an_ids_only_chatgpt_cache_gives_872000_not_the_snapshots_922000() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = chatgpt_signed_in(None).await;
+    let resolved = resolve_model_list(&Config::default(), None);
+    assert_eq!(resolved[ASTRA_KEY].info.context_window.get(), 872_000);
+}
+
+#[test]
+#[serial]
+fn r48_flux_auto_on_a_custom_endpoint_reporting_a_million_gets_the_129024_floor() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let mut cfg = Config::default();
+    cfg.endpoints.models_base_url = Some("https://custom.test/v1".into());
+    assert!(cfg.endpoints.has_custom_endpoint());
+    let prefetched =
+        remote_catalog(serde_json::json!({"id": "flux-auto", "max_input_tokens": 1_000_000}));
+    let resolved = resolve_model_list(&cfg, Some(prefetched));
+    assert_eq!(resolved["flux-auto"].info.context_window.get(), 129_024);
+}
+
+#[test]
+#[serial]
+fn r48_hidden_bundled_gpt_5_6_rows_use_the_922000_input_limit() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let resolved = resolve_model_list(&Config::default(), None);
+    let rows: Vec<_> = resolved
+        .iter()
+        .filter(|(k, _)| k.starts_with("gpt-5.6-"))
+        .collect();
+    assert!(!rows.is_empty());
+    for (key, entry) in rows {
+        assert_eq!(entry.info.context_window.get(), 922_000, "{key}");
+    }
+}
+
+/// Every resolved row stays at or under every limit known for its pair, over a cross-product of
+/// wire ids, reported sizes, catalog sources and subscription caches. The oracle is written out here,
+/// independent of the production helpers.
+#[tokio::test]
+#[serial]
+async fn r48_property_the_resolved_window_never_exceeds_a_known_limit_for_its_pair() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    // (wire id, snapshot input limit or router floor; None = none known)
+    let wires: [(&str, Option<u64>); 6] = [
+        ("flux-auto", Some(129_024)),
+        ("flux-fast", Some(922_000)),
+        ("flux-pinned-gpt-5-1", Some(272_000)),
+        ("gpt-5.6-sol", Some(922_000)),
+        ("gpt-6.2-astra", Some(922_000)),
+        ("zz-unknown-model", None),
+    ];
+    let mut checked = 0;
+    for cache in [None, Some(500_000), Some(2_000_000)] {
+        let _home = chatgpt_signed_in(cache).await;
+        for custom in [false, true] {
+            // 256000 is a real report, not the old "unset" sentinel (R-54(b)).
+            for reported in [
+                None,
+                Some(100_000),
+                Some(256_000),
+                Some(1_000_000),
+                Some(5_000_000),
+            ] {
+                let mut cfg = Config::default();
+                if custom {
+                    cfg.endpoints.models_base_url = Some("https://custom.test/v1".into());
+                }
+                let mut prefetched = IndexMap::new();
+                for (wire, _) in wires {
+                    let mut row = serde_json::json!({"id": wire});
+                    if let Some(r) = reported {
+                        row["max_input_tokens"] = r.into();
+                    }
+                    prefetched.extend(remote_catalog(row));
+                }
+                let resolved = resolve_model_list(&cfg, Some(prefetched));
+                for (wire, limit) in wires {
+                    let cw = resolved[wire].info.context_window.get();
+                    for l in [limit, reported].into_iter().flatten() {
+                        assert!(cw <= l, "{wire}: {cw} > {l} (reported {reported:?})");
+                    }
+                    checked += 1;
+                }
+                let sub = resolved[ASTRA_KEY].info.context_window.get();
+                for l in [Some(872_000), Some(922_000), cache].into_iter().flatten() {
+                    assert!(sub <= l, "{ASTRA_KEY}: {sub} > {l} (cache {cache:?})");
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 3 * 2 * 5 * wires.len());
+}
+
+/// A user `[model.x]` row (no window) pointing `model` at `base_url`, resolved with no catalog sizes.
+fn r51_window(base_url: &str, model: &str) -> u64 {
+    let mut cfg = Config::default();
+    cfg.config_models.insert(
+        "r51-row".to_string(),
+        ConfigModelOverride {
+            model: Some(model.into()),
+            base_url: Some(base_url.into()),
+            ..Default::default()
+        },
+    );
+    resolve_model_list(&cfg, None)["r51-row"]
+        .info
+        .context_window
+        .get()
+}
+
+#[test]
+#[serial]
+fn r51_a_vendors_own_api_host_fills_the_snapshot_window() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    assert_eq!(
+        r51_window("https://api.openai.com/v1", "gpt-6.2-astra"),
+        922_000
+    );
+    assert_eq!(r51_window("https://api.x.ai/v1", "grok-4.7"), 500_000);
+}
+
+#[test]
+#[serial]
+fn r51_a_custom_proxy_or_lookalike_host_stays_at_the_200k_working_window() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    for url in [
+        "https://api.openai.com.evil.example/v1",
+        "http://api.openai.com/v1",
+        "https://proxy.test/v1",
+    ] {
+        assert_eq!(r51_window(url, "gpt-6.2-astra"), 200_000, "{url}");
+    }
+}
+
+// ---- R-54: every window writer goes through the one setter ----
+
+/// Grok R3 High / Astra R3 H1 / Fable M1: a row reporting 256000 keeps it; the same-key bundled row's
+/// 1050000 is no report for this pair.
+#[test]
+#[serial]
+fn r54_a_reported_256000_is_kept_not_replaced_by_the_bundled_row() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let prefetched =
+        remote_catalog(serde_json::json!({"id": "gpt-5.6-sol", "max_input_tokens": 256_000}));
+    let resolved = resolve_model_list(&Config::default(), Some(prefetched));
+    assert_eq!(resolved["gpt-5.6-sol"].info.context_window.get(), 256_000);
+}
+
+/// Grok R3 High: a custom proxy row gets no window copied from a same-slug sibling on another endpoint;
+/// it stays at the 200K working window (R-51).
+#[test]
+#[serial]
+fn r54_a_custom_proxy_row_takes_no_window_from_a_sibling_on_another_endpoint() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    assert_eq!(
+        r51_window("https://api.example.com/v1", "gpt-5.6-sol"),
+        200_000
+    );
+}
+
+/// Fable R3 M1 (user face): a user's own 256000 is the user's choice and is never overwritten.
+#[test]
+#[serial]
+fn r54_a_users_256000_window_is_never_overwritten_by_a_sibling() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let mut cfg = Config::default();
+    cfg.config_models.insert(
+        "x".to_string(),
+        ConfigModelOverride {
+            model: Some("gpt-5.6-sol".into()),
+            base_url: Some("https://gw.example/v1".into()),
+            context_window: Some(256_000),
+            ..Default::default()
+        },
+    );
+    let resolved = resolve_model_list(&cfg, None);
+    assert_eq!(resolved["x"].info.context_window.get(), 256_000);
+}
+
+/// Astra R3 H2: a subscription-endpoint row spelled with a trailing slash keeps its own smaller report;
+/// the endpoint is normalised before the pair lookup (R-54(d)).
+#[test]
+#[serial]
+fn r54_a_trailing_slash_subscription_row_keeps_its_own_smaller_report() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let url = "https://api.x.ai/v1/";
+    let mut cfg = Config::default();
+    cfg.config_models.insert(
+        "grok-4.7".to_string(),
+        ConfigModelOverride {
+            model: Some("grok-4.7".into()),
+            base_url: Some(url.into()),
+            ..Default::default()
+        },
+    );
+    let prefetched = remote_catalog(serde_json::json!({
+        "id": "grok-4.7", "base_url": url, "max_input_tokens": 100_000
+    }));
+    let resolved = resolve_model_list(&cfg, Some(prefetched));
+    assert_eq!(resolved["grok-4.7"].info.context_window.get(), 100_000);
+}
+
+/// Fable R3 M2 (R-54(e)): the ChatGPT 872000 cap only caps. An id on that endpoint that nothing sizes
+/// stays at the 200K working window and is marked unknown.
+#[test]
+#[serial]
+fn r54_the_chatgpt_cap_never_sizes_an_unlisted_id() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let endpoint = crate::auth::subscription::SubscriptionProvider::Chatgpt.endpoint();
+    assert_eq!(r51_window(endpoint, "zz-off-snapshot-model"), 200_000);
+}
+
+/// R-39(1) kept under R-54(c): a live pinned row's own report is not held at the older bundled figure for
+/// the same pair (bundled `flux-pinned-gpt-5` lists 128000; live Flux and the snapshot say 272000).
+#[test]
+#[serial]
+fn r54_a_live_pin_is_not_capped_by_the_bundled_row_for_its_pair() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let cfg = Config::default();
+    let row = serde_json::json!({"id": "flux-pinned-gpt-5", "max_input_tokens": 272_000});
+    let parsed = crate::remote::client::parse_remote_model_value(
+        &row,
+        &cfg.endpoints.resolve_inference_base_url(),
+    )
+    .unwrap();
+    let prefetched =
+        IndexMap::from([(parsed.model.clone(), ModelEntry::from_config_entry(&parsed))]);
+    let resolved = resolve_model_list(&cfg, Some(prefetched));
+    assert_eq!(
+        resolved["flux-pinned-gpt-5"].info.context_window.get(),
+        272_000
+    );
+}
+
+#[test]
+#[serial]
+fn a_users_window_is_marked_and_beats_a_larger_catalog_report() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let mut cfg = Config::default();
+    cfg.config_models.insert(
+        "zz-user-model".to_string(),
+        ConfigModelOverride {
+            context_window: Some(300_000),
+            ..Default::default()
+        },
+    );
+    let prefetched =
+        remote_catalog(serde_json::json!({"id": "zz-user-model", "max_input_tokens": 1_000_000}));
+    let resolved = resolve_model_list(&cfg, Some(prefetched));
+    let info = &resolved["zz-user-model"].info;
+    assert_eq!(info.context_window.get(), 300_000);
+    assert!(info.window_user);
+    assert!(!info.window_unknown);
+}
+
+#[test]
+fn an_aux_flux_auto_fallback_sits_at_its_router_floor() {
+    let endpoints = EndpointsConfig {
+        deployment_key: Some("dk".into()),
+        ..EndpointsConfig::default()
+    };
+    let resolved = resolve_aux_model_sampling_config(
+        "flux-auto",
+        &IndexMap::new(),
+        &endpoints,
+        None,
+        false,
+        None,
+        None,
+        &crate::agent::models::EffectiveAllowlist::Unrestricted,
+    )
+    .expect("the deployment key gives the fallback a credential");
+    assert_eq!(resolved.context_window, 129_024);
+}
+
+#[test]
+fn a_variant_id_resolves_at_its_parents_router_floor() {
+    let w = |m: &str| {
+        window_for_pair(
+            m,
+            "https://gw.example.com/v1",
+            std::num::NonZeroU64::new(1_000_000),
+        )
+        .0
+        .get()
+    };
+    assert_eq!(w("flux-auto"), 129_024);
+    assert_eq!(w("flux-standard"), 129_024);
+    // Flux serves the reasoning tier at 500000; its variant carries its own window.
+    assert_eq!(w("flux-reasoning"), 500_000);
+}
+
+/// The reasoning effort resolves to 500000 compacting at the served 75; `flux-standard` stays at 129024.
+#[test]
+#[serial]
+fn the_reasoning_effort_resolves_to_500000_at_75_and_standard_to_129024() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let _env = EnvGuard::unset("FUIGO_AUTO_COMPACT_THRESHOLD_PERCENT");
+    let cfg = Config::default();
+    let resolved = resolve_model_list(&cfg, None);
+    let auto = &resolved["flux-auto"].info;
+    let at = |m: &str| {
+        let report = std::num::NonZeroU64::new(1_000_000);
+        window_for_pair(m, "https://gw.example.com/v1", report)
+            .0
+            .get()
+    };
+    assert_eq!(at(auto.model_at(ReasoningEffort::High)), 500_000);
+    assert_eq!(at(auto.model_at(ReasoningEffort::Medium)), 129_024);
+    let percent =
+        crate::util::config::resolve_auto_compact_threshold(&cfg, "flux-auto", Some(auto))
+            .effective(500_000, true);
+    assert_eq!(percent, 75);
+}
+
+/// R-46(1): the SEC/PERM keys fuigo-workspace reads from the raw config layers are not reported as typos; a real
+/// typo beside them still is.
+#[test]
+fn sec_perm_keys_are_not_reported_unused() {
+    let unused = unused_keys_from_toml(
+        r#"
+            [permission]
+            block_writes_outside_working_directories = true
+            not_a_permission_key = true
+            [auto_mode]
+            ask_tools = ["mcp__github__create_issue"]
+        "#,
+    );
+    for key in [
+        "permission.block_writes_outside_working_directories",
+        "auto_mode.ask_tools",
+    ] {
+        assert!(!unused.iter().any(|k| k == key), "{key}: {unused:?}");
+    }
+    assert!(
+        unused
+            .iter()
+            .any(|k| k == "permission.not_a_permission_key"),
+        "{unused:?}"
+    );
+}
+
+/// W-NET-05: `[model.<id>] prompt_cache_ttl` reaches `SamplerConfig`; a wrong value or backend warns and keeps the model.
+#[test]
+fn prompt_cache_ttl_flows_from_config_toml_to_sampler() {
+    use fuigo_sampling_types::PromptCacheTtl;
+    let load = |ttl: &str, backend: &str| {
+        let raw: toml::Value = toml::from_str(&format!(
+            r#"[model.cached]
+               model = "cached-model"
+               base_url = "https://models.example/v1"
+               api_key = "k"
+               api_backend = "{backend}"
+               prompt_cache_ttl = "{ttl}"
+               [model.plain]
+               model = "plain-model"
+               base_url = "https://models.example/v1"
+               api_key = "k""#,
+        ))
+        .unwrap();
+        let config = Config::new_from_toml_cfg(&raw).unwrap();
+        let models = resolve_model_list(&config, None);
+        let sent = |id: &str| resolve_sampling(models.get(id).unwrap(), None).prompt_cache_ttl;
+        assert_eq!(sent("plain"), None);
+        let warnings: Vec<String> = config
+            .config_warnings
+            .iter()
+            .filter(|w| w.field() == Some("prompt_cache_ttl"))
+            .map(|w| format!("{w:?}"))
+            .collect();
+        (sent("cached"), warnings)
+    };
+    assert_eq!(load("1h", "messages"), (Some(PromptCacheTtl::H1), vec![]));
+    assert_eq!(
+        load("24h", "responses"),
+        (Some(PromptCacheTtl::H24), vec![])
+    );
+    for (ttl, backend, accepted) in [
+        ("1h", "responses", "in_memory"),
+        ("24h", "messages", "5m"),
+        ("1h", "chat_completions", "chat_completions"),
+    ] {
+        let (_, warnings) = load(ttl, backend);
+        assert_eq!(warnings.len(), 1, "{ttl} {backend}");
+        assert!(warnings[0].contains(accepted), "{}", warnings[0]);
+    }
+    let (sent, warnings) = load("2h", "messages");
+    assert_eq!((sent, warnings.len()), (None, 1));
+    for value in ["5m", "1h", "in_memory", "24h"] {
+        assert!(warnings[0].contains(value), "{}", warnings[0]);
+    }
+}
+
+/// Conflict 11: a project file and the `FUIGO_CONFIG` overlay cannot set either key; the user and managed files can.
+#[test]
+#[serial_test::serial]
+fn network_proxy_and_cache_ttl_ignore_project_and_overlay() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    use fuigo_test_support::EnvGuard;
+    let keys =
+        "[network]\nuse_system_proxy = true\n[model.m]\nmodel = \"m\"\nprompt_cache_ttl = \"1h\"\n";
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("FUIGO_HOME", home.path());
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+    std::fs::create_dir_all(repo.path().join(".fuigo")).unwrap();
+    std::fs::write(repo.path().join(".fuigo/config.toml"), keys).unwrap();
+    std::env::set_current_dir(repo.path()).unwrap();
+    fuigo_workspace::folder_trust::grant_folder_trust(repo.path());
+    let _overlay = EnvGuard::set(
+        "FUIGO_CONFIG",
+        r#"{"network":{"use_system_proxy":true},"model":{"m":{"model":"m","prompt_cache_ttl":"1h"}}}"#,
+    );
+    let read = || {
+        let config = fuigo_config::load_effective_config_disk_only().unwrap();
+        let ttl = config
+            .get("model")
+            .and_then(|models| models.get("m"))
+            .and_then(|model| model.get("prompt_cache_ttl"))
+            .is_some();
+        (use_system_proxy(&config), ttl)
+    };
+    assert_eq!(read(), (false, false), "project file and overlay");
+    for file in ["managed_config.toml", "config.toml"] {
+        let path = home.path().join(file);
+        std::fs::write(&path, keys).unwrap();
+        assert_eq!(read(), (true, true), "{file}");
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+#[test]
+fn r318_provider_case_warning_once_per_load() {
+    use crate::agent::config_model_override_parse::WarningTarget;
+
+    let raw: toml::Value = toml::from_str(
+        "[model_providers.OpenAI]\n[model_providers.openai]\n[model_providers.corp-gateway]\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let cfg = Config::new_from_toml_cfg(&raw).unwrap();
+        assert_eq!(cfg.config_warnings.len(), 1);
+        let warning = &cfg.config_warnings[0];
+        assert!(matches!(
+            &warning.target,
+            WarningTarget::ModelProvider { id, field } if id == "OpenAI" && field.is_none()
+        ));
+        assert_eq!(
+            warning.reason,
+            "[model_providers.OpenAI] differs only by case from built-in openai and is treated as its own provider, not as the built-in one"
+        );
+        assert_eq!(cfg.model_providers.len(), 3);
+    }
+}
+
+/// R-268, R-229: `[models] prompt_cache_key` is the user's to set. A trusted project's file cannot.
+#[test]
+#[serial_test::serial]
+fn a_project_config_cannot_set_the_prompt_cache_key_option() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    use fuigo_test_support::EnvGuard;
+    let option = "[models]\nprompt_cache_key = true\n";
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("FUIGO_HOME", home.path());
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+    std::fs::create_dir_all(repo.path().join(".fuigo")).unwrap();
+    std::fs::write(repo.path().join(".fuigo/config.toml"), option).unwrap();
+    std::env::set_current_dir(repo.path()).unwrap();
+    fuigo_workspace::folder_trust::grant_folder_trust(repo.path());
+    let read = || {
+        crate::config::load_agent_config_disk_only()
+            .unwrap()
+            .models
+            .prompt_cache_key
+    };
+    assert_eq!(read(), None, "project file");
+    std::fs::write(home.path().join("config.toml"), option).unwrap();
+    assert_eq!(read(), Some(true), "user file");
+}
+
+#[test]
+fn flux_forwarder_only_accepts_literal_owner_or_managed_loopback_bases() {
+    use fuigo_extra_ca::fluxrouter::{IdentityDisclosure, is_fluxrouter_url};
+    const BASE: &str = "https://127.40.2.3:8765/v1";
+    if let Ok(expected) = std::env::var("R302_EXPECTED") {
+        fuigo_workspace::folder_trust::grant_folder_trust(&std::env::current_dir().unwrap());
+        install_system_proxy();
+        if !expected.is_empty() {
+            install_system_proxy();
+        }
+        for base in [BASE, "http://localhost", "https://[::1]:8443"] {
+            assert_eq!(is_fluxrouter_url(base), base == expected);
+            assert_eq!(
+                is_fluxrouter_url(&format!("{base}/responses")),
+                base == expected
+            );
+            assert!(!IdentityDisclosure::for_destination(base).is_permitted());
+        }
+        for other in [
+            "https://127.40.2.3:8766/v1",
+            "http://127.40.2.3:8765/v1",
+            "https://127.40.2.3:8765/v10",
+            "https://localhost:8765/v1",
+            "https://user@127.40.2.3:8765/v1",
+            "https://remote.example/v1",
+        ] {
+            assert!(!is_fluxrouter_url(other));
+        }
+        return;
+    }
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo.path().join(".git")).unwrap();
+    std::fs::create_dir(repo.path().join(".fuigo")).unwrap();
+    let setting = format!("flux_forwarder = '{BASE}'");
+    std::fs::write(repo.path().join(".fuigo/config.toml"), &setting).unwrap();
+    for (case, warnings) in [
+        ("owner", 0),
+        ("managed", 0),
+        ("untrusted", 0),
+        ("FUIGO_CONFIG_PATH", 0),
+        ("version_overrides", 1),
+        ("'http://localhost'", 1),
+        ("'http://localhost.'", 1),
+        ("'http://[::ffff:127.0.0.1]'", 1),
+        ("'https://127.40.2.3:8765/v1?q'", 1),
+        ("'https://127.40.2.3:8765/v1#f'", 1),
+        ("https://[::1]:8443", 0),
+        ("'$FUIGO_FLUX_FORWARDER'", 1),
+        ("'https://remote.example/v1'", 1),
+        ("'http://localhost.example'", 1),
+        ("'ftp://127.0.0.1'", 1),
+        ("'http://[::2]'", 1),
+        ("'http://name@localhost'", 1),
+        ("'http://name@127.0.0.1'", 1),
+        ("42", 1),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let (file, value, expected) = match case {
+            "managed" => ("managed_config.toml", setting.clone(), BASE),
+            "owner" => ("config.toml", setting.clone(), BASE),
+            "untrusted" => ("requirements.toml", setting.clone(), ""),
+            "FUIGO_CONFIG_PATH" => ("overlay.toml", setting.clone(), ""),
+            "version_overrides" => (
+                "config.toml",
+                "[[version_overrides]]\nflux_forwarder = '$FUIGO_FLUX_FORWARDER'".to_owned(),
+                "",
+            ),
+            _ if warnings == 0 => ("config.toml", format!("flux_forwarder = '{case}'"), case),
+            _ => ("config.toml", format!("flux_forwarder = {case}"), ""),
+        };
+        std::fs::write(home.path().join(file), value).unwrap();
+        let mut command = fuigo_test_support::env::child_command();
+        if case == "FUIGO_CONFIG_PATH" {
+            command
+                .env_remove("FUIGO_CONFIG")
+                .env("FUIGO_CONFIG_PATH", home.path().join(file));
+        } else {
+            command.env("FUIGO_CONFIG", format!(r#"{{"flux_forwarder":"{BASE}"}}"#));
+        }
+        let run = command
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .current_dir(repo.path())
+            .env("FUIGO_HOME", home.path())
+            .env("FUIGO_FLUX_FORWARDER", BASE)
+            .env("R302_EXPECTED", expected)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"),
+            "{case}"
+        );
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(
+            stderr.matches("warning: ignoring flux_forwarder").count(),
+            warnings,
+            "{case}"
+        );
+        assert!(!stderr.contains("remote.example"));
+        if warnings != 0 {
+            assert!(stderr.contains("127.0.0.1"), "{case}");
+        }
+    }
+    assert!(unused_keys_from_toml(&setting).is_empty());
+}
+
+#[tokio::test]
+async fn flux_forwarder_switches_requests_on_the_same_listener() {
+    check_flux_forwarder(false).await;
+}
+
+#[tokio::test]
+async fn flux_forwarder_bypasses_the_environment_proxy() {
+    check_flux_forwarder(true).await;
+}
+
+async fn check_flux_forwarder(with_proxy: bool) {
+    use axum::{
+        Router,
+        body::Bytes,
+        http::{HeaderMap, StatusCode, Uri},
+    };
+    use fuigo_sampler::{ApiBackend, SamplingClient};
+    use fuigo_sampling_types::{ConversationItem, ConversationRequest, RequestPurpose};
+    use fuigo_tools::implementations::web_search::{WebSearchConfig, client::WebSearchClient};
+
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = fuigo_test_support::FuigoHome::new();
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let _unset = [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "REQUEST_METHOD",
+    ]
+    .map(EnvGuard::unset);
+    let _proxies = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"].map(|name| {
+        if with_proxy {
+            EnvGuard::set(name, &proxy_url)
+        } else {
+            EnvGuard::unset(name)
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    assert!(crate::util::set_trusted_api_origins([base.clone()]).is_some());
+    let key = uuid::Uuid::new_v4().to_string();
+    let _global = EnvGuard::set("FUIGO_API_KEY", &key);
+    let bearer = format!("Bearer {key}");
+    let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().fallback(move |uri: Uri, headers: HeaderMap, bytes: Bytes| {
+        let authenticated = headers
+            .get("authorization")
+            .is_some_and(|v| v == bearer.as_str());
+        for name in fuigo_extra_ca::fluxrouter::IDENTITY_HEADER_NAMES {
+            assert!(!headers.contains_key(name));
+        }
+        let tag = headers.get(RequestPurpose::SPEND_TAGS_HEADER).cloned();
+        let body = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
+        tx.send((uri.path().to_owned(), authenticated, tag, body))
+            .unwrap();
+        async move {
+            if bytes.is_empty() {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_GATEWAY
+            }
+        }
+    });
+    let (record, mut proxied) = tokio::sync::mpsc::unbounded_channel();
+    let recorder = app.clone().layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            record.send(request.uri().path().to_owned()).unwrap();
+            next.run(request)
+        },
+    ));
+    let proxy_server = tokio::spawn(async move { axum::serve(proxy, recorder).await.unwrap() });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let manager = std::sync::Arc::new(crate::auth::AuthManager::new(
+        home.path(),
+        Default::default(),
+    ));
+    let model = crate::models::default_web_search_model();
+    let provider = crate::auth::shared_api_key_provider(manager);
+    for enabled in [false, true] {
+        if with_proxy && !enabled {
+            continue;
+        }
+        let declaration = if enabled {
+            format!("flux_forwarder = '{base}'")
+        } else {
+            String::new()
+        };
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!("{declaration}\n[endpoints]\nfuigo_api_base_url = '{base}'"),
+        )
+        .unwrap();
+        install_system_proxy();
+        let mut cfg = SamplerConfig {
+            base_url: base.clone(),
+            model: model.to_owned(),
+            api_key: Some(key.clone()),
+            api_backend: ApiBackend::ChatCompletions,
+            ..Default::default()
+        };
+        let request = || {
+            ConversationRequest::from_items(vec![ConversationItem::user("hi")])
+                .with_conv_id("conversation")
+        };
+        let client = SamplingClient::new(cfg.clone())
+            .unwrap()
+            .with_unscoped_purpose(RequestPurpose::Title);
+        let _ = client.conversation(request()).await;
+        let (path, auth, tag, body) = seen.try_recv().unwrap();
+        assert_eq!(path, "/v1/chat/completions");
+        assert!(auth);
+        assert_eq!(
+            tag.as_ref().map(|t| t.to_str().unwrap()),
+            enabled.then_some("fuigo-purpose:title,fuigo-agent:main")
+        );
+        assert_eq!(
+            body["prompt_cache_key"].as_str(),
+            enabled.then_some("conversation")
+        );
+        assert_eq!(
+            body.get("cache"),
+            enabled.then_some(&serde_json::json!({"no-cache":true,"no-store":true}))
+        );
+
+        cfg.api_backend = ApiBackend::Responses;
+        cfg.force_http1 = with_proxy;
+        let mut over = request();
+        over.input_estimate_and_window = Some((101, 100));
+        let error = SamplingClient::new(cfg.clone())
+            .unwrap()
+            .conversation_responses(over)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(seen.try_recv().unwrap().0, "/v1/responses");
+        assert_eq!(error.is_context_length_error(), enabled);
+        crate::auth::api_key_probe::probe_fuigo_api_key(
+            &key,
+            &base,
+            std::time::Duration::from_secs(3),
+        )
+        .await;
+        let (path, auth, _, _) = seen.try_recv().unwrap();
+        assert_eq!(path, if enabled { "/key/info" } else { "/v1/api-key" });
+        assert!(auth);
+
+        crate::tools::config::tag_web_search(&mut cfg, false);
+        let search = WebSearchClient::new(
+            &WebSearchConfig::Enabled {
+                base_url: base.clone(),
+                model: model.to_owned(),
+                api_key: String::new(),
+                extra_headers: cfg.extra_headers,
+                alpha_test_key: None,
+                allowed_domains: None,
+                excluded_domains: None,
+            },
+            Some(provider.clone()),
+        )
+        .unwrap();
+        let _ = search.search("hi", None).await;
+        if enabled {
+            let (path, auth, tag, body) = seen.try_recv().unwrap();
+            assert_eq!(path, "/v1/responses");
+            assert!(auth);
+            assert_eq!(tag.unwrap(), "fuigo-purpose:web_search,fuigo-agent:main");
+            assert_eq!(body["cache"]["no-store"], true);
+            let endpoints = EndpointsConfig {
+                fuigo_api_base_url: base.clone(),
+                ..Default::default()
+            };
+            tokio::task::spawn_blocking(move || {
+                let _ = crate::remote::model_source::oai::OaiModelSource::new(
+                    &endpoints,
+                    crate::agent::models::ModelFetchAuth::ApiKey,
+                )
+                .fetch_conditional(None);
+            })
+            .await
+            .unwrap();
+            let (path, auth, _, _) = seen.try_recv().unwrap();
+            assert_eq!(path, "/v1/models");
+            assert!(auth);
+            use fuigo_tools::types::api_key_provider::{
+                CredentialPurpose, CredentialRequest, CredentialResolution,
+            };
+            for recipient in [
+                base.replace("/v1", "/v10/responses"),
+                "http://127.0.0.1:1/v1/responses".to_owned(),
+            ] {
+                let credential = provider
+                    .credential_for(CredentialRequest {
+                        purpose: CredentialPurpose::WebSearch,
+                        recipient: &recipient,
+                        model: Some(model),
+                    })
+                    .await;
+                assert!(matches!(credential, CredentialResolution::Denied));
+            }
+        } else {
+            assert!(seen.try_recv().is_err());
+        }
+    }
+    if with_proxy {
+        use fuigo_extra_ca::dispatch::AsyncRequestBuilderExt as _;
+        assert!(
+            proxied.is_empty(),
+            "proxy saw {} forwarder requests",
+            proxied.len()
+        );
+        crate::http::shared_client()
+            .get("http://127.0.0.1:1/control")
+            .send_checked()
+            .await
+            .unwrap();
+        assert_eq!(proxied.try_recv().unwrap(), "/control");
+    }
+    proxy_server.abort();
+    server.abort();
+}
+
+/// Conflict 11: `workflows.advisor_model` receives the conversation, so a project file and the `FUIGO_CONFIG` overlay
+/// cannot set it; the user and managed files can.
+#[test]
+#[serial_test::serial]
+fn workflows_advisor_model_ignores_project_and_overlay() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    use fuigo_test_support::EnvGuard;
+    let key = "[workflows]\nadvisor_model = \"  other-vendor \"\n";
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("FUIGO_HOME", home.path());
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+    std::fs::create_dir_all(repo.path().join(".fuigo")).unwrap();
+    std::fs::write(repo.path().join(".fuigo/config.toml"), key).unwrap();
+    std::env::set_current_dir(repo.path()).unwrap();
+    fuigo_workspace::folder_trust::grant_folder_trust(repo.path());
+    let _overlay = EnvGuard::set(
+        "FUIGO_CONFIG",
+        r#"{"workflows":{"advisor_model":"other-vendor"}}"#,
+    );
+    let read = crate::config::workflows_advisor_model;
+    assert_eq!(read(), None, "project file and overlay");
+    for file in ["managed_config.toml", "config.toml"] {
+        let path = home.path().join(file);
+        std::fs::write(&path, key).unwrap();
+        assert_eq!(read().as_deref(), Some("other-vendor"), "{file}");
+        std::fs::remove_file(&path).unwrap();
+    }
+    assert!(is_non_serde_config_path("workflows.advisor_model"));
+}
+
+#[test]
+#[serial]
+fn interactive_cap_preserves_reported_windows_and_the_large_window_tier() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let _percent = EnvGuard::unset("FUIGO_AUTO_COMPACT_THRESHOLD_PERCENT");
+    let _cap = EnvGuard::unset("FUIGO_AUTO_COMPACT_MAX_TOKENS");
+    let cfg = Config::default();
+    for (window, expected) in [(922_000, 40), (1_048_576, 38)] {
+        let catalog =
+            remote_catalog(serde_json::json!({"id": "zz-wide", "max_input_tokens": window}));
+        let rows = resolve_model_list(&cfg, Some(catalog));
+        let info = &rows["zz-wide"].info;
+        let threshold =
+            crate::util::config::resolve_auto_compact_threshold(&cfg, "zz-wide", Some(info));
+        assert_eq!(info.context_window.get(), window);
+        assert_eq!(threshold.effective(window, false), expected);
+        assert_eq!(threshold.effective(window, true), 40);
+    }
+}
+
+#[test]
+fn limit_settings_are_opt_in_and_use_the_merged_layer() {
+    let cfg = Config::default();
+    assert_eq!(cfg.limits.max_auto_wait_hours, 12);
+    assert!(cfg.limits.failover_model.is_none());
+    let raw =
+        toml::from_str("[limits]\nfailover_model='alternate'\nmax_auto_wait_hours=3").unwrap();
+    let cfg = Config::new_from_toml_cfg(&raw).unwrap();
+    assert_eq!(cfg.limits.failover_model.as_deref(), Some("alternate"));
+    assert_eq!(cfg.limits.max_auto_wait_hours, 3);
+}
+
+#[test]
+#[serial_test::serial]
+fn limit_failover_only_reads_owner_and_managed_settings() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    use fuigo_test_support::EnvGuard;
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("FUIGO_HOME", home.path());
+    let _overlay = EnvGuard::set("FUIGO_CONFIG", r#"{"limits":{"failover_model":"overlay"}}"#);
+    std::fs::create_dir(repo.path().join(".git")).unwrap();
+    std::fs::create_dir(repo.path().join(".fuigo")).unwrap();
+    std::fs::write(
+        repo.path().join(".fuigo/config.toml"),
+        "[limits]\nfailover_model='project'",
+    )
+    .unwrap();
+    std::env::set_current_dir(repo.path()).unwrap();
+    fuigo_workspace::folder_trust::grant_folder_trust(repo.path());
+    let read = || {
+        Config::new_from_toml_cfg(&crate::config::load_effective_config().unwrap())
+            .unwrap()
+            .limits
+            .failover_model
+    };
+    assert_eq!(read(), None);
+    std::fs::write(
+        home.path().join("managed_config.toml"),
+        "[limits]\nfailover_model='managed'",
+    )
+    .unwrap();
+    assert_eq!(read().as_deref(), Some("managed"));
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[limits]\nfailover_model='owner'",
+    )
+    .unwrap();
+    assert_eq!(read().as_deref(), Some("owner"));
 }

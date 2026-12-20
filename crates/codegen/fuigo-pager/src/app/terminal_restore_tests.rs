@@ -119,3 +119,39 @@ fn restore_bounds_teardown_after_a_timed_out_writer_join() {
     );
     let _ = release_tx.send(());
 }
+
+/// W-TUI-107: the teardown a panic and a signal run clears the OSC 7501 status, only in a terminal known to accept it.
+/// The test runs itself in a child process: the teardown writes to the real stderr, and the terminal comes from the env.
+#[test]
+fn w_tui_107_teardown_clears_the_program_status() {
+    const CHILD: &str = "FUIGO_TEST_TEARDOWN_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        emit_terminal_teardown_sequences(ScreenMode::Fullscreen, None);
+        return;
+    }
+    let home = tempfile::tempdir().expect("home");
+    for (brand, clears) in [("ghostty", true), ("Apple_Terminal", false)] {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "app::terminal_restore::tests::w_tui_107_teardown_clears_the_program_status",
+            ])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("TERM_PROGRAM", brand)
+            .env(CHILD, "1")
+            .output()
+            .expect("run the child");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{brand}: {stderr:?}");
+        assert!(
+            stderr.contains("\x1b]9;4;0;0\x07"),
+            "control, the teardown ran in {brand}: {stderr:?}"
+        );
+        assert_eq!(
+            stderr.contains("\x1b]7501;state=clear\x07"),
+            clears,
+            "{brand}: {stderr:?}"
+        );
+    }
+}

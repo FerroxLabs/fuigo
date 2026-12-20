@@ -105,12 +105,18 @@ impl AgentView {
         registry: &ActionRegistry,
         prompt_paging: bool,
     ) -> InputOutcome {
+        if self.limit_prompt.is_some()
+            && key.modifiers.is_empty()
+            && key.kind == KeyEventKind::Press
+            && matches!(key.code, KeyCode::F(6 | 7))
+        {
+            return InputOutcome::Action(Action::ChooseLimit {
+                switch: key.code == KeyCode::F(7),
+            });
+        }
         // Dismiss transient toasts on any keypress so error messages don't linger while the user is already typing
         // Sticky status banners (`sticky_toast`) are unaffected; ephemeral tips intentionally survive typing (cleared by TTL, submit, or clear)
         self.toast = None;
-
-        // Any key reaching the prompt is the user interacting with it, so hand focus back from the /btw panel (its scroll keys are consumed earlier)
-        self.btw_focused = false;
 
         // ── History panel intercept (modal) ─────────────────────────────
         // Must run before the file-search / slash intercepts: a populated entry can end on an `@` token (or start with `/`)
@@ -161,6 +167,7 @@ impl AgentView {
         let mut slash_accepted_send = false;
         if key.code == KeyCode::Enter
             && key.modifiers.is_empty()
+            && !self.prompt.dictated()
             && !self.prompt.slash_open()
             && crate::slash::is_command_complete(
                 self.prompt.text(),
@@ -551,6 +558,9 @@ impl AgentView {
         //    Apple Terminal: bare Enter may actually be Cmd/Opt+Enter.
         if self.multiline_mode && crate::input::is_mod_enter(key) {
             if let Some(text) = self.prompt.try_send() {
+                if self.hold_dictated_draft(self.prompt_input_mode) {
+                    return InputOutcome::Changed;
+                }
                 let action = self.prompt_input_mode.send_action(text);
                 self.prompt_input_mode = PromptInputMode::Normal;
                 return InputOutcome::Action(action);
@@ -602,6 +612,9 @@ impl AgentView {
                         } else {
                             self.prompt_input_mode
                         };
+                        if self.hold_dictated_draft(action_mode) {
+                            return InputOutcome::Changed;
+                        }
                         let action = action_mode.send_action(text);
                         self.prompt_input_mode = PromptInputMode::Normal;
                         return InputOutcome::Action(action);
@@ -638,6 +651,7 @@ impl AgentView {
                     let can_send_now = self.can_send_now();
                     // A pager slash command is a command, not an interjection: run it (or queue it behind the running turn) as Enter would
                     if self.prompt_input_mode == PromptInputMode::Normal
+                        && !self.prompt.dictated()
                         && crate::slash::is_complete_builtin_invocation(
                             &text,
                             self.prompt.slash_controller.registry(),
@@ -658,6 +672,7 @@ impl AgentView {
                             let image_notice = self.unbound_image_placeholder_notice();
                             let (text, images, chip_elements) =
                                 self.prompt.drain_send_now_payload();
+                            let text = self.prompt.submission(text);
                             self.prompt.set_text("");
                             self.note_draft_consumed();
                             return InputOutcome::Action(Action::SendPromptNow {
@@ -864,12 +879,17 @@ impl AgentView {
             return Some(InputOutcome::Changed);
         }
 
+        // W-TUI-121: with nothing typed, Esc takes the last queued prompt back, whether or not a turn is running
+        if let Some(outcome) = self.take_back_last_queued() {
+            return Some(outcome);
+        }
+
         // Mid-turn (running or already cancelling), every mode: Esc never cancels; point at the registry cancel binding instead
         // A streaming wake turn follows the same policy as a running turn (the pane state is Idle only because wake turns are not adopted)
         // `stoppable_activity_running` also covers a running manual `/compact`
         // While a cancel is already in flight there is no hint: Ctrl+C escalates to quit there, so naming it would mislead
         // Push the grace deadline out so an Esc mash past the turn's end cannot silently arm the rewind picker below
-        if self.stoppable_activity_running() || self.any_cancel_pending() {
+        if self.cancel_turn_applies() {
             if self.stoppable_activity_running()
                 && let Some(cancel_key) = registry.key_for(ActionId::CancelTurn)
             {
@@ -944,6 +964,23 @@ impl AgentView {
             self.scrollback
                 .push_block(crate::scrollback::block::RenderBlock::system(msg));
         }
+    }
+
+    /// A dictated draft never runs as a shell command or a note: it stays in the box as a prompt (R-412).
+    fn hold_dictated_draft(&mut self, mode: PromptInputMode) -> bool {
+        let notice = match mode {
+            _ if !self.prompt.dictated() => return false,
+            PromptInputMode::Normal => return false,
+            PromptInputMode::Bash => {
+                "Dictated text is not run as a shell command. Press Enter to send it as a prompt."
+            }
+            PromptInputMode::Remember => {
+                "Dictated text is not saved as a note. Press Enter to send it as a prompt."
+            }
+        };
+        self.prompt_input_mode = PromptInputMode::Normal;
+        self.show_toast(notice);
+        true
     }
 
     /// Arm the mid-turn Esc grace: push the rewind-ARM suppression deadline out to `now + ESC_CANCEL_REWIND_GRACE`.
@@ -2021,7 +2058,7 @@ mod apple_terminal_ctrl_o_upgrade_cta_tests {
             matches!(
                 outcome,
                 InputOutcome::Action(Action::SendPromptNow { ref text, .. })
-                    if text == "steer mid-turn"
+                    if text.text == "steer mid-turn"
             ),
             "running + payload: interject must win over CTA, got {outcome:?}"
         );

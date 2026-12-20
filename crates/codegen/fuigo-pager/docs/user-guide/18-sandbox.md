@@ -55,6 +55,10 @@ The launch-folder boundary takes precedence over writable ancestors such as `/tm
 
 Linux uses a final read-only bubblewrap mount plus Landlock, and verifies the mount before reporting successful sandbox application. macOS uses specific Seatbelt write-deny actions. Seatbelt generation is covered by tests on Linux; this addition still needs a live macOS enforcement run. Windows continues with its existing warning that sandboxing is unavailable (the sandbox is optional and off by default; for one, run Fuigo inside WSL2).
 
+### Pairing with the outside-write block
+
+The permission setting `blockWritesOutsideWorkingDirectories` (see [Blocking writes outside the working directories](22-permissions-and-safety.md#blocking-writes-outside-the-working-directories)) refuses the outside writes Fuigo can see in a shell command or an edit tool. A program such a command runs (`python -c`, a build script) writes wherever the operating system lets it. Any profile other than `off` stops those writes outside its write roots, so use the two together for a hard boundary. On Windows there is no sandbox and no outside-change guard.
+
 ### Direct global hook write protection
 
 Under `workspace`, `read-only`, `strict`, and `minimal` (and custom profiles that extend those bases), the kernel **write-denies** the Fuigo-owned direct disk paths used as user-global hook sources (they stay readable when granted). Built-in `strict` can read `~/.fuigo` (hooks stay readable); writes are CWD + `~/.fuigo/sessions` + temp, not the whole tree. Write-deny still applies where the profile grants write:

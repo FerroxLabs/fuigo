@@ -294,3 +294,96 @@ async fn models_with_no_key_says_not_authenticated() {
         "{stdout}"
     );
 }
+
+/// R-213 (1): `-p` on an empty home with a saved key and a list that takes 2 s. The turn runs on the asked model; an
+/// unknown `-m` ends the run with an error and no turn, so a typo never spends on another model. An unknown default
+/// (R-220) runs the fallback, and one line on stderr says so, in every output format.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_headless_run_uses_the_asked_model_or_fails() {
+    const PROMPT: &str = "COLD-HEADLESS-PROMPT";
+    const ASKED: &str = "flux-reasoning";
+    const FALLBACK: &str = "flux-auto";
+    let default = format!("[models]\ndefault = \"{ASKED}\"\n");
+    let unknown = "[models]\ndefault = \"no-such-model\"\n";
+    let unknown_env = ("FUIGO_DEFAULT_MODEL", "no-such-model");
+    let format = |format| vec!["--output-format", format];
+    for (args, env, config, runs) in [
+        (vec!["-m", ASKED], vec![], "", Some(ASKED)),
+        (
+            vec![],
+            vec![("FUIGO_DEFAULT_MODEL", ASKED)],
+            "",
+            Some(ASKED),
+        ),
+        (vec![], vec![], default.as_str(), Some(ASKED)),
+        (
+            vec!["--effort", "high"],
+            vec![],
+            default.as_str(),
+            Some(ASKED),
+        ),
+        (vec!["-m", "no-such-model"], vec![], "", None),
+        (vec![], vec![unknown_env], "", Some(FALLBACK)),
+        (vec![], vec![], unknown, Some(FALLBACK)),
+        (format("json"), vec![], unknown, Some(FALLBACK)),
+        (format("streaming-json"), vec![], unknown, Some(FALLBACK)),
+        (
+            format("streaming-messages-json"),
+            vec![],
+            unknown,
+            Some(FALLBACK),
+        ),
+    ] {
+        let server = MockInferenceServer::start().await.expect("mock server");
+        server.set_models([FALLBACK, ASKED].map(MockModelEntry::new).to_vec());
+        server.set_startup_fetch_delay(Duration::from_secs(2));
+        let sandbox = sandbox_with(&server, &env);
+        fuigo_shell::auth::store_api_key(sandbox.fuigo_home(), SAVED).expect("save the key");
+        if !config.is_empty() {
+            std::fs::write(sandbox.fuigo_home().join("config.toml"), config).expect("config");
+        }
+        let args: Vec<&str> = ["-p", PROMPT, "--trust"].into_iter().chain(args).collect();
+        let shown = format!("{args:?} {env:?} {config:?}");
+        let (code, stdout, stderr) =
+            tokio::task::spawn_blocking(move || run_child(&sandbox, &args))
+                .await
+                .unwrap();
+        let turns: Vec<String> = server
+            .request_bodies()
+            .iter()
+            .filter(|body| {
+                body["tools"].as_array().is_some_and(|t| !t.is_empty())
+                    && body.to_string().contains(PROMPT)
+            })
+            .filter_map(|body| body["model"].as_str().map(str::to_owned))
+            .collect();
+        let out = format!("{shown}: {code:?} {turns:?}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        assert_eq!(code, Some(i32::from(runs.is_none())), "{out}");
+        assert!(!stdout.contains("is not used"), "{out}");
+        let notices: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains("is not used"))
+            .collect();
+        match runs {
+            Some(model) => {
+                let other = if model == ASKED { FALLBACK } else { ASKED };
+                assert!(turns.iter().any(|m| m == model), "{out}");
+                assert!(!turns.iter().any(|m| m == other), "{out}");
+                assert_eq!(notices.len(), usize::from(model == FALLBACK), "{out}");
+                assert!(
+                    notices
+                        .iter()
+                        .all(|line| line.contains("no-such-model") && line.contains(FALLBACK)),
+                    "{out}"
+                );
+            }
+            None => {
+                assert!(turns.is_empty() && notices.is_empty(), "{out}");
+                assert!(
+                    stderr.contains("Couldn't set model 'no-such-model'"),
+                    "{out}"
+                );
+            }
+        }
+    }
+}

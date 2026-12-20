@@ -218,6 +218,15 @@ pub(super) fn reduce_prompt_turn_result(
     }
 }
 
+pub(super) fn take_turn_limit(
+    result: &mut SubagentResult,
+    limit: &parking_lot::Mutex<Option<crate::sampling::LimitHit>>,
+) {
+    if !result.success && !result.cancelled {
+        result.limit = limit.lock().take();
+    }
+}
+
 /// Marks a truncated report so the parent cannot treat it as complete.
 fn with_truncation_note(output: Arc<str>, truncated: bool) -> Arc<str> {
     if truncated {

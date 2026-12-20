@@ -556,7 +556,7 @@
             session.in_flight_prompt.is_some(),
             "in_flight_prompt must be preserved so PromptResponse handler can stash it"
         );
-        assert_eq!(session.in_flight_prompt.unwrap().text, "stash me");
+        assert_eq!(session.in_flight_prompt.unwrap().text.text, "stash me");
     }
 
     #[test]
@@ -587,7 +587,7 @@
             session.in_flight_prompt.is_some(),
             "in_flight_prompt must be preserved so PromptResponse handler can stash it"
         );
-        assert_eq!(session.in_flight_prompt.unwrap().text, "stash me too");
+        assert_eq!(session.in_flight_prompt.unwrap().text.text, "stash me too");
     }
 
     #[test]
@@ -727,7 +727,7 @@
             session.in_flight_prompt.is_some(),
             "in_flight_prompt must be preserved on a recoverable auth failure"
         );
-        assert_eq!(session.in_flight_prompt.unwrap().text, "retry after login");
+        assert_eq!(session.in_flight_prompt.unwrap().text.text, "retry after login");
     }
 
     /// A 401 reported with a non-auth `error_type` but an "Unauthorized (401)" message (the `SamplingErrorKind::Api` path) also prompts.
@@ -959,6 +959,9 @@
     fn apply_compaction_completed_falls_back_to_estimate_without_confirmation() {
         let mut session = make_session(Some("s1"));
         let mut scrollback = ScrollbackState::new();
+        // Announced, so the line is deferred to the turn's end: the case whose fallback this test covers. An unannounced
+        // Completed is the idle one, shown at once (idle_compaction_completed_without_started_shows_at_once...).
+        session.set_compaction_activity(Some(TurnActivity::AutoCompacting));
         let update = FuigoSessionUpdate::AutoCompactCompleted {
             tokens_before: Some(90_000),
             tokens_after: 20_000,
@@ -977,6 +980,82 @@
             }
             other => panic!("expected fallback CompactionCompleted, got {other:?}"),
         }
+    }
+
+    /// R-436 (2): an idle compaction sends Completed without Started while no turn runs. Its line shows at once with
+    /// its own count; a later turn's count and answer never land on it, and the draft being typed stays as it is.
+    #[test]
+    fn idle_compaction_completed_without_started_shows_at_once_with_its_own_count() {
+        let mut app = make_app_with_agent("sess-1");
+        let draft_cursor = {
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            assert!(agent.session.state.is_idle());
+            agent.prompt.set_text("half-typed draft");
+            agent.todo.update_todos(vec![fuigo_shell::tools::TodoItem {
+                content: "finish the review".into(),
+                priority: Default::default(),
+                status: fuigo_shell::tools::TodoStatus::Pending,
+                meta: None,
+            }]);
+            agent.session.compact_held_prompt = Some(InFlightPrompt {
+                text: "held".into(),
+                images: Vec::new(),
+                scrollback_entry: EntryId::new(1),
+                combined_scrollback_entries: Vec::new(),
+                chip_elements: Vec::new(),
+            });
+            agent.prompt.cursor()
+        };
+        let _ = handle(
+            make_ext_session_notification(
+                "sess-1",
+                FuigoSessionUpdate::AutoCompactCompleted {
+                    tokens_before: Some(240_000),
+                    tokens_after: 31_000,
+                    elapsed_ms: Some(9_000),
+                    summary_preview: None,
+                },
+            ),
+            &mut app,
+        );
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        match last_session_event(&agent.scrollback) {
+            Some(SessionEvent::CompactionCompleted {
+                tokens_before,
+                tokens_after,
+                ..
+            }) => {
+                assert_eq!(tokens_before, Some(240_000));
+                assert_eq!(tokens_after, 31_000, "its own count");
+            }
+            other => panic!("expected the idle compaction line at once, got {other:?}"),
+        }
+        assert_eq!(agent.prompt.text(), "half-typed draft", "the draft is untouched");
+        assert_eq!(agent.prompt.cursor(), draft_cursor);
+        assert_eq!(agent.todo.counts().pending, 1, "REVIEW-2 item 11: the todo pane stays");
+        assert!(agent.session.compact_held_prompt.is_some(), "REVIEW-2 item 11: the held prompt stays");
+        // The next turn: its count and its end add no compaction line, and its answer lands below.
+        agent.session.state = AgentState::TurnRunning;
+        agent.session.note_context_used(52_000);
+        agent.scrollback.push_block(RenderBlock::system("the later answer".to_string()));
+        agent.session.finish_turn(&mut agent.scrollback);
+        let compaction_lines: Vec<usize> = (0..agent.scrollback.len())
+            .filter(|&i| {
+                agent.scrollback.get(i).is_some_and(|e| {
+                    matches!(&e.block, RenderBlock::SessionEvent(ev) if matches!(ev.event, SessionEvent::CompactionCompleted { .. }))
+                })
+            })
+            .collect();
+        let answer = (0..agent.scrollback.len())
+            .find(|&i| {
+                agent
+                    .scrollback
+                    .get(i)
+                    .is_some_and(|e| matches!(&e.block, RenderBlock::System(_)))
+            })
+            .expect("the later answer");
+        assert_eq!(compaction_lines.len(), 1, "one compaction line, never a second one with the later count");
+        assert!(compaction_lines[0] < answer, "the line stays above the later answer");
     }
 
     #[test]
@@ -1619,7 +1698,7 @@
             &summary_generated_ext("sess-1", &dirty, false),
             &mut app,
         ));
-        const PREFIX: &str = "ok]0;PWNED";
+        const PREFIX: &str = "ok";
         let expected = format!(
             "{PREFIX}{}",
             "é".repeat(MAX_TITLE_SCALARS - PREFIX.chars().count())
@@ -1644,7 +1723,7 @@
             &summary_generated_ext("sess-1", &dirty, true),
             &mut app,
         ));
-        const PREFIX: &str = "ok]0;PWNED";
+        const PREFIX: &str = "ok";
         let expected = format!(
             "{PREFIX}{}",
             "é".repeat(MAX_TITLE_SCALARS - PREFIX.chars().count())
@@ -1690,6 +1769,10 @@
             pinned: false,
             removable: false,
             health: Default::default(),
+            source_file: None,
+            prompt_preview: None,
+            model: None,
+            handler_kind: None,
         }
     }
 
@@ -1749,3 +1832,86 @@
         assert!(modal.hooks_collapsed_groups.contains("/src2"));
     }
 
+
+    #[test]
+    fn r367_key_budget_refusal_toast_names_the_spend_limit() {
+        let shows_spend_toast = |upstream, message: &str| {
+            let mut app = make_app_with_agent("sess-1");
+            let notif = SessionNotification {
+                session_id: acp::SessionId::new("sess-1"),
+                update: FuigoSessionUpdate::RetryState(RetryState::Failed {
+                    error_type: "api".into(),
+                    message: message.into(),
+                    upstream,
+                    verdicts: None,
+                }),
+                meta: None,
+            };
+            let raw = serde_json::value::to_raw_value(&notif).unwrap();
+            handle_session_notification(
+                &acp::ExtNotification::new("fuigo/session_notification", std::sync::Arc::from(raw)),
+                &mut app,
+            );
+            let agent = &app.agents[&AgentId(0)];
+            agent.toast.as_ref().is_some_and(|t| t.0 == "API key monthly spend limit reached")
+        };
+        let fixtures = include_str!(
+            "../../../../../fuigo-sampling-types/tests/fixtures/busyloop_expected_v21.tsv"
+        );
+        for (id, expected) in [("X8", false), ("X6", true)] {
+            let row = fixtures.lines().find(|line| line.starts_with(&format!("{id}\t"))).unwrap();
+            let fields: Vec<_> = row.split('\t').collect();
+            let body: serde_json::Value = serde_json::from_str(fields[5]).unwrap();
+            let upstream = fuigo_sampling_types::refusal::fuigo_upstream(
+                fields[3].parse().unwrap(),
+                &serde_json::from_str(fields[4]).unwrap(),
+                &body,
+            );
+            assert_eq!(shows_spend_toast(upstream, body["error"]["message"].as_str().unwrap()), expected, "{id}");
+        }
+        for limit in ["monthly_spend", "monthly_tokens", "bot_monthly_spend"] {
+            let upstream = serde_json::from_value(serde_json::json!({
+                "code": "key_budget_reached", "limit": limit,
+            }))
+            .unwrap();
+            assert_eq!(shows_spend_toast(upstream, "refused"), limit == "monthly_spend");
+        }
+    }
+
+    /// F3-SNAP-13 (P-31): a session-save failure that is not disk-full is one toast. It is not a failed-request banner,
+    /// and the turn's rewind stash stays.
+    #[test]
+    fn session_save_failed_is_a_toast_not_a_banner() {
+        let mut app = make_app_with_agent("sess-1");
+        let message = "Part of this session could not be saved (updates.jsonl): permission denied";
+        let before = {
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            agent.session.in_flight_prompt = Some(InFlightPrompt {
+                text: "hi".into(),
+                images: Vec::new(),
+                scrollback_entry: EntryId::new(1),
+                combined_scrollback_entries: Vec::new(),
+                chip_elements: Vec::new(),
+            });
+            agent.scrollback.len()
+        };
+        let notif = SessionNotification {
+            session_id: acp::SessionId::new("sess-1"),
+            update: FuigoSessionUpdate::RetryState(RetryState::Failed {
+                error_type: "session_save_failed".into(),
+                message: message.into(),
+                upstream: Default::default(),
+                verdicts: None,
+            }),
+            meta: None,
+        };
+        let raw = serde_json::value::to_raw_value(&notif).unwrap();
+        handle_session_notification(
+            &acp::ExtNotification::new("fuigo/session_notification", std::sync::Arc::from(raw)),
+            &mut app,
+        );
+        let agent = &app.agents[&AgentId(0)];
+        assert_eq!(agent.toast.as_ref().map(|t| t.0.as_str()), Some(message));
+        assert_eq!(agent.scrollback.len(), before, "no banner");
+        assert!(agent.session.in_flight_prompt.is_some(), "the turn is not failed");
+    }

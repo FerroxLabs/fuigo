@@ -29,6 +29,14 @@ pub struct ClaudeSettings {
     #[serde(default)]
     pub additional_directories: Option<Vec<String>>,
 
+    /// W-SEC-06: `permissions.denyInsteadOfPrompting: true`.
+    #[serde(skip)]
+    pub deny_instead_of_prompting: bool,
+
+    /// W-SEC-05: `permissions.blockWritesOutsideWorkingDirectories: true`.
+    #[serde(skip)]
+    pub block_writes_outside: bool,
+
     /// Environment variables applied to every session.
     /// Keys and values are strings; non-string values are coerced or skipped.
     #[serde(default)]
@@ -43,12 +51,16 @@ impl std::fmt::Debug for ClaudeSettings {
             permissions,
             default_mode,
             additional_directories,
+            deny_instead_of_prompting,
+            block_writes_outside,
             env,
         } = self;
         f.debug_struct("ClaudeSettings")
             .field("permissions", permissions)
             .field("default_mode", default_mode)
             .field("additional_directories", additional_directories)
+            .field("deny_instead_of_prompting", deny_instead_of_prompting)
+            .field("block_writes_outside", block_writes_outside)
             .field(
                 "env",
                 &env.as_ref()
@@ -164,8 +176,19 @@ pub fn load_claude_settings(path: &Path) -> Option<ClaudeSettings> {
         permissions,
         default_mode,
         additional_directories,
+        deny_instead_of_prompting: permission_flag(&value, "denyInsteadOfPrompting"),
+        block_writes_outside: permission_flag(&value, "blockWritesOutsideWorkingDirectories"),
         env,
     })
+}
+
+/// A boolean under `permissions` that only turns a restriction on: `true` sets it, anything else leaves it off.
+pub(crate) fn permission_flag(value: &serde_json::Value, key: &str) -> bool {
+    value
+        .get("permissions")
+        .and_then(|p| p.get(key))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
 }
 
 /// Canonical key is `permissions.defaultMode`.
@@ -579,17 +602,18 @@ fn printable(text: &str) -> String {
 }
 
 /// Rules shown per file before the rest are only counted.
-const MAX_REPORTED_RULES: usize = 5;
+pub(crate) const MAX_REPORTED_RULES: usize = 5;
 
 /// What `load_claude_settings` and the rule parser skip silently for the settings files a session at `cwd` reads:
 /// a file that is not valid JSON, cannot be read (only a missing file counts as absent) or is not a regular file, and the permission rules that do not parse. One note per file,
 /// naming the file and the reason, for the session-open notice. A warning only: the session still opens and every
-/// rule that did load still applies. Empty after a Claude import (the files are no longer read at runtime).
+/// rule that did load still applies. After a Claude import the files are no longer read at runtime, so nothing is said
+/// of them. What the config overlay loses comes first, in one note.
 pub fn permission_load_warnings(cwd: &Path, project_trusted: bool) -> Vec<String> {
+    let mut out: Vec<String> = super::resolution::overlay_warning().into_iter().collect();
     if is_claude_import_marked() {
-        return Vec::new();
+        return out;
     }
-    let mut out = Vec::new();
     for path in claude_settings_paths_for_trust(cwd, project_trusted) {
         let shown = printable(&path.display().to_string());
         let text = match read_settings_text(&path) {

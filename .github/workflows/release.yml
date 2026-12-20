@@ -26,6 +26,10 @@ on:
         description: "Build and assemble, but do not publish"
         type: boolean
         default: true
+      from_trial_run:
+        description: "For publishing only, reuse unsigned binaries from this successful dry run ID on the same commit"
+        type: string
+        required: false
       mac_sign:
         description: "Developer ID sign and notarize the macOS binaries (tag pushes always do). Off = ad-hoc/unsigned macOS, NOT for release."
         type: boolean
@@ -48,10 +52,19 @@ env:
 jobs:
   build:
     name: ${{ matrix.npm_platform }}
+    if: github.event_name == 'push' || inputs.dry_run || inputs.from_trial_run == ''
+    # Trials can supply a release, so every build starts with an empty Cargo home for dependencies.
     runs-on: ${{ matrix.runner }}
     # macos-15 release-dist builds take ~3.5-4.2 h (Nov 2026); 360 is GitHub's hard limit for hosted-runner jobs, so
-    # there is no headroom past it. If macOS passes ~5 h, add caching or split the build.
+    # there is no headroom past it. If macOS passes ~5 h, split the build.
     timeout-minutes: 360
+    outputs:
+      darwin-arm64: ${{ steps.digest.outputs.darwin-arm64 }}
+      darwin-x64: ${{ steps.digest.outputs.darwin-x64 }}
+      linux-arm64: ${{ steps.digest.outputs.linux-arm64 }}
+      linux-x64: ${{ steps.digest.outputs.linux-x64 }}
+      win32-arm64: ${{ steps.digest.outputs.win32-arm64 }}
+      win32-x64: ${{ steps.digest.outputs.win32-x64 }}
     strategy:
       fail-fast: false
       matrix:
@@ -206,8 +219,8 @@ jobs:
       # paths end up in the exe as assert/error strings. aws-lc-rs-1.19.0 and aws-lc-sys-0.47.0 both shorten
       # to AWS-LC~N.0, and N depends on which crate cargo unpacks first, so x64 release bytes changed from run
       # to run even with /Brepro. The default cargo home also sits under C:\Users\RUNNER~1. So cargo home and
-      # temp move to the workspace drive, with 8.3 creation turned off there, before any crate is unpacked or
-      # restored from cache: GetShortPathNameW then returns the long, stable path. The target dir is already
+      # temp move to the workspace drive, with 8.3 creation turned off there, before any crate is unpacked:
+      # GetShortPathNameW then returns the long, stable path. The target dir is already
       # in the workspace, and target paths are not embedded.
       - name: Cargo home and temp without 8.3 short names (Windows)
         if: runner.os == 'Windows'
@@ -222,23 +235,9 @@ jobs:
           # enable creation.
           grep -q "^Based on the above settings, 8dot3 name creation is DISABLED on \"$drive\"" <<<"$q" || {
             echo "::error::8dot3 name creation is not effectively disabled on $drive"; exit 1; }
-          mkdir -p "$drive/a/cargo-home" "$drive/a/tmp"
+          mkdir "$drive/a/cargo-home"
+          mkdir -p "$drive/a/tmp"
           printf '%s\n' "CARGO_HOME=$drive\\a\\cargo-home" "TEMP=$drive\\a\\tmp" "TMP=$drive\\a\\tmp" >> "$GITHUB_ENV"
-
-      # No restored target directory under a real release (tag push or dry_run == false): release
-      # bytes must be compiled from source, not on top of a cache entry. Dry runs keep the cache.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
-        with:
-          # Linux builds run in the glibc-2.28 container (P199); their cache must not mix
-          # with the old ubuntu-24.04 build-script binaries, which need glibc 2.39 and
-          # would fail to execute inside the container.
-          # Windows: '-longpath' drops entries from before cargo home left C:, whose aws-lc objects carry
-          # RUNNER~1/AWS-LC~N.0 paths.
-          key: ${{ matrix.target }}${{ runner.os == 'Linux' && '-glibc228' || '' }}${{ runner.os == 'Windows' && '-longpath' || '' }}
-          # Cache the release profile; the default only covers debug.
-          cache-targets: true
-          cache-on-failure: true
 
       # Toolchain versions next to the build, so a future byte mismatch between two builds can be attributed.
       - name: Windows toolchain versions
@@ -264,11 +263,13 @@ jobs:
           # binary. With the profile's "off" the DWARF stays in the discarded .o files and a later
           # `dsymutil <bin>` finds nothing but compiler_builtins. Windows keeps its profile value.
           if [ "${{ runner.os }}" = "macOS" ]; then
+            export CARGO_HOME="$RUNNER_TEMP/cargo-home"
+            mkdir "$CARGO_HOME"
             export CARGO_PROFILE_RELEASE_DIST_SPLIT_DEBUGINFO=packed
           fi
           cargo build --profile release-dist --target ${{ matrix.target }} -p fuigo-pager-bin
 
-      # A short-name path in the unsigned exe means the 8.3 step above did not hold (or a cache brought old objects):
+      # A short-name path in the unsigned exe means the 8.3 step above did not hold:
       # those ~N names are not stable across runs, so the release would not be byte-reproducible.
       - name: No 8.3 short-name paths in the exe (Windows)
         if: runner.os == 'Windows'
@@ -282,7 +283,7 @@ jobs:
       # (AlmaLinux 8, glibc 2.28, image pinned by digest inside the script) so the binary
       # needs at most GLIBC_2.28 instead of the runner's 2.39 (P199). Still no cross
       # toolchain: the container matches the runner's architecture. The script installs
-      # the pinned rustc and protoc 29.3 itself; the host steps above only serve the cache.
+      # the pinned rustc and protoc 29.3 itself.
       # Some ubuntu-24.04 runner images leave too little free disk for the release-dist link
       # (v1.0.39 tag run: "No space left on device", 1 MB free). The build runs in the
       # container, so the host's preinstalled SDKs below are unused; removing them frees ~30 GB.
@@ -298,7 +299,9 @@ jobs:
       - name: Build (glibc 2.28 container)
         if: runner.os == 'Linux'
         shell: bash
-        run: scripts/release/build-linux-glibc228.sh ${{ matrix.target }}
+        run: |
+          mkdir "$RUNNER_TEMP/cargo-home"
+          CARGO_CACHE_HOST="$RUNNER_TEMP/cargo-home" scripts/release/build-linux-glibc228.sh ${{ matrix.target }}
 
       # Release floor (P199 + P202): fails the job if the binary needs glibc > 2.28,
       # GLIBCXX > 3.4.25 or CXXABI > 1.3.11, or (aarch64) contains an SVE/SVE2
@@ -416,6 +419,16 @@ jobs:
           [ "$ACTUAL" = "fuigo $EXPECTED ($COMMIT)" ] || {
             echo "::error::binary identity mismatch: expected fuigo $EXPECTED ($COMMIT)"; exit 1; }
 
+      # `--version` cannot tell a stamped binary from an unstamped one (1.0.11 and 1.0.12 shipped unstamped). An unstamped
+      # build trusts every folder and runs a project's commands without asking, so start the binary and check that it
+      # asks. Every target runs here, so every target is checked.
+      - name: Trust check
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=$(command -v python3 || command -v python)
+          "$PY" -I scripts/release/trust-probe.py "target/${{ matrix.target }}/release-dist/${{ matrix.bin }}"
+
 
       # Two separate checks, because the signing rule is per-architecture and
       # both darwin jobs now share one runner.
@@ -490,12 +503,118 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+      # Only a dry run produces these manifests. Bind each digest to its platform as
+      # well as the filename (four targets have the same basename).
+      - name: Hash the tested unsigned binary
+        id: digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/release/sha256.sh
+          digest=$(release_sha256 "target/${{ matrix.target }}/release-dist/${{ matrix.bin }}")
+          printf '%s=%s\n' "${{ matrix.npm_platform }}" "$digest" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}" = true ]; then
+            printf '%s  %s\n' "$digest" "${{ matrix.npm_platform }}/${{ matrix.bin }}" > "$RUNNER_TEMP/SHA256SUMS"
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        with:
+          name: trial-sha256-${{ matrix.npm_platform }}
+          path: ${{ runner.temp }}/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: error
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ runner.os == 'Linux' && format('fuigo-{0}', matrix.npm_platform) || format('unsigned-fuigo-{0}', matrix.npm_platform) }}
           path: target/${{ matrix.target }}/release-dist/${{ matrix.bin }}
-          retention-days: 3
+          retention-days: ${{ inputs.dry_run && 14 || 3 }}
           # Already ~166 MB; the assemble step brotli-compresses it properly.
+          compression-level: 0
+          if-no-files-found: error
+
+  # Restore the same six inputs under their ordinary names in this run. Only
+  # this job reads another run, and no signing job starts until all six pass.
+  reuse:
+    if: github.event_name == 'workflow_dispatch' && !inputs.dry_run && inputs.from_trial_run != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      matrix:
+        platform: [darwin-arm64, darwin-x64, linux-arm64, linux-x64, win32-arm64, win32-x64]
+    outputs:
+      darwin-arm64: ${{ steps.verified.outputs.darwin-arm64 }}
+      darwin-x64: ${{ steps.verified.outputs.darwin-x64 }}
+      linux-arm64: ${{ steps.verified.outputs.linux-arm64 }}
+      linux-x64: ${{ steps.verified.outputs.linux-x64 }}
+      win32-arm64: ${{ steps.verified.outputs.win32-arm64 }}
+      win32-x64: ${{ steps.verified.outputs.win32-x64 }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      BIN: ${{ startsWith(matrix.platform, 'win32-') && 'fuigo-pager.exe' || 'fuigo-pager' }}
+      ARTIFACT: ${{ startsWith(matrix.platform, 'linux-') && format('fuigo-{0}', matrix.platform) || format('unsigned-fuigo-{0}', matrix.platform) }}
+      TRIAL: ${{ inputs.from_trial_run }}
+    steps:
+      - name: Require a successful release dispatch on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TRIAL" =~ ^[1-9][0-9]*$ ]] || { echo "::error::expected a numeric trial run ID"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$TRIAL" |
+            jq -e --arg sha "$GITHUB_SHA" --arg id "$TRIAL" '
+              (.id | tostring) == $id and .head_sha == $sha and .path == ".github/workflows/release.yml" and
+              .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success" and .run_attempt == 1' ||
+            { echo "::error::run $TRIAL must be a successful first-attempt release dispatch at $GITHUB_SHA"; exit 1; }
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.from_trial_run }}
+          name: trial-sha256-${{ matrix.platform }}
+          path: manifest
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.from_trial_run }}
+          name: ${{ env.ARTIFACT }}
+          path: ${{ matrix.platform }}
+
+      - name: Verify the exact trial file and SHA-256 manifest
+        id: verified
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/release/sha256.sh
+          count=$(find manifest "$PLATFORM" -mindepth 1 | wc -l)
+          [ "$count" -eq 2 ] || { echo "::error::expected one binary and one manifest"; exit 1; }
+          # Recompute the entire manifest so it cannot omit, duplicate or redirect a file.
+          digest=$(release_sha256 "$PLATFORM/$BIN")
+          printf '%s  %s\n' "$digest" "$PLATFORM/$BIN" | cmp - manifest/SHA256SUMS
+          printf '%s=%s\n' "$PLATFORM" "$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Confirm the trial stayed on attempt 1 during download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$TRIAL" | jq -e '.run_attempt == 1' >/dev/null ||
+            { echo "::error::could not confirm trial $TRIAL is still on attempt 1"; exit 1; }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ matrix.platform }}/${{ env.BIN }}
+          retention-days: 3
           compression-level: 0
           if-no-files-found: error
 
@@ -508,13 +627,22 @@ jobs:
   # true). Fork PRs never reach this: the workflow has no pull_request trigger.
   sign:
     name: sign ${{ matrix.npm_platform }}
-    needs: build
+    needs: [build, reuse]
+    if: >-
+      !cancelled() &&
+      ((needs.build.result == 'success' && needs.reuse.result == 'skipped') ||
+       (needs.build.result == 'skipped' && needs.reuse.result == 'success'))
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     environment: release
     permissions:
       contents: read
       id-token: write
+    outputs:
+      darwin-arm64: ${{ steps.signed.outputs.darwin-arm64 }}
+      darwin-x64: ${{ steps.signed.outputs.darwin-x64 }}
+      win32-arm64: ${{ steps.signed.outputs.win32-arm64 }}
+      win32-x64: ${{ steps.signed.outputs.win32-x64 }}
     env:
       MAC_SIGN: ${{ github.event_name == 'workflow_dispatch' && inputs.mac_sign == false && 'false' || 'true' }}
     strategy:
@@ -531,14 +659,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      # Its own empty directory: the checkout already holds bin/protoc, and the count check below needs one file.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: unsigned-fuigo-${{ matrix.npm_platform }}
-          path: bin
-
-      - name: Record unsigned digest
-        shell: bash
-        run: sha256sum "bin/${{ matrix.bin }}" 2>/dev/null || shasum -a 256 "bin/${{ matrix.bin }}"
+          path: sign-input
 
       # ---------------- Windows (mandatory, no switch)
       - name: Azure login (OIDC, no client secret)
@@ -568,6 +693,23 @@ jobs:
             }
           }
 
+      - name: Import Developer ID certificate (throwaway keychain)
+        if: matrix.os == 'macos' && env.MAC_SIGN == 'true'
+        shell: bash
+        env:
+          MAC_CERT_P12_BASE64: ${{ secrets.MAC_CERT_P12_BASE64 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+        run: scripts/release/macos-import-cert.sh
+
+      - name: Verify the unsigned digest before signing
+        env:
+          EXPECTED_SHA256: ${{ needs[needs.reuse.result == 'success' && 'reuse' || 'build'].outputs[matrix.npm_platform] }}
+        shell: bash
+        run: |
+          source scripts/release/sha256.sh
+          [ "$(find sign-input -mindepth 1 | wc -l)" -eq 1 ] || { echo "::error::expected one signing input"; exit 1; }
+          release_sha256 "sign-input/${{ matrix.bin }}" "$EXPECTED_SHA256"
+
       # The action downloads its signing module from the PowerShell Gallery on every run, and that download fails
       # now and then. Try once more before failing; the Authenticode gate below still checks every binary.
       - name: Sign with Azure Artifact Signing
@@ -579,7 +721,7 @@ jobs:
           endpoint: https://eus.codesigning.azure.net
           signing-account-name: ferrox-labs-signing
           certificate-profile-name: ferroxlabs
-          files-folder: ${{ github.workspace }}\bin
+          files-folder: ${{ github.workspace }}\sign-input
           files-folder-filter: exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
@@ -594,7 +736,7 @@ jobs:
           exclude-azure-powershell-credential: true
           exclude-azure-developer-cli-credential: true
           exclude-interactive-browser-credential: true
-          # This job has no actions: write, so the dependency cache could only warn; skip it.
+          # Keep dependencies on the signing path off the shared cache.
           cache-dependencies: false
 
       - name: Sign with Azure Artifact Signing (second attempt)
@@ -604,7 +746,7 @@ jobs:
           endpoint: https://eus.codesigning.azure.net
           signing-account-name: ferrox-labs-signing
           certificate-profile-name: ferroxlabs
-          files-folder: ${{ github.workspace }}\bin
+          files-folder: ${{ github.workspace }}\sign-input
           files-folder-filter: exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
@@ -619,18 +761,23 @@ jobs:
           exclude-azure-powershell-credential: true
           exclude-azure-developer-cli-credential: true
           exclude-interactive-browser-credential: true
-          # This job has no actions: write, so the dependency cache could only warn; skip it.
+          # Keep dependencies on the signing path off the shared cache.
           cache-dependencies: false
 
       - name: Gate - Authenticode Valid and Ferrox Labs signer
         if: matrix.os == 'windows'
         shell: pwsh
-        run: ./scripts/release/windows-verify-signature.ps1 -Path "bin/${{ matrix.bin }}"
+        run: ./scripts/release/windows-verify-signature.ps1 -Path "sign-input/${{ matrix.bin }}"
 
       - name: Smoke test signed binary
         if: matrix.npm_platform == 'win32-x64'
         shell: bash
-        run: scripts/release/smoke-version.sh "bin/${{ matrix.bin }}"
+        run: scripts/release/smoke-version.sh "sign-input/${{ matrix.bin }}"
+
+      - name: Trust check of signed binary
+        if: matrix.npm_platform == 'win32-x64'
+        shell: bash
+        run: python -I scripts/release/trust-probe.py "sign-input/${{ matrix.bin }}"
 
       # ---------------- macOS (behind mac_sign)
       - name: macOS signing is OFF
@@ -639,17 +786,9 @@ jobs:
         run: |
           echo "::warning::mac_sign=false: ${{ matrix.npm_platform }} is NOT Developer ID signed or notarized. Do not release this run."
           echo "WARNING: ${{ matrix.npm_platform }} is NOT Developer ID signed (mac_sign=false)" >> "$GITHUB_STEP_SUMMARY"
-          archs=$(lipo -archs "bin/${{ matrix.bin }}"); echo "architectures: $archs"
+          archs=$(lipo -archs "sign-input/${{ matrix.bin }}"); echo "architectures: $archs"
           [ "$archs" = "${{ matrix.arch }}" ] || { echo "::error::expected ${{ matrix.arch }}, built $archs"; exit 1; }
-          if [ "${{ matrix.arch }}" = arm64 ]; then codesign --verify --verbose=1 "bin/${{ matrix.bin }}"; fi
-
-      - name: Import Developer ID certificate (throwaway keychain)
-        if: matrix.os == 'macos' && env.MAC_SIGN == 'true'
-        shell: bash
-        env:
-          MAC_CERT_P12_BASE64: ${{ secrets.MAC_CERT_P12_BASE64 }}
-          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
-        run: scripts/release/macos-import-cert.sh
+          if [ "${{ matrix.arch }}" = arm64 ]; then codesign --verify --verbose=1 "sign-input/${{ matrix.bin }}"; fi
 
       - name: Sign, verify and notarize
         if: matrix.os == 'macos' && env.MAC_SIGN == 'true'
@@ -658,7 +797,7 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
           APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
-        run: scripts/release/macos-sign-notarize.sh "bin/${{ matrix.bin }}" "${{ matrix.arch }}"
+        run: scripts/release/macos-sign-notarize.sh "sign-input/${{ matrix.bin }}" "${{ matrix.arch }}"
 
       - name: Remove keychain and key material
         if: always() && matrix.os == 'macos' && env.MAC_SIGN == 'true'
@@ -670,8 +809,9 @@ jobs:
         if: matrix.os == 'macos'
         shell: bash
         run: |
-          chmod +x "bin/${{ matrix.bin }}"
-          scripts/release/smoke-version.sh "bin/${{ matrix.bin }}"
+          chmod +x "sign-input/${{ matrix.bin }}"
+          scripts/release/smoke-version.sh "sign-input/${{ matrix.bin }}"
+          python3 -I scripts/release/trust-probe.py "sign-input/${{ matrix.bin }}"
 
       # Fail closed: the same identity check `publish` repeats, run on the exact file to upload.
       - name: Guard - artifact to upload is signed
@@ -681,19 +821,23 @@ jobs:
           if [ "${{ matrix.os }}" = windows ] || [ "$MAC_SIGN" = true ]; then
             # windows-latest has `python`, not always `python3`, on the bash PATH.
             PY=$(command -v python3 || command -v python) || { echo "::error::no python on PATH for the signature guard"; exit 1; }
-            "$PY" scripts/release/check-signed-binary.py "bin/${{ matrix.bin }}"
+            "$PY" scripts/release/check-signed-binary.py "sign-input/${{ matrix.bin }}"
           else
             echo "mac_sign=false: macOS signature check skipped"
           fi
 
       - name: Record signed digest
+        id: signed
         shell: bash
-        run: sha256sum "bin/${{ matrix.bin }}" 2>/dev/null || shasum -a 256 "bin/${{ matrix.bin }}"
+        run: |
+          source scripts/release/sha256.sh
+          digest=$(release_sha256 "sign-input/${{ matrix.bin }}")
+          printf '%s=%s\n' "${{ matrix.npm_platform }}" "$digest" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fuigo-${{ matrix.npm_platform }}
-          path: bin/${{ matrix.bin }}
+          path: sign-input/${{ matrix.bin }}
           retention-days: 3
           compression-level: 0
           if-no-files-found: error
@@ -756,18 +900,25 @@ jobs:
 
   publish:
     name: assemble and publish
-    needs: [build, sign, security]
+    needs: [build, reuse, sign, security]
+    if: >-
+      !cancelled() && needs.sign.result == 'success' && needs.security.result == 'success' &&
+      ((needs.build.result == 'success' && needs.reuse.result == 'skipped') ||
+       (needs.build.result == 'skipped' && needs.reuse.result == 'success'))
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     environment: npm-publish
+    env:
+      PROMOTING_TRIAL: ${{ needs.reuse.result == 'success' }}
     permissions:
       contents: read
-      # npm provenance: `npm publish --provenance` asks GitHub for an OIDC token and signs an
-      # attestation tying each tarball to this repository and run. npm also checks every
-      # package.json `repository.url` against the repository that built it, so sync-version.js
-      # and verify-package-archives.js require that field on all seven packages (and, when
-      # GITHUB_REPOSITORY is set, that it names this repository) before anything is published.
-      # Only this job gets the token.
+      # The OIDC token does two jobs. npm trusted publishing exchanges it for publish rights, so there is no
+      # npm secret in this workflow (each package's trusted publisher names this repository, workflow file and
+      # the npm-publish environment). `npm publish --provenance` also uses it to sign an attestation tying each
+      # tarball to this repository and run. npm checks every package.json `repository.url` against the
+      # repository that built it, so sync-version.js and verify-package-archives.js require that field on all
+      # seven packages (and, when GITHUB_REPOSITORY is set, that it names this repository) before anything is
+      # published. Only this job and `sign` get the token.
       id-token: write
     steps:
       # A real publish is permanent (npm versions are immutable), so refuse it unless the run is a
@@ -793,6 +944,10 @@ jobs:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
 
+      # npm trusted publishing (OIDC) needs npm >= 11.5.1; Node 22 ships 10.x. Same pin as verify-published.
+      - name: Install npm for trusted publishing
+        run: npm install -g npm@12.2.3
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
@@ -803,6 +958,62 @@ jobs:
           find artifacts -type f -exec ls -lh {} \;
           test "$(find artifacts -type f | wc -l)" -eq 6 || {
             echo "::error::expected 6 binaries, refusing to publish a partial set"; exit 1; }
+
+      # Deliberately NO `npm install` here.
+      #
+      # The meta package lists its six platform packages as
+      # optionalDependencies pinned to the version being released -- which does
+      # not exist in the registry until the step below publishes it. Installing
+      # first is a chicken-and-egg that fails on every FIRST publish of a
+      # version.
+      #
+      # It is also unnecessary: sync-version.js and
+      # assemble-platform-packages.js use only Node builtins (fs, path, zlib,
+      # child_process). The single runtime dependency, @iarna/toml, is used by
+      # bin/fuigo-install.js, which runs on the USER's machine on first launch (there is no install script).
+
+      # Fails if any npm version disagrees with fuigo-version/Cargo.toml.
+      - name: Check versions
+        working-directory: crates/codegen/fuigo-pager/npm/fuigo
+        env:
+          SKIP_DISTRIBUTION_TESTS: '1'
+        run: |
+          node scripts/test-postinstall.js
+          node scripts/test-release-provenance.js
+          ../../../../../scripts/release/test-release-scripts.sh
+          npm run check-version
+
+      # Same-version reinstall: the launcher replaces a differing binary, keeps a good one when the
+      # vendored file is missing or empty, and two concurrent replaces leave a complete file. Node
+      # built-ins and temp dirs only. Exits non-zero on any FAIL, which stops the job before anything
+      # is assembled or published.
+      - name: Test same-version reinstall
+        working-directory: crates/codegen/fuigo-pager/npm/fuigo
+        run: node scripts/test-reinstall.js
+
+      - name: Verify the Linux digests before packaging
+        env:
+          ARM64_SHA256: ${{ needs[needs.reuse.result == 'success' && 'reuse' || 'build'].outputs['linux-arm64'] }}
+          X64_SHA256: ${{ needs[needs.reuse.result == 'success' && 'reuse' || 'build'].outputs['linux-x64'] }}
+        shell: bash
+        run: |
+          source scripts/release/sha256.sh
+          release_sha256 artifacts/fuigo-linux-arm64/fuigo-pager "$ARM64_SHA256"
+          release_sha256 artifacts/fuigo-linux-x64/fuigo-pager "$X64_SHA256"
+
+      - name: Verify the signed digests before packaging
+        env:
+          DARWIN_ARM64_SHA256: ${{ needs.sign.outputs['darwin-arm64'] }}
+          DARWIN_X64_SHA256: ${{ needs.sign.outputs['darwin-x64'] }}
+          WIN32_ARM64_SHA256: ${{ needs.sign.outputs['win32-arm64'] }}
+          WIN32_X64_SHA256: ${{ needs.sign.outputs['win32-x64'] }}
+        shell: bash
+        run: |
+          source scripts/release/sha256.sh
+          release_sha256 artifacts/fuigo-darwin-arm64/fuigo-pager "$DARWIN_ARM64_SHA256"
+          release_sha256 artifacts/fuigo-darwin-x64/fuigo-pager "$DARWIN_X64_SHA256"
+          release_sha256 artifacts/fuigo-win32-arm64/fuigo-pager.exe "$WIN32_ARM64_SHA256"
+          release_sha256 artifacts/fuigo-win32-x64/fuigo-pager.exe "$WIN32_X64_SHA256"
 
       # Tripwire, not cryptographic validation (that happened in `sign`): asserts the Windows
       # exes carry an Authenticode table naming Ferrox Labs, and (mac_sign) that the Mach-O files
@@ -822,36 +1033,6 @@ jobs:
           else
             echo "::warning::mac_sign=false: macOS binaries are NOT Developer ID signed"
           fi
-
-      # Deliberately NO `npm install` here.
-      #
-      # The meta package lists its six platform packages as
-      # optionalDependencies pinned to the version being released -- which does
-      # not exist in the registry until the step below publishes it. Installing
-      # first is a chicken-and-egg that fails on every FIRST publish of a
-      # version.
-      #
-      # It is also unnecessary: sync-version.js and
-      # assemble-platform-packages.js use only Node builtins (fs, path, zlib,
-      # child_process). The single runtime dependency, @iarna/toml, is used by
-      # bin/fuigo-install.js, which runs on the USER's machine on first launch (there is no install script).
-
-      # Fails if any npm version disagrees with fuigo-version/Cargo.toml.
-      - name: Check versions
-        working-directory: crates/codegen/fuigo-pager/npm/fuigo
-        run: |
-          node scripts/test-postinstall.js
-          node scripts/test-release-provenance.js
-          ../../../../../scripts/release/test-release-scripts.sh
-          npm run check-version
-
-      # Same-version reinstall: the launcher replaces a differing binary, keeps a good one when the
-      # vendored file is missing or empty, and two concurrent replaces leave a complete file. Node
-      # built-ins and temp dirs only. Exits non-zero on any FAIL, which stops the job before anything
-      # is assembled or published.
-      - name: Test same-version reinstall
-        working-directory: crates/codegen/fuigo-pager/npm/fuigo
-        run: node scripts/test-reinstall.js
 
       - name: Assemble platform packages
         working-directory: crates/codegen/fuigo-pager/npm/fuigo
@@ -910,11 +1091,42 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+      - name: Require an unpublished version for trial promotion
+        if: needs.reuse.result == 'success'
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          errors=$(mktemp)
+          trap 'rm -f "$errors"' EXIT
+          json_error_code() { jq -ecs 'select(length == 1) | .[0].error.code | strings' "$@" 2>/dev/null; }
+          for name in fuigo @fuigo/{darwin-arm64,darwin-x64,linux-arm64,linux-x64,win32-arm64,win32-x64}; do
+            status=0
+            result=$(npm view --json "$name@$VERSION" version 2>"$errors") || status=$?
+            if [ "$status" -eq 0 ]; then
+              echo "::error::$name@$VERSION already exists. Trial promotion requires all seven versions to be unpublished."
+              exit 1
+            fi
+            # Accept a single JSON error on either stream, or npm's exact stderr code line.
+            code=$(sed -n '/^npm error code /p' "$errors")
+            stderr_json=$(json_error_code "$errors") || stderr_json=
+            if [ "$status" -eq 1 ] &&
+               { [ -z "$code" ] || [ "$code" = 'npm error code E404' ]; } &&
+               { [ -z "$stderr_json" ] || [ "$stderr_json" = '"E404"' ]; }; then
+              if [ -n "$result" ]; then
+                [ "$(json_error_code <<< "$result")" = '"E404"' ] && continue
+              elif [ "$stderr_json" = '"E404"' ] || [ "$code" = 'npm error code E404' ]; then
+                continue
+              fi
+            fi
+            echo "::error::could not confirm $name@$VERSION is unpublished"
+            exit 1
+          done
+
       # ORDER IS LOAD-BEARING. The meta package pins its six
       # optionalDependencies to an EXACT version, so publishing it first leaves
       # a window in which `npm i fuigo` resolves nothing
       # installable. Platform packages first, meta last.
-      # RESUMABLE ON PURPOSE. npm refuses to republish an existing version, so
+      # Full-build releases are resumable. npm refuses to republish an existing version, so
       # a plain loop cannot be retried after a partial publish -- it dies on
       # the first already-published package and never reaches the ones that
       # still need it. That is not hypothetical: v1.0.1 published four of six
@@ -930,7 +1142,7 @@ jobs:
       # statement below and bin/fuigo-bootstrap.js). The sleep stays because it is
       # cheap, not because it was ever the fix.
       #
-      # The loop no longer aborts on the first failure. When the 403 hit
+      # Full builds continue after a platform failure. When the 403 hit
       # win32-arm64 at v1.0.2 it killed the step before win32-x64 was ever
       # attempted, so ONE refused name cost TWO missing packages and the
       # release had to be finished by hand.
@@ -938,7 +1150,6 @@ jobs:
         if: github.event_name == 'push' || inputs.dry_run == false
         working-directory: crates/codegen/fuigo-pager/npm
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           VERSION: ${{ steps.v.outputs.version }}
         run: |
           set -uo pipefail
@@ -949,6 +1160,10 @@ jobs:
             dir="fuigo-$p"
             name="@fuigo/$p"
             if npm view "$name@$VERSION" version >/dev/null 2>&1; then
+              if [ "$PROMOTING_TRIAL" = true ]; then
+                echo "::error::$name@$VERSION already exists. Trial promotion stopped."
+                exit 1
+              fi
               echo "--- $name@$VERSION already published, skipping"
               continue
             fi
@@ -957,6 +1172,7 @@ jobs:
             echo "--- publishing $name@$VERSION (from $dir)"
             if ! (cd "$dir" && npm publish --access public --provenance); then
               echo "::error::failed to publish $name@$VERSION"
+              [ "$PROMOTING_TRIAL" = false ] || exit 1
               failed="$failed $name"
             fi
           done
@@ -979,7 +1195,6 @@ jobs:
       - name: Wait until every platform package resolves
         if: github.event_name == 'push' || inputs.dry_run == false
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           VERSION: ${{ steps.v.outputs.version }}
         run: |
           set -uo pipefail
@@ -1001,12 +1216,17 @@ jobs:
             done
             if [ "$ok" = 0 ]; then
               echo "::error::$name@$VERSION did not become resolvable within 2 hours."
-              echo "::error::Check \`npm stage list\` first: if it lists the package, promote it; if it is empty, the registry is slow to show the version, so re-run this job (publishing is guarded and re-runnable)."
+              echo "::error::Check \`npm stage list\` first. If it lists the package, promote it. Otherwise the registry may be slow to show the version."
+              if [ "$PROMOTING_TRIAL" = false ]; then
+                echo "::error::Re-run this job once the registry catches up."
+              else
+                echo "::error::For a partial promotion, follow the staging and registry checks in RELEASE.md, then run a full-build dispatch on this tag."
+              fi
               exit 1
             fi
           done
 
-      # Guarded the same way, so a re-run after a partial publish is safe.
+      # Full-build releases can resume after a partial publish.
       # This one must not go early: its optionalDependencies pin exact
       # versions, so publishing it before all six platform packages exist
       # leaves `npm i fuigo` resolving nothing installable.
@@ -1014,11 +1234,14 @@ jobs:
         if: github.event_name == 'push' || inputs.dry_run == false
         working-directory: crates/codegen/fuigo-pager/npm/fuigo
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           VERSION: ${{ steps.v.outputs.version }}
         run: |
           set -euo pipefail
           if npm view "fuigo@$VERSION" version >/dev/null 2>&1; then
+            if [ "$PROMOTING_TRIAL" = true ]; then
+              echo "::error::fuigo@$VERSION already exists. Trial promotion stopped."
+              exit 1
+            fi
             echo "fuigo@$VERSION already published, nothing to do"
             exit 0
           fi
@@ -1037,7 +1260,7 @@ jobs:
   verify-published:
     name: verify npm ${{ matrix.platform }}
     needs: publish
-    if: github.event_name == 'push' || inputs.dry_run == false
+    if: ${{ !cancelled() && needs.publish.result == 'success' && (github.event_name == 'push' || inputs.dry_run == false) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
     strategy:
@@ -1130,7 +1353,7 @@ jobs:
   # (crates/codegen/fuigo-update), and no release after v1.0.11 existed, so
   # they stopped updating. This job publishes the release for the version tag.
   #
-  # It runs last, only once npm has the version and every platform package
+  # Distribution waits here until npm has the version and every platform package
   # has executed natively (verify-published), so the release never points at
   # something npm does not have. Only on a tag ref: the release needs the tag,
   # and the binaries must come from the commit the tag names.
@@ -1149,8 +1372,10 @@ jobs:
   # never overwritten.
   github-release:
     name: GitHub Release
-    needs: [build, publish, verify-published]
-    if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.dry_run == false)
+    needs: [publish, verify-published]
+    if: >-
+      !cancelled() && needs.publish.result == 'success' && needs['verify-published'].result == 'success' &&
+      github.ref_type == 'tag' && (github.event_name == 'push' || inputs.dry_run == false)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     concurrency:
@@ -1158,6 +1383,8 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: write
+    outputs:
+      sums_digest: ${{ steps.read_back.outputs.sums_digest }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -1285,6 +1512,7 @@ jobs:
       # Read the release back and run the installer's own two commands
       # (fuigo-update/src/version.rs and auto_update.rs) against it.
       - name: Verify the release as the gh-release installer sees it
+        id: read_back
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -1297,6 +1525,7 @@ jobs:
           [ "$(jq -r .draft "$RUNNER_TEMP/release.json")" = false ] || {
             echo "::error::$TAG is still a draft"; exit 1; }
           count=0
+          sums_digest=
           for f in "$D"/*; do
             count=$((count + 1))
             name=$(basename "$f")
@@ -1305,6 +1534,9 @@ jobs:
               '.assets[] | select(.name == $n) | "\(.state) \(.digest // "none")"' "$RUNNER_TEMP/release.json")
             [ "$have" = "$want" ] || {
               echo "::error::$name on $TAG is '$have', expected '$want'"; exit 1; }
+            if [ "$name" = SHA256SUMS ]; then
+              sums_digest=${have#uploaded }
+            fi
           done
           echo "all $count assets present with matching sha256"
 
@@ -1328,6 +1560,358 @@ jobs:
           gh release download "$TAG" --repo "$REPO" --pattern "$asset" --output "$RUNNER_TEMP/$asset" --clobber
           cmp "$RUNNER_TEMP/$asset" "$D/$asset"
           (cd "$RUNNER_TEMP" && grep "  $asset\$" "$D/SHA256SUMS" | sha256sum -c -)
+          echo "sums_digest=${sums_digest:?}" >> "$GITHUB_OUTPUT"
+
+  bump-homebrew:
+    name: Homebrew
+    needs: github-release
+    if: >-
+      !cancelled() &&
+      github.repository == 'FerroxLabs/fuigo' &&
+      needs.github-release.result == 'success' &&
+      github.ref_type == 'tag' && !contains(github.ref_name, '-') &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    continue-on-error: true
+    permissions:
+      contents: read
+    concurrency:
+      group: gtm-homebrew
+      cancel-in-progress: false
+    environment: gtm-homebrew
+    env:
+      REF_NAME: ${{ github.ref_name }}
+      SUMS_DIGEST: ${{ needs.github-release.outputs.sums_digest }}
+      ENABLED: ${{ secrets.HOMEBREW_TAP_SSH_KEY != '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: env.ENABLED == 'true'
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Read verified release and render
+        if: env.ENABLED == 'true'
+        env:
+          GTM_API_TOKEN: ${{ github.token }}
+        run: node scripts/release/gtm.js prepare homebrew
+
+      - name: Sync destination
+        id: sync
+        if: env.ENABLED == 'true'
+        env:
+          GTM_SSH_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
+        run: node scripts/release/gtm.js push homebrew
+
+      - name: Report Homebrew
+        if: always()
+        env:
+          STATE: ${{ env.ENABLED != 'true' && 'disabled' || steps.sync.outputs.state || 'failed' }}
+        run: |
+          if [ "$STATE" = failed ]; then echo "::warning::Homebrew distribution failed"; fi
+          echo "Homebrew: $STATE" >> "$GITHUB_STEP_SUMMARY"
+
+  bump-scoop:
+    name: Scoop
+    needs: github-release
+    if: >-
+      !cancelled() &&
+      github.repository == 'FerroxLabs/fuigo' &&
+      needs.github-release.result == 'success' &&
+      github.ref_type == 'tag' && !contains(github.ref_name, '-') &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    continue-on-error: true
+    permissions:
+      contents: read
+    concurrency:
+      group: gtm-scoop
+      cancel-in-progress: false
+    environment: gtm-scoop
+    env:
+      REF_NAME: ${{ github.ref_name }}
+      SUMS_DIGEST: ${{ needs.github-release.outputs.sums_digest }}
+      ENABLED: ${{ secrets.SCOOP_BUCKET_SSH_KEY != '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: env.ENABLED == 'true'
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Read verified release and render
+        if: env.ENABLED == 'true'
+        env:
+          GTM_API_TOKEN: ${{ github.token }}
+        run: node scripts/release/gtm.js prepare scoop
+
+      - name: Sync destination
+        id: sync
+        if: env.ENABLED == 'true'
+        env:
+          GTM_SSH_KEY: ${{ secrets.SCOOP_BUCKET_SSH_KEY }}
+        run: node scripts/release/gtm.js push scoop
+
+      - name: Report Scoop
+        if: always()
+        env:
+          STATE: ${{ env.ENABLED != 'true' && 'disabled' || steps.sync.outputs.state || 'failed' }}
+        run: |
+          if [ "$STATE" = failed ]; then echo "::warning::Scoop distribution failed"; fi
+          echo "Scoop: $STATE" >> "$GITHUB_STEP_SUMMARY"
+
+  bump-aur:
+    name: AUR
+    needs: github-release
+    if: >-
+      !cancelled() &&
+      github.repository == 'FerroxLabs/fuigo' &&
+      needs.github-release.result == 'success' &&
+      github.ref_type == 'tag' && !contains(github.ref_name, '-') &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    continue-on-error: true
+    permissions:
+      contents: read
+    concurrency:
+      group: gtm-aur
+      cancel-in-progress: false
+    environment: gtm-aur
+    env:
+      REF_NAME: ${{ github.ref_name }}
+      SUMS_DIGEST: ${{ needs.github-release.outputs.sums_digest }}
+      ENABLED: ${{ secrets.AUR_SSH_KEY != '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: env.ENABLED == 'true'
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Read verified release and render
+        if: env.ENABLED == 'true'
+        env:
+          GTM_ARCH_IMAGE: ${{ vars.GTM_ARCH_IMAGE }}
+          GTM_API_TOKEN: ${{ github.token }}
+        run: node scripts/release/gtm.js prepare aur
+
+      - name: Sync destination
+        id: sync
+        if: env.ENABLED == 'true'
+        env:
+          GTM_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+        run: node scripts/release/gtm.js push aur
+
+      - name: Report AUR
+        if: always()
+        env:
+          STATE: ${{ env.ENABLED != 'true' && 'disabled' || steps.sync.outputs.state || 'failed' }}
+        run: |
+          if [ "$STATE" = failed ]; then echo "::warning::AUR distribution failed"; fi
+          echo "AUR: $STATE" >> "$GITHUB_STEP_SUMMARY"
+
+  sync-review-action:
+    name: Review Action
+    needs: github-release
+    if: >-
+      !cancelled() &&
+      github.repository == 'FerroxLabs/fuigo' &&
+      needs.github-release.result == 'success' &&
+      github.ref_type == 'tag' && !contains(github.ref_name, '-') &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    continue-on-error: true
+    permissions:
+      contents: read
+    concurrency:
+      group: gtm-review
+      cancel-in-progress: false
+    environment: gtm-review
+    env:
+      REF_NAME: ${{ github.ref_name }}
+      SUMS_DIGEST: ${{ needs.github-release.outputs.sums_digest }}
+      ENABLED: ${{ secrets.REVIEW_ACTION_SSH_KEY != '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: env.ENABLED == 'true'
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Read verified release and render
+        id: render
+        if: env.ENABLED == 'true'
+        env:
+          GTM_API_TOKEN: ${{ github.token }}
+        run: node scripts/release/gtm.js prepare review
+
+      - name: Sync destination
+        id: sync
+        if: env.ENABLED == 'true'
+        env:
+          GTM_SOURCE_SHA: ${{ steps.render.outputs.source_sha }}
+          GTM_SSH_KEY: ${{ secrets.REVIEW_ACTION_SSH_KEY }}
+        run: node scripts/release/gtm.js push review
+
+      - name: Report Review Action
+        if: always()
+        env:
+          STATE: ${{ env.ENABLED != 'true' && 'disabled' || steps.sync.outputs.state || 'failed' }}
+        run: |
+          if [ "$STATE" = failed ]; then echo "::warning::Review Action distribution failed"; fi
+          echo "Review Action: $STATE" >> "$GITHUB_STEP_SUMMARY"
+
+  render-winget:
+    name: WinGet manifests
+    needs: github-release
+    if: >-
+      !cancelled() &&
+      github.repository == 'FerroxLabs/fuigo' &&
+      needs.github-release.result == 'success' &&
+      github.ref_type == 'tag' && !contains(github.ref_name, '-') &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    continue-on-error: true
+    permissions:
+      contents: read
+    concurrency:
+      group: gtm-winget
+      cancel-in-progress: false
+    env:
+      REF_NAME: ${{ github.ref_name }}
+      SUMS_DIGEST: ${{ needs.github-release.outputs.sums_digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Read verified release and render
+        env:
+          GTM_API_TOKEN: ${{ github.token }}
+        run: node scripts/release/gtm.js prepare winget
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: artifact
+        with:
+          name: winget-manifests
+          path: ${{ runner.temp }}/gtm-output/
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Report WinGet
+        if: always()
+        env:
+          ARTIFACT_URL: ${{ steps.artifact.outputs.artifact-url }}
+        run: |
+          if [ -n "$ARTIFACT_URL" ]; then
+            echo "WinGet: [manifests ready for the operator]($ARTIFACT_URL)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::WinGet manifest rendering failed"
+            echo "WinGet: failed" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  remote-page:
+    name: Fuigo Remote page
+    needs: github-release
+    if: >-
+      !cancelled() && needs['github-release'].result == 'success' &&
+      vars.FUIGO_REMOTE_PAGE_ORIGIN != '' && vars.FUIGO_REMOTE_PAGES_PROJECT != '' && vars.FUIGO_REMOTE_PAGES_ACCOUNT != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: remote-pages
+    permissions:
+      contents: write
+    steps:
+      - name: Check page deploy credential
+        id: credential
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.FUIGO_REMOTE_PAGES_TOKEN }}
+        run: |
+          if [ -n "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: steps.credential.outputs.enabled == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: steps.credential.outputs.enabled == 'true'
+        with:
+          node-version: "22.21.1"
+      - name: Build Remote release asset
+        if: steps.credential.outputs.enabled == 'true'
+        env:
+          FUIGO_REMOTE_PAGE_ORIGIN: ${{ vars.FUIGO_REMOTE_PAGE_ORIGIN }}
+          TAG: ${{ github.ref_name }}
+        run: node web/remote/build.mjs "$RUNNER_TEMP/remote" "${TAG#v}"
+      - name: Publish Remote release asset
+        if: steps.credential.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          cd "$RUNNER_TEMP/remote"
+          gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' > existing
+          for asset in *.tar.gz *.tar.gz.sha256; do
+            if grep -Fxq "$asset" existing; then
+              gh release download "$TAG" --repo "$REPO" --pattern "$asset" --output previous
+              cmp "$asset" previous
+              rm previous
+            else
+              gh release upload "$TAG" --repo "$REPO" "$asset"
+            fi
+          done
+      - name: Install pinned Pages CLI from its lockfile
+        if: steps.credential.outputs.enabled == 'true'
+        run: npm ci --prefix web/remote/deploy --ignore-scripts --no-audit --no-fund
+      - name: Deploy Remote page to Cloudflare Pages
+        if: steps.credential.outputs.enabled == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.FUIGO_REMOTE_PAGES_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.FUIGO_REMOTE_PAGES_ACCOUNT }}
+          PAGES_PROJECT: ${{ vars.FUIGO_REMOTE_PAGES_PROJECT }}
+          FUIGO_REMOTE_PAGE_ORIGIN: ${{ vars.FUIGO_REMOTE_PAGE_ORIGIN }}
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          site="$RUNNER_TEMP/remote/site"
+          web/remote/deploy/node_modules/.bin/wrangler pages deploy "$site" --project-name "$PAGES_PROJECT" --branch main
+          policy=$(sed -n 's/^  Content-Security-Policy: //p' "$site/_headers")
+          [ -n "$policy" ]
+          (cd "$site" && find . -type f ! -name _headers | sed 's|^\./||' | sort) > files
+          live() {
+            for path in / /app.js /sw.js; do
+              code=$(curl --fail --silent --show-error --head --proto '=https' \
+                --output headers --write-out '%{http_code}' "${FUIGO_REMOTE_PAGE_ORIGIN}$path") || return 1
+              [ "$code" = 200 ] || return 1
+              tr -d '\r' < headers > plain
+              [ "$(grep -i '^content-security-policy: ' plain | sed 's/^[^:]*: //')" = "$policy" ] || return 1
+              grep -iq '^x-frame-options: DENY$' plain || return 1
+              grep -iq '^referrer-policy: no-referrer$' plain || return 1
+              # A repeated cache-control header is fine only if every value is the one we set.
+              cache=$(grep -i '^cache-control: ' plain | sed 's/^[^:]*: //')
+              [ -n "$cache" ] && ! printf '%s\n' "$cache" | grep -qvx 'no-cache' || return 1
+            done
+            while IFS= read -r file; do
+              url="$FUIGO_REMOTE_PAGE_ORIGIN/$file"
+              [ "$file" = index.html ] && url="$FUIGO_REMOTE_PAGE_ORIGIN/"
+              curl --fail --silent --show-error --proto '=https' "$url" --output served || return 1
+              cmp served "$site/$file" || return 1
+            done < files
+          }
+          # A new deployment can take a moment to reach every edge: try up to six times over about a minute.
+          for attempt in 1 2 3 4 5 6; do
+            if live; then exit 0; fi
+            sleep 12
+          done
+          echo "::error::the served page does not match the built bundle"
+          exit 1
 
 # RUNNER AVAILABILITY, probed 2026-09-01 against this repo
 #

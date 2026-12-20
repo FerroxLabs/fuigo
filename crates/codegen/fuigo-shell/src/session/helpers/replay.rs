@@ -2129,4 +2129,37 @@ mod tests {
                 .collect::<Vec<_>>()
         );
     }
+
+    /// L-276: a prompt written as one chunk per block (text, image, text) replays as ONE user item whose text keeps the block order.
+    #[test]
+    fn replay_mixed_text_image_blocks_keep_original_order() {
+        let dir = TempDir::new().unwrap();
+        let image = SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
+            acp::SessionId::new("test"),
+            acp::SessionUpdate::UserMessageChunk(
+                acp::ContentChunk::new(acp::ContentBlock::Image(acp::ImageContent::new(
+                    "AAAA",
+                    "image/png",
+                )))
+                .meta(serde_json::json!({ "promptIndex": 0 }).as_object().cloned()),
+            ),
+        )));
+        let result = replay_updates(
+            &[
+                make_user_update_pi("test", "first ", 0),
+                image,
+                make_user_update_pi("test", "second", 0),
+                make_agent_update("test", "ok"),
+                make_user_update_pi("test", "next prompt", 1),
+            ],
+            dir.path(),
+            usize::MAX,
+        );
+        let texts = texts_of(&result);
+        assert_eq!(texts[0], "first second", "got {texts:?}");
+        assert_eq!(
+            texts.iter().filter(|t| t.contains("next prompt")).count(),
+            1
+        );
+    }
 }

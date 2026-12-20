@@ -427,6 +427,7 @@ impl fuigo_tool_runtime::Tool for TaskTool {
             parent_prompt_id,
             foreground_wait,
             task_params,
+            background_default,
         ) = {
             let res = resources.lock().await;
 
@@ -459,6 +460,7 @@ impl fuigo_tool_runtime::Tool for TaskTool {
                 .map(|p| p.0.clone())
                 .filter(|prompt_id| !prompt_id.is_empty());
             let foreground_wait = res.get::<SubagentForegroundWait>().cloned();
+            let background_default = res.get::<TaskBackgroundDefault>().is_some_and(|d| d.0);
 
             (
                 depth,
@@ -469,8 +471,11 @@ impl fuigo_tool_runtime::Tool for TaskTool {
                 parent_prompt_id,
                 foreground_wait,
                 task_params,
+                background_default,
             )
         };
+        // An omitted `run_in_background` takes the surface default (decision A21).
+        let run_in_background = input.run_in_background.unwrap_or(background_default);
 
         if depth >= max_depth {
             return Err(fuigo_tool_runtime::ToolError::invalid_arguments(format!(
@@ -643,7 +648,7 @@ impl fuigo_tool_runtime::Tool for TaskTool {
             .clone()
             .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let child_cancellation = tokio_util::sync::CancellationToken::new();
-        let cancellation_forwarder = (!input.run_in_background)
+        let cancellation_forwarder = (!run_in_background)
             .then(|| {
                 tool_cancellation.map(|tool_cancellation| {
                     let child_cancellation = child_cancellation.clone();
@@ -660,31 +665,40 @@ impl fuigo_tool_runtime::Tool for TaskTool {
             prompt: input.prompt.clone(),
             description: input.description.clone(),
             subagent_type: input.subagent_type.clone(),
-            parent_session_id,
+            parent_session_id: parent_session_id.clone(),
             parent_prompt_id,
             resume_from,
             cwd,
             runtime_overrides: SubagentRuntimeOverrides {
+                child_guard: None,
                 model,
                 model_override_provenance: ModelOverrideProvenance::Tool,
+                failover_from: None,
                 reasoning_effort: None,
                 persona: None,
                 // JSON cannot set this field. Compat-harness adapters still
                 // populate it in-process; model-facing spawns stay `None`.
-                capability_mode: input.capability_mode,
+                capability_mode: fuigo_tool_types::intersect_capability_modes(
+                    input.capability_mode,
+                    task_params.capability_mode,
+                ),
                 isolation: input.isolation,
                 // Model-issued `task` spawns never override the harness; the
                 // parent agent decides the flavor (the `/goal` harness override
                 // is set only by the harness-internal role spawners).
                 harness_agent_type: None,
                 completion_output_cap: None,
-                spawn_depth: None,
+                // The coordinator reparents a nested spawn to the root, so the child's depth and its spawner travel
+                // with the request (R-3).
+                spawn_depth: Some(depth + 1),
+                spawned_by: Some(parent_session_id),
                 output_token_budget: None,
                 output_schema: None,
                 loop_task_id: None,
+                run: Some(RunRef::new(RunKind::Subagent, &id)),
                 origin_prompt_id: types::current_origin_prompt_id(),
             },
-            run_in_background: input.run_in_background,
+            run_in_background,
             // Model-spawned subagents must still appear in the idle reminder.
             surface_completion: true,
             await_to_completion: false,
@@ -697,7 +711,7 @@ impl fuigo_tool_runtime::Tool for TaskTool {
         // 4. Background mode: await registration (pending/queued), not the
         // child session. `spawn()` stays the terminal result; late failures
         // are logged from a detached waiter.
-        if input.run_in_background {
+        if run_in_background {
             drop(foreground_wait);
             let (registered_tx, mut registered_rx) = tokio::sync::oneshot::channel();
             let spawn_backend = backend.clone();
@@ -765,7 +779,10 @@ impl fuigo_tool_runtime::Tool for TaskTool {
         }
 
         // 5. Blocking mode (default): spawn via backend and await result
+        // Dropping a foreground dispatch cancels the child, including during interjection restore.
+        let guard = request.cancel_token.clone().drop_guard();
         let result = backend.backend().spawn(request, None).await;
+        guard.disarm();
         if let Some(forwarder) = cancellation_forwarder {
             forwarder.abort();
         }
@@ -906,6 +923,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn context_fork_skill_spawns_through_task_backend() {
+        use crate::implementations::opencode::skill::{SkillTaskDispatch, SkillTool};
+        use crate::implementations::skills::{discovery::parse_skill_files, types::SkillScope};
+        use crate::types::resources::AvailableSkills;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SKILL.md");
+        std::fs::write(&path, "---\nname: review\ncontext: fork\nagent: explore\nbackground: true\n---\nCheck ${ARGUMENTS[1]}").unwrap();
+        let (backend, mut rx) = make_backend();
+        let mut resources = Resources::new();
+        resources.insert(backend);
+        resources.insert(AvailableSkills(parse_skill_files(vec![(
+            path,
+            SkillScope::Local,
+        )])));
+        let (dispatch, mut requests) = mpsc::unbounded_channel();
+        resources.insert::<SkillTaskDispatch>(dispatch);
+        let resources = resources.into_shared();
+        let task_context = test_ctx(resources.clone());
+        let dispatch = async {
+            let (task, reply) = requests.recv().await.unwrap();
+            assert_eq!(task.subagent_type, "explore");
+            let result = fuigo_tool_runtime::Tool::run(&TaskTool, task_context, task)
+                .await
+                .unwrap();
+            reply.send(Ok(result.to_prompt_format())).unwrap();
+        };
+        let record = tokio::spawn(async move {
+            let mut spawn = unwrap_spawn(rx.recv().await.unwrap());
+            spawn.notify_registered();
+            spawn.request
+        });
+        let call = fuigo_tool_runtime::Tool::run(
+            &SkillTool,
+            test_ctx(resources),
+            serde_json::from_value(serde_json::json!({"name":"review", "args":"one two"})).unwrap(),
+        );
+        let (result, ()) = tokio::join!(call, dispatch);
+        let result = result.unwrap();
+        assert!(result.success);
+        assert!(
+            result.skill_message.is_none(),
+            "fork body returned to parent"
+        );
+        let request = record.await.unwrap();
+        assert_eq!(request.prompt, "Check two");
+        assert_eq!(request.subagent_type, "explore");
+        assert!(request.run_in_background);
+        assert!(result.tool_result.contains(&request.id));
+        assert!(!result.tool_result.contains("Check two"));
+    }
+
+    #[tokio::test]
     async fn depth_limit_exceeded() {
         let (backend, _rx) = make_backend();
         let mut resources = Resources::new();
@@ -923,7 +993,7 @@ mod tests {
                 prompt: "do something".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: None,
                 resume_from: None,
@@ -963,7 +1033,7 @@ mod tests {
                 prompt: "should be allowed at max_depth=2".into(),
                 subagent_type: "explore".into(),
                 subagent_type_specified: false,
-                run_in_background: true,
+                run_in_background: Some(true),
                 capability_mode: None,
                 isolation: None,
                 resume_from: None,
@@ -979,6 +1049,38 @@ mod tests {
             "expected Ok at depth 1 with max 2: {result:?}"
         );
         let _ = tokio::time::timeout(std::time::Duration::from_millis(500), drain).await;
+    }
+
+    /// F1/E (R-3): the coordinator reparents a nested spawn to the root and would derive its depth from the root, so the
+    /// spawn carries its real depth and the session that issued it.
+    #[tokio::test]
+    async fn nested_spawn_carries_its_depth_and_spawner() {
+        let (backend, mut rx) = make_backend();
+        let mut resources = Resources::new();
+        resources.insert(backend);
+        resources.insert(SubagentDepthCounter(1));
+        resources.insert(MaxSubagentDepth(2));
+        resources.insert(SessionIdResource("child-session".to_string()));
+        resources.insert(CurrentPromptIdResource("prompt-nested".to_string()));
+        let drain = tokio::spawn(async move {
+            let mut req = unwrap_spawn(rx.recv().await.unwrap());
+            req.notify_registered();
+            let o = &req.request.runtime_overrides;
+            assert_eq!(o.run, Some(RunRef::new(RunKind::Subagent, &req.id)));
+            (o.spawn_depth, o.spawned_by.clone())
+        });
+        let _ = fuigo_tool_runtime::Tool::run(
+            &TaskTool,
+            test_ctx(resources.into_shared()),
+            task_input("explore", true),
+        )
+        .await;
+        let (depth, spawner) = tokio::time::timeout(std::time::Duration::from_secs(5), drain)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(depth, Some(2), "nested spawn lost its depth");
+        assert_eq!(spawner.as_deref(), Some("child-session"));
     }
 
     #[tokio::test]
@@ -1011,7 +1113,7 @@ mod tests {
                 prompt: "carry the call id".into(),
                 subagent_type: "explore".into(),
                 subagent_type_specified: true,
-                run_in_background: true,
+                run_in_background: Some(true),
                 capability_mode: None,
                 isolation: None,
                 resume_from: None,
@@ -1051,7 +1153,7 @@ mod tests {
                 prompt: "should be rejected".into(),
                 subagent_type: "explore".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: None,
                 resume_from: None,
@@ -1083,7 +1185,7 @@ mod tests {
                 prompt: "do something".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: None,
                 resume_from: None,
@@ -1142,7 +1244,7 @@ mod tests {
                 prompt: "Search for authentication middleware files".into(),
                 subagent_type: "explore".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: None,
                 resume_from: None,
@@ -1199,7 +1301,7 @@ mod tests {
                 prompt: "do something".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: None,
                 resume_from: None,
@@ -1243,7 +1345,7 @@ mod tests {
                 prompt: "do something".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: None,
                 resume_from: None,
@@ -1340,9 +1442,59 @@ mod tests {
         let input: TaskToolInput =
             serde_json::from_str(r#"{"description": "test", "prompt": "do it"}"#).unwrap();
         assert_eq!(input.subagent_type, "general-purpose");
+        assert_eq!(
+            input.run_in_background, None,
+            "an omitted run_in_background stays unset so the surface default applies"
+        );
+    }
+
+    /// Runs one spawn with `run_in_background` omitted and returns the request's resolved mode.
+    async fn omitted_background_resolves_to(default: Option<bool>) -> bool {
+        let (backend, mut rx) = make_backend();
+        let mut resources = Resources::new();
+        resources.insert(backend);
+        resources.insert(SubagentDepthCounter(0));
+        resources.insert(SessionIdResource("parent-session".to_string()));
+        if let Some(default) = default {
+            resources.insert(TaskBackgroundDefault(default));
+        }
+        let drain = tokio::spawn(async move {
+            let mut req = unwrap_spawn(rx.recv().await.unwrap());
+            let background = req.request.run_in_background;
+            req.notify_registered();
+            let _ = req.respond_with(|request| SubagentResult {
+                success: true,
+                subagent_id: request.id.clone(),
+                child_session_id: request.id.clone(),
+                ..Default::default()
+            });
+            background
+        });
+        let mut input = task_input("explore", false);
+        input.run_in_background = None;
+        let _ = fuigo_tool_runtime::Tool::run(&TaskTool, test_ctx(resources.into_shared()), input)
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), drain)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// F1/E (A21): the pinned default follows the surface: a TUI host injects `true`; headless, ACP stdio and child
+    /// sessions inject nothing (or `false`) and stay foreground. An explicit value always wins.
+    #[tokio::test]
+    async fn omitted_background_follows_the_surface_default() {
         assert!(
-            !input.run_in_background,
-            "run_in_background should default to false (synchronous spawn returns the child's report)"
+            omitted_background_resolves_to(Some(true)).await,
+            "TUI default"
+        );
+        assert!(
+            !omitted_background_resolves_to(Some(false)).await,
+            "explicit false default"
+        );
+        assert!(
+            !omitted_background_resolves_to(None).await,
+            "no surface default"
         );
     }
 
@@ -1352,7 +1504,7 @@ mod tests {
             prompt: "do it".into(),
             subagent_type: subagent_type.into(),
             subagent_type_specified: false,
-            run_in_background: background,
+            run_in_background: Some(background),
             capability_mode: None,
             isolation: None,
             resume_from: None,
@@ -1983,7 +2135,7 @@ mod tests {
             prompt: "search for bugs".into(),
             subagent_type: "explore".into(),
             subagent_type_specified: false,
-            run_in_background: true,
+            run_in_background: Some(true),
             capability_mode: Some(SubagentCapabilityMode::ReadOnly),
             isolation: Some(SubagentIsolationMode::Worktree),
             resume_from: None,
@@ -2252,7 +2404,7 @@ mod tests {
             prompt: "p".into(),
             subagent_type: "general-purpose".into(),
             subagent_type_specified: false,
-            run_in_background: false,
+            run_in_background: Some(false),
             capability_mode: None,
             isolation: None,
             resume_from: None,
@@ -2302,7 +2454,7 @@ mod tests {
                 prompt: "p".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: None,
                 resume_from: None,
@@ -2339,7 +2491,7 @@ mod tests {
             prompt: "p".into(),
             subagent_type: "general-purpose".into(),
             subagent_type_specified: false,
-            run_in_background: false,
+            run_in_background: Some(false),
             capability_mode: None,
             isolation: None,
             resume_from: None,
@@ -2386,7 +2538,7 @@ mod tests {
                 prompt: "continue".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: None,
                 resume_from: Some("prev-id".into()),
@@ -2453,7 +2605,7 @@ mod tests {
                     prompt: "work".into(),
                     subagent_type: "general-purpose".into(),
                     subagent_type_specified: false,
-                    run_in_background: false,
+                    run_in_background: Some(false),
                     capability_mode: None,
                     isolation: None,
                     resume_from: Some(sentinel.into()),
@@ -2500,7 +2652,7 @@ mod tests {
             prompt: "p".into(),
             subagent_type: "general-purpose".into(),
             subagent_type_specified: false,
-            run_in_background: false,
+            run_in_background: Some(false),
             capability_mode: None,
             isolation: None,
             resume_from: None,
@@ -2529,7 +2681,7 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: Some(SubagentIsolationMode::Worktree),
                 resume_from: None,
@@ -2584,7 +2736,7 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: Some(SubagentIsolationMode::Worktree),
                 resume_from: None,
@@ -2635,7 +2787,7 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: Some(SubagentIsolationMode::Worktree),
                 resume_from: None,
@@ -2686,7 +2838,7 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: Some(SubagentIsolationMode::Worktree),
                 resume_from: None,
@@ -2740,7 +2892,7 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: Some(SubagentIsolationMode::Worktree),
                 resume_from: None,
@@ -2775,7 +2927,7 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: None,
                 resume_from: None,
@@ -2831,7 +2983,7 @@ mod tests {
                     prompt: "work".into(),
                     subagent_type: "general-purpose".into(),
                     subagent_type_specified: false,
-                    run_in_background: false,
+                    run_in_background: Some(false),
                     capability_mode: None,
                     isolation: None,
                     resume_from: None,
@@ -2885,7 +3037,7 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: None,
                 resume_from: None,
@@ -2943,7 +3095,7 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: None,
                 resume_from: None,
@@ -2996,7 +3148,7 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: Some(SubagentIsolationMode::None),
                 resume_from: None,
@@ -3045,7 +3197,7 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: None,
                 resume_from: Some("prev-id".into()),
@@ -3357,6 +3509,7 @@ mod tests {
     fn inherited_params() -> model_policy::TaskParams {
         model_policy::TaskParams {
             model_selection: model_policy::TaskModelSelection::Inherited,
+            ..Default::default()
         }
     }
 

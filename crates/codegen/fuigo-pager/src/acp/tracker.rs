@@ -340,6 +340,10 @@ pub struct PendingCompaction {
 /// Does nothing else: no UI, no networking, just data transformation.
 #[derive(Debug, Default)]
 pub struct AcpUpdateTracker {
+    /// The last prompts whose assistant text has reached this session, live, flushed from a buffer or dropped.
+    /// Speech starts a turn only at the chunk that adds it (R-412). A few are kept so a dropped stale chunk cannot
+    /// make the running turn's next chunk look first.
+    assistant_text_prompts: std::collections::VecDeque<String>,
     /// Entry currently receiving AgentMessageChunk deltas.
     /// None between turns or before first message chunk.
     current_agent_msg: Option<EntryId>,
@@ -404,6 +408,10 @@ pub struct AcpUpdateTracker {
     /// Session project cwd for display-only redundant-`cd` stripping.
     /// Set from [`AgentSession::cwd`]; not used for execution.
     session_cwd: Option<PathBuf>,
+    /// The session's MCP preview folder (`<session>/images`), only while this pager draws thumbnails (R-449).
+    mcp_preview_dir: Option<PathBuf>,
+    /// The session [`Self::mcp_preview_dir`] was computed for.
+    mcp_preview_session: Option<acp::SessionId>,
     /// Compaction-related activity override.
     /// Set by `set_compaction_activity()` from ExtNotification events, cleared by `finish_turn()`.
     compaction_activity: Option<TurnActivity>,
@@ -521,6 +529,25 @@ impl AcpUpdateTracker {
     pub fn new() -> Self {
         Self::default()
     }
+    pub(crate) fn assistant_text_started(&self, prompt: &str) -> bool {
+        self.assistant_text_prompts
+            .iter()
+            .any(|seen| seen == prompt)
+    }
+    /// `running` is the session's running turn: the oldest other prompt makes room, never it (R-423).
+    pub(crate) fn note_assistant_text(&mut self, prompt: &str, running: Option<&str>) {
+        if !self.assistant_text_started(prompt) {
+            if self.assistant_text_prompts.len() == 4
+                && let Some(oldest) = self
+                    .assistant_text_prompts
+                    .iter()
+                    .position(|seen| Some(seen.as_str()) != running)
+            {
+                self.assistant_text_prompts.remove(oldest);
+            }
+            self.assistant_text_prompts.push_back(prompt.to_owned());
+        }
+    }
     /// Put a hook batch on the row of the tool call it belongs to, or hold it until that row exists (see `orphan_tool_hooks`).
     /// Returns whether a row changed.
     pub fn attach_tool_hooks(
@@ -568,6 +595,30 @@ impl AcpUpdateTracker {
         if self.session_cwd.as_deref() != Some(cwd) {
             self.session_cwd = Some(cwd.to_path_buf());
         }
+    }
+    /// Record the session whose MCP previews this pager may show (R-449). Only on a terminal that draws thumbnails;
+    /// recomputed when the session changes.
+    pub fn set_mcp_preview_session(&mut self, id: &acp::SessionId, cwd: &Path) {
+        if self.mcp_preview_session.as_ref() == Some(id) {
+            return;
+        }
+        self.mcp_preview_session = Some(id.clone());
+        self.mcp_preview_dir = crate::terminal::image::scrollback_inline_overlay_active().then(|| {
+            let info = fuigo_shell::session::info::Info {
+                id: id.clone(),
+                cwd: cwd.to_string_lossy().into_owned(),
+            };
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "read-only: the pager only reads the MCP preview images the agent saved in this session's images/ folder"
+            )]
+            let dir = fuigo_shell::session::persistence::session_dir(&info);
+            dir.join("images")
+        });
+    }
+    #[cfg(test)]
+    pub(crate) fn mcp_preview_dir(&self) -> Option<&Path> {
+        self.mcp_preview_dir.as_deref()
     }
     /// Current activity within the turn, derived from in-flight state.
     ///
@@ -687,6 +738,10 @@ impl AcpUpdateTracker {
     /// Cleared automatically by `finish_turn()`.
     pub fn set_compaction_activity(&mut self, activity: Option<TurnActivity>) {
         self.compaction_activity = activity;
+    }
+    /// A compaction was announced (`AutoCompactStarted`) and has not ended.
+    pub fn compaction_announced(&self) -> bool {
+        self.compaction_activity.is_some()
     }
     pub fn defer_compaction(
         &mut self,
@@ -1339,7 +1394,11 @@ impl AcpUpdateTracker {
         let tc_id = tc.tool_call_id.0.to_string();
         if let Some(orphan) = self.orphan_updates.remove(&tc_id) {
             let merged = merge_tool_call_update(tc, orphan);
-            let block = tool_call_to_block(&merged, self.session_cwd.as_deref());
+            let block = tool_call_to_block_with(
+                &merged,
+                self.session_cwd.as_deref(),
+                self.mcp_preview_dir.as_deref(),
+            );
             self.finish_completed_tool(&tc_id, block, scrollback, is_replay);
             return true;
         }
@@ -1348,10 +1407,18 @@ impl AcpUpdateTracker {
             acp::ToolCallStatus::Completed | acp::ToolCallStatus::Failed
         );
         if is_completed {
-            let block = tool_call_to_block(&tc, self.session_cwd.as_deref());
+            let block = tool_call_to_block_with(
+                &tc,
+                self.session_cwd.as_deref(),
+                self.mcp_preview_dir.as_deref(),
+            );
             self.finish_completed_tool(&tc_id, block, scrollback, is_replay);
         } else {
-            let block = tool_call_to_block(&tc, self.session_cwd.as_deref());
+            let block = tool_call_to_block_with(
+                &tc,
+                self.session_cwd.as_deref(),
+                self.mcp_preview_dir.as_deref(),
+            );
             let id = scrollback.push_block(block);
             scrollback.set_last_running(true);
             note_tool_entry_in(
@@ -1428,7 +1495,11 @@ impl AcpUpdateTracker {
                         && !is_bg_plumbing_tool(&base)
                     {
                         base.update(tcu.fields);
-                        let block = tool_call_to_block(&base, self.session_cwd.as_deref());
+                        let block = tool_call_to_block_with(
+                            &base,
+                            self.session_cwd.as_deref(),
+                            self.mcp_preview_dir.as_deref(),
+                        );
                         self.finish_completed_tool(&tc_id_str, block, scrollback, is_replay);
                         return true;
                     }
@@ -1488,8 +1559,11 @@ impl AcpUpdateTracker {
                         Some((tc_id.clone(), desc, false))
                     } else {
                         if let Some(entry_id) = pending.entry_id {
-                            let mut block =
-                                tool_call_to_block(&pending.base, self.session_cwd.as_deref());
+                            let mut block = tool_call_to_block_with(
+                                &pending.base,
+                                self.session_cwd.as_deref(),
+                                self.mcp_preview_dir.as_deref(),
+                            );
                             let mut kind_changed = false;
                             if let Some(entry) = scrollback.get_by_id_mut(entry_id) {
                                 if let RenderBlock::ToolCall(new_tc) = &mut block
@@ -1509,11 +1583,19 @@ impl AcpUpdateTracker {
                     }
                 } else {
                     let entry_id = if let Some(entry_id) = pending.entry_id {
-                        let block = tool_call_to_block(&pending.base, self.session_cwd.as_deref());
+                        let block = tool_call_to_block_with(
+                            &pending.base,
+                            self.session_cwd.as_deref(),
+                            self.mcp_preview_dir.as_deref(),
+                        );
                         scrollback.replace_tool_block(entry_id, block, pending.started_at);
                         entry_id
                     } else {
-                        let block = tool_call_to_block(&pending.base, self.session_cwd.as_deref());
+                        let block = tool_call_to_block_with(
+                            &pending.base,
+                            self.session_cwd.as_deref(),
+                            self.mcp_preview_dir.as_deref(),
+                        );
                         let id = scrollback.push_block(block);
                         scrollback.set_last_running(true);
                         pending.entry_id = Some(id);
@@ -1555,7 +1637,11 @@ impl AcpUpdateTracker {
         }
         if let Some(pending) = self.pending_tools.remove(&tc_id) {
             let merged = merge_tool_call_update(pending.base, tcu);
-            let block = tool_call_to_block(&merged, self.session_cwd.as_deref());
+            let block = tool_call_to_block_with(
+                &merged,
+                self.session_cwd.as_deref(),
+                self.mcp_preview_dir.as_deref(),
+            );
             if let Some(entry_id) = pending.entry_id {
                 if scrollback.replace_tool_block(entry_id, block, pending.started_at)
                     && let Some(entry) = scrollback.get_by_id(entry_id)
@@ -1675,13 +1761,28 @@ impl AcpUpdateTracker {
             }
             return true;
         }
-        // Packet 12: a delivered peer message is ONE preview row (flag on only), never a user prompt row.
-        if meta
+        // A machine badge needs the shell's synthetic record metadata, even if a prompt can choose its own ID.
+        let peer_turn = meta
             .prompt_id
             .as_deref()
-            .is_some_and(|p| p.starts_with("peer-message-"))
-            && let Some(row) = crate::peer_ui::preview_row_for_wrapped(&text)
-        {
+            .is_some_and(|id| id.starts_with("peer-message-"));
+        let machine_record = chunk.meta.as_ref().is_some_and(|meta| {
+            meta.get("automaticTurn")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+                && (peer_turn
+                    || meta
+                        .get(user_message_chunk_meta::INTERJECTION)
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true))
+        });
+        if let Some(row) = if machine_record {
+            crate::peer_ui::preview_row_for_peer_record(&text)
+        } else if peer_turn {
+            crate::peer_ui::preview_row_for_wrapped(&text)
+        } else {
+            None
+        } {
             let entry_id = scrollback.push_block(RenderBlock::system_single_line(row));
             if let Some(ms) = meta.turn_start_ms.or(meta.agent_timestamp_ms)
                 && let Some(entry) = scrollback.get_by_id_mut(entry_id)
@@ -1972,7 +2073,17 @@ fn execute_signal_message(signal: &str, command: &str) -> String {
 ///
 /// Parses `tool_call.kind` to create the appropriate block type, extracting fields from `raw_input` JSON when available.
 /// `session_cwd` sets execute `header_display` when a leading `cd <cwd>` is redundant.
+#[cfg(test)]
 fn tool_call_to_block(tc: &acp::ToolCall, session_cwd: Option<&Path>) -> RenderBlock {
+    tool_call_to_block_with(tc, session_cwd, None)
+}
+/// [`tool_call_to_block`] with the session's MCP preview folder (`<session>/images`), set only while this pager
+/// draws thumbnails: an MCP image call shows `images/<call id>.mcp.png` when the agent saved it.
+fn tool_call_to_block_with(
+    tc: &acp::ToolCall,
+    session_cwd: Option<&Path>,
+    mcp_previews: Option<&Path>,
+) -> RenderBlock {
     let success = !matches!(tc.status, acp::ToolCallStatus::Failed);
     match tc.kind {
         acp::ToolKind::Execute => {
@@ -2324,6 +2435,9 @@ fn tool_call_to_block(tc: &acp::ToolCall, session_cwd: Option<&Path>) -> RenderB
             } else if let Some(extracted) = extract_use_tool_output(&tc.raw_output) {
                 block.output = Some(extracted);
             }
+            let (preview, more) = mcp_preview_image(tc, mcp_previews);
+            block.image_ref = preview.and_then(crate::prompt_images::ScrollbackImageRef::from_path);
+            block.more_images = if block.image_ref.is_some() { more } else { 0 };
             if !success {
                 block.error = Some(
                     block
@@ -2424,6 +2538,17 @@ fn tool_call_to_block(tc: &acp::ToolCall, session_cwd: Option<&Path>) -> RenderB
                 (name.into_owned(), ToolCallBlock::Other)
             };
             let mut block = OtherToolCallBlock::new(label, summary);
+            // A direct MCP call (`server__tool`) keeps its own text row and adds its saved screenshot as a thumbnail,
+            // as use_tool does. Only with the inline overlay: a terminal without graphics keeps today's row
+            if crate::terminal::image::scrollback_inline_overlay_active()
+                && let (Some(path), more) = mcp_preview_image(tc, mcp_previews)
+            {
+                block.mcp_preview = crate::prompt_images::ScrollbackImageRef::from_path(path);
+                if block.mcp_preview.is_some() && more > 0 {
+                    let noun = if more == 1 { "image" } else { "images" };
+                    block.summary = format!("+{more} more {noun}");
+                }
+            }
             let ct = content_text(tc);
             if !success {
                 block.error = Some(if ct.is_empty() {
@@ -2434,6 +2559,13 @@ fn tool_call_to_block(tc: &acp::ToolCall, session_cwd: Option<&Path>) -> RenderB
             }
             if !ct.is_empty() {
                 block.set_output_text(ct);
+            } else if block.mcp_preview.is_some()
+                && let Some(text) = mcp_output_text(tc)
+            {
+                // The image data URIs ride in the raw text; the row shows the text around them.
+                let text =
+                    fuigo_tools::util::base64_images::extract_base64_images(text.to_owned()).text;
+                block.set_output_text(text);
             }
             RenderBlock::ToolCall(ctor(block))
         }
@@ -3028,6 +3160,44 @@ fn extract_use_tool_output(raw: &Option<serde_json::Value>) -> Option<String> {
         return Some(maybe_pretty_json(&text));
     }
     val.as_str().map(maybe_pretty_json)
+}
+/// Where an MCP result's first image is saved (`<session>/images/<call id>.mcp.png`, the name the tool layer gives
+/// it), and how many more images the result carried: extracted placeholders (use_tool) or data URIs still in the
+/// text (direct call). No path rides on the update: the caller validates the file the way a generated image's is
+/// checked, so a session saved by a client that does not draw thumbnails just stays text. `(None, 0)` without
+/// `previews` or without images.
+fn mcp_preview_image(
+    tc: &acp::ToolCall,
+    previews: Option<&Path>,
+) -> (Option<std::path::PathBuf>, usize) {
+    let (Some(dir), Some(text)) = (previews, mcp_output_text(tc)) else {
+        return (None, 0);
+    };
+    // Only images the extractor takes: a data URI under its size floor, over its size cap or past its image cap is
+    // never saved or sent, so it is not counted either.
+    let extracted = if text.contains("data:image/") {
+        fuigo_tools::util::base64_images::try_extract_base64_images(text)
+            .map_or(0, |r| r.images.len())
+    } else {
+        0
+    };
+    let total = text
+        .matches(fuigo_tools::util::base64_images::IMAGE_CONTENT_PLACEHOLDER)
+        .count()
+        + extracted;
+    if total == 0 {
+        return (None, 0);
+    }
+    let name = fuigo_tools::util::mcp_truncate::mcp_preview_file_name(&tc.tool_call_id.0);
+    (Some(dir.join(name)), total - 1)
+}
+/// The text of an MCP tool result (`MCPOutput`'s `OkayOutput` or `Error`) from `raw_output`.
+fn mcp_output_text(tc: &acp::ToolCall) -> Option<&str> {
+    tc.raw_output
+        .as_ref()?
+        .get("output")
+        .and_then(|o| o.get("OkayOutput").or_else(|| o.get("Error")))
+        .and_then(|t| t.as_str())
 }
 /// If the string is valid JSON, pretty-print it. Otherwise return as-is.
 fn maybe_pretty_json(s: &str) -> String {

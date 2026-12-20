@@ -14,6 +14,7 @@
 use crate::agent::config::{resolve_credentials, sampling_config_for_model};
 use crate::agent::models::resolve_catalog_key;
 use crate::extensions::notification::{SessionNotification, SessionUpdate};
+use crate::session::persistence::{Activation, WorkflowChild, check_activation};
 use crate::session::{
     self, SessionCommand, SessionHandle, commands::PromptTurnResult as SubagentPromptTurnResult,
     fs_watch::FsWatchCapabilities, info::Info as SessionInfo,
@@ -57,7 +58,7 @@ pub(crate) use child_runtime::{
     ShellChildRuntime, UNPROMOTED_SESSION_THREAD_EXIT_TIMEOUT, UnpromotedResourceFate,
     await_session_thread_exit,
 };
-pub(crate) use handle_request::run_shell_child;
+pub(crate) use handle_request::{HOOK_AGENT_TYPE, run_shell_child};
 pub(crate) use prompt_turn_receipt::PromptTurnReceipt;
 /// Clamp for a resolved sampling-limit override; `Semaphore::new` panics past `Semaphore::MAX_PERMITS`.
 /// See [`SubagentsConfig::resolve_sampling_limit`].
@@ -83,11 +84,10 @@ pub(crate) struct AutoCompactThresholdTiers {
     pub user_session: Option<u8>,
     /// Subset of `cfg.config_models` whose `auto_compact_threshold_percent` is set, keyed by the model entry's id (the table key in `[model.<id>]`).
     pub user_per_model: std::collections::HashMap<String, u8>,
-    /// `cfg.remote_settings.auto_compact_threshold_percent` (GB global).
-    pub remote_global: Option<u8>,
+    pub user_max_tokens: Option<u64>,
 }
 impl AutoCompactThresholdTiers {
-    /// Slice the parent's `Config` into the four tier inputs we'll resolve against later.
+    /// Slice the parent's `Config` into the user tier inputs we'll resolve against later.
     /// Only fields relevant to the auto-compact threshold are captured; the parent's `Config` is not held by reference.
     pub(crate) fn capture(cfg: &crate::agent::config::Config) -> Self {
         let user_per_model = cfg
@@ -98,10 +98,7 @@ impl AutoCompactThresholdTiers {
         Self {
             user_session: cfg.session.auto_compact_threshold_percent,
             user_per_model,
-            remote_global: cfg
-                .remote_settings
-                .as_ref()
-                .and_then(|r| r.auto_compact_threshold_percent),
+            user_max_tokens: cfg.session.auto_compact_max_tokens,
         }
     }
 }
@@ -150,7 +147,7 @@ pub(crate) struct SubagentSpawnContext {
     pub inference_idle_timeout_secs: u64,
     pub parent_compaction: crate::session::CompactionPins,
     /// Lazy because the subagent may be assigned a different model from the parent (via `[subagents.models]` or `AgentDefinition.model`).
-    /// Call [`Self::resolve_auto_compact_threshold_percent`] once the subagent's `effective_sampling_config.model` is known.
+    /// Call [`Self::resolve_auto_compact_threshold`] once the subagent's `effective_sampling_config.model` is known.
     pub auto_compact_threshold_tiers: AutoCompactThresholdTiers,
     /// Parent's hunk tracker handle: cheap Clone, backed by an mpsc channel to the parent's HunkTrackerActor.
     /// Subagent edits are attributed to the same hunk tracker so the parent sees all file changes.
@@ -288,6 +285,7 @@ pub(crate) struct SubagentSpawnContext {
     /// Servers added later via `UpdateMcpServers` (managed MCPs, plugin reload) will not appear here.
     /// Named references only resolve against the initial config.
     pub parent_mcp_configs: Vec<agent_client_protocol::McpServer>,
+    pub child_caps: crate::session::notifications::SessionClientCaps,
     /// Parent's managed MCP state handle (Arc-shared, no re-fetch).
     pub managed_mcp_state: crate::session::managed_mcp::ManagedMcpStateHandle,
     /// Snapshot of the parent session's MCP client pool at spawn time.
@@ -344,23 +342,32 @@ impl SubagentSpawnContext {
         self.auth.is_none() && resolved_api_key.is_some()
     }
     /// Resolve `auto_compact_threshold_percent` for the subagent's actual model id, picked by `resolve_subagent_sampling_config`, not the parent's.
-    /// Walks the same precedence as the main session's resolver: env > user [model.<id>] > user [session] > GB per-model > GB global > 85.
+    /// Walks the same precedence as the main session's resolver: env > user [model.<id>] > user [session] > GB per-model > GB global > 40 (window of 800K or more) or 85.
     ///
     /// The GB per-model tier is read from `available_models` (the same catalog used to pick the subagent's `SamplerConfig`).
     /// User TOML and GB global tiers are sourced from the parent's snapshot captured at spawn-context build time.
-    pub(crate) fn resolve_auto_compact_threshold_percent(&self, subagent_model_id: &str) -> u8 {
-        let gb_per_model =
-            crate::agent::config::find_model_by_id(&self.available_models, subagent_model_id)
-                .and_then(|e| e.info.auto_compact_threshold_percent);
-        crate::util::config::resolve_auto_compact_threshold_percent_from_tiers(
+    pub(crate) fn resolve_auto_compact_threshold(
+        &self,
+        subagent_model_id: &str,
+    ) -> crate::session::AutoCompactThreshold {
+        let requested = acp::ModelId::new(subagent_model_id);
+        let canonical =
+            resolve_catalog_key(&self.available_models, &requested).unwrap_or(requested);
+        let found = self.available_models.get(canonical.0.as_ref());
+        let gb_per_model = found.and_then(|e| e.info.auto_compact_threshold_percent);
+        let mut threshold = crate::util::config::resolve_auto_compact_threshold_from_tiers(
             self.auto_compact_threshold_tiers
                 .user_per_model
-                .get(subagent_model_id)
+                .get(canonical.0.as_ref())
                 .copied(),
             self.auto_compact_threshold_tiers.user_session,
             gb_per_model,
-            self.auto_compact_threshold_tiers.remote_global,
-        )
+            self.auto_compact_threshold_tiers.user_max_tokens,
+            self.remote_settings.as_ref(),
+            found.map_or(0, |e| e.info.context_window.get()),
+        );
+        threshold.catalog_key = Some(canonical);
+        threshold
     }
     /// Resolve the 429 wait-attempt budget against the subagent's own model id.
     pub(crate) fn resolve_subagent_rate_limit_max_attempts(&self, subagent_model_id: &str) -> u32 {
@@ -377,10 +384,12 @@ impl SubagentSpawnContext {
             crate::agent::mvp_agent::subagent_rate_limit_max_attempts_env(),
         )
     }
-    /// Bind a spawned subagent by the parent session's `--tools`/`--disallowed-tools`/`--permission-mode` restrictions.
+    /// Bind a spawned subagent by the parent session's `--tools`/`--disallowed-tools`/`--permission-mode` restrictions
+    /// and by `[toolset] disabled` (the parent session already told the user about names that remove nothing).
     fn apply_session_cli_overrides(&self, def: &mut fuigo_agent::config::AgentDefinition) {
         if let Some(ref cfg) = self.agent_config {
             cfg.cli_agent_overrides.apply_to_subagent_definition(def);
+            cfg.apply_disabled_tools(def);
         }
     }
     /// Not `Config::feature`: the parent's tiers resolve against the subagent's own remote settings snapshot.
@@ -771,14 +780,9 @@ async fn read_parent_sampling_config(
                 subscription: None,
                 subscription_resolver: None,
                 header_injector: ctx.sampling_config.header_injector.clone(),
-                dispatch_gate: Some(std::sync::Arc::new(
-                    crate::session::acp_session::ParkGate::new(
-                        ctx.parent_session_id.clone(),
-                        crate::session::acp_session::CallRole::Side,
-                        None,
-                    ),
-                )),
+                dispatch_gate: None,
                 mtls_cert_dir: cfg.mtls_cert_dir,
+                prompt_cache_ttl: cfg.prompt_cache_ttl,
                 rate_limit_retry_threshold: cfg.rate_limit_retry_threshold,
                 reasoning_summary: cfg.reasoning_summary,
             };
@@ -789,6 +793,18 @@ async fn read_parent_sampling_config(
             ) {
                 crate::auth::subscription::inference::configure(&mut inherited, &provider, false);
             }
+            let mut gate = crate::session::acp_session::ParkGate::new(
+                ctx.parent_session_id.clone(),
+                crate::session::acp_session::CallRole::Side,
+                None,
+            )
+            .for_subagent(true);
+            if crate::auth::is_launch_run() && inherited.subscription.is_none() {
+                let (auth, _) =
+                    crate::agent::config::resolve_model_auth_facts_and_provider(&inherited.model);
+                gate = gate.with_launch_token(Some(&ctx.auth_manager), auth.byok);
+            }
+            inherited.dispatch_gate = Some(Arc::new(gate));
             let model_id = ctx.model_id.clone();
             let global_model_id = ctx.models_manager.current_model_id();
             fuigo_telemetry::unified_log::debug(
@@ -925,6 +941,24 @@ fn resolve_model_override_to_config(
     } else {
         None
     };
+    if crate::auth::is_launch_run() && config.subscription.is_none() {
+        config.dispatch_gate = Some(Arc::new(
+            crate::session::acp_session::ParkGate::new(
+                ctx.parent_session_id.clone(),
+                crate::session::acp_session::CallRole::Side,
+                None,
+            )
+            .for_subagent(true)
+            .with_launch_token(
+                Some(&ctx.auth_manager),
+                if entry.has_own_credentials() {
+                    crate::agent::auth_method::ModelByok::Byok
+                } else {
+                    crate::agent::auth_method::ModelByok::NotByok
+                },
+            ),
+        ));
+    }
     fuigo_telemetry::unified_log::debug(
         "subagent resolve_model_override_to_config",
         None,
@@ -1096,7 +1130,7 @@ fn stamp_live_fork_session_metadata(
     child_session_info: &SessionInfo,
     child_writer: Option<&fuigo_session_writer::SessionWriter>,
     parent_session_id: &str,
-    parent_prompt_id: Option<String>,
+    request: &SubagentRequest,
     model_id: &str,
     inherited_prefix_len: Option<usize>,
     fork_context_source: &str,
@@ -1123,11 +1157,15 @@ fn stamp_live_fork_session_metadata(
         tracing::warn!("live fork: could not load or create child summary");
         return;
     };
+    summary.session_tool_policy = session::tool_policy::ToolPolicy::Pending;
     summary.session_kind = Some("subagent_fork".to_string());
     summary.source_workspace_dir = None;
     summary.fork_context_source = Some(fork_context_source.to_string());
     summary.parent_session_id = Some(parent_session_id.to_string());
-    summary.fork_parent_prompt_id = parent_prompt_id;
+    summary.fork_parent_prompt_id = request.parent_prompt_id.clone();
+    if summary.workflow_child.is_none() {
+        summary.workflow_child = WorkflowChild::from_request(request);
+    }
     summary.inherited_prefix_len = inherited_prefix_len;
     summary.forked_at = Some(chrono::Utc::now());
     if let Ok(bytes) = serde_json::to_vec_pretty(summary)
@@ -1153,6 +1191,7 @@ async fn bootstrap_initial_context(
     child_session_dir: &std::path::Path,
     child_writer: Option<&fuigo_session_writer::SessionWriter>,
     effective_model_id: &str,
+    strip_reasoning: bool,
     window: resume_window::ResumeWindowPolicy,
 ) -> BootstrapInitialContext {
     if request.fork_context && request.resume_from.is_some() {
@@ -1173,6 +1212,12 @@ async fn bootstrap_initial_context(
         );
         let copy_options = crate::session::storage::CopySessionOptions {
             parent_session_id: Some(source.child_session_id.clone()),
+            workflow: WorkflowChild::from_request(request).map(|child| {
+                session::storage::WorkflowBootstrap {
+                    child,
+                    resume: true,
+                }
+            }),
             new_model_id: Some(effective_model_id.to_string()),
             session_kind: Some("subagent_resume".to_string()),
             fork_context_source: Some("resumed".to_string()),
@@ -1334,7 +1379,7 @@ async fn bootstrap_initial_context(
                 child_session_info,
                 child_writer,
                 &ctx.parent_session_id,
-                request.parent_prompt_id.clone(),
+                request,
                 effective_model_id,
                 ctx_out.prefix_len,
                 marker,
@@ -1348,6 +1393,12 @@ async fn bootstrap_initial_context(
         );
         let copy_options = crate::session::storage::CopySessionOptions {
             parent_session_id: Some(ctx.parent_session_id.clone()),
+            workflow: WorkflowChild::from_request(request).map(|child| {
+                session::storage::WorkflowBootstrap {
+                    child,
+                    resume: false,
+                }
+            }),
             new_model_id: Some(effective_model_id.to_string()),
             session_kind: Some("subagent_fork".to_string()),
             fork_context_source: Some("forked".to_string()),
@@ -1358,6 +1409,7 @@ async fn bootstrap_initial_context(
             copy_usage: false,
             copy_tool_state: false,
             fork_filter: true,
+            strip_reasoning,
             ..Default::default()
         };
         use crate::session::storage::StorageAdapter as _;
@@ -1490,7 +1542,7 @@ fn durable_resume_source_for(
     id: &str,
     parent_session_id: &str,
     parent_cwd: &Path,
-) -> Option<ResumeSourceData> {
+) -> Option<(SubagentResumeSource, bool)> {
     let parent_info = SessionInfo {
         id: acp::SessionId::new(parent_session_id),
         cwd: parent_cwd.to_string_lossy().into_owned(),
@@ -1506,16 +1558,29 @@ fn durable_resume_source_for(
     {
         return None;
     }
-    Some(ResumeSourceData {
-        subagent_id: meta.subagent_id,
-        child_session_id: meta.child_session_id,
-        child_cwd: meta.child_cwd.unwrap_or_default(),
-        worktree_path: meta.worktree_path.map(PathBuf::from),
-        snapshot_ref: meta.snapshot_ref,
-        subagent_type: meta.subagent_type,
-        persona: meta.persona,
-        model_id: meta.effective_model_id,
-    })
+    let hook_owned = meta.hook_worktree_path.is_some();
+    Some((
+        SubagentResumeSource {
+            owner: match meta.workflow_run_id {
+                Some(id) if !id.trim().is_empty() => Some(SubagentOwner::workflow(id)),
+                None if !meta.workflow_owned && meta.child_guard.is_none() => {
+                    Some(SubagentOwner::Task)
+                }
+                _ => None,
+            },
+            child_guard: meta.child_guard,
+            subagent_id: meta.subagent_id,
+            child_session_id: meta.child_session_id,
+            child_cwd: meta.child_cwd.unwrap_or_default(),
+            worktree_path: meta.hook_worktree_path.or(meta.worktree_path),
+            snapshot_ref: meta.snapshot_ref,
+            subagent_type: meta.subagent_type,
+            persona: meta.persona,
+            model_id: meta.effective_model_id,
+            capability_mode: meta.capability_mode,
+        },
+        hook_owned,
+    ))
 }
 /// Resolve the MCP pool a child subagent should import from its parent.
 ///
@@ -1585,6 +1650,7 @@ fn resolve_agent_definition(
     };
     let mut def =
         fuigo_subagent_resolution::discover_agent_definition(subagent_type, &resolution_context)?;
+    def.profile_grant = def.profile_grant().map(std::sync::Arc::new);
     ctx.apply_session_cli_overrides(&mut def);
     Some(def)
 }
@@ -1828,6 +1894,17 @@ fn resolve_subagent_max_turns(
         (child, parent) => child.or(parent),
     }
 }
+/// A missing meta field cannot give the snapshotter or either deleter authority.
+fn keep_hook_worktree(path: &Path) -> bool {
+    match crate::session::worktree::open_db().and_then(|db| db.hook_path(path)) {
+        Ok(owner) => owner.is_some(),
+        Err(error) => {
+            tracing::warn!(%error, "could not check worktree ownership; keeping folder");
+            true
+        }
+    }
+}
+
 /// What to do with a resumed subagent's isolated worktree directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResumeWorktreeAction {
@@ -2015,9 +2092,56 @@ fn fail_subagent(
     persist_subagent_completion(subagent_records, &result, gcs_ctx);
     result
 }
+/// Only the bootstrapped child has the effective registry, including hooks from its agent definition.
+pub(crate) async fn approve_workflow_failover(
+    child: &mpsc::UnboundedSender<SessionCommand>,
+    request: &SubagentRequest,
+    models: &crate::agent::models::ModelsManager,
+    cwd: &Path,
+) -> bool {
+    let (Some(hit), Some(target)) = (
+        &request.runtime_overrides.failover_from,
+        &request.runtime_overrides.model,
+    ) else {
+        return false;
+    };
+    let allowed = || {
+        !request.cancel_token.is_cancelled()
+            && !session::acp_session::sampler_turn::terminal_refusal(&request.parent_session_id)
+            && crate::agent::folder_trust::project_scope_allowed(cwd)
+            && models
+                .failover_model(&hit.model_id, &hit.provider_id)
+                .as_ref()
+                == Some(target)
+    };
+    let switch = || session::ModelSwitchHookInput {
+        from_model: hit.model_id.clone(),
+        to_model: target.clone(),
+        requested_model: target.clone(),
+        origin: session::ModelSwitchOrigin::Auto,
+    };
+    let (responds_to, reply) = oneshot::channel();
+    if !allowed()
+        || child
+            .send(SessionCommand::PreModelSwitch {
+                switch: switch(),
+                responds_to,
+            })
+            .is_err()
+    {
+        return false;
+    }
+    tokio::select! {
+        _ = request.cancel_token.cancelled() => false,
+        response = reply => matches!(response, Ok(Ok(()))) && allowed()
+            && child.send(SessionCommand::PostModelSwitch { switch: switch() }).is_ok(),
+    }
+}
+
 /// Why an unpromoted child is being torn down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnpromotedChildDisposition {
+    FailoverRefused,
     Cancelled,
     AdmissionTimedOut,
 }
@@ -2028,6 +2152,14 @@ impl UnpromotedChildDisposition {
                 success: false,
                 cancelled: true,
                 error: Some("Subagent was cancelled".to_string()),
+                subagent_id: subagent_id.to_string(),
+                child_session_id: child_session_id.to_string(),
+                duration_ms,
+                ..Default::default()
+            },
+            Self::FailoverRefused => SubagentResult {
+                failover_refused: true,
+                error: Some("Workflow model switch refused".into()),
                 subagent_id: subagent_id.to_string(),
                 child_session_id: child_session_id.to_string(),
                 duration_ms,
@@ -2083,6 +2215,7 @@ async fn cancel_pending_shell_child(
     workspace_ops.end_local_session(child_session_id.0.as_ref());
     if worktree_freshly_created
         && let Some(wt_path) = worktree_path
+        && !keep_hook_worktree(wt_path)
         && let Err(e) = crate::session::worktree::remove_subagent_worktree(wt_path).await
     {
         tracing::warn!(
@@ -2232,6 +2365,12 @@ mod progress_publisher_tests {
 /// For the GCS-persisted artifact (`subagent.json`), see [`SubagentSessionMetadata`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SubagentMeta {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workflow_owned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_guard: Option<ChildGuard>,
     pub subagent_id: String,
     pub parent_session_id: String,
     pub child_session_id: String,
@@ -2274,6 +2413,9 @@ pub(crate) struct SubagentMeta {
     /// Persisted for durable `resume_from` reconstruction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
+    /// Kept separate so old versions cannot dispose of a hook-owned folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_worktree_path: Option<String>,
     /// Durable git ref holding a snapshot of the child's worktree working state.
     /// Persisted so a deleted worktree can be rehydrated on resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2282,6 +2424,9 @@ pub(crate) struct SubagentMeta {
     /// Persisted for durable `resume_from` identity validation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_model_id: Option<String>,
+    /// The limit the child ran under, which a resume keeps. Absent in records of older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_mode: Option<fuigo_tool_types::SubagentCapabilityMode>,
 }
 /// Canonical subagent metadata for GCS persistence (`subagent.json`).
 /// Uploaded to `{session_id}/subagent.json` in GCS and optionally mirrored locally.
@@ -2585,6 +2730,30 @@ fn write_subagent_meta(records: &SubagentRecords, meta: &SubagentMeta) -> bool {
     }
     true
 }
+/// A routed write only enqueues the record. Wait for the parent to process it before launching the child.
+async fn hook_path_saved(records: &SubagentRecords, path: &str) -> bool {
+    let RecordSink::Parent(tx) = &records.sink else {
+        return true;
+    };
+    let (respond_to, reply) = tokio::sync::oneshot::channel();
+    if tx
+        .send(SessionCommand::FlushComplete { respond_to })
+        .is_err()
+        || !matches!(
+            tokio::time::timeout(handle_request::PARENT_ACK_TIMEOUT, reply).await,
+            Ok(Ok(Ok(())))
+        )
+    {
+        return false;
+    }
+    std::fs::read(records.dir().join("meta.json"))
+        .ok()
+        .and_then(|data| serde_json::from_slice::<SubagentMeta>(&data).ok())
+        .is_some_and(|meta| {
+            meta.hook_worktree_path.as_deref() == Some(path) && meta.worktree_path.is_none()
+        })
+}
+
 /// Borrowed output schema so persistence does not copy the text.
 #[derive(serde::Serialize)]
 struct SubagentOutputFileRef<'a> {
@@ -2997,7 +3166,7 @@ pub(crate) async fn reconcile_live_orphaned_subagents(
 #[path = "inline_mcp_p133_tests.rs"]
 mod inline_mcp_p133_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// P150 (S14): `<session>/subagents/<id>/` is created owner-only, and its files 0600.
 #[cfg(all(test, unix))]

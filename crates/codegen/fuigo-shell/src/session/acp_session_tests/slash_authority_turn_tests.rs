@@ -1834,6 +1834,46 @@ fn subagent_session_executes_the_refusal_for_hooks_trust_and_hooks_remove() {
     });
 }
 
+#[test]
+fn r358_confirmed_literal_prompt_reaches_the_model_without_resolving_hooks_trust() {
+    on_big_stack(|| async {
+        let server = MockInferenceServer::start()
+            .await
+            .expect("mock inference server");
+        enqueue_handled(&server, 1);
+        let (actor, _hook_rx, _chunks, _recorder) = actor_with_sampler_in(
+            &server,
+            Arc::new(RecordingTerminal {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            true,
+            Some(false),
+        )
+        .await;
+        enable_hooks_commands(&actor);
+
+        let text = "/hooks-trust";
+        let mut request = user_request(text);
+        request.verbatim = false;
+        request.prompt_blocks = vec![acp::ContentBlock::Text(
+            acp::TextContent::new(text)
+                .meta(serde_json::json!({"sendAsText": true}).as_object().cloned()),
+        )];
+        run_parent_turn(&actor, request)
+            .await
+            .expect("confirmed text turn");
+        assert_eq!(
+            response_count(&server),
+            1,
+            "the slash command must reach the model as text"
+        );
+        assert_eq!(
+            last_user_text(&actor).await,
+            crate::session::user_message::user_query(text.to_owned())
+        );
+    });
+}
+
 /// The subagent refusal set is decided on the resolved `BuiltinAction`, so it holds whichever spelling reaches it.
 #[test]
 fn builtin_classification_covers_the_permission_and_config_families() {
@@ -1893,6 +1933,7 @@ async fn runtime_origins_do_not_expand_file_mentions() {
             "subagent-completed-",
             PromptOrigin::SubagentCompleted {
                 subagent_id: "s1".into(),
+                origin_prompt_id: None,
             },
         ),
         ("notifications-", PromptOrigin::NotificationDrain),
@@ -2049,3 +2090,91 @@ mod peer_auto_refuse_tests;
 /// u36 item b: browser mode as an in-memory overlay; legacy head repair.
 #[path = "u36_browser_mode_tests.rs"]
 mod u36_browser_mode_tests;
+
+#[test]
+fn r383_spoken_permission_command_reaches_the_model_literally() {
+    on_big_stack(|| async {
+        let server = MockInferenceServer::start()
+            .await
+            .expect("mock inference server");
+        enqueue_handled(&server, 3);
+        let (actor, _hook_rx, _chunks, _recorder) = actor_with_sampler_in(
+            &server,
+            Arc::new(RecordingTerminal {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            false,
+            Some(false),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("spoken-mention.txt");
+        std::fs::write(&file, "VOICE_FILE_MARKER").unwrap();
+        let mention = format!("@{}", file.display());
+        for text in ["/always-approve on", mention.as_str(), "! spoken text"] {
+            let mut request = user_request(text);
+            request.verbatim = false;
+            request.prompt_blocks = vec![
+                crate::extensions::prompt_meta::PromptText::dictated(text.into()).into_block(None),
+            ];
+            run_parent_turn(&actor, request)
+                .await
+                .expect("spoken prompt");
+            assert!(
+                !actor.permissions.is_yolo_mode(),
+                "speech changed permissions"
+            );
+            assert_eq!(
+                last_user_text(&actor).await,
+                crate::session::user_message::user_query(text.to_owned())
+            );
+        }
+        assert_eq!(response_count(&server), 3, "speech did not reach the model");
+        let rendered = serde_json::to_string(&server.request_bodies()).unwrap();
+        assert!(
+            !rendered.contains("VOICE_FILE_MARKER"),
+            "speech expanded a file mention"
+        );
+    });
+}
+
+#[test]
+fn r412_typed_literal_prompt_keeps_file_mentions() {
+    on_big_stack(|| async {
+        let server = MockInferenceServer::start()
+            .await
+            .expect("mock inference server");
+        enqueue_handled(&server, 1);
+        let (actor, _hook_rx, _chunks, _recorder) = actor_with_sampler_in(
+            &server,
+            Arc::new(RecordingTerminal {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            false,
+            Some(false),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("typed-mention.txt");
+        std::fs::write(&file, "TYPED_FILE_MARKER").unwrap();
+        let text = format!("/unknown-thing see @{}", file.display());
+        let mut request = user_request(&text);
+        request.verbatim = false;
+        request.prompt_blocks = vec![
+            crate::extensions::prompt_meta::PromptText::literal(text.clone()).into_block(None),
+        ];
+        run_parent_turn(&actor, request)
+            .await
+            .expect("typed literal prompt");
+        assert_eq!(
+            response_count(&server),
+            1,
+            "the prompt did not reach the model"
+        );
+        let rendered = serde_json::to_string(&server.request_bodies()).unwrap();
+        assert!(
+            rendered.contains("TYPED_FILE_MARKER"),
+            "a typed literal prompt lost its file mention"
+        );
+    });
+}

@@ -109,6 +109,56 @@ pub fn is_within(path: &Path, root: &Path) -> bool {
     comparison_key(path).starts_with(comparison_key(root))
 }
 
+/// [`is_within`], and on Windows, whose volumes ignore letter case while [`VolumeRule::HOST`] stays exact, a Remote
+/// store root (`$FUIGO_HOME/remote`, `$FUIGO_HOME/auth-remote`) met in any case, as `fuigo-tools` `RemoteRoots`
+/// meets it (R-396): a case variant of a store that does not exist yet is the store once created.
+pub(crate) fn is_within_store(path: &Path, root: &Path) -> bool {
+    is_within(path, root)
+        || (fold_store_case()
+            && root.file_name().is_some_and(|name| {
+                [
+                    fuigo_config::REMOTE_PAIRING_DIR,
+                    fuigo_config::REMOTE_AUTH_DIR,
+                ]
+                .iter()
+                .any(|store| name.eq_ignore_ascii_case(store))
+            })
+            && {
+                let mut path = path.components();
+                root.components().all(|part| {
+                    path.next().is_some_and(|other| {
+                        part.as_os_str().eq_ignore_ascii_case(other.as_os_str())
+                    })
+                })
+            })
+}
+
+fn fold_store_case() -> bool {
+    #[cfg(test)]
+    if TEST_STORE_CASE_FOLD.get() {
+        return true;
+    }
+    cfg!(windows)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_STORE_CASE_FOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with this thread's Remote store roots compared as on Windows ([`is_within_store`]).
+#[cfg(test)]
+pub(crate) fn with_store_case_fold<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_STORE_CASE_FOLD.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_STORE_CASE_FOLD.replace(true));
+    f()
+}
+
 /// Whether `a` and `b` name the same path, folded as the host's volumes compare names (on APFS,
 /// case and Unicode form). Lexical only, like every comparison here.
 pub fn is_same_path(a: &Path, b: &Path) -> bool {
@@ -151,16 +201,9 @@ pub(crate) fn case_insensitive_regex_body(path: &str) -> Option<String> {
     }
     let mut out = String::new();
     for c in path.chars() {
-        let mut lower = c.to_lowercase();
-        let mut upper = c.to_uppercase();
-        match (lower.next(), lower.next(), upper.next(), upper.next()) {
-            (Some(lo), None, Some(up), None) if lo != up => {
-                out.push('[');
-                out.push(lo);
-                out.push(up);
-                out.push(']');
-            }
-            _ => {
+        match letter_cases(c) {
+            Some((lo, up)) => out.extend(['[', lo, up, ']']),
+            None => {
                 if matches!(
                     c,
                     '.' | '+'
@@ -184,6 +227,48 @@ pub(crate) fn case_insensitive_regex_body(path: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// The lower and upper case of a letter that has exactly one of each, else `None`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn letter_cases(c: char) -> Option<(char, char)> {
+    let mut lower = c.to_lowercase();
+    let mut upper = c.to_uppercase();
+    match (lower.next(), lower.next(), upper.next(), upper.next()) {
+        (Some(lo), None, Some(up), None) if lo != up => Some((lo, up)),
+        _ => None,
+    }
+}
+
+/// R-130 (1): an anchored regex as [`crate::deny::anchored_glob_regex`] writes it, made to match in any letter case:
+/// each literal letter becomes a two-letter class; an escape (`\.`) and a `[...]` class are copied as written.
+/// shortcut: a class keeps its letters' case (no floor glob carries one); fold its members if one ever does.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn case_insensitive_regex(regex: &str) -> String {
+    let mut out = String::new();
+    let mut chars = regex.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                out.push(c);
+                out.extend(chars.next());
+            }
+            '[' => {
+                out.push(c);
+                for member in chars.by_ref() {
+                    out.push(member);
+                    if member == ']' {
+                        break;
+                    }
+                }
+            }
+            c => match letter_cases(c) {
+                Some((lo, up)) => out.extend(['[', lo, up, ']']),
+                None => out.push(c),
+            },
+        }
+    }
+    out
 }
 
 /// The workspace root as the folder was served: the spelling it was opened by and the real path

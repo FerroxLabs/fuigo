@@ -23,6 +23,8 @@ pub enum ProtectedEditReason {
     Sensitive,
     /// A pinned launch permission policy file (by identity): never editable by the agent, in any mode.
     LaunchPolicy,
+    /// R-134: a shell command changes another session's directory under `<fuigo home>/sessions/`.
+    OtherSession,
 }
 
 impl ProtectedEditReason {
@@ -40,7 +42,26 @@ impl ProtectedEditReason {
             Self::McpConfig => "mcp_config",
             Self::Sensitive => "sensitive",
             Self::LaunchPolicy => "launch_policy",
+            Self::OtherSession => "other_session",
         }
+    }
+
+    /// W-SEC-01: the refusal where a protected edit cannot be asked (dontAsk, `alwaysAllow`, bypass without a prompt).
+    pub fn refusal_text(self) -> String {
+        if self == Self::Sensitive {
+            return "Not run without asking: Fuigo can't tell where this command writes (an unresolved directory or \
+                    path); it needs approval, which this mode can't ask for. Use a literal `cd` or an absolute path, \
+                    or tell the user what you wanted to run."
+                .to_owned();
+        }
+        let why = self.description().map_or(
+            "This edit changes a protected file that can run code or change permissions later.",
+            |note| note.trim_start_matches("Note: "),
+        );
+        format!(
+            "Not run without asking: {why} Tell the user which file you wanted to change and why; they can make the \
+             change themselves or allow it at a prompt."
+        )
     }
 
     pub fn description(self) -> Option<&'static str> {
@@ -78,6 +99,9 @@ impl ProtectedEditReason {
             Self::Sensitive => None,
             Self::LaunchPolicy => Some(
                 "Note: This edit targets the launch permission policy file, which the agent may not change.",
+            ),
+            Self::OtherSession => Some(
+                "Note: This command changes another Fuigo session's files, which can change that session's permissions or history.",
             ),
         }
     }
@@ -139,6 +163,27 @@ pub(crate) fn edit_target_protection(path: &Path) -> Option<ProtectedEditReason>
     })
 }
 
+/// R-46(2): the floor for a file-tool edit (Edit, Write, `apply_patch`): [`edit_target_protection`] plus a repository's
+/// `.git/config`, by spelling or after symlinks (`core.hooksPath` and `core.fsmonitor` run code). Not the shell floor,
+/// so `git config` and `git remote add` keep working under always-approve, as upstream.
+pub(crate) fn file_edit_protection(path: &Path) -> Option<ProtectedEditReason> {
+    let git_config = |p: &Path| {
+        let mut names = p.components().rev().map(|c| c.as_os_str());
+        names
+            .next()
+            .is_some_and(|n| n.eq_ignore_ascii_case("config"))
+            && names.next().is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+    };
+    edit_target_protection(path).or_else(|| {
+        (git_config(&fuigo_paths::normalize_lexically(path))
+            || resolve_following_symlinks(path).is_some_and(|r| git_config(&r))
+            || fuigo_tools::util::path_match::system_names(path)
+                .iter()
+                .any(|n| git_config(n)))
+        .then_some(ProtectedEditReason::GitHooks)
+    })
+}
+
 /// Peer scope: a glob word, or an unquoted brace expansion (`{a,b}`, `{m..m}`), cannot be pinned to the name it makes.
 pub(super) fn peer_unpinnable_word(word: &str) -> bool {
     word.contains(['*', '?', '['])
@@ -197,16 +242,22 @@ pub(super) fn edit_target_floor(path: &Path) -> Option<ProtectedEditReason> {
     let Some(resolved) = resolve_following_symlinks(path) else {
         return Some(ProtectedEditReason::Sensitive);
     };
-    if let Some(reason) = protected_edit_reason(&resolved) {
-        return Some(reason);
+    for resolved in
+        std::iter::once(resolved).chain(fuigo_tools::util::path_match::system_names(path))
+    {
+        if let Some(reason) = protected_edit_reason(&resolved) {
+            return Some(reason);
+        }
+        // u35 t1 (Grok d2 H3, Astra d2 M5): the files that decide folder trust, by physical path AND file identity, so a
+        // hard link or another name for the store, the user config or the worktree registry is protected as itself.
+        if crate::folder_trust::is_trust_input(&resolved) {
+            return Some(ProtectedEditReason::FuigoConfig);
+        }
+        if resolved_path_is_within_root(&resolved, Path::new("/etc")) {
+            return Some(ProtectedEditReason::Sensitive);
+        }
     }
-    // u35 t1 (Grok d2 H3, Astra d2 M5): the files that decide folder trust, by physical path AND file identity, so a
-    // hard link or another name for the store, the user config or the worktree registry is protected as itself.
-    if crate::folder_trust::is_trust_input(&resolved) {
-        return Some(ProtectedEditReason::FuigoConfig);
-    }
-    resolved_path_is_within_root(&resolved, Path::new("/etc"))
-        .then_some(ProtectedEditReason::Sensitive)
+    None
 }
 
 /// Whether the (absolute) `path` is a protected edit target by its lexical form alone: no filesystem access, so a
@@ -344,6 +395,199 @@ pub(super) fn protected_fuigo_config_file_with_home(
     (in_dot_fuigo || in_fuigo_home()).then_some(reason)
 }
 
+/// R-134 (SEC/SESSFENCE): a shell command that writes, renames, moves, copies onto or deletes a path under
+/// `<fuigo home>/sessions/` outside the session's own directory (the `session_cwd` bucket, the one the sandbox leaves
+/// writable). Sources and destinations both count: every determinate effect of the S1 pass (globs as their parent,
+/// relative paths after literal `cd`s, links made on the line), judged as spelled and as the kernel reaches it.
+/// Shell only: the edit tools and Fuigo's own session writes never come here.
+pub(crate) fn other_session_write(
+    cmd: &str,
+    exec_dir: &Path,
+    session_cwd: &Path,
+) -> Option<ProtectedEditReason> {
+    other_session_write_with_home(
+        cmd,
+        exec_dir,
+        session_cwd,
+        fuigo_config::user_fuigo_home().as_deref(),
+    )
+}
+
+pub(crate) fn other_session_write_with_home(
+    cmd: &str,
+    exec_dir: &Path,
+    session_cwd: &Path,
+    user_fuigo_home: Option<&Path>,
+) -> Option<ProtectedEditReason> {
+    // R-141(5): APFS and NTFS fold case, so `SESSIONS` is the sessions folder there.
+    let fold = cfg!(any(target_os = "macos", windows));
+    other_session_write_folded(cmd, exec_dir, session_cwd, user_fuigo_home, fold)
+}
+
+/// `path` below `root`, component by component (ASCII case folded when `fold`): the components left after the root.
+fn below<'a>(path: &'a Path, root: &Path, fold: bool) -> Option<std::path::Components<'a>> {
+    let mut rest = path.components();
+    for want in root.components() {
+        let got = rest.next()?;
+        let same = if fold {
+            got.as_os_str().eq_ignore_ascii_case(want.as_os_str())
+        } else {
+            got == want
+        };
+        if !same {
+            return None;
+        }
+    }
+    Some(rest)
+}
+
+pub(crate) fn other_session_write_folded(
+    cmd: &str,
+    exec_dir: &Path,
+    session_cwd: &Path,
+    user_fuigo_home: Option<&Path>,
+    fold: bool,
+) -> Option<ProtectedEditReason> {
+    // R-141(3): no resolvable home is the default home, never no fence.
+    let fuigo_home =
+        user_fuigo_home.map_or_else(fuigo_config::default_fuigo_home, Path::to_path_buf);
+    // Every spelling of the sessions root: under the home as spelled and resolved, and the root itself resolved.
+    let lexical_home = fuigo_paths::normalize_lexically(&fuigo_home);
+    let homes: Vec<std::path::PathBuf> = std::iter::once(lexical_home.clone())
+        .chain(resolve_following_symlinks(&lexical_home))
+        .chain(fuigo_tools::util::path_match::system_names(&lexical_home))
+        .collect();
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    for home in &homes {
+        let sessions = fuigo_config::sessions_root_in(home);
+        roots.extend(resolve_following_symlinks(&sessions));
+        roots.extend(fuigo_tools::util::path_match::system_names(&sessions));
+        roots.push(sessions);
+    }
+    let own = fuigo_config::encode_cwd_dirname(&session_cwd.to_string_lossy());
+    let own = std::ffi::OsStr::new(&own);
+    // The same `~` the S1 guard expands (`GuardEnv::for_session`).
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(std::path::PathBuf::from);
+    // `ancestor`: renaming or deleting the sessions tree or a folder above it moves every session with it, and a write
+    // through a glob at or above it can land in any session (R-141(2)).
+    let hit_by = |path: &Path, ancestor: bool| {
+        roots.iter().any(|root| {
+            (ancestor && below(root, path, fold).is_some())
+                || below(path, root, fold).is_some_and(|mut rest| {
+                    rest.next().is_none_or(|bucket| {
+                        let bucket = bucket.as_os_str();
+                        !if fold {
+                            bucket.eq_ignore_ascii_case(own)
+                        } else {
+                            bucket == own
+                        }
+                    })
+                })
+        })
+    };
+    let hit = |path: &Path, ancestor: bool| {
+        hit_by(path, ancestor)
+            || fuigo_tools::util::path_match::system_names(path)
+                .iter()
+                .any(|named| hit_by(named, ancestor))
+    };
+    // R-141(3) / R-145(3): a target the shell computes at run time asks only when its text names the fuigo home, never
+    // on the bare word `sessions` (a project `app/sessions/` folder is an ordinary folder).
+    let names_home = |text: &str| {
+        let case = |s: &str| {
+            if fold {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_owned()
+            }
+        };
+        let text = case(text);
+        ["FUIGO_HOME", "~/.fuigo", "HOME/.fuigo", "HOME}/.fuigo"]
+            .map(str::to_owned)
+            .into_iter()
+            .chain(homes.iter().map(|h| h.to_string_lossy().into_owned()))
+            .any(|marker| text.contains(&case(&marker)))
+    };
+    // S1 keeps no text for a computed word (`"$FUIGO_HOME/x"`), so the command's computed words stand in for it.
+    let computed_word_names_home = || {
+        // R-147(2): a `for` list stands in for its loop variable (`for d in ~/.fuigo/sessions/*/; do rm -rf "$d"`).
+        // R-148 follow-up: so does a `read` loop's input, wherever it is spelled (`ls ~/.fuigo/sessions | while read d`,
+        // `while read d; do ...; done < <(ls -d ~/.fuigo/sessions/*)`).
+        // Only the loop's own input counts: a redirect source (`< path`, `< <(...)`) or a pipe source before the `read`.
+        let is_read = |word: &str| word.trim_end_matches(';') == "read";
+        let reads = cmd.split_whitespace().any(is_read) && {
+            let piped = cmd
+                .split('|')
+                .take_while(|seg| !seg.split_whitespace().any(is_read))
+                .any(names_home);
+            piped
+                || cmd.match_indices('<').any(|(i, _)| {
+                    let rest = cmd[i + 1..].trim_start_matches(['<', ' ']);
+                    let end = if rest.starts_with('(') {
+                        rest.find(')')
+                    } else {
+                        rest.find(char::is_whitespace)
+                    };
+                    names_home(&rest[..end.unwrap_or(rest.len())])
+                })
+        };
+        let mut listing = false;
+        reads
+            || cmd.split_whitespace().any(|word| {
+                match word {
+                    "for" => listing = true,
+                    "do" => listing = false,
+                    _ => {}
+                }
+                (listing || word.contains(['$', '`'])) && names_home(word)
+            })
+    };
+    session_fence_effects(cmd, exec_dir, home.as_deref())
+        .iter()
+        .any(|effect| match effect.kind {
+            EffectKind::Unparsed | EffectKind::Rebind => false,
+            // A globbed target is judged by its literal parent (below), and R-145(3) a pinned (absolute, literal) one as
+            // the path it is (a fence-only effect); only a computed one is looked at as text here.
+            EffectKind::Indeterminate => {
+                let text = effect.path.to_string_lossy();
+                let pinned = effect.path.is_absolute() && !text.contains(['$', '`']);
+                !pinned
+                    && !text.contains(['*', '?', '['])
+                    && (names_home(&text)
+                        || computed_word_names_home()
+                        // R-148: a computed target in a directory under the sessions root outside the own folder.
+                        || effect.run_in.iter().any(|dir| {
+                            hit(&fuigo_paths::normalize_lexically(dir), false)
+                                || hit(&reach(dir, true, &effect.links).path, false)
+                        }))
+            }
+            _ => {
+                let modes: &[bool] = match effect.fin {
+                    Final::Entry => &[false],
+                    Final::Follow => &[true],
+                    Final::Both => &[false, true],
+                };
+                // R-141(2): a glob in a folder name is cut at its first globbed component.
+                let at = effect
+                    .path
+                    .components()
+                    .position(|c| c.as_os_str().to_string_lossy().contains(['*', '?', '[']));
+                let path: std::path::PathBuf = match at {
+                    Some(at) => effect.path.components().take(at).collect(),
+                    None => effect.path.clone(),
+                };
+                let ancestor = effect.kind == EffectKind::Remove || effect.wide || at.is_some();
+                hit(&fuigo_paths::normalize_lexically(&path), ancestor)
+                    || modes
+                        .iter()
+                        .any(|&follow| hit(&reach(&path, follow, &effect.links).path, ancestor))
+            }
+        })
+        .then_some(ProtectedEditReason::OtherSession)
+}
+
 /// P166/S5: directories that hold protected files, as a write TARGET (`cp -r x ~/.fuigo`, `mv cfg .cursor`, `mkdir .claude`).
 /// A copy or move into one can create any protected file inside it, which no file-name check sees.
 /// `.fuigo` and `$FUIGO_HOME` hold config, hooks, spawn configs and the grant stores (`sessions/<scope>/permission*.toml`);
@@ -382,7 +626,7 @@ pub(super) fn protected_vendor_mcp_config(components: &[&str]) -> bool {
     ) || components.ends_with(&[".cursor", "mcp.json"])
 }
 
-/// True when `pred` holds for the user fuigo home in either its lexical or physically-resolved form.
+/// True when `pred` holds for the user fuigo home in its lexical, its physically-resolved or (macOS) a system-name form.
 /// Both forms are checked because callers hold a lexical and a resolved candidate path, and the home itself may sit behind a symlink.
 /// The comparison is byte-exact (no case folding), like every other resolved-path check in this module.
 pub(crate) fn fuigo_home_matches(home: Option<&Path>, pred: impl Fn(&Path) -> bool) -> bool {
@@ -390,6 +634,9 @@ pub(crate) fn fuigo_home_matches(home: Option<&Path>, pred: impl Fn(&Path) -> bo
         let lexical = fuigo_paths::normalize_lexically(home);
         pred(&lexical)
             || resolve_following_symlinks(&lexical).is_some_and(|resolved| pred(&resolved))
+            || fuigo_tools::util::path_match::system_names(&lexical)
+                .iter()
+                .any(|named| pred(named))
     })
 }
 

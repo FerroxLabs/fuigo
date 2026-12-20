@@ -308,7 +308,7 @@ pub(crate) fn fold_scheduled_fire(
 }
 
 /// The reminder for folded scheduled-task prompts (see [`fold_scheduled_fire`]).
-fn fires_reminder(texts: &[String]) -> Option<String> {
+pub(crate) fn fires_reminder(texts: &[String]) -> Option<String> {
     if texts.is_empty() {
         return None;
     }
@@ -927,6 +927,7 @@ mod tests {
         use crate::extensions::mcp::{McpClientStatus, McpSessionStatus, McpStatusSnapshot};
         let client = |name: &str, status| McpClientStatus {
             name: name.to_owned(),
+            deferred: false,
             status,
             tools: Vec::new(),
             icons: Vec::new(),

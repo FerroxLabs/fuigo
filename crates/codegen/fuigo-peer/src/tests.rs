@@ -561,3 +561,28 @@ fn s7_2_stamp_is_absent_when_empty_and_malformed_stamps_are_rejected() {
         assert!(serde_json::from_value::<Envelope>(v).is_err());
     }
 }
+
+/// F1 lane A: `roster` and `stop` are dashboard ops only. The model-facing tool set stays the three peer tools, and no
+/// tool name or argument type names a roster or a stop.
+#[test]
+fn f1a_the_tools_expose_no_roster_or_stop() {
+    let src = include_str!("tools.rs");
+    let consts: Vec<&str> = src
+        .lines()
+        .filter(|l| l.starts_with("pub const ") && l.contains("_TOOL:"))
+        .collect();
+    assert_eq!(consts.len(), 3, "{consts:?}");
+    for name in [
+        LIST_AGENTS_TOOL,
+        SEND_MESSAGE_TOOL,
+        REFUSE_PEER_MESSAGE_TOOL,
+    ] {
+        assert!(!name.contains("roster") && !name.contains("stop"), "{name}");
+    }
+    for word in ["roster", "stop"] {
+        assert!(
+            !src.to_lowercase().contains(word),
+            "tools.rs names `{word}`"
+        );
+    }
+}

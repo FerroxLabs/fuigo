@@ -22,23 +22,23 @@ steps:
     timeout_ms: 20000
   - action: paste_image_paths
     images: [path_image]
-  - action: assert_contains
+  - action: wait_for_text
     text: "Image #1"
   - action: paste_image_file_urls
     images: [file_url_image]
-  - action: assert_contains
+  - action: wait_for_text
     text: "Image #2"
   - action: paste_escaped_image_paths
     images: ["escaped path image"]
-  - action: assert_contains
+  - action: wait_for_text
     text: "Image #3"
   - action: drop_images_prompt
     images: [dropped_image]
-  - action: assert_contains
+  - action: wait_for_text
     text: "Image #4"
   - action: paste_clipboard_image
     image: clipboard_image
-  - action: assert_contains
+  - action: wait_for_text
     text: "Image #4"
   - action: keys
     keys: "<Right>"

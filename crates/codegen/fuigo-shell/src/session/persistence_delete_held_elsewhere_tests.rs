@@ -360,7 +360,7 @@ fn a_second_opener_during_a_delete_finds_no_session_and_cannot_take_the_lock() {
         }
     };
     fuigo_session_writer::delete_observer::set(Some(Box::new(checks)));
-    let deleted = block_on(delete_local_session(writer));
+    let deleted = block_on(delete_local_session(writer, DeleteConsent::Request(false)));
     fuigo_session_writer::delete_observer::set(None);
     deleted.expect("delete");
 
@@ -642,4 +642,238 @@ fn u42_b2_second_delete_with_a_workspace_evicts_a_stale_row_but_not_a_live_one()
         search_row_present(&db, "u42-b2-live"),
         "a live session's row was evicted by a delete scoped to another workspace"
     );
+}
+
+#[test]
+fn wrong_folder_cannot_bypass_the_writer_and_delete_cloud_history() {
+    let root = tempfile::tempdir().unwrap();
+    let (_, dir) = seed(root.path());
+    let owner = foreign_hold(&dir);
+    let started = Arc::new(AtomicBool::new(false));
+    let result = block_on(delete_session_history_in(
+        root.path(),
+        ID,
+        Some("/other"),
+        Some(tracked_remote(&started)),
+        None,
+    ));
+    release(owner);
+    assert!(!started.load(Ordering::SeqCst));
+    assert!(dir.exists() && matches!(result, Err(DeleteSessionError::HeldElsewhere)));
+}
+
+#[test]
+fn unreadable_writer_lock_keeps_both_copies_and_asks() {
+    let root = tempfile::tempdir().unwrap();
+    let (_, dir) = seed(root.path());
+    let path = dir.join(SESSION_WRITER_LOCK_FILE);
+    let _ = std::fs::remove_file(&path);
+    std::fs::create_dir(path).unwrap();
+    let started = Arc::new(AtomicBool::new(false));
+    let result = block_on(delete_session_history_in(
+        root.path(),
+        ID,
+        None,
+        Some(tracked_remote(&started)),
+        None,
+    ));
+    assert!(!started.load(Ordering::SeqCst));
+    assert!(dir.exists() && result.unwrap_err().to_string().contains('?'));
+}
+
+#[test]
+fn duplicate_folders_are_not_a_remote_only_session() {
+    let root = tempfile::tempdir().unwrap();
+    let (_, dir) = seed(root.path());
+    let other = dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("another")
+        .join(ID);
+    std::fs::create_dir_all(&other).unwrap();
+    let started = Arc::new(AtomicBool::new(false));
+    let result = block_on(delete_session_history_in(
+        root.path(),
+        ID,
+        Some("/work"),
+        Some(tracked_remote(&started)),
+        None,
+    ));
+    assert!(matches!(result, Err(DeleteSessionError::List(_))));
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("Couldn't delete session")
+    );
+    assert!(dir.exists() && other.exists() && !started.load(Ordering::SeqCst));
+}
+
+#[test]
+fn r270_recovered_lock_excludes_a_competing_opener_through_rename() {
+    let _turn = observer_turn();
+    for in_place in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let id = "recover-delete";
+        let (_, dir) = seed_id(root.path(), id);
+        // The eighth failure puts the claim in Unlockable. The delete's recheck succeeds.
+        fuigo_session_writer::lock::FAIL_LOCK_OPENS.set(8);
+        for _ in 0..7 {
+            assert!(block_on(acquire(&dir)).unwrap().is_none());
+        }
+        let tombstone = dir
+            .parent()
+            .unwrap()
+            .join(format!("{DELETING_PREFIX}{id}-{}", std::process::id()));
+        if in_place {
+            std::fs::write(&tombstone, b"block rename").unwrap();
+        }
+        let excluded = Arc::new(AtomicBool::new(false));
+        let observed = excluded.clone();
+        fuigo_session_writer::delete_observer::set(Some(Box::new(move |step, folder| {
+            if folder != dir {
+                return;
+            }
+            if in_place && step == "hold_released" {
+                let cleared = if cfg!(windows) {
+                    dir.read_dir().unwrap().next().is_none()
+                } else {
+                    !dir.exists()
+                };
+                observed.store(cleared, Ordering::SeqCst);
+            } else if !in_place && step == "local_rename" {
+                let competing = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(tombstone.join(SESSION_WRITER_LOCK_FILE))
+                    .unwrap();
+                observed.store(
+                    matches!(competing.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                    Ordering::SeqCst,
+                );
+            }
+        })));
+        let result = block_on(delete_session_history_in(root.path(), id, None, None, None));
+        fuigo_session_writer::delete_observer::set(None);
+        assert!(result.unwrap().local_removed);
+        assert!(
+            excluded.load(Ordering::SeqCst),
+            "lost the lock before deletion"
+        );
+    }
+}
+
+#[test]
+fn r333_fallback_excludes_a_competing_opener_until_only_the_lock_remains() {
+    let _turn = observer_turn();
+    let root = tempfile::tempdir().unwrap();
+    let id = "fallback-lock";
+    let (_, dir) = seed_id(root.path(), id);
+    let tombstone = dir
+        .parent()
+        .unwrap()
+        .join(format!("{DELETING_PREFIX}{id}-{}", std::process::id()));
+    std::fs::write(tombstone, b"block rename").unwrap();
+    std::fs::create_dir(dir.join("nested")).unwrap();
+    std::fs::write(dir.join("nested/data"), b"session").unwrap();
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("keep"), b"outside").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&outside, dir.join("link")).unwrap();
+    let expected = dir.clone();
+    let excluded = Arc::new(AtomicBool::new(false));
+    let observed = excluded.clone();
+    fuigo_session_writer::delete_observer::set(Some(Box::new(move |step, folder| {
+        if folder == expected && step == "before_lock_remove" {
+            let competing = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(folder.join(SESSION_WRITER_LOCK_FILE))
+                .unwrap();
+            observed.store(
+                folder.read_dir().unwrap().count() == 1
+                    && matches!(competing.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                Ordering::SeqCst,
+            );
+        }
+    })));
+    let result = block_on(delete_session_history_in(root.path(), id, None, None, None));
+    fuigo_session_writer::delete_observer::set(None);
+    assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"outside");
+    assert!(result.unwrap().local_removed && !dir.exists());
+    assert!(
+        excluded.load(Ordering::SeqCst),
+        "no held lock after wiping the other files"
+    );
+}
+
+#[test]
+fn r333_confirmation_alone_cannot_wipe_in_place_without_a_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let id = "unlocked-delete";
+    let (_, dir) = seed_id(root.path(), id);
+    let lock = dir.join(SESSION_WRITER_LOCK_FILE);
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(lock).unwrap();
+    let tombstone = dir.with_file_name(format!("{DELETING_PREFIX}{id}-{}", std::process::id()));
+    std::fs::write(tombstone, b"block rename").unwrap();
+    let before = snapshot(&dir);
+    let result = block_on(delete_session_history_in_by(
+        root.path(),
+        id,
+        None,
+        None,
+        None,
+        tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+        DeleteConsent::Request(true),
+    ));
+    assert!(matches!(result, Err(DeleteSessionError::Local(_))));
+    assert_eq!(snapshot(&dir), before);
+}
+
+#[cfg(windows)]
+#[test]
+fn r333_competing_opener_cannot_lock_at_release() {
+    let _turn = observer_turn();
+    for in_place in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let id = "release-lock";
+        let (_, dir) = seed_id(root.path(), id);
+        let tombstone = dir.with_file_name(format!("{DELETING_PREFIX}{id}-{}", std::process::id()));
+        let target = if in_place {
+            std::fs::write(&tombstone, b"block rename").unwrap();
+            dir.clone()
+        } else {
+            tombstone
+        };
+        let removed = Arc::new(AtomicBool::new(false));
+        let observed = removed.clone();
+        fuigo_session_writer::delete_observer::set(Some(Box::new(move |step, folder| {
+            if folder == dir && step == "hold_released" {
+                let competing = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(target.join(SESSION_WRITER_LOCK_FILE));
+                match competing {
+                    Ok(file) => assert!(file.try_lock().is_err(), "locked after release"),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && target.is_dir() => {
+                        observed.store(true, Ordering::SeqCst);
+                    }
+                    Err(e) => panic!("unexpected open error: {e}"),
+                }
+            }
+        })));
+        let result = block_on(delete_session_history_in(root.path(), id, None, None, None));
+        fuigo_session_writer::delete_observer::set(None);
+        assert!(result.unwrap().local_removed);
+        assert!(
+            removed.load(Ordering::SeqCst),
+            "lock still present at release"
+        );
+    }
 }

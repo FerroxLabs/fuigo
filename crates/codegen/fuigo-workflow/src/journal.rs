@@ -7,7 +7,25 @@ pub const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_JOURNAL_ENTRIES: usize = crate::MAX_HOST_CALLS as usize;
 
 pub(crate) const HOST_ERROR_KEY: &str = "__fuigo_workflow_host_error";
+/// Marks a host error that came before the dispatch (R-12(f)): the effect never went out.
+pub(crate) const NOT_DISPATCHED_KEY: &str = "__fuigo_workflow_not_dispatched";
+pub(crate) const HOST_TERMINAL_KEY: &str = "__fuigo_workflow_parallel_terminal";
+pub(crate) const PENDING_AGENT: &str = "limited";
+
+pub(crate) fn pending_agent(result: &serde_json::Value) -> bool {
+    result.get(HOST_TERMINAL_KEY).and_then(|kind| kind.as_str()) == Some(PENDING_AGENT)
+}
+
 const V2_HEADER: &[u8] = b"{\"fuigo_workflow_journal_version\":2}\n";
+
+/// Whether the journal file at `path` starts with the v2 header. A missing, empty or header-less file is legacy.
+pub fn is_v2_file(path: &Path) -> bool {
+    let mut head = [0u8; V2_HEADER.len()];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut head))
+        .is_ok()
+        && head == V2_HEADER
+}
 
 fn effect_bearing(kind: &str) -> bool {
     matches!(kind, "spawn_agent" | "write_scratch_file")
@@ -65,6 +83,17 @@ pub enum JournalError {
     Divergence { seq: u64, kind: String },
 }
 
+/// What the resume path may do with an unmatched `spawn_agent` intent (design F1 §3.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reconcile {
+    /// The acked evidence names this child and its session is on disk: continue it.
+    Resume(String),
+    /// The acked evidence has no entry for the seq, so the child never started: spawn it.
+    Fresh,
+    /// Nothing durable says what happened: explicit intervention, as before.
+    Unknown,
+}
+
 #[derive(Debug, Default)]
 pub struct Journal {
     entries: Vec<JournalEntry>,
@@ -74,6 +103,14 @@ pub struct Journal {
     versioned: bool,
     restored: bool,
     dispatched: Vec<DispatchIntent>,
+    /// Set only by the resume path, and only when no child of the run can still be live.
+    reconciling: bool,
+    /// seq -> the acked child id when its session is on disk (`None` when it is not). `None` for the
+    /// whole map: a legacy run with no acked evidence.
+    spawn_evidence: Option<std::collections::BTreeMap<u64, Option<String>>>,
+    /// Seqs of the `NotDispatched` entries [`Journal::recover_escaped`] selected (R-24, R-40): they replay as "not
+    /// recorded" so the job is spawned fresh, while the completed results around them stay.
+    redispatch: std::collections::BTreeSet<u64>,
 }
 
 impl Journal {
@@ -86,6 +123,9 @@ impl Journal {
             versioned: false,
             restored: false,
             dispatched: Vec::new(),
+            reconciling: false,
+            spawn_evidence: None,
+            redispatch: std::collections::BTreeSet::new(),
         }
     }
 
@@ -231,6 +271,9 @@ impl Journal {
             versioned,
             restored: true,
             dispatched,
+            reconciling: false,
+            spawn_evidence: None,
+            redispatch: std::collections::BTreeSet::new(),
         })
     }
 
@@ -246,14 +289,60 @@ impl Journal {
         u64::try_from(
             self.entries
                 .iter()
-                .filter(|entry| entry.kind == "spawn_agent")
+                .filter(|entry| {
+                    entry.kind == "spawn_agent" && !self.redispatch.contains(&entry.seq)
+                })
                 .count(),
         )
         .unwrap_or(u64::MAX)
     }
 
+    /// Resume path only, and only when the coordinator holds no live child of the run: lets an
+    /// unmatched intent continue on durable evidence (design F1 §3.2). `spawn_evidence` maps each acked
+    /// seq to its child id when that child's session is on disk; `None` is a legacy run.
+    pub fn enable_reconcile(
+        &mut self,
+        spawn_evidence: Option<std::collections::BTreeMap<u64, Option<String>>>,
+    ) {
+        self.reconciling = true;
+        self.spawn_evidence = spawn_evidence;
+        for entry in &self.entries {
+            if entry.kind == "spawn_agent" && pending_agent(&entry.result) {
+                self.redispatch.insert(entry.seq);
+            }
+        }
+    }
+
+    pub fn reconcile(&self, seq: u64) -> Reconcile {
+        if !self.reconciling {
+            return Reconcile::Unknown;
+        }
+        match self
+            .spawn_evidence
+            .as_ref()
+            .map(|evidence| evidence.get(&seq))
+        {
+            Some(None) => Reconcile::Fresh,
+            Some(Some(Some(child))) => Reconcile::Resume(child.clone()),
+            None | Some(Some(None)) => Reconcile::Unknown,
+        }
+    }
+
+    /// Whether an unmatched intent may go out again: a non-effect call always; a scratch write (same hash, same
+    /// full content) and a reconciled agent only on the resume path. A divergent hash never.
+    fn may_redispatch(&self, intent: &DispatchIntent, kind: &str, req_hash: &str) -> bool {
+        intent.kind == kind
+            && intent.req_hash == req_hash
+            && (!effect_bearing(kind)
+                || match kind {
+                    "write_scratch_file" => self.reconciling,
+                    _ => self.reconcile(intent.seq) != Reconcile::Unknown,
+                })
+    }
+
     pub fn covers(&self, seq: u64) -> bool {
-        usize::try_from(seq).is_ok_and(|seq| seq < self.entries.len())
+        usize::try_from(seq).is_ok_and(|index| index < self.entries.len())
+            && !self.redispatch.contains(&seq)
     }
 
     pub fn replay(
@@ -267,7 +356,7 @@ impl Journal {
             .and_then(|seq| self.entries.get(seq))
         else {
             if let Some(intent) = self.dispatched.iter().find(|intent| intent.seq == seq) {
-                if !effect_bearing(kind) && intent.kind == kind && intent.req_hash == req_hash {
+                if self.may_redispatch(intent, kind, req_hash) {
                     return Ok(None);
                 }
                 return Err(JournalError::UnknownOutcome {
@@ -281,6 +370,17 @@ impl Journal {
                 seq,
                 kind: kind.to_string(),
             });
+        }
+        if kind == "spawn_agent"
+            && pending_agent(&entry.result)
+            && !matches!(self.reconcile(seq), Reconcile::Resume(_))
+        {
+            return Err(JournalError::UnknownOutcome {
+                operation_id: format!("{seq}:{kind}:{req_hash}"),
+            });
+        }
+        if self.redispatch.contains(&seq) {
+            return Ok(None);
         }
         Ok(Some(entry.result.clone()))
     }
@@ -297,7 +397,7 @@ impl Journal {
             state: "dispatched".into(),
         };
         if let Some(existing) = self.dispatched.iter().find(|intent| intent.seq == seq) {
-            if !effect_bearing(kind) && existing.kind == kind && existing.req_hash == req_hash {
+            if self.may_redispatch(existing, kind, req_hash) {
                 return Ok(());
             }
             return Err(JournalError::UnknownOutcome {
@@ -349,6 +449,9 @@ impl Journal {
         req_hash: String,
         result: serde_json::Value,
     ) -> Result<(), JournalError> {
+        if self.redispatch.contains(&seq) {
+            return self.replace_redispatched(seq, kind, req_hash, result);
+        }
         let entry = JournalEntry {
             seq,
             kind: kind.to_string(),
@@ -378,23 +481,189 @@ impl Journal {
         Ok(())
     }
 
+    /// Resume of a failure recorded before R-40, with no escaped range: only the trailing entry is pruned, and only
+    /// when it is the host error the failure names (the 6a391cf6 behaviour).
     pub fn prune_trailing_host_error(
         &mut self,
         failure_detail: &str,
     ) -> Result<bool, JournalError> {
-        let Some(last) = self.entries.last() else {
-            return Ok(false);
+        self.prune_trailing_entry(Some(failure_detail))
+    }
+
+    /// R-40: resume of a failure whose record names `escaped`, the seqs of the host call that ended the run (a
+    /// `parallel()` batch: all of its jobs). Run on every load, so a restart before the replacement recovers again.
+    /// The marked `NotDispatched` entries in that range are spawned fresh (and stop counting as reservations), and a
+    /// trailing host error in it is pruned. Once the run has journaled or dispatched an effect (an agent or a scratch
+    /// write) past the range, that failure is history and nothing is recovered (R-43); an agent the host proved it
+    /// never dispatched, and its intent, is not such an effect (R-44), unless its seq has an acked child in
+    /// `acked`, which proves an attempt went out (R-53). Read-only calls past it (a
+    /// catch handler's `budget()`) are dropped, entries and intents, so the resumed run re-issues whatever it calls
+    /// there.
+    pub fn recover_escaped(
+        &mut self,
+        escaped: std::ops::Range<u64>,
+        acked: &std::collections::BTreeSet<u64>,
+    ) -> Result<bool, JournalError> {
+        self.redispatch.clear();
+        let never_ran = |seq: u64| {
+            usize::try_from(seq)
+                .ok()
+                .and_then(|index| self.entries.get(index))
+                .is_some_and(|entry| entry.seq == seq && is_not_dispatched(entry))
+                && !acked.contains(&seq)
         };
-        // A host failure may follow a partial effect. Never remove its durable
-        // completion and silently redispatch an effect-bearing operation.
-        if effect_bearing(&last.kind) && self.dispatched.iter().any(|intent| intent.seq == last.seq)
+        if escaped.is_empty()
+            || self.entries.iter().any(|entry| {
+                entry.seq >= escaped.end
+                    && effect_bearing(&entry.kind)
+                    && (!is_not_dispatched(entry) || acked.contains(&entry.seq))
+            })
+            || self.dispatched.iter().any(|intent| {
+                intent.seq >= escaped.end && effect_bearing(&intent.kind) && !never_ran(intent.seq)
+            })
         {
             return Ok(false);
         }
-        let Some(message) = last.result.get(HOST_ERROR_KEY).and_then(|v| v.as_str()) else {
+        let kept = usize::try_from(escaped.end)
+            .unwrap_or(usize::MAX)
+            .min(self.entries.len());
+        let redispatch: std::collections::BTreeSet<u64> = self.entries[..kept]
+            .iter()
+            .filter(|entry| escaped.contains(&entry.seq) && is_not_dispatched(entry))
+            .map(|entry| entry.seq)
+            .collect();
+        let prune_tail = kept
+            .checked_sub(1)
+            .and_then(|last| self.entries.get(last))
+            .is_some_and(|last| {
+                escaped.contains(&last.seq) && !is_not_dispatched(last) && self.prunable(last)
+            });
+        if redispatch.is_empty() && !prune_tail {
+            return Ok(false);
+        }
+        if self
+            .dispatched
+            .iter()
+            .any(|intent| intent.seq >= escaped.end)
+        {
+            self.dispatched.retain(|intent| intent.seq < escaped.end);
+            if let Some(path) = &self.path {
+                let mut content = Vec::new();
+                for intent in &self.dispatched {
+                    serde_json::to_writer(&mut content, intent)
+                        .map_err(|error| JournalError::Io(std::io::Error::other(error)))?;
+                    content.push(b'\n');
+                }
+                replace_file(&path.with_extension("dispatch-v2.jsonl"), &content)?;
+            }
+        }
+        if kept < self.entries.len() {
+            let entries = self.entries[..kept].to_vec();
+            self.rewrite_entries(entries, escaped.start)?;
+        }
+        self.redispatch = redispatch;
+        if prune_tail {
+            self.prune_trailing_entry(None)?;
+        }
+        Ok(true)
+    }
+
+    /// Replace a pruned `NotDispatched` entry with the fresh job's result. The entries after it stay, so the
+    /// file is rewritten whole and swapped in atomically.
+    fn replace_redispatched(
+        &mut self,
+        seq: u64,
+        kind: &str,
+        req_hash: String,
+        result: serde_json::Value,
+    ) -> Result<(), JournalError> {
+        let mut entries = self.entries.clone();
+        let Some(slot) = usize::try_from(seq)
+            .ok()
+            .and_then(|index| entries.get_mut(index))
+            .filter(|slot| slot.kind == kind)
+        else {
+            return Err(JournalError::Divergence {
+                seq,
+                kind: kind.to_string(),
+            });
+        };
+        slot.req_hash = req_hash;
+        slot.result = result;
+        slot.at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.rewrite_entries(entries, seq)?;
+        self.redispatch.remove(&seq);
+        Ok(())
+    }
+
+    /// Swap `entries` in as the whole journal file, atomically. `seq` names the change in a `Full` error.
+    fn rewrite_entries(
+        &mut self,
+        entries: Vec<JournalEntry>,
+        seq: u64,
+    ) -> Result<(), JournalError> {
+        let mut content = if self.versioned {
+            V2_HEADER.to_vec()
+        } else {
+            Vec::new()
+        };
+        let mut last_line_start = None;
+        for entry in &entries {
+            last_line_start = Some(content.len() as u64);
+            serde_json::to_writer(&mut content, entry)
+                .map_err(|error| JournalError::Io(std::io::Error::other(error)))?;
+            content.push(b'\n');
+        }
+        let bytes = content.len() as u64;
+        if bytes > MAX_JOURNAL_BYTES {
+            return Err(JournalError::Full {
+                seq,
+                limit: MAX_JOURNAL_BYTES,
+            });
+        }
+        if let Some(path) = &self.path {
+            replace_file(path, &content)?;
+        }
+        self.entries = entries;
+        self.bytes = bytes;
+        self.last_line_start = last_line_start;
+        Ok(())
+    }
+
+    /// Whether [`Self::prune_trailing_entry`] may remove `last`: a host error, and not a completion of an effect
+    /// that went out.
+    fn prunable(&self, last: &JournalEntry) -> bool {
+        // A host failure may follow a partial effect. Never remove its durable
+        // completion and silently redispatch an effect-bearing operation, unless the
+        // host proved it failed before the dispatch (R-12(f)).
+        !(effect_bearing(&last.kind)
+            && self.dispatched.iter().any(|intent| intent.seq == last.seq)
+            && last.result.get(NOT_DISPATCHED_KEY) != Some(&serde_json::Value::Bool(true)))
+            && last
+                .result
+                .get(HOST_ERROR_KEY)
+                .and_then(|v| v.as_str())
+                .is_some_and(|message| !message.is_empty())
+    }
+
+    /// `failure_detail`: the legacy check that the failure names this entry's error; `None` when the escaped range
+    /// already says so.
+    fn prune_trailing_entry(&mut self, failure_detail: Option<&str>) -> Result<bool, JournalError> {
+        let Some(last) = self.entries.last() else {
             return Ok(false);
         };
-        if message.is_empty() || !failure_detail.contains(message) {
+        if !self.prunable(last) {
+            return Ok(false);
+        }
+        let message = last
+            .result
+            .get(HOST_ERROR_KEY)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if failure_detail.is_some_and(|detail| !detail.contains(message)) {
             return Ok(false);
         }
         let Some(new_len) = self.last_line_start else {
@@ -410,6 +679,12 @@ impl Journal {
         self.last_line_start = None;
         Ok(true)
     }
+}
+
+/// An agent the host proved it never dispatched (R-12(f)).
+fn is_not_dispatched(entry: &JournalEntry) -> bool {
+    entry.kind == "spawn_agent"
+        && entry.result.get(NOT_DISPATCHED_KEY) == Some(&serde_json::Value::Bool(true))
 }
 
 fn read_journal_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -531,6 +806,22 @@ fn create_new_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Atomically replace the file at `path` with `content`: temp file, fsync, rename, directory fsync.
+fn replace_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("rewrite.tmp");
+    match std::fs::remove_file(&tmp) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    create_new_file(&tmp, content)?;
+    std::fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
 fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     create_parent_owner_only(path)?;
     let mut file = owner_only(std::fs::OpenOptions::new().create(true).append(true)).open(path)?;
@@ -615,6 +906,81 @@ mod tests {
             Journal::load(path).is_err(),
             "missing recovery metadata must fail closed"
         );
+    }
+
+    /// F1 §3.2: on the resume path an unmatched intent continues only on acked evidence. A child whose
+    /// session is on disk resumes, a seq the acked map lacks never started, anything else stays Unknown, and a
+    /// divergent hash (an edited script) still refuses.
+    #[test]
+    fn reconcile_resumes_or_spawns_fresh_only_on_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let mut journal = Journal::create(path.clone()).unwrap();
+        for seq in 0..4 {
+            journal.dispatch(seq, "spawn_agent", "h").unwrap();
+        }
+        journal.dispatch(4, "write_scratch_file", "w").unwrap();
+        drop(journal);
+
+        let mut restored = Journal::load(path.clone()).unwrap();
+        assert_eq!(
+            restored.reconcile(0),
+            Reconcile::Unknown,
+            "off until enabled"
+        );
+        restored.enable_reconcile(Some(std::collections::BTreeMap::from([
+            (0, Some("child-0".to_string())),
+            (1, None),
+        ])));
+        assert_eq!(restored.reconcile(0), Reconcile::Resume("child-0".into()));
+        assert_eq!(
+            restored.reconcile(1),
+            Reconcile::Unknown,
+            "no session on disk"
+        );
+        assert_eq!(
+            restored.reconcile(2),
+            Reconcile::Fresh,
+            "absent from the acked map"
+        );
+        assert_eq!(restored.replay(0, "spawn_agent", "h").unwrap(), None);
+        assert!(matches!(
+            restored.replay(1, "spawn_agent", "h"),
+            Err(JournalError::UnknownOutcome { .. })
+        ));
+        assert_eq!(restored.replay(2, "spawn_agent", "h").unwrap(), None);
+        assert!(
+            matches!(
+                restored.replay(3, "spawn_agent", "edited"),
+                Err(JournalError::UnknownOutcome { .. })
+            ),
+            "a divergent hash still refuses"
+        );
+        assert_eq!(restored.replay(4, "write_scratch_file", "w").unwrap(), None);
+        restored.dispatch(0, "spawn_agent", "h").unwrap();
+        restored.dispatch(2, "spawn_agent", "h").unwrap();
+        restored.dispatch(4, "write_scratch_file", "w").unwrap();
+        let sidecar = std::fs::read_to_string(path.with_extension("dispatch-v2.jsonl")).unwrap();
+        assert_eq!(
+            sidecar.lines().count(),
+            5,
+            "a re-dispatch appends no second intent"
+        );
+        restored
+            .record(0, "spawn_agent", "h".into(), serde_json::json!("done"))
+            .unwrap();
+
+        let mut legacy = Journal::load(path).unwrap();
+        legacy.enable_reconcile(None);
+        assert_eq!(
+            legacy.reconcile(2),
+            Reconcile::Unknown,
+            "a legacy run has no evidence"
+        );
+        assert!(matches!(
+            legacy.replay(2, "spawn_agent", "h"),
+            Err(JournalError::UnknownOutcome { .. })
+        ));
     }
 
     /// P45: a run paused or stopped before its first journaled step resumes as a fresh start. The
@@ -1103,6 +1469,127 @@ mod tests {
         );
         assert_eq!(journal.len(), 1);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    /// R-53 (Fable R7 H1, second guard): a marked entry past the range whose seq has an acked child did go out (an
+    /// earlier attempt of that call dispatched), so it blocks recovery like any other effect.
+    #[test]
+    fn recover_escaped_is_blocked_by_a_marked_entry_with_an_acked_child() {
+        let marked = serde_json::json!({ HOST_ERROR_KEY: "boom", NOT_DISPATCHED_KEY: true });
+        let mut journal = Journal::new(None);
+        for seq in [0, 1] {
+            journal
+                .dispatch(seq, "spawn_agent", &format!("h{seq}"))
+                .unwrap();
+            journal
+                .record(seq, "spawn_agent", format!("h{seq}"), marked.clone())
+                .unwrap();
+        }
+        assert!(
+            !journal
+                .recover_escaped(0..1, &std::collections::BTreeSet::from([1]))
+                .unwrap(),
+            "seq 1 has an acked child"
+        );
+        assert!(journal.covers(0) && journal.covers(1));
+        assert!(
+            journal.recover_escaped(0..1, &Default::default()).unwrap(),
+            "no acked child: seq 1 never ran (R-44(b))"
+        );
+    }
+
+    /// R-40: only marked entries inside the escaped range are selected, and once the run journaled past the range
+    /// the failure is history: nothing is selected and the reservation count is whole again.
+    #[test]
+    fn recover_escaped_selects_only_marked_entries_in_range_until_the_run_moves_past_it() {
+        let not_dispatched =
+            serde_json::json!({ HOST_ERROR_KEY: "boom", NOT_DISPATCHED_KEY: true });
+        let mut journal = Journal::new(None);
+        for (seq, result) in [
+            (0, not_dispatched.clone()),
+            (1, serde_json::json!({"ok": true})),
+            (2, not_dispatched.clone()),
+            (3, serde_json::json!({"ok": true})),
+        ] {
+            journal
+                .record(seq, "spawn_agent", format!("h{seq}"), result)
+                .unwrap();
+        }
+        assert!(journal.recover_escaped(2..4, &Default::default()).unwrap());
+        assert!(journal.covers(0) && journal.covers(1) && !journal.covers(2));
+        assert_eq!(journal.agent_reservation_count(), 3);
+        assert!(
+            !journal.recover_escaped(1..2, &Default::default()).unwrap(),
+            "no marked entry in range"
+        );
+        assert!(journal.covers(2));
+        assert!(
+            !journal.recover_escaped(0..1, &Default::default()).unwrap(),
+            "the run moved past seq 0"
+        );
+        assert_eq!(journal.agent_reservation_count(), 4);
+    }
+
+    /// R-43 (Fable R5 M2): the guard's intent arm. An agent intent past the range means the run dispatched past the
+    /// failure, so nothing is recovered.
+    #[test]
+    fn recover_escaped_is_blocked_by_an_agent_intent_past_the_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::create(dir.path().join("journal.jsonl")).unwrap();
+        journal.dispatch(0, "spawn_agent", "h0").unwrap();
+        journal
+            .record(
+                0,
+                "spawn_agent",
+                "h0".into(),
+                serde_json::json!({ HOST_ERROR_KEY: "boom", NOT_DISPATCHED_KEY: true }),
+            )
+            .unwrap();
+        journal.dispatch(1, "spawn_agent", "h1").unwrap();
+        assert!(!journal.recover_escaped(0..1, &Default::default()).unwrap());
+        assert!(journal.covers(0));
+    }
+
+    /// R-43: read-only calls past the range (a catch handler's `budget()`, one still in flight) do not block recovery.
+    /// They are dropped, entries and intents, durably, so the resumed run's next call at that seq does not diverge.
+    #[test]
+    fn recover_escaped_drops_read_only_calls_past_the_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let mut journal = Journal::create(path.clone()).unwrap();
+        journal.dispatch(0, "spawn_agent", "h0").unwrap();
+        journal
+            .record(
+                0,
+                "spawn_agent",
+                "h0".into(),
+                serde_json::json!({ HOST_ERROR_KEY: "boom", NOT_DISPATCHED_KEY: true }),
+            )
+            .unwrap();
+        journal.dispatch(1, "budget", "hb").unwrap();
+        journal
+            .record(1, "budget", "hb".into(), serde_json::json!({"spent": 0}))
+            .unwrap();
+        journal.dispatch(2, "budget", "hb").unwrap();
+        assert!(journal.recover_escaped(0..1, &Default::default()).unwrap());
+        assert_eq!(journal.len(), 1);
+        assert!(!journal.covers(0));
+        for mut journal in [journal, Journal::load(path.clone()).unwrap()] {
+            assert_eq!(journal.len(), 1);
+            assert!(
+                journal.recover_escaped(0..1, &Default::default()).unwrap(),
+                "recomputed on load"
+            );
+            assert!(!journal.covers(0));
+            for seq in [1, 2] {
+                assert_eq!(
+                    journal
+                        .replay(seq, "spawn_agent", &format!("other{seq}"))
+                        .unwrap(),
+                    None
+                );
+            }
+        }
     }
 
     #[test]

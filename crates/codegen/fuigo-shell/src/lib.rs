@@ -44,6 +44,7 @@ pub use peer_inbox::win_evidence as win_peer_evidence;
 pub mod managed_config;
 pub mod mcp_doctor;
 pub use fuigo_models as models;
+pub mod phone;
 pub mod plugin;
 pub mod relay;
 pub mod remote;
@@ -68,3 +69,13 @@ pub mod upload;
 pub mod util;
 #[doc(hidden)]
 pub mod waterfall;
+
+#[cfg(test)]
+fn assert_g0(bytes: Vec<u8>, expected: &str) {
+    use sha2::{Digest, Sha256};
+
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected);
+    let mut mutant = bytes;
+    mutant[0] ^= 1;
+    assert_ne!(format!("{:x}", Sha256::digest(&mutant)), expected);
+}

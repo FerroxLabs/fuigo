@@ -83,6 +83,7 @@ pub(super) fn open_usage_info_modal(
 
     let mut effects = Vec::new();
     if let Some(session_id) = session_id {
+        state.warnings = crate::views::usage_modal::session_warnings(agent);
         effects.push(Effect::ShowContextInfo {
             agent_id: id,
             session_id: session_id.clone(),
@@ -185,17 +186,24 @@ pub(super) fn dispatch_open_folder_trust(app: &mut AppView) -> Vec<Effect> {
         return vec![];
     };
     let snapshot = crate::views::trust_modal::TrustSnapshot::read(&agent.session.cwd);
-    agent.active_modal = Some(crate::views::modal::ActiveModal::FolderTrust {
-        state: Box::new(crate::views::trust_modal::TrustModalState::new(snapshot)),
-    });
-    vec![]
+    let state = Box::new(crate::views::trust_modal::TrustModalState::new(snapshot));
+    let request_id = state.request_id;
+    agent.active_modal = Some(crate::views::modal::ActiveModal::FolderTrust { state });
+    let Some(session_id) = agent.session.session_id.clone() else {
+        return vec![];
+    };
+    vec![Effect::FetchRecentlyBlocked {
+        agent_id: id,
+        session_id,
+        request_id,
+    }]
 }
 
 /// The toast for [`dispatch_decline_folder_trust`]'s result.
 pub(super) fn decline_toast(shown: &str, saved: &Result<(), std::io::Error>) -> String {
     match saved {
         Ok(()) => format!(
-            "Stopped trusting {shown}. Sessions already open there keep their settings until reopened."
+            "Stopped trusting {shown}. Its hooks no longer run. Sessions already open there keep their other settings until reopened."
         ),
         // The "no" holds only in this pager process; the agent and new sessions decide from the store, so the folder
         // is still trusted there (Fable r1 M2).

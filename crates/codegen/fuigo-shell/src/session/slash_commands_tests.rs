@@ -154,7 +154,7 @@ fn make_skill(name: &str, user_invocable: bool) -> SkillInfo {
         paths: None,
         enabled: true,
         body: None,
-        content_root: None,
+        ..Default::default()
     }
 }
 
@@ -396,6 +396,8 @@ async fn build_skill_information_for_refs_loads_and_wraps() {
     let info = build_skill_information_for_refs(&parsed, &skills, "sid-1")
         .await
         .expect("skill body must load");
+    assert!(info.forks.is_empty());
+    let info = info.render();
     assert!(info.starts_with("<skill_information>"), "got: {info}");
     assert!(
         info.contains("<skill name=\"commit\" args=\"fix typo\">"),
@@ -410,9 +412,10 @@ async fn build_skill_information_for_refs_loads_and_wraps() {
     let missing = vec![make_skill("ghost", true)];
     let parsed =
         parse_skill_references("/ghost", &missing, all_gated()).expect("known skill must parse");
-    assert_eq!(
-        build_skill_information_for_refs(&parsed, &missing, "sid-1").await,
-        None
+    assert!(
+        build_skill_information_for_refs(&parsed, &missing, "sid-1")
+            .await
+            .is_none()
     );
 }
 
@@ -479,6 +482,61 @@ fn resolve_loop_without_args_uses_bare_command_display_text() {
             .and_then(|v| v.as_str()),
         Some("/loop")
     );
+}
+
+/// `/loop run lint` must not resolve to a bare control: only a task id of the session makes it one, and the resolver
+/// cannot see the tasks, so it hands the turn the prompt to schedule as well. Controls with no task id stay controls.
+#[test]
+fn resolve_loop_task_word_is_not_a_bare_control() {
+    let resolve_loop = |args: &str| {
+        super::resolve_human_intent(
+            vec![text_block(&format!("/loop {args}"))],
+            &[],
+            all_gated(),
+            SkillSlashRewrite::default(),
+            &[],
+            LoopFireMode::Detached,
+        )
+        .unwrap_err()
+    };
+    for args in ["run lint", "pause lint", "resume lint"] {
+        let outcome = resolve_loop(args);
+        assert!(
+            matches!(outcome, SlashCommandOutcome::SchedulerTaskOrPrompt { .. }),
+            "/loop {args} must not be a control without a task of the session: {outcome:?}"
+        );
+    }
+    assert!(matches!(
+        resolve_loop("list"),
+        SlashCommandOutcome::Scheduler(Ok(crate::extensions::task::SchedulerControl::List))
+    ));
+}
+
+/// A word shaped like a task id (a typo, an expired task, a task of another session) stays a control and reports
+/// "no such task"; it never becomes a recurring prompt.
+#[test]
+fn resolve_loop_task_id_shaped_word_stays_a_control() {
+    use crate::extensions::task::SchedulerControl;
+    let stale = "0193a5b2-7c1d-7e00-8a00-00000000000f";
+    for (verb, expected) in [
+        ("pause", SchedulerControl::Pause { id: stale.into() }),
+        ("resume", SchedulerControl::Resume { id: stale.into() }),
+        ("run", SchedulerControl::Run { id: stale.into() }),
+    ] {
+        let outcome = super::resolve_human_intent(
+            vec![text_block(&format!("/loop {verb} {stale}"))],
+            &[],
+            all_gated(),
+            SkillSlashRewrite::default(),
+            &[],
+            LoopFireMode::Detached,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&outcome, SlashCommandOutcome::Scheduler(Ok(control)) if *control == expected),
+            "/loop {verb} <task id> must stay a control: {outcome:?}"
+        );
+    }
 }
 
 #[test]
@@ -611,6 +669,8 @@ fn available_commands_orders_builtins_first() {
             "hooks-list",
             "hooks-add",
             "hooks-remove",
+            // F1 lane A: peer messaging is on by default, so `/peers` is offered.
+            "peers",
             "hooks-untrust",
             "plugins",
             "reload-plugins",
@@ -1058,7 +1118,7 @@ fn make_scoped_skill(name: &str, scope: SkillScope) -> SkillInfo {
         paths: None,
         enabled: true,
         body: None,
-        content_root: None,
+        ..Default::default()
     }
 }
 
@@ -1257,6 +1317,28 @@ fn inspect_reserved_names_exclude_gated_shell_builtins() {
     assert!(super::is_reserved_slash_name("HOOKS-ADD"));
     assert!(!super::is_reserved_slash_name("flush"));
     assert!(!super::is_reserved_slash_name("deploy"));
+}
+
+/// REVIEW-4 item 5: `/remote` and `/rc` are the pager's only in a build with a relay; in this one (no relay) a skill
+/// named `remote` or `rc` keeps its bare name, and a relay build reserves both.
+#[test]
+fn remote_and_rc_are_reserved_only_with_a_relay() {
+    assert!(
+        crate::phone::RELAY_URL.is_none(),
+        "this test reads the default build"
+    );
+    for name in ["remote", "rc"] {
+        assert!(!super::is_reserved_slash_name(name), "{name}");
+        let skills = vec![make_scoped_skill(name, SkillScope::Local)];
+        let commands = available_commands(&skills, all_gated(), &[]);
+        assert!(
+            commands.iter().any(|c| c.name == name),
+            "{name} lost its bare name: {:?}",
+            commands.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()
+        );
+        assert!(!super::pager_command_keys_with(false).any(|key| key == name));
+        assert!(super::pager_command_keys_with(true).any(|key| key == name));
+    }
 }
 
 #[test]

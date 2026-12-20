@@ -13,6 +13,7 @@ pub mod params_validation;
 pub mod process_manager;
 pub mod requirements;
 pub mod resources;
+pub mod rule_kind;
 pub mod schema;
 pub mod session_mode;
 pub mod skill_discovery_tracker;

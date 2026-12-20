@@ -74,6 +74,18 @@ pub trait AsyncFileSystem: Send + Sync {
 
     async fn write_file(&self, path: &Path, data: &[u8]) -> Result<(), ComputerError>;
 
+    /// [`Self::write_file`], then what the write left at `path` (R-42). The local backend takes it from the write
+    /// itself, so a swap right after the write can never match it (R-45 (c)). The default cannot tell (an ACP client's
+    /// file system is on another machine), so it says `Unavailable`, never a later look at this disk (R-55).
+    async fn write_file_identity(
+        &self,
+        path: &Path,
+        data: &[u8],
+    ) -> Result<Option<crate::notification::types::FileIdentity>, ComputerError> {
+        self.write_file(path, data).await?;
+        Ok(Some(crate::notification::types::FileIdentity::Unavailable))
+    }
+
     async fn delete_file(&self, path: &Path) -> Result<(), ComputerError>;
 
     /// Whether `path` exists as a readable regular file, without reading
@@ -225,6 +237,7 @@ pub enum TaskKind {
 
 #[derive(Clone)]
 pub struct TerminalRunResult {
+    pub cwd_after: Option<PathBuf>,
     pub combined_output: String,
     pub exit_code: Option<i32>,
     pub truncated: bool,
@@ -402,8 +415,19 @@ pub struct BackgroundedForeground {
 /// Implemented by:
 /// - `LocalTerminalBackend` (in fuigo-tools, spawns processes)
 /// - `AcpTerminalBackend` (in fuigo-shell, calls ACP protocol)
+#[derive(Default)]
+pub struct HookExportIssues {
+    pub denied: bool,
+    pub dropped: bool,
+}
+
 #[async_trait::async_trait]
 pub trait TerminalBackend: Send + Sync {
+    /// Whether commands run on the ACP client's machine, not in this process's filesystem (R-30(a)).
+    fn runs_on_client(&self) -> bool {
+        false
+    }
+
     /// Run a command. Blocks until completion or timeout.
     async fn run(&self, request: TerminalRunRequest) -> Result<TerminalRunResult, ComputerError>;
 
@@ -439,6 +463,20 @@ pub trait TerminalBackend: Send + Sync {
     /// Used on a shared terminal backend so a subagent's cancel doesn't
     /// kill the parent's foreground commands.
     async fn kill_foreground_commands_by_owner(&self, _owner_session_id: &str) {}
+
+    /// Like [`Self::kill_foreground_commands_by_owner`], but returns only once the commands are killed and
+    /// settled. A Code Mode batch uses it so its commands end before its one outer result.
+    async fn settle_foreground_commands_by_owner(&self, owner_session_id: &str) {
+        self.kill_foreground_commands_by_owner(owner_session_id)
+            .await;
+    }
+
+    /// A Code Mode batch was ending when the turn was stopped, and its step may have started an ordinary foreground
+    /// command after the batch ended. Kill this owner's such command. Never called when no batch was ending.
+    async fn kill_foreground_commands_after_batch(&self, owner_session_id: &str) {
+        self.kill_foreground_commands_by_owner(owner_session_id)
+            .await;
+    }
 
     /// Kill all running background tasks.
     /// Used during subagent teardown to clean up orphaned processes.
@@ -505,6 +543,16 @@ pub trait TerminalBackend: Send + Sync {
     /// cannot tell that way. Read at every turn end (prompt scope, 1.0.48), so it must stay cheap.
     async fn live_task_count(&self) -> Option<usize> {
         None
+    }
+
+    /// Apply a command hook's environment to subsequent commands.
+    async fn apply_hook_exports(&self, _cwd: &Path, _body: String) -> HookExportIssues {
+        HookExportIssues::default()
+    }
+
+    /// Whether this backend tracks a persistent shell's cwd, even before the shell starts.
+    fn tracks_shell_cwd(&self) -> bool {
+        false
     }
 
     /// Return the persistent shell's current working directory, if persistent

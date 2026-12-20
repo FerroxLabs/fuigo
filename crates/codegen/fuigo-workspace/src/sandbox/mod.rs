@@ -320,6 +320,8 @@ struct ModeStamp {
     workspace_file: FileStamp,
     user_file: FileStamp,
     managed_file: FileStamp,
+    /// The CLI `config.toml`, for `permission.block_writes_outside_working_directories` (R-82).
+    cli_config_file: FileStamp,
 }
 
 fn file_stamp(path: &Path) -> FileStamp {
@@ -467,6 +469,7 @@ pub struct WorkspaceSandbox {
     mode: parking_lot::Mutex<ModeCache>,
     calls: parking_lot::Mutex<CallTable>,
     observe: parking_lot::Mutex<ObserveSummary>,
+    network_denials: parking_lot::Mutex<std::collections::VecDeque<network::NetworkDenial>>,
     /// Informational-card acknowledgements and session ends, spawned off the call that raised them.
     tasks: OwnedTasks,
     /// One grantable card per hub session at a time ([`WorkspaceSandbox::card_turn`]); an entry
@@ -577,6 +580,7 @@ impl WorkspaceSandbox {
             mode: parking_lot::Mutex::new(ModeCache::default()),
             calls: parking_lot::Mutex::new(CallTable::default()),
             observe: parking_lot::Mutex::new(ObserveSummary::default()),
+            network_denials: Default::default(),
             tasks: OwnedTasks::default(),
             card_turns: parking_lot::Mutex::new(HashMap::new()),
             network: arc_swap::ArcSwapOption::from(None),
@@ -902,6 +906,7 @@ impl WorkspaceSandbox {
             workspace_file: file_stamp(&crate::sandbox_mode::workspace_config_path(&self.root)),
             user_file: file_stamp(&crate::sandbox_mode::user_config_path(&self.fuigo_home)),
             managed_file: file_stamp(&crate::sandbox_mode::managed_config_path(&self.fuigo_home)),
+            cli_config_file: file_stamp(&self.fuigo_home.join(fuigo_config::USER_CONFIG_FILENAME)),
         }
     }
 

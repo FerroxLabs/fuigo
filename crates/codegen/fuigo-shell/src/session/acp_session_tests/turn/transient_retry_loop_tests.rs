@@ -131,6 +131,145 @@ fn transient_5xx_resubmits_until_success() {
     });
 }
 
+// Round 1 borrows model-x's known window from another endpoint, vetoes the 502 retry,
+// and enters overflow recovery instead of emitting the server-error retry asserted below.
+#[test]
+fn fluxfit2_request_building_keeps_endpoint_collision_502_an_outage() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    on_session_stack(|| {
+        let _home = fuigo_test_support::FuigoHome::new();
+        run_paused(|| async {
+            use super::rate_limit_backoff_tests::{drain_gateway, drain_persistence};
+            use super::support::create_test_actor_ex;
+            use crate::agent::config::{Config, ModelEntry};
+            use std::sync::Arc;
+
+            const FLUX: &str = "http://api.fluxrouter.ai/v1";
+            let server =
+                MockInferenceServer::start_with_models(vec![MockModelEntry::new("model-x")])
+                    .await
+                    .unwrap();
+            server.enqueue_response("/v1/responses", ScriptedResponse::text(502, "Bad Gateway"));
+            let _proxies: Vec<_> = ["HTTP_PROXY", "http_proxy"]
+                .map(|key| fuigo_test_support::EnvGuard::set(key, server.origin()))
+                .into();
+            let _no_proxy: Vec<_> = ["NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"]
+                .map(fuigo_test_support::EnvGuard::unset)
+                .into();
+
+            let (gateway_tx, gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let retries = drain_gateway(gateway_rx);
+            let (persistence_tx, persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+            drain_persistence(persistence_rx);
+            // A dropped session queue sends the retry notice straight to the gateway, as `actor_under_test` does;
+            // a held, unpumped one swallows it.
+            let (mut actor, _) =
+                create_test_actor_ex(0, 200_000, 100, gateway_tx, persistence_tx).await;
+            let mut config = Config::default();
+            config.endpoints.fuigo_api_base_url = FLUX.to_string();
+            let mut known = ModelEntry::fallback("model-x", &config.endpoints);
+            known.info.base_url = "https://elsewhere.invalid/v1".to_string();
+            known.info.context_window = std::num::NonZeroU64::new(400_000).unwrap();
+            known.info.window_unknown = false;
+            let mut unknown = ModelEntry::fallback("model-x", &config.endpoints);
+            unknown.info.window_unknown = true;
+            actor.models_manager = crate::agent::models::ModelsManager::new(
+                None,
+                [
+                    ("model-x".to_string(), known),
+                    ("via-flux".to_string(), unknown),
+                ]
+                .into_iter()
+                .collect(),
+                agent_client_protocol::ModelId::new("via-flux"),
+                Arc::new(crate::auth::AuthManager::new(
+                    _home.path(),
+                    crate::auth::FuigoComConfig::default(),
+                )),
+                config,
+            );
+            let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            cfg.base_url = FLUX.to_string();
+            cfg.model = "model-x".to_string();
+            cfg.api_backend = fuigo_sampling_types::ApiBackend::Responses;
+            cfg.max_retries = Some(0);
+            actor.chat_state_handle.update_sampling_config(cfg);
+            actor.max_retries = 0;
+            actor.transient_retry_enabled = true;
+            // Hold automatic compaction off so the oversized request reaches the sampler.
+            actor.compaction.auto_compact_suppressed.store(
+                crate::session::compaction_config::SUPPRESS_STICKY,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            actor.chat_state_handle.replace_conversation(vec![
+                fuigo_sampling_types::ConversationItem::user("word ".repeat(170_000)),
+            ]);
+            let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+            actor.sampler_handle = fuigo_sampler::SamplerActor::spawn(
+                fuigo_sampler::SamplerConfig {
+                    base_url: FLUX.to_string(),
+                    model: "model-x".to_string(),
+                    api_backend: fuigo_sampler::ApiBackend::Responses,
+                    ..Default::default()
+                },
+                sampler_surfaces_5xx(),
+                event_tx,
+            );
+            let actor = Arc::new(actor);
+            let drainer = actor.clone();
+            tokio::task::spawn_local(async move {
+                while let Some(event) = event_rx.recv().await {
+                    drainer.handle_sampling_event(event).await;
+                }
+            });
+            let built = super::rate_limit_backoff_tests::conversation_request(&actor).await;
+            assert_eq!(built.model.as_deref(), Some("model-x"));
+            assert!(
+                fuigo_chat_state::estimate_request_tokens(&built.items, &built.tools) > 200_000
+            );
+
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(300),
+                actor.process_conversation_turn_with_recovery(
+                    "req-fluxfit2-collision",
+                    None,
+                    None,
+                    None,
+                    &mut length_salvage::LengthSalvage::new(None),
+                ),
+            )
+            .await
+            .expect("turn finishes");
+            pump_local_tasks().await;
+            assert!(outcome.is_ok(), "{:?}", outcome.err());
+            assert_eq!(server.request_count_for("/v1/responses"), 2);
+            assert_eq!(
+                retrying_events(&retries),
+                vec![(1, 3, "Server error; retrying request".to_string())]
+            );
+            let bodies = server.request_bodies();
+            assert_eq!(
+                bodies[0]["input"], bodies[1]["input"],
+                "the outage keeps history whole"
+            );
+            assert_eq!(bodies[0]["model"], "model-x");
+            assert_eq!(
+                actor
+                    .chat_state_handle
+                    .get_sampling_config()
+                    .await
+                    .unwrap()
+                    .context_window
+                    .get(),
+                200_000,
+                "the unknown route keeps its working default"
+            );
+        })
+    });
+}
+
 #[test]
 fn transient_5xx_exhausts_to_the_original_terminal() {
     on_session_stack(|| {

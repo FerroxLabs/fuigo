@@ -33,7 +33,7 @@ use crate::permission::gate_preflight::{EditTargetSpellings, GatePreflight};
 use crate::permission::policy::{CompiledPolicy, ShellWord};
 use crate::permission::prompter::{AcpPrompter, PromptOutcome, PromptOutcomeKind};
 use crate::permission::shell_access::{
-    command_write_paths_split, edit_target_protection, is_creation_program, is_safe_write_sink,
+    command_write_paths_split, file_edit_protection, is_creation_program, is_safe_write_sink,
     tree_has_opaque_shell, words_are_opaque_shell,
 };
 use crate::permission::state::{PermissionState, persist_state, replace_state_on_disk};
@@ -151,6 +151,8 @@ pub struct ModeView {
     /// 1.0.36 item a: the session's own launch policy file (pinned), carried so subagents and workflows that build their
     /// own actor get the same snapshot. `None` for an ungoverned session.
     pub launch_policy: Option<Arc<crate::permission::launch_policy::LaunchPolicy>>,
+    /// W-SEC-05: the session's recent policy denials.
+    pub recently_blocked: RecentlyBlocked,
 }
 
 const PAIR_YOLO: u8 = 0b01;
@@ -176,6 +178,49 @@ fn pair_set_auto(pair: &AtomicU8, enabled: bool) {
     });
 }
 
+/// W-SEC-05: the last [`RecentlyBlocked::MAX`] policy denials (reason, tool, target), in memory, for the "Recently
+/// blocked" list. Shared by every clone of the handle.
+#[derive(Debug, Clone, Default)]
+pub struct RecentlyBlocked(Arc<std::sync::Mutex<std::collections::VecDeque<BlockedEntry>>>);
+
+/// One policy denial in [`RecentlyBlocked`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedEntry {
+    pub reason: String,
+    pub tool: String,
+    pub target: Option<String>,
+    pub at: chrono::DateTime<Utc>,
+}
+
+impl RecentlyBlocked {
+    pub const MAX: usize = 50;
+
+    pub fn push(&self, reason: String, tool: String, target: Option<String>) {
+        let mut ring = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ring.len() == Self::MAX {
+            ring.pop_front();
+        }
+        ring.push_back(BlockedEntry {
+            reason,
+            tool,
+            target,
+            at: Utc::now(),
+        });
+    }
+
+    /// Oldest first.
+    pub fn list(&self) -> Vec<BlockedEntry> {
+        let ring = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ring.iter().cloned().collect()
+    }
+}
+
 impl Default for ModeView {
     fn default() -> Self {
         Self {
@@ -185,6 +230,7 @@ impl Default for ModeView {
             peer_influence: PeerInfluence::new(),
             fallback_cwd: None,
             launch_policy: None,
+            recently_blocked: RecentlyBlocked::default(),
         }
     }
 }
@@ -796,6 +842,20 @@ struct TrustPolicies {
     base_prompt: PromptPolicy,
     /// S1 (1.0.47): the rules of `base` (CLI and user tiers, never the project tier), for the outside-change pre-allow.
     base_rules: Vec<crate::permission::types::PermissionRule>,
+    /// W-SEC-08 (P-63): `auto_mode.ask_tools`; in auto mode a matching call goes to the user first. Tighten only.
+    ask_tools: Option<CompiledPolicy>,
+    /// W-SEC-05 (P-32): the strict outside-write flag (any tier) and the extra roots (user and managed tiers only).
+    block_outside: bool,
+    extra_roots: Vec<std::path::PathBuf>,
+}
+
+/// W-SEC-08: the `auto_mode.ask_tools` rules as a policy whose only answer is `Ask`; `None` when there are none.
+fn ask_tools_policy(config: &crate::permission::types::PermissionConfig) -> Option<CompiledPolicy> {
+    (!config.ask_tools.is_empty()).then(|| {
+        CompiledPolicy::new(crate::permission::types::PermissionConfig::new(
+            config.ask_tools.clone(),
+        ))
+    })
 }
 
 impl TrustPolicies {
@@ -807,6 +867,12 @@ impl TrustPolicies {
             base_rules: config.as_ref().map(|c| c.rules.clone()).unwrap_or_default(),
             base: config.clone().map(CompiledPolicy::new),
             base_prompt: prompt,
+            ask_tools: config.as_ref().and_then(ask_tools_policy),
+            block_outside: config.as_ref().is_some_and(|c| c.block_writes_outside),
+            extra_roots: config
+                .as_ref()
+                .map(|c| c.additional_directories.clone())
+                .unwrap_or_default(),
             project: config.map(CompiledPolicy::new),
             project_prompt: prompt,
         }
@@ -825,12 +891,22 @@ impl TrustPolicies {
         let prompt = |c: &Option<crate::permission::types::PermissionConfig>| {
             c.as_ref().map(|c| c.prompt_policy).unwrap_or_default()
         };
+        let block_outside = [&base, &project]
+            .into_iter()
+            .any(|c| c.as_ref().is_some_and(|c| c.block_writes_outside));
+        let extra_roots = base
+            .as_ref()
+            .map(|c| c.additional_directories.clone())
+            .unwrap_or_default();
         Self {
             generation,
             base_rules: base.as_ref().map(|c| c.rules.clone()).unwrap_or_default(),
             base_prompt: prompt(&base),
             project_prompt: prompt(&project),
+            block_outside,
+            extra_roots,
             base: base.map(CompiledPolicy::new),
+            ask_tools: project.as_ref().and_then(ask_tools_policy),
             project: project.map(CompiledPolicy::new),
         }
     }
@@ -1968,10 +2044,16 @@ fn segment_matches_grant(words: &[String], state: &PermissionState) -> bool {
         && if always_allow_scope_pinned(words) {
             state.allowed_bash_commands.contains(s.as_str())
         } else {
-            state
-                .allowed_bash_commands
-                .iter()
-                .any(|a| grant_prefix_matches_argv(words, a))
+            // `git --no-pager <rest>` and `git -P <rest>` (the review skill's spelling) read like a grant for `git <rest>`.
+            let plain: Option<Vec<String>> = (words.first().is_some_and(|w| w == "git")
+                && words.get(1).is_some_and(|w| w == "--no-pager" || w == "-P"))
+            .then(|| [&words[..1], &words[2..]].concat());
+            state.allowed_bash_commands.iter().any(|a| {
+                grant_prefix_matches_argv(words, a)
+                    || plain
+                        .as_deref()
+                        .is_some_and(|p| grant_prefix_matches_argv(p, a))
+            })
         };
     matched_command_grant
         || state
@@ -1991,13 +2073,40 @@ fn protected_target(
 ) -> Option<crate::permission::shell_access::ProtectedEditReason> {
     match access {
         AccessKind::Edit(path) => {
-            edit_target_protection(&resolve_model_path(real_cwd, display_cwd, path))
+            file_edit_protection(&resolve_model_path(real_cwd, display_cwd, path))
         }
         AccessKind::Bash(_) => {
             bash_evaluation.and_then(|e| bash_protected_write_target(e, real_cwd, display_cwd))
         }
         _ => None,
     }
+}
+
+/// R-134 / R-145(1): THE session fence, one function for the local manager and the hub. A shell command that changes
+/// another session's directory under `<fuigo home>/sessions/` is protected, judged from every directory it runs in
+/// (the request's or exec cwd, a `workdir`, the persistent shell's directory). Its own folder is always the SESSION
+/// cwd's, never a run directory's.
+fn session_fence(
+    access: &AccessKind,
+    run_dirs: &[std::path::PathBuf],
+    session_cwd: &std::path::Path,
+) -> Option<crate::permission::shell_access::ProtectedEditReason> {
+    let AccessKind::Bash(cmd) = access else {
+        return None;
+    };
+    run_dirs
+        .iter()
+        .find_map(|dir| crate::permission::shell_access::other_session_write(cmd, dir, session_cwd))
+}
+
+/// 1.0.36 item a: the refusal for an edit of a pinned launch policy file, local and hub, in every mode.
+pub(crate) const LAUNCH_POLICY_EDIT_REFUSAL: &str =
+    "the launch permission policy file cannot be edited";
+
+/// W-SEC-01 (G-17) / R-145(2): THE refusal rule for a protected write, local and hub: refused under dontAsk and
+/// `alwaysAllow`, and where no prompt can be shown; asked everywhere else.
+pub(crate) fn protected_write_refused(prompt_policy: PromptPolicy, prompt_possible: bool) -> bool {
+    matches!(prompt_policy, PromptPolicy::Deny | PromptPolicy::Allow) || !prompt_possible
 }
 
 /// S6.4: the peer guard's verdict for a shell command of a peer-influenced session. Write targets (redirects, `tee`,
@@ -2023,16 +2132,30 @@ pub(crate) fn peer_bash_denial(
 }
 
 /// [`protected_target`] for a hub-routed call, which has no session grants: the bash command is classified against
-/// empty state, which only decides the protected floor here (P173).
+/// empty state, which only decides the protected floor here (P173). R-145: plus [`session_fence`] from `cwd` (the
+/// directory this pass judges) and the persistent shell's directory, with the session's own folder from `session_cwd`.
 pub(crate) fn hub_protected_target(
     access: &AccessKind,
     cwd: &std::path::Path,
+    session_cwd: &std::path::Path,
+    shell_cwd: Option<&std::path::Path>,
 ) -> Option<crate::permission::shell_access::ProtectedEditReason> {
     let evaluation = match access {
         AccessKind::Bash(cmd) => Some(evaluate_bash(cmd, &PermissionState::default(), true)),
         _ => None,
     };
-    protected_target(access, evaluation.as_ref(), cwd, None)
+    // R-147(1): the fence first, so a command that also hits an older reason (`permission.toml`, a container dir) is
+    // still refused as a fence hit under hub `alwaysAllow`, as on the local manager.
+    let run_dirs: Vec<std::path::PathBuf> = std::iter::once(cwd)
+        .chain(shell_cwd)
+        .map(std::path::Path::to_path_buf)
+        .collect();
+    // A pinned launch policy outranks the fence: it is refused in every mode, as `protected_target` does locally.
+    let older = protected_target(access, evaluation.as_ref(), cwd, None);
+    if older == Some(crate::permission::ProtectedEditReason::LaunchPolicy) {
+        return older;
+    }
+    session_fence(access, &run_dirs, session_cwd).or(older)
 }
 
 /// The one tool that is `AccessKind::Tool` yet never prompts (design row 3a). A deny or ask rule still binds it: the policy
@@ -2216,6 +2339,13 @@ impl PermissionHandle {
         self
     }
 
+    /// This handle for a child that may write only inside `root`: elsewhere it asks, in every mode.
+    pub fn confined_to(&self, root: &std::path::Path) -> Self {
+        let guard = self.outside_guard().confined_to(root);
+        let influence = self.peer_influence().with_outside(guard);
+        self.clone().with_peer_influence(influence)
+    }
+
     /// `Some(reason)` when the peer guard denies this request (S6.3). `None` for a session that is not peer-influenced.
     /// S1 (1.0.47): the session's outside-change guard (typed paths, approvals, created files; memory only).
     pub fn outside_guard(&self) -> crate::permission::shell_access::OutsideGuard {
@@ -2235,11 +2365,12 @@ impl PermissionHandle {
         match self {
             PermissionHandle::Actor { cmd_tx, .. } => {
                 let (tx, rx) = oneshot::channel();
-                let mut rules = Vec::new();
+                let mut sealed: (Vec<_>, bool, Vec<_>) = Default::default();
                 if cmd_tx.send(PermissionCommand::SealOutsideRules(tx)).is_ok() {
-                    rules = rx.await.unwrap_or_default();
+                    sealed = rx.await.unwrap_or_default();
                 }
-                guard.set_rules_once(rules);
+                let (rules, block_outside, extra_roots) = sealed;
+                guard.seal_once(rules, block_outside, extra_roots);
             }
             PermissionHandle::AllowAll(_) => guard.set_rules_once(Vec::new()),
         }
@@ -2251,7 +2382,7 @@ impl PermissionHandle {
         guard: &crate::permission::shell_access::OutsideGuard,
         request: &PermissionRequest,
     ) -> crate::permission::shell_access::OutsideVerdict {
-        use crate::permission::shell_access::{EffectKind, Final, S1Effect, s1_effects};
+        use crate::permission::shell_access::{edit_effects, s1_effects};
         let fallback = match self {
             PermissionHandle::Actor { mode_view, .. } => mode_view.fallback_cwd.clone(),
             PermissionHandle::AllowAll(_) => None,
@@ -2275,32 +2406,33 @@ impl PermissionHandle {
                 let effects = s1_effects(cmd, &exec_dir, guard.home().as_deref());
                 guard.evaluate(&effects, true)
             }
+            // R-56(d): judged on the path each tool opens (one resolver, shared with the hub).
             _ => {
-                let effects: Vec<S1Effect> = edit_paths
-                    .iter()
-                    .map(|path| S1Effect {
-                        path: base.join(path),
-                        kind: EffectKind::Overwrite,
-                        fin: Final::Follow,
-                        segment: String::new(),
-                        links: Vec::new(),
-                        wide: false,
-                    })
-                    .collect();
+                let display_cwd = request
+                    .path_context
+                    .as_ref()
+                    .and_then(|c| c.display_cwd.as_deref());
+                let effects = edit_effects(
+                    &base,
+                    display_cwd,
+                    &edit_paths,
+                    request.edit_targets.is_some(),
+                );
                 guard.evaluate(&effects, false)
             }
         }
     }
 
-    pub fn peer_guard_denial_for(&self, request: &PermissionRequest) -> Option<String> {
-        if !self.is_peer_influenced() {
-            return None;
-        }
+    /// The request's real and display cwd: its path context, else the session folder.
+    fn request_dirs(
+        &self,
+        request: &PermissionRequest,
+    ) -> (std::path::PathBuf, Option<std::path::PathBuf>) {
         let fallback = match self {
             PermissionHandle::Actor { mode_view, .. } => mode_view.fallback_cwd.clone(),
             PermissionHandle::AllowAll(_) => None,
         };
-        let (real, display) = match &request.path_context {
+        match &request.path_context {
             Some(c) => (c.real_cwd.clone(), c.display_cwd.clone()),
             None => (
                 fallback
@@ -2308,7 +2440,44 @@ impl PermissionHandle {
                     .unwrap_or_else(|| std::path::PathBuf::from("/")),
                 None,
             ),
+        }
+    }
+
+    /// W-SEC-20 (R-27, R-43): `Some(reason)` when the request reads, searches or edits a process's private files, in
+    /// any spelling, or names a target that cannot be resolved. Needs no policy.
+    async fn process_private_denial_for(&self, request: &PermissionRequest) -> Option<String> {
+        use crate::permission::gate_preflight::{
+            process_private_denial, process_private_spellings,
         };
+        let (cwd, display) = self.request_dirs(request);
+        // `apply_patch`: the access is a placeholder, its targets are the files (an unparseable patch names none).
+        let patch_targets = request.edit_targets.as_ref().map(|targets| match targets {
+            EditTargets::Paths(paths) => paths.as_slice(),
+            EditTargets::Unparseable(_) => &[],
+        });
+        let read_targets = request
+            .read_targets
+            .as_ref()
+            .filter(|targets| patch_targets.is_none() && !targets.paths.is_empty());
+        // The Remote stores, resolved once for the whole decision (N8).
+        let remote = fuigo_tools::util::read_deny::RemoteRoots::resolve();
+        let spellings = process_private_spellings(
+            &request.access,
+            read_targets,
+            patch_targets,
+            &cwd,
+            display.as_deref(),
+            &remote,
+        )
+        .await;
+        process_private_denial(&spellings, &remote)
+    }
+
+    pub fn peer_guard_denial_for(&self, request: &PermissionRequest) -> Option<String> {
+        if !self.is_peer_influenced() {
+            return None;
+        }
+        let (real, display) = self.request_dirs(request);
         crate::permission::peer_guard::peer_guard_denial(
             &request.access,
             request.edit_targets.as_ref(),
@@ -2488,6 +2657,14 @@ impl PermissionHandle {
     /// Order mirrors the actor: always-approve beats everything (even `dontAsk`, see the warn in spawn), then auto,
     /// then the configured base. yolo/auto come from one packed atomic load (see [`ModeView::mode_pair`]).
     /// Plan and the edit grant are separate dimensions: see [`Self::effective_peer_mode`].
+    /// W-SEC-05: the session's recent policy denials, oldest first (empty for `AllowAll`).
+    pub fn recently_blocked(&self) -> Vec<BlockedEntry> {
+        match self {
+            PermissionHandle::AllowAll(_) => Vec::new(),
+            PermissionHandle::Actor { mode_view, .. } => mode_view.recently_blocked.list(),
+        }
+    }
+
     pub fn effective_mode(&self) -> crate::permission::types::EffectivePermissionMode {
         use crate::permission::types::EffectivePermissionMode as M;
         match self {
@@ -2674,6 +2851,14 @@ impl PermissionHandle {
                 event: None,
             };
         }
+        // W-SEC-20 (R-43): a process's private files are not files a tool opens; refused before every approving path
+        // (allow-all, yolo, auto, grants, rules, the classifier), whatever the mode.
+        if let Some(reason) = self.process_private_denial_for(&request).await {
+            return PermissionResolution {
+                decision: Decision::PolicyDeny(reason),
+                event: None,
+            };
+        }
         // S1 (1.0.47, DS-04): a destructive change outside the workspace asks in every mode, bypass included, and is
         // denied where no prompt can be shown, unless an exemption covers the path. Always recomputed here.
         let guard = self.peer_influence().outside().clone();
@@ -2682,6 +2867,7 @@ impl PermissionHandle {
         }
         let verdict = self.outside_verdict(&guard, &request);
         request.outside_change = verdict.change.clone();
+        request.client_prompts = guard.client_prompts();
         match self {
             PermissionHandle::AllowAll(_) => {
                 if let Some(change) = &request.outside_change {
@@ -3405,8 +3591,10 @@ fn spawn_permission_manager_with_pin(
         peer_influence: PeerInfluence::new(),
         fallback_cwd: Some(cwd.as_path().to_path_buf()),
         launch_policy: None,
+        recently_blocked: RecentlyBlocked::default(),
     };
     let edit_grant_actor = mode_view.session_edit_grant.clone();
+    let blocked_actor = mode_view.recently_blocked.clone();
     let mode_pair_actor = mode_view.mode_pair.clone();
     let auto_state = Arc::new(AtomicBool::new(seed_auto));
     let auto_state_actor = auto_state.clone();
@@ -3483,6 +3671,8 @@ fn spawn_permission_manager_with_pin(
                     // (it is not run here) and a launch-policy ask bind on both paths, as they do for the tool.
                     let approved_without_prompt = !hook_may_ask
                         && !preflight.launch_ask_match()
+                        // W-SEC-01: a protected edit is never approved without a prompt.
+                        && protected_target(&access, None, &decide_cwd, None).is_none()
                         && ((yolo_mode && !preflight.shell_forced_prompt())
                             || policies.prompt_policy_for(false) == PromptPolicy::Allow);
                     let verdict = match preflight.policy_decision() {
@@ -3542,7 +3732,11 @@ fn spawn_permission_manager_with_pin(
                 }
                 PermissionCommand::SealOutsideRules(done) => {
                     // The handle seals its own guard: the session swaps the handle's peer influence after spawn.
-                    let _ = done.send(policies.base_rules.clone());
+                    let _ = done.send((
+                        policies.base_rules.clone(),
+                        policies.block_outside,
+                        policies.extra_roots.clone(),
+                    ));
                 }
                 PermissionCommand::ResetState => {
                     state = PermissionState::default();
@@ -3580,6 +3774,8 @@ fn spawn_permission_manager_with_pin(
                     };
                     let mut launch_clamp: Option<LaunchClamp> = None;
                     // The request body below runs once; its early exits (`continue`) end it, and the clamp runs after.
+                    let mut request = request;
+                    let prompt_wait = request.prompt_wait.take();
                     let mut pending = Some((request, respond_to));
                     loop {
                         let Some((
@@ -3601,6 +3797,8 @@ fn spawn_permission_manager_with_pin(
                                 mcp_definition_legacy,
                                 outside_change,
                                 prompt_hook,
+                                prompt_wait: _,
+                                client_prompts,
                             },
                             respond_to,
                         )) = pending.take()
@@ -3718,6 +3916,13 @@ fn spawn_permission_manager_with_pin(
                                 Decision::FollowupMessage(_) => ("followup".to_string(), None),
                                 Decision::Cancelled => ("cancelled".to_string(), None),
                             };
+                            if let Decision::PolicyDeny(reason) = decision {
+                                blocked_actor.push(
+                                    reason.clone(),
+                                    tool_name.clone(),
+                                    access_detail.clone(),
+                                );
+                            }
 
                             let denials = denials.get();
                             let classification = classification.borrow();
@@ -3934,7 +4139,7 @@ fn spawn_permission_manager_with_pin(
                             (Some(targets), _) => {
                                 crate::permission::shell_access::strongest_protection(
                                     targets.iter().map(|target| {
-                                        edit_target_protection(Path::new(&target.written))
+                                        file_edit_protection(Path::new(&target.written))
                                     }),
                                 )
                             }
@@ -3951,6 +4156,26 @@ fn spawn_permission_manager_with_pin(
                                 None,
                             ),
                         };
+                        // R-141(1) / R-145(1): the session fence, from every directory the command runs in (the
+                        // request's, the tool's `workdir`, the persistent shell's directory); its own folder is `cwd`'s.
+                        let protected_edit = protected_edit.or_else(|| {
+                            if patch_spellings.is_some() {
+                                return None;
+                            }
+                            let first = path_context
+                                .as_ref()
+                                .map_or(cwd.as_path(), |c| c.real_cwd.as_path());
+                            let run_dirs: Vec<std::path::PathBuf> =
+                                std::iter::once(first.to_path_buf())
+                                    .chain(
+                                        bash_run_dirs(request_cwd, exec_cwd.as_deref())
+                                            .into_iter()
+                                            .skip(1),
+                                    )
+                                    .chain(shell_run_dir.clone())
+                                    .collect();
+                            session_fence(&access, &run_dirs, cwd.as_path())
+                        });
 
                         let preflight = match (&patch_spellings, &read_targets) {
                             (Some(targets), _) => GatePreflight::evaluate_edit_targets(
@@ -4032,11 +4257,15 @@ fn spawn_permission_manager_with_pin(
                         let shell_forced_prompt = preflight.shell_forced_prompt();
                         // S1 (1.0.47): an outside change forces the prompt at every approving site, like a hook ask.
                         let s1_forced_prompt = outside_change.is_some();
-                        let hook_forced_prompt = hook_ask.is_some() || s1_forced_prompt;
+                        // W-SEC-01 (G-17): a protected edit forces the prompt at every approving site the same way.
+                        let hook_forced_prompt =
+                            hook_ask.is_some() || s1_forced_prompt || protected_edit.is_some();
                         let pre_classifier_forced_prompt =
                             policy_forced_prompt || shell_forced_prompt || hook_forced_prompt;
                         let mut auto_forced_prompt = false;
                         let mut auto_prompt_reason: Option<&'static str> = None;
+                        // W-TUI-74 (L-218): the classifier's own reason beside the trigger, for the prompt's `_meta`.
+                        let mut auto_review: Option<crate::permission::types::AutoReview> = None;
 
                         if let Some(Decision::Reject(reason)) = policy_decision {
                             tracing::info!(
@@ -4064,9 +4293,8 @@ fn spawn_permission_manager_with_pin(
                             protected_edit,
                             Some(crate::permission::ProtectedEditReason::LaunchPolicy)
                         ) {
-                            let decision = Decision::PolicyDeny(
-                                "the launch permission policy file cannot be edited".to_owned(),
-                            );
+                            let decision =
+                                Decision::PolicyDeny(LAUNCH_POLICY_EDIT_REFUSAL.to_owned());
                             let event = emit_event(
                                 &decision,
                                 false,
@@ -4086,8 +4314,13 @@ fn spawn_permission_manager_with_pin(
                         // may be there to answer (Fable r3 M12); and bypass on a client that is not a recognised Fuigo
                         // client and did not declare `fuigo/permissionPrompts` (headless, DS-04). In Default and Auto
                         // such a client gets the prompt exactly as base sends it every other prompt.
+                        // W-SEC-05: a strict change is refused in every mode, client and policy.
                         if let Some(change) = &outside_change
-                            && (matches!(prompt_policy, PromptPolicy::Deny | PromptPolicy::Allow)
+                            && (change.strict
+                                || matches!(
+                                    prompt_policy,
+                                    PromptPolicy::Deny | PromptPolicy::Allow
+                                )
                                 || (yolo_mode
                                     && !(client_type.can_present_permission_prompt()
                                         || change.client_prompts)))
@@ -4100,6 +4333,32 @@ fn spawn_permission_manager_with_pin(
                                 false,
                                 None,
                                 Some(reasons::OUTSIDE_CHANGE),
+                            );
+                            let _ = respond_to.send(PermissionResolution {
+                                decision,
+                                event: Some(event),
+                            });
+                            continue;
+                        }
+
+                        // W-SEC-01 (G-17): a protected edit is refused exactly where S1 refuses (dontAsk, `alwaysAllow`, and
+                        // bypass on a host that cannot show the prompt); everywhere else it is asked.
+                        if let Some(reason) = protected_edit
+                            && protected_write_refused(
+                                prompt_policy,
+                                !yolo_mode
+                                    || client_type.can_present_permission_prompt()
+                                    || client_prompts,
+                            )
+                        {
+                            tracing::info!(tool = %tool_name, "protected edit refused: no prompt can be shown");
+                            let decision = Decision::PolicyDeny(reason.refusal_text());
+                            let event = emit_event(
+                                &decision,
+                                false,
+                                false,
+                                None,
+                                Some(reasons::POLICY_DENY),
                             );
                             let _ = respond_to.send(PermissionResolution {
                                 decision,
@@ -4222,7 +4481,14 @@ fn spawn_permission_manager_with_pin(
                             let fast = if shell_switches_off_auto(bash_evaluation.as_ref()) {
                                 AutoFastPath::PromptUser
                             } else {
-                                auto_mode_fast_path(&access, &tool_name, needs_user)
+                                // W-SEC-08: a call `auto_mode.ask_tools` names goes to the user, checked first.
+                                let ask_tool = policies.ask_tools.as_ref().is_some_and(|policy| {
+                                    matches!(
+                                        policy.evaluate_with_cwd(&access, Some(request_cwd)),
+                                        Some(Decision::Ask)
+                                    )
+                                });
+                                auto_mode_fast_path(&access, &tool_name, needs_user || ask_tool)
                             };
                             match fast {
                                 AutoFastPath::Allow if hook_forced_prompt => {}
@@ -4402,6 +4668,11 @@ fn spawn_permission_manager_with_pin(
                                             auto_forced_prompt = true;
                                             auto_prompt_reason =
                                                 Some(reasons::AUTO_CLASSIFIER_DENY);
+                                            auto_review =
+                                                Some(crate::permission::types::AutoReview::new(
+                                                    reasons::AUTO_CLASSIFIER_DENY,
+                                                    outcome.as_ref().and_then(|o| o.reason()),
+                                                ));
                                         }
                                         ClassifierVerdict::Block
                                             if auto_consecutive_denials
@@ -4455,6 +4726,11 @@ fn spawn_permission_manager_with_pin(
                                             );
                                             auto_forced_prompt = true;
                                             auto_prompt_reason = Some(reasons::AUTO_DENIAL_LIMIT);
+                                            auto_review =
+                                                Some(crate::permission::types::AutoReview::new(
+                                                    reasons::AUTO_DENIAL_LIMIT,
+                                                    outcome.as_ref().and_then(|o| o.reason()),
+                                                ));
                                         }
                                         ClassifierVerdict::Unavailable if is_timeout => {
                                             tracing::info!(
@@ -4464,6 +4740,11 @@ fn spawn_permission_manager_with_pin(
                                             auto_forced_prompt = true;
                                             auto_prompt_reason =
                                                 Some(reasons::AUTO_CLASSIFIER_TIMEOUT);
+                                            auto_review =
+                                                Some(crate::permission::types::AutoReview::new(
+                                                    reasons::AUTO_CLASSIFIER_TIMEOUT,
+                                                    outcome.as_ref().and_then(|o| o.reason()),
+                                                ));
                                         }
                                         ClassifierVerdict::Unavailable => {
                                             tracing::info!(
@@ -4473,6 +4754,11 @@ fn spawn_permission_manager_with_pin(
                                             auto_forced_prompt = true;
                                             auto_prompt_reason =
                                                 Some(reasons::AUTO_CLASSIFIER_UNAVAILABLE);
+                                            auto_review =
+                                                Some(crate::permission::types::AutoReview::new(
+                                                    reasons::AUTO_CLASSIFIER_UNAVAILABLE,
+                                                    outcome.as_ref().and_then(|o| o.reason()),
+                                                ));
                                         }
                                     }
                                 }
@@ -4831,7 +5117,7 @@ fn spawn_permission_manager_with_pin(
                             .prompt_trigger(auto_prompt_reason)
                             .unwrap_or(if s1_forced_prompt {
                                 reasons::OUTSIDE_CHANGE
-                            } else if hook_forced_prompt {
+                            } else if hook_ask.is_some() {
                                 reasons::HOOK_ASK
                             } else if opaque_floor {
                                 reasons::OPAQUE_SHELL
@@ -4891,7 +5177,7 @@ fn spawn_permission_manager_with_pin(
                                     bash_evaluation.as_ref().and_then(|e| e.env_steering),
                                 );
                                 let prompt_outcome = tokio::select! {
-                                    outcome = request_scope.clone().scope(prompter.request(&access, &prompt_update, protected_edit, hook_ask.as_ref())) => outcome,
+                                    outcome = request_scope.clone().scope(crate::permission::types::observe_prompt(prompt_wait.as_ref(), prompter.request(&access, &prompt_update, protected_edit, hook_ask.as_ref(), auto_review.as_ref()))) => outcome,
                                     _ = respond_to.closed() => PromptOutcome::Cancelled,
                                 };
                                 // 1.0.36 item a: answering a launch-policy ask remembers nothing.
@@ -4965,7 +5251,7 @@ fn spawn_permission_manager_with_pin(
                             }
                             _ => {
                                 let prompt_outcome = tokio::select! {
-                                    outcome = request_scope.clone().scope(prompter.request(&access, &tool_call_update, protected_edit, hook_ask.as_ref())) => outcome,
+                                    outcome = request_scope.clone().scope(crate::permission::types::observe_prompt(prompt_wait.as_ref(), prompter.request(&access, &tool_call_update, protected_edit, hook_ask.as_ref(), auto_review.as_ref()))) => outcome,
                                     _ = respond_to.closed() => PromptOutcome::Cancelled,
                                 };
                                 // One call only: an "always" answer for an agent message or a side-effecting tool is an allow-once
@@ -5227,7 +5513,7 @@ fn spawn_permission_manager_with_pin(
                                     }
                                 }
                                 let outcome = tokio::select! {
-                                    outcome = request_scope.clone().scope(prompter.request(&clamp.access, &clamp.prompt_update, clamp.protected_edit, clamp.hook_ask.as_ref())) => outcome,
+                                    outcome = request_scope.clone().scope(crate::permission::types::observe_prompt(prompt_wait.as_ref(), prompter.request(&clamp.access, &clamp.prompt_update, clamp.protected_edit, clamp.hook_ask.as_ref(), None))) => outcome,
                                     _ = inner.closed() => PromptOutcome::Cancelled,
                                 };
                                 let outcome = once_only(outcome);

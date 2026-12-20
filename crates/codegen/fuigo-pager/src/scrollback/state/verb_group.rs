@@ -1,4 +1,4 @@
-//! Builds the "Read 10 files, Ran 2 subagents" header label for a folded run of consecutive non-destructive tool calls and subagent lifecycle rows.
+//! Builds the "Read 10 files, Ran 2 subagents" header label for a folded run of consecutive tool calls (commands and edits only in runs of two or more) and subagent lifecycle rows.
 //! A run also claims any finished collapsed thoughts inside it.
 //! The run classification ([`run_step`]) also lives here, shared by the layout fold, range resolution, and the label walk.
 //!
@@ -17,6 +17,7 @@ use crate::scrollback::blocks::SubagentBlockKind;
 use crate::scrollback::blocks::tool::hook::{
     HookRunCounts, render_group_hook_counts_inline_suffix,
 };
+use crate::scrollback::blocks::tool::list_dir::folder_file_counts;
 use crate::scrollback::blocks::tool::{ToolCallBlock, VerbGroupKind};
 use crate::scrollback::entry::ScrollbackEntry;
 use crate::scrollback::types::DisplayMode;
@@ -54,6 +55,9 @@ pub(crate) fn run_step(entry: &ScrollbackEntry, show_thinking: bool) -> RunStep 
     {
         if entry.display_mode == DisplayMode::Collapsed {
             RunStep::Member(kind)
+        } else if kind.is_action() {
+            // An open command, edit or tool row (an edit diff shown by default) keeps its place in the transcript order
+            RunStep::Break
         } else {
             // A manually-opened member keeps its own rows without splitting the run, the same treatment as opened thinking
             // Toggling a member of an expanded group therefore never dissolves the group
@@ -92,6 +96,8 @@ pub(crate) struct RunScan {
     /// Member entries counted (tool calls and subagent rows), including a member start entry.
     /// Thought members claim but never count; the fold threshold is members-only.
     pub(crate) members: usize,
+    /// The run holds action kinds ([`VerbGroupKind::is_action`]). A run never mixes action and other members (W-TUI-120).
+    pub(crate) action: bool,
     /// Exclusive run end: one past the last claimed entry (member or thought member), so trailing transparent entries stay outside the run.
     pub(crate) end: usize,
     /// Where the walk stopped: the breaking entry's index, or the first index where `entry_at` returned `None`.
@@ -105,7 +111,8 @@ impl RunScan {
     /// Thought members never count, so a pure-thought run (whose label would be empty) never folds.
     /// The layout fold and `verb_group_range_of` share this predicate so the two can't drift.
     pub(crate) fn folds(&self) -> bool {
-        self.members >= 1
+        // W-TUI-120: command, edit and tool rows fold only two or more in a row, so a single command row looks as it did
+        self.members >= if self.action { 2 } else { 1 }
     }
 }
 
@@ -127,10 +134,17 @@ pub(crate) fn scan_run_forward<'e>(
         RunStep::Transparent | RunStep::Break => return None,
     }
     let mut members = 0usize;
+    let mut action = None;
     let mut end = start;
     let mut i = start;
     while let Some(entry) = entry_at(i) {
         match run_step(entry, show_thinking) {
+            // A member of the other class (action vs. read-like) ends the run, like a separator
+            RunStep::Member(kind)
+                if *action.get_or_insert(kind.is_action()) != kind.is_action() =>
+            {
+                break;
+            }
             RunStep::Member(_) => {
                 members += 1;
                 end = i + 1;
@@ -143,6 +157,7 @@ pub(crate) fn scan_run_forward<'e>(
     }
     Some(RunScan {
         members,
+        action: action.unwrap_or(false),
         end,
         stop: i,
     })
@@ -191,6 +206,8 @@ struct Bucket<'e> {
     sources: std::collections::HashSet<&'e str>,
     /// Distinct child ids whose Subagent row is still `is_running`. Empty for other kinds.
     running_sources: std::collections::HashSet<&'e str>,
+    /// Dir kind: summed `(folders, files)` of the finished listings (W-TUI-25). `None` until one has output.
+    dir_counts: Option<(usize, usize)>,
 }
 
 /// Walk the verb-group run starting at `header_idx` and build the aggregated label.
@@ -210,8 +227,15 @@ pub fn verb_group_header_label(
     let mut acc = BucketAccumulator::default();
 
     let end = end.min(entries.len());
+    let mut action = None;
     for &entry in &entries[header_idx.min(end)..end] {
         let kind = match run_step(entry, show_thinking) {
+            // The other class ends the run, as in `scan_run_forward`
+            RunStep::Member(kind)
+                if *action.get_or_insert(kind.is_action()) != kind.is_action() =>
+            {
+                break;
+            }
             RunStep::Member(kind) => kind,
             RunStep::Break => break,
             RunStep::ThoughtMember | RunStep::Transparent => continue,
@@ -294,6 +318,7 @@ impl<'e> BucketAccumulator<'e> {
                     calls: 0,
                     sources: std::collections::HashSet::new(),
                     running_sources: std::collections::HashSet::new(),
+                    dir_counts: None,
                 });
                 self.buckets.len() - 1
             }
@@ -310,6 +335,12 @@ impl<'e> BucketAccumulator<'e> {
                     bucket
                         .sources
                         .extend(b.citations.iter().map(String::as_str));
+                }
+                if let ToolCallBlock::ListDir(b) = block
+                    && let Some((folders, files)) = b.entry_counts()
+                {
+                    let (d, f) = bucket.dir_counts.unwrap_or_default();
+                    bucket.dir_counts = Some((d + folders, f + files));
                 }
                 if block_failed(block) {
                     self.failed_count += 1;
@@ -367,11 +398,18 @@ impl<'e> BucketAccumulator<'e> {
                         )
                     }
                 }
-                _ => format!(
-                    "{sep}{} {count} {}",
-                    bucket.kind.verb(self.running),
-                    bucket.kind.noun(count),
-                ),
+                _ => match bucket
+                    .dir_counts
+                    .and_then(|(d, f)| folder_file_counts(d, f))
+                {
+                    // Listings say what they listed ("Listed 3 folders, 5 files"), not how many calls ran
+                    Some(counts) => format!("{sep}{} {counts}", bucket.kind.verb(self.running)),
+                    None => format!(
+                        "{sep}{} {count} {}",
+                        bucket.kind.verb(self.running),
+                        bucket.kind.noun(count),
+                    ),
+                },
             };
             text.push_str(&segment);
             spans.push(Span::styled(segment, text_style));
@@ -399,8 +437,8 @@ impl<'e> BucketAccumulator<'e> {
 
 /// Whether a bucketed block completed with an error.
 /// Variants are listed explicitly so a new `ToolCallBlock` variant must decide here too.
-/// The action kinds reach labels only through truncation buckets (verb folds exclude them), where their failures count like any other member's.
-fn block_failed(block: &ToolCallBlock) -> bool {
+/// Action kinds count here in both label families; a failed action member also keeps its verb run expanded (`groups::scan_verb_runs`).
+pub(crate) fn block_failed(block: &ToolCallBlock) -> bool {
     match block {
         ToolCallBlock::Read(b) => !b.is_success(),
         ToolCallBlock::ListDir(b) => !b.is_success(),
@@ -493,6 +531,33 @@ mod tests {
         assert_eq!(l.text, "Read 2 files, Searched 1 pattern, Listed 1 dir");
         assert!(!l.running);
         assert!(!l.failed);
+    }
+
+    /// W-TUI-25: a finished listing's group label sums the folders and files the tool listed, not the calls.
+    #[test]
+    fn w_tui_25_dir_label_sums_folders_and_files() {
+        let _theme = crate::theme::cache::pin_theme();
+        let listed = |out: &str| {
+            entry(ToolCallBlock::ListDir(
+                ListDirToolCallBlock::new("p").with_output(out),
+            ))
+        };
+        let one = [listed(
+            "- /w/p/\n  - a/\n  - b/\n  - c/\n  - 1.rs\n  - 2.rs\n  - 3.rs\n  - 4.rs\n  - 5.rs",
+        )];
+        assert_eq!(label(&one).text, "Listed 3 folders, 5 files");
+
+        let two = [
+            listed("- /w/p/\n  - a/\n  - x.rs"),
+            listed("- /w/q/\n  - y.rs"),
+        ];
+        assert_eq!(label(&two).text, "Listed 1 folder, 2 files");
+
+        // A listing still running has no output yet: the call count stays.
+        let running = [entry(ToolCallBlock::ListDir(ListDirToolCallBlock::new(
+            "p",
+        )))];
+        assert_eq!(label(&running).text, "Listed 1 dir");
     }
 
     #[test]

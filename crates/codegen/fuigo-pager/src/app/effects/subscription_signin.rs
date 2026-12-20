@@ -19,9 +19,17 @@ struct Shared {
     provider: SubscriptionProvider,
     url: Option<String>,
     code_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// Esc hid this attempt (W-TUI-77).
+    hidden: bool,
 }
 
 static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
+/// An attempt hidden before its task published it in [`SHARED`]. Only touched with that lock held.
+static HIDDEN_EARLY: Mutex<Option<u64>> = Mutex::new(None);
+
+fn hidden_early() -> std::sync::MutexGuard<'static, Option<u64>> {
+    HIDDEN_EARLY.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn shared() -> std::sync::MutexGuard<'static, Option<Shared>> {
     SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -33,6 +41,15 @@ pub(super) fn published_url(seq: u64) -> Option<String> {
         .as_ref()
         .filter(|s| s.seq == seq)
         .and_then(|s| s.url.clone())
+}
+
+/// Esc hid attempt `seq`: it keeps waiting for the browser, but no longer authenticates the agent by itself.
+pub(in crate::app) fn hide(seq: u64) {
+    let mut shared = shared();
+    match shared.as_mut().filter(|s| s.seq == seq) {
+        Some(s) => s.hidden = true,
+        None => *hidden_early() = Some(seq),
+    }
 }
 
 /// How the screen presents the attempt: xAI may show a code to paste; ChatGPT only redirects.
@@ -67,14 +84,22 @@ pub(super) fn failure_text(provider: SubscriptionProvider, error: &SubscriptionE
     }
 }
 
-pub(super) async fn run(tx: &AcpAgentTx, seq: u64, provider: SubscriptionProvider) -> TaskResult {
+/// Publish attempt `seq` to the screen. Returns where its pasted code arrives.
+fn begin(seq: u64, provider: SubscriptionProvider) -> tokio::sync::mpsc::UnboundedReceiver<String> {
     let (code_tx, code_rx) = tokio::sync::mpsc::unbounded_channel();
-    *shared() = Some(Shared {
+    let mut shared = shared();
+    *shared = Some(Shared {
         seq,
         provider,
         url: None,
         code_tx: Some(code_tx),
+        hidden: hidden_early().take() == Some(seq),
     });
+    code_rx
+}
+
+pub(super) async fn run(tx: &AcpAgentTx, seq: u64, provider: SubscriptionProvider) -> TaskResult {
+    let code_rx = begin(seq, provider);
     let result = subscription::sign_in_for_tui(
         provider,
         |url| {
@@ -85,20 +110,22 @@ pub(super) async fn run(tx: &AcpAgentTx, seq: u64, provider: SubscriptionProvide
         code_rx,
     )
     .await;
-    {
-        let mut guard = shared();
-        if guard.as_ref().is_some_and(|s| s.seq == seq) {
-            *guard = None;
-        }
-    }
     if let Err(error) = result {
+        shared().take_if(|s| s.seq == seq);
         return TaskResult::AuthFailed {
             request_seq: seq,
             error: failure_text(provider, &error),
         };
     }
-    // The agent built its model list before this sign-in existed: rebuild it from disk so the
-    // subscription's models are there, then let the agent adopt the credential.
+    adopt(tx, seq).await
+}
+
+/// The credential is stored. The agent built its model list before this sign-in existed: rebuild it from disk so the
+/// subscription's models are there, then let the agent adopt the credential.
+///
+/// `authenticate` changes the agent's auth method, so a hidden attempt stops before it (W-TUI-77): the user may have
+/// left the picker and be working on another sign-in. `finish_cancelled_sign_in` sends it if they are still there.
+async fn adopt(tx: &AcpAgentTx, seq: u64) -> TaskResult {
     let reload = acp::ExtRequest::new(
         "fuigo/internal/reload_models",
         serde_json::value::to_raw_value(&serde_json::json!({}))
@@ -107,6 +134,15 @@ pub(super) async fn run(tx: &AcpAgentTx, seq: u64, provider: SubscriptionProvide
     );
     if let Err(e) = acp_send(reload, tx).await {
         tracing::warn!(error = ?e, "model reload after subscription sign-in failed");
+    }
+    let hidden = shared()
+        .take_if(|s| s.seq == seq)
+        .is_none_or(|s| s.hidden);
+    if hidden {
+        return TaskResult::AuthComplete {
+            request_seq: seq,
+            meta: None,
+        };
     }
     send_authenticate(
         tx,
@@ -152,6 +188,7 @@ mod tests {
             provider: SubscriptionProvider::Xai,
             url: Some("https://auth.example/authorize".into()),
             code_tx: Some(tx),
+            hidden: false,
         });
         assert_eq!(published_url(7).as_deref(), Some("https://auth.example/authorize"));
         assert_eq!(published_url(6), None);
@@ -171,9 +208,65 @@ mod tests {
             provider: SubscriptionProvider::Chatgpt,
             url: None,
             code_tx: None,
+            hidden: false,
         });
         assert_eq!(url_mode(9), "command");
         *shared() = None;
+    }
+
+    /// W-TUI-77: the agent's auth method changes on `authenticate` only. A sign-in hidden with Esc must not send it, or
+    /// an SSO user who went back to work would be switched to the api-key method. Esc can come before the task has started.
+    #[tokio::test]
+    #[serial_test::serial(subscription_signin_shared)]
+    async fn w_tui_77_a_hidden_sign_in_reloads_the_models_but_never_authenticates() {
+        use fuigo_acp_lib::AcpAgentMessage;
+        for (hidden, early) in [(true, true), (true, false), (false, false)] {
+            let seq = 77_077;
+            *shared() = None;
+            if early {
+                hide(seq);
+            }
+            let _code_rx = begin(seq, SubscriptionProvider::Chatgpt);
+            hide(seq + 1);
+            if hidden && !early {
+                hide(seq);
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let agent = tokio::spawn(async move {
+                let mut seen = Vec::new();
+                while let Some(message) = rx.recv().await {
+                    match message {
+                        AcpAgentMessage::ExtMethod(args) => {
+                            seen.push(args.request.method.to_string());
+                            let empty = serde_json::value::to_raw_value(&serde_json::json!({}));
+                            let _ = args
+                                .response_tx
+                                .send(Ok(acp::ExtResponse::new(empty.unwrap().into())));
+                        }
+                        AcpAgentMessage::Authenticate(args) => {
+                            seen.push(format!("authenticate {}", args.request.method_id.0));
+                            let _ = args.response_tx.send(Ok(acp::AuthenticateResponse::new()));
+                        }
+                        _ => seen.push("other".into()),
+                    }
+                }
+                seen
+            });
+            let result = adopt(&tx, seq).await;
+            drop(tx);
+            assert!(
+                matches!(result, TaskResult::AuthComplete { request_seq, .. } if request_seq == seq)
+            );
+            let mut expected = vec!["fuigo/internal/reload_models".to_string()];
+            if !hidden {
+                expected.push(format!(
+                    "authenticate {}",
+                    fuigo_shell::agent::auth_method::FUIGO_API_KEY_METHOD_ID
+                ));
+            }
+            assert_eq!(agent.await.unwrap(), expected, "early: {early}");
+            assert!(shared().is_none());
+        }
     }
 
     #[test]

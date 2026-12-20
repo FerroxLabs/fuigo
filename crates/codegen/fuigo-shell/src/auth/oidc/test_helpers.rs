@@ -5,6 +5,16 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use super::protocol::{Discovery, discover};
 
+/// Bind a mock issuer's listener on `addr` and return it with the issuer URL.
+/// The kernel hands out loopback ports again once a test's server is gone, while the process-wide discovery cache
+/// still holds the finished issuer's document under the same URL for an hour; holding the port, forget that entry
+/// so this issuer is discovered from its own server. Every mock issuer in this crate binds through here.
+pub(crate) async fn bind_mock_issuer(addr: &str) -> (tokio::net::TcpListener, String) {
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    super::protocol::forget_cached_discovery(&issuer);
+    (listener, issuer)
+}
 pub(super) const TEST_KID: &str = "test-kid";
 pub(super) fn test_nonce() -> String {
     format!("tn-{:x}", std::process::id())
@@ -54,8 +64,7 @@ pub(super) async fn start_mock_idp() -> (String, tokio::task::JoinHandle<()>) {
 pub(super) async fn start_mock_idp_with_nonce(
     nonce: std::sync::Arc<parking_lot::Mutex<String>>,
 ) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let issuer = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (listener, issuer) = bind_mock_issuer("127.0.0.1:0").await;
     let issuer_for_discovery = issuer.clone();
     let (rsa_pem, jwk_n, jwk_e) = generate_test_rsa_key();
 

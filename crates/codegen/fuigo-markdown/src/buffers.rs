@@ -170,7 +170,7 @@ impl TableState {
     /// Push text with current styling to the cell.
     pub fn push_text(&mut self, text: &str) {
         self.current_cell.spans.push(CellSpan::new(
-            text.to_string(),
+            crate::scrub_terminal_text(text).into_owned(),
             self.cell_bold,
             self.cell_italic,
             self.cell_code,

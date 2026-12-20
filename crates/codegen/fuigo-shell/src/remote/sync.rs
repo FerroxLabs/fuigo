@@ -38,7 +38,11 @@ enum SyncMsg {
     },
     /// Drop the cached title and manual flag so later flushes cannot re-advertise a pin the local summary no longer has.
     ClearTitle,
-    SetModelId(String),
+    SetModel(
+        String,
+        Option<String>,
+        crate::session::tool_policy::ToolPolicy,
+    ),
 }
 
 #[derive(Clone)]
@@ -119,8 +123,12 @@ impl RemoteSync {
         let _ = self.tx.send(SyncMsg::ClearTitle);
     }
 
-    pub(crate) fn set_model_id(&self, model_id: String) {
-        let _ = self.tx.send(SyncMsg::SetModelId(model_id));
+    pub(crate) fn set_model(&self, summary: &crate::session::persistence::Summary) {
+        let _ = self.tx.send(SyncMsg::SetModel(
+            summary.current_model_id.0.to_string(),
+            summary.agent_name.clone(),
+            summary.session_tool_policy.clone(),
+        ));
     }
 }
 
@@ -219,8 +227,7 @@ async fn sync_task(
                 do_flush(&client, &session_id, &metadata, &mut pending).await;
             }
             SyncMsg::SetTitle { title, is_manual } => {
-                metadata.title = Some(title);
-                metadata.title_is_manual = is_manual.then_some(true);
+                metadata.set_real_title(title, is_manual.then_some(true));
                 metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
                 if let Err(e) = client
                     .save_session_data(&session_id, &[], Some(&metadata))
@@ -238,8 +245,7 @@ async fn sync_task(
             }
             SyncMsg::ClearTitle => {
                 // Empty string, not `None`: an omitted field leaves the backend's prior pin in place
-                metadata.title = Some(String::new());
-                metadata.title_is_manual = Some(false);
+                metadata.set_real_title(String::new(), Some(false));
                 metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
                 if let Err(e) = client
                     .save_session_data(&session_id, &[], Some(&metadata))
@@ -254,7 +260,9 @@ async fn sync_task(
                     tracing::warn!(error = %e, "Writeback: failed to upsert cleared session title");
                 }
             }
-            SyncMsg::SetModelId(id) => {
+            SyncMsg::SetModel(id, name, policy) => {
+                metadata.agent_name = name;
+                metadata.session_tool_policy = policy;
                 metadata.model_id = Some(id);
                 metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
                 if let Err(e) = client

@@ -61,7 +61,11 @@ mod tests {
             subagent_role: None,
             fork_context_source: None,
             subagent_depth: None,
+            agent_name: None,
+            workflow_child: None,
+            session_tool_policy: Default::default(),
             title_is_manual: None,
+            side_title: None,
         };
 
         let sync = RemoteSync::new(

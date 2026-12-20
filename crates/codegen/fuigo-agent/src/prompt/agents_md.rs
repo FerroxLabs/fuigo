@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::prompt::ignore::{build_gitignore, is_ignored};
 
 use fuigo_tools::types::compat::CompatConfig;
+use fuigo_tools::types::rule_kind::{RuleKind, parse_rule};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AgentConfigFile {
@@ -19,6 +20,71 @@ pub struct AgentConfigFile {
     /// The full absolute path to the config file
     pub file_path: String,
     pub content: String,
+}
+
+/// One `AgentFetched` rule: listed by path and description in the first message; the model reads the body with Read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestableRule {
+    pub file_path: String,
+    pub description: String,
+}
+
+/// The project a folder's files belong to: its git root, else the folder itself, canonical.
+pub fn project_root(cwd: &Path) -> PathBuf {
+    let root = git2::Repository::discover(cwd)
+        .ok()
+        .and_then(|repo| repo.workdir().map(Path::to_path_buf))
+        .unwrap_or_else(|| cwd.to_path_buf());
+    dunce::canonicalize(&root).unwrap_or(root)
+}
+
+/// The cutoffs a session build judges instruction files by (R-92(A)): `rules` everywhere, and `project`, when later, for
+/// the files of the project it was recorded for (a worktree copy wrote them at that time). R-103(3): `cwd`'s project
+/// must be that recorded root; any other tree is judged by `rules`, never by the copy time of another one.
+pub fn rule_cutoffs(
+    rules: std::time::SystemTime,
+    project: Option<(std::time::SystemTime, &Path)>,
+    cwd: &Path,
+) -> fuigo_tools::types::agents_md_tracker::RuleCutoffs {
+    let project = project
+        .filter(|(at, _)| *at > rules)
+        .and_then(|(at, recorded)| {
+            let root = project_root(cwd);
+            let recorded = dunce::canonicalize(recorded).unwrap_or_else(|_| recorded.to_path_buf());
+            (recorded == root)
+                .then_some(fuigo_tools::types::agents_md_tracker::ProjectCutoff { at, root })
+        });
+    fuigo_tools::types::agents_md_tracker::RuleCutoffs { rules, project }
+}
+
+/// Drop the start-up files and agent-fetched descriptions written after their cutoff (the session start): their text
+/// must not reach the model (R-68, R-81(2)). Returns their paths, which the touch tracker announces (R-81(1)).
+pub fn drop_written_since(
+    rules: &mut StartupRules,
+    cutoffs: impl Into<fuigo_tools::types::agents_md_tracker::RuleCutoffs>,
+) -> Vec<PathBuf> {
+    let cutoffs = cutoffs.into();
+    let mut dropped = Vec::new();
+    let mut keep = |file_path: &str| {
+        let late = cutoffs.written_since(Path::new(file_path));
+        if late {
+            dropped.push(PathBuf::from(file_path));
+        }
+        !late
+    };
+    rules.files.retain(|file| keep(&file.file_path));
+    rules.agent_fetched.retain(|rule| keep(&rule.file_path));
+    dropped
+}
+
+/// Start-up discovery, split by how each rule applies. `files` is what loads into the first message today
+/// (instruction files and `Global` rules); `Manual` rules are dropped.
+#[derive(Debug, Default)]
+pub struct StartupRules {
+    pub files: Vec<AgentConfigFile>,
+    pub agent_fetched: Vec<RequestableRule>,
+    /// `FileGlobbed` rules: left out of the first message, for the touch tracker.
+    pub held: Vec<fuigo_tools::types::rule_kind::ParsedRule>,
 }
 
 /// `filenames` is the (compat-gated) recognized list, precomputed once by the caller so the cwd-to-root walk doesn't re-allocate it per directory.
@@ -72,7 +138,7 @@ fn read_agent_file(
     }
 }
 
-/// Find `*.md` files in `.fuigo/rules/`, `.claude/rules/`, and `.cursor/rules/`, sorted alphabetically.
+/// Find `*.md` files (and `*.mdc` under `.cursor/rules/`) in `.fuigo/rules/`, `.claude/rules/`, and `.cursor/rules/`, sorted alphabetically.
 /// `rules_subdirs` is the (compat-gated) list, precomputed once by the caller so the walk doesn't re-allocate it per directory.
 fn find_rules_files(
     dir: &Path,
@@ -85,6 +151,8 @@ fn find_rules_files(
         if !rules_dir.is_dir() || !admitted(&rules_dir, contain) {
             continue;
         }
+        // `.mdc` is Cursor's format, admitted only in a `.cursor/rules` folder.
+        let admits_mdc = rules_dir.ends_with(".cursor/rules");
         let mut entries: Vec<PathBuf> = match std::fs::read_dir(&rules_dir) {
             Ok(iter) => iter
                 .filter_map(|entry| entry.ok())
@@ -92,7 +160,10 @@ fn find_rules_files(
                 .filter(|p| {
                     p.extension()
                         .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                        .is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("md")
+                                || (admits_mdc && ext.eq_ignore_ascii_case("mdc"))
+                        })
                 })
                 .filter(|p| admitted(p, contain))
                 .collect(),
@@ -147,6 +218,8 @@ fn add_discovery_root(
 struct DiscoveredCandidate {
     path: PathBuf,
     is_rule: bool,
+    /// Also reached as a named instruction file (AGENTS.md and kin): never classified by rule frontmatter.
+    is_named: bool,
     is_project: bool,
     /// See [`DiscoveryRoot::contain`]. A file first reached through a user root keeps `None` (it is the user's own file)
     /// when a project root reaches it too.
@@ -164,6 +237,7 @@ fn add_discovered_candidate(
     let canonical_path = canonical_for_dedup(&path);
     if let Some(index) = seen_canonical.get(&canonical_path).copied() {
         candidates[index].is_rule |= is_rule;
+        candidates[index].is_named |= !is_rule;
         if is_project && !candidates[index].is_project {
             let mut candidate = candidates.remove(index);
             candidate.path = path;
@@ -183,6 +257,7 @@ fn add_discovered_candidate(
     candidates.push(DiscoveredCandidate {
         path,
         is_rule,
+        is_named: !is_rule,
         is_project,
         contain: contain.cloned(),
     });
@@ -261,6 +336,49 @@ async fn read_agents_config_with_roots(
     home_dir: Option<PathBuf>,
     project_trusted: bool,
 ) -> Vec<AgentConfigFile> {
+    read_startup_rules_with_roots(
+        working_directory,
+        workspace_user_dir,
+        compat,
+        fuigo_home,
+        home_dir,
+        project_trusted,
+        true,
+    )
+    .await
+    .files
+}
+
+/// Same discovery as [`read_agents_config_with_paths`], with the non-`Global` rules kept apart instead of dropped.
+/// `hold_scoped`: whether `FileGlobbed` rules are held for the touch tracker. Without touch reminders (concise mode)
+/// they could never activate, so they load like `Global` ones, as in 1.0.50 (R-81(7)).
+pub async fn read_startup_rules_with_paths(
+    working_directory: &str,
+    compat: CompatConfig,
+    project_trusted: bool,
+    hold_scoped: bool,
+) -> StartupRules {
+    read_startup_rules_with_roots(
+        working_directory,
+        crate::prompt::workspace_user::optional_workspace_user_dir().as_deref(),
+        compat,
+        fuigo_tools::util::fuigo_home::fuigo_home(),
+        fuigo_dirs::home_dir(),
+        project_trusted,
+        hold_scoped,
+    )
+    .await
+}
+
+async fn read_startup_rules_with_roots(
+    working_directory: &str,
+    workspace_user_dir: Option<&Path>,
+    compat: CompatConfig,
+    fuigo_home: PathBuf,
+    home_dir: Option<PathBuf>,
+    project_trusted: bool,
+    hold_scoped: bool,
+) -> StartupRules {
     let cwd = PathBuf::from(working_directory);
     let project_sources = crate::repo::StartupProjectSources::with_workspace_user(
         &cwd,
@@ -305,9 +423,9 @@ async fn read_agents_config_with_roots(
     // Project instruction and rules files must resolve inside the project: the repository, or the session folder
     // outside one. The workspace-user dir is the user's own and follows links.
     // Pinned once here; a folder that cannot be resolved is used as given, which fails closed.
-    let project_root = git_root.clone().unwrap_or_else(|| cwd.clone());
-    let project_root = fuigo_dirs::contained::PinnedRoot::pin(&project_root)
-        .unwrap_or_else(|_| fuigo_dirs::contained::PinnedRoot::from_canonical(project_root));
+    let workspace = git_root.clone().unwrap_or_else(|| cwd.clone());
+    let project_root = fuigo_dirs::contained::PinnedRoot::pin(&workspace)
+        .unwrap_or_else(|_| fuigo_dirs::contained::PinnedRoot::from_canonical(workspace.clone()));
     let mut project_roots = Vec::new();
     for dir in project_sources.instruction_dirs() {
         let in_chain = project_sources.chain.dirs.iter().any(|d| d == dir);
@@ -360,28 +478,59 @@ async fn read_agents_config_with_roots(
         }
     }
 
-    candidates
-        .into_iter()
-        .filter_map(|candidate| {
-            let content = read_agent_file(&candidate.path, candidate.contain.as_ref())?;
-            let content = if candidate.is_rule {
-                fuigo_tools::implementations::skills::skill::extract_skill_body(&content)
+    let mut out = StartupRules::default();
+    for candidate in candidates {
+        let Some(content) = read_agent_file(&candidate.path, candidate.contain.as_ref()) else {
+            continue;
+        };
+        if candidate.is_rule && !candidate.is_named {
+            // rules dir -> vendor dir -> the folder that holds it. A user-level rule's relative patterns resolve
+            // against the workspace, not the home folder (R-81(7)).
+            let scope_dir = if candidate.is_project {
+                candidate
+                    .path
+                    .ancestors()
+                    .nth(3)
+                    .map_or_else(PathBuf::new, Path::to_path_buf)
             } else {
-                content
+                workspace.clone()
             };
-            let file_name = candidate
-                .path
-                .file_name()
-                .and_then(|file_name| file_name.to_str())
-                .unwrap_or("AGENTS.md")
-                .to_string();
-            Some(AgentConfigFile {
-                file_name,
-                file_path: candidate.path.display().to_string(),
-                content,
-            })
-        })
-        .collect()
+            let parsed = parse_rule(scope_dir, candidate.path.clone(), &content);
+            match parsed.kind {
+                RuleKind::Global => {}
+                RuleKind::FileGlobbed(_) if !hold_scoped => {}
+                RuleKind::AgentFetched => {
+                    out.agent_fetched.push(RequestableRule {
+                        file_path: candidate.path.display().to_string(),
+                        description: parsed.description.unwrap_or_default(),
+                    });
+                    continue;
+                }
+                RuleKind::FileGlobbed(_) => {
+                    out.held.push(parsed);
+                    continue;
+                }
+                RuleKind::Manual => continue,
+            }
+        }
+        let content = if candidate.is_rule {
+            fuigo_tools::implementations::skills::skill::extract_skill_body(&content)
+        } else {
+            content
+        };
+        let file_name = candidate
+            .path
+            .file_name()
+            .and_then(|file_name| file_name.to_str())
+            .unwrap_or("AGENTS.md")
+            .to_string();
+        out.files.push(AgentConfigFile {
+            file_name,
+            file_path: candidate.path.display().to_string(),
+            content,
+        });
+    }
+    out
 }
 
 /// Format AGENTS.md configs into a `<system-reminder>` block for user message injection.
@@ -394,39 +543,12 @@ pub fn format_agents_md_section(configs: &[AgentConfigFile]) -> Option<String> {
 pub const LEGACY_AGENTS_MD_REMINDER_PREFIX: &str =
     "\n\n<system-reminder>\nAs you answer the user's questions, you can use the following context";
 
-/// Open/close `system-reminder` (Fuigo) or `system_reminder` (Cursor/IDE), case-insensitive.
-/// Shared with unit tests so CI fails if the pattern is ever invalid or too narrow.
-const SYSTEM_REMINDER_TAG_PATTERN: &str = r"(?i)<(\s*/?\s*system[-_]reminder)";
-
-/// Literal pattern only: compile failure is a programmer bug, not a runtime input error.
-static SYSTEM_REMINDER_TAG_RE: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new(SYSTEM_REMINDER_TAG_PATTERN).unwrap());
-
-/// Open/close `memory-context` (the frame Fuigo puts around recalled memory), case-insensitive, prefix match.
-const MEMORY_CONTEXT_TAG_PATTERN: &str = r"(?i)<(\s*/?\s*memory[-_]context)";
-
-static MEMORY_CONTEXT_TAG_RE: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new(MEMORY_CONTEXT_TAG_PATTERN).unwrap());
-
-/// HTML-escape leading `<` so untrusted AGENTS.md cannot break out of or forge harness framing.
-fn neutralize_reminder_tags(content: &str) -> String {
-    let content = SYSTEM_REMINDER_TAG_RE.replace_all(content, "&lt;$1");
-    MEMORY_CONTEXT_TAG_RE
-        .replace_all(&content, "&lt;$1")
-        .into_owned()
-}
-
-/// Provenance digest of one instruction file: blake3 over the length-prefixed raw path and the length-prefixed raw body,
-/// before any neutralizing or trimming, so two renderings can only be called equal when their sources are.
-/// Both sides of the fork de-dup (the parent's rendered rules and the child's reminder files) use this one function.
-pub fn rule_source_digest(path: &str, content: &str) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&(path.len() as u64).to_le_bytes());
-    hasher.update(path.as_bytes());
-    hasher.update(&(content.len() as u64).to_le_bytes());
-    hasher.update(content.as_bytes());
-    hasher.finalize().to_hex().to_string()
-}
+// The one rule-text escape and the one source digest live in `fuigo-tools`, beside the touch tracker that also sends
+// rule text, so the two senders cannot drift (R-62).
+#[cfg(test)]
+use fuigo_tools::types::agents_md_tracker::SYSTEM_REMINDER_TAG_PATTERN;
+use fuigo_tools::types::agents_md_tracker::neutralize_reminder_tags;
+pub use fuigo_tools::types::agents_md_tracker::rule_source_digest;
 
 /// Integrity digest of rendered bytes (a fragment span inside an item's text).
 pub fn span_digest(bytes: &str) -> String {
@@ -1058,7 +1180,8 @@ mod tests {
             (repo.join(".claude/rules/project.md"), "claude-project-body"),
             (repo.join(".cursor/rules/project.md"), "cursor-project-body"),
         ] {
-            fs::write(path, frontmatter(body)).unwrap();
+            // `alwaysApply` keeps these rules always-on; a `globs` rule is held back (see the C1 tests).
+            fs::write(path, format!("---\nalwaysApply: true\n---\n{body}")).unwrap();
         }
         fs::write(repo.join("AGENTS.md"), frontmatter("named-body")).unwrap();
 
@@ -1401,5 +1524,126 @@ mod tests {
                 "the user's own linked AGENTS.md must still load"
             );
         }
+    }
+
+    // ── C1: rule classification ─────────────────────────────────────
+
+    /// A repo with `.cursor/rules/<name>` files, a clean home, and discovery under `trusted`.
+    async fn startup_rules(files: &[(&str, &str)], trusted: bool) -> StartupRules {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".cursor/rules")).unwrap();
+        fs::create_dir_all(repo.join(".claude/rules")).unwrap();
+        init_git_repo(&repo);
+        for (rel, body) in files {
+            fs::write(repo.join(rel), body).unwrap();
+        }
+        read_startup_rules_with_roots(
+            repo.to_str().unwrap(),
+            None,
+            CompatConfig::default(),
+            tmp.path().join("fuigo-home"),
+            None,
+            trusted,
+            true,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn mdc_always_apply_loads() {
+        let r = startup_rules(
+            &[(
+                ".cursor/rules/a.mdc",
+                "---\nalwaysApply: true\n---\nalways-body",
+            )],
+            true,
+        )
+        .await;
+        assert_eq!(r.files.len(), 1);
+        assert_eq!(r.files[0].content, "always-body");
+        assert!(r.agent_fetched.is_empty() && r.held.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mdc_description_only_is_listed_not_loaded() {
+        let r = startup_rules(
+            &[(
+                ".cursor/rules/a.mdc",
+                "---\ndescription: for db work\n---\nsecret-body",
+            )],
+            true,
+        )
+        .await;
+        assert!(r.files.is_empty());
+        assert_eq!(r.agent_fetched.len(), 1);
+        assert_eq!(r.agent_fetched[0].description, "for db work");
+        assert!(r.agent_fetched[0].file_path.ends_with("a.mdc"));
+    }
+
+    #[tokio::test]
+    async fn mdc_without_keys_is_manual() {
+        let r = startup_rules(&[(".cursor/rules/a.mdc", "plain text")], true).await;
+        assert!(r.files.is_empty() && r.agent_fetched.is_empty() && r.held.is_empty());
+    }
+
+    #[tokio::test]
+    async fn md_rule_without_frontmatter_stays_always() {
+        let r = startup_rules(&[(".cursor/rules/a.md", "plain md rule")], true).await;
+        assert_eq!(r.files.len(), 1);
+        assert_eq!(r.files[0].content, "plain md rule");
+    }
+
+    #[tokio::test]
+    async fn claude_rule_with_paths_is_held() {
+        let r = startup_rules(
+            &[(
+                ".claude/rules/a.md",
+                "---\npaths:\n  - \"src/**/*.ts\"\n---\nscoped-body",
+            )],
+            true,
+        )
+        .await;
+        assert!(r.files.is_empty());
+        assert_eq!(r.held.len(), 1);
+        assert_eq!(
+            r.held[0].kind,
+            RuleKind::FileGlobbed(vec!["src/**/*.ts".to_string()])
+        );
+        assert_eq!(r.held[0].body, "scoped-body");
+    }
+
+    #[tokio::test]
+    async fn mdc_is_ignored_outside_cursor_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".claude/rules")).unwrap();
+        init_git_repo(&repo);
+        fs::write(
+            repo.join(".claude/rules/a.mdc"),
+            "---\nalwaysApply: true\n---\nx",
+        )
+        .unwrap();
+        let r = read_startup_rules_with_roots(
+            repo.to_str().unwrap(),
+            None,
+            CompatConfig::default(),
+            tmp.path().join("fuigo-home"),
+            None,
+            true,
+            true,
+        )
+        .await;
+        assert!(r.files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn untrusted_mdc_is_omitted() {
+        let r = startup_rules(
+            &[(".cursor/rules/a.mdc", "---\nalwaysApply: true\n---\nx")],
+            false,
+        )
+        .await;
+        assert!(r.files.is_empty() && r.agent_fetched.is_empty() && r.held.is_empty());
     }
 }

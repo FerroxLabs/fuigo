@@ -45,12 +45,17 @@ mod prompt_ack;
 mod reducer;
 mod residual;
 use crate::app::prompt_ack::{PromptAckDeadlines, PromptAckWatch};
-use ext_protocol::{ExtEvent, handle_ext_notification, reply_headless_ext_method};
+use ext_protocol::{
+    ExtEvent, handle_ext_notification, notification_session_id, reply_headless_ext_method,
+};
 use prompt_ack::{abort_unacknowledged_prompt, headless_ack_signal};
 
 mod cli;
-pub use cli::{HeadlessPrompt, OutputFormat, parse_json_schema, parse_permission_rules_lenient};
-pub(crate) use cli::{ResolvedAgent, parse_comma_list, resolve_agent_arg};
+pub use cli::{
+    HeadlessPrompt, OutputFormat, parse_comma_list, parse_json_schema,
+    parse_permission_rules_lenient,
+};
+pub(crate) use cli::{ResolvedAgent, resolve_agent_arg};
 use cli::{apply_agent_flag, parse_cli_agents, parse_permission_rules_strict};
 
 #[derive(Debug, Clone)]
@@ -59,6 +64,7 @@ pub struct HeadlessOptions {
     pub resume: Option<String>,
     /// Resume was pinned pre-sandbox; materialization must not re-run title selection.
     pub resume_title_pinned: bool,
+    pub pinned_local_resume_cwd: Option<String>,
     pub cwd: Option<PathBuf>,
     pub yolo: bool,
     pub trust: bool,
@@ -559,6 +565,15 @@ struct HeadlessEmitter {
     /// P188: `plain` holds the current response's text until the response completes (or a tool call or the end of
     /// the run closes it): stdout cannot take text back, and a resent request streams the reply again.
     plain_pending: String,
+    /// W-TUI-19: the last character `plain` wrote, so a paragraph break is not added after a newline.
+    plain_tail: Option<char>,
+    /// W-TUI-19: a tool call came since the last text, so the next text starts a new paragraph (`plain`/`json`).
+    text_break_pending: bool,
+    /// `text_break_pending` as it was when the latest attempt's text began: a discard of that attempt restores it.
+    attempt_break: bool,
+    /// The same for a discard that does not name its attempt: `text_break_pending` when the first text after `text_mark`
+    /// began, `None` while there is none.
+    mark_break: Option<bool>,
     /// Schema-validated output read from the prompt-response `_meta`.
     structured_output: Option<Result<serde_json::Value, String>>,
     usage: Option<serde_json::Value>,
@@ -595,10 +610,19 @@ struct HeadlessEmitter {
     mcp_start_failed_reported: HashSet<String>,
     /// Usage of the responses that completed so far (see [`Self::terminal_usage`]).
     observed_usage: fuigo_shell::extensions::notification::PromptUsageModel,
+    /// How many of those responses were the main agent's: subagent calls are billed but are not turns of this run.
+    observed_turns: u64,
+    /// The run's own session, known once it is open. Output of any other session is a subagent's.
+    main_session: Option<String>,
     /// Goals and follow-up turns the run still waits for once its prompt returned.
     residual: residual::ResidualWork,
     /// Where the per-refusal line goes: `None` is the process stderr; tests capture it.
     refusal_out: Option<Box<dyn std::io::Write + Send>>,
+}
+
+/// Report a startup failure that happened before the headless run could create its emitter.
+pub fn emit_startup_error(format: OutputFormat, message: &str) {
+    HeadlessEmitter::new(format, false).on_error(message, None);
 }
 
 impl HeadlessEmitter {
@@ -628,6 +652,10 @@ impl HeadlessEmitter {
             thought_streams: Vec::new(),
             plain_stream: None,
             plain_pending: String::new(),
+            plain_tail: None,
+            text_break_pending: false,
+            attempt_break: false,
+            mark_break: None,
             structured_output: None,
             usage: None,
             reducer: reducer_for(format),
@@ -641,6 +669,8 @@ impl HeadlessEmitter {
             terminal_emitted: false,
             mcp_start_failed_reported: HashSet::new(),
             observed_usage: Default::default(),
+            observed_turns: 0,
+            main_session: None,
             residual: Default::default(),
             refusal_out: Some(Box::new(std::io::sink())),
         }
@@ -749,6 +779,7 @@ impl HeadlessEmitter {
 
     /// Emit the reducer preamble once the session context is known.
     fn begin_session(&mut self, ctx: SessionContext) {
+        self.main_session = Some(ctx.session_id.clone());
         let Some(reducer) = self.reducer.as_mut() else {
             return;
         };
@@ -818,10 +849,12 @@ impl HeadlessEmitter {
     /// far final; a discard drops what came after the last boundary.
     fn observe_response_boundary(&mut self, event: &StreamEvent) {
         match event {
+            StreamEvent::ToolCall(_) => self.text_break_pending = true,
             // A completed response is final. Tool events are not boundaries: a hosted tool (web/x search) reports
             // while its response is still streaming and can still fail.
             StreamEvent::ResponseCompleted { .. } => {
                 self.text_mark = self.text_buffer.len();
+                self.mark_break = None;
                 self.thought_mark = self.thought_buffer.len();
                 self.flush_plain_pending();
             }
@@ -829,6 +862,10 @@ impl HeadlessEmitter {
                 stream_start_ms: Some(stream),
                 ..
             } => {
+                // Only an attempt that wrote text used up (or asked for) a paragraph break
+                if self.text_streams.last().is_some_and(|(s, _)| s == stream) {
+                    self.text_break_pending = self.attempt_break;
+                }
                 cut_stream(&mut self.text_buffer, &mut self.text_streams, *stream);
                 cut_stream(&mut self.thought_buffer, &mut self.thought_streams, *stream);
                 if self.plain_stream == Some(*stream) {
@@ -841,6 +878,9 @@ impl HeadlessEmitter {
                 ..
             } => {
                 self.text_buffer.truncate(self.text_mark);
+                if let Some(owed) = self.mark_break.take() {
+                    self.text_break_pending = owed;
+                }
                 self.thought_buffer.truncate(self.thought_mark);
                 self.plain_pending.clear();
             }
@@ -854,6 +894,7 @@ impl HeadlessEmitter {
             return;
         }
         let pending = std::mem::take(&mut self.plain_pending);
+        self.plain_tail = pending.chars().last();
         // On a terminal the whole response is scrubbed in one piece (every chunk already joined, so a sequence split
         // across chunks is judged whole): model text cannot emit any escape sequence, only newline and tab layout.
         let _ = if self.scrub_terminal {
@@ -863,8 +904,34 @@ impl HeadlessEmitter {
         };
     }
 
+    /// Whether `session` is a subagent's, not the run's own.
+    fn is_subagent_session(&self, session: &str) -> bool {
+        self.main_session.as_deref().is_some_and(|m| m != session)
+    }
+
+    /// Emit what the streaming reducer makes of a subagent event. Nothing follows the terminal line.
+    fn emit_subagent(&mut self, reduce: impl FnOnce(&mut dyn Reducer) -> Vec<serde_json::Value>) {
+        if self.terminal_emitted {
+            return;
+        }
+        if let Some(reducer) = self.reducer.as_mut() {
+            let lines = reduce(reducer.as_mut());
+            self.emit_lines(lines);
+        }
+    }
+
+    /// One event of a subagent's session. It is billed with the run, and nothing else of the main answer's state
+    /// (text buffers, retry marks, paragraph breaks, the follow-up wait) sees it.
+    fn on_subagent_event(&mut self, child: &str, event: StreamEvent) {
+        self.observe_response_usage(&event);
+        self.emit_subagent(|r| r.subagent_event(child, event));
+    }
+
     /// Fold one event through the reducer and emit its lines; a no-op for `plain`/`json`.
     fn reduce_and_emit(&mut self, event: StreamEvent) {
+        if matches!(event, StreamEvent::ResponseCompleted { usage: Some(_), .. }) {
+            self.observed_turns += 1;
+        }
         self.observe_response_usage(&event);
         self.observe_response_boundary(&event);
         let Some(reducer) = self.reducer.as_mut() else {
@@ -905,7 +972,7 @@ impl HeadlessEmitter {
         }
         let ledger = fuigo_shell::extensions::notification::PromptUsage {
             totals: self.observed_usage.clone(),
-            num_turns: self.observed_usage.model_calls,
+            num_turns: self.observed_turns,
             usage_is_incomplete: true,
             ..Default::default()
         };
@@ -946,8 +1013,23 @@ impl HeadlessEmitter {
         self.usage = meta.get("usage").cloned();
     }
 
+    /// W-TUI-19: the break owed before `text`, given the last character already in the output.
+    fn take_text_break(&mut self, tail: Option<char>, text: &str) -> &'static str {
+        let owed = std::mem::take(&mut self.text_break_pending);
+        if owed && tail.is_some_and(|c| c != '\n') && !text.starts_with('\n') {
+            "\n\n"
+        } else {
+            ""
+        }
+    }
+
     fn on_text_chunk(&mut self, text: &str, stream: Option<i64>) {
+        self.mark_break.get_or_insert(self.text_break_pending);
+        let attempts = self.text_streams.len();
         note_stream(&mut self.text_streams, stream, self.text_buffer.len());
+        if self.text_streams.len() > attempts {
+            self.attempt_break = self.text_break_pending;
+        }
         match self.format {
             OutputFormat::Plain => {
                 // A new attempt began with no discard of the one held: that one was accepted
@@ -955,9 +1037,14 @@ impl HeadlessEmitter {
                     self.flush_plain_pending();
                     self.plain_stream = stream;
                 }
+                let tail = self.plain_pending.chars().last().or(self.plain_tail);
+                let sep = self.take_text_break(tail, text);
+                self.plain_pending.push_str(sep);
                 self.plain_pending.push_str(text);
             }
             OutputFormat::Json => {
+                let sep = self.take_text_break(self.text_buffer.chars().last(), text);
+                self.text_buffer.push_str(sep);
                 self.text_buffer.push_str(text);
             }
             OutputFormat::StreamingMessagesJson => {
@@ -1131,6 +1218,10 @@ impl HeadlessEmitter {
             OutputFormat::Plain => {}
             OutputFormat::Json => {
                 let mut err = serde_json::json!({"type":"error","message": message});
+                // W-TUI-69: the text a failed run already produced, as `plain` prints it
+                if !self.text_buffer.is_empty() {
+                    err["text"] = serde_json::Value::String(self.text_buffer.clone());
+                }
                 if let Some(usage) = &self.terminal_usage() {
                     attach_result_usage(&mut err, usage);
                 }
@@ -1307,8 +1398,15 @@ fn build_headless_init_request(
 struct OpenedSession {
     session_id: acp::SessionId,
     models: ModelState,
+    /// The model the session asked for and waits for (`_meta["fuigo/pendingModel"]`).
+    pending_model: Option<acp::ModelId>,
     /// Directory the session is anchored to (launch cwd, resume `original_cwd`, or fork `write_cwd`).
     cwd: PathBuf,
+}
+
+fn pending_model(meta: Option<&acp::Meta>) -> Option<acp::ModelId> {
+    let model = meta?.get("fuigo/pendingModel")?.as_str()?;
+    Some(acp::ModelId::new(model.to_owned()))
 }
 
 async fn open_session(
@@ -1316,6 +1414,7 @@ async fn open_session(
     cwd: &Path,
     session_id_flag: Option<&str>,
     restore_code: Option<bool>,
+    pinned_local: bool,
     deadline: RunDeadline,
 ) -> anyhow::Result<OpenedSession> {
     // Sessions open before the agent resolves per-vendor compat; default all-on until it does.
@@ -1332,6 +1431,12 @@ async fn open_session(
                 .meta({
                     let mut m = acp::Meta::new();
                     m.insert("noReplay".into(), serde_json::Value::Bool(true));
+                    if pinned_local {
+                        m.insert(
+                            fuigo_shell::session::persistence::PINNED_LOCAL_RESUME_META.into(),
+                            serde_json::Value::Bool(true),
+                        );
+                    }
                     if let Some(rc) = restore_code {
                         m.insert("fuigo/restore_code".into(), serde_json::Value::Bool(rc));
                     }
@@ -1352,6 +1457,7 @@ async fn open_session(
             Ok(resp) => {
                 return Ok(OpenedSession {
                     session_id: acp::SessionId::new(sid.to_string()),
+                    pending_model: pending_model(resp.meta.as_ref()),
                     models: ModelState::from(resp.models),
                     cwd: cwd.to_path_buf(),
                 });
@@ -1395,6 +1501,7 @@ async fn open_session(
     .await?;
     Ok(OpenedSession {
         session_id: new_resp.session_id,
+        pending_model: pending_model(new_resp.meta.as_ref()),
         models: ModelState::from(new_resp.models),
         cwd: cwd.to_path_buf(),
     })
@@ -1427,11 +1534,13 @@ async fn open_session_with_id(
     .await?;
     Ok(OpenedSession {
         session_id: new_resp.session_id,
+        pending_model: pending_model(new_resp.meta.as_ref()),
         models: ModelState::from(new_resp.models),
         cwd: cwd.to_path_buf(),
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fork_then_open(
     acp_tx: &AcpAgentTx,
     launch_cwd: &Path,
@@ -1439,6 +1548,7 @@ async fn fork_then_open(
     parent_cwd: Option<&Path>,
     new_id: Option<&str>,
     restore_code: Option<bool>,
+    pinned_local: bool,
     deadline: RunDeadline,
 ) -> anyhow::Result<OpenedSession> {
     use crate::app::session_startup::{
@@ -1453,7 +1563,14 @@ async fn fork_then_open(
         ensure_session_id_available(nid, &new_cwd_str)?;
     }
     let parent_is_worktree = parent_session_is_worktree(parent_id, &write_cwd);
-    let mut payload = fork_session_params(parent_id, &write_cwd, new_id, parent_is_worktree);
+    let mut payload = fork_session_params(
+        parent_id,
+        &write_cwd,
+        new_id,
+        parent_is_worktree,
+        None,
+        pinned_local,
+    );
     // Shared helper stamps `fork` for interactive `/fork`
     // `-p` children must stay headless: the load path below never restamps
     payload["sessionKind"] = serde_json::Value::String("headless".into());
@@ -1471,7 +1588,16 @@ async fn fork_then_open(
     }
     let child = fork_response_new_session_id(resp.0.get())
         .ok_or_else(|| anyhow::anyhow!("fork response missing newSessionId"))?;
-    match open_session(acp_tx, &write_cwd, Some(&child), restore_code, deadline).await {
+    match open_session(
+        acp_tx,
+        &write_cwd,
+        Some(&child),
+        restore_code,
+        false,
+        deadline,
+    )
+    .await
+    {
         Ok(opened) => Ok(opened),
         Err(e) => Err(anyhow::anyhow!(
             "fork succeeded as {child} but load failed: {e}"
@@ -1507,7 +1633,7 @@ async fn open_session_in_new_worktree(
     }
     let opened = match session_id {
         Some(sid) => open_session_with_id(acp_tx, &created.session_cwd, sid, deadline).await,
-        None => open_session(acp_tx, &created.session_cwd, None, None, deadline).await,
+        None => open_session(acp_tx, &created.session_cwd, None, None, false, deadline).await,
     };
     opened.map_err(|e| {
         anyhow::anyhow!(
@@ -1519,6 +1645,7 @@ async fn open_session_in_new_worktree(
 
 /// Mirrors the `load_session_id` branch of `Effect::CreateWorktreeSession`: the agent creates the
 /// worktree and restores into it, then the session is loaded at the cwd it reports.
+#[allow(clippy::too_many_arguments)]
 async fn resume_session_in_new_worktree(
     acp_tx: &AcpAgentTx,
     cwd: &Path,
@@ -1526,6 +1653,7 @@ async fn resume_session_in_new_worktree(
     session_id: &str,
     restore_code: Option<bool>,
     local_miss: bool,
+    pinned_local: bool,
     deadline: RunDeadline,
 ) -> anyhow::Result<OpenedSession> {
     let resumed = with_send_deadline(
@@ -1537,7 +1665,9 @@ async fn resume_session_in_new_worktree(
             spec,
             session_id,
             restore_code,
+            None,
             local_miss.then_some(session_id),
+            pinned_local,
         ),
     )
     .await?;
@@ -1557,6 +1687,7 @@ async fn resume_session_in_new_worktree(
         &resumed.session_cwd,
         Some(&resumed.session_id),
         None,
+        false,
         deadline,
     )
     .await
@@ -1842,11 +1973,11 @@ where
 }
 
 /// With `-w`, a remote miss defers to the worktree resume path like the TUI; without it headless restores in place.
-fn headless_materialize_ctx(
+fn headless_materialize_ctx<'a>(
     resume_title_pinned: bool,
     restore_code: bool,
     has_worktree: bool,
-) -> crate::app::session_startup::MaterializeCtx {
+) -> crate::app::session_startup::MaterializeCtx<'a> {
     crate::app::session_startup::MaterializeCtx {
         has_worktree,
         allow_remote_restore:
@@ -1866,6 +1997,16 @@ fn headless_materialize_ctx(
 /// `--permission-mode plan` has no headless meaning. Plan mode ends with `exit_plan_mode`, which waits for a person to
 /// approve the plan, and a headless run has nobody to ask. Running in some other mode instead would quietly give the
 /// caller something they did not ask for, so the flag is refused up front, before the agent starts.
+/// R-106 (2): the `--permission-mode` flag as the CLI hint the session stores (`agent` and headless both set it).
+pub fn parse_permission_mode_flag(
+    flag: Option<&str>,
+) -> Result<Option<fuigo_agent::config::PermissionMode>> {
+    flag.map(|s| {
+        serde_json::from_value(serde_json::Value::String(s.to_string()))
+            .map_err(|e| anyhow::anyhow!("--permission-mode: invalid value: {e}"))
+    })
+    .transpose()
+}
 pub fn reject_headless_plan_mode(permission_mode: Option<&str>) -> Result<()> {
     if permission_mode == Some("plan") {
         anyhow::bail!(
@@ -2195,9 +2336,13 @@ async fn run_single_turn_inner(
     let deadline = RunDeadline::start(options.total_timeout);
     let peer_opt_in = options.peer;
 
-    let cwd = match options.cwd {
-        None => std::env::current_dir()?,
-        Some(ref p) => dunce::canonicalize(p)?,
+    let cwd = match (
+        options.pinned_local_resume_cwd.as_deref(),
+        options.cwd.as_deref(),
+    ) {
+        (Some(project), _) => PathBuf::from(project),
+        (None, Some(path)) => dunce::canonicalize(path)?,
+        (None, None) => std::env::current_dir()?,
     };
 
     if options.include_partial_messages
@@ -2265,14 +2410,7 @@ async fn run_single_turn_inner(
         disallowed_tools: parse_comma_list(options.cli_disallowed_tools.as_deref()),
         permission_rules: parse_permission_rules_strict(&options.allow_rules, &options.deny_rules)?,
         max_turns: options.max_turns,
-        permission_mode: options
-            .permission_mode_flag
-            .as_deref()
-            .map(|s| {
-                serde_json::from_value(serde_json::Value::String(s.to_string()))
-                    .map_err(|e| anyhow::anyhow!("--permission-mode: invalid value: {e}"))
-            })
-            .transpose()?,
+        permission_mode: parse_permission_mode_flag(options.permission_mode_flag.as_deref())?,
     };
 
     if options.trust {
@@ -2410,20 +2548,25 @@ async fn run_single_turn_inner(
     })?;
 
     let cwd_str = cwd.to_string_lossy().to_string();
-    let materialized = session_startup::materialize_startup_for_cwd(
-        headless_materialize_ctx(
-            options.resume_title_pinned,
-            options.restore_code,
-            worktree.is_some(),
-        ),
-        intent,
-        &cwd_str,
-    )
-    .await
-    .inspect_err(|e| {
-        PendingStartup::finish_held(&mut pending_startup, crate::acp::StartupOutcome::Error);
-        emitter.on_error(&format!("{e:#}"), None);
-    })?;
+    let mut materialize_ctx = headless_materialize_ctx(
+        options.resume_title_pinned,
+        options.restore_code,
+        worktree.is_some(),
+    );
+    let pinned_project = options.pinned_local_resume_cwd.as_deref();
+    if let Some(project) = pinned_project {
+        materialize_ctx.title_resolution = session_startup::TitleResolution::PinnedLocal(project);
+    }
+    let materialized =
+        session_startup::materialize_startup_for_cwd(materialize_ctx, intent, &cwd_str)
+            .await
+            .inspect_err(|e| {
+                PendingStartup::finish_held(
+                    &mut pending_startup,
+                    crate::acp::StartupOutcome::Error,
+                );
+                emitter.on_error(&format!("{e:#}"), None);
+            })?;
 
     let restore_code = match &materialized {
         MaterializedStartup::Resume {
@@ -2455,17 +2598,18 @@ async fn run_single_turn_inner(
         ) => {
             resume_session_in_new_worktree(
                 &acp_tx,
-                &cwd,
+                pinned_project.map_or(cwd.as_path(), Path::new),
                 spec,
                 &session_id,
                 restore_code,
                 deferred_local_miss,
+                pinned_project.is_some(),
                 deadline,
             )
             .await
         }
         (MaterializedStartup::NewAuto, None) => {
-            open_session(&acp_tx, &cwd, None, None, deadline).await
+            open_session(&acp_tx, &cwd, None, None, false, deadline).await
         }
         (MaterializedStartup::NewWithId { session_id }, None) => {
             open_session_with_id(&acp_tx, &cwd, &session_id, deadline).await
@@ -2484,6 +2628,7 @@ async fn run_single_turn_inner(
                 load_cwd,
                 Some(session_id.as_str()),
                 restore_code,
+                pinned_project.is_some(),
                 deadline,
             )
             .await
@@ -2505,6 +2650,7 @@ async fn run_single_turn_inner(
                 parent_cwd.as_deref(),
                 new_session_id.as_deref(),
                 restore_code,
+                pinned_project.is_some(),
                 deadline,
             )
             .await
@@ -2513,6 +2659,7 @@ async fn run_single_turn_inner(
     let OpenedSession {
         session_id,
         models: session_models,
+        pending_model,
         cwd: session_cwd,
     } = match opened {
         Ok(v) => v,
@@ -2594,15 +2741,19 @@ async fn run_single_turn_inner(
             None => true,
         }
     };
-    let needs_fresh_catalog = options
-        .model
-        .as_deref()
-        .is_some_and(|m| session_models.resolve_by_name_or_id(m).is_none())
+    // `--effort` alone is for the model asked for elsewhere, not for the one in effect until that is confirmed.
+    let pending_model =
+        pending_model.filter(|_| options.model.is_none() && options.reasoning_effort.is_some());
+    let needs_fresh_catalog = pending_model.is_some()
+        || options
+            .model
+            .as_deref()
+            .is_some_and(|m| session_models.resolve_by_name_or_id(m).is_none())
         || options
             .reasoning_effort
             .as_deref()
             .is_some_and(effort_unresolved);
-    let session_models = if needs_fresh_catalog {
+    let mut session_models = if needs_fresh_catalog {
         match with_send_deadline(
             "the model catalog",
             deadline.budget(None),
@@ -2619,6 +2770,9 @@ async fn run_single_turn_inner(
     } else {
         session_models
     };
+    if pending_model.is_some() {
+        session_models.current = pending_model;
+    }
 
     if let Err(e) = apply_headless_model_and_effort(
         &acp_tx,
@@ -3576,7 +3730,7 @@ fn track_background_lifecycle(
                 );
             }
         }
-        ExtEvent::SubagentSpawned { subagent_id } => {
+        ExtEvent::SubagentSpawned { subagent_id, .. } => {
             let work = BackgroundWork::Subagent(subagent_id);
             if completed_bg.contains(&work) {
                 tracing::debug!(
@@ -3590,7 +3744,7 @@ fn track_background_lifecycle(
                 );
             }
         }
-        ExtEvent::SubagentFinished { subagent_id } => {
+        ExtEvent::SubagentFinished { subagent_id, .. } => {
             let work = BackgroundWork::Subagent(subagent_id);
             let was_pending = pending_bg.remove(&work);
             completed_bg.insert(work);
@@ -3606,6 +3760,7 @@ fn track_background_lifecycle(
         | ExtEvent::GoalStatus { .. }
         | ExtEvent::TurnCompleted
         | ExtEvent::None
+        | ExtEvent::ModelAutoSwitched { .. }
         | ExtEvent::Lifecycle(_)
         | ExtEvent::Stream(_)
         | ExtEvent::McpStartFailed { .. } => {}
@@ -3686,6 +3841,21 @@ async fn drain_acp_with_grace(
     }
 }
 
+/// The stream event of a subagent's `session/update`, text and thinking included.
+fn subagent_stream_event(update: &acp::SessionUpdate) -> Option<StreamEvent> {
+    match update {
+        acp::SessionUpdate::AgentMessageChunk(chunk) => match &chunk.content {
+            acp::ContentBlock::Text(text) => Some(StreamEvent::AgentMessage(text.text.clone())),
+            _ => None,
+        },
+        acp::SessionUpdate::AgentThoughtChunk(chunk) => match &chunk.content {
+            acp::ContentBlock::Text(text) => Some(StreamEvent::AgentThought(text.text.clone())),
+            _ => None,
+        },
+        update => map_session_update(update),
+    }
+}
+
 /// Process one inbound ACP client message; shared by `recv()` and `try_recv()`.
 #[allow(clippy::too_many_arguments)]
 fn handle_headless_acp_message(
@@ -3698,6 +3868,16 @@ fn handle_headless_acp_message(
     completed_bg: &mut HashSet<BackgroundWork>,
 ) {
     match msg {
+        AcpClientMessageBox::SessionNotification(boxed)
+            if emitter.is_subagent_session(&boxed.request.session_id.0) =>
+        {
+            if !is_retry_status_update(&boxed.request.update)
+                && let Some(event) = subagent_stream_event(&boxed.request.update)
+            {
+                emitter.on_subagent_event(&boxed.request.session_id.0, event);
+            }
+            let _ = boxed.response_tx.send(Ok(()));
+        }
         AcpClientMessageBox::SessionNotification(boxed) => {
             match &boxed.request.update {
                 // Retry progress for stock ACP clients, never part of the answer
@@ -3784,6 +3964,11 @@ fn handle_headless_acp_message(
                     let mut denial = HeadlessDenial::from_request(&req.request, rule);
                     denial.reported = emitter.refusal_out.is_none();
                     emitter.report_refusal(&denial);
+                    if emitter.permission_denial.is_none()
+                        && let Some(reducer) = emitter.reducer.as_mut()
+                    {
+                        reducer.denied_call(&req.request.tool_call);
+                    }
                     emitter.record_permission_denial(denial);
                     acp::RequestPermissionResponse::new(acp::RequestPermissionOutcome::Cancelled)
                 }
@@ -3798,10 +3983,50 @@ fn handle_headless_acp_message(
         }
         AcpClientMessageBox::ExtNotification(notif) => {
             let event = handle_ext_notification(&notif);
+            let subagent =
+                notification_session_id(&notif).filter(|s| emitter.is_subagent_session(s));
             let _ = notif.response_tx.send(Ok(()));
+            match (&event, &subagent) {
+                (
+                    ExtEvent::SubagentSpawned {
+                        child_session_id,
+                        tool_call_id,
+                        model,
+                        ..
+                    },
+                    _,
+                ) => emitter.emit_subagent(|r| {
+                    r.subagent_spawned(child_session_id, tool_call_id.as_deref(), model.as_deref())
+                }),
+                (
+                    ExtEvent::SubagentFinished {
+                        child_session_id,
+                        completed,
+                        ..
+                    },
+                    _,
+                ) => emitter.emit_subagent(|r| r.subagent_finished(child_session_id, *completed)),
+                // A subagent's compaction and turn end are not this run's; its config warnings still are
+                (ExtEvent::Lifecycle(l), Some(_))
+                    if !matches!(l, Lifecycle::ConfigNotice { .. }) =>
+                {
+                    return;
+                }
+                (ExtEvent::TurnCompleted, Some(_)) => return,
+                _ => {}
+            }
             match event {
                 ExtEvent::Lifecycle(l) => emitter.on_lifecycle(l),
+                // For the person at the terminal, in every format: stdout keeps the answer only.
+                ExtEvent::ModelAutoSwitched { reason } => {
+                    let notice = Lifecycle::ConfigNotice { message: reason };
+                    crate::best_effort_stderr::eprint_line(&notice.plain_message());
+                }
                 ExtEvent::Stream(event) => {
+                    if let Some(child) = &subagent {
+                        emitter.on_subagent_event(child, *event);
+                        return;
+                    }
                     if matches!(*event, StreamEvent::ResponseStarted { .. }) {
                         emitter.residual.turn_activity();
                     }
@@ -3871,3 +4096,7 @@ fn config_notice_stderr_line(
 #[cfg(test)]
 #[path = "headless_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "headless/subagent_tests.rs"]
+mod subagent_tests;

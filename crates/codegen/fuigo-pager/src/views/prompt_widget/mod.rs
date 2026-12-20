@@ -416,9 +416,35 @@ pub struct PromptRenderResult {
     pub post_flush_escapes: Option<crate::terminal::overlay::Escapes>,
 }
 
+// Kept as the text area's mark, so undo, redo, kill and yank carry it with the text (R-419).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Dictation {
+    #[default]
+    None,
+    Literal,
+    // A typed unknown command still needs confirmation for the combined draft (R-364).
+    AfterTypedSlash,
+}
+
+impl Dictation {
+    pub(crate) fn is_present(self) -> bool {
+        self != Self::None
+    }
+
+    fn from_mark(mark: u8) -> Self {
+        match mark {
+            0 => Self::None,
+            1 => Self::Literal,
+            _ => Self::AfterTypedSlash,
+        }
+    }
+}
+
 /// Prompt state saved while another input context owns the composer.
 #[derive(Debug, Default)]
 pub struct StashedPrompt {
+    pub(crate) dictated: Dictation,
     pub text: String,
     pub cursor: usize,
     pub(crate) images: Vec<PastedImage>,
@@ -497,6 +523,7 @@ impl StashedPrompt {
         chip_elements: Vec<crate::app::agent::ChipElement>,
     ) -> Self {
         Self {
+            dictated: Dictation::None,
             cursor: text.len(),
             image_counter: images_high_water(&images),
             text,
@@ -515,6 +542,7 @@ impl StashedPrompt {
             c
         };
         Self {
+            dictated: self.dictated,
             text: self.text.clone(),
             cursor: self.cursor,
             images: self.images.iter().map(strip_temp).collect(),
@@ -616,6 +644,7 @@ pub struct PromptWidget {
     pub(crate) slash_state: crate::slash::SlashState,
     /// Prompt text the user closed the slash menu on with `Esc`. A command-list refresh over the same text must not reopen it.
     slash_dismissed_for: Option<String>,
+    unknown_slash_armed: Option<(u64, String)>,
     /// Mouse-hovered slash dropdown item index (`None` = no hover).
     pub(crate) slash_hovered: Option<usize>,
     /// Last input delta for the flight recorder (read by AgentView after handle_key).
@@ -705,6 +734,7 @@ impl PromptWidget {
             slash_controller: crate::slash::SlashController::with_builtins(cwd.to_path_buf()),
             slash_state: crate::slash::SlashState::default(),
             slash_dismissed_for: None,
+            unknown_slash_armed: None,
             slash_hovered: None,
             last_input_delta: crate::input_log::LastInputDelta::default(),
             slash_preview_original: None,
@@ -1020,6 +1050,7 @@ impl PromptWidget {
             .collect();
         let images = self.drain_images();
         StashedPrompt {
+            dictated: self.dictation(),
             text: self.text().to_owned(),
             cursor: self.cursor(),
             images,
@@ -1045,6 +1076,7 @@ impl PromptWidget {
             crate::prompt_images::reset_counter(&mut self.image_counter);
             self.set_text(&text);
         }
+        self.set_dictation(stash.dictated);
         self.restore_chip_elements(&chip_elements);
         self.set_images(images);
         self.image_counter = self.image_counter.max(image_counter);
@@ -1052,6 +1084,51 @@ impl PromptWidget {
         self.rechip_orphan_image_placeholders();
         self.set_cursor(cursor);
         self.update_file_search_context();
+    }
+
+    pub(crate) fn text_revision(&self) -> u64 {
+        self.textarea.text_revision()
+    }
+
+    fn dictation(&self) -> Dictation {
+        Dictation::from_mark(self.textarea.mark())
+    }
+
+    fn set_dictation(&mut self, dictation: Dictation) {
+        self.textarea.set_mark(dictation as u8);
+    }
+
+    pub(crate) fn dictated(&self) -> bool {
+        self.dictation().is_present()
+    }
+
+    pub(crate) fn dictated_after_typed_slash(&self) -> bool {
+        self.dictation() == Dictation::AfterTypedSlash
+    }
+
+    pub(crate) fn set_dictated_text(&mut self, text: &str) {
+        self.slash_cancel_preview();
+        self.slash_close();
+        let dictated = match self.dictation() {
+            Dictation::None if self.text().trim_start().starts_with('/') => {
+                Dictation::AfterTypedSlash
+            }
+            Dictation::None => Dictation::Literal,
+            dictated => dictated,
+        };
+        self.set_text(text);
+        self.set_dictation(dictated);
+    }
+
+    pub(crate) fn submission(
+        &self,
+        text: String,
+    ) -> fuigo_shell::extensions::prompt_meta::PromptText {
+        if self.dictated() {
+            fuigo_shell::extensions::prompt_meta::PromptText::dictated(text)
+        } else {
+            text.into()
+        }
     }
 
     /// [`Self::set_text`] for text that is not this draft's: a recalled history line or a rewound
@@ -1076,6 +1153,7 @@ impl PromptWidget {
     /// Overlay contexts should use [`Self::stash`] and [`Self::restore`].
     /// The `image_counter` is preserved when chips remain so numbering stays monotonic within a prompt lifetime.
     pub fn set_text(&mut self, text: &str) {
+        self.disarm_unknown_slash();
         self.post_insert_image_preview = None;
         self.hovered_image_element_id = None;
         if text.is_empty() {
@@ -1148,6 +1226,10 @@ impl PromptWidget {
     /// This is the only way to update the slash snapshot: `AgentView` never touches `slash_controller` or `slash_state` directly.
     ///
     pub fn refresh_slash(&mut self, models: &crate::acp::model_state::ModelState) {
+        if self.dictated() {
+            self.slash_close();
+            return;
+        }
         let was_in_args = {
             let snap = self.slash_state.snapshot();
             snap.open && !snap.cursor_in_command && !snap.matches.is_empty()
@@ -1177,6 +1259,24 @@ impl PromptWidget {
         }
     }
 
+    pub(crate) fn arm_unknown_slash(&mut self, text: String) {
+        if self.text() == text {
+            self.unknown_slash_armed = Some((self.textarea.text_revision(), text));
+        }
+    }
+
+    pub(crate) fn take_unknown_slash_confirmation(&mut self, text: &str) -> bool {
+        self.unknown_slash_armed
+            .take()
+            .is_some_and(|(revision, draft)| {
+                revision == self.textarea.text_revision() && draft == text
+            })
+    }
+
+    pub(crate) fn disarm_unknown_slash(&mut self) {
+        self.unknown_slash_armed = None;
+    }
+
     /// Sync ACP-advertised commands and the agent toolset into the slash registry, then refresh the snapshot.
     ///
     /// Called by `AgentView` when `available_commands_generation` changes.
@@ -1190,6 +1290,7 @@ impl PromptWidget {
     ) {
         // Single rebuild_triggers() per generation bump: set_acp_state batches both mutations
         // We don't pay two trigger rebuilds when the toolset arrived alongside fresh ACP commands
+        self.disarm_unknown_slash();
         let registry = self.slash_controller.registry_mut();
         registry.set_acp_state(commands, tools.cloned());
         // A menu closed with Esc stays closed while the text is unchanged; typing reopens it through the normal refresh
@@ -1709,8 +1810,16 @@ impl PromptWidget {
         let consumed = self.vim.handle_key(&mut self.textarea, key) == vim::VimKey::Consumed;
         if consumed && self.textarea.text_revision() != before {
             self.sync_images_with_textarea();
+            self.drop_mark_if_emptied();
         }
         consumed
+    }
+
+    /// A draft is literal only while it still holds dictated text (R-412); undo and yank bring the mark back with the text (R-419).
+    fn drop_mark_if_emptied(&mut self) {
+        if self.dictated() && self.text().trim().is_empty() {
+            self.set_dictation(Dictation::None);
+        }
     }
 
     /// Handle a key event for text editing only.
@@ -1727,6 +1836,12 @@ impl PromptWidget {
     /// Wraps the actual handling to feed the undo-tip clear detector with user-initiated text transitions.
     /// Programmatic mutations (`set_text` from submit/queue flows) never pass through here, which is what keeps them from firing the tip.
     pub fn handle_key(&mut self, key: &KeyEvent) -> PromptEvent {
+        let event = self.handle_key_tracked(key);
+        self.drop_mark_if_emptied();
+        event
+    }
+
+    fn handle_key_tracked(&mut self, key: &KeyEvent) -> PromptEvent {
         self.post_insert_image_preview = None;
         // One-shot signals describe THIS keypress only; values the caller didn't consume must not leak into the next keypress
         self.undo_tip_fire = false;

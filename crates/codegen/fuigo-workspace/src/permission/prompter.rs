@@ -573,6 +573,7 @@ impl AcpPrompter {
         access: &AccessKind,
         protected_edit: Option<crate::permission::ProtectedEditReason>,
         hook_ask: Option<&HookAsk>,
+        auto_review: Option<&crate::permission::types::AutoReview>,
     ) -> Option<acp::Meta> {
         let mut meta = self
             .bash_selection_meta(access)
@@ -580,6 +581,13 @@ impl AcpPrompter {
             .unwrap_or_default();
         if let Some(value) = hook_ask.and_then(|ask| serde_json::to_value(ask).ok()) {
             meta.insert(HOOK_ASK_META_KEY.to_owned(), value);
+        }
+        // W-TUI-74: why auto mode asked, for the card's expanded view.
+        if let Some(value) = auto_review.and_then(|review| serde_json::to_value(review).ok()) {
+            meta.insert(
+                crate::permission::types::AUTO_REVIEW_META_KEY.to_owned(),
+                value,
+            );
         }
         (!meta.is_empty()).then_some(meta)
     }
@@ -771,6 +779,7 @@ impl AcpPrompter {
         tool_call_update: &acp::ToolCallUpdate,
         protected_edit: Option<crate::permission::ProtectedEditReason>,
         hook_ask: Option<&HookAsk>,
+        auto_review: Option<&crate::permission::types::AutoReview>,
     ) -> PromptOutcome {
         let tool_name = tool_name_for_access(access);
         // events.jsonl: `PermissionRequested` at prompt-start
@@ -807,6 +816,7 @@ impl AcpPrompter {
                     access,
                     protected_edit,
                     hook_ask,
+                    auto_review,
                 ));
                 match self.gateway.request_permission(req).await {
                     Ok(resp) => match resp.outcome {
@@ -1128,7 +1138,7 @@ mod tests {
         let access = AccessKind::Edit("a.rs".to_owned());
 
         let meta = prompter
-            .permission_request_meta(&access, /*protected_edit=*/ None, Some(&ask))
+            .permission_request_meta(&access, /*protected_edit=*/ None, Some(&ask), None)
             .expect("a hook ask always produces meta");
         assert_eq!(
             serde_json::Value::Object(meta),
@@ -1141,6 +1151,7 @@ mod tests {
                 &access,
                 Some(crate::permission::ProtectedEditReason::Sensitive),
                 Some(&ask),
+                None,
             )
             .expect("an ask plus a protected edit always produces meta");
         assert_eq!(
@@ -1154,7 +1165,7 @@ mod tests {
         assert!(
             prompter
                 .permission_request_meta(
-                    &access, /*protected_edit=*/ None, /*hook_ask=*/ None
+                    &access, /*protected_edit=*/ None, /*hook_ask=*/ None, None
                 )
                 .is_none(),
             "no ask and no protected edit leaves the meta absent"
@@ -2159,6 +2170,7 @@ mod tests {
                 &tool_call_update,
                 /*protected_edit=*/ None,
                 /*hook_ask=*/ None,
+                /*auto_review=*/ None,
             )
             .await;
         assert!(
@@ -2213,6 +2225,7 @@ mod tests {
                 &tool_call_update,
                 /*protected_edit=*/ None,
                 /*hook_ask=*/ None,
+                /*auto_review=*/ None,
             )
             .await;
         assert!(matches!(outcome, PromptOutcome::Error(_)));

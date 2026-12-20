@@ -1,4 +1,4 @@
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 3;
 
 pub const INIT_SQL: &str = r#"
 PRAGMA busy_timeout = 5000;
@@ -6,6 +6,13 @@ PRAGMA busy_timeout = 5000;
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hook_worktrees (
+    path TEXT PRIMARY KEY,
+    source_repo TEXT NOT NULL,
+    session_id TEXT,
+    created_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS worktrees (

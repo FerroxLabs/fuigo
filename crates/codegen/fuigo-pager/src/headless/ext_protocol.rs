@@ -33,6 +33,7 @@ pub(crate) fn reply_headless_ext_method(args: AcpArgsBox<acp::ExtRequest>) {
         "fuigo/exit_plan_mode" => ext_response_from(&ExitPlanModeExtResponse {
             outcome: "approved".to_string(),
             feedback: None,
+            revise: false,
         }),
         other => Err(acp::Error::new(
             -32601,
@@ -68,6 +69,10 @@ fn session_update_tag(params: &str) -> Option<String> {
 
 pub(crate) enum ExtEvent {
     None,
+    /// The session runs another model than the one asked for, or was moved to another one.
+    ModelAutoSwitched {
+        reason: String,
+    },
     TaskBackgrounded {
         task_id: String,
         is_monitor: bool,
@@ -77,9 +82,17 @@ pub(crate) enum ExtEvent {
     },
     SubagentSpawned {
         subagent_id: String,
+        /// The session the child's own output arrives on.
+        child_session_id: String,
+        /// The tool call that started the child; `None` when no model call did, and from an older shell.
+        tool_call_id: Option<String>,
+        model: Option<String>,
     },
     SubagentFinished {
         subagent_id: String,
+        child_session_id: String,
+        /// It ran to its end (not failed, not cancelled).
+        completed: bool,
     },
     MonitorEvent,
     /// A goal's status changed; `active` is true while the goal is still driving itself.
@@ -98,6 +111,20 @@ pub(crate) enum ExtEvent {
         name: String,
         kind: fuigo_shell::extensions::mcp::McpFailureKind,
     },
+}
+
+/// The session an extension notification is about; `None` when it names none.
+pub(crate) fn notification_session_id(
+    notif: &fuigo_acp_lib::AcpArgsBox<acp::ExtNotification>,
+) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Envelope {
+        session_id: String,
+    }
+    serde_json::from_str::<Envelope>(notif.request.params.get())
+        .ok()
+        .map(|e| e.session_id)
 }
 
 pub(crate) fn handle_ext_notification(
@@ -276,6 +303,9 @@ fn decode_session_notification(method: &str, params: &str) -> ExtEvent {
         ConfigNotice {
             message: String,
         },
+        ModelAutoSwitched {
+            reason: String,
+        },
         GoalUpdated {
             goal_id: String,
             #[serde(default)]
@@ -290,9 +320,19 @@ fn decode_session_notification(method: &str, params: &str) -> ExtEvent {
         },
         SubagentSpawned {
             subagent_id: String,
+            #[serde(default)]
+            child_session_id: Option<String>,
+            #[serde(default)]
+            tool_call_id: Option<String>,
+            #[serde(default)]
+            model: Option<String>,
         },
         SubagentFinished {
             subagent_id: String,
+            #[serde(default)]
+            child_session_id: Option<String>,
+            #[serde(default)]
+            status: String,
         },
         ResponseStarted {
             #[serde(default)]
@@ -376,6 +416,7 @@ fn decode_session_notification(method: &str, params: &str) -> ExtEvent {
         FuigoUpdate::ImageCompressed { message } => {
             ExtEvent::Lifecycle(Lifecycle::ImageCompressed { message })
         }
+        FuigoUpdate::ModelAutoSwitched { reason } => ExtEvent::ModelAutoSwitched { reason },
         FuigoUpdate::ConfigNotice { message } => {
             ExtEvent::Lifecycle(Lifecycle::ConfigNotice { message })
         }
@@ -389,10 +430,27 @@ fn decode_session_notification(method: &str, params: &str) -> ExtEvent {
             status,
         },
         FuigoUpdate::TurnCompleted {} => ExtEvent::TurnCompleted,
-        FuigoUpdate::SubagentSpawned { subagent_id } => ExtEvent::SubagentSpawned { subagent_id },
-        FuigoUpdate::SubagentFinished { subagent_id, .. } => {
-            ExtEvent::SubagentFinished { subagent_id }
-        }
+        // The child's session id is its subagent id, so a notification without it still names the session
+        FuigoUpdate::SubagentSpawned {
+            subagent_id,
+            child_session_id,
+            tool_call_id,
+            model,
+        } => ExtEvent::SubagentSpawned {
+            child_session_id: child_session_id.unwrap_or_else(|| subagent_id.clone()),
+            subagent_id,
+            tool_call_id,
+            model,
+        },
+        FuigoUpdate::SubagentFinished {
+            subagent_id,
+            child_session_id,
+            status,
+        } => ExtEvent::SubagentFinished {
+            child_session_id: child_session_id.unwrap_or_else(|| subagent_id.clone()),
+            subagent_id,
+            completed: status == "completed",
+        },
         FuigoUpdate::ResponseStarted {
             message_id,
             model,

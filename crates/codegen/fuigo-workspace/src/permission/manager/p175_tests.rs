@@ -919,8 +919,7 @@ fn p175_item4g_shallow_home_inner() {
 
 #[test]
 fn p175_item4g_shallow_home_tilde_name_is_rewritten_to_home() {
-    let exe = std::env::current_exe().unwrap();
-    let out = std::process::Command::new(exe)
+    let out = fuigo_test_support::env::child_command()
         .args([
             "--exact",
             "permission::manager::p175_tests::p175_item4g_shallow_home_inner",

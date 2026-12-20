@@ -28,7 +28,8 @@ impl SessionActor {
         if !self.background_workflows_enabled || self.startup_hints.is_subagent {
             return None;
         }
-        let (_, workflows) = self.named_workflow_snapshot();
+        let (_, mut workflows) = self.named_workflow_snapshot();
+        workflows.retain(|w| !crate::session::workflow::registry::is_unlisted_builtin(&w.name));
         let count = workflows.len();
         crate::session::workflow::listing::format_workflow_listing(&workflows)
             .map(|text| (text, count))
@@ -88,13 +89,46 @@ impl SessionActor {
                         tracing::info!(run_id, ?outcome, "named workflow finished");
                     }
                 });
+                let notice = registry.hidden_file_notice(name);
                 format!(
                     "Workflow '{display}' started in the background. Watch it in /workflow runs; \
-                     the result lands here when it finishes."
+                     the result lands here when it finishes.{}",
+                    notice.map_or_else(String::new, |notice| format!("\n\n{notice}"))
                 )
             }
             Err(e) => format!("Could not start workflow '{name}': {e}"),
         }
+    }
+
+    /// What the reply to a stop or pause says of the copies the run left. Waits for `done`, since an agent may still be
+    /// making its copy.
+    async fn copies_left(
+        &self,
+        run_id: &str,
+        done: Option<crate::session::workflow::manager::RunDone>,
+    ) -> String {
+        // Longer than the manager's own wait for the run's agents.
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+        let ended = match done {
+            Some(done) => matches!(tokio::time::timeout(WAIT, done).await, Ok(Ok(()))),
+            None => true,
+        };
+        if !ended {
+            return "\n\nAn agent of it has not ended yet and may still make a copy of the repository: see `fuigo worktree list`.".into();
+        }
+        let tracker = self.workflow_tracker().await;
+        let run = tracker.lock().get(run_id);
+        let mut text = String::new();
+        if let Some(run) = run
+            && !run.copies.is_empty()
+        {
+            let note = crate::session::workflow::copies::note(&run);
+            if run.status == crate::session::workflow::tracker::WorkflowRunStatus::Cancelled {
+                tracker.lock().mark_completion_reported(run_id);
+            }
+            text += &format!("\n\n{note}");
+        }
+        text
     }
 
     pub(crate) async fn manage_workflow_run(self: &Arc<Self>, run_id: &str, op: &str) -> String {
@@ -162,14 +196,24 @@ impl SessionActor {
             }
         };
         let id_suffix = format!(" {name}");
+        let best_of_n = {
+            let tracker = self.workflow_tracker().await;
+            let run = tracker.lock().get(&full_id);
+            run.is_some_and(|run| run.builtin.as_deref() == Some("best-of-n"))
+        };
 
         match op {
             ManageOp::Pause => {
                 if status != WorkflowRunStatus::Active {
                     return format!("Run '{name}' is not active (status: {}).", status.as_str());
                 }
-                self.workflow_manager.lock().await.pause(&full_id);
-                format!("Paused {name}. /workflow resume{id_suffix} to continue.")
+                let done = {
+                    let mut manager = self.workflow_manager.lock().await;
+                    manager.pause(&full_id);
+                    manager.run_done(&full_id)
+                };
+                let copies = self.copies_left(&full_id, done.filter(|_| best_of_n)).await;
+                format!("Paused {name}. /workflow resume{id_suffix} to continue.{copies}")
             }
             ManageOp::Stop => {
                 if status.is_terminal() {
@@ -178,8 +222,13 @@ impl SessionActor {
                         status.as_str()
                     );
                 }
-                self.workflow_manager.lock().await.cancel(&full_id);
-                format!("Stopped {name}.")
+                let done = {
+                    let mut manager = self.workflow_manager.lock().await;
+                    manager.cancel(&full_id);
+                    manager.run_done(&full_id)
+                };
+                let copies = self.copies_left(&full_id, done.filter(|_| best_of_n)).await;
+                format!("Stopped {name}.{copies}")
             }
             ManageOp::Resume => {
                 if status == WorkflowRunStatus::Active {
@@ -348,7 +397,13 @@ fn format_workflow_runs_overview(
             out,
             "- '{}' — {}",
             run.name,
-            run.status.as_str().replace('_', " ")
+            if run.status == WorkflowRunStatus::BackOffPaused {
+                run.pause_message
+                    .clone()
+                    .unwrap_or_else(|| "back off paused".into())
+            } else {
+                run.status.as_str().replace('_', " ")
+            }
         );
         if let Some(line) = super::reminders::workflow_phase_line(run) {
             let _ = write!(out, "\n  {line}");
@@ -556,7 +611,7 @@ mod run_match_tests {
 }
 
 #[cfg(test)]
-mod overview_tests {
+pub(super) mod overview_tests {
     use super::{ManageOp, format_manage_needs_name, format_workflow_runs_overview};
     use crate::session::workflow::tracker::{
         WorkflowAgentRow, WorkflowRunState, WorkflowRunStatus, WorkflowTracker,
@@ -577,7 +632,7 @@ mod overview_tests {
         t.list()
     }
 
-    fn agent(id: &str, state: &str) -> WorkflowAgentRow {
+    pub(in super::super) fn agent(id: &str, state: &str) -> WorkflowAgentRow {
         WorkflowAgentRow {
             agent_id: id.into(),
             label: id.into(),

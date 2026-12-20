@@ -326,7 +326,7 @@ impl CheckedOAuthClient {
     #[allow(clippy::disallowed_methods)] // approved MCP 0.13 TLS and redirect construction
     fn for_resource(resource: &str) -> Result<Self, AuthError> {
         let build = |policy| {
-            configure(reqwest::Client::builder())
+            configure(fuigo_extra_ca::proxy_gate!(reqwest::Client::builder()))
                 .timeout(Duration::from_secs(30))
                 .redirect(policy)
                 .build()

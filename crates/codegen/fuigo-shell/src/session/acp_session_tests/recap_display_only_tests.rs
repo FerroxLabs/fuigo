@@ -1061,7 +1061,7 @@ async fn turn_summary_bails_when_newer_turn_already_running() {
             let (persistence_tx, mut prx) =
                 tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
-            actor.turn_summary_enabled = true;
+            actor.turn_summary_enabled = crate::session::post_turn_display::PostTurnGate::Always;
             let actor = std::sync::Arc::new(actor);
             *actor
                 .current_prompt_id
@@ -1093,7 +1093,7 @@ async fn new_prompt_aborts_in_flight_turn_summary() {
                 tokio::sync::mpsc::unbounded_channel::<fuigo_acp_lib::AcpClientMessage>();
             let (persistence_tx, _prx) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
-            actor.turn_summary_enabled = true;
+            actor.turn_summary_enabled = crate::session::post_turn_display::PostTurnGate::Always;
 
             // Stand-in for an in-flight generation: a task parked forever.
             let task = tokio::task::spawn_local(std::future::pending::<()>());
@@ -1122,7 +1122,7 @@ async fn turn_summary_generate_persists_and_broadcasts() {
             let (persistence_tx, mut prx) =
                 tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
-            actor.turn_summary_enabled = true;
+            actor.turn_summary_enabled = crate::session::post_turn_display::PostTurnGate::Always;
             let actor = std::sync::Arc::new(actor);
 
             let server = MockInferenceServer::start().await.unwrap();
@@ -1457,8 +1457,8 @@ async fn messages_side_calls_preserve_completed_reasoning() {
                 tokio::sync::mpsc::unbounded_channel::<fuigo_acp_lib::AcpClientMessage>();
             let (persistence_tx, _prx) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
-            actor.turn_summary_enabled = true;
-            actor.title_refresh_enabled = true;
+            actor.turn_summary_enabled = crate::session::post_turn_display::PostTurnGate::Always;
+            actor.title_refresh_enabled = crate::session::post_turn_display::PostTurnGate::Always;
             *actor.agent.borrow_mut() = test_agent_with_goal_tool().await;
             let actor = std::sync::Arc::new(actor);
 
@@ -1579,8 +1579,10 @@ async fn messages_side_calls_strip_reasoning_without_supported_thinking_effort()
                 let (persistence_tx, _prx) =
                     tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
                 let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
-                actor.turn_summary_enabled = true;
-                actor.title_refresh_enabled = true;
+                actor.turn_summary_enabled =
+                    crate::session::post_turn_display::PostTurnGate::Always;
+                actor.title_refresh_enabled =
+                    crate::session::post_turn_display::PostTurnGate::Always;
                 *actor.agent.borrow_mut() = test_agent_with_goal_tool().await;
                 let actor = std::sync::Arc::new(actor);
 
@@ -1778,8 +1780,8 @@ async fn non_interactive_attachment_skips_turn_summary_and_title_refresh() {
                 tokio::sync::mpsc::unbounded_channel::<fuigo_acp_lib::AcpClientMessage>();
             let (persistence_tx, _prx) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
-            actor.turn_summary_enabled = true;
-            actor.title_refresh_enabled = true;
+            actor.turn_summary_enabled = crate::session::post_turn_display::PostTurnGate::Always;
+            actor.title_refresh_enabled = crate::session::post_turn_display::PostTurnGate::Always;
             let actor = std::sync::Arc::new(actor);
 
             actor.attach_non_interactive.set(true);

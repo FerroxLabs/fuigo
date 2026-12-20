@@ -8,6 +8,12 @@ use crate::app::actions::Action;
 use crate::app::app_view::InputOutcome;
 use crossterm::event::KeyEvent;
 
+/// Whether a prompt the shell holds was sent with images. The shell's queue carries only its text, so taking it back would
+/// lose them.
+pub(crate) fn has_image(row: &crate::app::prompt_queue::QueueEntryWire) -> bool {
+    row.text.contains("[Image #")
+}
+
 impl AgentView {
     /// Remove a local queue row: fix selection, drop the entry, hide the pane if the merged view emptied.
     /// Returns the removed prompt, if any.
@@ -44,6 +50,89 @@ impl AgentView {
             self.hide_queue_pane();
         }
         prompt
+    }
+
+    /// Take the user's last queued prompt back into the empty composer (W-TUI-121). `None` when nothing of theirs is queued.
+    /// A row the shell holds is asked back, and its text arrives with the shell's own queue update, unless it ran first.
+    pub(in crate::app) fn take_back_last_queued(&mut self) -> Option<InputOutcome> {
+        use crate::app::agent::QueueEntryKind;
+        use crate::views::queue_pane::ServerRowCapabilities;
+        if self.active_pane != AgentPane::Prompt
+            || self.prompt_input_mode != super::PromptInputMode::Normal
+            || !self.prompt.text().is_empty()
+            || !self.prompt.images.is_empty()
+            || self.prompt.history_search.is_active()
+        {
+            return None;
+        }
+        let local = self
+            .session
+            .pending_prompts
+            .iter()
+            .rfind(|row| row.kind != QueueEntryKind::Cron)
+            .map(|row| row.id);
+        if let Some(row) = local.and_then(|id| self.remove_local_queue_row(id)) {
+            crate::app::dispatch::put_back_in_prompt_box(self, vec![row]);
+            return Some(InputOutcome::Changed);
+        }
+        let running = self.session.current_prompt_id.as_deref();
+        let row = self
+            .shared_queue
+            .iter()
+            .rfind(|row| {
+                running != Some(row.id.as_str())
+                    && self.is_self_originated_prompt(&row.id)
+                    && !self.optimistic_queue_ids.contains(&row.id)
+                    && !self.send_now_painted_blocks.contains_key(&row.id)
+                    && ServerRowCapabilities::from_wire_kind(&row.kind).can_delete()
+                    && !has_image(row)
+            })
+            .cloned()?;
+        if self.queue_take_backs.iter().any(|r| r.id == row.id) {
+            return Some(InputOutcome::Changed);
+        }
+        let ask = Action::QueueRemoveShared {
+            id: row.id.clone(),
+            expected_version: row.version,
+        };
+        self.queue_take_backs.push(row);
+        Some(InputOutcome::Action(ask))
+    }
+
+    /// R-210: after a replay, ask again for the rows that were asked back before the connection was lost: the shell may
+    /// never have heard it, and its answer, the queue as it is now, is what settles them.
+    pub(crate) fn ask_again_for_take_backs(&mut self) {
+        let Some(session_id) = self.session.session_id.clone() else {
+            return;
+        };
+        if !self.queue_take_backs_reconnected {
+            return;
+        }
+        let asks =
+            self.queue_take_backs
+                .iter()
+                .map(|row| crate::app::actions::Effect::QueueRemove {
+                    session_id: session_id.clone(),
+                    id: row.id.clone(),
+                    expected_version: row.version,
+                });
+        self.pending_effects.extend(asks);
+    }
+
+    /// Rows asked back from a session this tab leaves: nothing will say any more what became of them.
+    pub(super) fn drop_take_backs(&mut self) {
+        self.queue_take_backs_reconnected = false;
+        for row in std::mem::take(&mut self.queue_take_backs) {
+            self.keep_take_back_in_history(&row.text);
+        }
+    }
+
+    /// A prompt that was asked back and may have run is not for the prompt box, but its text is not lost.
+    pub(crate) fn keep_take_back_in_history(&mut self, text: &str) {
+        self.scrollback
+            .push_block(crate::scrollback::RenderBlock::system(format!(
+                "This queued message was asked back, but it may have run, so it is not in the prompt box:\n{text}"
+            )));
     }
 
     /// The `bool` is whether the row is server-authoritative.
@@ -491,8 +580,8 @@ impl AgentView {
         if let Some(text) = self.send_now_echo_pending.remove(old_id) {
             self.send_now_echo_pending.insert(new_id.to_string(), text);
         }
-        if let Some(attachments) = self.send_now_attachments.remove(old_id) {
-            self.send_now_attachments
+        if let Some(attachments) = self.pending_prompt_payloads.remove(old_id) {
+            self.pending_prompt_payloads
                 .entry(new_id.to_string())
                 .or_insert(attachments);
         }
@@ -512,7 +601,7 @@ impl AgentView {
     /// Remove the optimistic block for a send-now'd prompt that will never run (send failure, removal); a leftover would duplicate on requeue.
     pub(crate) fn retire_send_now_painted_block(&mut self, prompt_id: &str) {
         self.send_now_echo_pending.remove(prompt_id);
-        self.send_now_attachments.remove(prompt_id);
+        self.pending_prompt_payloads.remove(prompt_id);
         if let Some((id, _)) = self.send_now_painted_blocks.remove(prompt_id) {
             self.scrollback.remove_entry(id);
         }
@@ -535,7 +624,7 @@ impl AgentView {
         self.sent_prompt_attachments
             .retain(|id, _| scrollback.index_of_id(*id).is_some());
         let record = super::SentPromptAttachments {
-            text: text.to_string(),
+            text: text.into(),
             // The composer owns (and unlinks) staged temps; this copy loads from the bytes or the session file
             images: images
                 .iter()
@@ -891,6 +980,7 @@ mod queue_edit_routing_tests {
             owner: None,
             last_editor: None,
             kind: "prompt".into(),
+            send_as_text: false,
             text: format!("server {id}"),
             combined_texts: None,
             position,
@@ -906,6 +996,7 @@ mod queue_edit_routing_tests {
             owner: None,
             last_editor: None,
             kind: "parent_agent_message".into(),
+            send_as_text: false,
             text: "parent status update".into(),
             combined_texts: None,
             position: 0,
@@ -1058,7 +1149,7 @@ mod queue_edit_routing_tests {
         let outcome = agent.handle_queue_key(&force_interject_key(), &registry);
         match outcome {
             InputOutcome::Action(Action::SendPromptNow { text, .. }) => {
-                assert_eq!(text, "local one")
+                assert_eq!(text.text, "local one")
             }
             other => panic!("expected SendPromptNow action, got {other:?}"),
         }
@@ -1134,7 +1225,7 @@ mod queue_edit_routing_tests {
         let outcome = agent.handle_queue_key(&force_interject_key(), &registry);
         match outcome {
             InputOutcome::Action(Action::SendPromptNow { text, .. }) => {
-                assert_eq!(text, "local one")
+                assert_eq!(text.text, "local one")
             }
             other => panic!("expected SendPromptNow action, got {other:?}"),
         }
@@ -1180,7 +1271,7 @@ mod queue_edit_routing_tests {
         let outcome = agent.handle_queue_key(&force_interject_key(), &registry);
         match outcome {
             InputOutcome::Action(Action::SendPromptNow { text, images, .. }) => {
-                assert_eq!(text, "local one");
+                assert_eq!(text.text, "local one");
                 assert_eq!(images.len(), 1, "row image must ride the interject");
             }
             other => panic!("expected SendPromptNow action, got {other:?}"),
@@ -1478,7 +1569,7 @@ mod queue_edit_routing_tests {
         let outcome = agent.handle_queue_key(&force_interject_key(), &registry);
         match outcome {
             InputOutcome::Action(Action::SendPromptNow { text, .. }) => {
-                assert_eq!(text, "/find-session")
+                assert_eq!(text.text, "/find-session")
             }
             other => panic!("expected SendPromptNow action, got {other:?}"),
         }
@@ -1520,7 +1611,7 @@ mod queue_edit_routing_tests {
         let outcome = agent.handle_prompt_key_for_test(&enter);
         match outcome {
             InputOutcome::Action(Action::SendPromptNow { text, .. }) => {
-                assert_eq!(text, "/find-session")
+                assert_eq!(text.text, "/find-session")
             }
             other => panic!("expected SendPromptNow action, got {other:?}"),
         }
@@ -1566,7 +1657,7 @@ mod queue_edit_routing_tests {
 
             let outcome = agent.handle_prompt_key_for_test(&key);
             assert!(
-                matches!(outcome, InputOutcome::Action(Action::SendPromptNow { ref text, .. }) if text == "local one"),
+                matches!(outcome, InputOutcome::Action(Action::SendPromptNow { ref text, .. }) if text.text == "local one"),
                 "idle-looking wake must allow queued send-now for {key:?}, got {outcome:?}"
             );
             assert!(agent.session.pending_prompts.is_empty());
@@ -1630,6 +1721,7 @@ mod queue_edit_routing_tests {
                 owner: None,
                 last_editor: None,
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: "first".into(),
                 position: 0,
                 combined_texts: None,
@@ -1640,6 +1732,7 @@ mod queue_edit_routing_tests {
                 owner: None,
                 last_editor: None,
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: "second".into(),
                 position: 1,
                 combined_texts: None,
@@ -1715,7 +1808,7 @@ mod queue_edit_routing_tests {
         let outcome = agent.handle_prompt_key_for_test(&force_interject_key());
         match outcome {
             InputOutcome::Action(Action::SendPromptNow { text, .. }) => {
-                assert_eq!(text, "hello there")
+                assert_eq!(text.text, "hello there")
             }
             other => panic!("expected Interject, got {other:?}"),
         }
@@ -1772,7 +1865,7 @@ mod queue_edit_routing_tests {
         let outcome = agent.handle_prompt_key_for_test(&force_interject_key());
         match outcome {
             InputOutcome::Action(Action::SendPromptNow { text, .. }) => {
-                assert_eq!(text, "local one");
+                assert_eq!(text.text, "local one");
             }
             other => panic!("expected Interject of queued follow-up, got {other:?}"),
         }
@@ -1799,7 +1892,7 @@ mod queue_edit_routing_tests {
         let outcome = agent.handle_prompt_key_for_test(&enter);
         match outcome {
             InputOutcome::Action(Action::SendPromptNow { text, .. }) => {
-                assert_eq!(text, "local one");
+                assert_eq!(text.text, "local one");
             }
             other => panic!("expected Interject of top queued follow-up, got {other:?}"),
         }
@@ -1828,7 +1921,7 @@ mod queue_edit_routing_tests {
         let outcome = agent.handle_prompt_key_for_test(&enter);
         match outcome {
             InputOutcome::Action(Action::SendPromptNow { text, .. }) => {
-                assert_eq!(text, "local one");
+                assert_eq!(text.text, "local one");
             }
             other => panic!("multiline empty Enter must send-now top queued row, got {other:?}"),
         }
@@ -1880,7 +1973,7 @@ mod queue_edit_routing_tests {
         let outcome = agent.handle_prompt_key_for_test(&force_interject_key());
         match outcome {
             InputOutcome::Action(Action::SendPromptNow { text, .. }) => {
-                assert_eq!(text, "composer wins");
+                assert_eq!(text.text, "composer wins");
             }
             other => panic!("expected composer Interject, got {other:?}"),
         }
@@ -1972,7 +2065,7 @@ mod queue_edit_routing_tests {
             agent.handle_prompt_key_with_registry_for_test(&vscode_interject_key(), &registry);
         match outcome {
             InputOutcome::Action(Action::SendPromptNow { text, .. }) => {
-                assert_eq!(text, "steer please")
+                assert_eq!(text.text, "steer please")
             }
             other => panic!("expected Interject, got {other:?}"),
         }
@@ -2005,7 +2098,7 @@ mod queue_edit_routing_tests {
         let outcome = agent.handle_queue_key(&vscode_interject_key(), &registry);
         match outcome {
             InputOutcome::Action(Action::SendPromptNow { text, .. }) => {
-                assert_eq!(text, "local one")
+                assert_eq!(text.text, "local one")
             }
             other => panic!("expected Interject, got {other:?}"),
         }

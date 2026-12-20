@@ -2407,3 +2407,40 @@ fn unrestricted_enterprise_has_no_file_restrictions() {
         );
     }
 }
+
+/// The Fuigo home may itself be spelled another way than the edited path: config, hook and session files stay protected
+/// in both directions.
+#[test]
+#[cfg(target_os = "macos")]
+fn macos_spellings_of_the_fuigo_home_are_protected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = dunce::canonicalize(tmp.path()).unwrap().join("custom-home");
+    for dir in ["hooks", "sessions/other"] {
+        std::fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    let data = std::path::PathBuf::from(format!("/System/Volumes/Data{}", home.display()));
+    if !data.exists() {
+        println!("skipped, this volume does not accept it: {data:?}");
+        return;
+    }
+    let cwd = tmp.path().join("ws");
+    for (as_set, edited) in [(&home, &data), (&data, &home)] {
+        // The candidate in the forms the floor offers: as spelled, and its system names.
+        let mut forms = vec![edited.clone()];
+        forms.extend(fuigo_tools::util::path_match::system_names(edited));
+        assert!(
+            forms
+                .iter()
+                .any(|form| fuigo_home_matches(Some(as_set), |home| {
+                    path_is_under_user_fuigo_hook_root(&form.join("hooks/run.sh"), home)
+                })),
+            "{as_set:?}"
+        );
+        let cmd = format!("rm -rf {}/sessions/other", edited.display());
+        assert_eq!(
+            other_session_write_with_home(&cmd, &cwd, &cwd, Some(as_set)),
+            Some(ProtectedEditReason::OtherSession),
+            "{as_set:?}"
+        );
+    }
+}

@@ -48,6 +48,8 @@ const EXPECTED: &[(&str, usize)] = &[
         "crates/codegen/fuigo-shell-session-support/src/managed_mcp.rs",
         4,
     ),
+    // The loopback forwarder test checks that every identity header is absent.
+    ("crates/codegen/fuigo-shell/src/agent/config_tests.rs", 1),
     ("crates/codegen/fuigo-shell/src/agent/feedback_client.rs", 5),
     ("crates/codegen/fuigo-shell/src/agent/mvp_agent/mod.rs", 2),
     ("crates/codegen/fuigo-shell/src/agent/mvp_agent/tests.rs", 7),

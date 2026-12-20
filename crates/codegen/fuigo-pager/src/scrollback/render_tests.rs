@@ -515,7 +515,7 @@ fn windowed_paint_labels_truncation_header_on_last_viewport_row() {
     }
     let header = state.len();
     for i in 0..6 {
-        state.push_block(RenderBlock::execute(format!("cmd{i}")));
+        state.push_plain_tool_row(format!("cmd{i}"));
     }
     let viewport = Rect::new(0, 0, 80, 24);
     state.prepare_layout(viewport.width, viewport.height);
@@ -624,7 +624,7 @@ fn rendered_verb_group_header_aggregates_hook_outcomes_and_keeps_compact_members
     let header_row = buffer_row_text(&buf, 0);
     assert!(
         header_row.contains(
-            "Read 1 file, Listed 1 dir, Searched 1 pattern  [hooks: 1 ok, 1 blocked, 1 failed]"
+            "Read 1 file, Listed 1 file, Searched 1 pattern  [hooks: 1 ok, 1 blocked, 1 failed]"
         ),
         "collapsed header must show every hidden hook outcome: {header_row:?}"
     );
@@ -997,7 +997,7 @@ fn truncation_header_renders_bucket_label_with_spans_and_plain_count_without() {
     appearance.scrollback.display.group_max_visible = 3;
     state.set_appearance(appearance);
     for i in 0..6 {
-        state.push_block(RenderBlock::execute(format!("cmd{i}")));
+        state.push_plain_tool_row(format!("cmd{i}"));
     }
     let viewport = Rect::new(0, 0, 80, 10);
     state.prepare_layout(viewport.width, viewport.height);
@@ -1060,7 +1060,7 @@ fn expanded_truncation_collapse_header_renders_whole_run_label() {
     appearance.scrollback.display.group_max_visible = 3;
     state.set_appearance(appearance);
     for i in 0..6 {
-        state.push_block(RenderBlock::execute(format!("cmd{i}")));
+        state.push_plain_tool_row(format!("cmd{i}"));
     }
     let viewport = Rect::new(0, 0, 80, 10);
     state.prepare_layout(viewport.width, viewport.height);
@@ -1120,7 +1120,7 @@ fn labeled_truncation_header_synthetic_line_copies_label_text() {
     appearance.scrollback.display.group_max_visible = 3;
     state.set_appearance(appearance);
     for i in 0..6 {
-        state.push_block(RenderBlock::execute(format!("cmd{i}")));
+        state.push_plain_tool_row(format!("cmd{i}"));
     }
     let viewport = Rect::new(0, 0, 80, 10);
     state.prepare_layout(viewport.width, viewport.height);
@@ -1226,7 +1226,7 @@ fn verb_and_truncation_headers_share_one_label_channel() {
     state.push_block(RenderBlock::read("a.rs", None));
     state.push_block(RenderBlock::read("b.rs", None));
     for i in 0..6 {
-        state.push_block(RenderBlock::execute(format!("cmd{i}")));
+        state.push_plain_tool_row(format!("cmd{i}"));
     }
     let viewport = Rect::new(0, 0, 80, 12);
     state.prepare_layout(viewport.width, viewport.height);
@@ -3689,5 +3689,124 @@ fn a_long_tool_header_keeps_its_hook_badge_on_screen() {
             rows.iter().any(|r| r.contains("[hooks: 1]")),
             "width {width}: the badge must be on screen beside a full-width header: {rows:#?}"
         );
+    }
+}
+
+/// W-TUI-34: a drag across a plain-count fold header (and the rows it hides) and a turn summary copies neither:
+/// none of them contributes a selectable line, while an ordinary row still does.
+#[test]
+fn w_tui_34_plain_count_header_and_turn_summary_are_not_selectable() {
+    let _theme = crate::theme::cache::pin_theme();
+    let viewport = Rect::new(0, 0, 80, 20);
+    let mut entries = make_entries(2);
+    entries.push(make_markdown_entry("an ordinary reply"));
+    entries.push(ScrollbackEntry::new(RenderBlock::session_event(
+        crate::scrollback::blocks::SessionEvent::TurnCompleted {
+            elapsed: Some(std::time::Duration::from_secs(3)),
+            tokens: None,
+        },
+    )));
+    // R-102: the cancelled, hook-blocked and halted turn rows are chrome too
+    let elapsed = std::time::Duration::from_secs(2);
+    for event in [
+        crate::scrollback::blocks::SessionEvent::TurnCancelled {
+            elapsed,
+            cause: crate::scrollback::blocks::CancelledBy::User,
+        },
+        crate::scrollback::blocks::SessionEvent::TurnBlockedByHook { elapsed },
+        crate::scrollback::blocks::SessionEvent::TurnHalted { elapsed },
+    ] {
+        entries.push(ScrollbackEntry::new(RenderBlock::session_event(event)));
+    }
+    let appearance = AppearanceConfig::default();
+    let mut layouts = compute_layouts(&entries, viewport.width, &appearance);
+    layouts[0].group_header_count = 2;
+    layouts[0].height = 1;
+    layouts[1].height = 0;
+    let refs: Vec<&ScrollbackEntry> = entries.iter().collect();
+    let mut buf = Buffer::empty(viewport);
+    let result = render_scrolled_entries_with_scratch(
+        &mut buf,
+        viewport,
+        &refs,
+        0,
+        None,
+        &Theme::current(),
+        &appearance,
+        &layouts,
+        0,
+        None,
+        None,
+        None,
+        0,
+        0,
+        &[],
+        None,
+        None,
+    );
+    let selectable: Vec<usize> = result
+        .selection_model
+        .ranges
+        .iter()
+        .map(|r| r.entry_idx)
+        .collect();
+    assert!(
+        selectable.contains(&2),
+        "an ordinary row stays selectable: {selectable:?}"
+    );
+    let screen: Vec<String> = (0..viewport.height)
+        .map(|y| buffer_row_text(&buf, y))
+        .collect();
+    assert!(
+        screen.iter().any(|r| r.contains("blocked by a hook"))
+            && screen.iter().any(|r| r.contains("unable to make progress")),
+        "the turn rows are on screen: {screen:#?}"
+    );
+    for idx in [0, 1, 3, 4, 5, 6] {
+        assert!(
+            !selectable.contains(&idx),
+            "entry {idx} must not be selectable: {selectable:?}"
+        );
+    }
+}
+
+/// R-449: an MCP screenshot thumbnail is placed under its tool call on a Kitty-protocol terminal, with a
+/// `+N more` line for the rest; without graphics there is no placement and no extra line (text fallback unchanged).
+#[test]
+fn mcp_image_thumbnail_is_placed_on_kitty_and_absent_without_graphics() {
+    let _modes = crate::theme::cache::pin_theme();
+    use crate::scrollback::blocks::tool::{ToolCallBlock, UseToolCallBlock};
+    use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+
+    let dir = tempfile::tempdir().unwrap();
+    let image_path = dir.path().join("1.mcp.png");
+    std::fs::write(&image_path, make_test_png(120, 80)).unwrap();
+    // A fresh entry per terminal: a rendered entry caches its laid-out lines.
+    let new_entry = || {
+        let mut block = UseToolCallBlock::new("playwright__browser_take_screenshot");
+        block.image_ref = crate::prompt_images::ScrollbackImageRef::from_path(&image_path);
+        block.more_images = 2;
+        ScrollbackEntry::new(RenderBlock::ToolCall(ToolCallBlock::UseTool(block)))
+    };
+    let viewport = Rect::new(0, 0, 80, 30);
+    let screen_text = |buf: &ratatui::buffer::Buffer| {
+        (0..viewport.height)
+            .map(|y| buffer_row_text(buf, y))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    {
+        let _guard = set_protocol_for_test(GraphicsProtocol::Kitty);
+        let (result, buf) = render_with_scratch_and_buffer(&[new_entry()], viewport, 0, None);
+        assert_eq!(result.inline_media.len(), 1, "one thumbnail placement");
+        assert_eq!(result.inline_media[0].info.path, image_path);
+        assert!(screen_text(&buf).contains("+2 more images"));
+    }
+    {
+        let _guard = set_protocol_for_test(GraphicsProtocol::None);
+        let (result, buf) = render_with_scratch_and_buffer(&[new_entry()], viewport, 0, None);
+        assert!(result.inline_media.is_empty(), "no graphics, no placement");
+        assert!(!screen_text(&buf).contains("more image"));
     }
 }

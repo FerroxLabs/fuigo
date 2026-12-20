@@ -103,6 +103,8 @@ pub enum LocalQuestionKind {
         /// Optional directive supplied via `/fork <directive>`.
         /// Stashed here so the modal can carry it across the synchronous return path back to `dispatch_fork_resolved` without a global mailbox.
         directive: Option<String>,
+        /// `/fork --at N`, carried the same way as `directive`.
+        at_turn: Option<usize>,
     },
     /// Modal opened by `/new` to resolve the worktree question.
     /// On submit, the selected option index is translated into an [`crate::app::actions::Action::NewSessionAnswered`].
@@ -122,6 +124,13 @@ pub enum LocalQuestionKind {
     AgentTypeMismatch {
         model_id: agent_client_protocol::ModelId,
         effort: Option<fuigo_shell::sampling::types::ReasoningEffort>,
+    },
+    /// F4 B4: a `PreModelSwitch` hook asked the user to confirm a model switch; option 0 resends it with the token.
+    ModelSwitchConfirm {
+        model_id: agent_client_protocol::ModelId,
+        effort: Option<fuigo_shell::sampling::types::ReasoningEffort>,
+        confirm_token: crate::app::actions::SecretKey,
+        source: &'static str,
     },
     DoctorFix {
         target: crate::app::actions::DoctorFixTarget,
@@ -2488,6 +2497,7 @@ mod tests {
             "tc-1".into(),
             vec![q1, q2],
             StashedPrompt {
+                dictated: Default::default(),
                 text: "stashed".into(),
                 cursor: 0,
                 images: Vec::new(),

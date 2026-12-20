@@ -13,6 +13,7 @@
 //!   So a first-time create (a session's first `summary.json`, and the session directory holding it) is durable once the write returns.
 //!   Windows has no directory fsync; there NTFS metadata journaling can roll a very recent create back to absent, never to garbage.
 
+use super::tool_policy::ToolPolicy;
 use chrono::{DateTime, Utc};
 use std::borrow::Cow;
 use std::io;
@@ -37,6 +38,7 @@ use crate::util::fuigo_home::fuigo_home;
 use agent_client_protocol as acp;
 use fuigo_acp_lib::AcpAgentGatewaySender as GatewaySender;
 use fuigo_sampling_types::ReasoningEffort;
+use fuigo_tools::implementations::fuigo_build::task::types::{ChildGuard, SubagentRequest};
 
 use crate::extensions::notification::{
     DISK_FULL_ERROR_TYPE, DISK_FULL_USER_MESSAGE, RetryState,
@@ -45,6 +47,10 @@ use crate::extensions::notification::{
 use crate::session::info::Info;
 use crate::session::replay_events::SessionEvent;
 use tokio::sync::{mpsc, watch};
+
+/// `RetryState::Failed.error_type` for a session file that could not be written for a reason other than a full disk.
+/// The pager shows it as one toast; it is not a failed model request.
+pub const SESSION_SAVE_FAILED_ERROR_TYPE: &str = "session_save_failed";
 
 /// - Version 0: Legacy ChatRequestMessage format (default for old sessions)
 /// - Version 1: ConversationItem format (used for new sessions)
@@ -75,7 +81,7 @@ pub fn is_forbidden_title_char(c: char) -> bool {
         )
 }
 
-/// Drop C0/C1 and bidi/format controls, then trim.
+/// Drop terminal escape sequences whole, then C0/C1 and bidi/format controls, then trim.
 /// The ext boundary, pull hydrate, and pager ingest share this.
 /// A title therefore cannot carry terminal escapes or RTL overrides into `display_name` / `summary.json`.
 ///
@@ -83,12 +89,12 @@ pub fn is_forbidden_title_char(c: char) -> bool {
 pub fn sanitize_rename_title(title: &str) -> Cow<'_, str> {
     let has_tag = title.chars().any(is_tag_char);
     if has_tag || title.chars().any(is_forbidden_title_char) {
-        // Tags first: only a valid subdivision flag keeps its tags
-        let tagged: Cow<'_, str> = if has_tag {
-            Cow::Owned(fuigo_tty_utils::strip_loose_tags(title))
-        } else {
-            Cow::Borrowed(title)
-        };
+        // Whole escape sequences first, so `ESC[31m` leaves nothing rather than a visible `[31m`
+        let mut tagged = fuigo_tty_utils::strip_escape_sequences(title);
+        // Tags next: only a valid subdivision flag keeps its tags
+        if has_tag {
+            tagged = Cow::Owned(fuigo_tty_utils::strip_loose_tags(&tagged));
+        }
         let mut cleaned: String = tagged
             .chars()
             .filter(|c| !is_forbidden_title_char(*c))
@@ -122,6 +128,35 @@ pub fn sanitize_and_cap_title(title: &str) -> Option<String> {
         let head: String = cleaned.chars().take(MAX_TITLE_SCALARS).collect();
         // The cut can leave half a subdivision flag, whose loose tags would hide text
         Some(fuigo_tty_utils::strip_loose_tags(&head))
+    }
+}
+
+/// W-TUI-17 / W-CLI-21: an escape sequence goes whole, not just its ESC byte.
+#[cfg(test)]
+mod ansi_title_tests {
+    use super::{sanitize_and_cap_title, sanitize_rename_title};
+
+    #[test]
+    fn sgr_and_osc8_sequences_are_removed_whole() {
+        assert_eq!(sanitize_rename_title("\x1b[31mred\x1b[0m").as_ref(), "red");
+        assert_eq!(
+            sanitize_rename_title("\x1b]8;;https://x.invalid\x1b\\link\x1b]8;;\x1b\\").as_ref(),
+            "link"
+        );
+        assert_eq!(
+            sanitize_and_cap_title("  \x1b[1mFix\x1b[0m login ").as_deref(),
+            Some("Fix login")
+        );
+        // The 8-bit CSI introducer goes whole too (R-19).
+        assert_eq!(
+            sanitize_rename_title("a\u{9b}31mred\u{9b}0m").as_ref(),
+            "ared"
+        );
+        // Clean input keeps the borrowed fast path.
+        assert!(matches!(
+            sanitize_rename_title("plain"),
+            std::borrow::Cow::Borrowed("plain")
+        ));
     }
 }
 
@@ -379,7 +414,8 @@ pub enum PersistenceMsg {
         respond_to: tokio::sync::oneshot::Sender<io::Result<()>>,
     },
     CurrentModel {
-        model_id: acp::ModelId,
+        /// `None` keeps the saved model.
+        model_id: Option<acp::ModelId>,
         /// The active agent definition name (e.g. `"fuigo-build"`).
         /// Persisted in `summary.agent_name` so session resume doesn't depend on the mutable model catalog.
         agent_name: Option<String>,
@@ -414,6 +450,8 @@ pub enum PersistenceMsg {
     /// held and what was written. The lock never travels in a message: one given up on cannot keep it.
     RewriteRewindPointsAndAck {
         rewrite: crate::session::storage::RewindPointsRewrite,
+        /// What the rewind left at the files it wrote (R-65 (1)).
+        rewound: Vec<fuigo_workspace::session::file_state::RewoundIdentity>,
         /// What the rewind commits next, for its journal (P164); `None`: the rewind leaves the conversation as it is.
         conversation: Option<crate::session::storage::RewindConversation>,
         gate: AckGate,
@@ -475,6 +513,8 @@ pub enum PersistenceMsg {
     /// Generated session title from background LLM task.
     /// Routed back through the persistence channel so the storage write stays sequential with other summary.json mutations.
     GeneratedTitle(String),
+    /// Make no title request for this session (an `agent` hook's child, R-217).
+    SkipTitleRequest,
     /// P121 (K6): rebuilt title client after a model switch or a catalog reload.
     ReplaceSummaryHelper(crate::session::summary::SummaryHelper),
     /// Early-session title refresh (turns 3 and 6): overwrite an existing auto title with one regenerated from the whole conversation.
@@ -523,20 +563,47 @@ pub(crate) async fn compaction_fixture_persistence(
     observed: mpsc::UnboundedSender<PersistenceMsg>,
 ) -> mpsc::UnboundedSender<PersistenceMsg> {
     let dir = tempfile::tempdir().unwrap();
-    let storage = JsonlStorageAdapter::with_explicit_session_dir(dir.path().to_path_buf());
     let info = Info {
         id: acp::SessionId::new("compaction-fixture"),
         cwd: "/tmp".into(),
     };
-    storage
-        .init_session(&info, default_model_id())
-        .await
-        .unwrap();
+    compaction_fixture_persistence_in(observed, dir.path().to_path_buf(), info, Some(dir))
+}
+
+/// [`compaction_fixture_persistence`] writing its compaction commits into `session_dir` (a session's own folder, so a
+/// rewind's replay reads them). It answers the rewind points requests too, as the persistence actor does: unanswered, a
+/// rewind would wait out its queue bound on each.
+#[cfg(test)]
+pub(crate) fn compaction_fixture_persistence_in(
+    observed: mpsc::UnboundedSender<PersistenceMsg>,
+    session_dir: PathBuf,
+    info: Info,
+    owned: Option<tempfile::TempDir>,
+) -> mpsc::UnboundedSender<PersistenceMsg> {
+    let storage = JsonlStorageAdapter::with_explicit_session_dir(session_dir);
     let (tx, mut rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let _owned_dir = dir;
+        let _owned_dir = owned;
+        // Before the first message is taken, so every write finds the session.
+        storage
+            .init_session(&info, default_model_id())
+            .await
+            .unwrap();
         while let Some(message) = rx.recv().await {
             match message {
+                PersistenceMsg::LockRewindPointsRewrite { gate, respond_to } if gate.start() => {
+                    let _ = respond_to.send(Ok(Default::default()));
+                }
+                PersistenceMsg::RewriteRewindPointsAndAck {
+                    gate, respond_to, ..
+                } if gate.start() => {
+                    let _ = respond_to.send(Ok(Default::default()));
+                }
+                PersistenceMsg::EndRewindPointsAndAck {
+                    gate, respond_to, ..
+                } if gate.start() => {
+                    let _ = respond_to.send(Ok(()));
+                }
                 PersistenceMsg::CommitCompactionAndAck {
                     checkpoint,
                     activation,
@@ -945,7 +1012,7 @@ fn rebuilt_summary_in(session_dir: &Path, cwd: &str) -> Option<Summary> {
     )
 }
 
-fn read_summary_from_dir(session_dir: &Path) -> RelocationResult<Summary> {
+pub(super) fn read_summary_from_dir(session_dir: &Path) -> RelocationResult<Summary> {
     let path = session_dir.join("summary.json");
     let bytes = std::fs::read(&path).map_err(|error| RelocationError::Io {
         operation: "read",
@@ -1028,7 +1095,22 @@ fn most_recent_local_summary_for_cwd_in_view(
     read_summary: SummaryReader,
     selection: RecentSessionSelection,
 ) -> RelocationResult<Option<Summary>> {
-    let mut best: Option<Summary> = None;
+    Ok(
+        recent_local_summaries_for_cwd_in_view(cwd, view, read_summary, selection)?
+            .into_iter()
+            .next(),
+    )
+}
+
+/// Every visible local summary for `cwd`, newest first: `last_active_at.unwrap_or(updated_at)` descending, ties by id ascending.
+/// Used by the legacy best-effort profile lookup.
+fn recent_local_summaries_for_cwd_in_view(
+    cwd: &str,
+    view: &RelocationView,
+    read_summary: SummaryReader,
+    selection: RecentSessionSelection,
+) -> RelocationResult<Vec<Summary>> {
+    let mut found = Vec::new();
     for session_dir in view.session_dirs(Some(cwd))? {
         let summary = match read_summary(&session_dir) {
             Ok(summary) => summary,
@@ -1042,16 +1124,60 @@ fn most_recent_local_summary_for_cwd_in_view(
         {
             continue;
         }
-        if best.as_ref().is_none_or(|current| {
-            let time = summary.last_active_at.unwrap_or(summary.updated_at);
-            let current_time = current.last_active_at.unwrap_or(current.updated_at);
-            time > current_time
-                || (time == current_time && summary.info.id.0.as_ref() < current.info.id.0.as_ref())
-        }) {
-            best = Some(summary);
-        }
+        found.push(summary);
     }
-    Ok(best)
+    found.sort_by(|a, b| {
+        let at = a.last_active_at.unwrap_or(a.updated_at);
+        let bt = b.last_active_at.unwrap_or(b.updated_at);
+        bt.cmp(&at)
+            .then_with(|| a.info.id.0.as_ref().cmp(b.info.id.0.as_ref()))
+    });
+    Ok(found)
+}
+
+/// Startup candidates and the number of unreadable or invalid summaries in the same scan.
+pub fn recent_local_summaries_for_cwd_sync(
+    cwd: &str,
+    selection: RecentSessionSelection,
+) -> io::Result<(Vec<Summary>, usize)> {
+    JsonlStorageAdapter::with_root(fuigo_home()).list_sessions_sync(Some(cwd), Some(selection))
+}
+
+/// Metadata for startup requests whose session must open from the selected project.
+pub const PINNED_LOCAL_RESUME_META: &str = "fuigo/pinnedLocalResume";
+
+pub(crate) fn is_pinned_local_resume(meta: Option<&acp::Meta>) -> bool {
+    meta.and_then(|m| m.get(PINNED_LOCAL_RESUME_META))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+/// Recheck the selected session in its own project without consulting any other source.
+pub fn check_pinned_local_resume(session_id: &str, cwd: &str) -> io::Result<()> {
+    let unavailable = || {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "The pinned session is no longer available in the selected project.",
+        )
+    };
+    let path = Path::new(session_id);
+    if path.file_name().and_then(|name| name.to_str()) != Some(session_id) {
+        return Err(unavailable());
+    }
+    let bucket = fuigo_config::sessions_cwd_dir_in(&fuigo_home(), cwd);
+    let dir = bucket.join(path);
+    if !bucket.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || !dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || !dir
+            .join("summary.json")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+        || !read_summary_from_dir(&dir)
+            .is_ok_and(|summary| summary.info.id.0.as_ref() == session_id)
+    {
+        return Err(unavailable());
+    }
+    Ok(())
 }
 
 /// Sync, local-only summaries for `cwd` under the caller's title-selection policy.
@@ -1094,6 +1220,7 @@ fn local_summaries_for_cwd_sync_in_root(
 ///   Used to resolve a remote id to its local child, and as the lookup key for `-c` / `--continue` and bare `--resume` (most-recent-for-cwd).
 ///
 /// Returns `None` when not resuming, the session isn't found locally, or it has no persisted profile (sessions created before this was tracked).
+/// Also `None` for a saved `off` nobody chose while the block-outside flag is on ([`resume_sandbox_pin`]).
 /// Callers then fall back to the normal config/CLI resolution.
 pub fn resumed_session_sandbox_profile(
     session_id: Option<&str>,
@@ -1102,20 +1229,52 @@ pub fn resumed_session_sandbox_profile(
     resumed_session_sandbox_profile_in_root(session_id, cwd, &fuigo_config::sessions_root())
 }
 
-/// Resolve the saved profile for the same typed most-recent view used at startup.
-pub fn resolve_recent_session_sandbox_profile(
-    cwd: Option<&str>,
-    selection: RecentSessionSelection,
+/// SEC/SANDBOX-RS (R-90): set once a resume pinned a saved profile nobody chose, so the sessions this process creates
+/// save it as unchosen too.
+static RESUMED_PIN_IS_DEFAULT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Set once an explicit `--sandbox`/`FUIGO_SANDBOX` is given at start: a choice, resume or not (R-90).
+static SANDBOX_FLAG_GIVEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Record that the profile was chosen explicitly at process start.
+pub fn note_explicit_sandbox_flag() {
+    SANDBOX_FLAG_GIVEN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this process's resume pinned a saved profile nobody chose.
+pub fn resumed_pin_is_default() -> bool {
+    RESUMED_PIN_IS_DEFAULT.load(std::sync::atomic::Ordering::Relaxed)
+        && !SANDBOX_FLAG_GIVEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The profile a resume pins from a saved summary (R-90). A saved `off` nobody chose (old sessions included) is not
+/// pinned while `permission.block_writes_outside_working_directories` is on, so the switch starts `workspace`.
+pub fn resume_sandbox_pin(summary: &Summary, cwd: Option<&str>) -> Option<String> {
+    let block_outside = crate::config::block_outside_switch_on(Path::new(cwd.unwrap_or(".")));
+    let pin = resume_sandbox_pin_for(
+        summary.sandbox_profile.as_deref(),
+        summary.sandbox_profile_explicit,
+        block_outside,
+    );
+    if pin.is_some() && !summary.sandbox_profile_explicit {
+        RESUMED_PIN_IS_DEFAULT.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    pin
+}
+
+fn resume_sandbox_pin_for(
+    profile: Option<&str>,
+    explicit: bool,
+    block_outside: bool,
 ) -> Option<String> {
-    most_recent_local_summary_for_cwd_in_view(
-        cwd?,
-        &storage_view(&fuigo_config::sessions_root()).ok()?,
-        read_summary_from_dir,
-        selection,
-    )
-    .ok()
-    .flatten()
-    .and_then(|summary| summary.sandbox_profile)
+    let profile = profile?;
+    let default_off = !explicit
+        && profile
+            .parse::<fuigo_sandbox::ProfileName>()
+            .is_ok_and(|p| p == fuigo_sandbox::ProfileName::Off);
+    (!(default_off && block_outside)).then(|| profile.to_owned())
 }
 
 fn resumed_session_sandbox_profile_in_root(
@@ -1123,24 +1282,33 @@ fn resumed_session_sandbox_profile_in_root(
     cwd: Option<&str>,
     sessions_root: &Path,
 ) -> Option<String> {
+    resume_sandbox_pin(
+        &resumed_session_summary_in_root(session_id, cwd, sessions_root)?,
+        cwd,
+    )
+}
+
+fn resumed_session_summary_in_root(
+    session_id: Option<&str>,
+    cwd: Option<&str>,
+    sessions_root: &Path,
+) -> Option<Summary> {
     if let Some(id) = session_id.filter(|s| !s.is_empty()) {
         // Direct match by id (across all cwds).
         if let Some(summary) = find_summary_by_session_id_in_root(id, sessions_root) {
-            return summary.sandbox_profile;
+            return Some(summary);
         }
         // A remote id resumes into a local child (fresh id, `parent_session_id` set to the remote id)
         // Mirror the canonical resume path so the peek doesn't miss the restored session's saved profile
         if let Some(cwd) = cwd
             && let Some(child) = find_local_child_for_remote_in_root(id, cwd, sessions_root)
         {
-            return find_summary_by_session_id_in_root(&child, sessions_root)
-                .and_then(|s| s.sandbox_profile);
+            return find_summary_by_session_id_in_root(&child, sessions_root);
         }
         return None;
     }
     if let Some(cwd) = cwd {
-        return most_recent_local_summary_for_cwd_in_root(cwd, sessions_root)
-            .and_then(|s| s.sandbox_profile);
+        return most_recent_local_summary_for_cwd_in_root(cwd, sessions_root);
     }
     None
 }
@@ -1161,6 +1329,121 @@ pub(crate) async fn write_permission_policy_marker(
             },
         )
         .await
+}
+
+/// R-104 (6): stamp the R-101 model pin into `summary.json` through the locked summary writer, as the marker above.
+/// A session with no stored summary (persistence off, a chat kind) has nothing to stamp.
+pub(crate) async fn write_model_pinned(info: &Info, pinned: bool) -> std::io::Result<()> {
+    let adapter = crate::session::storage::JsonlStorageAdapter::with_root(fuigo_home());
+    if !session_dir(info).join("summary.json").exists() {
+        // R-119 (2): no summary, so no writer yet: queue the pin for the first summary write.
+        adapter.hold_model_pin(info, pinned);
+        return Ok(());
+    }
+    let result = adapter
+        .apply_summary_patch(
+            info,
+            crate::session::storage::summary_write::SummaryPatch {
+                model_pinned: Some(pinned),
+                ..Default::default()
+            },
+        )
+        .await;
+    if result.is_err() {
+        // R-127 (b): also a failure to claim the writer; the next summary write lands the pin.
+        adapter.hold_model_pin(info, pinned);
+    }
+    result
+}
+
+/// R-132: stamp the session's `last_switch_auto` into `summary.json`, queued like [`write_model_pinned`] when there is
+/// no summary yet or the write fails.
+pub(crate) async fn write_auto_window(info: &Info, auto: bool) -> std::io::Result<()> {
+    let adapter = crate::session::storage::JsonlStorageAdapter::with_root(fuigo_home());
+    if !session_dir(info).join("summary.json").exists() {
+        adapter.hold_auto_window(info, auto);
+        return Ok(());
+    }
+    let result = adapter
+        .apply_summary_patch(
+            info,
+            crate::session::storage::summary_write::SummaryPatch {
+                auto_window: Some(auto),
+                ..Default::default()
+            },
+        )
+        .await;
+    if result.is_err() {
+        adapter.hold_auto_window(info, auto);
+    }
+    result
+}
+
+#[cfg(test)]
+thread_local! {
+    /// R-112 (2) test seam: while set, [`write_permission_mode_marker`] fails on this thread.
+    pub(crate) static FAIL_PERMISSION_MODE_MARKER_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// R-124 (4) test seam: while set, [`delete_session_history`] fails on this thread.
+    pub(crate) static FAIL_SESSION_HISTORY_DELETES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// R-124 (4) test seam: each [`write_permission_mode_marker`] on this thread, and whether a writer of that session
+    /// held its claim in this process.
+    pub(crate) static MARKER_WRITES_CLAIMED: std::cell::RefCell<Vec<(String, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// F3-SNAP-14 (R-87): record the session's approval mode through the locked summary writer.
+pub(crate) async fn write_permission_mode_marker(info: &Info, mode: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    MARKER_WRITES_CLAIMED.with(|writes| {
+        writes.borrow_mut().push((
+            info.id.0.to_string(),
+            !fuigo_session_writer::SessionWriter::is_free(&info.id.0),
+        ))
+    });
+    #[cfg(test)]
+    if FAIL_PERMISSION_MODE_MARKER_WRITES.with(std::cell::Cell::get) {
+        return Err(std::io::Error::other(
+            "injected approval-mode write failure",
+        ));
+    }
+    crate::session::storage::JsonlStorageAdapter::with_root(fuigo_home())
+        .apply_summary_patch(
+            info,
+            crate::session::storage::summary_write::SummaryPatch {
+                permission_mode: Some(mode.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+}
+
+/// F3-SNAP-14 (R-99): the approval-mode marker in the session's summary (`None`: no summary, or no marker).
+pub(crate) async fn stored_permission_mode(info: &Info) -> Option<String> {
+    use crate::session::storage::StorageAdapter as _;
+    crate::session::storage::JsonlStorageAdapter::with_root(fuigo_home())
+        .load_summary(info)
+        .await
+        .ok()?
+        .permission_mode
+}
+
+/// F3-SNAP-14 (R-93): the session's effective approval mode, after the always-approve pin and the Auto gate.
+pub(crate) fn effective_permission_mode(
+    permissions: &fuigo_workspace::permission::PermissionHandle,
+) -> &'static str {
+    if permissions.is_yolo_mode() {
+        "always-approve"
+    } else if permissions.is_auto_mode() {
+        "auto"
+    } else {
+        "ask"
+    }
+}
+
+/// F3-SNAP-14 (R-93): the stored mode a load restores. `default` (or none, or a value this build does not know) means
+/// "no override": the user's configured default stands.
+pub(crate) fn restorable_permission_mode(stored: Option<&str>) -> Option<&str> {
+    stored.filter(|m| matches!(*m, "ask" | "auto" | "always-approve"))
 }
 
 /// Owner-only and durable session dir for writers that bypass `init_session` (pre-init fork stamp), made by the
@@ -1227,8 +1510,62 @@ where
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WorkflowChild {
+    pub(crate) run_id: String,
+    pub(crate) child_guard: Option<ChildGuard>,
+}
+
+impl WorkflowChild {
+    pub(crate) fn from_request(request: &SubagentRequest) -> Option<Self> {
+        Some(Self {
+            run_id: request.owner.workflow_run_id()?.to_owned(),
+            child_guard: request.runtime_overrides.child_guard,
+        })
+    }
+}
+
+pub(crate) enum Activation<'a> {
+    Open(Option<&'a WorkflowChild>),
+    Fork,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct ActivationDenied(&'static str);
+
+/// Only the child runner supplies a run and installs the guard. Client metadata cannot authorize a resume.
+pub(crate) fn check_activation(
+    stored: Option<&WorkflowChild>,
+    activation: Activation<'_>,
+) -> io::Result<()> {
+    let Some(child) = stored else { return Ok(()) };
+    let reason = match activation {
+        Activation::Fork => "Cannot fork or copy a workflow child.",
+        Activation::Open(_) if child.run_id.trim().is_empty() => {
+            "The workflow run ID is missing from this older record."
+        }
+        Activation::Open(Some(run)) if child.run_id == run.run_id => {
+            if child.child_guard.is_none()
+                || child.child_guard == run.child_guard
+                || run.child_guard == Some(ChildGuard::ReadFiles)
+            {
+                return Ok(());
+            }
+            "Cannot resume a workflow child without its original guard."
+        }
+        Activation::Open(_) => "Only the workflow run that created this child may resume it.",
+    };
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        ActivationDenied(reason),
+    ))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Summary {
     pub info: Info,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_child: Option<WorkflowChild>,
     /// Monotonic generation of the authoritative cwd in `info.cwd`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cwd_generation: u64,
@@ -1320,6 +1657,10 @@ pub struct Summary {
     /// Manual titles render inline in the prompt's top border on resume.
     #[serde(default, skip_serializing_if = "is_false")]
     pub title_is_manual: bool,
+    /// True while `session_summary` is only a line taken from a saved side question (`/btw`). The first real title replaces it,
+    /// also after a restart; a title the user set or any other title clears it. Files without the field read as false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub side_title: bool,
     /// Human-readable label for the worktree directory (e.g. "nuke-v-tables").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_label: Option<String>,
@@ -1328,12 +1669,27 @@ pub struct Summary {
     /// If the model is removed or its `agent_type` changes between sessions, the persisted value still restores the correct harness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "ToolPolicy::read",
+        skip_serializing_if = "ToolPolicy::legacy"
+    )]
+    pub session_tool_policy: ToolPolicy,
     /// The OS sandbox profile this session ran under (e.g. "workspace", "strict", "off", or a custom name).
     /// Persisted so a resumed session is restored to the same profile instead of silently falling back to the config default.
     /// A fallback would break commands that worked before (a stricter profile denies filesystem/network the session relied on).
     /// `None` for sessions created before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_profile: Option<String>,
+    /// SEC/SANDBOX-RS (R-90): whether someone chose `sandbox_profile` (any source but the built-in default). Absent on
+    /// older sessions, which then count as default, so a resumed default `off` takes the block-outside switch.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sandbox_profile_explicit: bool,
+    /// F3-SNAP-14 (R-87, R-93): the effective approval mode this session last changed to (`ask`, `auto` or
+    /// `always-approve`), so resume, fork and worktree fork keep it. Auto carries its classifier reviewer. `None`: never
+    /// recorded; an older build's `default` reads as no override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
     /// An effort this build does not know (written by a newer one) reads as unset, so the session resumes at the default
     /// effort instead of dropping out of the listings.
     #[serde(
@@ -1362,6 +1718,27 @@ pub struct Summary {
     /// of a marked session must carry the same `_meta` key and hash; the marker never supplies a hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_policy: Option<fuigo_workspace::permission::launch_policy::PolicyBinding>,
+    /// R-92(A): the instruction cutoff for home, global and inherited text, recorded once when the session is created
+    /// (its own creation for a new session, the parent's for a child, the source's for a fork) and never re-derived.
+    /// `None` (a summary written before this field) is backfilled once, on first open, to `created_at` (R-98); a fork
+    /// of such a summary records its source's `created_at` (R-103(1)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_cutoff: Option<DateTime<Utc>>,
+    /// R-92(A): the same for the project's files; later than `rules_cutoff` only where a worktree was copied for this
+    /// session (the copy time), since every copied file carries a fresh change time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_rules_cutoff: Option<DateTime<Utc>>,
+    /// R-103(3): the project root `project_rules_cutoff` was recorded for (the copied tree); a session working in any
+    /// other tree judges it by `rules_cutoff`. `None` judges every tree by `rules_cutoff`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_rules_root: Option<String>,
+    /// R-104 (6): the user picked `current_model_id` (R-101 (1) pin), so a resumed session is never auto-switched off it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub model_pinned: bool,
+    /// R-132: the session's last model switch was automatic (`last_switch_auto`), so its window stays capped by
+    /// `window_for_pair` after resume until a user pick.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_window: bool,
 }
 
 /// `Summary::session_kind` for sessions whose cwd is inside a fuigo-managed worktree.
@@ -1385,6 +1762,7 @@ impl Summary {
             fuigo_workspace::session::git::resolve_persisted_session_git_metadata_sync(
                 std::path::Path::new(&info.cwd),
             );
+        let created_at = chrono::Utc::now();
         let mut summary = Self {
             info: info.clone(),
             cwd_generation: 0,
@@ -1392,8 +1770,8 @@ impl Summary {
             pending_cwd_switch_reminder: None,
             cwd_switch_bookkeeping_generation: 0,
             session_summary: String::new(),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at,
+            updated_at: created_at,
             num_messages: 0,
             num_chat_messages: 0,
             current_model_id: model_id,
@@ -1418,15 +1796,25 @@ impl Summary {
             last_active_at: None,
             generated_title: None,
             title_is_manual: false,
+            side_title: false,
             worktree_label: None,
             agent_name: None,
+            workflow_child: None,
+            session_tool_policy: Default::default(),
             sandbox_profile: None,
+            sandbox_profile_explicit: false,
+            permission_mode: None,
             reasoning_effort: None,
             context_window: None,
             last_turn_summary: None,
             last_turn_summary_prompt_id: None,
             last_recap: None,
             permission_policy: None,
+            rules_cutoff: Some(created_at),
+            project_rules_cutoff: Some(created_at),
+            project_rules_root: None,
+            model_pinned: false,
+            auto_window: false,
         };
         if let Some(identity) = crate::session::worktree::worktree_identity_for_cwd(&info.cwd) {
             summary.stamp_worktree_identity(&identity);
@@ -1487,6 +1875,17 @@ impl Summary {
         self.num_messages == 0 && self.display_title().trim().is_empty()
     }
 
+    /// A title the first prompt must not replace. A summary left by a saved side answer (no messages, no generated title) is not one.
+    pub(crate) fn has_real_title(&self) -> bool {
+        !self.display_title().is_empty()
+            && !self.side_title
+            && (self.num_messages > 0
+                || self
+                    .generated_title
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty()))
+    }
+
     /// [`Self::display_title`] as an `Option`, `None` when blank.
     pub fn display_title_opt(&self) -> Option<String> {
         let title = self.display_title().trim();
@@ -1535,10 +1934,54 @@ mod generated_title_tests;
 pub(crate) type RetryStatusMirrorSlot =
     Arc<std::sync::OnceLock<mpsc::UnboundedSender<crate::session::replay_events::SessionEvent>>>;
 
+/// Weak handles on the live [`PersistenceHandle::noop`] channels, so the execution record can tell
+/// "persistence off" from a persisted actor that stopped (R-85(1)). Weak, so a no-op session's channel
+/// still closes when the session drops: the execution registry prunes on exactly that.
+/// Each with its session's id, which outlives the channel ([`NoopSession`]).
+static NOOP_CHANNELS: std::sync::Mutex<Vec<(u64, mpsc::WeakUnboundedSender<PersistenceMsg>)>> =
+    std::sync::Mutex::new(Vec::new());
+static NEXT_NOOP_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+type NoopChannels = Vec<(u64, mpsc::WeakUnboundedSender<PersistenceMsg>)>;
+
+fn noop_channels() -> std::sync::MutexGuard<'static, NoopChannels> {
+    let mut channels = NOOP_CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
+    channels.retain(|(_, weak)| weak.strong_count() > 0);
+    channels
+}
+
+/// The no-op session `tx` belongs to, if it is a [`PersistenceHandle::noop`] channel: the session is
+/// not persisted (R-85(1)).
+pub(crate) fn noop_session_id(tx: &mpsc::UnboundedSender<PersistenceMsg>) -> Option<u64> {
+    noop_channels().iter().find_map(|(id, weak)| {
+        weak.upgrade()
+            .is_some_and(|live| live.same_channel(tx))
+            .then_some(*id)
+    })
+}
+
+/// Whether `tx` is a [`PersistenceHandle::noop`] channel: the session is not persisted (R-85(1)).
+pub(crate) fn is_noop_sender(tx: &mpsc::UnboundedSender<PersistenceMsg>) -> bool {
+    noop_session_id(tx).is_some()
+}
+
+/// R-85(1). Shared by a no-op handle and its clones: when the session lets go of the last one, the
+/// in-memory execution records its session kept go too.
+struct NoopSession(u64);
+
+impl Drop for NoopSession {
+    fn drop(&mut self) {
+        crate::session::execution_state::forget_unpersisted_session(self.0);
+    }
+}
+
 #[derive(Clone)]
 pub struct PersistenceHandle {
+    pub(crate) tool_policy: ToolPolicy,
+    pub(crate) saved_agent: Option<String>,
     pub tx: mpsc::UnboundedSender<PersistenceMsg>,
     noop: bool,
+    _noop_session: Option<Arc<NoopSession>>,
     disk_full_rx: watch::Receiver<bool>,
     retry_status_mirror: RetryStatusMirrorSlot,
 }
@@ -1556,7 +1999,10 @@ fn actor_channel() -> (
     let weak = tx.downgrade();
     let handle = PersistenceHandle {
         tx,
+        tool_policy: ToolPolicy::Legacy,
+        saved_agent: None,
         noop: false,
+        _noop_session: None,
         disk_full_rx,
         retry_status_mirror: retry_status_mirror.clone(),
     };
@@ -1616,7 +2062,10 @@ impl PersistenceHandle {
     ) -> Self {
         Self {
             tx,
+            tool_policy: ToolPolicy::Legacy,
+            saved_agent: None,
             noop: false,
+            _noop_session: None,
             disk_full_rx,
             retry_status_mirror,
         }
@@ -1624,8 +2073,13 @@ impl PersistenceHandle {
 
     pub fn noop() -> Self {
         let (tx, _rx) = mpsc::unbounded_channel();
+        let session = NEXT_NOOP_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        noop_channels().push((session, tx.downgrade()));
         Self {
+            _noop_session: Some(Arc::new(NoopSession(session))),
             tx,
+            tool_policy: ToolPolicy::Fresh,
+            saved_agent: None,
             noop: true,
             disk_full_rx: watch::channel(false).1,
             retry_status_mirror: Default::default(),
@@ -1723,6 +2177,8 @@ struct SessionPersistence {
     search_index: crate::session::storage::search::SharedSearchIndex,
     disk_full_tx: watch::Sender<bool>,
     disk_full_notified: bool,
+    /// Files already reported as not saved (F3-SNAP-13): one notice per file per session.
+    save_failed_notified: std::collections::HashSet<&'static str>,
     /// The owning session's ordered event queue, once it exists.
     ///
     /// EVERY session installs one at spawn, subagents included: a subagent's persistence handle is
@@ -1931,8 +2387,13 @@ impl SessionPersistence {
             Err(
                 crate::session::storage::AppendUpdateError::NotCommitted(error)
                 | crate::session::storage::AppendUpdateError::Committed(error),
-            ) if is_disk_full_io_error(error) => self.mark_disk_full(),
-            Err(_) => {}
+            ) => {
+                if is_disk_full_io_error(error) {
+                    self.mark_disk_full();
+                } else {
+                    self.note_save_failed(crate::session::storage::UPDATES_FILE, error);
+                }
+            }
         }
     }
 
@@ -1945,8 +2406,13 @@ impl SessionPersistence {
             Err(
                 crate::session::storage::AppendChatError::NotCommitted(error)
                 | crate::session::storage::AppendChatError::Committed(error),
-            ) if is_disk_full_io_error(error) => self.mark_disk_full(),
-            Err(_) => {}
+            ) => {
+                if is_disk_full_io_error(error) {
+                    self.mark_disk_full();
+                } else {
+                    self.note_save_failed(crate::session::storage::CHAT_HISTORY_FILE, error);
+                }
+            }
         }
     }
 
@@ -1968,15 +2434,25 @@ impl SessionPersistence {
         self.disk_full_notified = false;
     }
 
-    fn emit_disk_full_notification(&self) {
-        let Some(gateway) = &self.gateway else {
+    /// F3-SNAP-13: tell the client once per file per session that a write failed for a reason other than a full disk.
+    /// It rides the `RetryState` ext notification without the standard-rail mirror, which would blame the model.
+    fn note_save_failed(&mut self, file: &'static str, error: &io::Error) {
+        if !self.save_failed_notified.insert(file) {
             return;
-        };
-        let state = RetryState::Failed {
-            error_type: DISK_FULL_ERROR_TYPE.to_string(),
-            message: DISK_FULL_USER_MESSAGE.to_string(),
+        }
+        tracing::warn!(file, %error, "session file not saved");
+        self.forward_retry_state(&RetryState::Failed {
+            error_type: SESSION_SAVE_FAILED_ERROR_TYPE.to_string(),
+            message: format!("Part of this session could not be saved ({file}): {error}"),
             upstream: Default::default(),
             verdicts: None,
+        });
+    }
+
+    /// Send `state` on the `_fuigo` rail (no-op without a gateway).
+    fn forward_retry_state(&self, state: &RetryState) {
+        let Some(gateway) = &self.gateway else {
+            return;
         };
         let notification = FuigoSessionNotification {
             session_id: self.info.id.clone(),
@@ -1989,6 +2465,19 @@ impl SessionPersistence {
                 params.into(),
             ));
         }
+    }
+
+    fn emit_disk_full_notification(&self) {
+        let Some(gateway) = &self.gateway else {
+            return;
+        };
+        let state = RetryState::Failed {
+            error_type: DISK_FULL_ERROR_TYPE.to_string(),
+            message: DISK_FULL_USER_MESSAGE.to_string(),
+            upstream: Default::default(),
+            verdicts: None,
+        };
+        self.forward_retry_state(&state);
         // The standard-rail mirror every `retry_state` gets, so stock ACP clients see why the turn failed.
         // This actor is the one mirror producer outside the session: a write fails while the session
         // is streaming, so the mirror takes the session's ordered queue like the others rather than
@@ -2571,7 +3060,7 @@ impl SessionPersistence {
                         .storage
                         .update_current_model_and_agent(
                             &self.info,
-                            &model_id,
+                            model_id.as_ref(),
                             agent_name.as_deref(),
                             reasoning_effort,
                             context_window,
@@ -2581,7 +3070,12 @@ impl SessionPersistence {
                         tracing::warn!(?e, "failed to update current model");
                     }
                     if let Some(sync) = &self.remote_sync {
-                        sync.set_model_id(model_id.0.to_string());
+                        match self.storage.load_summary(&self.info).await {
+                            Ok(summary) => sync.set_model(&summary),
+                            Err(e) => {
+                                tracing::warn!(?e, "failed to refresh remote model and tool policy")
+                            }
+                        }
                     }
                 }
                 PersistenceMsg::HeldWakes { queue, respond_to } => {
@@ -2670,6 +3164,7 @@ impl SessionPersistence {
                         &self.info.cwd,
                     );
                 }
+                PersistenceMsg::SkipTitleRequest => self.summary.mark_done(),
                 PersistenceMsg::GeneratedTitle(title) => {
                     // Auto-generated titles must never overwrite a title the user set via `/rename`
                     // `set_generated_title_if_absent` writes only when the session still has no title (checked atomically under the summary lock)
@@ -2737,6 +3232,11 @@ impl SessionPersistence {
                 PersistenceMsg::RewindPoint(point) => {
                     let result = self.storage.append_rewind_point(&self.info, &point).await;
                     self.observe_io(&result);
+                    if let Err(error) = &result
+                        && !is_disk_full_io_error(error)
+                    {
+                        self.note_save_failed("rewind_points.jsonl", error);
+                    }
                     match result {
                         Ok(()) => self.dirty_files.rewind_points = true,
                         Err(e) => {
@@ -2769,6 +3269,7 @@ impl SessionPersistence {
                 }
                 PersistenceMsg::RewriteRewindPointsAndAck {
                     rewrite,
+                    rewound,
                     conversation,
                     gate,
                     respond_to,
@@ -2776,7 +3277,12 @@ impl SessionPersistence {
                     if gate.start() {
                         let result = self
                             .storage
-                            .rewrite_rewind_points_holding(&self.info, rewrite, conversation)
+                            .rewrite_rewind_points_holding(
+                                &self.info,
+                                rewrite,
+                                rewound,
+                                conversation,
+                            )
                             .await;
                         if let Err(e) = &result {
                             tracing::warn!(
@@ -3334,7 +3840,12 @@ pub(crate) fn is_disk_full_io_error(e: &io::Error) -> bool {
 
 /// Map a persistence `io::Error` into an `acp::Error` with a human-friendly `message` and a stable `data.code` for log aggregation.
 pub(crate) fn io_error_to_acp(e: &io::Error) -> acp::Error {
-    let (message, code) = if is_disk_full_io_error(e) {
+    let (message, code) = if let Some(denied) = e
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<ActivationDenied>())
+    {
+        (denied.0, "FS_PERMISSION_DENIED")
+    } else if is_disk_full_io_error(e) {
         ("No space left on device", "FS_DISK_QUOTA_EXCEEDED")
     } else {
         match e.kind() {
@@ -3461,11 +3972,16 @@ pub(crate) async fn new(
         summary.current_model_id = model_id;
     }
 
-    let (handle, rx, summary_tx, disk_full_tx, retry_status_mirror) = actor_channel();
+    let (mut handle, rx, summary_tx, disk_full_tx, retry_status_mirror) = actor_channel();
+    handle.restore_tools(&summary);
 
     let info_clone = info.clone();
     let title_session_id = info.id.to_string();
     let storage: Arc<dyn StorageAdapter> = Arc::from(storage);
+    let launch_auth = auth_manager
+        .as_ref()
+        .filter(|_| crate::auth::is_launch_run())
+        .cloned();
     let remote_sync = init_remote_sync(&summary, storage_mode, auth_manager)?;
     tokio::task::spawn(async move {
         let persistence = SessionPersistence {
@@ -3481,6 +3997,7 @@ pub(crate) async fn new(
                     session_id: title_session_id,
                     policy: title_policy,
                     sampling_client,
+                    auth_manager: launch_auth,
                     model: session_summary_model,
                     persistence_tx: summary_tx,
                 },
@@ -3490,6 +4007,7 @@ pub(crate) async fn new(
             search_index,
             disk_full_tx,
             disk_full_notified: false,
+            save_failed_notified: Default::default(),
             retry_status_mirror,
             dirty_files: Default::default(),
             pending_write_error: None,
@@ -3512,13 +4030,19 @@ pub(crate) async fn new(
 /// - Skips remote sync (subagent sessions are not synced to cloud).
 /// - Skips relay sync (subagent sessions are not shared).
 /// - Skips gateway (lifecycle notifications are handled by the coordinator).
+///
+/// `lineage`, for a child created now (not one resumed from a stored copy, which carries its own), records the parent id
+/// and the cutoffs the creator decided, once, before the summary is first written (R-92(A)).
+#[allow(clippy::too_many_arguments)] // The child writer and launch auth belong to the same session.
 pub(crate) async fn new_with_explicit_dir(
     info: &Info,
-    target_dir: PathBuf,
+    workflow_child: Option<WorkflowChild>,
     model_id: acp::ModelId,
     sampling_client: OaiCompatClient,
     session_summary_model: String,
     session_writer: fuigo_session_writer::SessionWriter,
+    lineage: Option<(&str, crate::session::agent_rebuild::SessionCutoffs)>,
+    launch_auth: Option<Arc<crate::auth::AuthManager>>,
 ) -> io::Result<PersistenceHandle> {
     // F12: a subagent of an unpersisted run is not stored either.
     if fuigo_session_writer::persistence_disabled() {
@@ -3526,11 +4050,12 @@ pub(crate) async fn new_with_explicit_dir(
     }
     // F5-C4: the child's writer (design §5.5 subagent row); its clone lives in the persistence task.
     let summary_writer = session_writer.clone();
-    let storage: Box<dyn StorageAdapter> = Box::new(
-        JsonlStorageAdapter::with_explicit_session_dir(target_dir).with_writer(session_writer),
-    );
-
-    let mut summary = storage.init_session(info, model_id.clone()).await?;
+    let storage = JsonlStorageAdapter::with_explicit_session_dir(session_writer.dir().to_owned())
+        .with_writer(session_writer);
+    let mut summary = storage
+        .init_session_for(info, model_id.clone(), workflow_child)
+        .await?;
+    let storage: Box<dyn StorageAdapter> = Box::new(storage);
     touch_worktree_for_session(info).await;
     // A worktree cwd pre-stamps `"worktree"` in `Summary::new`
     // Without the override here the subagent would appear in user session listings (`is_hidden` only hides `subagent*` kinds)
@@ -3542,6 +4067,20 @@ pub(crate) async fn new_with_explicit_dir(
         summary.session_kind = Some("subagent".to_string());
         summary.source_workspace_dir = None;
     }
+    if let Some((parent, cutoffs)) = lineage {
+        if summary.session_kind.as_deref() == Some("subagent_fork")
+            && matches!(summary.session_tool_policy, ToolPolicy::Pending)
+        {
+            summary.session_tool_policy = ToolPolicy::Fresh;
+        }
+        summary.parent_session_id = Some(parent.to_owned());
+        summary.rules_cutoff = Some(cutoffs.rules.into());
+        summary.project_rules_cutoff = Some(cutoffs.project.into());
+        summary.project_rules_root = cutoffs
+            .project_root
+            .as_ref()
+            .map(|root| root.to_string_lossy().into_owned());
+    }
     let summary_json = serde_json::to_vec_pretty(&summary)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     summary_writer.replace_atomic_sync("summary.json", &summary_json)?;
@@ -3552,7 +4091,8 @@ pub(crate) async fn new_with_explicit_dir(
         summary.current_model_id = model_id;
     }
 
-    let (handle, rx, summary_tx, disk_full_tx, retry_status_mirror) = actor_channel();
+    let (mut handle, rx, summary_tx, disk_full_tx, retry_status_mirror) = actor_channel();
+    handle.restore_tools(&summary);
 
     let info_clone = info.clone();
     let title_session_id = info.id.to_string();
@@ -3571,6 +4111,7 @@ pub(crate) async fn new_with_explicit_dir(
                     session_id: title_session_id,
                     policy: Default::default(),
                     sampling_client,
+                    auth_manager: launch_auth,
                     model: session_summary_model,
                     persistence_tx: summary_tx,
                 },
@@ -3582,6 +4123,7 @@ pub(crate) async fn new_with_explicit_dir(
             search_index: crate::session::storage::search::SharedSearchIndex::never_indexed(),
             disk_full_tx,
             disk_full_notified: false,
+            save_failed_notified: Default::default(),
             retry_status_mirror,
             dirty_files: Default::default(),
             pending_write_error: None,
@@ -3740,6 +4282,10 @@ pub(crate) async fn load_light(
         .symlink_metadata()
         .is_ok(),
     );
+    check_activation(
+        persisted.summary.workflow_child.as_ref(),
+        Activation::Open(None),
+    )?;
     // A torn line the reader skipped can leave a tool result without its call, which strict providers reject on every
     // request. Repair that here, behind a backup of the file as found (P96). The same holds when an earlier load
     // skipped the line and left its `.corrupt` copy (a session that broke before P96). The repair does nothing for a
@@ -3787,7 +4333,8 @@ pub(crate) async fn load_light(
         history_repair_notice,
     };
 
-    let (handle, rx, summary_tx, disk_full_tx, retry_status_mirror) = actor_channel();
+    let (mut handle, rx, summary_tx, disk_full_tx, retry_status_mirror) = actor_channel();
+    handle.restore_tools(&persisted_info.summary);
 
     // F5-C4 (design §5.5): a cold load's persistence task writes as a clone of the load's writer (moved on into the
     // actor); a resident load, or a pull that landed in another folder, gets none and writes nothing.
@@ -3803,15 +4350,20 @@ pub(crate) async fn load_light(
         None => jsonl_storage,
     };
     let storage: Arc<dyn StorageAdapter> = Arc::new(persistence_storage);
+    let launch_auth = auth_manager
+        .as_ref()
+        .filter(|_| crate::auth::is_launch_run())
+        .cloned();
     let remote_sync = init_remote_sync(&persisted_info.summary, storage_mode, auth_manager)?;
 
-    let has_title = !persisted_info.summary.display_title().is_empty();
+    let has_title = persisted_info.summary.has_real_title();
     tokio::task::spawn(async move {
         let mut summary_gen = crate::session::summary::SummaryGenerator::new(
             crate::session::summary::SummaryConfig {
                 session_id: loaded_info.id.to_string(),
                 policy: title_policy,
                 sampling_client,
+                auth_manager: launch_auth,
                 model: session_summary_model,
                 persistence_tx: summary_tx,
             },
@@ -3833,6 +4385,7 @@ pub(crate) async fn load_light(
             search_index,
             disk_full_tx,
             disk_full_notified: false,
+            save_failed_notified: Default::default(),
             retry_status_mirror,
             dirty_files: Default::default(),
             pending_write_error: None,
@@ -3850,9 +4403,14 @@ pub(crate) async fn load_light(
 /// List session summaries, optionally filtered by cwd (absolute path string).
 /// Returns summaries sorted by `last_active_at` (else `updated_at`) descending.
 pub async fn list_summaries(cwd: Option<&str>) -> io::Result<Vec<Summary>> {
-    let root_dir = crate::util::fuigo_home::fuigo_home();
-    let storage: Box<dyn StorageAdapter> = Box::new(JsonlStorageAdapter::with_root(root_dir));
-    storage.list_sessions(cwd).await
+    Ok(list_summaries_with_skipped(cwd).await?.0)
+}
+
+/// Like [`list_summaries`], also counting summaries that could not be read or parsed.
+pub async fn list_summaries_with_skipped(cwd: Option<&str>) -> io::Result<(Vec<Summary>, usize)> {
+    JsonlStorageAdapter::with_root(fuigo_home())
+        .list_sessions_with_skipped(cwd)
+        .await
 }
 
 /// Failure modes of [`delete_session_history`].
@@ -3862,7 +4420,7 @@ pub async fn list_summaries(cwd: Option<&str>) -> io::Result<Vec<Summary>> {
 #[derive(Debug, thiserror::Error)]
 pub enum DeleteSessionError {
     /// Listing local summaries (to resolve the on-disk session dir) failed.
-    #[error("failed to list sessions: {0}")]
+    #[error("Couldn't delete session: {0}")]
     List(#[source] io::Error),
     /// The remote (writeback) copy could not be deleted; local bits were left untouched so the operation can be retried.
     #[error("failed to delete remote session data: {0}")]
@@ -3870,6 +4428,8 @@ pub enum DeleteSessionError {
     /// The local on-disk session directory could not be removed.
     #[error("failed to delete session: {0}")]
     Local(#[source] io::Error),
+    #[error("This session may be open in another window. Delete it anyway?")]
+    OwnerUnknown,
     /// Another Fuigo process has the session open (1.0.30 P30-DIRECT). Checked before anything else, so neither the
     /// remote copy nor the local folder was touched.
     #[error("{}", crate::session::session_writer_lock::HELD_ELSEWHERE)]
@@ -3922,6 +4482,26 @@ pub async fn delete_session_history(
     auth_manager: Arc<crate::auth::AuthManager>,
     search_index: Option<&fuigo_session_search::SearchIndexManager>,
 ) -> Result<SessionDeletion, DeleteSessionError> {
+    delete_session_history_with_confirmation(
+        session_id,
+        cwd,
+        needs_remote,
+        auth_manager,
+        search_index,
+        false,
+    )
+    .await
+}
+
+/// A confirmed request can proceed when ownership is unknown, never when another window holds the session.
+pub async fn delete_session_history_with_confirmation(
+    session_id: &str,
+    cwd: Option<&str>,
+    needs_remote: bool,
+    auth_manager: Arc<crate::auth::AuthManager>,
+    search_index: Option<&fuigo_session_search::SearchIndexManager>,
+    confirmed: bool,
+) -> Result<SessionDeletion, DeleteSessionError> {
     let deadline = tokio::time::Instant::now() + crate::session::session_writer_lock::CLAIM_WAIT;
     delete_session_history_by(
         deadline,
@@ -3930,6 +4510,7 @@ pub async fn delete_session_history(
         needs_remote,
         auth_manager,
         search_index,
+        confirmed,
     )
     .await
 }
@@ -3943,6 +4524,7 @@ pub(crate) async fn delete_session_history_by(
     needs_remote: bool,
     auth_manager: Arc<crate::auth::AuthManager>,
     search_index: Option<&fuigo_session_search::SearchIndexManager>,
+    confirmed: bool,
 ) -> Result<SessionDeletion, DeleteSessionError> {
     let remote: Option<RemoteDelete> = needs_remote.then(|| {
         let client = crate::remote::client::BackendClient::new().with_auth_manager(auth_manager);
@@ -3956,6 +4538,28 @@ pub(crate) async fn delete_session_history_by(
         remote,
         search_index,
         claim_deadline,
+        DeleteConsent::Request(confirmed),
+    )
+    .await
+}
+
+enum DeleteConsent {
+    Request(bool),
+    UnstampedFork,
+}
+
+pub(crate) async fn delete_unstamped_fork(
+    child: &Info,
+) -> Result<SessionDeletion, DeleteSessionError> {
+    let deadline = tokio::time::Instant::now() + crate::session::session_writer_lock::CLAIM_WAIT;
+    delete_session_history_in_by(
+        &fuigo_home(),
+        &child.id.0,
+        Some(&child.cwd),
+        None,
+        None,
+        deadline,
+        DeleteConsent::UnstampedFork,
     )
     .await
 }
@@ -3971,16 +4575,16 @@ const DELETING_PREFIX: &str = ".fuigo-deleting-";
 /// (same on every OS; one atomic step). From then on the session's path names nothing: another process's open finds no
 /// session, and the lock it would need is the one inside the tombstone, which this call still holds. Only then is the
 /// hold released and the tombstone removed, so Windows has no open handle of ours in the folder being removed. If the
-/// rename is refused (on Windows, a file inside open without share-delete), the folder is removed in place after the
-/// hold is released, as before. A session live in this same process keeps its actor's hold (the lock is counted).
-///
-/// F5 (design §6.3): this is the session writer's `delete_tree`, which keeps exactly that order (rename while held,
-/// release with the state `ReleasedForWipe`, wipe; release then remove in place when the rename is refused). Any later
-/// write through a clone of the writer answers `Gone` and recreates nothing. The writer drops after the wipe.
+/// rename is refused, the writer keeps the hold through the in-place removal. Any later write through a clone of
+/// the writer answers `Gone` and recreates nothing. The writer drops after the wipe.
 async fn delete_local_session(
     session_writer: fuigo_session_writer::SessionWriter,
+    consent: DeleteConsent,
 ) -> io::Result<()> {
-    let result = session_writer.delete_tree().await;
+    let result = match consent {
+        DeleteConsent::Request(_) => session_writer.delete_tree().await,
+        DeleteConsent::UnstampedFork => session_writer.delete_unstamped_fork().await,
+    };
     drop(session_writer);
     result
 }
@@ -3996,7 +4600,76 @@ async fn delete_session_history_in(
     search_index: Option<&fuigo_session_search::SearchIndexManager>,
 ) -> Result<SessionDeletion, DeleteSessionError> {
     let deadline = tokio::time::Instant::now() + crate::session::session_writer_lock::CLAIM_WAIT;
-    delete_session_history_in_by(root, session_id, cwd, remote, search_index, deadline).await
+    delete_session_history_in_by(
+        root,
+        session_id,
+        cwd,
+        remote,
+        search_index,
+        deadline,
+        DeleteConsent::Request(false),
+    )
+    .await
+}
+
+/// Who has an on-disk session open, as the session's own writer lock says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionOwner {
+    /// Nobody, or this process.
+    Free,
+    /// Another running Fuigo process.
+    Elsewhere,
+    /// The lock could not be read (a file error, or a filesystem without locks).
+    Unknown,
+}
+
+/// Early feedback on the first dashboard delete gesture. The delete itself rechecks under the writer claim.
+pub async fn session_owner(session_id: &str) -> SessionOwner {
+    use crate::session::session_writer_lock::SESSION_WRITER_LOCK_FILE;
+    let id = session_id.to_owned();
+    match tokio::task::spawn_blocking(move || delete_candidate(&fuigo_home(), &id)).await {
+        Ok(Ok(Some(dir)))
+            if matches!(dir.join(SESSION_WRITER_LOCK_FILE).try_exists(), Ok(false)) =>
+        {
+            SessionOwner::Free
+        }
+        Ok(Ok(Some(dir))) => match crate::session::session_writer_lock::acquire(&dir).await {
+            Err(_) => SessionOwner::Elsewhere,
+            Ok(None) => SessionOwner::Unknown,
+            Ok(Some(_)) => SessionOwner::Free,
+        },
+        Ok(Ok(None)) => SessionOwner::Free,
+        _ => SessionOwner::Unknown,
+    }
+}
+
+// A listing can omit hidden sessions, damaged summaries and duplicate ids. None of those means cloud-only.
+fn delete_candidate(root: &Path, id: &str) -> io::Result<Option<PathBuf>> {
+    if Path::new(id).file_name() != Some(std::ffi::OsStr::new(id))
+        || id.starts_with('.')
+        || id.contains('\\')
+    {
+        return Err(io::Error::other("invalid session id"));
+    }
+    let buckets = match std::fs::read_dir(fuigo_config::sessions_root_in(root)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    let mut found = None;
+    for bucket in buckets {
+        let bucket = bucket?;
+        if !bucket.file_type()?.is_dir() {
+            continue;
+        }
+        let dir = bucket.path().join(id);
+        match dir.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Ok(meta) if meta.is_dir() && found.is_none() => found = Some(dir),
+            Err(error) => return Err(error),
+            Ok(_) => return Err(io::Error::other("ambiguous session folder")),
+        }
+    }
+    Ok(found)
 }
 
 async fn delete_session_history_in_by(
@@ -4006,20 +4679,20 @@ async fn delete_session_history_in_by(
     remote: Option<RemoteDelete>,
     search_index: Option<&fuigo_session_search::SearchIndexManager>,
     claim_deadline: tokio::time::Instant,
+    consent: DeleteConsent,
 ) -> Result<SessionDeletion, DeleteSessionError> {
-    let sid = acp::SessionId::new(Arc::from(session_id));
-
-    // Resolve the local session info, scoping to cwd if provided
-    // A remote-only session won't be found here; that's fine, the remote delete (if applicable) still runs
-    let storage = JsonlStorageAdapter::with_root(root.to_path_buf());
-    let summaries = storage
-        .list_sessions(cwd)
+    #[cfg(test)]
+    if FAIL_SESSION_HISTORY_DELETES.with(std::cell::Cell::get) {
+        return Err(DeleteSessionError::Local(io::Error::other(
+            "injected session delete failure",
+        )));
+    }
+    let home = root.to_owned();
+    let id = session_id.to_owned();
+    let local_dir = tokio::task::spawn_blocking(move || delete_candidate(&home, &id))
         .await
+        .map_err(|e| DeleteSessionError::List(io::Error::other(e)))?
         .map_err(DeleteSessionError::List)?;
-    let local_info = summaries
-        .iter()
-        .find(|s| s.info.id == sid)
-        .map(|s| s.info.clone());
 
     // Remote delete first (authoritative for cloud history)
     // A genuine failure aborts before any local mutation so the row does not reappear
@@ -4030,22 +4703,49 @@ async fn delete_session_history_in_by(
     // still in this process (an actor whose teardown has not finished): wait until `claim_deadline` (what is left of the
     // agent's 8 s delete budget; 10 s from the CLI), then `still closing`, with nothing touched. A failed remote delete
     // drops the writer, which releases the hold cleanly.
-    let session_writer = match &local_info {
-        Some(info) => Some(
-            fuigo_session_writer::SessionWriter::claim(
-                info.id.0.to_string(),
-                session_dir_in(root, info),
-                claim_deadline,
-            )
-            .await
-            .map_err(|error| match error {
-                fuigo_session_writer::ClaimError::HeldElsewhere => {
-                    DeleteSessionError::HeldElsewhere
-                }
-                fuigo_session_writer::ClaimError::StillClosing => DeleteSessionError::StillClosing,
-            })?,
+    let session_writer = match &local_dir {
+        Some(dir) => Some(
+            fuigo_session_writer::SessionWriter::claim(session_id, dir.clone(), claim_deadline)
+                .await
+                .map_err(|error| match error {
+                    fuigo_session_writer::ClaimError::HeldElsewhere => {
+                        DeleteSessionError::HeldElsewhere
+                    }
+                    fuigo_session_writer::ClaimError::StillClosing => {
+                        DeleteSessionError::StillClosing
+                    }
+                })?,
         ),
         None => None,
+    };
+
+    let local_info = if let Some(writer) = &session_writer {
+        let locked = writer.recheck_delete_lock().map_err(|error| match error {
+            fuigo_session_writer::Refusal::HeldElsewhere => DeleteSessionError::HeldElsewhere,
+            other => DeleteSessionError::Local(io::Error::other(other)),
+        })?;
+        let dir = writer.dir();
+        if cwd.is_some_and(|cwd| {
+            crate::util::fuigo_home::sessions_cwd_dir_in(root, cwd).join(session_id) != dir
+        }) {
+            return Ok(SessionDeletion::default());
+        }
+        let summary = read_summary_from_dir(dir)
+            .map_err(|e| DeleteSessionError::List(io::Error::other(e)))?;
+        if summary.info.id.0.as_ref() != session_id
+            || session_dir_in(root, &summary.info) != dir
+            || summary.is_hidden()
+        {
+            return Err(DeleteSessionError::List(io::Error::other(
+                "session summary does not match the requested session",
+            )));
+        }
+        if !locked && matches!(consent, DeleteConsent::Request(false)) {
+            return Err(DeleteSessionError::OwnerUnknown);
+        }
+        Some(summary.info)
+    } else {
+        None
     };
 
     let remote_removed = match remote {
@@ -4053,17 +4753,17 @@ async fn delete_session_history_in_by(
         None => false,
     };
 
-    // The folder's path, taken before the writer is consumed: after a failed wipe it says whether the session is still there
-    let local_dir = local_info.as_ref().map(|info| session_dir_in(root, info));
     let mut wipe_error = None;
     let removed = match (local_info.clone(), session_writer) {
-        (Some(info), Some(session_writer)) => match delete_local_session(session_writer).await {
-            Ok(()) => Some(info),
-            Err(error) => {
-                wipe_error = Some(error);
-                None
+        (Some(info), Some(session_writer)) => {
+            match delete_local_session(session_writer, consent).await {
+                Ok(()) => Some(info),
+                Err(error) => {
+                    wipe_error = Some(error);
+                    None
+                }
             }
-        },
+        }
         _ => None,
     };
     let local_removed = removed.is_some();
@@ -4071,17 +4771,7 @@ async fn delete_session_history_in_by(
     // The folder is renamed away or gone whatever the wipe returned: the row must not outlive it, so a failed wipe that
     // left no folder evicts too (the error is still reported after)
     let folder_gone = wipe_error.is_some() && local_dir.as_ref().is_some_and(|dir| !dir.exists());
-    // A second delete named a workspace and found no local session there: the first one may have left its row behind. Evict
-    // unless the session is still on disk under another workspace
-    let already_gone = local_info.is_none()
-        && cwd.is_some()
-        && !storage
-            .list_sessions(None)
-            .await
-            .map(|all| all.iter().any(|s| s.info.id == sid))
-            .unwrap_or(true);
-    // Also evict when no workspace was named: that row outlives the directory and nothing else prunes it
-    if local_removed || folder_gone || already_gone || cwd.is_none() {
+    if local_removed || folder_gone || local_dir.is_none() || cwd.is_none() {
         crate::session::storage::search::evict_session(root, session_id).await;
     }
     // The eviction above is a point in time
@@ -5503,6 +6193,7 @@ pub(crate) mod test_seam {
         let summary = crate::session::summary::SummaryGenerator::new(
             crate::session::summary::SummaryConfig {
                 sampling_client,
+                auth_manager: None,
                 model: String::new(),
                 policy: Default::default(),
                 session_id: info.id.to_string(),
@@ -5524,6 +6215,7 @@ pub(crate) mod test_seam {
                 search_index: crate::session::storage::search::SharedSearchIndex::never_indexed(),
                 disk_full_tx,
                 disk_full_notified: false,
+                save_failed_notified: Default::default(),
                 retry_status_mirror: Default::default(),
                 dirty_files: Default::default(),
                 pending_write_error: None,

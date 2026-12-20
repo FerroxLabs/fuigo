@@ -128,7 +128,7 @@ pub(crate) enum TurnOutcome {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ToolLoop {
     Continue,
     NonExistingTool,

@@ -712,7 +712,7 @@ pub fn render_persona_detail(
         && let Some(ref path) = state.source_path
     {
         let src = format!("Source: {}", clean(&path.display().to_string()));
-        let truncated: String = src.chars().take(w).collect();
+        let truncated: String = fuigo_pager_render::util::truncate_to_width(&src, w).into_owned();
         buf.set_string(
             content_area.x,
             y,

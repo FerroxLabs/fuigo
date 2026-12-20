@@ -40,6 +40,9 @@ pub(super) fn handle_permission_request(
         return false;
     }
 
+    // REM/R5: every queued approval is checked for a phone push, outside the terminal's once-per-queue guard below.
+    app.phone.push_due();
+
     if !app
         .notification_service
         .should_suppress_permission_notification()
@@ -134,6 +137,8 @@ pub(super) fn enqueue_permission(
         description.extend(existing_contents_lines(raw, &agent.session.cwd));
     }
 
+    let auto_review = auto_review(&perm.request);
+
     let perm_id = agent.next_perm_req_id;
     agent.next_perm_req_id += 1;
 
@@ -170,10 +175,18 @@ pub(super) fn enqueue_permission(
         args_expanded: false,
         desc_scroll: 0,
         subagent_label,
-        options_area_height: 0,
+        auto_review,
+        painted_rows: vec![],
+        pattern: String::new(),
         options_scroll_offset: 0,
     });
 
+    if agent.line_viewer.as_ref().is_some_and(|viewer| {
+        viewer.kind == crate::views::file_search::line_viewer::LineViewerKind::WorkflowPreview
+    }) {
+        agent.line_viewer = None;
+        agent.extensions_modal = None;
+    }
     agent.guard_new_permission_card();
     agent.last_active_at = Some(std::time::Instant::now());
 
@@ -370,6 +383,15 @@ fn hook_ask(req: &acp::RequestPermissionRequest) -> Option<fuigo_workspace::perm
         .as_ref()?
         .get(fuigo_workspace::permission::HOOK_ASK_META_KEY)?;
     serde_json::from_value(value.clone()).ok()
+}
+
+/// W-TUI-74: why auto mode put this call to the user: the reviewer's reason, or the trigger in words.
+fn auto_review(req: &acp::RequestPermissionRequest) -> Option<String> {
+    use fuigo_workspace::permission::types::{AUTO_REVIEW_META_KEY, AutoReview};
+    let value = req.meta.as_ref()?.get(AUTO_REVIEW_META_KEY)?;
+    let review: AutoReview = serde_json::from_value(value.clone()).ok()?;
+    let reason = review.reason.filter(|reason| !reason.trim().is_empty());
+    Some(reason.unwrap_or_else(|| review.trigger.replace('_', " ")))
 }
 
 fn protected_edit_description(req: &acp::RequestPermissionRequest) -> Option<String> {

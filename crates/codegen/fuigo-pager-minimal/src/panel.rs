@@ -24,7 +24,9 @@ use ratatui::text::Span;
 use fuigo_pager::app::agent_view::AgentView;
 use fuigo_pager::minimal_api;
 use fuigo_pager::theme::Theme;
-use fuigo_pager::views::extensions_modal::{ExtensionsTab, TabDataState};
+use fuigo_pager::views::extensions_modal::{
+    ExtensionsTab, TabDataState, action_key_display, action_key_footer_desc, extensions_action_keys,
+};
 use fuigo_pager::views::modal::ActiveModal;
 use fuigo_pager::views::picker::{self, PickerEntry, PickerField, PickerHitAreas, PickerRow};
 
@@ -48,9 +50,14 @@ pub(super) fn active(agent: &AgentView) -> Option<ListPanel> {
     if matches!(agent.active_modal, Some(ActiveModal::SessionPicker { .. })) {
         return Some(ListPanel::Resume);
     }
-    if minimal_api::extensions_modal(agent)
-        .is_some_and(|s| s.active_tab == ExtensionsTab::McpServers)
-    {
+    if minimal_api::extensions_modal(agent).is_some_and(|s| {
+        s.active_tab == ExtensionsTab::McpServers
+            && s.input.is_none()
+            && s.mcp_setup.is_none()
+            && s.modal_message.is_none()
+            && s.mcp_sign_in.is_none()
+            && !s.has_tab_wide_pending_overlay()
+    }) {
         return Some(ListPanel::Mcps);
     }
     None
@@ -69,6 +76,19 @@ pub(super) fn panel_height(agent: &AgentView, kind: ListPanel, width: u16, ceili
         .clamp(CHROME_ROWS + 1, ceiling.max(CHROME_ROWS + 1))
 }
 
+pub(super) fn clear_resume_rows(agent: &mut AgentView) {
+    if let Some(ActiveModal::SessionPicker {
+        state,
+        lanes,
+        loading,
+        ..
+    }) = &mut agent.active_modal
+    {
+        lanes.note_draw(*loading, false);
+        state.hit_areas = None;
+    }
+}
+
 /// Render the active list panel into `area` (the whole live region).
 /// Returns the text cursor for the panel's search bar when search is focused, else `None`.
 pub(super) fn render(
@@ -79,6 +99,9 @@ pub(super) fn render(
     theme: &Theme,
 ) -> Option<(u16, u16)> {
     if area.height < 2 || area.width < 8 {
+        if kind == ListPanel::Resume {
+            clear_resume_rows(agent);
+        }
         return None;
     }
     match kind {
@@ -133,9 +156,6 @@ fn render_dim_line(buf: &mut Buffer, row: Rect, theme: &Theme, text: &str) {
 /// `/resume` session picker: Enter picks a session.
 const RESUME_FOOTER: &str = "\u{2191}/\u{2193} navigate \u{00b7} enter confirm \u{00b7} esc cancel";
 
-/// `/mcps` list: Enter expands tools; reconnect is space (off then on); `r` re-lists status.
-const MCPS_FOOTER: &str = "\u{2191}/\u{2193} navigate \u{00b7} space enable/disable \u{00b7} r refresh \u{00b7} enter expand \u{00b7} esc cancel";
-
 fn render_footer(buf: &mut Buffer, row: Rect, theme: &Theme, text: &str) {
     render_dim_line(buf, row, theme, text);
 }
@@ -151,6 +171,8 @@ fn resume_body_rows(agent: &AgentView, width: u16) -> u16 {
     let Some(ActiveModal::SessionPicker {
         entries,
         state,
+        lanes,
+        entries_query,
         source_filter,
         ..
     }) = &agent.active_modal
@@ -159,10 +181,13 @@ fn resume_body_rows(agent: &AgentView, width: u16) -> u16 {
     };
     let entries_data = entries.as_deref().unwrap_or(&[]);
     let content_width = width.saturating_sub(2);
-    let filtered =
-        minimal_api::filter_session_entries(entries.as_deref(), state.query(), *source_filter);
+    let filtered = minimal_api::filter_session_entries(
+        entries.as_deref(),
+        minimal_api::effective_filter_query(state.query(), entries_query.as_deref()),
+        *source_filter,
+    );
     let built =
-        minimal_api::build_session_entry_data(entries_data, &filtered, state, content_width);
+        minimal_api::build_session_entry_data(entries_data, &filtered, state, content_width, lanes);
     let fields_vecs: Vec<Vec<PickerField>> = built
         .iter()
         .map(|b| {
@@ -200,7 +225,10 @@ fn render_resume(
     let Some(ActiveModal::SessionPicker {
         entries,
         state,
+        lanes,
+        entries_query,
         source_filter,
+        loading,
         ..
     }) = &mut agent.active_modal
     else {
@@ -210,10 +238,13 @@ fn render_resume(
 
     let entries_data = entries.as_deref().unwrap_or(&[]);
     let content_width = area.width.saturating_sub(2);
-    let filtered =
-        minimal_api::filter_session_entries(entries.as_deref(), state.query(), *source_filter);
+    let filtered = minimal_api::filter_session_entries(
+        entries.as_deref(),
+        minimal_api::effective_filter_query(state.query(), entries_query.as_deref()),
+        *source_filter,
+    );
     let built =
-        minimal_api::build_session_entry_data(entries_data, &filtered, state, content_width);
+        minimal_api::build_session_entry_data(entries_data, &filtered, state, content_width, lanes);
     let fields_vecs: Vec<Vec<PickerField>> = built
         .iter()
         .map(|b| {
@@ -280,6 +311,7 @@ fn render_resume(
         None,
         false,
     );
+    lanes.note_draw(*loading, !hit.item_rects.is_empty());
     state.hit_areas = Some(PickerHitAreas {
         close_button: Rect::default(),
         search_bar: search_row,
@@ -398,6 +430,9 @@ fn render_mcps(
                                 } else {
                                     format!("{} tools", srv.tool_count)
                                 };
+                                let source =
+                                    fuigo_tty_utils::scrub_unsafe_display(&srv.source, Some(' '));
+                                rl[i] = format!("{} · {source}", rl[i]);
                             }
                         }
                     } else {
@@ -447,7 +482,13 @@ fn render_mcps(
     }
     let n = labels.len();
 
-    render_dim_line(buf, subtitle_row, theme, &subtitle);
+    let picker = &minimal_api::extensions_modal(agent)?.picker_state;
+    let searching = picker.search_active || !picker.query().is_empty();
+    if searching {
+        minimal_api::render_picker_search_bar(buf, subtitle_row, theme, picker, true, None);
+    } else {
+        render_dim_line(buf, subtitle_row, theme, &subtitle);
+    }
     render_divider(buf, divider_row, theme);
 
     // Phase 2 (mutable): mirror the row mapping onto state for the input handler.
@@ -503,14 +544,31 @@ fn render_mcps(
     );
     s.picker_state.hit_areas = Some(PickerHitAreas {
         close_button: Rect::default(),
-        search_bar: Rect::default(),
+        search_bar: if searching {
+            subtitle_row
+        } else {
+            Rect::default()
+        },
         item_rects: hit.item_rects,
         entry_indices: hit.entry_indices,
         tab_rects: vec![],
         filter_rect: None,
     });
 
-    render_footer(buf, footer_row, theme, MCPS_FOOTER);
+    let mut hints = extensions_action_keys(ExtensionsTab::McpServers)
+        .into_iter()
+        .map(|(ch, verb)| {
+            format!(
+                "{} {}",
+                action_key_display(ch),
+                action_key_footer_desc(ch, verb, s)
+            )
+        })
+        .collect::<Vec<_>>();
+    hints.push("enter expand".into());
+    hints.push("esc cancel".into());
+    let footer = format!("↑↓ {}", hints.join(" "));
+    render_footer(buf, footer_row, theme, &footer);
     None
 }
 
@@ -569,6 +627,7 @@ mod tests {
             source: "local".to_string(),
             wire_source: McpWireSource::Local,
             plugin_name: None,
+            share_note: None,
             is_managed_gateway: false,
             status_reason: None,
             blocked_reason: None,
@@ -681,6 +740,7 @@ mod tests {
         assert!(text.contains("space enable/disable"), "footer:\n{text}");
         assert!(text.contains("r refresh"), "footer:\n{text}");
         assert!(text.contains("enter expand"), "footer:\n{text}");
+        assert!(text.contains("esc cancel"), "footer:\n{text}");
         assert!(
             !text.contains("enter confirm"),
             "MCP footer must not reuse resume confirm copy:\n{text}"
@@ -696,6 +756,77 @@ mod tests {
             "two selectable server rows map to catalog indices"
         );
         assert_eq!(s.entry_non_selectable.len(), 3);
+        assert!(text.lines().any(|line| line.contains("alpha")
+            && line.contains("local")
+            && line.contains("3 tools")));
+        for hint in ["a add", "i auth", "x remove"] {
+            assert!(text.contains(hint), "missing {hint} in {text}");
+        }
+        for (focused, query) in [(true, ""), (true, "alp"), (false, "alp")] {
+            let state = &mut minimal_api::extensions_modal_mut(&mut a)
+                .unwrap()
+                .picker_state;
+            state.search_active = focused;
+            state.set_query(query);
+            buf.reset();
+            render(&mut buf, area, &mut a, ListPanel::Mcps, &theme);
+            let text = buffer_text(&buf);
+            let search = text.lines().nth(1).unwrap();
+            assert!(
+                !search.contains("servers") && search.contains(query) && !search.trim().is_empty(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_server_panel_shows_idle_with_cached_tools() {
+        let _theme = fuigo_pager::theme::cache::pin_theme();
+        let mut a = with_mcps(vec![mcp_server(
+            "alpha",
+            McpServerDisplayStatus::Deferred,
+            3,
+        )]);
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        render(&mut buf, area, &mut a, ListPanel::Mcps, &Theme::current());
+        let text = buffer_text(&buf);
+        assert!(
+            text.lines().any(|line| line.contains("alpha")
+                && line.contains("idle (starts on first use)")
+                && line.contains("3 tools")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn mcps_add_uses_full_overlay_then_returns_to_panel() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let _theme = fuigo_pager::theme::cache::pin_theme();
+        let mut a = with_mcps(vec![mcp_server("alpha", McpServerDisplayStatus::Ready, 3)]);
+        let registry = fuigo_pager::actions::ActionRegistry::defaults();
+        let press = |agent: &mut AgentView, code| {
+            agent.handle_input(
+                &Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                &registry,
+            );
+        };
+        let area = Rect::new(0, 0, 100, 18);
+        let mut buf = Buffer::empty(area);
+        render(&mut buf, area, &mut a, ListPanel::Mcps, &Theme::current());
+        press(&mut a, KeyCode::Char('a'));
+        assert_eq!(active(&a), None);
+        fuigo_pager::views::extensions_modal::render_extensions_modal(
+            &mut buf,
+            area,
+            minimal_api::extensions_modal_mut(&mut a).unwrap(),
+            None,
+            true,
+            0,
+        );
+        assert!(buffer_text(&buf).contains("URL / Command"));
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(active(&a), Some(ListPanel::Mcps));
     }
 
     /// P169 (S15): minimal mode lists a policy-blocked server with a "blocked by policy" badge, never as a personal
@@ -773,6 +904,7 @@ mod tests {
                 held_digest: None,
                 session: Some(McpsServerSession {
                     enabled: true,
+                    deferred: false,
                     status: None,
                     tools: vec![],
                     auth_required: true,
@@ -781,6 +913,7 @@ mod tests {
                     unavailable_reason: Some(
                         "refusing to send OAuth credentials to https://idp.example/token\x1b]0;pwned\x07".to_string(),
                     ),
+                    share: None,
                 }),
             }],
             session_mcp_resolved: None,
@@ -824,6 +957,155 @@ mod tests {
             !text.contains("r refresh"),
             "resume footer must stay session-picker copy:\n{text}"
         );
+    }
+
+    #[test]
+    fn r367_resume_panel_requires_painted_rows_and_keeps_typeahead() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use fuigo_pager::app::{actions::Action, app_view::InputOutcome};
+        use fuigo_pager::views::session_picker::SourceFilter;
+
+        let _theme = fuigo_pager::theme::cache::pin_theme();
+        let theme = Theme::current();
+        let registry = fuigo_pager::actions::ActionRegistry::defaults();
+        let press = |agent: &mut AgentView, code| {
+            agent.handle_input(
+                &Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                &registry,
+            )
+        };
+        let draw = |agent: &mut AgentView, height| {
+            let area = Rect::new(0, 0, 80, height);
+            let mut buf = Buffer::empty(area);
+            render(&mut buf, area, agent, ListPanel::Resume, &theme);
+            buffer_text(&buf)
+        };
+        let mut native = session_entry("headless-session");
+        native.source = "local".into();
+        native.session_kind = Some("headless".into());
+        let mut external = session_entry("external-session");
+        external.source = "claude".into();
+        let mut agent = with_resume(vec![native, external]);
+        let Some(ActiveModal::SessionPicker { source_filter, .. }) = &mut agent.active_modal else {
+            panic!("expected session picker");
+        };
+        *source_filter = SourceFilter::Headless;
+
+        let short = draw(&mut agent, 5);
+        assert!(short.contains("1 external session hidden"), "{short}");
+        assert!(!short.contains("headless-session"), "{short}");
+        press(&mut agent, KeyCode::Char('d'));
+        assert!(!matches!(
+            press(&mut agent, KeyCode::Char('y')),
+            InputOutcome::Action(Action::DeleteSession { .. })
+        ));
+        assert!(!matches!(
+            press(&mut agent, KeyCode::Enter),
+            InputOutcome::Action(Action::PickSession(_))
+        ));
+        assert!(draw(&mut agent, 10).contains("headless-session"));
+        assert!(matches!(
+            press(&mut agent, KeyCode::Enter),
+            InputOutcome::Action(Action::PickSession(0))
+        ));
+        press(&mut agent, KeyCode::Char('d'));
+        assert!(matches!(
+            agent.active_modal,
+            Some(ActiveModal::SessionPicker {
+                pending_delete: Some(_),
+                ..
+            })
+        ));
+        draw(&mut agent, 5);
+        assert!(!matches!(
+            press(&mut agent, KeyCode::Char('y')),
+            InputOutcome::Action(Action::DeleteSession { .. })
+        ));
+
+        let mut empty = with_resume(vec![]);
+        let Some(ActiveModal::SessionPicker { loading, .. }) = &mut empty.active_modal else {
+            panic!("expected session picker");
+        };
+        *loading = true;
+        press(&mut empty, KeyCode::Char('/'));
+        press(&mut empty, KeyCode::Char('a'));
+        let Some(ActiveModal::SessionPicker { loading, state, .. }) = &mut empty.active_modal
+        else {
+            panic!("expected session picker");
+        };
+        assert_eq!(state.query(), "a");
+        *loading = false;
+        draw(&mut empty, 10);
+        press(&mut empty, KeyCode::Char('b'));
+        let Some(ActiveModal::SessionPicker { state, .. }) = &empty.active_modal else {
+            panic!("expected session picker");
+        };
+        assert_eq!(state.query(), "ab");
+    }
+
+    #[test]
+    fn r371_resume_panel_rejects_input_after_a_three_column_draw() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use fuigo_pager::app::{
+            PagerTerminal,
+            actions::Action,
+            agent::AgentId,
+            app_view::{ActiveView, InputOutcome},
+        };
+        use fuigo_pager::render::draw::{TermWriter, WriterSync};
+        use fuigo_pager::terminal::TerminalContext;
+
+        let _theme = fuigo_pager::theme::cache::pin_theme();
+        let mut app = minimal_api::test_welcome_app();
+        let id = AgentId(0);
+        app.agents
+            .insert(id, with_resume(vec![session_entry("session")]));
+        app.active_view = ActiveView::Agent(id);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let writer = TermWriter::new(tx, WriterSync::new()).unwrap();
+        let wide = Rect::new(0, 0, 80, 10);
+        let mut terminal = PagerTerminal::with_options(
+            ratatui::backend::CrosstermBackend::new(writer),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(wide),
+            },
+        )
+        .unwrap();
+        let ctx = TerminalContext::default();
+        let press = |app: &mut fuigo_pager::app::app_view::AppView, code| {
+            app.agents.get_mut(&id).unwrap().handle_input(
+                &Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                &app.registry,
+            )
+        };
+
+        crate::live::draw_live(&mut app, &mut terminal, &ctx);
+        press(&mut app, KeyCode::Char('d'));
+        assert!(matches!(
+            app.agents[&id].active_modal,
+            Some(ActiveModal::SessionPicker {
+                pending_delete: Some(_),
+                ..
+            })
+        ));
+
+        terminal.set_viewport_area(Rect::new(0, 0, 3, 10));
+        crate::live::draw_live(&mut app, &mut terminal, &ctx);
+        assert!(!matches!(
+            press(&mut app, KeyCode::Char('y')),
+            InputOutcome::Action(Action::DeleteSession { .. })
+        ));
+        assert!(!matches!(
+            press(&mut app, KeyCode::Enter),
+            InputOutcome::Action(Action::PickSession(_))
+        ));
+
+        terminal.set_viewport_area(wide);
+        crate::live::draw_live(&mut app, &mut terminal, &ctx);
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            InputOutcome::Action(Action::PickSession(0))
+        ));
     }
 
     #[test]

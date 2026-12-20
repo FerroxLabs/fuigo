@@ -3735,3 +3735,247 @@ fn p7r4_from_raw_is_a_no_op_for_a_history_without_markers() {
         json(&items)
     );
 }
+
+#[test]
+fn retained_result_names_omitted_images_even_when_its_text_fits() {
+    let output = ConversationItem::tool_result_with_images(
+        "pdf",
+        "Rendered three pages.",
+        vec![
+            ContentPart::Image {
+                url: "data:image/png;base64,AA==".into()
+            };
+            3
+        ],
+    );
+    let budget = fuigo_token_estimation::IMAGE_TOKEN_ESTIMATE + 30;
+    let fitted = fit_unseen_tail(vec![output], budget).expect("the text fits");
+    let ConversationItem::ToolResult(result) = &fitted[0] else {
+        panic!("expected tool result")
+    };
+    assert_eq!(result.images.len(), 1);
+    assert_eq!(
+        result.content.as_ref(),
+        "Rendered three pages.\n[2 tool result images left out]"
+    );
+    assert!(crate::estimate_request_tokens(&fitted, &[]) <= budget);
+}
+
+#[test]
+fn generic_truncation_keeps_main_marker_reserve() {
+    let text = "a".repeat(1_000);
+    let truncated = truncate_text_to_bytes(&text, 200).expect("over the limit");
+    assert_eq!(truncated.find('\n'), Some(136));
+}
+
+#[test]
+fn retained_carrier_names_its_left_out_image() {
+    let mut carrier = ConversationItem::system_reminder("[Image extracted from tool result above]");
+    carrier.add_image("data:image/png;base64,AA==");
+    let correction = ConversationItem::interjection("review only");
+    let fitted = fit_unseen_tail(vec![carrier, correction.clone()], 200).expect("the text fits");
+    assert!(
+        fitted[0]
+            .text_content()
+            .contains("[image left out to fit the compacted history]")
+    );
+    assert!(!matches!(&fitted[0], ConversationItem::User(u)
+        if u.content.iter().any(|p| matches!(p, ContentPart::Image { .. }))));
+    assert_eq!(fitted[1].text_content(), correction.text_content());
+    assert!(crate::estimate_request_tokens(&fitted, &[]) <= 200);
+    assert!(
+        fit_unseen_tail(vec![ConversationItem::interjection("z".repeat(1_000))], 200).is_none()
+    );
+    let output = ConversationItem::tool_result("pending", "y".repeat(1_000));
+    let shortest =
+        fit_unseen_tail(vec![output], 0).expect("tool output alone never stops the attempt");
+    assert!(
+        shortest[0]
+            .text_content()
+            .contains("bytes to fit the compaction window")
+    );
+}
+
+#[test]
+fn unseen_tail_keeps_messages_in_order_and_lossy_drops_tool_output() {
+    let call = ConversationItem::assistant_tool_calls(vec![fuigo_sampling_types::ToolCall {
+        id: "pending".into(),
+        name: "read_file".into(),
+        arguments: "{}".into(),
+    }]);
+    let result = ConversationItem::tool_result("pending", "output");
+    let mut carrier = ConversationItem::system_reminder("[Image extracted from tool result above]");
+    carrier.add_image("data:image/png;base64,AA==");
+    let correction = ConversationItem::interjection("review only");
+    let parent = ConversationItem::agent_message("parent note");
+    let conversation = vec![
+        ConversationItem::user("edit"),
+        ConversationItem::agent_message("older parent note"),
+        call.clone(),
+        result.clone(),
+        carrier.clone(),
+        correction.clone(),
+        parent,
+        ConversationItem::peer_influence_marker(true),
+    ];
+    let json = |v: &[ConversationItem]| serde_json::to_value(v).unwrap();
+    // The latest parent message follows the older correction: it no longer goes ahead of the summary on its own.
+    let parent = ConversationItem::agent_message("parent note");
+    assert_eq!(
+        json(&unseen_tail(&conversation, false, None)),
+        json(&[call, result, carrier, correction.clone(), parent.clone()])
+    );
+    assert_eq!(
+        json(&unseen_tail(&conversation, true, None)),
+        json(&[correction.clone(), parent])
+    );
+    let human = [conversation, vec![ConversationItem::user("next request")]].concat();
+    assert_eq!(unseen_tail(&human, true, Some("next request")).len(), 3);
+    assert_eq!(unseen_tail(&human, true, None).len(), 3);
+}
+
+fn tool_exchange() -> Vec<ConversationItem> {
+    vec![
+        ConversationItem::user("edit"),
+        ConversationItem::assistant_tool_calls(vec![fuigo_sampling_types::ToolCall {
+            id: "pending".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        }]),
+        ConversationItem::tool_result("pending", "output"),
+    ]
+}
+
+fn texts(items: &[ConversationItem]) -> Vec<String> {
+    items.iter().map(ConversationItem::text_content).collect()
+}
+
+/// An older message must never follow a newer one: the latest parent message stays behind the older one, and the head
+/// does not carry it again.
+#[test]
+fn unseen_agent_messages_keep_their_order() {
+    let mut conversation = tool_exchange();
+    conversation.push(ConversationItem::agent_message("do X"));
+    conversation.push(ConversationItem::agent_message("do Y instead"));
+    let split = split_unseen_tail(&conversation, false, None, None);
+    let kept = texts(&split.items);
+    let x = kept
+        .iter()
+        .position(|t| t.contains("do X"))
+        .expect("X kept");
+    let y = kept
+        .iter()
+        .position(|t| t.contains("do Y instead"))
+        .expect("Y kept");
+    assert!(x < y, "the newer instruction is last: {kept:?}");
+    assert!(
+        split.anchor_in_tail,
+        "the head must not carry it a second time"
+    );
+    // Alone it still goes to the head, as before.
+    let mut alone = tool_exchange();
+    alone.push(ConversationItem::agent_message("do Y instead"));
+    let split = split_unseen_tail(&alone, false, None, None);
+    assert!(!split.anchor_in_tail);
+    assert!(
+        texts(&split.items)
+            .iter()
+            .all(|t| !t.contains("do Y instead"))
+    );
+}
+
+/// An interjection that came before the new prompt stays ahead of it.
+#[test]
+fn unseen_interjection_stays_ahead_of_the_newer_prompt() {
+    let mut conversation = tool_exchange();
+    conversation.push(ConversationItem::interjection("review only"));
+    conversation.push(ConversationItem::user("next request"));
+    let split = split_unseen_tail(&conversation, false, Some("next request"), None);
+    let kept = texts(&split.items);
+    let correction = kept
+        .iter()
+        .position(|t| t.contains("review only"))
+        .expect("kept");
+    let prompt = kept
+        .iter()
+        .position(|t| t.contains("next request"))
+        .expect("kept");
+    assert!(correction < prompt, "{kept:?}");
+    assert!(split.query_in_tail);
+    let mut alone = tool_exchange();
+    alone.push(ConversationItem::user("next request"));
+    let split = split_unseen_tail(&alone, false, Some("next request"), None);
+    assert!(
+        !split.query_in_tail,
+        "a lone newest prompt stays in the head"
+    );
+}
+
+/// The tail leaves out only a copy of the reminder the compaction rebuilds in its head; a hook's note (no image) and an
+/// extracted image stay, each in place.
+#[test]
+fn unseen_tail_does_not_repeat_the_compaction_reminder() {
+    let mut carrier = ConversationItem::system_reminder("[Image extracted from tool result above]");
+    carrier.add_image("data:image/png;base64,AA==");
+    let rebuilt = "<system-reminder>\n<goal>finish the migration</goal>\n</system-reminder>";
+    let note =
+        "<system-reminder>\nContext from PreToolUse hook 'check':\nnoted\n</system-reminder>";
+    let mut conversation = tool_exchange();
+    conversation.push(ConversationItem::system_reminder(rebuilt));
+    conversation.push(ConversationItem::system_reminder(note));
+    conversation.push(ConversationItem::system_reminder(note));
+    conversation.push(carrier.clone());
+    let kept = split_unseen_tail(&conversation, false, None, Some(rebuilt)).items;
+    assert!(
+        kept.iter()
+            .all(|item| !item.text_content().contains("finish the migration")),
+        "the old goal reminder is not carried"
+    );
+    assert_eq!(
+        kept.iter()
+            .filter(|item| item.text_content() == note)
+            .count(),
+        2,
+        "each hook note stays"
+    );
+    assert!(
+        kept.iter()
+            .any(|item| serde_json::to_value(item).unwrap()
+                == serde_json::to_value(&carrier).unwrap())
+    );
+    // Without a rebuilt reminder every reminder stays.
+    assert_eq!(
+        unseen_tail(&conversation, false, None).len(),
+        kept.len() + 1
+    );
+}
+
+/// The minimum is what the fitter cannot shorten: message text, a marker per tool result and a notice per image. A
+/// budget one below it is refused, the minimum itself fits.
+#[test]
+fn unseen_tail_min_tokens_is_the_fitters_own_minimum() {
+    let mut conversation = tool_exchange();
+    let mut shot = ConversationItem::tool_result("other", "y".repeat(100_000));
+    if let ConversationItem::ToolResult(r) = &mut shot {
+        r.images = vec![
+            ContentPart::Image {
+                url: "data:image/png;base64,AA==".into(),
+            };
+            3
+        ];
+    }
+    conversation.push(shot);
+    conversation.push(ConversationItem::interjection("z".repeat(4_000)));
+    let tail = unseen_tail(&conversation, false, None);
+    let min = unseen_tail_min_tokens(&tail);
+    assert!(
+        min > 4_000 / fuigo_token_estimation::BYTES_PER_TOKEN,
+        "markers and image notices count too"
+    );
+    assert!(has_unseen_message(&tail));
+    assert!(
+        fit_unseen_tail(tail.clone(), min - 1).is_none(),
+        "the minimum is a true lower bound"
+    );
+    assert!(fit_unseen_tail(tail, min).is_some(), "and it is reached");
+}

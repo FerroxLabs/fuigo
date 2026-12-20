@@ -79,7 +79,25 @@ Detection has these limitations:
 - tmux's global environment reflects the first client attached to the server,
   not necessarily the current terminal.
 
+Inline images (generated images, and the first image an MCP tool returns, such
+as a browser screenshot, with `+N more` for the rest) show under their tool call
+in Kitty, Ghostty and WezTerm. There the MCP image is saved as a PNG in the
+session's `images/` folder like generated ones. Other terminals (Warp included)
+and IDE clients show the text result only and save no image file.
+
 ---
+
+## Program Status
+
+In Ghostty, WezTerm and iTerm2 3.6 or later, Fuigo reports what it is doing with
+the [Program Status Protocol](https://gist.github.com/mitchellh/7acae3abd8355c1c00287d67e96c913a)
+(OSC 7501), next to the tab progress indicator (OSC 9;4). A terminal that
+implements the protocol can show whether Fuigo is working, waiting on a
+permission prompt, or done. Other terminals ignore it. Inside tmux the report
+needs tmux 3.3 or later with `allow-passthrough on`.
+
+`progress_bar = false` under `[ui.notifications]` turns off both. See
+[Configuration](05-configuration.md).
 
 ## Common Problems and Fixes
 
@@ -167,6 +185,15 @@ For repeated SSH use, Doctor offers `fuigo doctor fix ssh-wrap`. It also shows
 the one-off command, the file that would change, and the cases where the alias
 should be bypassed. The ID `terminal.ssh-wrap` remains accepted and appears in
 JSON.
+
+Image paste works through `fuigo wrap` too, including from inside tmux on the
+remote host. tmux 3.3 and later drops the request unless it may pass through:
+add `set -g allow-passthrough on` to the remote `~/.tmux.conf`. The tmux server
+must also have been started inside the same `fuigo wrap` session: one that was
+already running keeps the environment of an earlier connection, so attaching to
+it leaves image paste without an answer. When one
+`fuigo wrap` runs over SSH inside another, the outer one, on the computer with
+the clipboard, answers.
 
 > **Warning**: `fuigo wrap` is experimental and may not work in every setup.
 

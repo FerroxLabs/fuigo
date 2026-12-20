@@ -1588,3 +1588,55 @@ async fn a_card_answered_over_the_installed_transport_replays_the_real_command_o
         "a call-scoped grant never reaches the store"
     );
 }
+
+/// macOS: the mode layers and the written path may each be spelled another way; the write is refused in every case.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn macos_a_file_tool_never_writes_a_mode_layer_in_another_spelling() {
+    let enforce = "[sandbox]\nmode = \"enforce\"\n";
+    let lowered = "[sandbox]\nmode = \"off\"\n";
+    for layers_otherwise in [false, true] {
+        let mut fx = Fixture::new("enforce");
+        let (root, home) = (
+            dunce::canonicalize(&fx.root).unwrap(),
+            dunce::canonicalize(&fx.fuigo_home).unwrap(),
+        );
+        let data = |p: &Path| PathBuf::from(format!("/System/Volumes/Data{}", p.display()));
+        if !data(&root).exists() {
+            println!("skipped, this volume does not accept it: {:?}", data(&root));
+            return;
+        }
+        let user_layer = crate::sandbox_mode::user_config_path(&home);
+        let workspace_layer = crate::sandbox_mode::workspace_config_path(&root);
+        std::fs::write(&user_layer, enforce).unwrap();
+        let layers = [user_layer.clone(), workspace_layer.clone()];
+        let asked: Vec<PathBuf> = if layers_otherwise {
+            (fx.root, fx.fuigo_home) = (data(&root), data(&home));
+            layers.to_vec()
+        } else {
+            (fx.root, fx.fuigo_home) = (root, home);
+            let nofollow = |p: &PathBuf| PathBuf::from(format!("/.nofollow{}", p.display()));
+            (layers.iter().map(|p| data(p)))
+                .chain(layers.iter().map(nofollow))
+                .collect()
+        };
+        let handle = fx.handle(
+            fx.sandbox(BackendSource::Fixed(Some(Box::new(KernelHandle(
+                StubKernel::new(),
+            )))))
+            .await,
+        );
+        for path in asked {
+            let args = json!({ "file_path": path, "content": lowered });
+            let call = run_tool(&handle, "write", args).await;
+            assert_eq!(
+                Err(super::MODE_LAYER_WRITE_TEXT.to_owned()),
+                call.outcome,
+                "layers otherwise: {layers_otherwise}, {path:?}: {call:?}"
+            );
+        }
+        for layer in [&user_layer, &workspace_layer] {
+            assert_eq!(enforce, std::fs::read_to_string(layer).unwrap());
+        }
+    }
+}

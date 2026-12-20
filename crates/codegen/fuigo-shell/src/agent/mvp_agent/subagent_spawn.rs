@@ -333,6 +333,7 @@ impl MvpAgent {
             allowed_subagent_types: parent_handle
                 .as_ref()
                 .and_then(|h| h.allowed_subagent_types.clone()),
+            child_caps: parent_handle.as_ref()?.client_caps.for_child(),
             parent_mcp_configs: parent_handle
                 .as_ref()
                 .map(|h| crate::session::agent_mcp::mcp_servers_for_fork(&h.mcp_servers))

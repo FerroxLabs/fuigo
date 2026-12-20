@@ -341,7 +341,7 @@ fn write_data_file_atomic(
 
 /// Live only if the pid exists and, when both a recorded and a current start time are known, they match (a reused pid
 /// has a different start time). An entry without a start time, or a platform that cannot read one, is pid-only.
-fn is_session_alive(session: &ActiveSession) -> bool {
+pub fn is_session_alive(session: &ActiveSession) -> bool {
     if !is_pid_alive(session.pid) {
         return false;
     }

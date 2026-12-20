@@ -78,13 +78,40 @@ fn cmp_str_ci(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+/// `on:Pre-Tool Use /Bash · 30s · check-command.js (settings.json)`; a prompt hook shows `prompt: "Block any Bash…" (haiku)`
+/// in place of the command (L-155, L-202).
 fn hook_row_label(hook: &fuigo_hooks_plugins_types::HookInfo) -> String {
     let matcher = hook
         .matcher
         .as_deref()
         .map(|m| format!(" /{m}"))
         .unwrap_or_default();
-    format!("on:{}{matcher}", hook.event)
+    let timeout = if hook.timeout_ms.is_multiple_of(1000) {
+        format!("{}s", hook.timeout_ms / 1000)
+    } else {
+        format!("{}ms", hook.timeout_ms)
+    };
+    let mut label = format!("on:{}{matcher} · {timeout}", hook.event);
+    let kind = hook.effective_handler_type();
+    if let Some(prompt) = &hook.prompt_preview {
+        let word = if kind == fuigo_hooks_plugins_types::HookHandlerType::Agent {
+            "agent"
+        } else {
+            "prompt"
+        };
+        label.push_str(&format!(" · {word}: \"{prompt}\""));
+        if let Some(model) = &hook.model {
+            label.push_str(&format!(" ({model})"));
+        }
+    } else if let Some(what) = hook.command.as_ref().or(hook.url.as_ref()) {
+        label.push_str(&format!(" · {what}"));
+    } else if kind == fuigo_hooks_plugins_types::HookHandlerType::McpTool {
+        label.push_str(" · mcp_tool");
+    }
+    if let Some(file) = &hook.source_file {
+        label.push_str(&format!(" ({file})"));
+    }
+    label
 }
 
 /// Description lines under a hook row that cannot run or is failing: its source, state and reason, then what to do about it.
@@ -167,7 +194,7 @@ fn hook_group_sort_key<'a>(source_dir: &'a str, meta: &HookSourceMeta) -> HookGr
 /// A marketplace catalog string as shown in a row: tag characters, soft hyphens, line separators and other invisible
 /// format characters are dropped and controls become spaces. Catalog text is third-party, so nothing in it may hide.
 fn marketplace_text(text: &str) -> String {
-    fuigo_tty_utils::scrub_unsafe_display(text, Some(' ')).into_owned()
+    fuigo_tty_utils::scrub_unsafe_display_keep_text(text).into_owned()
 }
 
 fn is_official_marketplace_source(
@@ -1739,6 +1766,7 @@ fn parse_mcp_add_fields(name: &str, url_or_cmd: &str) -> Option<ButtonAction> {
             transport_type: None,
             bearer_token_env_var: None,
             bearer_token_file: None,
+            headers_helper: None,
             headers: None,
             oauth_client_id: None,
             oauth_client_secret_env_var: None,
@@ -1764,6 +1792,8 @@ fn parse_mcp_add_fields(name: &str, url_or_cmd: &str) -> Option<ButtonAction> {
             tool_timeout_sec: None,
             tool_timeouts: None,
             expose_image_base64: None,
+            lazy: None,
+            share: None,
             untrusted_source: false,
             campaign_source: false,
         }),
@@ -1817,6 +1847,7 @@ pub struct ExtensionsModalState {
     /// `None` means normal button mode, `Some` means input mode.
     pub input: Option<ModalInput>,
     pub mcp_setup: Option<McpSetupFormState>,
+    pub mcp_sign_in: Option<crate::views::mcps_modal::McpSignIn>,
     /// Modal message state (error, confirmation prompt, etc.).
     pub modal_message: Option<ModalMessage>,
     /// Description of an in-flight action (blocks buttons while set).
@@ -1931,6 +1962,7 @@ impl ExtensionsModalState {
             button_areas: Vec::new(),
             input: None,
             mcp_setup: None,
+            mcp_sign_in: None,
             modal_message: None,
             pending_action: None,
             pending_entry_index: None,
@@ -1983,6 +2015,13 @@ impl ExtensionsModalState {
         }
     }
 
+    pub(crate) fn begin_mcp_sign_in(&mut self, server: &str) -> uuid::Uuid {
+        let auth = crate::views::mcps_modal::McpSignIn::new(server.to_owned());
+        let id = auth.request_id;
+        self.mcp_sign_in = Some(auth);
+        id
+    }
+
     /// Advance the result-notice countdown by one animation tick.
     /// Returns `true` if it just expired (a redraw is needed to erase it).
     pub fn tick_result_notice(&mut self) -> bool {
@@ -2023,9 +2062,21 @@ impl ExtensionsModalState {
     /// The user's search query (`picker_state.query()`) is intentionally preserved across tabs, matching the rest of the modal.
     pub fn switch_tab(&mut self, tab: ExtensionsTab) {
         self.active_tab = tab;
+        self.entry_data_indices.clear();
+        self.marketplace_row_plugins.clear();
+        self.entry_labels_cache.clear();
+        self.entry_group_keys.clear();
+        self.entry_non_selectable.clear();
+        self.entry_non_selectable_clickable.clear();
+        self.hooks_visible_map.clear();
+        self.skills_visible_map.clear();
+        self.picker_state.hit_areas = None;
+        self.button_areas.clear();
+        self.window.shortcut_hits.clear();
         // Clear modal flow state from the previous tab.
         self.input = None;
         self.mcp_setup = None;
+        self.mcp_sign_in = None;
         self.modal_message = None;
         self.pending_action = None;
         self.pending_entry_index = None;
@@ -2960,8 +3011,7 @@ pub fn render_extensions_modal(
                     entry_is_header.push(false);
                     entry_dimmed.push(row.dimmed);
                     entry_indent.push(0);
-                    // Browse-only rows: no data indices, no group keys.
-                    entry_data_indices.push(None);
+                    entry_data_indices.push(row.path_index);
                     entry_group_keys.push(None);
                     entry_badge_text.push(String::new());
                     entry_badge_color.push(None);
@@ -3450,7 +3500,18 @@ pub fn render_extensions_modal(
                                     )]);
                                 }
                             }
-                            entry_summary_lines.push(reason_line.into_iter().collect());
+                            // F2-SHARE: an opted-in server says whether it is shared, on the collapsed row too.
+                            if let Some(note) = &server.share_note
+                                && let Some(lines) = entry_desc_lines.last_mut()
+                            {
+                                lines.push(note.clone());
+                            }
+                            entry_summary_lines.push(
+                                reason_line
+                                    .or_else(|| server.share_note.clone())
+                                    .into_iter()
+                                    .collect(),
+                            );
                             entry_fields.push(vec![]);
                             let tools_group_key = format!("mcp-tools:{si}");
                             entry_is_header.push(false);
@@ -3632,7 +3693,19 @@ pub fn render_extensions_modal(
         ModalMessage::Confirmation { .. } => ModalMsgKind::Confirm,
     });
     let mut shortcuts: Vec<Shortcut<'_>> = Vec::new();
-    if modal_msg_kind.is_some() {
+    if state
+        .mcp_sign_in
+        .as_ref()
+        .is_some_and(|auth| auth.url.is_some())
+    {
+        for label in ["c copy sign-in URL", "Esc close"] {
+            shortcuts.push(Shortcut {
+                label,
+                clickable: false,
+                id: 0,
+            });
+        }
+    } else if modal_msg_kind.is_some() {
         // Modal message overlay (error/confirmation) is rendered with its own dismissal hint in the footer below
         // Leave the standard shortcuts list empty
     } else if state.picker_state.search_active && state.input.is_none() && state.mcp_setup.is_none()
@@ -3960,6 +4033,18 @@ pub fn render_extensions_modal(
             let msg_x = msg_area.x + msg_area.width.saturating_sub(display.width() as u16) / 2;
             buf.set_string(msg_x, msg_y, &display, text_style);
         }
+    }
+
+    if let Some(auth) = &state.mcp_sign_in
+        && let Some(url) = &auth.url
+    {
+        use ratatui::widgets::{Clear, Paragraph, Widget, Wrap};
+        Clear.render(content_area, buf);
+        let server = fuigo_tty_utils::scrub_unsafe_display_keep_text(&auth.server);
+        Paragraph::new(format!("Sign in to {server}\n{url}"))
+            .style(Style::default().fg(theme.text_primary).bg(theme.bg_base))
+            .wrap(Wrap { trim: false })
+            .render(content_area, buf);
     }
 
     // Render modal message overlay.
@@ -4547,6 +4632,7 @@ mod tests {
             source: "plugin: acme".into(),
             wire_source: McpWireSource::Local,
             plugin_name: Some("acme".into()),
+            share_note: None,
             is_managed_gateway: false,
             held_digest: None,
         };
@@ -4643,6 +4729,7 @@ mod tests {
             source: "managed".into(),
             wire_source: McpWireSource::Managed,
             plugin_name: None,
+            share_note: None,
             is_managed_gateway: false,
             held_digest: None,
         }]);
@@ -4697,6 +4784,7 @@ mod tests {
             source: "local".into(),
             wire_source: wire,
             plugin_name: None,
+            share_note: None,
             is_managed_gateway: false,
             held_digest: None,
         }
@@ -4792,6 +4880,7 @@ mod tests {
                 source: "plugin: alpha".into(),
                 wire_source: McpWireSource::Local,
                 plugin_name: Some("alpha".into()),
+                share_note: None,
                 is_managed_gateway: false,
                 held_digest: None,
             },
@@ -4811,6 +4900,7 @@ mod tests {
                 source: "plugin: beta".into(),
                 wire_source: McpWireSource::Local,
                 plugin_name: Some("beta".into()),
+                share_note: None,
                 is_managed_gateway: false,
                 held_digest: None,
             },
@@ -4865,6 +4955,7 @@ mod tests {
                 .unwrap_or_else(|| "local".into()),
             wire_source: McpWireSource::Local,
             plugin_name: plugin.map(str::to_string),
+            share_note: None,
             is_managed_gateway: false,
             held_digest: None,
         };
@@ -4999,7 +5090,7 @@ mod tests {
             paths: None,
             enabled: true,
             body: None,
-            content_root: None,
+            ..Default::default()
         }
     }
 
@@ -5191,6 +5282,110 @@ mod tests {
             selected = selected.min(match_count - 1);
         }
         assert_eq!(selected, 0);
+    }
+
+    #[test]
+    fn workflows_enter_opens_sorted_file_for_search_and_expands_pathless_row() {
+        use crossterm::event::{Event, KeyModifiers};
+        use fuigo_workspace::folder_trust;
+
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().join(".fuigo/workflows");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("alpha.rhai");
+        std::fs::write(&file, "// searchable source\n").unwrap();
+        if !folder_trust::dir_trust(project.path()).is_trusted() {
+            let trust = folder_trust::grant_folder_trust_key_for_process(
+                &fuigo_workspace::trust::workspace_key(project.path()),
+            );
+            assert!(
+                trust.dismisses_gate(),
+                "test project could not be trusted: {trust:?}"
+            );
+        }
+        let mut agent =
+            crate::app::agent_view::test_agent_view(Some("s1"), project.path().to_path_buf());
+        let mut state = ExtensionsModalState::new(ExtensionsTab::Workflows);
+        let row = |name: &str, path| WorkflowInfo {
+            name: name.into(),
+            description: "details".into(),
+            when_to_use: None,
+            source: "project".into(),
+            path,
+        };
+        state.workflows_data = TabDataState::Loaded(vec![
+            row("zulu", None),
+            row("alpha", Some(file.display().to_string())),
+        ]);
+        let area = Rect::new(0, 0, 100, 40);
+        render_extensions_modal(&mut Buffer::empty(area), area, &mut state, None, false, 0);
+        agent.extensions_modal = Some(state);
+        let registry = crate::actions::ActionRegistry::defaults();
+        let press = |agent: &mut crate::app::agent_view::AgentView, code| {
+            agent.handle_input(
+                &Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                &registry,
+            );
+        };
+        press(&mut agent, KeyCode::Enter);
+        assert_eq!(agent.line_viewer.as_ref().unwrap().path, file);
+        let mut preview = Buffer::empty(area);
+        assert!(crate::minimal_api::draw_workflow_preview(
+            &mut preview,
+            area,
+            &mut agent,
+            &Theme::current()
+        ));
+        assert_eq!(buffer_count(&preview, "searchable source"), 1);
+        press(&mut agent, KeyCode::Char('/'));
+        assert!(
+            agent
+                .line_viewer
+                .as_ref()
+                .unwrap()
+                .list_state
+                .input_mode()
+                .is_some()
+        );
+        press(&mut agent, KeyCode::Esc);
+        press(&mut agent, KeyCode::Esc);
+        assert!(agent.line_viewer.is_none());
+        press(&mut agent, KeyCode::Down);
+        press(&mut agent, KeyCode::Enter);
+        assert!(
+            agent
+                .extensions_modal
+                .as_ref()
+                .unwrap()
+                .picker_state
+                .expanded
+                .contains(&1)
+        );
+    }
+
+    /// F2-SHARE slice 4: an opted-in server's share text renders on its row; a server without one renders as before.
+    #[test]
+    fn mcp_row_shows_the_share_text_only_for_an_opted_in_server() {
+        use crate::views::mcps_modal::McpWireSource;
+        let mut shared =
+            make_mcp_server_for_rows("shared-fx", McpWireSource::Local, vec![("echo", true)]);
+        shared.share_note = Some("Shared on this host".into());
+        let plain =
+            make_mcp_server_for_rows("plain-fx", McpWireSource::Local, vec![("echo", true)]);
+        let mut state = ExtensionsModalState::new(ExtensionsTab::McpServers);
+        state.mcps_data = TabDataState::Loaded(vec![shared, plain]);
+        let area = Rect::new(0, 0, 120, 40);
+        let mut buf = Buffer::empty(area);
+        render_extensions_modal(&mut buf, area, &mut state, None, false, 0);
+        let shown = buffer_count(&buf, "Shared on this host");
+        assert!(shown >= 1, "the share text renders");
+        assert_eq!(
+            buffer_count(&buf, "Shared"),
+            shown,
+            "only on the opted-in row"
+        );
+        assert_eq!(buffer_count(&buf, "shared-fx"), 1);
+        assert_eq!(buffer_count(&buf, "plain-fx"), 1);
     }
 
     #[test]
@@ -6379,7 +6574,45 @@ mod tests {
             pinned: false,
             removable: false,
             health: Default::default(),
+            source_file: None,
+            prompt_preview: None,
+            model: None,
+            handler_kind: None,
         }
+    }
+
+    /// F4/H1 (B8, L-155, L-202): a hook row names its timeout, its command and the file it came from.
+    #[test]
+    fn hook_row_shows_timeout_command_and_file_name() {
+        let mut hook = make_hook("global/settings:pre_tool_use[0].hooks[0]", "/g", false);
+        hook.matcher = Some("Bash".into());
+        hook.timeout_ms = 30_000;
+        hook.command = Some("check-command.js".into());
+        hook.source_file = Some("settings.json".into());
+        let label = hook_row_label(&hook);
+        assert!(label.contains("/Bash"), "{label}");
+        assert!(
+            label.contains(" · 30s · check-command.js (settings.json)"),
+            "{label}"
+        );
+
+        hook.prompt_preview = Some("Block any Bash…".into());
+        hook.model = Some("haiku".into());
+        hook.timeout_ms = 1500;
+        let label = hook_row_label(&hook);
+        assert!(
+            label.ends_with(" · 1500ms · prompt: \"Block any Bash…\" (haiku) (settings.json)"),
+            "{label}"
+        );
+        assert!(!label.contains("check-command.js"), "{label}");
+
+        // R-17 (d): the row reads the real handler type, not the legacy field.
+        hook.handler_kind = Some(fuigo_hooks_plugins_types::HookHandlerType::Agent);
+        assert!(hook_row_label(&hook).contains(" · agent: \"Block any Bash…\""));
+        hook.prompt_preview = None;
+        hook.command = None;
+        hook.handler_kind = Some(fuigo_hooks_plugins_types::HookHandlerType::McpTool);
+        assert!(hook_row_label(&hook).contains(" · 1500ms · mcp_tool"));
     }
 
     /// 1.0.32 HOOKS-COMPAT: `/hooks` shows why a hook is skipped or failing and what to do, and badges it.
@@ -8046,9 +8279,14 @@ mod tests {
             .iter()
             .map(|&i| hook_row_label(&hooks[i]))
             .collect();
+        // F4/H1 (B8): rows also name the timeout and the command.
         assert_eq!(
             labels,
-            ["on:Notification", "on:Pre-Tool Use /Bash", "on:Stop"]
+            [
+                "on:Notification · 10s · /bin/true",
+                "on:Pre-Tool Use /Bash · 10s · /bin/true",
+                "on:Stop · 10s · /bin/true"
+            ]
         );
     }
 }

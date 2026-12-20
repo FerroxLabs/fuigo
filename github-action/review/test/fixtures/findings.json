@@ -1,0 +1,75 @@
+{
+  "findings": [
+    {
+      "grade": "nit",
+      "confidence": "likely",
+      "path": "src/a.rs",
+      "line": 23,
+      "title": "range",
+      "body": "Two lines.",
+      "start_line": 22
+    },
+    {
+      "grade": "important",
+      "confidence": "verified",
+      "path": "src/a.rs",
+      "line": 3,
+      "title": "off by one",
+      "body": "Ping @octocat\n/merge",
+      "suggestion": "let s = \"```\";"
+    },
+    {
+      "grade": "pre-existing",
+      "confidence": "verified",
+      "path": "src/with space.rs",
+      "line": 1,
+      "title": "range over two hunks?",
+      "body": "Start is not in the diff.",
+      "start_line": 9,
+      "suggestion": "x"
+    },
+    {
+      "grade": "nit",
+      "confidence": "verified",
+      "path": "src/a.rs",
+      "line": 12,
+      "title": "outside the hunk",
+      "body": "b"
+    },
+    {
+      "grade": "nit",
+      "confidence": "verified",
+      "path": "../../etc/passwd",
+      "line": 1,
+      "title": "escapes the repo",
+      "body": "b"
+    },
+    {
+      "grade": "nit",
+      "confidence": "verified",
+      "path": "/etc/passwd",
+      "line": 1,
+      "title": "absolute path",
+      "body": "b"
+    },
+    {
+      "grade": "nit",
+      "confidence": "verified",
+      "path": "src/fake.rs",
+      "line": 23,
+      "title": "line from a fake header",
+      "body": "b"
+    },
+    {
+      "grade": "blocker",
+      "confidence": "verified",
+      "path": "src/a.rs",
+      "line": 3,
+      "title": "unknown grade",
+      "body": "b"
+    },
+    "not an object"
+  ],
+  "summary": "Summary.\n/merge @octocat",
+  "not_checked": "callers"
+}

@@ -249,18 +249,76 @@ fn materialized_socket_path_is_stable_after_mode_zero_mask() {
 
 #[test]
 #[cfg(unix)]
-fn materialized_socket_paths_reject_endpoint_symlinks() {
+fn symlinked_endpoint_masks_link_and_target() {
     let root = temp_runtime_root("endpoint-symlink");
     let target = root.join("target.sock");
     let endpoint = root.join("docker.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&target).unwrap();
     std::os::unix::fs::symlink(&target, &endpoint).unwrap();
 
-    let error = materialize_runtime_socket_deny_paths_from([endpoint])
-        .expect_err("an endpoint symlink must not redirect the automatic mask");
+    let paths = materialize_runtime_socket_deny_paths_from([endpoint.clone()])
+        .expect("a symlinked endpoint is masked, not refused");
+    let target = dunce::canonicalize(&target).unwrap();
+    // R-82: bwrap cannot mount over a link path, so Linux masks only the target; macOS masks both.
+    #[cfg(target_os = "linux")]
+    assert_eq!(paths, vec![target]);
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(
+        paths,
+        vec![
+            dunce::canonicalize(&root).unwrap().join("docker.sock"),
+            target
+        ]
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+#[cfg(unix)]
+fn dangling_endpoint_symlink_is_skipped() {
+    let root = temp_runtime_root("endpoint-dangling");
+    let endpoint = root.join("docker.sock");
+    std::os::unix::fs::symlink(root.join("gone.sock"), &endpoint).unwrap();
+
+    let paths = materialize_runtime_socket_deny_paths_from([endpoint]).unwrap();
+    assert!(paths.is_empty(), "{paths:?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+#[cfg(unix)]
+fn handoff_accepts_canonical_target_of_policy_link() {
+    let root = temp_runtime_root("handoff-link");
+    let target = root.join("target.sock");
+    let endpoint = root.join("docker.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &endpoint).unwrap();
+    let canonical = dunce::canonicalize(&target).unwrap();
+
+    let encoded = serde_json::to_string(&vec![canonical.clone()]).unwrap();
+    let paths =
+        decode_bwrap_runtime_socket_denies_with_policy(&encoded, vec![endpoint.clone()]).unwrap();
+    assert_eq!(paths, vec![canonical]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+#[cfg(unix)]
+fn handoff_rejects_unrelated_path() {
+    let root = temp_runtime_root("handoff-unrelated");
+    let target = root.join("target.sock");
+    let endpoint = root.join("docker.sock");
+    let other = root.join("other.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&target).unwrap();
+    let _other = std::os::unix::net::UnixListener::bind(&other).unwrap();
+    std::os::unix::fs::symlink(&target, &endpoint).unwrap();
+
+    let encoded = serde_json::to_string(&vec![dunce::canonicalize(&other).unwrap()]).unwrap();
+    let error = decode_bwrap_runtime_socket_denies_with_policy(&encoded, vec![endpoint])
+        .expect_err("a path no policy entry resolves to is refused");
     assert!(
-        error.to_string().contains("endpoint is a symlink"),
-        "unexpected error: {error}"
+        error.to_string().contains("not in the automatic policy"),
+        "{error}"
     );
     let _ = std::fs::remove_dir_all(root);
 }

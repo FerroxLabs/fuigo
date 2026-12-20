@@ -1,6 +1,67 @@
 use super::*;
 use image::DynamicImage;
 use image::codecs::jpeg::JpegEncoder;
+/// Full pixel decodes the normalizer ran, keyed by a hash of the image bytes (W-TUI-92).
+/// Keyed by content, because tests run in parallel and decode on blocking-pool threads.
+static FULL_DECODES: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+fn bytes_key(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+pub(super) fn note_full_decode(bytes: &[u8]) {
+    FULL_DECODES.lock().unwrap().push(bytes_key(bytes));
+}
+
+/// W-TUI-92: a 4-image message runs exactly one full decode per image (the unchanged images' integrity check, the
+/// resize decode, or a non-native image's transcode), never a second one. The sequential order (the memory cap) is unchanged.
+#[tokio::test]
+async fn w_tui_92_one_full_decode_per_image() {
+    use fuigo_tools::util::image_validate as iv;
+    let sizes = [(101, 81), (3001, 2001), (1701, 1701)];
+    let mut originals: Vec<Vec<u8>> = sizes.iter().map(|&(w, h)| make_test_png(w, h)).collect();
+    let gif = make_gif_content(103, 83);
+    originals.push(
+        base64::engine::general_purpose::STANDARD
+            .decode(&gif.data)
+            .unwrap(),
+    );
+    // The transcoded image's later stages see the PNG the transcode makes; both byte forms count for that image
+    let gif_png = iv::transcode_to_endpoint_png(&originals[3])
+        .unwrap()
+        .unwrap();
+    let mut images: Vec<ImageContent> = originals[..3]
+        .iter()
+        .map(|png| {
+            ImageContent::new(
+                base64::engine::general_purpose::STANDARD.encode(png),
+                "image/png",
+            )
+        })
+        .collect();
+    images.push(gif);
+    let result = normalize_images_in(images, false, &fresh_cache()).await;
+    assert_eq!(result.images.len(), 4, "dropped: {:?}", result.dropped);
+    assert_eq!(
+        result.compressed.len(),
+        2,
+        "the two large images are resized"
+    );
+    let decodes = FULL_DECODES.lock().unwrap().clone();
+    let count = |bytes: &[u8]| decodes.iter().filter(|k| **k == bytes_key(bytes)).count();
+    for (i, bytes) in originals.iter().enumerate().take(3) {
+        assert_eq!(count(bytes), 1, "image {i}: full decodes");
+    }
+    assert_eq!(
+        count(&originals[3]) + count(&gif_png),
+        1,
+        "gif: full decodes"
+    );
+}
+
 fn fresh_cache() -> NormalizeCache {
     let cache = NormalizeCache::with_capacity(64 * 1024 * 1024);
     cache.set_enabled(true);
@@ -931,7 +992,7 @@ fn unsatisfiable_params() -> &'static ReEncodeParams {
 #[tokio::test]
 async fn re_encoding_oversized_routing() {
     let raw = jpeg_larger_than_limit();
-    let entry = compute_normalized_blocking(raw.clone(), unsatisfiable_params(), 5)
+    let entry = compute_normalized_blocking(raw.clone(), unsatisfiable_params(), 5, false)
         .expect("blocking compute ok");
     match &entry {
         NormalizedEntry::ReEncodingOversized { bytes, mime } => {
@@ -961,7 +1022,7 @@ async fn re_encoding_oversized_round_trips_through_cache() {
         .get_or_try_insert_with(
             raw.clone(),
             HarnessVariant::Default,
-            move |bytes| async move { compute_normalized_blocking(bytes, params, 1) },
+            move |bytes| async move { compute_normalized_blocking(bytes, params, 1, false) },
         )
         .await
         .expect("seed cache");
@@ -1003,7 +1064,7 @@ async fn normalize_images_in_collects_re_encode_fallback_note() {
         .get_or_try_insert_with(
             raw.clone(),
             HarnessVariant::Default,
-            move |bytes| async move { compute_normalized_blocking(bytes, params, 1) },
+            move |bytes| async move { compute_normalized_blocking(bytes, params, 1, false) },
         )
         .await
         .expect("seed cache");

@@ -277,6 +277,9 @@ mod sync_rewind_anchor_to_picker_tests {
             num_file_snapshots: 0,
             has_file_changes: false,
             prompt_preview: Some(preview.into()),
+            shell_files: 0,
+            shell_unknown: false,
+            shell_note: None,
         };
         let points = vec![pt(2, "charlie"), pt(1, "bravo"), pt(0, "alpha")];
         agent.rewind_state = Some(RewindState {

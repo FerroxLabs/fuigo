@@ -20,6 +20,30 @@ pub struct RewindPointInfo {
     pub prompt_preview: Option<String>,
     #[serde(default, alias = "hasFileChanges")]
     pub has_file_changes: bool,
+    /// Files shell commands changed in this turn that a rewind restores (F3 §3.6).
+    #[serde(default, alias = "shellFiles")]
+    pub shell_files: usize,
+    /// A command ran in this turn and its changes were not saved: they stay as they are (P-29).
+    #[serde(default, alias = "shellUnknown")]
+    pub shell_unknown: bool,
+    /// Why, when `shell_unknown`.
+    #[serde(default, alias = "shellNote")]
+    pub shell_note: Option<String>,
+}
+
+/// A file a rewind leaves as it is, and why.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct NotRestoredFile {
+    pub path: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// HEAD before and after the undone turns' commands.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct HeadMoved {
+    pub from: String,
+    pub to: String,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -48,6 +72,15 @@ pub struct RewindResponse {
     /// Estimated context size after a conversation rewind, for the footer.
     #[serde(default, alias = "contextTokens")]
     pub context_tokens: Option<u64>,
+    /// Files shell commands changed that the rewind leaves as they are, with why.
+    #[serde(default, alias = "notRestored")]
+    pub not_restored: Vec<NotRestoredFile>,
+    /// A command in the undone turns moved HEAD (files were restored; HEAD and the index were not).
+    #[serde(default, alias = "headMoved")]
+    pub head_moved: Option<HeadMoved>,
+    /// Files restored with no identity check (an older record, a client's file system, Windows).
+    #[serde(default)]
+    pub unchecked: Vec<String>,
 }
 
 /// What a rewind restores. Mirrors the engine's `RewindMode` (`fuigo-shell` `acp_types`).
@@ -127,6 +160,8 @@ pub enum RewindPhase {
         target_prompt_index: usize,
         active_idx: usize,
         prompt_preview: Option<String>,
+        /// Commands in the undone turns changed files Fuigo did not save (F3 §3.6): the line that says so.
+        shell_note: Option<String>,
     },
     Executing {
         target_prompt_index: usize,
@@ -188,11 +223,31 @@ pub enum RewindInput {
     Consumed,
 }
 
-/// Where the confirm dialog says exactly which files "files" covers (file-tool edits are checkpointed; shell commands are not).
-pub(crate) const REWIND_SCOPE_NOTE: [&str; 2] = [
-    "Files: restores what Fuigo's file tools wrote after that turn; asks first if you changed them since.",
-    "Changes made by shell commands or by you outside Fuigo are not tracked.",
+/// Where the confirm dialog says exactly which files "files" covers (file tools and, in a git folder, shell commands).
+pub(crate) const REWIND_SCOPE_NOTE: [&str; 3] = [
+    "Files: undoes Fuigo's tool and command changes; asks first if you edited them since.",
+    "Ignored files, files outside this folder and edits made outside Fuigo are not tracked.",
+    "If a command moved an unsaved file onto a saved name, the moved file is not restored.",
 ];
+
+/// The confirm line when commands in the undone turns changed files Fuigo did not save; `None` when every such turn
+/// was saved.
+pub fn shell_unknown_note(points: &[RewindPointInfo], target: usize) -> Option<String> {
+    let reasons: Vec<&str> = points
+        .iter()
+        .filter(|p| p.prompt_index >= target && p.shell_unknown)
+        .map(|p| p.shell_note.as_deref().unwrap_or("not saved"))
+        .collect();
+    let first = reasons.first()?;
+    let reason = if reasons.iter().all(|r| r == first) {
+        (*first).to_string()
+    } else {
+        "several reasons".to_string()
+    };
+    Some(format!(
+        "Commands in these turns changed files Fuigo did not save ({reason}). Those files stay as they are."
+    ))
+}
 const CANCEL_OFFER_OPTIONS: usize = 2;
 /// Yes (conversation and files) / Yes, conversation only / Yes, files only / Yes, and don't ask again / No.
 const CONFIRM_OPTIONS: usize = 5;
@@ -451,7 +506,7 @@ pub fn rewind_overlay_height(phase: &RewindPhase, screen_h: u16) -> u16 {
         }
         RewindPhase::CancelOffer { .. } => 5,
         RewindPhase::Executing { .. } | RewindPhase::Previewing { .. } => 2,
-        RewindPhase::Confirm { .. } => 8,
+        RewindPhase::Confirm { shell_note, .. } => 9 + u16::from(shell_note.is_some()),
         RewindPhase::Conflicts {
             conflicts, scope, ..
         } => {
@@ -524,10 +579,23 @@ pub fn render_rewind_overlay(buf: &mut Buffer, area: Rect, phase: &RewindPhase, 
                         Modifier::empty()
                     });
 
-                Line::from(vec![
+                let mut spans = vec![
                     Span::styled("\u{00B7} ", dot_style),
                     Span::styled(preview, text_style),
-                ])
+                ];
+                if let Some(shell) = shell_row_label(point) {
+                    spans.push(Span::styled(
+                        format!("  {shell}"),
+                        Style::default().fg(theme.gray).bg(ctx.row_bg).add_modifier(
+                            if point.shell_unknown {
+                                Modifier::DIM
+                            } else {
+                                Modifier::empty()
+                            },
+                        ),
+                    ));
+                }
+                Line::from(spans)
             });
             return;
         }
@@ -593,6 +661,7 @@ pub fn render_rewind_overlay(buf: &mut Buffer, area: Rect, phase: &RewindPhase, 
         RewindPhase::Confirm {
             active_idx,
             prompt_preview,
+            shell_note,
             ..
         } => {
             let mut y = area.y + 1;
@@ -641,7 +710,11 @@ pub fn render_rewind_overlay(buf: &mut Buffer, area: Rect, phase: &RewindPhase, 
                 );
                 y += 1;
             }
-            for note in REWIND_SCOPE_NOTE {
+            for note in REWIND_SCOPE_NOTE
+                .iter()
+                .copied()
+                .chain(shell_note.as_deref())
+            {
                 buf.set_line_safe(
                     content_x,
                     y,
@@ -671,7 +744,9 @@ pub fn render_rewind_overlay(buf: &mut Buffer, area: Rect, phase: &RewindPhase, 
             let (shown, more) = conflict_list_rows(conflicts);
             for c in conflicts.iter().take(shown) {
                 let text = format!("{} ({})", c.path, c.conflict_type.replace('_', " "));
-                let text: String = text.chars().take(content_w as usize).collect();
+                let text: String =
+                    fuigo_pager_render::util::truncate_to_width(&text, content_w as usize)
+                        .into_owned();
                 buf.set_line_safe(
                     content_x,
                     y,
@@ -721,7 +796,9 @@ pub fn render_rewind_overlay(buf: &mut Buffer, area: Rect, phase: &RewindPhase, 
                 content_w,
             );
             y += 1;
-            let truncated: String = message.chars().take(content_w as usize).collect();
+            let truncated: String =
+                fuigo_pager_render::util::truncate_to_width(message, content_w as usize)
+                    .into_owned();
             buf.set_line_safe(
                 content_x,
                 y,
@@ -742,6 +819,22 @@ pub fn render_rewind_overlay(buf: &mut Buffer, area: Rect, phase: &RewindPhase, 
     // Mirrors the unfocused prompt widget pattern (see `prompt_widget.rs`)
     if !focused {
         crate::render::color::blend_area(buf, area, Some((bg, 0.66)), None);
+    }
+}
+
+/// The picker row's shell part: `+N shell changes`, or `Shell changes unknown` when a command ran unsaved.
+pub fn shell_row_label(point: &RewindPointInfo) -> Option<String> {
+    if point.shell_unknown {
+        Some("Shell changes unknown".to_string())
+    } else if point.shell_files > 0 {
+        let word = if point.shell_files == 1 {
+            "change"
+        } else {
+            "changes"
+        };
+        Some(format!("+{} shell {word}", point.shell_files))
+    } else {
+        None
     }
 }
 
@@ -834,6 +927,9 @@ mod tests {
             num_file_snapshots: 0,
             prompt_preview: Some(format!("turn {prompt_index}")),
             has_file_changes: false,
+            shell_files: 0,
+            shell_unknown: false,
+            shell_note: None,
         }
     }
 
@@ -853,6 +949,7 @@ mod tests {
             target_prompt_index: 3,
             active_idx: 0,
             prompt_preview: Some("add a test".to_string()),
+            shell_note: None,
         };
         let h = rewind_overlay_height(&phase, 40);
         let area = Rect {
@@ -957,6 +1054,7 @@ mod tests {
                 target_prompt_index: 3,
                 active_idx: 0,
                 prompt_preview: None,
+                shell_note: None,
             },
             anchor_entry_idx: 0,
             stashed_draft: None,
@@ -994,6 +1092,7 @@ mod tests {
             target_prompt_index: 0,
             active_idx: 0,
             prompt_preview: None,
+            shell_note: None,
         };
         assert_eq!(rewind_row_at(&phase, area(), 5, 2), Some(0));
         assert_eq!(rewind_row_at(&phase, area(), 5, 3), Some(1));
@@ -1046,6 +1145,7 @@ mod tests {
             target_prompt_index: 0,
             active_idx: 0,
             prompt_preview: None,
+            shell_note: None,
         };
         set_rewind_cursor(&mut confirm, 2);
         if let RewindPhase::Confirm { active_idx, .. } = confirm {
@@ -1081,6 +1181,7 @@ mod tests {
             target_prompt_index: 4,
             active_idx: 0,
             prompt_preview: None,
+            shell_note: None,
         };
         assert!(matches!(
             rewind_activate(&confirm_go),
@@ -1095,6 +1196,7 @@ mod tests {
                 target_prompt_index: 4,
                 active_idx: idx,
                 prompt_preview: None,
+                shell_note: None,
             };
             assert!(
                 matches!(rewind_activate(&phase), RewindInput::ConfirmScoped(4, s) if s == scope),
@@ -1106,6 +1208,7 @@ mod tests {
             target_prompt_index: 4,
             active_idx: 3,
             prompt_preview: None,
+            shell_note: None,
         };
         assert!(matches!(
             rewind_activate(&confirm_never),
@@ -1116,6 +1219,7 @@ mod tests {
             target_prompt_index: 4,
             active_idx: 4,
             prompt_preview: None,
+            shell_note: None,
         };
         assert!(matches!(
             rewind_activate(&confirm_no),
@@ -1199,6 +1303,82 @@ mod tests {
         assert_eq!(key_label('y'), "y");
         assert_eq!(key_label('a'), "a");
     }
+
+    // ── F3 §3.6: shell changes in the picker and the confirm ─────────────
+
+    #[test]
+    fn f3_picker_row_counts_shell_changes_and_marks_unknown() {
+        let mut p = point(1);
+        assert_eq!(shell_row_label(&p), None);
+        p.shell_files = 2;
+        assert_eq!(shell_row_label(&p).as_deref(), Some("+2 shell changes"));
+        p.shell_files = 1;
+        assert_eq!(shell_row_label(&p).as_deref(), Some("+1 shell change"));
+        p.shell_unknown = true;
+        assert_eq!(
+            shell_row_label(&p).as_deref(),
+            Some("Shell changes unknown")
+        );
+    }
+
+    #[test]
+    fn f3_points_decode_shell_fields_from_the_wire() {
+        let p: RewindPointInfo = serde_json::from_value(serde_json::json!({
+            "prompt_index": 2, "shell_files": 3, "shell_unknown": true, "shell_note": "folder not trusted"
+        }))
+        .unwrap();
+        assert_eq!((p.shell_files, p.shell_unknown), (3, true));
+        assert_eq!(p.shell_note.as_deref(), Some("folder not trusted"));
+        let r: RewindResponse = serde_json::from_value(serde_json::json!({
+            "success": true, "target_prompt_index": 0,
+            "not_restored": [{"path": "big.bin", "reason": "too large"}],
+            "head_moved": {"from": "abc1234", "to": "def5678"}
+        }))
+        .unwrap();
+        assert_eq!(r.not_restored[0].path, "big.bin");
+        assert_eq!(r.head_moved.unwrap().to, "def5678");
+    }
+
+    #[test]
+    fn f3_confirm_says_unsaved_shell_changes_stay() {
+        let _theme = crate::theme::cache::pin_theme();
+        let mut unknown = point(2);
+        unknown.shell_unknown = true;
+        unknown.shell_note = Some("not a git repository".into());
+        let points = vec![point(0), point(1), unknown];
+        assert_eq!(shell_unknown_note(&points[..2], 0), None);
+        let note = shell_unknown_note(&points, 1).expect("turn 3 ran a command unsaved");
+        assert!(
+            note.contains("did not save (not a git repository)"),
+            "{note}"
+        );
+        assert_eq!(
+            shell_unknown_note(&points, 3),
+            None,
+            "turns before the target are kept"
+        );
+        let phase = RewindPhase::Confirm {
+            target_prompt_index: 1,
+            active_idx: 0,
+            prompt_preview: None,
+            shell_note: Some(note),
+        };
+        let h = rewind_overlay_height(&phase, 40);
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 120,
+            height: h,
+        };
+        let mut buf = Buffer::empty(area);
+        render_rewind_overlay(&mut buf, area, &phase, true);
+        let text: String = (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol().to_string())
+            .collect();
+        assert!(text.contains("Those files stay as they are"), "{text}");
+        assert!(text.contains("No"), "options still fit: {text}");
+    }
 }
 
 #[cfg(test)]
@@ -1219,6 +1399,7 @@ mod tiny_buffer_tests {
                 target_prompt_index: 0,
                 active_idx: 0,
                 prompt_preview: Some("fix the very long failing thing".into()),
+                shell_note: None,
             },
             RewindPhase::Executing {
                 target_prompt_index: 0,

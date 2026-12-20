@@ -11,14 +11,15 @@
 //!   a silently dropped rule.
 //! - A floor entry and a read deny are pinned alike ([`Pinned`]).
 //! - The enforce profile opens the network only to the loopback proxy port: a blanket
-//!   `network-outbound` allow would also reach every host unix socket and loopback service.
+//!   `network-outbound` allow would also reach every host unix socket and loopback service. Only the
+//!   writes-only policy (`NetworkPolicy::Unrestricted`, the hub's block-outside switch) opens it whole.
 
 use std::path::{Path, PathBuf};
 
 use crate::command::backend::{BackendName, CommandTag, SandboxCommandError};
 use crate::command::canonical::{
-    VolumeRule, case_insensitive_regex_body, contains_path, firmlink_spellings, is_same_path,
-    is_within, resolved_spellings,
+    VolumeRule, case_insensitive_regex, case_insensitive_regex_body, contains_path,
+    firmlink_spellings, is_same_path, is_within, resolved_spellings,
 };
 use crate::command::policy::{DenyEntry, NetworkPolicy, ReadPolicy, SandboxPolicy};
 use crate::command::protected::{self, Protected};
@@ -27,6 +28,7 @@ use crate::deny;
 const BASE_POLICY: &str = include_str!("sbpl/base.sbpl");
 const PLATFORM_DEFAULTS_POLICY: &str = include_str!("sbpl/platform_defaults.sbpl");
 const PREFERENCES_POLICY: &str = include_str!("sbpl/preferences.sbpl");
+const NETWORK_POLICY: &str = include_str!("sbpl/network.sbpl");
 
 /// `F_MAKECOMPRESSED` and `F_TRANSFEREXTENTS` mutate a file through a read-only descriptor.
 const FCNTL_DENY: &str = "(fcntl-command 80 110)";
@@ -325,8 +327,8 @@ fn pinned_filters(
             Ok(filters)
         }
         Pinned::Glob { root, tail } => {
-            let mut filters = glob_filters(root, tail)?;
-            filters.extend(glob_filters(root, &format!("{tail}/**"))?);
+            let mut filters = glob_filters(root, tail, false)?;
+            filters.extend(glob_filters(root, &format!("{tail}/**"), false)?);
             Ok(filters)
         }
         Pinned::TreeExcept { tree, except } => {
@@ -364,6 +366,14 @@ fn render_network(
             out.rule(&format!(
                 "allow network-outbound (remote ip \"localhost:{port}\")"
             ));
+        }
+        // R-108 (1) writes-only: upstream's full-network rules, plus unix sockets as an unsandboxed command has them;
+        // the floor's socket denies come after, in the mandatory block
+        NetworkPolicy::Unrestricted => {
+            out.rule("allow network-outbound");
+            out.rule("allow network-inbound");
+            out.rule("allow system-socket (socket-domain AF_UNIX)");
+            out.raw(NETWORK_POLICY);
         }
     }
     Ok(())
@@ -410,22 +420,32 @@ fn render_mandatory(
 /// the byte-exact `literal` and `subpath` filters miss `.FUIGO` for `.fuigo`; an existing entry
 /// resolves to its on-disk spelling and needs no more. Only when the nearest existing ancestor
 /// lies in a write root, where a command can create the entry: a floor entry elsewhere is not
-/// writable at all.
+/// writable at all. R-130 (1): a floor glob whose anchor lies in a write root gets its regex in any letter case too,
+/// since a match that does not exist yet (`permission_<client>.toml`) is judged by the spelling supplied.
 fn case_variant_filters(
     entry: &Pinned<'_>,
     policy: &SandboxPolicy,
 ) -> Result<Vec<PathFilter>, SandboxCommandError> {
-    let Pinned::Path(path) = entry else {
+    if VolumeRule::current() != VolumeRule::Apfs {
         return Ok(Vec::new());
+    }
+    let path = match entry {
+        Pinned::Path(path) => *path,
+        Pinned::Glob { root, tail } => {
+            if !creatable_in_a_write_root(&deny::split_glob_root(root, tail).0, policy) {
+                return Ok(Vec::new());
+            }
+            let mut filters = glob_filters(root, tail, true)?;
+            filters.extend(glob_filters(root, &format!("{tail}/**"), true)?);
+            return Ok(filters);
+        }
+        _ => return Ok(Vec::new()),
     };
-    if VolumeRule::current() != VolumeRule::Apfs
-        || std::fs::symlink_metadata(path).is_ok()
-        || !creatable_in_a_write_root(path, policy)
-    {
+    if std::fs::symlink_metadata(path).is_ok() || !creatable_in_a_write_root(path, policy) {
         return Ok(Vec::new());
     }
     let mut filters = Vec::new();
-    for form in expand_aliases(&[*path]) {
+    for form in expand_aliases(&[path]) {
         let body = form
             .to_str()
             .and_then(case_insensitive_regex_body)
@@ -437,11 +457,10 @@ fn case_variant_filters(
     Ok(filters)
 }
 
-/// Whether the nearest existing ancestor of `path` is at or beneath a write root.
+/// Whether the nearest existing ancestor of `path`, or `path` itself, is at or beneath a write root.
 fn creatable_in_a_write_root(path: &Path, policy: &SandboxPolicy) -> bool {
     let Some(existing) = path
         .ancestors()
-        .skip(1)
         .find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok())
     else {
         return false;
@@ -588,7 +607,12 @@ fn pinned_directories(entry: &Pinned<'_>, policy: &SandboxPolicy) -> Vec<PathBuf
 /// `[` in a workspace's own name stays a character) and only the glob part is translated. A floor
 /// glob passes with `/` as its root. A relative root has no anchor here, and a tail that names its
 /// own root would silently replace the given one; both are refused.
-fn glob_filters(root: &Path, tail: &str) -> Result<Vec<PathFilter>, SandboxCommandError> {
+/// `any_case` folds every literal letter ([`case_insensitive_regex`]).
+fn glob_filters(
+    root: &Path,
+    tail: &str,
+    any_case: bool,
+) -> Result<Vec<PathFilter>, SandboxCommandError> {
     if !root.is_absolute() || root.to_str().is_none() {
         return Err(unrenderable(format!(
             "deny glob root must be absolute UTF-8: {root:?}"
@@ -604,6 +628,13 @@ fn glob_filters(root: &Path, tail: &str) -> Result<Vec<PathFilter>, SandboxComma
     let filters: Vec<PathFilter> = resolved_spellings(&anchor)
         .iter()
         .filter_map(|spelling| deny::anchored_glob_regex(spelling, &pattern))
+        .map(|regex| {
+            if any_case {
+                case_insensitive_regex(&regex)
+            } else {
+                regex
+            }
+        })
         .map(|regex| {
             deny::seatbelt_regex_filter(&regex)
                 .map(PathFilter::Leaf)

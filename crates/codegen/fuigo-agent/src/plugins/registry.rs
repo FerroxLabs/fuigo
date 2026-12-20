@@ -129,6 +129,8 @@ pub struct PluginRegistry {
     mcp_owners: HashMap<String, String>,
     /// Per-session dirs from `_meta.pluginDirs` that this registry was built with, carried so per-session rebuilds can re-merge them.
     session_plugin_dirs: Vec<std::path::PathBuf>,
+    /// The folder discovery ran for. Its plugins count only while that folder is trusted, see [`Self::active_plugins`].
+    folder: Option<std::path::PathBuf>,
 }
 
 impl PluginRegistry {
@@ -265,6 +267,7 @@ impl PluginRegistry {
             plugins,
             mcp_owners,
             session_plugin_dirs: Vec::new(),
+            folder: None,
         }
     }
 
@@ -274,6 +277,7 @@ impl PluginRegistry {
             plugins: HashMap::new(),
             mcp_owners: HashMap::new(),
             session_plugin_dirs: Vec::new(),
+            folder: None,
         }
     }
 
@@ -281,6 +285,17 @@ impl PluginRegistry {
     pub fn with_session_plugin_dirs(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
         self.session_plugin_dirs = dirs;
         self
+    }
+
+    /// Record the folder whose plugins this registry holds (see field docs).
+    fn for_folder(mut self, folder: Option<&std::path::Path>) -> Self {
+        self.folder = folder.map(std::path::Path::to_path_buf);
+        self
+    }
+
+    /// The folder discovery ran for (see field docs).
+    pub fn folder(&self) -> Option<&std::path::Path> {
+        self.folder.as_deref()
     }
 
     /// Per-session dirs this registry was built with; empty for shared snapshots.
@@ -303,11 +318,29 @@ impl PluginRegistry {
     }
 
     /// List only enabled and trusted plugins (active for the session).
+    ///
+    /// `trusted` is the verdict of the build, and a registry outlives it (a session's copy, the process-wide snapshot):
+    /// a folder's own plugins are active only while the folder is trusted now (R-435).
     pub fn active_plugins(&self) -> Vec<&LoadedPlugin> {
-        self.list()
-            .into_iter()
-            .filter(|p| p.enabled && p.trusted)
-            .collect()
+        let mut active = self.list();
+        active.retain(|p| p.enabled && p.trusted);
+        if active.iter().any(|p| p.scope == PluginScope::Project) && self.folder_untrusted_now() {
+            active.retain(|p| p.scope != PluginScope::Project);
+        }
+        active
+    }
+
+    /// Whether `plugin`, one of this registry's, is active: the rule of [`Self::active_plugins`] for a single plugin.
+    pub fn is_active(&self, plugin: &LoadedPlugin) -> bool {
+        plugin.enabled
+            && plugin.trusted
+            && (plugin.scope != PluginScope::Project || !self.folder_untrusted_now())
+    }
+
+    fn folder_untrusted_now(&self) -> bool {
+        self.folder
+            .as_deref()
+            .is_some_and(|folder| crate::discovery::folder_trusted_now(folder) == Some(false))
     }
 
     /// List enabled plugins (both trusted and untrusted): the metadata listing (`/agents`, telemetry). Anything that
@@ -391,7 +424,8 @@ impl SharedPluginRegistryHandle {
             config.populate_plugin_lists(&discovered);
             Some(std::sync::Arc::new(
                 PluginRegistry::from_discovered(discovered, &config.disabled, &config.enabled)
-                    .with_session_plugin_dirs(session_plugin_dirs.to_vec()),
+                    .with_session_plugin_dirs(session_plugin_dirs.to_vec())
+                    .for_folder(Some(cwd)),
             ))
         }
     }
@@ -457,7 +491,8 @@ impl SharedPluginRegistryHandle {
         let count = discovered.len();
         config.populate_plugin_lists(&discovered);
         let registry =
-            PluginRegistry::from_discovered(discovered, &config.disabled, &config.enabled);
+            PluginRegistry::from_discovered(discovered, &config.disabled, &config.enabled)
+                .for_folder(cwd);
         *self.inner.write().unwrap() = if registry.is_empty() {
             None
         } else {
@@ -655,6 +690,7 @@ mod tests {
                 hooks: None,
                 mcp_servers: None,
                 lsp_servers: None,
+                engines: None,
             },
             id: PluginId::new(scope, &root, name),
             root: root.clone(),

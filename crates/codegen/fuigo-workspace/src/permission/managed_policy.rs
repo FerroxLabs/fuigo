@@ -434,6 +434,8 @@ pub(super) fn resolve_managed_settings_with(
         match pin {
             BoolPin::ProjectMcp => ms.project_mcp = resolved,
             BoolPin::NonManagedHooks => ms.non_managed_hooks = resolved,
+            // The pager applies it (`fuigo_config::policy_sources::managed_status_line`); kept here for `fuigo inspect`
+            BoolPin::NonManagedStatusLine => ms.non_managed_status_line = resolved,
         }
     }
     for source in &sources {

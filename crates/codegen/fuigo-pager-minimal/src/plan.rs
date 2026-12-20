@@ -179,7 +179,9 @@ pub fn render(
         }
         PlanApprovalFocus::Prompt => "enter approve \u{00b7} tab plan \u{00b7} esc back",
         PlanApprovalFocus::Commenting => "enter save comment \u{00b7} esc cancel",
-        PlanApprovalFocus::Preview => "a approve \u{00b7} s revise \u{00b7} q keep planning",
+        PlanApprovalFocus::Preview => {
+            "a approve \u{00b7} t approve, clear context \u{00b7} s revise \u{00b7} q keep planning"
+        }
     };
     let hint_style = theme.dim().bg(Color::Reset);
     let controls_rect = Rect {

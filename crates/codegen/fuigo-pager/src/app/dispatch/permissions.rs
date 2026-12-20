@@ -90,12 +90,16 @@ pub(super) fn build_selection_meta(
 
     // Each scoped row owns its selection (the deny row narrows freely, the allow row is clamped)
     // So the persisted words must come from the count of the row that was actually chosen
-    let count =
-        if option_id.0.as_ref() == crate::views::permission_view::REJECT_ALWAYS_COMMAND_OPTION_ID {
-            perm.bash_deny_selection_count
-        } else {
-            perm.bash_selection_count
-        };
+    // Only the two scoped rows carry words: a once-only answer (also a phone's) never holds what a later change could
+    // read as a standing grant
+    use crate::views::permission_view::{
+        ALLOW_ALWAYS_COMMAND_OPTION_ID, REJECT_ALWAYS_COMMAND_OPTION_ID,
+    };
+    let count = match option_id.0.as_ref() {
+        REJECT_ALWAYS_COMMAND_OPTION_ID => perm.bash_deny_selection_count,
+        ALLOW_ALWAYS_COMMAND_OPTION_ID => perm.bash_selection_count,
+        _ => 0,
+    };
     if let Some(h) = perm.bash_highlights.as_ref().filter(|_| count > 0) {
         // Arrow word-scope: a literal command prefix, never a glob.
         return serde_json::to_value(BashCommandSelectedTerms {
@@ -394,6 +398,7 @@ mod plan_prefill_after_permission_tests {
             .push_back(make_followup_permission_state());
         let mut pav = make_plan_approval_view_state();
         pav.stashed_prompt = crate::views::prompt_widget::StashedPrompt {
+            dictated: Default::default(),
             text: "deferred session draft".into(),
             cursor: 0,
             images: Vec::new(),
@@ -418,6 +423,7 @@ mod plan_prefill_after_permission_tests {
             .push_back(make_followup_permission_state());
         let mut pav = make_plan_approval_view_state();
         pav.stashed_prompt = crate::views::prompt_widget::StashedPrompt {
+            dictated: Default::default(),
             text: "session draft".into(),
             cursor: 0,
             images: Vec::new(),
@@ -443,6 +449,7 @@ mod plan_prefill_after_permission_tests {
         let mut agent = make_agent();
         let mut pav = make_plan_approval_view_state();
         pav.stashed_prompt = crate::views::prompt_widget::StashedPrompt {
+            dictated: Default::default(),
             text: "session draft".into(),
             cursor: 0,
             images: Vec::new(),

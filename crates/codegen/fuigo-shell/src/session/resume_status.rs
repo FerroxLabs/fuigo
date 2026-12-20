@@ -32,6 +32,9 @@ pub(crate) struct ResumeLoop {
     pub id: String,
     pub interval_secs: u64,
     pub prompt: String,
+    /// The readable schedule of a cron or file task, whose `interval_secs` is only a placeholder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -252,9 +255,29 @@ pub(crate) fn loops_from_resources_state(session_dir: &Path) -> Vec<ResumeLoop> 
                 id: task.get("id")?.as_str()?.to_string(),
                 interval_secs: task.get("intervalSecs")?.as_u64()?,
                 prompt: task.get("prompt")?.as_str()?.to_string(),
+                schedule: loop_schedule(task),
             })
         })
         .collect()
+}
+
+fn loop_schedule(task: &serde_json::Value) -> Option<String> {
+    let patterns: Vec<String> = task
+        .get("onFiles")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    readable_schedule(task.get("cron").and_then(|v| v.as_str()), &patterns)
+}
+
+/// The schedule a reminder shows for a cron or file task; `None` for an interval task.
+pub(crate) fn readable_schedule(cron: Option<&str>, on_files: &[String]) -> Option<String> {
+    if let Some(cron) = cron {
+        return Some(format!("cron {cron}"));
+    }
+    (!on_files.is_empty()).then(|| format!("on changes to {}", on_files.join(", ")))
 }
 
 fn loop_still_scheduled(task: &serde_json::Value, now: chrono::DateTime<chrono::Utc>) -> bool {
@@ -342,12 +365,16 @@ pub(crate) fn format_reminder(snapshot: &ResumeStatusSnapshot) -> Option<String>
     if !snapshot.loops.is_empty() {
         body.push_str("\n## Loops\nThese loops are still scheduled despite the restart:\n");
         for item in &snapshot.loops {
+            let schedule = match &item.schedule {
+                Some(schedule) => one_line(schedule),
+                None => format!("every {}s", item.interval_secs),
+            };
             let _ = std::fmt::Write::write_fmt(
                 &mut body,
                 format_args!(
-                    "- \"{}\": every {}s — {}\n",
+                    "- \"{}\": {} — {}\n",
                     item.id,
-                    item.interval_secs,
+                    schedule,
                     one_line(&item.prompt)
                 ),
             );
@@ -476,6 +503,7 @@ mod tests {
                 id: "loop1".into(),
                 interval_secs: 1200,
                 prompt: "babysit".into(),
+                schedule: None,
             }],
             background: vec![ResumeTask {
                 task_id: "bg1".into(),
@@ -523,6 +551,7 @@ mod tests {
                 id: "loop1".into(),
                 interval_secs: 60,
                 prompt: "tick".into(),
+                schedule: None,
             }],
             ..ResumeStatusSnapshot::default()
         };
@@ -574,6 +603,7 @@ mod tests {
                     id: "loop1".into(),
                     interval_secs: 60,
                     prompt: "tick".into(),
+                    schedule: None,
                 }],
                 ..ResumeStatusSnapshot::default()
             },
@@ -597,6 +627,7 @@ mod tests {
                     id: "loop1".into(),
                     interval_secs: 60,
                     prompt: "tick".into(),
+                    schedule: None,
                 }],
                 ..ResumeStatusSnapshot::default()
             },
@@ -702,5 +733,40 @@ mod tests {
             snap.loops.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
             ["live"]
         );
+    }
+
+    #[test]
+    fn the_reminder_shows_a_cron_or_file_schedule_not_the_placeholder_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("resources_state.json"),
+            r#"{
+              "state": {
+                "fuigo_build.Scheduler": {
+                  "tasks": [
+                    {"id":"weekly","intervalSecs":2678400,"cron":"0 9 * * 1","prompt":"report"},
+                    {"id":"lint","intervalSecs":2678400,"onFiles":["src/**","docs/*.md"],"prompt":"lint"},
+                    {"id":"tick","intervalSecs":1200,"prompt":"babysit"}
+                  ]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let reminder = format_reminder(&reconstruct_from_disk(dir.path(), "sess", [], None))
+            .expect("non-empty");
+        assert!(
+            reminder.contains("\"weekly\": cron 0 9 * * 1 — report"),
+            "{reminder}"
+        );
+        assert!(
+            reminder.contains("\"lint\": on changes to src/**, docs/*.md — lint"),
+            "{reminder}"
+        );
+        assert!(
+            reminder.contains("\"tick\": every 1200s — babysit"),
+            "{reminder}"
+        );
+        assert!(!reminder.contains("2678400"), "{reminder}");
     }
 }

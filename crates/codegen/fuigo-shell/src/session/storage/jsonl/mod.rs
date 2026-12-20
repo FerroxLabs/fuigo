@@ -2,7 +2,9 @@ use super::{PersistedData, SessionUpdateEnvelope, StorageAdapter};
 use crate::sampling::types::ChatRequestMessage;
 use crate::sampling::{ContentPart, ConversationItem};
 use crate::session::info::Info;
-use crate::session::persistence::{CHAT_FORMAT_VERSION, Summary};
+use crate::session::persistence::{
+    CHAT_FORMAT_VERSION, RecentSessionSelection, Summary, read_summary_from_dir,
+};
 use crate::tools::todo::TodoState;
 use agent_client_protocol as acp;
 use async_trait::async_trait;
@@ -10,8 +12,10 @@ use fs2::FileExt;
 use fuigo_chat_state::StrictAppendAck;
 use fuigo_workspace::session::file_state::RewindPoint;
 use std::fs::OpenOptions;
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, BufRead, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+
+const BTW_HISTORY_FILE: &str = "btw_history.jsonl";
 
 /// How long a rewrite of `rewind_points.jsonl` waits for its append lock before it gives up (`WouldBlock`).
 const REWRITE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -435,37 +439,69 @@ impl JsonlStorageAdapter {
         self.session_dir(info).join("feedback.jsonl")
     }
     fn btw_history_file(&self, info: &Info) -> PathBuf {
-        self.session_dir(info).join("btw_history.jsonl")
+        self.session_dir(info).join(BTW_HISTORY_FILE)
     }
     /// Both `list_sessions` (full scan) and `list_sessions_recent` (mtime-based tail) share this.
-    fn scan_session_dirs(&self, cwd: Option<&str>) -> io::Result<Vec<PathBuf>> {
+    fn scan_session_dirs(&self, cwd: Option<&str>) -> io::Result<(Vec<PathBuf>, usize)> {
         let root_dir = match &self.dir_mode {
             SessionDirMode::FromRoot(root) => root,
-            SessionDirMode::Explicit(_) => return Ok(Vec::new()),
+            SessionDirMode::Explicit(_) => return Ok((Vec::new(), 0)),
         };
         crate::session::storage::relocation::RelocationView::load(root_dir)
-            .and_then(|view| view.session_dirs(cwd))
+            .and_then(|view| Ok((view.session_dirs(cwd)?, view.skipped_summaries(cwd))))
             .map_err(io::Error::other)
     }
-    fn list_sessions_sync(&self, cwd: Option<&str>) -> io::Result<Vec<Summary>> {
-        let session_dirs = self.scan_session_dirs(cwd)?;
+    pub(crate) async fn list_sessions_with_skipped(
+        &self,
+        cwd: Option<&str>,
+    ) -> io::Result<(Vec<Summary>, usize)> {
+        let adapter = self.clone();
+        let cwd = cwd.map(str::to_owned);
+        tokio::task::spawn_blocking(move || adapter.list_sessions_sync(cwd.as_deref(), None))
+            .await
+            .map_err(io::Error::other)?
+    }
+    pub(crate) fn list_sessions_sync(
+        &self,
+        cwd: Option<&str>,
+        startup_selection: Option<RecentSessionSelection>,
+    ) -> io::Result<(Vec<Summary>, usize)> {
+        let (session_dirs, mut skipped) = self.scan_session_dirs(cwd)?;
         let mut summaries = Vec::new();
         for session_dir in session_dirs {
-            let summary_path = session_dir.join(super::SUMMARY_FILE);
-            match std::fs::read(&summary_path) {
-                Ok(bytes) => {
-                    if let Ok(mut summary) = serde_json::from_slice::<Summary>(&bytes)
-                        && !summary.is_hidden()
-                    {
-                        super::summary_write::repair_untagged_worktree_summary(
-                            &mut summary,
-                            |info| self.listing_heal_writer(info, &session_dir),
-                        );
-                        summaries.push(summary);
-                    }
-                }
-                Err(_) => continue,
+            let Ok(mut summary) = read_summary_from_dir(&session_dir) else {
+                skipped += 1;
+                continue;
+            };
+            if summary.is_hidden() {
+                continue;
             }
+            let matches_directory = |summary: &Summary| {
+                session_dir.file_name().and_then(|name| name.to_str())
+                    == Some(summary.info.id.0.as_ref())
+            };
+            let eligible = |selection: RecentSessionSelection, summary: &Summary| {
+                selection.admits(summary) && !summary.is_unused_optimistic_husk()
+            };
+            if let Some(selection) = startup_selection
+                && !matches_directory(&summary)
+            {
+                skipped += usize::from(eligible(selection, &summary));
+                continue;
+            }
+            super::summary_write::repair_untagged_worktree_summary(&mut summary, |info| {
+                self.listing_heal_writer(info, &session_dir)
+            });
+            if let Some(selection) = startup_selection {
+                if !eligible(selection, &summary) {
+                    continue;
+                }
+                if !matches_directory(&summary) {
+                    skipped += 1;
+                    continue;
+                }
+            }
+            summaries.push(summary);
         }
         summaries.sort_by_cached_key(|s| {
             (
@@ -473,7 +509,7 @@ impl JsonlStorageAdapter {
                 s.info.id.0.to_string(),
             )
         });
-        Ok(summaries)
+        Ok((summaries, skipped))
     }
     /// Extra `summary.json` reads allowed past `limit` while skipping hidden/headless rows.
     /// The slack lets a mixed store still fill a page without scanning a headless-dominated tree.
@@ -491,7 +527,7 @@ impl JsonlStorageAdapter {
             .map_err(io::Error::other)?
     }
     fn list_sessions_recent_sync(&self, limit: usize) -> io::Result<Vec<Summary>> {
-        let session_dirs = self.scan_session_dirs(None)?;
+        let (session_dirs, _) = self.scan_session_dirs(None)?;
         let mut candidates: Vec<(PathBuf, std::time::SystemTime)> =
             Vec::with_capacity(session_dirs.len());
         for session_dir in session_dirs {
@@ -1594,6 +1630,14 @@ impl JsonlStorageAdapter {
         }
         Ok((items, skipped_lines))
     }
+    /// R-119 (2): queue a model pin for a session that has no summary yet; the first summary write after it appears lands it.
+    pub(crate) fn hold_model_pin(&self, info: &Info, pinned: bool) {
+        summary_defer::hold_pin(&self.session_dir(info), pinned);
+    }
+    /// R-132: queue the session's switch origin the same way as [`Self::hold_model_pin`].
+    pub(crate) fn hold_auto_window(&self, info: &Info, auto: bool) {
+        summary_defer::hold_auto_window(&self.session_dir(info), auto);
+    }
     /// Apply a typed [`SummaryPatch`](super::summary_write::SummaryPatch) to this session's `summary.json` under an exclusive sidecar lock.
     /// The read-modify-write thus serializes against every other writer (including a second persistence actor on reconnect, or another process).
     /// This is the only path live sessions use to mutate the summary.
@@ -1791,6 +1835,54 @@ pub(crate) fn set_test_no_writer_fallback(on: bool) {
 fn test_no_writer_fallback() -> bool {
     TEST_NO_WRITER_FALLBACK.with(std::cell::Cell::get)
 }
+impl JsonlStorageAdapter {
+    pub(crate) async fn init_session_for(
+        &self,
+        info: &Info,
+        model_id: acp::ModelId,
+        workflow_child: Option<crate::session::persistence::WorkflowChild>,
+    ) -> io::Result<Summary> {
+        use crate::session::persistence::{Activation, check_activation};
+        self.create_session_dir_owner_only(info)?;
+        let summary_path = self.summary_file(info);
+        if Path::new(&summary_path).exists() {
+            self.sync_parent_if_first_create_summary(info, &summary_path)?;
+            tracing::info!("Loading existing session from JSONL");
+            let bytes = tokio::fs::read(&summary_path).await?;
+            let mut summary = serde_json::from_slice::<Summary>(&bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            check_activation(
+                summary.workflow_child.as_ref(),
+                Activation::Open(workflow_child.as_ref()),
+            )?;
+            if super::summary_write::worktree_repair_due(&summary).is_some() {
+                // Review r2: the heal is the session writer's work; a session held elsewhere keeps its summary as read.
+                let heal_writer = self.summary_writer(info).await.ok();
+                summary = tokio::task::spawn_blocking(move || {
+                    super::summary_write::repair_untagged_worktree_summary(&mut summary, |_| {
+                        heal_writer
+                    });
+                    summary
+                })
+                .await
+                .map_err(io::Error::other)?;
+            }
+            summary.workflow_child = workflow_child;
+            Ok(summary)
+        } else {
+            tracing::info!("Creating new session in JSONL");
+            let mut summary = Summary::new(info, model_id)?;
+            summary.workflow_child = workflow_child;
+            summary.session_tool_policy = crate::session::tool_policy::ToolPolicy::Fresh;
+            let (profile, explicit) = fuigo_sandbox::session_profile_stamp();
+            summary.sandbox_profile = profile.map(String::from);
+            summary.sandbox_profile_explicit = explicit;
+            self.write_summary_sync(info, &summary)?;
+            Ok(summary)
+        }
+    }
+}
+
 #[async_trait]
 impl StorageAdapter for JsonlStorageAdapter {
     fn release_writer(&self) {
@@ -1807,34 +1899,7 @@ impl StorageAdapter for JsonlStorageAdapter {
         self.owner(info)
     }
     async fn init_session(&self, info: &Info, model_id: acp::ModelId) -> io::Result<Summary> {
-        self.create_session_dir_owner_only(info)?;
-        let summary_path = self.summary_file(info);
-        if Path::new(&summary_path).exists() {
-            self.sync_parent_if_first_create_summary(info, &summary_path)?;
-            tracing::info!("Loading existing session from JSONL");
-            let bytes = tokio::fs::read(&summary_path).await?;
-            let mut summary = serde_json::from_slice::<Summary>(&bytes)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            if super::summary_write::worktree_repair_due(&summary).is_some() {
-                // Review r2: the heal is the session writer's work; a session held elsewhere keeps its summary as read.
-                let heal_writer = self.summary_writer(info).await.ok();
-                summary = tokio::task::spawn_blocking(move || {
-                    super::summary_write::repair_untagged_worktree_summary(&mut summary, |_| {
-                        heal_writer
-                    });
-                    summary
-                })
-                .await
-                .map_err(io::Error::other)?;
-            }
-            Ok(summary)
-        } else {
-            tracing::info!("Creating new session in JSONL");
-            let mut summary = Summary::new(info, model_id)?;
-            summary.sandbox_profile = fuigo_sandbox::configured_profile_name().map(String::from);
-            self.write_summary_sync(info, &summary)?;
-            Ok(summary)
-        }
+        self.init_session_for(info, model_id, None).await
     }
     async fn update_session_title(&self, info: &Info, session_title: String) -> io::Result<()> {
         self.apply_summary_patch(
@@ -1981,7 +2046,7 @@ impl StorageAdapter for JsonlStorageAdapter {
     async fn update_current_model_and_agent(
         &self,
         info: &Info,
-        model_id: &acp::ModelId,
+        model_id: Option<&acp::ModelId>,
         agent_name: Option<&str>,
         reasoning_effort: Option<Option<fuigo_sampling_types::ReasoningEffort>>,
         context_window: Option<Option<std::num::NonZeroU64>>,
@@ -1990,7 +2055,7 @@ impl StorageAdapter for JsonlStorageAdapter {
             info,
             super::summary_write::SummaryPatch {
                 model: Some(super::summary_write::ModelPatch {
-                    model_id: model_id.clone(),
+                    model_id: model_id.cloned(),
                     agent_name: agent_name.map(String::from),
                     reasoning_effort,
                     context_window,
@@ -2194,7 +2259,11 @@ impl StorageAdapter for JsonlStorageAdapter {
         if let Some(parent) = target.parent()
             && parent.join("cleared").is_file()
         {
-            return Ok(());
+            // Nothing is written for a cleared run; an acknowledged write (F1 §3.2 dispatch record) must not read it as durable.
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "workflow run was cleared; its state is not written",
+            ));
         }
         if target.is_file()
             && let Ok(existing) = tokio::fs::read(&target).await
@@ -2394,11 +2463,7 @@ impl StorageAdapter for JsonlStorageAdapter {
         Ok(summary)
     }
     async fn list_sessions(&self, cwd: Option<&str>) -> io::Result<Vec<Summary>> {
-        let adapter = self.clone();
-        let cwd = cwd.map(str::to_owned);
-        tokio::task::spawn_blocking(move || adapter.list_sessions_sync(cwd.as_deref()))
-            .await
-            .map_err(io::Error::other)?
+        Ok(self.list_sessions_with_skipped(cwd).await?.0)
     }
     async fn delete_session(&self, info: &Info) -> io::Result<()> {
         // F5-C4: the wipe is the session writer's (design §6.3: rename while held, release, remove).
@@ -2463,6 +2528,7 @@ impl StorageAdapter for JsonlStorageAdapter {
         &self,
         info: &Info,
         rewrite: super::RewindPointsRewrite,
+        rewound: Vec<fuigo_workspace::session::file_state::RewoundIdentity>,
         conversation: Option<super::RewindConversation>,
     ) -> io::Result<super::RewindPointsUndo> {
         let path = self.rewind_points_file(info);
@@ -2490,6 +2556,7 @@ impl StorageAdapter for JsonlStorageAdapter {
                     };
                     let entry = rewind_reconcile::RewindJournal::new(
                         rewrite,
+                        &rewound,
                         previous,
                         written,
                         conversation,
@@ -2503,10 +2570,17 @@ impl StorageAdapter for JsonlStorageAdapter {
                     &w,
                     &path,
                     append.is_some(),
-                    move |lines| match rewrite {
+                    |lines| match rewrite {
                         super::RewindPointsRewrite::TruncateFrom(from_index) => {
-                            fuigo_workspace::session::file_state::truncate_rewind_points_lines(
-                                lines, from_index,
+                            fuigo_workspace::session::file_state::truncate_rewind_points_lines_with(
+                                lines, from_index, &rewound,
+                            )
+                        }
+                        super::RewindPointsRewrite::Identities(_) => {
+                            fuigo_workspace::session::file_state::truncate_rewind_points_lines_with(
+                                lines,
+                                usize::MAX,
+                                &rewound,
                             )
                         }
                         super::RewindPointsRewrite::MergeFrom(target_index) => {
@@ -2528,7 +2602,11 @@ impl StorageAdapter for JsonlStorageAdapter {
                         let _ = super::remove_file_as(&w, &journal);
                     }
                 })?;
-                Ok(super::RewindPointsUndo { previous, written })
+                Ok(super::RewindPointsUndo {
+                    previous,
+                    written,
+                    rewound: rewound.clone(),
+                })
             })();
             if let Some(append) = append {
                 let _ = append.unlock();
@@ -2559,7 +2637,11 @@ impl StorageAdapter for JsonlStorageAdapter {
                             "rewind_points.jsonl was rewritten by another process since the rewind changed it",
                         ));
                     };
-                    let mut restored = undo.previous.clone().unwrap_or_default();
+                    // R-65 (1): the files the rewind wrote stay written, so the rows put back record what it left.
+                    let mut restored = fuigo_workspace::session::file_state::note_rewound_in_bytes(
+                        undo.previous.as_deref().unwrap_or_default(),
+                        &undo.rewound,
+                    );
                     // A last row the file held without its newline must not run into the first appended row.
                     if !appended.is_empty() && !restored.is_empty() && !restored.ends_with(b"\n") {
                         restored.push(b'\n');
@@ -2768,7 +2850,85 @@ impl StorageAdapter for JsonlStorageAdapter {
         entry: &crate::session::persistence::BtwEntry,
     ) -> io::Result<()> {
         let path = self.btw_history_file(info);
-        self.append_jsonl(self.owner(info)?, path, entry).await
+        self.append_jsonl(self.owner(info)?, path, entry).await?;
+        // The answer is saved; a failed summary write only leaves the session as it was.
+        let line = crate::session::persistence::sanitize_rename_title(
+            &crate::session::helpers::session_summary::clean_title_text(&entry.question),
+        )
+        .into_owned();
+        if !line.is_empty()
+            && let Err(error) = self
+                .apply_summary_patch(
+                    info,
+                    super::summary_write::SummaryPatch {
+                        side_summary_if_husk: Some(line),
+                        ..Default::default()
+                    },
+                )
+                .await
+        {
+            tracing::warn!(
+                ?error,
+                "failed to summarize a session that only has side answers"
+            );
+        }
+        Ok(())
+    }
+    async fn read_btw_history(
+        &self,
+        info: &Info,
+        limit: usize,
+    ) -> io::Result<Vec<crate::session::persistence::BtwEntry>> {
+        use super::{BeneathRefusal, open_beneath_nofollow};
+        use crate::session::persistence::BtwEntry;
+
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let path = Self::session_dir(self, info).join(BTW_HISTORY_FILE);
+        let base = match &self.dir_mode {
+            SessionDirMode::FromRoot(root) | SessionDirMode::Explicit(root) => root.clone(),
+        };
+        let session_id = info.id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let relative = path.strip_prefix(&base).map_err(io::Error::other)?;
+            let file = match open_beneath_nofollow(&base, relative) {
+                Ok(file) => file,
+                Err(BeneathRefusal::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(Vec::new());
+                }
+                Err(BeneathRefusal::Io(error)) => return Err(error),
+                Err(BeneathRefusal::Refused(reason)) => {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+                }
+            };
+            let mut recent = std::collections::VecDeque::new();
+            copy::for_each_jsonl_line_capped(
+                io::BufReader::new(file),
+                copy::MAX_JSONL_LINE_BYTES,
+                true,
+                |_, line| {
+                    match serde_json::from_slice::<BtwEntry>(line) {
+                        Ok(entry) if entry.success && entry.parent_session_id == session_id => {
+                            // Requests can complete in a different order than they were asked.
+                            let index = recent.partition_point(|saved: &BtwEntry| {
+                                saved.asked_at <= entry.asked_at
+                            });
+                            recent.insert(index, entry);
+                            if recent.len() > limit {
+                                recent.pop_front();
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => tracing::warn!("skipping unreadable /btw history record"),
+                    }
+                    Ok(std::ops::ControlFlow::Continue(()))
+                },
+            )?;
+            Ok(recent.into())
+        })
+        .await
+        .map_err(io::Error::other)?
     }
     async fn write_compaction_checkpoint(
         &self,

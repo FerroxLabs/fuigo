@@ -245,3 +245,46 @@ async fn responses_large_tool_result_images_fit_transport_limit() {
 
     let _ = shutdown_tx.send(());
 }
+
+/// W-NET-01: a provider that accepts the request and never answers ends compaction with the idle timeout, after one attempt.
+#[tokio::test]
+async fn compaction_against_a_silent_provider_times_out_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let accepted = Arc::new(Mutex::new(Vec::new()));
+    let held = accepted.clone();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            held.lock().unwrap().push(socket);
+        }
+    });
+    let config = SamplerConfig {
+        idle_timeout_secs: Some(1),
+        max_retries: Some(3),
+        ..test_config(&base_url)
+    };
+    let history = vec![
+        ConversationItem::system("You are a helpful assistant."),
+        ConversationItem::user("hello"),
+    ];
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        generate_session_compact(
+            build_compaction_chat_history(history, None, true, None, 0),
+            0,
+            vec![],
+            vec![],
+            Client::new(config.clone()).unwrap(),
+            acp::SessionId::new("silent-provider"),
+            &config,
+            std::time::Duration::from_secs(1),
+            0,
+            crate::util::config::CompactionToolChoice::Auto,
+            &tokio_util::sync::CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("compaction hung");
+    assert!(matches!(result, Err(CompactFailure::Deterministic(_))));
+    assert_eq!(accepted.lock().unwrap().len(), 1);
+}

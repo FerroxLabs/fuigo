@@ -83,7 +83,15 @@ const CAMPAIGN_ALLOWED: &[(&str, &str)] = &[
         "a token count, not a credential",
     ),
     (
+        "models.prompt_cache_key",
+        "a switch: sends the session id, a random UUID the same endpoint already gets in a header",
+    ),
+    (
         "prompt_suggestions.max_output_tokens",
+        "a token count, not a credential",
+    ),
+    (
+        "session.auto_compact_max_tokens",
         "a token count, not a credential",
     ),
     (

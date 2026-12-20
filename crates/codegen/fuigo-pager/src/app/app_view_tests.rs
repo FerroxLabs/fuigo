@@ -105,6 +105,10 @@ pub(crate) fn test_app() -> AppView {
         scratch: crate::scrollback::render::ScratchBuffer::new(),
         cursor: CursorState::new(),
         pending_action: None,
+        last_ctrl_c: None,
+        ctrl_c_held: false,
+        ctrl_c_released: false,
+        key_releases_reported: false,
         exit_session_pending: None,
         scroll_state: MouseScrollState::default(),
         scroll_config: ScrollConfig::default(),
@@ -134,6 +138,13 @@ pub(crate) fn test_app() -> AppView {
         default_yolo: false,
         launch_plan_mode: false,
         permission_mode_from_soft_default: true,
+        permission_mode_from_cli: false,
+        mode_from_session: Default::default(),
+        setting_saves: Default::default(),
+        confirmed_modes: Default::default(),
+        mode_change_chain: Default::default(),
+        mode_change_latest: Default::default(),
+        mode_change_bound: Default::default(),
         out_of_date_leader_mode_notice_shown: false,
         auto_mode_gate: true,
         yolo_policy_block: None,
@@ -159,6 +170,7 @@ pub(crate) fn test_app() -> AppView {
         restore_code: None,
         suppress_code_restore_once: None,
         resume_local_miss: None,
+        pinned_local_resume: None,
         agent_override: None,
         bootstrap_acp_commands: Vec::new(),
         auth_methods: Vec::new(),
@@ -182,6 +194,7 @@ pub(crate) fn test_app() -> AppView {
         pick_make_default: false,
         session_only_model: None,
         subscription_signin: None,
+        cancelled_sign_in: None,
         sign_in_notice: None,
         login_method_id: None,
         auth_start_mode: AuthMode::Pending,
@@ -313,6 +326,8 @@ pub(crate) fn test_app() -> AppView {
         auto_topup: None,
         billing_poll_wanted: false,
         leader_roster: Vec::new(),
+        phone_peeks: Default::default(),
+        phone: Default::default(),
         dashboard_local_sessions: Vec::new(),
         dashboard_sessions_loading: false,
         workspace_store: None,
@@ -342,6 +357,7 @@ pub(crate) fn test_app() -> AppView {
         voice_ui_active: false,
         voice_config: fuigo_voice::VoiceConfig::default(),
         voice_auth: None,
+        speaker: Default::default(),
         voice_cmd_tx: None,
         voice_state: VoiceState::Idle,
         voice_next_session: 1,
@@ -782,6 +798,7 @@ fn scheduled_loop(task_id: &str) -> crate::app::agent::ScheduledTaskInfo {
         human_schedule: "every 30 minutes".into(),
         created_at: std::time::Instant::now(),
         next_fire_at: None,
+        paused: false,
         tag: "loop".into(),
         last_subagent_id: None,
     }
@@ -1516,6 +1533,7 @@ fn needs_animation_gates_pending_turn_end_reconcile() {
             cancellation_context: None,
             error_kind: None,
             verdicts: None,
+            tokens: None,
             received_at: std::time::Instant::now()
                 - (TURN_END_RECONCILE_GRACE + std::time::Duration::from_secs(1)),
         });
@@ -2197,7 +2215,7 @@ fn minimal_ctrl_o_transcript_predicate_tracks_interject_binding() {
         agent.session.state = AgentState::Idle;
         agent.prompt_mode = PromptMode::EditingQueued {
             id: 1,
-            original: String::new(),
+            original: String::new().into(),
             server_id: None,
             kind: crate::app::agent::QueueEntryKind::Prompt,
         };
@@ -2242,7 +2260,7 @@ fn minimal_ctrl_o_on_apple_terminal_transcript_at_idle_interject_with_payload() 
     }
     let out = app.handle_input(&key_event(KeyCode::Char('o'), KeyModifiers::CONTROL));
     assert!(
-        matches!(out, InputOutcome::Action(Action::SendPromptNow { ref text, .. }) if text == "steer it"),
+        matches!(out, InputOutcome::Action(Action::SendPromptNow { ref text, .. }) if text.text == "steer it"),
         "running Apple-Terminal Ctrl+O with payload must send-now, got {out:?}"
     );
     {
@@ -2255,7 +2273,7 @@ fn minimal_ctrl_o_on_apple_terminal_transcript_at_idle_interject_with_payload() 
         matches!(
             out,
             InputOutcome::Action(Action::SendPromptNow { ref text, .. })
-                if text == "queued follow-up"
+                if text.text == "queued follow-up"
         ),
         "running + empty + queue: Apple-Terminal Ctrl+O must send-now, got {out:?}"
     );
@@ -2351,10 +2369,12 @@ fn open_welcome_session_picker(app: &mut AppView) {
     app.session_picker_state.search_active = true;
 }
 #[test]
+#[serial_test::serial(MEMORY_RELEASE_DEFER)]
 fn welcome_session_picker_ctrl_w_resumes_in_worktree_while_search_is_focused() {
     let mut app = test_app();
     open_welcome_session_picker(&mut app);
     app.session_picker_state.set_query("session");
+    paint_welcome_for_regression(&mut app);
     let outcome = app.handle_input(&key_event(KeyCode::Char('w'), KeyModifiers::CONTROL));
     assert!(matches!(
         outcome,
@@ -3551,6 +3571,7 @@ fn esc_owned_before_agent_covers_app_level_owners() {
     let mut app = test_app_with_agent();
     assert!(!app.esc_owned_before_agent());
     app.voice_state = VoiceState::Recording {
+        submit_snapshot: None,
         session: 1,
         hold: false,
         target: VoiceTarget::DashboardDispatch,
@@ -3560,6 +3581,7 @@ fn esc_owned_before_agent_covers_app_level_owners() {
     app.voice_state = VoiceState::ColdStart {
         hold: false,
         target: VoiceTarget::DashboardDispatch,
+        submit_snapshot: None,
     };
     assert!(app.esc_owned_before_agent(), "pending cold-start owns Esc");
     app.voice_state = VoiceState::Idle;
@@ -5445,6 +5467,7 @@ fn esc_on_dashboard_while_listening_stops_voice() {
     app.active_view = ActiveView::AgentDashboard;
     app.dashboard = Some(crate::views::dashboard::DashboardState::new());
     app.voice_state = VoiceState::Recording {
+        submit_snapshot: None,
         session: 1,
         hold: false,
         target: VoiceTarget::DashboardDispatch,
@@ -5481,6 +5504,7 @@ fn esc_cancels_pending_voice_cold_start() {
     app.voice_state = VoiceState::ColdStart {
         hold: false,
         target: VoiceTarget::DashboardDispatch,
+        submit_snapshot: None,
     };
     let outcome = app.handle_input(&key_event(KeyCode::Esc, KeyModifiers::NONE));
     assert!(matches!(outcome, InputOutcome::Changed));
@@ -5500,6 +5524,7 @@ fn voice_overlay_bound_to_target_surface() {
     let id = super::super::agent::AgentId(0);
     let mut app = test_app();
     app.voice_state = VoiceState::Stopping {
+        submit_snapshot: None,
         session: 1,
         target: VoiceTarget::Agent(id),
         interim: Some("partial".into()),
@@ -5524,6 +5549,7 @@ fn voice_target_on_agent_entered_from_dashboard() {
     let id = super::super::agent::AgentId(0);
     let mut app = test_app();
     app.voice_state = VoiceState::Recording {
+        submit_snapshot: None,
         session: 1,
         hold: false,
         target: VoiceTarget::Agent(id),
@@ -5880,6 +5906,7 @@ fn overlay_q_esc_do_not_exit_while_input_overlay_pending() {
                 plan_content: Some("p".into()),
             };
             let stashed = crate::views::prompt_widget::StashedPrompt {
+                dictated: Default::default(),
                 text: String::new(),
                 cursor: 0,
                 images: Vec::new(),
@@ -5929,6 +5956,30 @@ fn overlay_left_arrow_empty_prompt_exits_to_dashboard() {
         matches!(outcome, InputOutcome::Action(Action::DashboardOverlayExit)),
         "Left on an empty focused prompt must exit the overlay, got {outcome:?}",
     );
+}
+#[test]
+fn r376_btw_focused_arrows_win_over_dashboard_overlay_navigation() {
+    let (mut app, id) = neutral_overlay_app();
+    for question in ["first", "second"] {
+        crate::app::dispatch::dispatch(
+            Action::SendBtw {
+                question: question.into(),
+                images: Vec::new(),
+            },
+            &mut app,
+        );
+    }
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent.active_pane = crate::app::agent_view::AgentPane::Btw;
+
+    for (key, selected) in [(KeyCode::Left, 0), (KeyCode::Right, 1)] {
+        let outcome = app.handle_input(&key_event(key, KeyModifiers::NONE));
+        assert!(
+            matches!(outcome, InputOutcome::Changed),
+            "the panel must handle {key:?}, got {outcome:?}"
+        );
+        assert_eq!(app.agents[&id].active_btw_tab, selected);
+    }
 }
 /// `/gboom` is opened from an empty prompt, the exact state where the dashboard overlay steals Left/Esc as back-out.
 /// Both must reach the game.
@@ -6226,6 +6277,34 @@ fn overlay_agents_modal_owns_esc_from_scrollback() {
         "closing /agents must leave the dashboard overlay attached",
     );
 }
+/// R-415: a saved side tab behind an unanswered question card must not dead-end Esc: park, then leave for the dashboard.
+#[test]
+fn r415_saved_tab_and_question_card_esc_reaches_the_dashboard() {
+    let (mut app, id) = neutral_overlay_app();
+    install_question_overlay(&mut app, id, 1);
+    app.agents
+        .get_mut(&id)
+        .unwrap()
+        .btw_tabs
+        .push(crate::views::btw_overlay::BtwTab {
+            request_id: None,
+            state: crate::views::btw_overlay::BtwOverlayState::done("q".into(), "a".into()),
+            unread: false,
+        });
+    app.agents.get_mut(&id).unwrap().active_pane = crate::app::agent_view::AgentPane::Prompt;
+    let _ = app.handle_input(&key_event(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(
+        app.agents[&id].active_pane,
+        crate::app::agent_view::AgentPane::Scrollback,
+        "the first Esc parks the card"
+    );
+    let outcome = app.handle_input(&key_event(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(
+        matches!(outcome, InputOutcome::Action(Action::DashboardOverlayExit)),
+        "the next Esc must leave the overlay, got {outcome:?}"
+    );
+}
+
 /// The graduated plan/Q&A back-out also defers to an open modal.
 /// With a single-question Q&A overlay at its back-out top AND a modal open, both `overlay_esc_backs_out` (once the question is parked on
 /// the scrollback) and `overlay_left_backs_out` return false.
@@ -6292,6 +6371,7 @@ fn install_plan_overlay(app: &mut AppView, id: super::super::agent::AgentId) {
         plan_content: Some("p".into()),
     };
     let stashed = crate::views::prompt_widget::StashedPrompt {
+        dictated: Default::default(),
         text: String::new(),
         cursor: 0,
         images: Vec::new(),
@@ -7714,7 +7794,7 @@ fn queue_welcome_at_size_for_regression(
     }
 }
 
-fn paint_welcome_for_regression(app: &mut AppView) {
+pub(crate) fn paint_welcome_for_regression(app: &mut AppView) {
     queue_welcome_for_regression(app).flush(app);
 }
 
@@ -8061,4 +8141,139 @@ fn regression_r3_real_screen_changes_request_redraw() {
         }
         assert!(app.tick(), "state setter {state} must request a frame");
     }
+}
+
+/// R-321: marked repeats and presses without a reported release on a release-capable terminal never quit.
+#[test]
+fn a_held_ctrl_c_never_quits() {
+    use crossterm::event::{KeyEvent, KeyEventState};
+    let ctrl_c = |kind| {
+        Event::Key(KeyEvent {
+            code: KeyCode::Char('c'),
+            modifiers: crossterm::event::KeyModifiers::CONTROL,
+            kind,
+            state: KeyEventState::NONE,
+        })
+    };
+    // (the kind of a held key's repeats, whether a release was seen before)
+    for (repeat, releases) in [
+        (KeyEventKind::Repeat, true),
+        (KeyEventKind::Repeat, false),
+        (KeyEventKind::Press, false),
+        // R-321: where releases are reported, a press with no release since the last one is the key still down
+        (KeyEventKind::Press, true),
+    ] {
+        let mut app = test_app_with_agent();
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        agent.session.start_turn(&mut agent.scrollback);
+        let mut at = Instant::now();
+        let mut send = |app: &mut AppView, kind, after_ms| {
+            at += std::time::Duration::from_millis(after_ms);
+            app.handle_input_at_with_paste_provenance(&ctrl_c(kind), at, PasteProvenance::Terminal)
+        };
+        if releases {
+            send(&mut app, KeyEventKind::Release, 0);
+        }
+        assert!(matches!(
+            send(&mut app, KeyEventKind::Press, 1000),
+            InputOutcome::Action(Action::CancelTurn)
+        ));
+        if !releases && repeat == KeyEventKind::Press {
+            // No evidence of a hold. Even a fast second press confirms the quit armed after cancel.
+            send(&mut app, repeat, 500);
+            assert_pending_quit(&app);
+            assert!(matches!(
+                send(&mut app, repeat, 33),
+                InputOutcome::Action(Action::Quit)
+            ));
+            continue;
+        }
+        // The first repeat comes after the keyboard's delay, the rest close together.
+        for gap in [500, 33, 33, 33, 33, 33] {
+            let outcome = send(&mut app, repeat, gap);
+            assert!(
+                !matches!(outcome, InputOutcome::Action(Action::Quit)),
+                "{repeat:?}: {outcome:?}"
+            );
+        }
+        assert!(app.pending_action.is_none(), "a repeat does not arm it");
+        if releases {
+            send(&mut app, KeyEventKind::Release, 10);
+        }
+        send(&mut app, KeyEventKind::Press, 100);
+        if releases {
+            send(&mut app, KeyEventKind::Release, 10);
+        }
+        assert!(app.pending_action.is_some(), "{repeat:?}: asked once");
+        assert!(matches!(
+            send(&mut app, KeyEventKind::Press, 400),
+            InputOutcome::Action(Action::Quit)
+        ));
+    }
+}
+
+/// R-321: on an idle tab the first press asks to quit; where the terminal reports releases, the repeats of the held key
+/// that arrive as presses (the first one after the keyboard's delay) do not confirm it, and a real second press does.
+#[test]
+fn a_held_ctrl_c_on_an_idle_tab_never_confirms_quit_where_releases_are_reported() {
+    use crossterm::event::{KeyEvent, KeyEventState};
+    let ctrl_c = |kind| {
+        Event::Key(KeyEvent {
+            code: KeyCode::Char('c'),
+            modifiers: crossterm::event::KeyModifiers::CONTROL,
+            kind,
+            state: KeyEventState::NONE,
+        })
+    };
+    let mut app = test_app_with_agent();
+    let mut at = Instant::now();
+    let mut send = |app: &mut AppView, kind, after_ms| {
+        at += std::time::Duration::from_millis(after_ms);
+        app.handle_input_at_with_paste_provenance(&ctrl_c(kind), at, PasteProvenance::Terminal)
+    };
+    send(&mut app, KeyEventKind::Release, 0);
+    send(&mut app, KeyEventKind::Press, 1000);
+    assert!(app.pending_action.is_some(), "the first press asks");
+    for gap in [500, 33, 33, 33] {
+        let outcome = send(&mut app, KeyEventKind::Press, gap);
+        assert!(
+            !matches!(outcome, InputOutcome::Action(Action::Quit)),
+            "{outcome:?}"
+        );
+    }
+    send(&mut app, KeyEventKind::Release, 10);
+    assert!(matches!(
+        send(&mut app, KeyEventKind::Press, 400),
+        InputOutcome::Action(Action::Quit)
+    ));
+}
+
+/// R-325: where releases are reported, a Ctrl+C that follows the last one by a second or more is a new press even if the
+/// release of the plain `c` never came (Ctrl lifted first). Failed before: every later Ctrl+C counted as the key still
+/// down, so Ctrl+C could never ask or confirm quit again.
+#[test]
+fn a_ctrl_c_a_second_after_the_last_is_not_a_held_key() {
+    use crossterm::event::{KeyEvent, KeyEventState};
+    let ctrl_c = |kind| {
+        Event::Key(KeyEvent {
+            code: KeyCode::Char('c'),
+            modifiers: crossterm::event::KeyModifiers::CONTROL,
+            kind,
+            state: KeyEventState::NONE,
+        })
+    };
+    let mut app = test_app_with_agent();
+    let mut at = Instant::now();
+    let mut send = |app: &mut AppView, kind, after_ms| {
+        at += std::time::Duration::from_millis(after_ms);
+        app.handle_input_at_with_paste_provenance(&ctrl_c(kind), at, PasteProvenance::Terminal)
+    };
+    send(&mut app, KeyEventKind::Release, 0);
+    send(&mut app, KeyEventKind::Press, 1000);
+    assert!(app.pending_action.is_some(), "the first press asks");
+    // No release of the `c` is ever reported; the user presses again later, and once more at once
+    assert!(matches!(
+        send(&mut app, KeyEventKind::Press, 5000),
+        InputOutcome::Action(Action::Quit)
+    ));
 }

@@ -1,5 +1,6 @@
 use super::*;
-use crate::remote::{ModelSource, active_model_source};
+use crate::remote::ModelSource;
+use crate::remote::model_source::oai::{Fetched, OaiModelSource};
 
 // ── Fetch ───────────────────────────────────────────────────────────────────
 
@@ -18,6 +19,7 @@ pub(crate) fn build_prefetched_map(
             auth_provider: None,
             api_base_url: m.api_base_url.clone().or(api_base_url_override.clone()),
             mtls_cert_dir: None,
+            prompt_cache_ttl: None,
         };
         map.insert(key, entry);
     }
@@ -44,15 +46,36 @@ pub(crate) fn prefetch_models_outcome_blocking(
     auth: Option<&FuigoAuth>,
     fetch_auth: ModelFetchAuth,
 ) -> ModelsFetchOutcome {
+    models_outcome_blocking(endpoints, auth, fetch_auth, false)
+}
+
+/// [`prefetch_models_outcome_blocking`] for `revalidate`: the cached catalog, whatever its age, is checked with a
+/// conditional GET; a 304 is `NotModified`.
+pub(crate) fn revalidate_models_outcome_blocking(
+    endpoints: &config::EndpointsConfig,
+    auth: Option<&FuigoAuth>,
+    fetch_auth: ModelFetchAuth,
+) -> ModelsFetchOutcome {
+    models_outcome_blocking(endpoints, auth, fetch_auth, true)
+}
+
+fn models_outcome_blocking(
+    endpoints: &config::EndpointsConfig,
+    auth: Option<&FuigoAuth>,
+    fetch_auth: ModelFetchAuth,
+    revalidate: bool,
+) -> ModelsFetchOutcome {
     let prefetch = fetch_models_uncommitted(
         endpoints,
         auth,
         fetch_auth,
         crate::util::config::resolve_remote_fetch_enabled(),
+        revalidate,
     );
     match prefetch {
         ModelsPrefetch::Rejected => ModelsFetchOutcome::AuthRejected,
         ModelsPrefetch::Cached(models) => ModelsFetchOutcome::Cached(models),
+        ModelsPrefetch::NotModified(models) => ModelsFetchOutcome::NotModified(models),
         other => match other.commit() {
             Some(models) => ModelsFetchOutcome::Fetched(models),
             None => ModelsFetchOutcome::Unavailable,
@@ -80,7 +103,7 @@ fn prefetch_uncommitted(
     let remote_fetch_enabled = crate::util::config::resolve_remote_fetch_enabled();
     let models = {
         let _timer = crate::instrumentation_timer!("startup.early_models_fetch");
-        fetch_models_uncommitted(endpoints, auth, fetch_auth, remote_fetch_enabled)
+        fetch_models_uncommitted(endpoints, auth, fetch_auth, remote_fetch_enabled, false)
     };
     let (settings, settings_write) = match auth {
         Some(auth) if remote_fetch_enabled => {
@@ -109,13 +132,15 @@ fn prefetch_models_blocking_gated(
     fetch_auth: ModelFetchAuth,
     remote_fetch_enabled: bool,
 ) -> Option<IndexMap<String, ModelEntry>> {
-    fetch_models_uncommitted(endpoints, auth, fetch_auth, remote_fetch_enabled).commit()
+    fetch_models_uncommitted(endpoints, auth, fetch_auth, remote_fetch_enabled, false).commit()
 }
 
 /// A models fetch not yet written to the disk cache; the commit point decides
 /// whether any state lands.
 pub(in crate::agent::models) enum ModelsPrefetch {
     Cached(IndexMap<String, ModelEntry>),
+    /// A conditional GET answered 304: the cached catalog still holds.
+    NotModified(IndexMap<String, ModelEntry>),
     Fetched(ModelsCacheWrite),
     /// The server answered 401.
     Rejected,
@@ -125,7 +150,7 @@ pub(in crate::agent::models) enum ModelsPrefetch {
 impl ModelsPrefetch {
     fn commit(self) -> Option<IndexMap<String, ModelEntry>> {
         match self {
-            Self::Cached(models) => Some(models),
+            Self::Cached(models) | Self::NotModified(models) => Some(models),
             Self::Fetched(write) => Some(write.commit()),
             Self::Unavailable | Self::Rejected => None,
         }
@@ -134,7 +159,7 @@ impl ModelsPrefetch {
     pub(in crate::agent::models) fn into_deferred_write(self) -> Option<ModelsCacheWrite> {
         match self {
             Self::Fetched(write) => Some(write),
-            Self::Cached(_) | Self::Unavailable | Self::Rejected => None,
+            Self::Cached(_) | Self::NotModified(_) | Self::Unavailable | Self::Rejected => None,
         }
     }
 }
@@ -142,6 +167,7 @@ impl ModelsPrefetch {
 pub(in crate::agent::models) struct ModelsCacheWrite {
     models: IndexMap<String, ModelEntry>,
     etag: Option<String>,
+    last_modified: Option<String>,
     identity: String,
     auth_method: CacheAuthMethod,
     origin: String,
@@ -149,9 +175,9 @@ pub(in crate::agent::models) struct ModelsCacheWrite {
 
 impl ModelsCacheWrite {
     pub(in crate::agent::models) fn commit(self) -> IndexMap<String, ModelEntry> {
-        ModelsCacheManager::new().persist(
+        ModelsCacheManager::new().persist_validated(
             &self.models,
-            self.etag.as_deref(),
+            (self.etag.as_deref(), self.last_modified.as_deref()),
             &self.identity,
             self.auth_method,
             &self.origin,
@@ -165,16 +191,27 @@ fn fetch_models_uncommitted(
     auth: Option<&FuigoAuth>,
     fetch_auth: ModelFetchAuth,
     remote_fetch_enabled: bool,
+    revalidate: bool,
 ) -> ModelsPrefetch {
     let cache_auth = fetch_auth.cache_auth_method();
-    let source = active_model_source(endpoints, fetch_auth);
+    let source = OaiModelSource::new(endpoints, fetch_auth);
     let cache_origin = source.cache_origin();
     let identity = models_cache_identity(auth, endpoints);
 
     let cache = ModelsCacheManager::new();
-    if let Some(cached) = cache.load_fresh(&identity, &cache_auth, &cache_origin) {
-        return ModelsPrefetch::Cached(cached.models);
-    }
+    // `revalidate` asks the server whether the cached catalog, fresh or not, still holds (W-CLI-26).
+    let revalidating = if revalidate {
+        cache.load_matching(&identity, &cache_auth, &cache_origin)
+    } else {
+        if let Some(cached) = cache.load_fresh(&identity, &cache_auth, &cache_origin) {
+            return ModelsPrefetch::Cached(cached.models);
+        }
+        None
+    };
+    let source = match &revalidating {
+        Some(cached) => source.with_validators(cached.etag.clone(), cached.last_modified.clone()),
+        None => source,
+    };
 
     if !remote_fetch_enabled {
         tracing::info!("models fetch skipped: remote_fetch disabled");
@@ -210,7 +247,7 @@ fn fetch_models_uncommitted(
         );
         return ModelsPrefetch::Rejected;
     }
-    let fetched = source.fetch(auth);
+    let fetched = source.fetch_conditional(auth);
     if let Some(m) = &memory {
         let now = crate::auth::api_key_route_memory::unix_now();
         match &fetched {
@@ -222,7 +259,17 @@ fn fetch_models_uncommitted(
         }
     }
     match fetched {
-        Ok(FetchModelsResult { models, etag }) if !models.is_empty() => {
+        Ok(Fetched::NotModified) => match revalidating {
+            Some(cached) => ModelsPrefetch::NotModified(cached.models),
+            None => {
+                tracing::warn!("Models endpoint answered 304 to an unconditional request");
+                ModelsPrefetch::Unavailable
+            }
+        },
+        Ok(Fetched::Models {
+            result: FetchModelsResult { models, etag },
+            last_modified,
+        }) if !models.is_empty() => {
             let api_base_url_override = match fetch_auth {
                 ModelFetchAuth::ApiKey => Some(endpoints.fuigo_api_base_url.clone()),
                 _ => None,
@@ -233,12 +280,13 @@ fn fetch_models_uncommitted(
             ModelsPrefetch::Fetched(ModelsCacheWrite {
                 models: map,
                 etag,
+                last_modified,
                 identity,
                 auth_method: cache_auth,
                 origin: cache_origin,
             })
         }
-        Ok(FetchModelsResult { .. }) => {
+        Ok(Fetched::Models { .. }) => {
             tracing::warn!("Models endpoint returned empty list");
             ModelsPrefetch::Unavailable
         }
@@ -281,10 +329,10 @@ pub(crate) fn resolve_prefetch_env_from_parts(
 
     let model_fetch_auth = ModelFetchAuth::resolve(&endpoints, auth.is_some());
 
-    // A custom address takes an API key only: without one the fetch fails unsent, and spends the boot's one wait for the list.
-    let no_credential = model_fetch_auth == ModelFetchAuth::Session
-        || (endpoints.has_custom_endpoint() && !crate::agent::auth_method::has_fuigo_api_key_env());
-    if auth.is_none() && no_credential {
+    if auth.is_none()
+        && !endpoints.has_custom_endpoint()
+        && model_fetch_auth == ModelFetchAuth::Session
+    {
         return None;
     }
 

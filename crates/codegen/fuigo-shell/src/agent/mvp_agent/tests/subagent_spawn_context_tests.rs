@@ -395,6 +395,7 @@ fn model_entry_with_rate_limit(
         auth_provider: None,
         api_base_url: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
     }
 }
 #[tokio::test]

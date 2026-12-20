@@ -411,7 +411,8 @@ mod tests {
         state.running.insert(think_id);
         state.prepare_layout(80, 8);
         for i in 0..8 {
-            state.push_chunk_to_thinking(think_id, &format!("\nline{}", i + 2));
+            // A space, not a newline: replies keep single newlines (W-TUI-21), and this case needs one growing line
+            state.push_chunk_to_thinking(think_id, &format!(" line{}", i + 2));
             state.prepare_layout(80, 8);
         }
 
@@ -425,6 +426,7 @@ mod tests {
         state.push_block(RenderBlock::session_event(
             crate::scrollback::blocks::SessionEvent::TurnCompleted {
                 elapsed: Some(std::time::Duration::from_secs(1)),
+                tokens: None,
             },
         ));
         state.prepare_layout(80, 8);
@@ -463,7 +465,8 @@ mod tests {
         }
         state.running.insert(think_id);
         state.prepare_layout(80, 8);
-        state.push_chunk_to_thinking(think_id, "\nline2");
+        // A space keeps the answer one line now that single newlines are kept (W-TUI-21)
+        state.push_chunk_to_thinking(think_id, " line2");
         state.prepare_layout(80, 8);
         assert!(state.is_follow_preserve_scroll());
         assert!(state.is_pin_reserve_active());
@@ -473,6 +476,7 @@ mod tests {
         state.push_block(RenderBlock::session_event(
             crate::scrollback::blocks::SessionEvent::TurnCompleted {
                 elapsed: Some(std::time::Duration::from_secs(2)),
+                tokens: None,
             },
         ));
         state.prepare_layout(80, 8);

@@ -677,6 +677,7 @@ pub struct WelcomeRenderParams<'a> {
     pub is_zdr_blocked: bool,
     pub session_picker: Option<&'a [SessionPickerEntry]>,
     pub session_picker_loading: bool,
+    pub session_picker_lanes: &'a crate::views::session_picker::SessionPickerLanes,
     pub compact: bool,
     pub pending_hint: Option<crate::views::shortcuts_bar::PendingHint>,
     pub startup_warnings: &'a [StartupWarning],
@@ -2079,6 +2080,7 @@ fn render_welcome_done(
             &mut SessionPickerRenderCtx {
                 state: session_picker_state,
                 sessions: p.session_picker,
+                lanes: p.session_picker_lanes,
                 loading: p.session_picker_loading,
                 pending_hint: p.pending_hint,
                 shortcuts_area: None,
@@ -2422,6 +2424,7 @@ fn render_welcome_done(
 
 /// Context for session picker rendering.
 pub(crate) struct SessionPickerRenderCtx<'a> {
+    lanes: &'a crate::views::session_picker::SessionPickerLanes,
     pub(crate) state: &'a mut crate::views::picker::PickerState,
     pub(crate) sessions: Option<&'a [SessionPickerEntry]>,
     /// Live working directory (tracks `Effect::SetWorkingDir`), used to pin the current repo's group to the top.
@@ -2473,7 +2476,13 @@ pub(crate) fn render_session_picker(
         crate::app::app_view::filter_session_entries(ctx.sessions, filter_query, ctx.source_filter);
 
     let content_width = area.width; // approximate for truncation
-    let built = build_session_entry_data(entries_data, &filtered_indices, ctx.state, content_width);
+    let built = build_session_entry_data(
+        entries_data,
+        &filtered_indices,
+        ctx.state,
+        content_width,
+        ctx.lanes,
+    );
 
     // Build PickerEntry refs that borrow from `built`.
     let fields_vecs: Vec<Vec<PickerField>> = built
@@ -2536,6 +2545,7 @@ pub(crate) fn render_session_picker(
             &filtered_indices,
             ctx.state,
             content_start,
+            ctx.lanes,
         )
     } else {
         Vec::new()
@@ -2631,7 +2641,7 @@ pub(crate) fn render_session_picker(
         default_shortcuts.clear();
         default_shortcuts.push(HintItem {
             keys: vec![],
-            label: "confirm delete".into(),
+            label: "confirm delete (may be open elsewhere)".into(),
             custom_display: Some("y"),
             description: None,
             pinned: false,
@@ -3132,6 +3142,9 @@ mod tests {
         assert!(!credential_badge_text(None).contains("Logged in"));
     }
 
+    static EMPTY_LANES: std::sync::LazyLock<crate::views::session_picker::SessionPickerLanes> =
+        std::sync::LazyLock::new(Default::default);
+
     fn make_entry(id: &str, summary: &str, repo_name: &str) -> SessionPickerEntry {
         SessionPickerEntry {
             id: id.into(),
@@ -3184,6 +3197,7 @@ mod tests {
             is_zdr_blocked: false,
             session_picker,
             session_picker_loading: false,
+            session_picker_lanes: &EMPTY_LANES,
             compact: false,
             pending_hint: None,
             startup_warnings: &[],
@@ -3564,6 +3578,7 @@ mod tests {
                 &mut SessionPickerRenderCtx {
                     state: &mut state,
                     sessions: Some(&entries),
+                    lanes: &EMPTY_LANES,
                     cwd: std::path::Path::new("/repo"),
                     loading: false,
                     pending_hint: None,
@@ -3636,6 +3651,7 @@ mod tests {
             &mut SessionPickerRenderCtx {
                 state: &mut state,
                 sessions: Some(&entries),
+                lanes: &EMPTY_LANES,
                 cwd: std::path::Path::new("/repo"),
                 loading: false,
                 pending_hint: None,
@@ -3682,7 +3698,7 @@ mod tests {
         ];
         let indices: Vec<usize> = (0..entries.len()).collect();
         let state = PickerState::default();
-        let built = build_session_entry_data(&entries, &indices, &state, 80);
+        let built = build_session_entry_data(&entries, &indices, &state, 80, &EMPTY_LANES);
         let fields_vecs: Vec<Vec<crate::views::picker::PickerField>> =
             built.iter().map(|_| Vec::new()).collect();
 
@@ -3721,7 +3737,7 @@ mod tests {
         ];
         let indices: Vec<usize> = (0..entries.len()).collect();
         let state = PickerState::default();
-        let built = build_session_entry_data(&entries, &indices, &state, 80);
+        let built = build_session_entry_data(&entries, &indices, &state, 80, &EMPTY_LANES);
         let fields_vecs: Vec<Vec<crate::views::picker::PickerField>> =
             built.iter().map(|_| Vec::new()).collect();
 
@@ -3752,7 +3768,7 @@ mod tests {
         ];
         let indices: Vec<usize> = (0..entries.len()).collect();
         let state = PickerState::default();
-        let built = build_session_entry_data(&entries, &indices, &state, 80);
+        let built = build_session_entry_data(&entries, &indices, &state, 80, &EMPTY_LANES);
         let fields_vecs: Vec<Vec<crate::views::picker::PickerField>> =
             built.iter().map(|_| Vec::new()).collect();
 
@@ -3770,7 +3786,7 @@ mod tests {
         let entries: Vec<SessionPickerEntry> = vec![];
         let indices: Vec<usize> = vec![];
         let state = PickerState::default();
-        let built = build_session_entry_data(&entries, &indices, &state, 80);
+        let built = build_session_entry_data(&entries, &indices, &state, 80, &EMPTY_LANES);
         let fields_vecs: Vec<Vec<crate::views::picker::PickerField>> = vec![];
 
         let (result, non_sel) =
@@ -3785,7 +3801,7 @@ mod tests {
         let entries = vec![make_entry("s1", "Fix auth", "fuigo")];
         let indices: Vec<usize> = vec![0];
         let state = PickerState::default();
-        let built = build_session_entry_data(&entries, &indices, &state, 80);
+        let built = build_session_entry_data(&entries, &indices, &state, 80, &EMPTY_LANES);
         let fields_vecs: Vec<Vec<crate::views::picker::PickerField>> =
             built.iter().map(|_| Vec::new()).collect();
 

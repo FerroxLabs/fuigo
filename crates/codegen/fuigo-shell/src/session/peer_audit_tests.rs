@@ -429,11 +429,10 @@ fn peer_audit_child_writer() {
 #[test]
 fn two_processes_append_and_rotate_without_losing_a_line() {
     let dir = tempfile::tempdir().unwrap();
-    let exe = std::env::current_exe().unwrap();
     let run = || {
-        let (exe, home) = (exe.clone(), dir.path().to_path_buf());
+        let home = dir.path().to_path_buf();
         std::thread::spawn(move || {
-            std::process::Command::new(&exe)
+            fuigo_test_support::env::child_command()
                 .args([
                     "--exact",
                     "session::peer_audit::tests::peer_audit_child_writer",
@@ -693,4 +692,78 @@ fn flood_100k_rate_limited_bounds_tables_and_audit_file() {
         "aggregated, not one line per envelope: {lines} lines"
     );
     assert!(size < 2 * 1024 * 1024, "{size} bytes");
+}
+
+#[test]
+fn separate_pair_limits_audit_hashes_both_remote_keys() {
+    use fuigo_peer::host::{PairRef, remote_target};
+    let pair = PairRef([0x4a; 16]);
+    let env = test_envelope("audit-id", "sensitive label", "sensitive message text");
+    let from = remote_target(pair, &env.from);
+    let envelope_event = Event::from_envelope(
+        &env,
+        Some("receiver"),
+        Outcome::Held,
+        Some(&HoldReason::PolicyHold),
+        T0,
+    )
+    .with_remote(&from);
+    let key_event = Event::from_key(
+        &(from, env.message_id.clone()),
+        Some("receiver"),
+        Outcome::Duplicate,
+        None::<&RejectReason>,
+        T0,
+    );
+    for event in [&envelope_event, &key_event] {
+        let line = render(event, 1);
+        assert!(!line.contains(&pair.to_string()));
+        assert!(!line.contains(env.from.host_id()));
+        assert!(!line.contains("sensitive"));
+    }
+    let hashed = envelope_event.from_host.as_deref().unwrap();
+    assert_eq!(hashed.len(), 64);
+    assert_eq!(key_event.from_host.as_deref(), Some(hashed));
+}
+
+#[test]
+fn separate_pair_limits_audit_hashes_the_remote_session() {
+    use fuigo_peer::host::{PairRef, remote_target};
+    let pair = PairRef([0x4a; 16]);
+    let mut env = test_envelope("audit-id", "label", "text");
+    env.from = fuigo_peer::Address::new("0123456789abcdef0123456789abcdef", "remote-session-77", 1)
+        .unwrap();
+    let from = remote_target(pair, &env.from);
+    let envelope_event = Event::from_envelope(
+        &env,
+        Some("receiver"),
+        Outcome::Held,
+        Some(&HoldReason::PolicyHold),
+        T0,
+    )
+    .with_remote(&from);
+    let key_event = Event::from_key(
+        &(from, env.message_id.clone()),
+        Some("receiver"),
+        Outcome::Duplicate,
+        None::<&RejectReason>,
+        T0,
+    );
+    for event in [&envelope_event, &key_event] {
+        assert!(!render(event, 1).contains("remote-session-77"));
+    }
+    let hashed = envelope_event.from_session.as_deref().unwrap();
+    assert_eq!(hashed.len(), 64);
+    assert!(hashed.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_ne!(Some(hashed), envelope_event.from_host.as_deref());
+    assert_eq!(key_event.from_session.as_deref(), Some(hashed));
+    // A local sender keeps its raw session id (the module's rule for local ids).
+    let local = Event::from_envelope(
+        &env,
+        Some("receiver"),
+        Outcome::Held,
+        Some(&HoldReason::PolicyHold),
+        T0,
+    );
+    assert_eq!(local.from_session.as_deref(), Some("remote-session-77"));
 }

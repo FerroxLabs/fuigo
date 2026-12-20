@@ -14,6 +14,7 @@ fn fake_inputs() -> ReportInputs {
             degraded: None,
             backend: "none (no per-command sandbox backend for linux)".to_owned(),
             bwrap: Some("/usr/bin/bwrap".to_owned()),
+            config_warnings: Vec::new(),
         },
         cwd: "/home/alice/project".to_owned(),
         trust: "trusted".to_owned(),

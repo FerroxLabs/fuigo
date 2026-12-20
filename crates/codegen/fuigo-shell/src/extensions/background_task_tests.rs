@@ -323,3 +323,75 @@ fn prefers_running_over_completed_when_trimming() {
         "running row must be retained: {tasks:?}"
     );
 }
+
+#[test]
+fn cancelled_whatever_the_kill_left_behind() {
+    for (code, signal) in [
+        (Some(0), None),
+        (Some(143), None),
+        (None, None),
+        (None, Some("killed")),
+    ] {
+        let mut killed = snapshot(true, code, signal);
+        killed.explicitly_killed = true;
+        let row = BackgroundTaskRow::from_snapshot(killed);
+        assert_eq!(row.status, BackgroundTaskStatus::Failed, "{code:?}");
+        assert!(row.cancelled, "{code:?}");
+        assert_eq!(
+            serde_json::to_value(&row).unwrap()["cancelled"],
+            json!(true)
+        );
+    }
+}
+
+#[test]
+fn unkilled_failure_is_not_cancelled_and_omits_the_field() {
+    let row = BackgroundTaskRow::from_snapshot(snapshot(true, None, Some("killed")));
+    assert_eq!(row.status, BackgroundTaskStatus::Failed);
+    assert!(!row.cancelled);
+    assert!(
+        serde_json::to_value(&row)
+            .unwrap()
+            .get("cancelled")
+            .is_none()
+    );
+}
+
+/// A build from before the `cancelled` field (a copy of the old row) still decodes a snapshot holding a cancelled
+/// task, ignoring the field and reading `failed`. Shipped clients such as the VS Code extension depend on this.
+#[test]
+fn old_shape_decoder_reads_a_snapshot_with_a_cancelled_task() {
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    #[allow(dead_code, reason = "mirror of the old enum, only deserialized")]
+    enum OldStatus {
+        Running,
+        Completed,
+        Failed,
+    }
+    #[derive(Debug, serde::Deserialize)]
+    struct OldRow {
+        task_id: String,
+        status: OldStatus,
+    }
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(rename_all = "snake_case", tag = "sessionUpdate")]
+    enum OldUpdate {
+        BackgroundTasks {
+            tasks: Vec<OldRow>,
+        },
+        #[serde(other)]
+        Unknown,
+    }
+    let mut killed = snapshot(true, None, Some("killed"));
+    killed.explicitly_killed = true;
+    let update = background_tasks_update([killed], &sess(), meta()).expect("fit");
+    let wire = serde_json::to_value(update).unwrap();
+    match serde_json::from_value::<OldUpdate>(wire).unwrap() {
+        OldUpdate::BackgroundTasks { tasks } => {
+            assert_eq!(tasks[0].task_id, "bg-1");
+            assert!(matches!(tasks[0].status, OldStatus::Failed));
+        }
+        OldUpdate::Unknown => panic!("known tag decoded as Unknown"),
+    }
+}

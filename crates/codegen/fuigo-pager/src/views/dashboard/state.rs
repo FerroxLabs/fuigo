@@ -288,13 +288,15 @@ pub enum Grouping {
     State,
     /// Group by working directory (one section per cwd).
     Directory,
+    Repo,
 }
 
 impl Grouping {
     pub fn toggled(self) -> Self {
         match self {
             Self::State => Self::Directory,
-            Self::Directory => Self::State,
+            Self::Directory => Self::Repo,
+            Self::Repo => Self::State,
         }
     }
 }
@@ -386,6 +388,21 @@ impl PersistedDashboard {
 /// Refreshed every render frame off `app.agents`.
 /// Selection is keyed by `DashboardRowId` so a rename / reorder / completion does not invalidate the cursor as long as the row's id is stable.
 pub struct DashboardState {
+    pub(crate) remote: std::collections::HashMap<String, crate::app::roster::Remote>,
+    pub(crate) stop_confirm: Option<(fuigo_peer::Address, Instant)>,
+    pub(crate) tail: Option<(fuigo_peer::Address, i64, Vec<String>)>,
+    pub(crate) tail_loading: bool,
+    pub(crate) tail_offset: usize,
+    pub(crate) tail_page: usize,
+    pub(crate) repos: std::collections::HashMap<String, Option<(String, String)>>,
+    pub(crate) repos_loading: bool,
+    pub(crate) seen: std::collections::HashMap<String, i64>,
+    pub(crate) load_seen: bool,
+    pub(crate) save_grouping: bool,
+    pub(crate) dirty_seen: std::collections::HashMap<String, i64>,
+    pub(crate) changes: std::collections::HashMap<DashboardRowId, (String, i64)>,
+    pub(crate) last_peek: Option<(DashboardRowId, i64)>,
+    pub(crate) search_past: Option<Rect>,
     /// Currently selected row id.
     /// May be `None` when no rows are visible.
     pub selected: Option<DashboardRowId>,
@@ -482,6 +499,9 @@ pub struct DashboardState {
     /// A second gesture on the same row within [`CONFIRM_WINDOW`] deletes it (see [`Self::armed_delete_row`]); otherwise it lapses.
     /// Cleared on any focus change.
     pub delete_confirm: Option<(DashboardRowId, Instant)>,
+    /// For an armed on-disk session: whether some other Fuigo has it open. `None` until the check has answered, and
+    /// nothing is deleted before that. Reset by every arm.
+    pub delete_owner: Option<crate::app::roster::SessionOwner>,
     /// Tick counter for spinner animation.
     /// The counter is bumped by [`Self::tick`] from [`crate::app::app_view::AppView::tick`] (NOT the renderer, which only reads it).
     /// [`super::animation::SPINNER_DIVISOR`] divides the index so the on-screen animation stays under 10 Hz at the ~30 Hz tick rate.
@@ -1260,6 +1280,22 @@ impl DashboardState {
             rename: None,
             error_toast: None,
             delete_confirm: None,
+            delete_owner: None,
+            remote: Default::default(),
+            stop_confirm: None,
+            tail: None,
+            tail_loading: false,
+            tail_offset: 0,
+            tail_page: 0,
+            repos: Default::default(),
+            repos_loading: false,
+            seen: Default::default(),
+            load_seen: false,
+            save_grouping: false,
+            dirty_seen: Default::default(),
+            changes: Default::default(),
+            last_peek: None,
+            search_past: None,
             spinner_tick: 0,
             painted_animations: PaintedAnimations::default(),
             row_rects: Vec::new(),
@@ -1458,6 +1494,7 @@ impl DashboardState {
 
     pub fn arm_delete(&mut self, id: DashboardRowId) {
         self.delete_confirm = Some((id, Instant::now()));
+        self.delete_owner = None;
     }
 
     /// Whether `id` is a chat-conversation roster row, which the dashboard can't delete yet (see [`Self::conversation_row_ids`]).
@@ -1511,6 +1548,10 @@ impl DashboardState {
     /// The dispatch buffer becomes a live filter query and the prompt prefix flips to a yellow `Search:`.
     /// Starts fresh; clears any half-typed dispatch text and the prior filter so the query builds from empty.
     pub fn enter_search_mode(&mut self) {
+        self.focus_new_agent_button();
+        self.set_list_focused(false);
+        self.set_peek(None);
+        self.search_past = None;
         self.search_mode = true;
         self.dispatch.set_text("");
         self.filter = Filter::None;
@@ -1522,6 +1563,7 @@ impl DashboardState {
     /// (Enter instead CONFIRMS; it keeps the filter applied and only flips `search_mode` off; see [`Self::handle_key`].)
     pub fn exit_search_mode(&mut self) {
         self.search_mode = false;
+        self.search_past = None;
         self.dispatch.set_text("");
         self.filter = Filter::None;
         self.manual_scroll_active = false;
@@ -1631,6 +1673,7 @@ impl DashboardState {
     /// Switch grouping (`Ctrl+G`).
     pub fn toggle_grouping(&mut self) {
         self.grouping = self.grouping.toggled();
+        self.save_grouping = true;
         // Section headers only exist in State grouping
         // If the cursor was on a section header and grouping just left State mode, move it somewhere valid so the cursor doesn't vanish
         if self.selected_section.is_some() && !matches!(self.grouping, Grouping::State) {
@@ -1980,16 +2023,20 @@ impl DashboardState {
     pub fn handle_input(&mut self, ev: &Event, registry: &ActionRegistry) -> InputOutcome {
         self.handle_input_with_paste_provenance(
             ev,
+            Instant::now(),
             registry,
             crate::app::app_view::PasteProvenance::Terminal,
+            None,
         )
     }
 
     pub(crate) fn handle_input_with_paste_provenance(
         &mut self,
         ev: &Event,
+        arrived_at: Instant,
         registry: &ActionRegistry,
         paste_provenance: crate::app::app_view::PasteProvenance,
+        peek_agent: Option<&mut crate::app::agent_view::AgentView>,
     ) -> InputOutcome {
         debug_assert!(
             matches!(ev, Event::Paste(_))
@@ -2031,7 +2078,13 @@ impl DashboardState {
         }
 
         match ev {
-            Event::Key(key) if key.kind != KeyEventKind::Release => self.handle_key(key, registry),
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                if let (Some(peek), Some(agent)) = (&self.peek, peek_agent) {
+                    // Peek digits only select a row, so they count as typing until Enter answers.
+                    agent.note_typing(ev, peek.question.is_some(), false);
+                }
+                self.handle_key_at(key, registry, arrived_at)
+            }
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             // Bracketed paste: wrap magic first (never as text); when the peek panel is open it owns the paste (text and images into `peek_reply`),
             // mirroring the Ctrl/Cmd+V chord in `handle_peek_key` (without this, terminals that deliver paste as `Event::Paste` would leak into the
@@ -2503,13 +2556,14 @@ impl DashboardState {
     /// select (toggle) a pending question's option, after which Enter answers the selection.
     ///
     /// `dashboard_owned` is whether the key resolved to a `When::DashboardFocused` registry binding
-    /// (`Ctrl+X` stop, `Shift+↑/↓` reorder, `Shift+Tab` mode, …); those return `None` so the dashboard
+    /// (`Ctrl+X` stop, `Alt+Shift+↑/↓` reorder, `Shift+Tab` mode, …); those return `None` so the dashboard
     /// handler (and the remaining app-global shortcuts) still fire with the panel open.
     ///
     /// Returns `Some` for keys the panel consumes and `None` for keys it leaves to the normal dashboard / global handling.
     fn handle_peek_key(
         &mut self,
         key: &KeyEvent,
+        arrived_at: Instant,
         from_registry: Option<crate::actions::ActionId>,
     ) -> Option<InputOutcome> {
         let dashboard_owned = from_registry.is_some();
@@ -2551,7 +2605,7 @@ impl DashboardState {
             return Some(InputOutcome::Action(Action::DashboardOpenShortcutsHelp));
         }
 
-        // Dashboard-owned chords fall through so the registry actions (Ctrl+X stop, Ctrl+T pin, Shift+↑/↓ reorder, Shift+Tab mode, …) and the
+        // Dashboard-owned chords fall through so the registry actions (Ctrl+X stop, Ctrl+T pin, Alt+Shift+↑/↓ reorder, Shift+Tab mode, …) and the
         // hardcoded Ctrl+/ search toggle keep working with the panel open
         // Keys the peek itself owns are exempt:
         //   - bare / Shift printable chars TYPE into the reply (vim's bare `j`/`k` nav lose
@@ -2562,7 +2616,14 @@ impl DashboardState {
         //; falls through to the reply widget delegation at the bottom
         let is_typing_char = matches!(key.code, KeyCode::Char(_))
             && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT);
+        // Shift+↑/↓ jump between groups (handled in `handle_key`), and Ctrl+W edits a reply that holds text
+        if is_group_jump(key) {
+            return None;
+        }
         let peek_owned = is_typing_char
+            || (key!('w', CONTROL).matches(key)
+                && !self.peek_reply.text().is_empty()
+                && self.peek.as_ref().is_some_and(|p| p.focused))
             || matches!(key.code, KeyCode::Esc | KeyCode::Enter)
             || (matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Tab)
                 && key.modifiers.is_empty());
@@ -2739,7 +2800,9 @@ impl DashboardState {
                         return Some(InputOutcome::Unchanged);
                     }
                     // Otherwise answer the selected option; `peek_number_key` routes to the permission / ask answer action by source
-                    if let Some(action) = super::peek::peek_number_key(self, i + 1) {
+                    if let Some(action) =
+                        super::peek::peek_number_key(self, i + 1, (*key, arrived_at))
+                    {
                         return Some(InputOutcome::Action(action));
                     }
                     return Some(InputOutcome::Unchanged);
@@ -2762,7 +2825,7 @@ impl DashboardState {
         // With a non-empty FOCUSED reply the arrows move the caret WITHIN the text instead (multi-line drafts), so typing then arrowing edits the
         // reply rather than jumping to another agent; they fall through to the widget delegation below
         //
-        // MODIFIED arrows (e.g. `Shift+↑/↓` row reorder) must fall through to the registry actions regardless; matching on `key.code` alone would
+        // MODIFIED arrows (e.g. `Alt+Shift+↑/↓` row reorder) must fall through to the registry actions regardless; matching on `key.code` alone would
         // otherwise swallow them as agent-switch and the peek (shown by default on selection) would make reorder appear broken
         if key.modifiers.is_empty()
             && matches!(key.code, KeyCode::Up | KeyCode::Down)
@@ -2879,7 +2942,7 @@ impl DashboardState {
         // Every OTHER key is CONSUMED (`Unchanged`) rather than left to fall through
         // The dispatch box is HIDDEN while the peek is open, so a `None` here would let editing chords (Backspace, Delete,
         // `Ctrl+W`/`Ctrl+U`/`Ctrl+K`, Home/End, …) leak into and silently mutate the invisible new-session draft behind the panel
-        // Dashboard-owned chords (`Ctrl+X` stop, `Shift+↑/↓` reorder, …), `Ctrl+/`, and `Ctrl+C`/`Ctrl+D` already returned
+        // Dashboard-owned chords (`Ctrl+X` stop, `Alt+Shift+↑/↓` reorder, …), `Ctrl+/`, and `Ctrl+C`/`Ctrl+D` already returned
         // above, so nothing reaching here has a dashboard or row-nav meaning; returning `Unchanged` (not `None`) still lets
         // app-global shortcuts fire off the bubble-up
         Some(InputOutcome::Unchanged)
@@ -2903,7 +2966,7 @@ impl DashboardState {
             return InputOutcome::Unchanged;
         }
         self.last_send_at = Some(Instant::now());
-        if trimmed.starts_with('/') {
+        if !self.dispatch.dictated() && trimmed.starts_with('/') {
             return InputOutcome::Action(Action::DashboardDispatchSlash { text });
         }
         InputOutcome::Action(Action::DashboardDispatch { text, attach })
@@ -2945,7 +3008,12 @@ impl DashboardState {
         }
     }
 
-    fn handle_key(&mut self, key: &KeyEvent, registry: &ActionRegistry) -> InputOutcome {
+    fn handle_key_at(
+        &mut self,
+        key: &KeyEvent,
+        registry: &ActionRegistry,
+        arrived_at: Instant,
+    ) -> InputOutcome {
         // Resolve the registry binding up-front; the toast / delete-confirm clear below needs to know whether this key IS the stop key, and it must
         // run before the peek intercept (the lookup itself is a pure read; the action is honoured further down)
         //
@@ -2978,6 +3046,44 @@ impl DashboardState {
             return outcome;
         }
 
+        if !key!('x').matches(key) {
+            self.stop_confirm = None;
+        }
+        if self.search_mode && self.search_past.is_some() && key!(Enter).matches(key) {
+            return InputOutcome::Action(Action::DashboardSearchPast);
+        }
+        if !self.search_mode
+            && (self.list_focused
+                || (self.dispatch.text().is_empty() && self.selected_remote().is_some()))
+            && !self
+                .peek
+                .as_ref()
+                .is_some_and(|p| p.focused && !self.peek_reply.text().is_empty())
+        {
+            if self.selected_remote().is_some() && self.tail_page > 0 {
+                if key!(PageUp).matches(key) {
+                    self.tail_offset = self.tail_offset.saturating_add(self.tail_page);
+                    return InputOutcome::Changed;
+                }
+                if key!(PageDown).matches(key) {
+                    self.tail_offset = self.tail_offset.saturating_sub(self.tail_page);
+                    return InputOutcome::Changed;
+                }
+            }
+            if key!('u').matches(key)
+                && let Some(id) = self.selected.clone()
+            {
+                self.mark(&id, true);
+                return InputOutcome::Changed;
+            }
+            if key!('x').matches(key) && self.selected_remote().is_some() {
+                if key.kind != KeyEventKind::Press {
+                    return InputOutcome::Unchanged;
+                }
+                return InputOutcome::Action(Action::DashboardRemoteStop);
+            }
+        }
+
         // Free-tier override: Ctrl+O opens the pinned upgrade CTA (when one is live) instead of falling through to the dispatch input
         // Matched on the chord directly; `ToggleYolo` is `When::AgentScreen`-scoped and never resolves here
         // The dispatch re-resolves the slot gate, so a stale flag stays a safe no-op
@@ -3004,10 +3110,10 @@ impl DashboardState {
         // When the peek panel is open it owns the bare keys: the `❯ reply` line is a live editor, Up/Down switch the peeked agent, Enter sends /
         // queues the reply, and Esc closes
         // Routing here first keeps peek typing from leaking into the (hidden) dispatch input or the row-nav / new-session machinery below
-        // Keys the panel doesn't own (registry-bound dashboard chords like Ctrl+X stop or Shift+↑/↓ reorder) return `None`
+        // Keys the panel doesn't own (registry-bound dashboard chords like Ctrl+X stop or Alt+Shift+↑/↓ reorder) return `None`
         // and fall through so the dashboard's registry actions and global shortcuts still fire
         if self.peek.is_some()
-            && let Some(outcome) = self.handle_peek_key(key, from_registry)
+            && let Some(outcome) = self.handle_peek_key(key, arrived_at, from_registry)
         {
             return outcome;
         }
@@ -3272,11 +3378,15 @@ impl DashboardState {
         //  - Bare letters (`j`/`k` vim nav, Space, …) act only when the OVERVIEW is focused; in the input they type. (`j`/`k` additionally require
         //    vim-mode, gated upstream by `lookup_with_mode`.) In search mode every bare letter types into the query
         //  - Shortcuts help (`?`) is the exception: same convenience as arrows (list focused or empty draft). Non-empty draft types.
-        //  - Ctrl combos (pin/stop/group/…) and Shift+arrows (reorder) act regardless of focus; they can't be typed
+        //  - Ctrl combos (pin/stop/group/…) and Alt+Shift+arrows (reorder) act regardless of focus; they can't be typed
         if let Some(id) = from_registry {
             let honor = match key.code {
                 KeyCode::Up | KeyCode::Down if key.modifiers.is_empty() => {
                     self.list_focused || (prompt_empty && !self.search_mode)
+                }
+                // A focused box with text keeps Ctrl+W as "delete a word"; Alt+W always toggles worktree mode
+                KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => {
+                    self.list_focused || prompt_empty
                 }
                 KeyCode::Char(_)
                     if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
@@ -3299,6 +3409,11 @@ impl DashboardState {
             if honor && let Some(outcome) = dashboard_action_for_id(id, &mut self.error_toast) {
                 return outcome;
             }
+        }
+
+        if is_group_jump(key) {
+            let next = key.code == KeyCode::Down;
+            return InputOutcome::Action(Action::DashboardSelectGroup { next });
         }
 
         // `/` is no longer special; it types a literal `/` into the prompt (handled by the widget fall-through below)
@@ -3709,6 +3824,13 @@ impl DashboardState {
                 return InputOutcome::Changed;
             }
 
+            if self.search_mode
+                && self
+                    .search_past
+                    .is_some_and(|r| r.contains((mouse.column, mouse.row).into()))
+            {
+                return InputOutcome::Action(Action::DashboardSearchPast);
+            }
             if let Some(id) = self
                 .row_delete_rects
                 .iter()
@@ -3727,6 +3849,9 @@ impl DashboardState {
                 }
                 self.focus_row(id.clone());
                 self.set_list_focused(true);
+                if matches!(id, DashboardRowId::Roster { .. }) {
+                    return InputOutcome::Action(Action::DashboardStop);
+                }
                 self.arm_delete(id);
                 return InputOutcome::Changed;
             }
@@ -4202,6 +4327,11 @@ fn compose_enter_is_newline(multiline: bool, mod_enter: bool) -> bool {
     multiline != mod_enter
 }
 
+/// Shift+↑/↓: move the cursor to the previous / next group.
+fn is_group_jump(key: &KeyEvent) -> bool {
+    key!(Up, SHIFT).matches(key) || key!(Down, SHIFT).matches(key)
+}
+
 /// Exhaustive map from `ActionId` to `InputOutcome` for dashboard-focused actions.
 /// Adding a new `Dashboard*` `ActionId` without wiring it here is a compile error (there is no `_` arm).
 ///
@@ -4466,6 +4596,7 @@ pub fn load_persisted_from_path(path: &std::path::Path) -> Option<PersistedDashb
         .and_then(|v| v.as_str())
         .and_then(|s| match s {
             "directory" | "dir" => Some(Grouping::Directory),
+            "repo" => Some(Grouping::Repo),
             "state" => Some(Grouping::State),
             _ => None,
         })
@@ -4550,6 +4681,7 @@ fn persisted_dashboard_edit(
     t["grouping"] = toml_edit::value(match p.grouping {
         Grouping::State => "state",
         Grouping::Directory => "directory",
+        Grouping::Repo => "repo",
     });
     let mut pin_arr = toml_edit::Array::new();
     for id in &p.pinned {

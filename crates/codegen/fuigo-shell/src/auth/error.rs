@@ -12,6 +12,9 @@ pub enum AuthError {
     #[error("Token expired. Run `fuigo login` to re-authenticate.")]
     TokenExpiredNoRefresh,
 
+    #[error("The launch token has expired. Restart with a new token.")]
+    LaunchTokenExpired,
+
     /// Server rejected the token (401) with no recovery path.
     #[error("Authentication rejected by server. Run `fuigo login` to re-authenticate.")]
     ServerRejectedNoRecovery,

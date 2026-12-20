@@ -15,7 +15,6 @@ all-features = true
 # entries that no longer match).
 ignore = [
     # --- vulnerability: no fixed version reachable without an upstream release ---
-    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 (fixed 0.7.6): comes in through RustCrypto elliptic-curve 0.13 (p256/p384/ecdsa) under jsonwebtoken `rust_crypto`; the fix needs the not-yet-stable elliptic-curve 0.14 line. Fuigo only VERIFIES ES256/ES384 OIDC id-tokens with it (public key, public signature), so the secret-dependent timing the advisory describes is not exercised." },
     { id = "RUSTSEC-2023-0071", reason = "rsa 0.9.10 (Marvin attack; no stable fixed release, 0.10 is pre-release): reached through jsonwebtoken (RS256/PS256 id-token verification uses the public key only) and gcloud-auth (signs a service-account JWT locally with the user own key; no remote caller can time or retry a private-key operation)." },
     { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.39.4 (fixed 0.41.0): reached only by the wayland-scanner proc-macro, which parses the vendored Wayland protocol XML at build time. Not linked into any shipped binary and never sees untrusted input. (The runtime copies, pptx text extraction and syntect/plist, are upgraded.)" },
     { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.39.4 (fixed 0.41.0): same as RUSTSEC-2026-0194, build-time wayland-scanner only." },
@@ -28,7 +27,6 @@ ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15: unmaintained proc-macro; used by ratatui 0.29 and tikv-jemalloc-ctl at build time." },
     { id = "RUSTSEC-2026-0441", reason = "pin-utils 0.1.0: unmaintained; used by async-std and the aws-smithy crates (a trivial pin macro)." },
     { id = "RUSTSEC-2026-0206", reason = "rustybuzz 0.20.1: unmaintained; used by pdf_oxide and the vendored usvg." },
-    { id = "RUSTSEC-2026-0249", reason = "smartstring 1.0.1: unmaintained; used only by the rhai scripting engine." },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser 0.25.1: unmaintained; used by fontdb, pdf_oxide and rustybuzz." },
     { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml 0.2.11: unmaintained; used only by serde_yaml 0.9." },
     { id = "RUSTSEC-2024-0320", reason = "yaml-rust 0.4.5: unmaintained; used only by syntect (bundled theme loading)." },

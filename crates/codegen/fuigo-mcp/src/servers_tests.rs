@@ -313,6 +313,8 @@ fn safe_stdio_child_drop_without_entered_runtime_reaps_child() {
         let (transport, _stderr) = SafeTokioChildProcess::spawn(
             cmd,
             None,
+            ProcessScope::new(),
+            None,
             "test".to_string(),
             fuigo_session_events::EventWriter::noop(),
         )
@@ -358,6 +360,8 @@ async fn scope_kill_all_reaps_enrolled_mcp_child_while_owner_wedged() {
     let (mut child_process, _stderr) = SafeTokioChildProcess::spawn(
         cmd,
         Some(&scope),
+        ProcessScope::new(),
+        None,
         "wedge-test".to_string(),
         fuigo_session_events::EventWriter::noop(),
     )
@@ -632,6 +636,7 @@ async fn acp_clients_are_not_liveness_watched() {
             headers: vec![],
             local_agent_endpoint: false,
             bearer_token_file: None,
+            headers_helper: None,
         },
         None,
         None,
@@ -904,6 +909,7 @@ fn test_tool_timeout_for_returns_per_tool_override() {
             headers: vec![],
             local_agent_endpoint: false,
             bearer_token_file: None,
+            headers_helper: None,
         },
         Some(&overrides),
         None,
@@ -929,6 +935,7 @@ fn test_tool_timeout_for_empty_map_returns_default() {
             headers: vec![],
             local_agent_endpoint: false,
             bearer_token_file: None,
+            headers_helper: None,
         },
         Some(&overrides),
         None,
@@ -1319,7 +1326,10 @@ fn test_import_shared_clients_skips_config_collisions() {
     pool_clients.insert("github".to_string(), make_test_client("github"));
     pool_clients.insert("linear".to_string(), make_test_client("linear"));
     let pool = SharedMcpPool {
+        parent: Default::default(),
         clients: pool_clients,
+        leases: HashMap::new(),
+        settings: HashMap::new(),
         configs: vec![],
         meta_config_map: McpMetaConfigMap::new(),
     };
@@ -1637,6 +1647,7 @@ fn should_recover_service_error_http_mcperror_recoverable() {
         &mcp_service_err(-32603),
         true,
         false,
+        false,
     ));
 }
 
@@ -1645,6 +1656,7 @@ fn should_recover_service_error_http_mcperror_invalid_params_skipped() {
     assert!(!should_recover_service_error(
         &mcp_service_err(-32602),
         true,
+        false,
         false,
     ));
 }
@@ -1655,6 +1667,7 @@ fn should_recover_service_error_stdio_mcperror_not_recovered() {
         &mcp_service_err(-32603),
         false,
         false,
+        false,
     ));
 }
 
@@ -1663,6 +1676,7 @@ fn should_recover_service_error_mcperror_at_most_once_per_dispatch() {
     assert!(!should_recover_service_error(
         &mcp_service_err(-32603),
         true,
+        false,
         true,
     ));
 }
@@ -1674,13 +1688,18 @@ fn should_recover_service_error_http_mcperror_auth_rejection_not_recovered() {
         "Unauthorized: token expired",
         None,
     ));
-    assert!(!should_recover_service_error(&auth_err, true, false));
+    assert!(!should_recover_service_error(&auth_err, true, false, false));
     let session_err = ServiceError::McpError(rmcp::ErrorData::new(
         rmcp::model::ErrorCode(-32603),
         "session not found",
         None,
     ));
-    assert!(should_recover_service_error(&session_err, true, false));
+    assert!(should_recover_service_error(
+        &session_err,
+        true,
+        false,
+        false
+    ));
 }
 
 #[test]
@@ -1688,16 +1707,19 @@ fn should_recover_service_error_transport_errors_always_recover() {
     assert!(should_recover_service_error(
         &ServiceError::TransportClosed,
         true,
+        false,
         false
     ));
     assert!(should_recover_service_error(
         &ServiceError::TransportClosed,
+        false,
         false,
         false
     ));
     assert!(should_recover_service_error(
         &ServiceError::TransportClosed,
         true,
+        false,
         true
     ));
 }
@@ -1707,6 +1729,7 @@ fn should_recover_service_error_other_non_transport_not_recovered() {
     assert!(!should_recover_service_error(
         &ServiceError::UnexpectedResponse,
         true,
+        false,
         false
     ));
     assert!(!should_recover_service_error(
@@ -1714,6 +1737,7 @@ fn should_recover_service_error_other_non_transport_not_recovered() {
             timeout: std::time::Duration::from_secs(30),
         },
         true,
+        false,
         false
     ));
 }
@@ -1725,6 +1749,7 @@ async fn recover_and_retry_surfaces_original_error_when_recover_fails() {
         headers: vec![],
         local_agent_endpoint: false,
         bearer_token_file: None,
+        headers_helper: None,
     };
     let overrides = McpClientTimeoutOverrides {
         startup_timeout_sec: Some(1),
@@ -2217,19 +2242,26 @@ fn fake_http_client_with_overrides(
             headers: vec![],
             local_agent_endpoint: false,
             bearer_token_file: None,
+            headers_helper: None,
         },
         Some(&overrides),
         None,
     ))
 }
 
-fn fake_echo_tool() -> McpErasedTool {
+/// The tool for `client`, published as server `fake` the way `run` finds it (R-149 (4): a parked call sends only to
+/// the published client).
+fn fake_echo_tool(client: &Arc<McpClient>) -> McpErasedTool {
+    let mut state = McpState::new(vec![]);
+    state
+        .owned_clients
+        .insert("fake".to_string(), Arc::clone(client));
     McpErasedTool {
         tool: McpTool::new(
             "echo".to_string(),
             "echo desc".to_string(),
             "fake".to_string(),
-            Arc::new(Mutex::new(McpState::new(vec![]))),
+            Arc::new(Mutex::new(state)),
             serde_json::json!({"type": "object"}),
             None,
         ),
@@ -2444,6 +2476,8 @@ async fn fake_stdio_client_with_overrides(overrides: McpClientTimeoutOverrides) 
     let (transport, _stderr) = SafeTokioChildProcess::spawn(
         cmd,
         None,
+        ProcessScope::new(),
+        None,
         "stdio-srv".to_string(),
         fuigo_session_events::EventWriter::noop(),
     )
@@ -2648,6 +2682,7 @@ async fn fake_http_auth_client_with_overrides(
             headers: vec![],
             local_agent_endpoint: false,
             bearer_token_file: None,
+            headers_helper: None,
         },
         Arc::new(tokio::sync::Mutex::new(manager)),
         crate::credentials::ObservedAccessToken::default(),
@@ -2743,6 +2778,7 @@ async fn the_fallback_gate_and_its_budget_read_the_same_transport_fact() {
         headers: vec![],
         local_agent_endpoint: false,
         bearer_token_file: None,
+        headers_helper: None,
     };
     let auth_manager = Arc::new(tokio::sync::Mutex::new(
         crate::http_policy::auth_manager("http://127.0.0.1:1/mcp")
@@ -2754,6 +2790,8 @@ async fn the_fallback_gate_and_its_budget_read_the_same_transport_fact() {
     fuigo_tools::util::detach_command(&mut cmd);
     let (stdio_transport, _stderr) = SafeTokioChildProcess::spawn(
         cmd,
+        None,
+        ProcessScope::new(),
         None,
         "stdio-srv".to_string(),
         fuigo_session_events::EventWriter::noop(),
@@ -3057,7 +3095,7 @@ async fn handshake_negotiates_modern_discover_without_initialize() {
         "a modern server must never receive initialize"
     );
 
-    let tool = fake_echo_tool();
+    let tool = fake_echo_tool(&client);
     let ew = fuigo_session_events::EventWriter::noop();
     let mut reconnect = false;
     let mut is_timeout = false;
@@ -3113,11 +3151,39 @@ async fn http_transport_sends_default_user_agent_on_initialize() {
     );
 }
 
+/// R-149 (4): a not-yet-Ready client that is no longer the published one (its server was removed between `run`'s
+/// lookup and the call) fails after the park and sends no `tools/call`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_to_a_client_removed_before_the_park_sends_nothing() {
+    let (url, handles) = spawn_fake_mcp(CallToolBehavior::HangThenOk { hang_ms: 0 }).await;
+    let client = fake_http_client(&url, 5);
+    let tool = fake_echo_tool(&client);
+    tool.tool.mcp_state.lock().await.owned_clients.clear();
+    let tmp = tempfile::tempdir().unwrap();
+    let ew = fuigo_session_events::EventWriter::open_at(tmp.path());
+    let (mut reconnect, mut is_timeout) = (false, false);
+    let out = tool
+        .try_call_tool(
+            &client,
+            &serde_json::json!({}),
+            &mut reconnect,
+            &mut is_timeout,
+            &ew,
+        )
+        .await;
+    assert!(out.is_err(), "(4) the call to a removed server succeeded");
+    assert_eq!(
+        handles.calls.load(Ordering::SeqCst),
+        0,
+        "(4) the call was sent to a removed server"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn try_call_tool_http_mcperror_recovers_then_retry_succeeds() {
     let (url, handles) = spawn_fake_mcp(CallToolBehavior::ErrorThenOk { code: -32603 }).await;
     let client = fake_http_client(&url, 5);
-    let tool = fake_echo_tool();
+    let tool = fake_echo_tool(&client);
     let tmp = tempfile::tempdir().unwrap();
     let ew = fuigo_session_events::EventWriter::open_at(tmp.path());
 
@@ -3169,7 +3235,7 @@ async fn try_call_tool_http_mcperror_recovers_then_retry_succeeds() {
 async fn try_call_tool_http_retry_failure_surfaces_retry_error() {
     let (url, handles) = spawn_fake_mcp(CallToolBehavior::AlwaysError { code: -32603 }).await;
     let client = fake_http_client(&url, 5);
-    let tool = fake_echo_tool();
+    let tool = fake_echo_tool(&client);
     let ew = fuigo_session_events::EventWriter::noop();
 
     let mut reconnect = false;
@@ -3199,7 +3265,7 @@ async fn try_call_tool_http_retry_failure_surfaces_retry_error() {
 async fn try_call_tool_http_invalid_params_not_recovered() {
     let (url, handles) = spawn_fake_mcp(CallToolBehavior::AlwaysError { code: -32602 }).await;
     let client = fake_http_client(&url, 5);
-    let tool = fake_echo_tool();
+    let tool = fake_echo_tool(&client);
     let ew = fuigo_session_events::EventWriter::noop();
 
     let mut reconnect = false;
@@ -3241,7 +3307,7 @@ async fn mrtr_declined_elicitation_is_noted_ahead_of_the_call_result() {
     let ew = fuigo_session_events::EventWriter::noop();
     let mut reconnect = false;
     let mut is_timeout = false;
-    let out = fake_echo_tool()
+    let out = fake_echo_tool(&client)
         .try_call_tool(
             &client,
             &serde_json::json!({"q": 1}),
@@ -3294,7 +3360,7 @@ async fn try_call_tool_mrtr_form_elicitation_round_trip() {
         )));
     });
 
-    let tool = fake_echo_tool();
+    let tool = fake_echo_tool(&client);
     let ew = fuigo_session_events::EventWriter::noop();
     let mut reconnect = false;
     let mut is_timeout = false;
@@ -3378,7 +3444,7 @@ async fn mrtr_declined_elicitation_is_noted_after_transport_recovery() {
     let ew = fuigo_session_events::EventWriter::noop();
     let mut reconnect = false;
     let mut is_timeout = false;
-    let out = fake_echo_tool()
+    let out = fake_echo_tool(&client)
         .try_call_tool(
             &client,
             &serde_json::json!({}),
@@ -3420,7 +3486,7 @@ async fn try_call_tool_mrtr_round_survives_transport_recovery() {
         )));
     });
 
-    let tool = fake_echo_tool();
+    let tool = fake_echo_tool(&client);
     let ew = fuigo_session_events::EventWriter::noop();
     let mut reconnect = false;
     let mut is_timeout = false;
@@ -3490,7 +3556,7 @@ async fn try_call_tool_mrtr_url_elicitation_with_state_only_round() {
             .send(crate::elicitation::accept_result(None));
     });
 
-    let tool = fake_echo_tool();
+    let tool = fake_echo_tool(&client);
     let ew = fuigo_session_events::EventWriter::noop();
     let mut reconnect = false;
     let mut is_timeout = false;
@@ -3538,7 +3604,7 @@ async fn try_call_tool_mrtr_url_elicitation_with_state_only_round() {
 async fn try_call_tool_http_outer_timeout_resets_transport_no_retry() {
     let (url, handles) = spawn_fake_mcp(CallToolBehavior::HangThenOk { hang_ms: 3000 }).await;
     let client = fake_http_client(&url, 1);
-    let tool = fake_echo_tool();
+    let tool = fake_echo_tool(&client);
     let ew = fuigo_session_events::EventWriter::noop();
 
     let mut reconnect = false;
@@ -3590,7 +3656,7 @@ async fn try_call_tool_http_retry_timeout_surfaces_timeout() {
     })
     .await;
     let client = fake_http_client(&url, 1);
-    let tool = fake_echo_tool();
+    let tool = fake_echo_tool(&client);
     let ew = fuigo_session_events::EventWriter::noop();
 
     let mut reconnect = false;
@@ -3629,6 +3695,7 @@ async fn test_reset_transport_succeeds_for_http_client() {
         headers: vec![],
         local_agent_endpoint: false,
         bearer_token_file: None,
+        headers_helper: None,
     };
     let client = McpClient::new_http("example-mcp".to_string(), config, None, None);
     assert!(client.reset_transport().await);
@@ -3647,6 +3714,7 @@ async fn test_reset_transport_is_idempotent() {
         headers: vec![],
         local_agent_endpoint: false,
         bearer_token_file: None,
+        headers_helper: None,
     };
     let client = McpClient::new_http("example-mcp".to_string(), config, None, None);
 
@@ -3662,6 +3730,7 @@ async fn test_reset_transport_makes_ensure_initialized_retry_handshake() {
         headers: vec![],
         local_agent_endpoint: false,
         bearer_token_file: None,
+        headers_helper: None,
     };
     let client = McpClient::new_http("test".to_string(), config, None, None);
 
@@ -3817,6 +3886,8 @@ async fn try_call_tool_reconnects_then_succeeds_after_retriable_transport_error(
             elicitation_tx: Arc::new(parking_lot::Mutex::new(None)),
             request_tracker: Default::default(),
             service_id: Default::default(),
+            pooled: false,
+            pool_runtime: None,
             progress: Default::default(),
             progress_generation: 0,
         };
@@ -3935,6 +4006,8 @@ async fn watched_live_client(name: &str) -> Arc<McpClient> {
         elicitation_tx: Arc::new(parking_lot::Mutex::new(None)),
         request_tracker: Default::default(),
         service_id: Default::default(),
+        pooled: false,
+        pool_runtime: None,
         progress: Default::default(),
         progress_generation: 0,
     };
@@ -3956,6 +4029,7 @@ async fn watched_live_client(name: &str) -> Arc<McpClient> {
             headers: Vec::new(),
             local_agent_endpoint: false,
             bearer_token_file: None,
+            headers_helper: None,
         },
         None,
         None,
@@ -4177,6 +4251,7 @@ fn new_http_propagates_expose_image_base64_override_to_getter() {
         headers: vec![],
         local_agent_endpoint: false,
         bearer_token_file: None,
+        headers_helper: None,
     };
     let overrides = McpClientTimeoutOverrides {
         expose_image_base64: Some(true),
@@ -4218,6 +4293,7 @@ async fn ensure_initialized_concurrent_callers_never_see_legacy_fast_fail() {
         headers: vec![],
         local_agent_endpoint: false,
         bearer_token_file: None,
+        headers_helper: None,
     };
     let overrides = McpClientTimeoutOverrides {
         startup_timeout_sec: Some(1),
@@ -4261,6 +4337,7 @@ async fn ensure_initialized_parked_caller_retries_after_notify() {
         headers: vec![],
         local_agent_endpoint: false,
         bearer_token_file: None,
+        headers_helper: None,
     };
     let overrides = McpClientTimeoutOverrides {
         startup_timeout_sec: Some(1),
@@ -4312,6 +4389,7 @@ async fn ensure_initialized_inflight_wait_times_out_when_holder_silent() {
         headers: vec![],
         local_agent_endpoint: false,
         bearer_token_file: None,
+        headers_helper: None,
     };
     let overrides = McpClientTimeoutOverrides {
         startup_timeout_sec: Some(0),
@@ -4356,6 +4434,7 @@ async fn ensure_initialized_drop_guard_restores_state_after_holder_aborted() {
         headers: vec![],
         local_agent_endpoint: false,
         bearer_token_file: None,
+        headers_helper: None,
     };
     let overrides = McpClientTimeoutOverrides {
         startup_timeout_sec: Some(10),
@@ -4489,6 +4568,7 @@ async fn is_healthy_pending_returns_false() {
         headers: vec![],
         local_agent_endpoint: false,
         bearer_token_file: None,
+        headers_helper: None,
     };
     let client = McpClient::new_http("pending".to_string(), config, None, None);
     assert!(matches!(
@@ -4514,6 +4594,7 @@ async fn is_healthy_pending_does_not_block_on_handshake() {
         headers: vec![],
         local_agent_endpoint: false,
         bearer_token_file: None,
+        headers_helper: None,
     };
     let overrides = McpClientTimeoutOverrides {
         startup_timeout_sec: Some(10),
@@ -4645,6 +4726,8 @@ async fn client_handler_routes_tools_changed() {
         elicitation_tx: Arc::new(parking_lot::Mutex::new(None)),
         request_tracker: Default::default(),
         service_id: Default::default(),
+        pooled: false,
+        pool_runtime: None,
         progress: Default::default(),
         progress_generation: 0,
     };
@@ -4716,6 +4799,9 @@ fn probe_ctx<'a>(
         scope: None,
         discovery: McpOauthDiscovery::Network,
         send_grok_agent_id_header: false,
+        deferred: HashMap::new(),
+        deferred_check: None,
+        stdio_scopes: HashMap::new(),
     }
 }
 
@@ -5452,11 +5538,14 @@ async fn p86_stdio_mcp_servers_never_see_parent_credentials() {
     fuigo_tools::util::shell_env_policy::register_credential_env_names(["P86_CORP_KEY"]);
     let dir = tempfile::tempdir().unwrap();
     let events = fuigo_session_events::EventWriter::noop();
-    let ctx = session_test_ctx(&events);
-    for selected in [false, true] {
-        let marker = dir
-            .path()
-            .join(if selected { "selected" } else { "default" });
+    // F2 A2: a deferred start is the same spawn, so the same rules hold for it.
+    for (selected, deferred) in [(false, false), (true, false), (false, true), (true, true)] {
+        let ctx = session_test_ctx(&events).with_deferred(if deferred {
+            HashMap::from([("p86".to_string(), vec![])])
+        } else {
+            HashMap::new()
+        });
+        let marker = dir.path().join(format!("{selected}-{deferred}"));
         let flux = if selected {
             "test \"$FLUX_API_KEY\" = fake-p86-selected"
         } else {
@@ -5480,6 +5569,10 @@ async fn p86_stdio_mcp_servers_never_see_parent_credentials() {
         let client = start_mcp_server(acp::McpServer::Stdio(server), None, None, None, &ctx)
             .await
             .expect("local MCP probe should spawn");
+        if deferred {
+            // The probe exits without answering, so the handshake fails; only the spawn matters here.
+            let _ = client.ensure_initialized().await;
+        }
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !std::fs::read_to_string(&marker).is_ok_and(|contents| contents == "1") {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -5487,7 +5580,7 @@ async fn p86_stdio_mcp_servers_never_see_parent_credentials() {
         })
         .await
         .unwrap_or_else(|_| {
-            panic!("selected={selected}: the MCP child or grandchild saw a parent credential")
+            panic!("selected={selected} deferred={deferred}: the MCP child or grandchild saw a parent credential")
         });
         drop(client);
     }
@@ -5632,6 +5725,8 @@ async fn spawn_into_a_closed_scope_fails_fast() {
     let result = SafeTokioChildProcess::spawn(
         cmd,
         Some(&scope),
+        ProcessScope::new(),
+        None,
         "closed-scope".to_string(),
         fuigo_session_events::EventWriter::noop(),
     )
@@ -5893,12 +5988,15 @@ async fn probe_connect_failure_surfaces_instead_of_legacy_fallback() {
         headers: vec![],
         local_agent_endpoint: false,
         bearer_token_file: None,
+        headers_helper: None,
     };
     let http_client = McpClient::build_http_client(
         &config,
         "fake",
         crate::mcp_http_client::WarnBudget::default(),
+        &mut None,
     )
+    .await
     .expect("client builds");
     let transport = StreamableHttpClientTransport::with_client(
         http_client,
@@ -6964,4 +7062,688 @@ fn s11_f4_configured_mcp_header_values_are_recorded_as_sent() {
         !scrub(&echoed).contains(TOKEN),
         "the configured header value was not recorded"
     );
+}
+
+/// F2 A1: before Ready, `server_instructions` returns the cached text, so the preamble is the same cold and warm.
+#[tokio::test]
+async fn server_instructions_fall_back_to_the_cached_text_before_ready() {
+    let client = McpClient::new_http(
+        "cached".to_string(),
+        HttpConfig {
+            url: "http://127.0.0.1:9/mcp".to_string(),
+            headers: vec![],
+            local_agent_endpoint: false,
+            bearer_token_file: None,
+            headers_helper: None,
+        },
+        None,
+        None,
+    );
+    assert_eq!(client.server_instructions().await, None);
+    client.set_cached_instructions(Some("Use search first.".to_string()));
+    assert_eq!(
+        client.server_instructions().await.as_deref(),
+        Some("Use search first.")
+    );
+    assert_eq!(client.live_instructions().await, None);
+}
+
+/// F2 A1 (L-265): the Blocking wait may return only when every handshaking server is cached.
+#[test]
+fn all_handshaking_cached_needs_every_pending_server_cached() {
+    let mut state = McpState::new(vec![]);
+    assert!(state.try_start_init());
+    state.mark_servers_initializing(vec!["a".to_string(), "b".to_string()]);
+    state.cached.insert("a".to_string());
+    assert!(!state.all_handshaking_cached());
+    state.cached.insert("b".to_string());
+    assert!(state.all_handshaking_cached());
+}
+
+/// R-144 (3): converting a list into registrations does not move this session's `listed_tools` baseline; only a
+/// caller that accepts the registrations records it.
+#[tokio::test]
+async fn registrations_from_tools_leaves_listed_tools_alone() {
+    let client = McpClient::new_http(
+        "listed".to_string(),
+        HttpConfig {
+            url: "http://127.0.0.1:9/mcp".to_string(),
+            headers: vec![],
+            local_agent_endpoint: false,
+            bearer_token_file: None,
+            headers_helper: None,
+        },
+        None,
+        None,
+    );
+    let state = Arc::new(Mutex::new(McpState::new(vec![])));
+    let tool: rmcp::model::Tool = serde_json::from_value(serde_json::json!({
+        "name": "search",
+        "inputSchema": {"type": "object", "properties": {}},
+    }))
+    .expect("tool");
+    let regs = client
+        .registrations_from_tools(vec![tool], Arc::clone(&state))
+        .await;
+    assert_eq!(regs.len(), 1);
+    assert!(state.lock().await.listed_tools.is_empty());
+}
+
+/// R-144 (1): a retained server still `cached` (its handshake not yet reconciled) is restarted by a config diff:
+/// reported removed and added, and forgotten.
+#[test]
+fn a_config_diff_restarts_a_retained_cached_server() {
+    let a = make_http_server("a", "http://127.0.0.1:9/a");
+    let b = make_http_server("b", "http://127.0.0.1:9/b");
+    let c = make_http_server("c", "http://127.0.0.1:9/c");
+    let mut state = McpState::new(vec![a.clone(), c.clone()]);
+    state.cached.insert("a".to_string());
+    state.relist_after_settle.insert("a".to_string());
+    let diff = state
+        .update_configs_diff(vec![a, b, c])
+        .expect("adding b is a diff");
+    assert!(diff.removed.contains(&"a".to_string()), "{diff:?}");
+    assert!(diff.added.contains(&"a".to_string()), "{diff:?}");
+    assert_eq!(diff.retained, vec!["c".to_string()]);
+    assert!(state.cached.is_empty());
+    assert!(state.relist_after_settle.is_empty());
+}
+
+// ── F2 A2: deferred stdio start ──────────────────────────────────────
+
+fn deferred_tool(name: &str) -> rmcp::model::Tool {
+    serde_json::from_value(serde_json::json!({
+        "name": name, "inputSchema": {"type": "object", "properties": {}},
+    }))
+    .expect("tool")
+}
+
+/// Start `command` under a context that defers it, with `search` as its cached tool.
+async fn deferred_client(
+    name: &str,
+    command: &str,
+    args: Vec<String>,
+    startup_timeout_sec: u64,
+) -> Arc<McpClient> {
+    let server = acp::McpServerStdio::new(name, PathBuf::from(command)).args(args);
+    deferred_client_of(server, startup_timeout_sec, Arc::new(|_| None)).await
+}
+
+async fn deferred_client_of(
+    server: acp::McpServerStdio,
+    startup_timeout_sec: u64,
+    check: DeferredStartCheck,
+) -> Arc<McpClient> {
+    let events = fuigo_session_events::EventWriter::noop();
+    let ctx = session_test_ctx(&events)
+        .with_deferred(HashMap::from([(
+            server.name.clone(),
+            vec![deferred_tool("search")],
+        )]))
+        .with_deferred_check(check);
+    let overrides = McpClientTimeoutOverrides {
+        startup_timeout_sec: Some(startup_timeout_sec),
+        ..Default::default()
+    };
+    Arc::new(
+        start_mcp_server(
+            acp::McpServer::Stdio(server),
+            Some(&overrides),
+            None,
+            None,
+            &ctx,
+        )
+        .await
+        .expect("a deferred start cannot fail before its first use"),
+    )
+}
+
+/// A stdio MCP server in plain sh: one line in `$1` per process started; `$2` runs before it answers `initialize`.
+#[cfg(unix)]
+const SH_SERVER: &str = r#"echo $$ >> "$1"
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) eval "$2"; printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"f","version":"0"}}}\n' "$id";;
+    *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"live","inputSchema":{"type":"object"}}]}}\n' "$id";;
+    *'"method":"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"called it"}]}}\n' "$id";;
+  esac
+done"#;
+
+#[cfg(unix)]
+async fn deferred_sh_server(name: &str, marker: &std::path::Path, before: &str) -> Arc<McpClient> {
+    let args = vec![
+        "-c".to_string(),
+        SH_SERVER.to_string(),
+        "sh".to_string(),
+        marker.to_string_lossy().into_owned(),
+        before.to_string(),
+    ];
+    deferred_client(name, "/bin/sh", args, 20).await
+}
+
+fn starts(marker: &std::path::Path) -> usize {
+    std::fs::read_to_string(marker).map_or(0, |s| s.lines().count())
+}
+
+/// P-66: nothing is spawned by building, listing, health or instructions; ten concurrent first uses spawn once, and
+/// the session hears one `Ready`. After that the live list is served.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_deferred_server_spawns_once_on_first_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("starts");
+    let client = deferred_sh_server("lazy", &marker, "").await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    client.set_event_tx(Some(tx));
+    let state = Arc::new(Mutex::new(McpState::new(vec![])));
+
+    let (tools, regs) = client
+        .get_tools_and_registrations(Arc::clone(&state))
+        .await
+        .expect("cached list");
+    assert_eq!((tools[0].name.as_ref(), regs.len()), ("search", 1));
+    assert!(
+        client.is_healthy().await,
+        "an idle deferred server is usable"
+    );
+    assert!(client.is_deferred().await && client.starts_on_first_use());
+    assert_eq!(client.state_kind().await, ClientStateKind::Pending);
+    assert_eq!(starts(&marker), 0, "listing started the server");
+
+    use fuigo_tool_runtime::Tool as _;
+    state
+        .lock()
+        .await
+        .owned_clients
+        .insert("lazy".into(), Arc::clone(&client));
+    let calls = futures::future::join_all((0..10).map(|_| {
+        regs[0].tool.run(
+            fuigo_tool_runtime::ToolCallContext::default(),
+            serde_json::json!({}),
+        )
+    }))
+    .await;
+    for call in calls {
+        assert!(format!("{:?}", call.expect("tool call")).contains("called it"));
+    }
+    assert_eq!(starts(&marker), 1, "single flight");
+    assert!(!client.is_deferred().await);
+    assert!(matches!(rx.try_recv(), Ok(McpClientEvent::Ready { .. })));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(McpClientEvent::ToolsChanged { .. })
+    ));
+    assert!(
+        rx.try_recv().is_err(),
+        "one Ready and one ToolsChanged only"
+    );
+    let (tools, _) = client.get_tools_and_registrations(state).await.unwrap();
+    assert_eq!(tools[0].name.as_ref(), "live");
+}
+
+/// A stdio server whose every `tools/call` answers a text block and the PNG at `$1` as an image block.
+#[cfg(unix)]
+const SH_IMAGE_SERVER: &str = r#"while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"f","version":"0"}}}\n' "$id";;
+    *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"shot","inputSchema":{"type":"object"}}]}}\n' "$id";;
+    *'"method":"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"Took a screenshot"},{"type":"image","data":"%s","mimeType":"image/png"}]}}\n' "$id" "$(base64 < "$1" | tr -d '\n')";;
+  esac
+done"#;
+
+/// R-449 note 4: a direct MCP call through `McpErasedTool::run` (the production path) saves its first image as a PNG
+/// preview named by its call id when the attached client draws thumbnails, and writes nothing when it does not. The
+/// tool's text is unchanged and carries no path either way.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_direct_mcp_image_call_saves_a_preview_only_for_a_client_that_draws_it() {
+    use fuigo_tool_runtime::Tool as _;
+    use fuigo_tools::types::resources::{
+        InlineImagePreviews, Resources, SessionFolder, SessionFolderWriter,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("shot.png");
+    image::RgbaImage::from_fn(64, 64, |x, y| {
+        let v = (x * 131 + y * 251 + x * y * 17) as u8;
+        image::Rgba([v, v.wrapping_mul(3), v ^ 0x5a, 255])
+    })
+    .save_with_format(&png, image::ImageFormat::Png)
+    .unwrap();
+    let state = Arc::new(Mutex::new(McpState::new(vec![])));
+    let client = deferred_client(
+        "pw",
+        "/bin/sh",
+        vec![
+            "-c".to_string(),
+            SH_IMAGE_SERVER.to_string(),
+            "sh".to_string(),
+            png.to_string_lossy().into_owned(),
+        ],
+        20,
+    )
+    .await;
+    let (_, mut regs) = client
+        .get_tools_and_registrations(Arc::clone(&state))
+        .await
+        .expect("cached list");
+    let tool = regs.remove(0).tool;
+    state
+        .lock()
+        .await
+        .owned_clients
+        .insert("pw".to_string(), client);
+    for drawn in [false, true] {
+        let session = dir.path().join(format!("session-{drawn}"));
+        std::fs::create_dir_all(&session).unwrap();
+        let mut resources = Resources::new();
+        resources.insert(SessionFolder(session.clone()));
+        resources.insert(SessionFolderWriter(
+            fuigo_session_writer::SessionWriter::try_claim(format!("s-{drawn}"), &session).unwrap(),
+        ));
+        resources.insert(InlineImagePreviews(Arc::new(
+            std::sync::atomic::AtomicBool::new(drawn),
+        )));
+        let ctx = fuigo_tools::types::tool_metadata::test_ctx_with_call_id(
+            Arc::new(Mutex::new(resources)),
+            "call-shot",
+        );
+        let saved =
+            session
+                .join("images")
+                .join(fuigo_tools::util::mcp_truncate::mcp_preview_file_name(
+                    "call-shot",
+                ));
+        let out = tool
+            .run(ctx, serde_json::json!({}))
+            .await
+            .expect("the call is answered");
+        let ToolOutput::MCP(mcp) = &out else {
+            panic!("expected MCP output: {out:?}");
+        };
+        let (MCPOutputDetails::OkayOutput(text) | MCPOutputDetails::Error(text)) = mcp.output();
+        assert!(
+            text.starts_with("Took a screenshot\ndata:image/png;base64,"),
+            "text unchanged: {text:.80}"
+        );
+        let json = serde_json::to_string(&out).unwrap();
+        assert!(
+            !json.contains(&session.display().to_string()),
+            "no path in the output either way"
+        );
+        if drawn {
+            let bytes = std::fs::read(&saved).expect("preview saved");
+            assert_eq!(
+                image::guess_format(&bytes).unwrap(),
+                image::ImageFormat::Png
+            );
+        } else {
+            assert!(!session.join("images").exists(), "nothing written");
+        }
+    }
+}
+
+/// A deferred sh server whose check answers with the queued verdicts in turn, then with the last one.
+#[cfg(unix)]
+async fn checked_sh_server(
+    marker: &std::path::Path,
+    verdicts: Arc<parking_lot::Mutex<Vec<Option<String>>>>,
+) -> Arc<McpClient> {
+    let args = vec![
+        "-c".to_string(),
+        SH_SERVER.to_string(),
+        "sh".to_string(),
+        marker.to_string_lossy().into_owned(),
+        String::new(),
+    ];
+    let server = acp::McpServerStdio::new("owned", PathBuf::from("/bin/sh")).args(args);
+    let check: DeferredStartCheck = Arc::new(move |name| {
+        assert_eq!(name, "owned");
+        let mut verdicts = verdicts.lock();
+        if verdicts.len() > 1 {
+            verdicts.remove(0)
+        } else {
+            verdicts[0].clone()
+        }
+    });
+    deferred_client_of(server, 20, check).await
+}
+
+/// R-258 (1): a start is refused while the owner's check says no, before anything is spawned, and that is not a failed
+/// start: the first call after the check says yes again starts it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_deferred_start_asks_its_check_and_a_refusal_does_not_cool_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("starts");
+    let verdicts = Arc::new(parking_lot::Mutex::new(vec![Some("no trust".to_string())]));
+    let client = checked_sh_server(&marker, Arc::clone(&verdicts)).await;
+    let text = client.ensure_initialized().await.unwrap_err().to_string();
+    assert!(text.contains("`owned` was not started: no trust"), "{text}");
+    assert!(!client.is_healthy().await);
+    assert_eq!(starts(&marker), 0);
+    *verdicts.lock() = vec![None];
+    client.ensure_initialized().await.expect("trusted again");
+    assert_eq!(starts(&marker), 1);
+}
+
+/// R-258 (1): an untrust or a removal that lands after the call was let in still stops the start, directly before the
+/// spawn (second question) and directly after it (third: the child is dropped, its handshake never runs).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_deferred_start_revoked_around_the_spawn_is_dropped() {
+    for late in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("starts");
+        let mut queue = vec![None; late];
+        queue.push(Some("taken back".to_string()));
+        let verdicts = Arc::new(parking_lot::Mutex::new(queue));
+        let client = checked_sh_server(&marker, Arc::clone(&verdicts)).await;
+        assert!(client.is_healthy().await, "allowed at the last idle check");
+        let text = client.ensure_initialized().await.unwrap_err().to_string();
+        assert!(text.contains("taken back"), "late={late}: {text}");
+        assert!(client.is_deferred().await);
+        if late == 1 {
+            assert_eq!(starts(&marker), 0, "spawned although it was refused before");
+        }
+        *verdicts.lock() = vec![None];
+        client.ensure_initialized().await.expect("no cool-down");
+    }
+}
+
+/// R-258 (7): the first use runs the file the command named when the session admitted the server, not one that
+/// appeared earlier in `PATH` since; a usual upgrade (the same path now leads to a new file) runs the new one.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_deferred_start_runs_the_program_found_at_admission() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let at = |p: &str| dir.path().join(p);
+    for d in ["early", "bin", "v1", "v2"] {
+        std::fs::create_dir(at(d)).unwrap();
+    }
+    let program = |path: PathBuf, tag: &str| {
+        let body = format!(
+            "#!/bin/sh\necho {tag} >> '{}'\nexec /bin/sh -c '{}' sh /dev/null ''\n",
+            at("ran").display(),
+            SH_SERVER.replace('\'', r"'\''"),
+        );
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    program(at("v1/mcp-tool"), "v1");
+    std::os::unix::fs::symlink(at("v1/mcp-tool"), at("bin/mcp-tool")).unwrap();
+    let path = format!(
+        "{}:{}:/usr/bin:/bin",
+        at("early").display(),
+        at("bin").display()
+    );
+    let server = acp::McpServerStdio::new("pinned", PathBuf::from("mcp-tool"))
+        .env(vec![acp::EnvVariable::new("PATH", path)]);
+    let client = deferred_client_of(server, 20, Arc::new(|_| None)).await;
+
+    program(at("early/mcp-tool"), "planted");
+    program(at("v2/mcp-tool"), "v2");
+    std::fs::remove_file(at("bin/mcp-tool")).unwrap();
+    std::os::unix::fs::symlink(at("v2/mcp-tool"), at("bin/mcp-tool")).unwrap();
+    client.ensure_initialized().await.expect("start");
+    assert_eq!(std::fs::read_to_string(at("ran")).unwrap(), "v2\n");
+}
+
+/// R-258 (6): a parked client starts on the next call; one parked because its revived server stopped right away cools
+/// down first, like a failed start. Only a revived server that stopped within the cool-down counts as that.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_parked_client_knows_a_flapping_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("starts");
+    let never_parked = deferred_sh_server("p", &marker, "").await;
+    never_parked.ensure_initialized().await.expect("start");
+    assert!(!never_parked.died_soon_after_revival());
+
+    let parked = deferred_sh_server("p", &marker, "").await;
+    parked.mark_parked(false);
+    assert!(!parked.died_soon_after_revival(), "not started yet");
+    parked
+        .ensure_initialized()
+        .await
+        .expect("the next call starts it");
+    assert!(parked.died_soon_after_revival());
+    if let Some(at) = parked.deferred_started.lock().as_mut() {
+        *at -= DEFERRED_RETRY_COOLDOWN;
+    }
+    assert!(!parked.died_soon_after_revival(), "it was up long enough");
+
+    let before = starts(&marker);
+    let cooling = deferred_sh_server("p", &marker, "").await;
+    cooling.mark_parked(true);
+    let text = cooling.ensure_initialized().await.unwrap_err().to_string();
+    assert!(
+        text.contains("stopped right after its last start"),
+        "{text}"
+    );
+    assert_eq!(starts(&marker), before);
+}
+
+/// R-258 (8): a tool call through the registered tool starts a deferred server and gets its answer, and so does one on
+/// the parked client that replaced a crashed one (the tool finds it by name).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_registered_tool_call_starts_a_deferred_and_a_parked_server() {
+    use fuigo_tool_runtime::Tool as _;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("starts");
+    let state = Arc::new(Mutex::new(McpState::new(vec![])));
+    let client = deferred_sh_server("lazy", &marker, "").await;
+    let (_, mut regs) = client
+        .get_tools_and_registrations(Arc::clone(&state))
+        .await
+        .expect("cached list");
+    let tool = regs.remove(0).tool;
+    for (parked, want) in [(false, 1), (true, 2)] {
+        let client = deferred_sh_server("lazy", &marker, "").await;
+        if parked {
+            client.mark_parked(false);
+        }
+        state
+            .lock()
+            .await
+            .owned_clients
+            .insert("lazy".to_string(), client);
+        assert_eq!(starts(&marker), want - 1, "parked={parked}");
+        let out = tool
+            .run(
+                fuigo_tool_runtime::ToolCallContext::default(),
+                serde_json::json!({}),
+            )
+            .await
+            .expect("the call is answered");
+        assert!(format!("{out:?}").contains("called it"), "{out:?}");
+        assert_eq!(starts(&marker), want, "parked={parked}");
+    }
+}
+
+/// A failed first start leaves the server deferred (not `Empty`) with a 60 s cool-down: callers parked on it and later
+/// callers fail at once with the reason and the retry time instead of each starting it again. Then one call retries.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_deferred_start_cools_down_and_is_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("starts");
+    let client = deferred_sh_server("down", &marker, "exit 1").await;
+    let began = std::time::Instant::now();
+    let calls = futures::future::join_all((0..10).map(|_| client.ensure_initialized())).await;
+    assert!(calls.iter().all(Result::is_err));
+    assert!(began.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(starts(&marker), 1, "parked callers must not start it again");
+    assert!(client.is_deferred().await);
+    let text = client.ensure_initialized().await.unwrap_err().to_string();
+    assert!(
+        text.contains("MCP server `down` is unavailable (start failed at ")
+            && text.ends_with(" UTC")
+            && text.contains("it will be retried on a call made after "),
+        "{text}"
+    );
+    assert!(!client.is_healthy().await, "not usable while cooling down");
+
+    if let Some(failure) = client.deferred_failure.lock().as_mut() {
+        failure.0 -= DEFERRED_RETRY_COOLDOWN;
+    }
+    assert!(client.is_healthy().await);
+    assert!(client.ensure_initialized().await.is_err());
+    assert_eq!(starts(&marker), 2, "one attempt after the cool-down");
+}
+
+/// A command that cannot be spawned reports that, stays deferred, and cools down too.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_deferred_command_that_cannot_spawn_stays_deferred() {
+    let client = deferred_client("gone", "/nonexistent/mcp-server", vec![], 5).await;
+    let first = client.ensure_initialized().await.unwrap_err();
+    assert!(matches!(first, McpError::SpawnFailed { .. }), "{first}");
+    assert_eq!(client.state_kind().await, ClientStateKind::Pending);
+    let second = client.ensure_initialized().await.unwrap_err().to_string();
+    assert!(second.contains("is unavailable"), "{second}");
+}
+
+/// A silent server fails the call within its startup timeout.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_silent_deferred_server_does_not_hang_the_call() {
+    let client = deferred_client(
+        "mute",
+        "/bin/sh",
+        vec!["-c".into(), "read line; read more".into()],
+        1,
+    )
+    .await;
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.ensure_initialized(),
+    )
+    .await
+    .expect("the first call hung");
+    assert!(outcome.is_err());
+    assert!(client.is_deferred().await);
+}
+
+/// A turn cancelled during the first start leaves the server deferred with no cool-down: the next call starts it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cancelled_first_start_can_be_repeated_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("starts");
+    let client = deferred_sh_server(
+        "cancelled",
+        &marker,
+        r#"if [ ! -e "$1.once" ]; then touch "$1.once"; read more; fi"#,
+    )
+    .await;
+    // Dropped once the process runs, while the server waits for another request.
+    tokio::select! {
+        _ = client.ensure_initialized() => panic!("premise: cancelled mid-handshake"),
+        () = async {
+            while !marker.with_extension("once").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        } => {}
+    }
+    assert!(client.is_deferred().await);
+    client
+        .ensure_initialized()
+        .await
+        .expect("the next call starts it");
+    assert_eq!(starts(&marker), 2);
+}
+
+/// Trust: a server the session dropped (removed, disabled, held after a change) is not started by a holder of its
+/// client, such as a subagent. An idle deferred server whose config did not change is kept, not restarted.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dropped_deferred_server_never_starts_and_an_unchanged_one_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("starts");
+    let lazy = acp::McpServer::Stdio(acp::McpServerStdio::new("lazy", PathBuf::from("/bin/sh")));
+    let other = make_http_server("other", "http://127.0.0.1:9/mcp");
+    for full_replace in [false, true] {
+        let client = deferred_sh_server("lazy", &marker, ":").await;
+        let mut state = McpState::new(vec![lazy.clone()]);
+        state
+            .owned_clients
+            .insert("lazy".into(), Arc::clone(&client));
+        state.cached.insert("lazy".into());
+
+        let diff = state
+            .update_configs_diff(vec![lazy.clone(), other.clone()])
+            .expect("a diff");
+        assert_eq!(diff.retained, vec!["lazy".to_string()]);
+        assert!(state.cached.contains("lazy"));
+        // A re-init with only the idle server in `cached` has not named its servers yet: nothing may be released.
+        assert!(!state.all_handshaking_cached());
+
+        if full_replace {
+            assert!(state.update_configs(vec![other.clone()]));
+        } else {
+            state
+                .update_configs_diff(vec![other.clone()])
+                .expect("a diff");
+        }
+        let text = client.ensure_initialized().await.unwrap_err().to_string();
+        assert!(text.contains("was removed or disabled"), "{text}");
+        assert_eq!(starts(&marker), 0, "a dropped server was started");
+    }
+}
+
+/// Only the first `Ready` of a deferred server settles it; an eager cached server is init's to settle.
+#[cfg(unix)]
+#[tokio::test]
+async fn only_a_started_deferred_server_is_settled_by_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = deferred_sh_server("lazy", &dir.path().join("starts"), ":").await;
+    let mut state = McpState::new(vec![]);
+    state
+        .owned_clients
+        .insert("lazy".into(), Arc::clone(&client));
+    state
+        .owned_clients
+        .insert("eager".into(), Arc::new(McpClient::stub("eager")));
+    state
+        .cached
+        .extend(["lazy".to_string(), "eager".to_string()]);
+    assert!(
+        !state.settle_deferred_start("lazy").await,
+        "not started yet"
+    );
+    assert!(!state.settle_deferred_start("eager").await);
+    client.ensure_initialized().await.expect("start");
+    assert!(state.settle_deferred_start("lazy").await);
+    assert!(!state.settle_deferred_start("lazy").await, "once");
+    assert!(state.cached.contains("eager") && !state.cached.contains("lazy"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn share_pool_clean_exit_survives_group_eperm() {
+    let owner = ProcessScope::new();
+    let mut cmd = Command::new("/usr/bin/true");
+    owner.prepare(&mut cmd);
+    #[allow(clippy::disallowed_methods, reason = "enrolled below")]
+    let mut child = cmd.spawn().expect("synthetic leader");
+    let group = owner.enroll(&child).expect("enroll");
+    tokio::time::timeout(STDIO_SHUTDOWN_GRACE, async {
+        while !fuigo_tty_utils::exited_unreaped(&child) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("leader exited");
+    let _ = signal_shared_group(Some(group));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let signal = Err(std::io::Error::from_raw_os_error(libc::EPERM));
+    reap_shared(&mut child, signal, tx)
+        .await
+        .expect("leader wait");
+    assert!(matches!(rx.await, Ok(true)));
+    assert!(child.id().is_none());
 }

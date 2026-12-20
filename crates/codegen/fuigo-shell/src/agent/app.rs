@@ -139,6 +139,7 @@ fn spawn_agent_local(
     prefetched_models: Option<IndexMap<String, ModelEntry>>,
     memory_config: Option<crate::config::MemoryConfig>,
     config_watcher_path_tx: Option<mpsc::UnboundedSender<std::path::PathBuf>>,
+    share: &crate::agent::HostShare,
     outgoing: impl futures::AsyncWrite + Unpin + 'static,
     incoming: impl futures::AsyncRead + Unpin + 'static,
 ) -> impl std::future::Future<Output = Result<(), acp::Error>> {
@@ -146,6 +147,7 @@ fn spawn_agent_local(
     let gateway = GatewaySender::new(gw_tx);
     let mut agent = MvpAgent::new(gateway, &agent_config, auth_manager, prefetched_models)
         .unwrap_or_else(exit_on_config_error);
+    agent.set_share_pool(share.pool());
     agent.models_manager.spawn_background_refresh();
     if let Some(mc) = memory_config {
         agent.set_memory_config(mc);
@@ -153,6 +155,8 @@ fn spawn_agent_local(
     if let Some(tx) = config_watcher_path_tx {
         agent.set_config_watcher_path_tx(tx);
     }
+    // F1 lane A: same-user dashboards list this agent's sessions (after the setters, which refuse once work is bound).
+    agent.serve_session_registry();
     let park_hold = agent.park_hold.clone();
     let (conn, handle_io) =
         crate::agent::credential_scrub::agent_side_connection(agent, outgoing, incoming);
@@ -389,7 +393,8 @@ pub async fn run_stdio_agent(
     memory_config: Option<crate::config::MemoryConfig>,
 ) -> anyhow::Result<()> {
     register_fs_watch_runtime();
-    // Peer messaging (flag off: nothing happens): the inbox starts when the first session registers.
+    // Peer host (`peer_messaging` and `dashboard_registry` both off: nothing happens): the inbox starts when the first session
+    // registers. No driver: ACP sessions are listed but not opted in for inbound messages.
     crate::peer_inbox::host::arm_peer_host();
     // Linux: PR_SET_PDEATHSIG. Windows: a parent-handle watcher that runs the
     // binary's parent-death hook (log line + telemetry flush, bounded), reaps
@@ -460,18 +465,21 @@ pub async fn run_stdio_agent(
                 &auth_manager,
                 cancel_for_agent.clone(),
             );
+            // F2-SHARE: closed on the normal and the error exit; a drop on unwind kills shared children.
+            let share = crate::agent::HostShare::new();
             let handle_io = spawn_agent_local(
                 agent_config,
                 auth_manager,
                 prefetched_models,
                 memory_config,
                 config_watcher_path_tx,
+                &share,
                 outgoing,
                 incoming,
             );
-            handle_io
-                .await
-                .map_err(|e| anyhow::anyhow!(crate::sampling::error::acp_error_text(&e)))?;
+            let io = handle_io.await;
+            share.close().await;
+            io.map_err(|e| anyhow::anyhow!(crate::sampling::error::acp_error_text(&e)))?;
             Ok::<(), anyhow::Error>(())
         })
         .await;
@@ -508,6 +516,7 @@ pub async fn run_headless(
         refused.record("headless");
         anyhow::bail!("{refused}");
     }
+    anyhow::ensure!(!crate::auth::is_launch_run(), "{HEADLESS_NO_SESSION}");
     let ctx = &agent_config.fuigo_com_config;
     let (mut auth, did_browser_flow) = if reauthenticate {
         let auth_manager = Arc::new(AuthManager::new(&fuigo_home::fuigo_home(), ctx.clone()));
@@ -523,7 +532,8 @@ pub async fn run_headless(
         .await?
     } else {
         let auth_manager = Arc::new(AuthManager::new(&fuigo_home::fuigo_home(), ctx.clone()));
-        if crate::agent::auth_method::has_fuigo_api_key_env()
+        // A saved key is loaded by now too; only one in the environment refuses the sign-in.
+        if crate::agent::auth_method::flux_key_env_var_in_use().is_some()
             && ctx.auth_provider_command.is_none()
             && crate::auth::try_ensure_fresh_auth(ctx).await.is_none()
         {
@@ -601,6 +611,9 @@ pub async fn run_headless(
     let agent_cancel = cancel.clone();
     local_set
         .run_until(async move {
+            // F2-SHARE: closed after cancel below; a drop on unwind kills shared children.
+            let share = crate::agent::HostShare::new();
+            let share_pool = share.pool();
             let _agent_handle = tokio::task::spawn_local(async move {
                 let (gw_tx, gw_rx) = tokio::sync::mpsc::unbounded_channel();
                 let gateway = GatewaySender::new(gw_tx);
@@ -615,10 +628,15 @@ pub async fn run_headless(
                         prefetched_models,
                     )
                     .unwrap_or_else(exit_on_config_error);
+                agent.set_share_pool(share_pool);
                 agent.models_manager.spawn_background_refresh();
                 if let Some(mc) = memory_config_for_first {
                     agent.set_memory_config(mc);
                 }
+                // F1 lane A: `fuigo agent headless` is listed and stoppable from same-user dashboards; no driver, so its
+                // sessions are never admitted for inbound messages.
+                crate::peer_inbox::host::arm_peer_host();
+                agent.serve_session_registry();
                 let park_hold = agent.park_hold.clone();
                 let (conn, handle_io) = crate::agent::credential_scrub::agent_side_connection(
                     agent, outgoing, incoming,
@@ -682,6 +700,7 @@ pub async fn run_headless(
                 info!("Agent to WS bridge task completed");
             });
             cancel.cancelled().await;
+            share.close().await;
             anyhow::Ok(())
         })
         .await?;
@@ -1176,6 +1195,9 @@ pub async fn run_leader(
             let mut config_watcher_path_rx = config_watcher_path_rx_opt;
             let agent_config_watcher_path_tx = config_watcher_path_tx.clone();
             let agent_activity_for_agent = agent_activity.clone();
+            // F2-SHARE: closed when the leader loop ends below; a drop on unwind kills shared children.
+            let share = crate::agent::HostShare::new();
+            let share_pool = share.pool();
             tokio::task::spawn_local(async move {
                 let (gw_tx, gw_rx) = tokio::sync::mpsc::unbounded_channel();
                 let gateway = GatewaySender::new(gw_tx);
@@ -1187,12 +1209,15 @@ pub async fn run_leader(
                 );
                 agent.set_activity(agent_activity_for_agent);
                 agent.set_leader_mode();
+                agent.set_share_pool(share_pool);
                 if let Some(mc) = memory_config {
                     agent.set_memory_config(mc);
                 }
                 if let Some(tx) = agent_config_watcher_path_tx {
                     agent.set_config_watcher_path_tx(tx);
                 }
+                // F1 lane A: same-user dashboards list the leader's sessions (one host, many rows).
+                agent.serve_session_registry();
                 let park_hold = agent.park_hold.clone();
                 let (conn, handle_io) = crate::agent::credential_scrub::agent_side_connection(
                     agent, outgoing, incoming,
@@ -1579,6 +1604,7 @@ pub async fn run_leader(
             if let Some(relay_handle) = relay_handle_slot.borrow_mut().take() {
                 relay_handle.stop();
             }
+            share.close().await;
             crate::peer_inbox::host::shutdown_peer_host().await;
             anyhow::Ok(())
         })
@@ -2551,8 +2577,7 @@ mod tests {
         let report = std::env::temp_dir().join(format!("fuigo-stdio-arm-{unique}.txt"));
         let home = std::env::temp_dir().join(format!("fuigo-stdio-arm-home-{unique}"));
         std::fs::create_dir_all(&home).expect("create the child's FUIGO_HOME");
-        let exe = std::env::current_exe().expect("current_exe");
-        let mut cmd = std::process::Command::new(exe);
+        let mut cmd = fuigo_test_support::env::child_command();
         cmd.arg("--exact")
             .arg("agent::app::tests::stdio_agent_parent_death_arm_child_entry")
             .arg("--nocapture")

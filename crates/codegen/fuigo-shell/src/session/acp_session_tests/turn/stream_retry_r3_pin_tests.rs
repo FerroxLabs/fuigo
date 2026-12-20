@@ -209,6 +209,11 @@ fn p188_failed_retry_state_and_its_agent_error_hook_run_on_the_caller() {
                     extra_env: std::collections::HashMap::new(),
                     layer: fuigo_hooks::config::HookProvenance::Requirements,
                     mcp_tool: None,
+                    prompt: None,
+                    model: None,
+                    continue_on_block: false,
+                    source_file: None,
+                    folder: None,
                 },
             ]);
             let mut blocked = blocked_loop().await;

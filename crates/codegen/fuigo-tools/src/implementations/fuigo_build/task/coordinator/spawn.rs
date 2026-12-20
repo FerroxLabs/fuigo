@@ -71,8 +71,8 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             ),
             AdmissionDecision::Enqueue => {
                 debug_assert!(
-                    !request.owner.is_workflow(),
-                    "workflow spawns bypass admission and must never queue"
+                    !request.owner.is_internal(),
+                    "workflow and hook spawns bypass admission and must never queue"
                 );
                 tracing::info!(
                     subagent_id = %request.id,
@@ -164,7 +164,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         request.surface_completion = false;
         // Nested children keep workflow lineage after reparent so
         // ParentSession Stop does not kill in-flight workflow work.
-        if !request.owner.is_workflow()
+        if !request.owner.is_internal()
             && let Some(run_id) = spawner_owner.workflow_run_id()
         {
             request.owner = SubagentOwner::workflow(run_id);

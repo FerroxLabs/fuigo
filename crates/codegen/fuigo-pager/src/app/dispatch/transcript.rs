@@ -487,6 +487,7 @@ pub(super) fn dispatch_open_extensions_modal(
     app: &mut AppView,
     tab: crate::views::extensions_modal::ExtensionsTab,
     trigger: fuigo_telemetry::events::ExtensionsModalTrigger,
+    query: String,
 ) -> Vec<Effect> {
     use crate::views::extensions_modal::ExtensionsModalState;
 
@@ -501,6 +502,7 @@ pub(super) fn dispatch_open_extensions_modal(
     // Mutual exclusivity: close agents modal when opening extensions.
     agent.agents_modal = None;
     let mut modal = ExtensionsModalState::new(tab);
+    modal.picker_state.set_query(query);
     agent.extensions_modal = Some(modal);
     log_event(fuigo_telemetry::events::ExtensionsModalOpened {
         trigger,

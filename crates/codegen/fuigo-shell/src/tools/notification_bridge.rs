@@ -309,6 +309,7 @@ async fn handle_notification(
                 output_file: String::new(),
                 total_bytes: chunk.base.total_bytes,
                 output_delta,
+                cwd_after: None,
                 was_bare_echo: false,
             });
             let update = acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
@@ -408,11 +409,12 @@ async fn handle_notification(
             if written.previous_content.is_some() || written.is_new_file {
                 config
                     .file_state_tracker
-                    .add_before_snapshot_for_prompt(
+                    .add_written_snapshot_for_prompt(
                         prompt_index,
                         &written.absolute_path,
                         &config.cwd,
                         written.previous_content,
+                        written.identity,
                     )
                     .await;
             }
@@ -482,6 +484,7 @@ async fn handle_notification(
                 let enqueued = config
                     .session_cmd_tx
                     .send(SessionCommand::Prompt {
+                        peer_terminal: None,
                         prompt_id: prompt_id.clone(),
                         prompt_blocks,
                         prompt_mode: crate::session::plan_mode::PromptMode::Agent,
@@ -771,24 +774,32 @@ async fn handle_notification(
                 "Scheduled task fired"
             );
             if fired.subagent_id.is_none() {
-                let inject_payload = serde_json::json!({
+                let mut inject_payload = serde_json::json!({
                     "sessionId": config.session_id,
                     "taskId": &fired.task_id,
                     "prompt": &fired.prompt,
                     "humanSchedule": &fired.human_schedule,
                     "nextFireAt": &fired.next_fire_at,
-                    // Single-use proof that this fire came from the shell: the pager echoes it in the prompt id
-                    // (`scheduler-fired-<ticket>`). The ticket is bound to the exact framed text the pager sends; a prompt without a live
-                    // ticket for that text is an ordinary user prompt.
-                    "fireTicket": crate::session::cron_fire_tickets::mint(
+                });
+                if fired.file_fire {
+                    inject_payload["fileFire"] = true.into();
+                    let _ = config
+                        .session_cmd_tx
+                        .send(SessionCommand::QueueChangedFiles {
+                            task_id: fired.task_id.clone(),
+                            paths: fired.changed_paths,
+                        });
+                } else {
+                    inject_payload["fireTicket"] = crate::session::cron_fire_tickets::mint(
                         config.session_id.0.as_ref(),
                         &crate::session::cron_fire_tickets::scheduled_prompt_text(
                             &fired.prompt,
                             &fired.task_id,
                             &fired.human_schedule,
                         ),
-                    ),
-                });
+                    )
+                    .into();
+                }
                 if let Ok(params) = serde_json::value::to_raw_value(&inject_payload) {
                     config
                         .gateway
@@ -890,6 +901,11 @@ async fn handle_notification(
         }
         ToolNotification::ScheduledTaskCreated(created) => {
             tracing::info!(task_id = %created.task_id, "Scheduled task created");
+            for notice in created.warnings {
+                let _ = config
+                    .session_cmd_tx
+                    .send(SessionCommand::NotifyConfigNotice { notice });
+            }
             let mut meta = None;
             stamp_scheduler_meta(config, &mut meta, &created.generation, created.revision);
             let notification = crate::extensions::notification::SessionNotification {
@@ -899,6 +915,7 @@ async fn handle_notification(
                     prompt: created.prompt,
                     human_schedule: created.human_schedule,
                     next_fire_at: created.next_fire_at,
+                    paused: created.paused,
                 },
                 meta: meta.map(serde_json::Value::Object),
             };

@@ -217,6 +217,7 @@ fn synthesize_replay_turn_marker(
     elapsed_ms: Option<u64>,
     meta: Option<&serde_json::Value>,
     is_api_key_auth: bool,
+    tokens: Option<u64>,
 ) -> Option<crate::scrollback::blocks::SessionEvent> {
     use crate::app::turn_completion::{
         CANCEL_TRIGGER_KEY, CANCELLATION_CATEGORY_KEY, TerminalMarkerInput, TurnStopReason,
@@ -242,17 +243,20 @@ fn synthesize_replay_turn_marker(
     let marker = if suppress {
         None
     } else {
-        terminal_marker(TerminalMarkerInput {
-            stop,
-            elapsed_ms,
-            agent_result,
-            send_now_cancel: cancel_trigger == Some("send_now"),
-            cancel_trigger,
-            cancellation_category,
-            error_kind,
-            error_banner_present: banner,
-            verdicts,
-        })
+        crate::app::turn_completion::with_turn_tokens(
+            terminal_marker(TerminalMarkerInput {
+                stop,
+                elapsed_ms,
+                agent_result,
+                send_now_cancel: cancel_trigger == Some("send_now"),
+                cancel_trigger,
+                cancellation_category,
+                error_kind,
+                error_banner_present: banner,
+                verdicts,
+            }),
+            tokens,
+        )
     };
     marker.or_else(|| {
         paint_rate_limit_failure.then(|| {
@@ -411,10 +415,22 @@ pub(super) fn handle_session_notification_with_origin(
     }
     let mut plugins_changed_needs_skills_refetch = false;
     let mut status_snapshot_applied = false;
+    let mut drain_after_plan_review = false;
     let mut terminal_outcome: Option<super::super::turn_completion::TerminalApply> = None;
     let mut deferred_subagent_finish: Option<SessionNotification> = None;
     let root_session_id: &str = session_notif.session_id.0.as_ref();
     let changed = match session_notif.update {
+        // F3-SNAP-13: a session file that could not be saved is one toast; it does not fail the turn.
+        FuigoSessionUpdate::RetryState(
+            fuigo_shell::extensions::notification::RetryState::Failed {
+                ref error_type,
+                ref message,
+                ..
+            },
+        ) if error_type == fuigo_shell::session::persistence::SESSION_SAVE_FAILED_ERROR_TYPE => {
+            agent.show_toast(message);
+            true
+        }
         ref update @ (FuigoSessionUpdate::AutoCompactStarted { .. }
         | FuigoSessionUpdate::AutoCompactCompleted { .. }
         | FuigoSessionUpdate::AutoCompactFailed { .. }
@@ -426,16 +442,55 @@ pub(super) fn handle_session_notification_with_origin(
         | FuigoSessionUpdate::MemoryFlushCompleted { .. }
         | FuigoSessionUpdate::MemoryDreamCompleted { .. }
         | FuigoSessionUpdate::MemorySessionSaved { .. }) => {
+            if !meta.is_replay
+                && !agent.session.loading_replay
+                && matches!(update, FuigoSessionUpdate::RetryState(_))
+                && let Some(data) = session_notif.meta.as_ref()
+            {
+                agent.show_limit(data);
+            }
+            let idle_completed = matches!(update, FuigoSessionUpdate::AutoCompactCompleted { .. })
+                && unannounced_compaction(&agent.session);
             let changed = apply_session_event(
                 update,
                 &mut agent.session,
                 &mut agent.scrollback,
                 is_api_key_auth,
             );
+            use fuigo_shell::extensions::notification::RetryState;
+            // ACP carries the upstream signals and message without the local classification.
+            if !meta.is_replay
+                && !agent.session.loading_replay
+                && let FuigoSessionUpdate::RetryState(
+                    RetryState::Failed {
+                        upstream, message, ..
+                    }
+                    | RetryState::Exhausted {
+                        upstream,
+                        reason: message,
+                        ..
+                    },
+                ) = update
+                && !upstream.is_empty()
+                && fuigo_sampling_types::refusal::decide(
+                    &fuigo_sampling_types::refusal::from_upstream(
+                        upstream,
+                        message,
+                        chrono::Utc::now(),
+                    ),
+                )
+                .reason
+                    == "keyBudget"
+            {
+                agent.show_toast("API key monthly spend limit reached");
+            }
             if let Some(used) = compaction_context_refresh(update) {
                 refresh_context_used(agent, used);
             }
-            if let FuigoSessionUpdate::AutoCompactCompleted { .. } = update {
+            // The idle compaction leaves the todo pane as it is: nobody is at the keyboard.
+            if let FuigoSessionUpdate::AutoCompactCompleted { .. } = update
+                && !idle_completed
+            {
                 agent.todo.update_todos(Vec::new());
             }
             changed
@@ -470,9 +525,22 @@ pub(super) fn handle_session_notification_with_origin(
             error_kind,
             elapsed_ms,
             verdicts,
+            usage,
             ..
         } => {
             let error_kind = crate::app::error_display::wire_error_kind(error_kind.as_deref());
+            let tokens = usage
+                .as_ref()
+                .and_then(crate::app::turn_completion::usage_tokens);
+            // The plan turn a restored review's decision started is over: the rows held behind it may go. Also in replay,
+            // so a terminal replayed by a load cannot leave the hold on (that drain waits for the load to finish).
+            if matches!(
+                fuigo_shell::session::PromptOrigin::from_prompt_id(&prompt_id),
+                fuigo_shell::session::PromptOrigin::PlanResume
+            ) && std::mem::take(&mut agent.plan_resume_pending)
+            {
+                drain_after_plan_review = true;
+            }
             if agent.session.loading_replay {
                 let first = agent.replayed_terminal_prompts.insert(prompt_id.clone());
                 if first
@@ -487,6 +555,7 @@ pub(super) fn handle_session_notification_with_origin(
                         elapsed_ms,
                         session_notif.meta.as_ref(),
                         is_api_key_auth,
+                        tokens,
                     )
                 {
                     agent.push_end_marker_block(event);
@@ -552,6 +621,7 @@ pub(super) fn handle_session_notification_with_origin(
                             error_kind,
                             is_api_key_auth,
                             verdicts: verdicts.as_ref(),
+                            tokens,
                         },
                     );
                     true
@@ -590,6 +660,7 @@ pub(super) fn handle_session_notification_with_origin(
                             }),
                             error_kind,
                             verdicts: verdicts.as_ref(),
+                            tokens,
                         },
                     ));
                 false
@@ -607,6 +678,8 @@ pub(super) fn handle_session_notification_with_origin(
             resumed_from,
             capability_mode,
             context_normalized,
+            parent_session_id,
+            spawned_by,
             parent_prompt_id,
             workflow_run_id,
             ..
@@ -616,6 +689,16 @@ pub(super) fn handle_session_notification_with_origin(
                 subagent_type = %subagent_type,
                 "Subagent spawned"
             );
+            // Only a spawn by another subagent nests; the main session's own spawns stay top level
+            let parent_subagent_id = Some(spawned_by.unwrap_or(parent_session_id))
+                .filter(|p| {
+                    agent
+                        .session
+                        .session_id
+                        .as_ref()
+                        .is_none_or(|s| s.0.as_ref() != p.as_str())
+                })
+                .map(Arc::from);
             let is_background = agent
                 .session
                 .tracker
@@ -661,6 +744,7 @@ pub(super) fn handle_session_notification_with_origin(
                     workflow_run_id: workflow_run_id.clone().map(Arc::from),
                     context_normalized,
                     parent_prompt_id: parent_prompt_id.map(Arc::from),
+                    parent_subagent_id,
                     started_at: std::time::Instant::now(),
                     last_progress_at: std::time::Instant::now(),
                     finished: false,
@@ -990,11 +1074,19 @@ pub(super) fn handle_session_notification_with_origin(
             if !resuming {
                 let outcome =
                     crate::app::subagent::evict_finished_child_view(agent, &child_session_id);
+                let tokens = agent
+                    .subagent_sessions
+                    .get(&child_session_id)
+                    .and_then(|info| info.tokens_used);
                 if outcome == crate::app::subagent::EvictOutcome::Retained
                     && let Some(child_view) =
                         agent.child_view_for_live_update_mut(&child_session_id)
                 {
-                    crate::app::subagent::finalize_finished_child_view(child_view, elapsed_dur);
+                    crate::app::subagent::finalize_finished_child_view(
+                        child_view,
+                        elapsed_dur,
+                        tokens,
+                    );
                 }
             }
             true
@@ -1143,6 +1235,7 @@ pub(super) fn handle_session_notification_with_origin(
         } => {
             use crate::scrollback::block::RenderBlock;
             use crate::scrollback::blocks::SessionEvent;
+            agent.limit_prompt = None;
             let available_count = agent.session.models.available.len();
             let available_keys: Vec<&str> = agent
                 .session
@@ -1201,6 +1294,7 @@ pub(super) fn handle_session_notification_with_origin(
                 return selection_changed;
             }
             use fuigo_shell::sampling::types::ReasoningEffort;
+            agent.limit_prompt = None;
             let new_model_id = acp::ModelId::new(model_id.clone());
             // The engine IS on this model, whether or not this client's catalog lists it (the catalog
             // fetch can fail, and a model from the user's own config or a signed-in subscription may
@@ -1373,7 +1467,25 @@ pub(super) fn handle_session_notification_with_origin(
             }
         }
         FuigoSessionUpdate::InteractionResolved { tool_call_id } => {
+            // Only the restored review's own id lifts the load hold (another card resolving says nothing about it). It was
+            // decided: approve and revise start a `plan-resume-*` turn whose end drains, an abandon sends `PlanReviewEnded`.
+            // No drain here, so a queued row cannot run ahead of that turn.
+            if agent.session.session_id.as_ref().is_some_and(|sid| {
+                tool_call_id == fuigo_shell::session::plan_resume_tool_call_id(sid.0.as_ref())
+            }) {
+                agent.plan_review_restoring = false;
+                agent.plan_review_settled = true;
+                agent.plan_resume_pending = true;
+            }
             agent.dismiss_resolved_interaction(&tool_call_id)
+        }
+        FuigoSessionUpdate::PlanReviewEnded => {
+            // The restored review ended with no turn after it (abandoned here or elsewhere, or it never reopened).
+            agent.plan_review_restoring = false;
+            agent.plan_review_settled = true;
+            agent.plan_resume_pending = false;
+            drain_after_plan_review = true;
+            false
         }
         FuigoSessionUpdate::SessionStatus(status) => {
             agent.status_context = Some(*status);
@@ -1390,6 +1502,11 @@ pub(super) fn handle_session_notification_with_origin(
         }
     };
     let mut changed = changed;
+    if drain_after_plan_review {
+        let effects = super::super::dispatch::maybe_drain_queue_and_note_peek(app, parent_id);
+        changed |= !effects.is_empty();
+        app.pending_effects.extend(effects);
+    }
     if status_snapshot_applied && is_active {
         app.refresh_status_line_now();
         changed |= app.status_line.take_changed();
@@ -1518,6 +1635,23 @@ pub(super) fn handle_child_session_notification(
             sync_subagent_activity(agent, child_sid, activity_label);
             true
         }
+        // In the main view: the user set that model, and the subagent's own view may never be opened.
+        FuigoSessionUpdate::ModelAutoSwitched {
+            previous_model_id,
+            new_model_id,
+            reason,
+        } => {
+            agent
+                .scrollback
+                .push_block(crate::scrollback::block::RenderBlock::session_event(
+                    crate::scrollback::blocks::SessionEvent::ModelUnavailable {
+                        previous_model_id,
+                        new_model_id,
+                        reason,
+                    },
+                ));
+            true
+        }
         _ => false,
     }
 }
@@ -1621,9 +1755,14 @@ pub(super) fn apply_session_event(
             ..
         } => {
             tracing::info!("Auto-compact completed: {tokens_after} tokens after");
-            session.set_compaction_activity(None);
-            session.compact_held_prompt = None;
-            if session.loading_replay {
+            // An idle compaction sends no Started (R-428 (3)) and ends outside any turn: its line goes in now, with its
+            // own count, never held for a later turn's end, and it leaves the held prompt alone.
+            let unannounced = unannounced_compaction(session);
+            if !unannounced {
+                session.set_compaction_activity(None);
+                session.compact_held_prompt = None;
+            }
+            if session.loading_replay || unannounced {
                 scrollback.push_block(RenderBlock::session_event(
                     SessionEvent::CompactionCompleted {
                         tokens_before: *tokens_before,
@@ -1677,6 +1816,20 @@ pub(super) fn apply_session_event(
         }
         _ => false,
     }
+}
+/// A compaction ends that was never announced (no `AutoCompactStarted`) and is no manual `/compact`: the idle one.
+fn unannounced_compaction(session: &AgentSession) -> bool {
+    !session.loading_replay
+        && !session.compaction_announced()
+        && !matches!(
+            session.state,
+            AgentState::CommandRunning {
+                command: crate::app::agent::AgentCommand::Compact,
+                ..
+            } | AgentState::CommandCancelling {
+                command: crate::app::agent::AgentCommand::Compact,
+            }
+        )
 }
 /// True if the trailing run of session/system blocks contains a [`SessionEvent::CompactionFailed`].
 /// Used so we don't stack a [`SessionEvent::ContextTooLarge`] prompt on top of the compaction handler's "too large to compact" message.
@@ -1899,6 +2052,10 @@ pub(super) fn detect_plan_mode_change(update: &acp::SessionUpdate, agent: &mut A
     let mode = SessionMode::from_id(cmu.current_mode_id.0.as_ref());
     let was_active = agent.plan_mode_active;
     let now_active = mode.is_plan();
+    // R-198 (5): a plan this window did not ask to leave is over, so its remembered mode is not for a later plan.
+    if was_active && !now_active && agent.plan_mode_pending != Some(false) {
+        agent.permission_before_plan = None;
+    }
     agent.plan_mode_active = now_active;
     agent.plan_mode_pending = None;
     if was_active != now_active {

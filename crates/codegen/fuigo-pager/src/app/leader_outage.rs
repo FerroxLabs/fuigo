@@ -17,9 +17,21 @@ pub(crate) fn on_leader_reconnecting(app: &mut AppView, attempt: u32) {
     // P125: the leader's relay refusal may change while disconnected; it re-sends its current one
     // when this client registers again.
     app.clear_relay_refusal();
-    app.show_toast(&format!(
-        "Disconnected. Reconnecting... (attempt {attempt})"
+    app.show_toast(&reconnect_toast(
+        attempt,
+        fuigo_shell::leader::older_leader_notice().as_deref(),
     ));
+}
+
+/// The reconnect toast. While the window keeps losing to an older leader (and will attach to it) it also says so, naming
+/// both versions: the tracing log and stderr never reach the TUI's screen.
+fn reconnect_toast(attempt: u32, older_leader_notice: Option<&str>) -> String {
+    match older_leader_notice {
+        Some(notice) => {
+            format!("Disconnected. Reconnecting... (attempt {attempt}). Note: {notice}")
+        }
+        None => format!("Disconnected. Reconnecting... (attempt {attempt})"),
+    }
 }
 
 /// Close the send window before input is handled (Astra r1 #2). The event loop's `select!` is biased and polls input
@@ -43,5 +55,25 @@ pub(crate) fn hold_sends_if_reconnecting(
     };
     if unsettled {
         app.reconnect_pending = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reconnect_toast;
+
+    #[test]
+    fn the_reconnect_toast_names_both_versions_when_an_older_leader_won() {
+        let notice = fuigo_shell::leader::older_leader_attach_text("1.0.50", "1.0.53");
+        let toast = reconnect_toast(3, Some(&notice));
+        assert!(toast.contains("attempt 3"), "{toast}");
+        assert!(
+            toast.contains("1.0.50") && toast.contains("1.0.53"),
+            "{toast}"
+        );
+        assert_eq!(
+            reconnect_toast(3, None),
+            "Disconnected. Reconnecting... (attempt 3)"
+        );
     }
 }

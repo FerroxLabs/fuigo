@@ -1,5 +1,7 @@
+pub use crate::peer_inbox::directory::repo_of;
 pub use crate::peer_inbox::driver::{arm_peer_host_leader, arm_peer_host_pager};
 pub use crate::peer_inbox::host::{arm_peer_host, shutdown_peer_host};
+pub use crate::peer_inbox::tool_host::{HostRoster, registry_rosters, registry_stop};
 pub mod activity;
 pub mod app;
 pub mod auth_method;
@@ -35,6 +37,7 @@ pub mod server;
 pub mod session_config;
 pub(crate) mod session_metrics;
 pub mod session_registry_client;
+pub mod share_host;
 pub(crate) mod subagent;
 pub(crate) mod subscription_check;
 pub(crate) mod update_chunk_merge;
@@ -42,6 +45,7 @@ pub(crate) mod update_chunk_merge;
 pub use mvp_agent::{MvpAgent, MvpAgentHandle};
 pub use relay::{RelayConfig, RelayHandle, spawn_relay_connection};
 pub use server::{ServerConfig, run_agent_server};
+pub use share_host::HostShare;
 
 #[cfg(test)]
 mod storage_client_tests;

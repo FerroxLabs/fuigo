@@ -6,7 +6,7 @@ Fuigo asks one question: **Choose how Fuigo reaches a model.** The answer is a F
 
 ## Signing in
 
-The same picker appears on first launch, when you type `/login`, and when you run `fuigo login` in a terminal:
+Without a launch credential, the same picker appears on first launch, when you type `/login`, and when you run `fuigo login` in a terminal:
 
 ```
 Choose how Fuigo reaches a model.
@@ -204,7 +204,7 @@ Tokens in `~/.fuigo/auth.json` (and MCP OAuth tokens in `~/.fuigo/mcp_credential
 
 ### Re-authenticate
 
-To switch accounts or resolve an authentication problem, type `/login` in Fuigo, or run:
+In a run without a launch credential, type `/login` to switch accounts or resolve an authentication problem. To open the picker from another terminal, run:
 
 ```bash
 fuigo login
@@ -221,6 +221,67 @@ To sign out of the existing first-party session, run `fuigo logout` without `--p
 
 ---
 
+## Credentials for one launch
+
+Use a file to supply a Flux API key or a bare session token for one run.
+
+```bash
+fuigo --api-key-file "$HOME/.config/flux/key"
+pass show flux | fuigo --api-key-file - -p "Summarize this project"
+fuigo --auth-token-file "$HOME/.config/fuigo/token" --api-key-file <(pass show flux)
+```
+
+Fuigo trims the first line of each file. The file must be at most 64 KiB.
+Use `-` or `/dev/stdin` to read one credential from stdin. When doing so,
+give `-p` a prompt on the command line so it does not also need stdin.
+
+The literal forms `--api-key KEY` and `--auth-token TOKEN` warn once because
+other processes can see the value in process listings and your shell may save
+it in history. Choose one form per credential. These flags start a standalone
+agent even if your config enables a shared leader. Omit `--leader`.
+
+The launch key wins over `FUIGO_API_KEY`, `FUIGO_CODE_API_KEY` and
+`FLUX_API_KEY`. With a launch token alone, Fuigo ignores those ambient keys.
+Fuigo warns on stderr when a set alias differs from the launch credential.
+With both flags, the key is for inference and the token is for session services.
+Explicit model credentials and saved ChatGPT or xAI subscriptions still serve
+their own models. Config and hooks that refer to `${FUIGO_API_KEY}` still read
+the environment. Managed policy still reads the saved team login.
+
+The credential stays fixed for the run, including Unix screen switches and
+Linux sandbox startup. If Windows asks for a manual resume, supply it again.
+Fuigo keeps these credentials in memory and leaves them out of `auth.json`
+and child environments. Launch tokens do not refresh. If a token expires
+(JWT expiry, `FUIGO_AUTH_TOKEN_TTL` or the default lifetime), restart with a
+new token.
+
+Restart without the launch flags to sign in, sign out, switch accounts or change
+keys. These flags conflict with the `login` and `logout` subcommands and with
+`--reauth`, `--reauthenticate` and `--force-login`.
+Clients of `agent serve` use the launch credential and can authenticate only
+with the advertised launch method. Use a separate process for a different key.
+Use `-p` for one prompt or `agent stdio` for editors. The headless relay needs
+a saved first-party login.
+
+## Local dictation
+
+To dictate without sending a credential, start a local transcription server
+such as whisper.cpp or Speaches. For whisper.cpp, use a local model file.
+
+```bash
+whisper-server -m /path/to/ggml-base.bin --host 127.0.0.1 --port 8080 --inference-path /v1/audio/transcriptions
+```
+
+Set the full transcription URL in your user `~/.fuigo/config.toml`.
+
+```toml
+[voice]
+local_stt_url = "http://127.0.0.1:8080/v1/audio/transcriptions"
+```
+
+Any local program listening on that port can receive your audio. Review the
+transcript and press Enter to send it.
+
 ## API Key
 
 For CI/CD, automation, or any environment where pasting a key at the prompt is impractical, set your FluxRouter API key (from your FluxRouter dashboard) in the environment:
@@ -230,13 +291,13 @@ export FUIGO_API_KEY="fuigo-..."
 fuigo
 ```
 
-Fuigo reads the key from the first of `FUIGO_API_KEY`, then `FUIGO_CODE_API_KEY`, then `FLUX_API_KEY` that is set and not blank, so a key exported only as `FLUX_API_KEY` works too, in the app, in `fuigo -p`, in `fuigo models` and over ACP, exactly as `fuigo login --status` reports. None of the three is inherited by programs Fuigo starts.
+Without a launch credential, Fuigo reads the key from the first of `FUIGO_API_KEY`, then `FUIGO_CODE_API_KEY`, then `FLUX_API_KEY` that is set and not blank, so a key exported only as `FLUX_API_KEY` works too, in the app, in `fuigo -p`, in `fuigo models` and over ACP, exactly as `fuigo login --status` reports. None of the three is inherited by programs Fuigo starts.
 
 Fuigo uses the API key as a fallback when no session token is active. If you have already signed in interactively, the stored session token takes precedence. To fall back to the API key, run `fuigo logout` or delete `~/.fuigo/auth.json`.
 
 ### A saved API key stays inside Fuigo
 
-A key you enter at the prompt is saved in `~/.fuigo/auth.json` and held in Fuigo's memory. It is **not** put into Fuigo's environment, so programs Fuigo starts (`!` commands, terminals, git, hooks, MCP servers, your sign-in helper) do not inherit it as `FUIGO_API_KEY`.
+In a run without a launch credential, a key you enter at the prompt is saved in `~/.fuigo/auth.json` and held in Fuigo's memory. It is **not** put into Fuigo's environment, so programs Fuigo starts (`!` commands, terminals, git, hooks, MCP servers, your sign-in helper) do not inherit it as `FUIGO_API_KEY`.
 
 To hand the saved key to one program, name it explicitly in your config with `${FUIGO_API_KEY}` (or `$FUIGO_API_KEY`); only that place receives it:
 
@@ -510,13 +571,13 @@ export FUIGO_AUTH_EARLY_INVALIDATION_SECS=0
 
 ## Hot Reload
 
-Fuigo picks up changes to `~/.fuigo/auth.json` automatically. If you update credentials externally (for example, with a script that writes new tokens), Fuigo uses the new credentials on the next API call without a restart.
+Without launch flags, Fuigo picks up changes to `~/.fuigo/auth.json` automatically. If you update credentials externally (for example, with a script that writes new tokens), Fuigo uses the new credentials on the next API call without a restart.
 
 ---
 
 ## Auth Precedence
 
-Fuigo resolves credentials for each request in this order, highest to lowest:
+Without a launch override, Fuigo resolves credentials in the following order.
 
 1. **Per-model `api_key` or `env_key`** -- set under `[model.<name>]` in `config.toml`. Wins whenever present.
 2. **Active session token** -- obtained through OIDC/OAuth2 or external-provider login and stored in `~/.fuigo/auth.json`.
@@ -591,3 +652,42 @@ RUST_LOG=debug fuigo -p "hello" 2> /tmp/fuigo.log
 - **OIDC redirect fails** -- Ensure your IdP allows loopback redirect URIs (`http://127.0.0.1/callback`).
 - **`OIDC token_endpoint is not on the issuer's origin`** (or `is not https`) -- Your IdP's discovery document names a token endpoint on a different host than the `issuer`, or a plain-http one. Fuigo does not send credentials there. See [Run `fuigo`](#3-run-fuigo) under OIDC for the rule and the one built-in exception.
 - **External auth provider not found** -- Check that the `auth_provider_command` path is correct and the binary is executable.
+
+## Voice conversation
+
+Run `/voice talk` to turn spoken conversation on or off. It needs local audio and a
+Flux Router key or session, whichever model you use. Run `fuigo login --provider flux`
+or set `FUIGO_API_KEY` to connect. Spoken replies require a paid Flux plan.
+Bare `/voice` returns to dictation.
+
+Press Ctrl+Space or F8 to start speaking. Release a held chord, press it again in
+toggle mode, or press Enter to finish recording. The cloud transcript is sent
+as prompt text when you stop recording and the same ordinary composer is still
+open with an unchanged draft. Edited or truncated drafts and interrupted
+recordings wait for Enter. Speech that lands in an empty box never runs as a command:
+a leading `/` or `!` is dropped, and a lone exit word gets a full stop. Press the chord during a reply to stop speech and
+record another prompt. Esc discards a voice-mode recording or stops speech,
+even between sentences. Use your turn-cancel shortcut to stop the agent's turn.
+
+The mic is open only while recording. Cloud recordings go through Flux to Groq
+Whisper. Reply text goes through Flux to OpenAI or xAI. Fuigo stores no audio.
+The reply limit is 1,200 characters by default, which costs about $0.04 or less.
+A short cloud recording costs about $0.02, and longer recordings are billed by
+duration. Both charges go to your Flux account.
+
+Set `[voice].tts_model`, `tts_voice`, or `speak_max_chars` in your user config to
+change the reply model, voice, or character limit. Defaults are
+`flux-voice-speak`, `alloy`, and `1200`. The other PCM models are
+`flux-voice-speak-hd` and `flux-voice-speak-grok`.
+
+For local dictation, run a loopback transcription server such as whisper.cpp
+with an installed model.
+
+```sh
+whisper-server --host 127.0.0.1 --port 8080 --inference-path /v1/audio/transcriptions -m /path/to/ggml-model.bin
+```
+
+Set `[voice].local_stt_url` to `http://127.0.0.1:8080/v1/audio/transcriptions`.
+Speaches is another option with the same endpoint. The local server receives
+your recording, and its transcript always waits for Enter. Spoken replies
+still use Flux.

@@ -17,7 +17,7 @@ steps:
     timeout_ms: 20000
   - action: paste_image_paths
     images: [path_preview]
-  - action: assert_contains
+  - action: wait_for_text
     text: "Image #1"
   - action: assert_not_contains
     text: "Image #1:"

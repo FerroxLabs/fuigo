@@ -447,3 +447,19 @@ These keys work across every tab in the plugins modal:
 | `Enter` | Expand or collapse the selected item |
 | `/` | Search the current tab by name |
 | `Esc` | Clear the search, or close the modal |
+
+### Marketplace commands and plugin compatibility
+
+```bash
+fuigo plugin marketplace list [--format json]    # --json still works
+fuigo plugin marketplace add <url-or-path> [--git-ref <ref>] [--force]
+fuigo plugin marketplace update [<name|url|path>]  # omit to refresh every source
+fuigo plugin marketplace remove <name|url|path>
+```
+
+- `--git-ref` pins a marketplace repository to a branch or tag. It is stored with the source and shown as `gitRef`.
+- `update` and `remove` accept the source's name, its repository URL, or its local path. If any update fails, the command exits with status 1 (so does `fuigo plugin update`).
+- `list --format json` returns, for each source, `name`, `kind`, `gitUrl`, `gitRef`, and `scope`. `scope` is `managed` when your organization's managed config defines the source and `user` otherwise. There is no project scope.
+- A source with no plugins is kept, with a warning and the command to remove it.
+- If git is not on your PATH, adding, syncing, or installing from a repository source stops with "git is not installed. Install git, then restart Fuigo."
+- A plugin can declare the Fuigo versions it supports in `plugin.json` as `"engines": { "fuigo": ">=1.0.50" }` (a semver range). Installing it outside that range keeps it installed but disabled, with the reason shown. `fuigo plugin enable <name>` turns it on anyway and prints a warning.

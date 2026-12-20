@@ -1,6 +1,7 @@
 //! Core worktree lifecycle logic lives in [`fuigo_workspace::worktree`].
 //! This module re-exports everything from there and adds session-aware functions.
 //! Those functions depend on shell-specific infrastructure (persistence, auth, registry client, storage client, session restore).
+use crate::extensions::worktree::WorktreeHooks;
 use crate::session::worktree_cleanup::cleanup_worktree_on_failure;
 use crate::util::config::WorktreeType as ShellWorktreeType;
 use anyhow::{Context, Result};
@@ -31,12 +32,16 @@ impl From<WorktreeType> for ShellWorktreeType {
 /// When `git_ref` is set, forces a clean checkout of that ref (same as the manual `create_from_worktree_sync` path used by `fuigo -w --ref`).
 #[tracing::instrument(skip_all)]
 async fn create_worktree_for_resume(
+    hooks: &WorktreeHooks,
     source_cwd: &str,
     copy_mode: WorktreeCopyMode,
     worktree_type: ShellWorktreeType,
     git_ref: Option<String>,
     grove_worktree: bool,
 ) -> Result<CreateWorktreeFromWorktreeResponse> {
+    if let Some(created) = hooks.create(None, git_ref.as_deref()).await? {
+        return Ok(created);
+    }
     let copy_mode = if git_ref.is_some() {
         WorktreeCopyMode::Clean
     } else {
@@ -76,6 +81,18 @@ pub(crate) async fn checkout_persisted_head_in_worktree(
         Some(s) if !s.is_empty() => s,
         _ => return fuigo_workspace::session::git::CheckoutSessionOutcome::default(),
     };
+    let path = Path::new(worktree_path);
+    let git_root =
+        fuigo_workspace::session::git::git_cli(path, &["rev-parse", "--show-toplevel"]).await;
+    if git_root
+        .ok()
+        .and_then(|root| dunce::canonicalize(root).ok())
+        .zip(dunce::canonicalize(path).ok())
+        .is_none_or(|(root, dest)| root != dest)
+    {
+        tracing::warn!(%worktree_path, "refusing to restore HEAD outside a Git working tree root");
+        return fuigo_workspace::session::git::CheckoutSessionOutcome::default();
+    }
     fuigo_workspace::session::git::checkout_session_commit(
         Path::new(worktree_path),
         sha,
@@ -123,6 +140,7 @@ pub(crate) fn remote_worktree_restores_codebase(
 /// Server ops are dispatched through `WorkspaceOps`.
 pub(crate) async fn resume_session_in_worktree(
     req: &ResumeSessionInWorktreeRequest,
+    hooks: &WorktreeHooks,
     ops: &fuigo_workspace::WorkspaceOps,
     worktree_type_default: ShellWorktreeType,
     restore_code_default: bool,
@@ -140,7 +158,17 @@ pub(crate) async fn resume_session_in_worktree(
         "RESTORE_CODE_DEBUG: resume_session_in_worktree entry"
     );
     let cwd_path = std::path::Path::new(req.source_cwd.as_str());
-    let local_resolution = resolve_session_repo_wide(&req.session_id, cwd_path);
+    let local_resolution = if crate::session::persistence::is_pinned_local_resume(req.meta.as_ref())
+    {
+        crate::session::persistence::check_pinned_local_resume(&req.session_id, &req.source_cwd)?;
+        Ok(Some(ResolvedLocalSession {
+            session_id: req.session_id.clone(),
+            cwd: req.source_cwd.clone(),
+            resolution_kind: crate::session::persistence::LocalSessionResolutionKind::ExactCwd,
+        }))
+    } else {
+        resolve_session_repo_wide(&req.session_id, cwd_path)
+    };
     if let Ok(Some(resolved)) = local_resolution {
         tracing::info!(
             target: WORKTREE_LOG,
@@ -151,6 +179,7 @@ pub(crate) async fn resume_session_in_worktree(
         );
         return resume_local_session_in_worktree(
             req,
+            hooks,
             ops,
             &resolved.session_id,
             &resolved.cwd,
@@ -162,6 +191,10 @@ pub(crate) async fn resume_session_in_worktree(
             grove_worktree,
         )
         .await;
+    }
+    // The remote restore copies the whole session; refuse rather than silently fork everything
+    if req.target_prompt_index.is_some() {
+        anyhow::bail!("`--at` isn't supported for remote sessions yet");
     }
     let client = registry_client.ok_or_else(|| {
         anyhow::anyhow!(
@@ -184,6 +217,7 @@ pub(crate) async fn resume_session_in_worktree(
         .map(ShellWorktreeType::from)
         .unwrap_or(worktree_type_default);
     let wt_resp = create_worktree_for_resume(
+        hooks,
         &req.source_cwd,
         req.copy_mode,
         worktree_type,
@@ -191,6 +225,7 @@ pub(crate) async fn resume_session_in_worktree(
         grove_worktree,
     )
     .await?;
+    let hook_owned = wt_resp.hook_owned;
     let dest = wt_resp.worktree_path.clone();
     let source_cwd = req.source_cwd.clone();
     match restore_remote_session_into_worktree(
@@ -205,7 +240,7 @@ pub(crate) async fn resume_session_in_worktree(
     {
         Ok(resp) => Ok(resp),
         Err(e) => {
-            cleanup_worktree_on_failure(&source_cwd, &dest).await;
+            cleanup_worktree_on_failure(&source_cwd, &dest, hook_owned).await;
             Err(e)
         }
     }
@@ -218,7 +253,6 @@ async fn restore_remote_session_into_worktree(
     turn: i32,
     wt_resp: CreateWorktreeFromWorktreeResponse,
 ) -> Result<ResumeSessionInWorktreeResponse> {
-    use fuigo_workspace::session::git::effective_worktree_path;
     let restore_code = remote_worktree_restores_codebase(req.restore_code, restore_code_default);
     let memory_dl_future = crate::session::restore::download_to_tempfile(
         client,
@@ -226,6 +260,7 @@ async fn restore_remote_session_into_worktree(
         "memory.tar.gz",
         turn,
     );
+    let effective_cwd = resume_worktree_cwd(&wt_resp, &req.source_cwd)?;
     let state_dl_future = async {
         Err(anyhow::anyhow!(
             "session-state archive restore unavailable in this build"
@@ -252,17 +287,12 @@ async fn restore_remote_session_into_worktree(
             req.session_id,
         );
     }
-    let worktree_root = std::path::Path::new(&wt_resp.worktree_path);
-    let source_path = std::path::Path::new(&req.source_cwd);
-    let source_git_root = wt_resp.source_git_root.as_deref().map(std::path::Path::new);
+
     let wt_copy_warnings = wt_resp
         .copied_changes
         .as_ref()
         .map(|c| c.warnings.clone())
         .unwrap_or_default();
-    let effective_cwd = effective_worktree_path(worktree_root, source_path, source_git_root)
-        .to_string_lossy()
-        .to_string();
     let restore_summary = None;
     let restore_degree = if codebase_ok {
         Some(fuigo_workspace::session::git::RestoreDegree::Full)
@@ -270,6 +300,7 @@ async fn restore_remote_session_into_worktree(
         None
     };
     Ok(ResumeSessionInWorktreeResponse {
+        hook_owned: wt_resp.hook_owned,
         session_id: local_session_id,
         worktree_path: wt_resp.worktree_path,
         effective_cwd,
@@ -291,6 +322,7 @@ async fn restore_remote_session_into_worktree(
 /// Local-session resume: create worktree from source, fork session into it.
 async fn resume_local_session_in_worktree(
     req: &ResumeSessionInWorktreeRequest,
+    hooks: &WorktreeHooks,
     #[allow(unused_variables)] ops: &fuigo_workspace::WorkspaceOps,
     resolved_session_id: &str,
     resolved_source_cwd: &str,
@@ -302,12 +334,19 @@ async fn resume_local_session_in_worktree(
     grove_worktree: bool,
 ) -> Result<ResumeSessionInWorktreeResponse> {
     use crate::session::fork::{ForkSessionRequest, fork_session};
-    use fuigo_workspace::session::git::effective_worktree_path;
     let worktree_type = req
         .worktree_type
         .map(ShellWorktreeType::from)
         .unwrap_or(worktree_type_default);
+    use crate::session::persistence::{Activation, check_activation};
+    let info = crate::session::info::Info {
+        id: agent_client_protocol::SessionId::new(resolved_session_id.to_owned()),
+        cwd: resolved_source_cwd.to_owned(),
+    };
+    let summary = crate::session::storage::JsonlStorageAdapter::new().read_summary_sync(&info)?;
+    check_activation(summary.workflow_child.as_ref(), Activation::Fork)?;
     let wt_resp = create_worktree_for_resume(
+        hooks,
         resolved_source_cwd,
         req.copy_mode,
         worktree_type,
@@ -341,23 +380,21 @@ async fn resume_local_session_in_worktree(
             ) {
                 fuigo_workspace::session::git::warn_registry_disabled_restore(resolved_session_id);
             }
-            let info = crate::session::info::Info {
-                id: agent_client_protocol::SessionId::new(resolved_session_id.to_owned()),
-                cwd: resolved_source_cwd.to_owned(),
-            };
-            let summary_path = crate::session::persistence::session_dir(&info).join("summary.json");
-            let head_commit = std::fs::read_to_string(&summary_path)
-                .ok()
-                .and_then(|raw| {
-                    serde_json::from_str::<crate::session::persistence::Summary>(&raw).ok()
-                })
-                .and_then(|s| s.head_commit);
+            let head_commit = summary.head_commit;
             tracing::info!(
                 target: WORKTREE_LOG,
                 head_commit = ?head_commit,
-                summary_path = %summary_path.display(),
+                summary_path = %crate::session::persistence::session_dir(&info).join("summary.json").display(),
                 "RESTORE_CODE_DEBUG: loaded head_commit from summary"
             );
+            if wt_resp.hook_owned {
+                anyhow::ensure!(
+                    open_db()?
+                        .hook_path(Path::new(&wt_resp.worktree_path))?
+                        .is_some_and(|owner| owner.is_original_folder()),
+                    "WorktreeCreate folder missing or changed"
+                );
+            }
             let outcome = checkout_persisted_head_in_worktree(
                 &wt_resp.worktree_path,
                 head_commit.as_deref(),
@@ -384,45 +421,32 @@ async fn resume_local_session_in_worktree(
         restore_summary,
         restore_degree,
     } = decision;
-    let worktree_root = std::path::Path::new(&wt_resp.worktree_path);
-    let source_path = std::path::Path::new(resolved_source_cwd);
-    let source_git_root = wt_resp.source_git_root.as_deref().map(std::path::Path::new);
+
     let wt_copy_warnings = wt_resp
         .copied_changes
         .as_ref()
         .map(|c| c.warnings.clone())
         .unwrap_or_default();
-    let effective_cwd = effective_worktree_path(worktree_root, source_path, source_git_root)
-        .to_string_lossy()
-        .to_string();
+    let effective_cwd = resume_worktree_cwd(&wt_resp, resolved_source_cwd)?;
     let fork_req = ForkSessionRequest {
         source_session_id: resolved_session_id.to_owned(),
         source_cwd: resolved_source_cwd.to_owned(),
         new_cwd: effective_cwd.clone(),
         session_kind: Some("worktree".to_string()),
+        target_prompt_index: req.target_prompt_index,
         source_workspace_dir: Some(resolved_source_cwd.to_owned()),
+        // R-92(A): the tree was copied (and checked out) above, so its files are judged from now.
+        project_rules_cutoff: Some(chrono::Utc::now()),
         // 1.0.36 item a: the client's launch policy claim; `fork_session` refuses a governed source without a matching
         // one before anything is copied, and binds the new id when it matches.
         meta: req.meta.clone(),
         ..Default::default()
     };
-    let fork_resp = match fork_session(fork_req, agent_id, auth_manager).await {
-        Ok(r) => r,
-        Err(e) => {
-            cleanup_worktree_on_failure(resolved_source_cwd, &wt_resp.worktree_path).await;
-            return Err(anyhow::anyhow!("Failed to fork session into worktree: {e}"));
-        }
-    };
-    let policy_meta = match crate::session::fork::finish_fork_policy(&fork_resp).await {
-        Ok(meta) => meta,
-        Err(e) => {
-            cleanup_worktree_on_failure(resolved_source_cwd, &wt_resp.worktree_path).await;
-            return Err(anyhow::anyhow!(
-                "Failed to store the fork's launch policy marker: {e}"
-            ));
-        }
-    };
+    let forked = fork_session(fork_req, agent_id, auth_manager).await;
+    let (fork_resp, policy_meta) =
+        finish_worktree_fork(resolved_source_cwd, &wt_resp, forked).await?;
     Ok(ResumeSessionInWorktreeResponse {
+        hook_owned: wt_resp.hook_owned,
         session_id: fork_resp.new_session_id,
         worktree_path: wt_resp.worktree_path,
         effective_cwd,
@@ -436,6 +460,72 @@ async fn resume_local_session_in_worktree(
         copy_warnings: wt_copy_warnings,
         meta: policy_meta,
     })
+}
+fn resume_worktree_cwd(
+    tree: &CreateWorktreeFromWorktreeResponse,
+    source_cwd: &str,
+) -> Result<String> {
+    use fuigo_workspace::session::git::{contained_hook_worktree_cwd, effective_worktree_path};
+    let root = Path::new(&tree.worktree_path);
+    let cwd = effective_worktree_path(
+        root,
+        Path::new(source_cwd),
+        tree.source_git_root.as_deref().map(Path::new),
+    );
+    let cwd = if tree.hook_owned {
+        anyhow::ensure!(
+            open_db()?
+                .hook_path(root)?
+                .is_some_and(|owner| owner.is_original_folder()),
+            "WorktreeCreate folder missing or changed"
+        );
+        contained_hook_worktree_cwd(root, &cwd)?
+    } else {
+        cwd
+    };
+    Ok(cwd.to_string_lossy().into_owned())
+}
+
+async fn finish_worktree_fork(
+    source: &str,
+    tree: &CreateWorktreeFromWorktreeResponse,
+    forked: std::io::Result<crate::session::fork::ForkSessionResponse>,
+) -> Result<(
+    crate::session::fork::ForkSessionResponse,
+    Option<serde_json::Value>,
+)> {
+    let result = async {
+        let response =
+            forked.map_err(|e| anyhow::anyhow!("Failed to fork session into worktree: {e}"))?;
+        let meta = crate::session::fork::finish_fork_policy(&response)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to store the fork's launch policy marker: {e}"))?;
+        Ok((response, meta))
+    }
+    .await;
+    if result.is_err() {
+        cleanup_worktree_on_failure(source, &tree.worktree_path, tree.hook_owned).await;
+    }
+    result
+}
+/// R-103(3): a stored session whose worktree was just recreated judges that tree's project files from now, the copy time
+/// of this tree, never from the copy time of the tree it replaced. `source_cwd` only locates the summary; the root
+/// recorded is the created tree's. Best effort: unrecorded, the files are announced.
+fn record_recreated_tree(source_cwd: &str, worktree_path: &Path, session_id: &str) {
+    let dir = crate::util::fuigo_home::sessions_cwd_dir(source_cwd).join(session_id);
+    let root = fuigo_agent::prompt::agents_md::project_root(worktree_path);
+    let patch = crate::session::storage::summary_write::SummaryPatch {
+        project_rules_copied: Some((chrono::Utc::now(), root.to_string_lossy().into_owned())),
+        ..Default::default()
+    };
+    let written = fuigo_session_writer::SessionWriter::try_claim(session_id, dir)
+        .map_err(|_busy| std::io::Error::other("the session is open elsewhere"))
+        .and_then(|writer| {
+            crate::session::storage::summary_write::apply_patch_locked(&writer, &patch)
+        });
+    if let Err(error) = written {
+        tracing::warn!(%error, session_id, "rehydrate: could not record the recreated tree's rule cutoff");
+    }
 }
 /// Run session rehydration: recreate the git worktree at the exact path and restore all session state using the original session ID.
 #[allow(
@@ -477,6 +567,7 @@ pub(crate) async fn rehydrate_session_in_worktree(
             warnings: vec![],
         });
     }
+    open_db()?.ensure_no_hook_overlap(worktree_path)?;
     if !worktree_path.exists() {
         tracing::info!(session_id = %req.session_id, %worktree_path_str, "rehydrate: creating worktree");
         if let Some(parent) = worktree_path.parent() {
@@ -503,6 +594,9 @@ pub(crate) async fn rehydrate_session_in_worktree(
         })
         .await
         .map_err(|e| anyhow::anyhow!("worktree creation task failed: {e}"))??;
+        if session_summary_exists {
+            record_recreated_tree(&req.source_cwd, worktree_path, &req.session_id);
+        }
     }
     let client = registry_client.ok_or_else(|| {
         anyhow::anyhow!(
@@ -561,6 +655,203 @@ pub(crate) async fn rehydrate_session_in_worktree(
 mod tests {
     use super::*;
     use serial_test::serial;
+    async fn hook_tree(source: &Path) -> CreateWorktreeFromWorktreeResponse {
+        let path = source.parent().unwrap().join("checkout");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("sentinel"), "keep").unwrap();
+        let mut ctx = crate::test_support::lsp_runtime::ctx_with_toggle(Default::default());
+        let (specs, errors) = fuigo_hooks::config::parse_hooks_from_value(
+            &serde_json::json!({"WorktreeCreate":[{"hooks":[{"type":"command","command":"echo ../checkout"}]}]}),
+            "test",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut registry = fuigo_hooks::discovery::HookRegistry::default();
+        registry.append_specs(specs);
+        ctx.hook_registry = Some(std::sync::Arc::new(registry));
+        let hooks = WorktreeHooks::for_parent(&ctx, source).unwrap();
+        let result = create_worktree_for_resume(
+            &hooks,
+            source.to_str().unwrap(),
+            WorktreeCopyMode::Clean,
+            ShellWorktreeType::Linked,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(result.hook_owned);
+        result
+    }
+
+    #[tokio::test]
+    async fn hook_worktree_survives_fork_failure() {
+        use crate::session::fork::{ForkSessionRequest, fork_session};
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let tree = hook_tree(&source).await;
+        let req = ForkSessionRequest {
+            source_session_id: "missing-parent".into(),
+            source_cwd: source.display().to_string(),
+            new_cwd: tree.worktree_path.clone(),
+            ..Default::default()
+        };
+        let result = fork_session(req, "test", None).await;
+        let error = finish_worktree_fork(source.to_str().unwrap(), &tree, result)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Failed to fork"), "{error}");
+        assert!(Path::new(&tree.worktree_path).join("sentinel").exists());
+    }
+
+    #[tokio::test]
+    async fn r365_hook_checkout_survives_remote_archive_failure() {
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        fuigo_extra_ca::ensure_default_crypto_provider();
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("repo");
+        std::fs::create_dir(&source).unwrap();
+        init_git_repo(&source);
+        std::fs::write(source.join("sentinel"), "keep").unwrap();
+        git_commit_all(&source, "first");
+        let tree = temp.path().join("checkout");
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&source)
+                .args(["worktree", "add", "--detach", tree.to_str().unwrap()])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let mut ctx = crate::test_support::lsp_runtime::ctx_with_toggle(Default::default());
+        let (specs, errors) = fuigo_hooks::config::parse_hooks_from_value(
+            &serde_json::json!({"WorktreeCreate":[{"hooks":[{"type":"command","command":"echo ../checkout"}]}]}),
+            "test",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut registry = fuigo_hooks::discovery::HookRegistry::default();
+        registry.append_specs(specs);
+        ctx.hook_registry = Some(std::sync::Arc::new(registry));
+        let hooks = WorktreeHooks::for_parent(&ctx, &source).unwrap();
+        let router = Router::new()
+            .route(
+                "/sessions/remote/replicas",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "sessionId":"remote", "summary":"", "createdAt":"", "updatedAt":"",
+                        "lastTurnNumber":1, "cwd":"/remote", "status":"active",
+                        "gcsTracePrefix":"", "gcsBucket":""
+                    }))
+                }),
+            )
+            .route(
+                "/sessions/remote/download",
+                get(|| async { StatusCode::NOT_FOUND }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = crate::agent::session_registry_client::SessionRegistryClient::new(
+            format!("http://{addr}"),
+            "test",
+        );
+        let req = serde_json::from_value(serde_json::json!({
+            "sessionId":"remote", "sourceCwd":source, "restoreCode":false
+        }))
+        .unwrap();
+        let result = resume_session_in_worktree(
+            &req,
+            &hooks,
+            &fuigo_workspace::WorkspaceOps::for_test(),
+            ShellWorktreeType::Linked,
+            false,
+            Some(&client),
+            None,
+            "test",
+            false,
+        )
+        .await;
+        server.abort();
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("session-state archive was unavailable"),
+            "{error:#}"
+        );
+        assert!(tree.join("sentinel").is_file());
+        assert!(open_db().unwrap().hook_path(&tree).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn hook_worktree_survives_policy_marker_failure() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let tree = hook_tree(&source).await;
+        let mut response: crate::session::fork::ForkSessionResponse =
+            serde_json::from_value(serde_json::json!({
+                "newSessionId":"policy-test", "chatMessagesCopied":0, "updatesCopied":0,
+                "planStateCopied":false, "newCwd":tree.worktree_path, "parentSessionId":"parent"
+            }))
+            .unwrap();
+        response.launch_policy = Some(
+            fuigo_workspace::permission::launch_policy::LaunchPolicy::for_test("policy", vec![]),
+        );
+        let dir = crate::session::persistence::session_dir(&crate::session::info::Info {
+            id: agent_client_protocol::SessionId::new("policy-test"),
+            cwd: tree.worktree_path.clone(),
+        });
+        std::fs::create_dir_all(dir.join("summary.json")).unwrap();
+        let error = finish_worktree_fork(source.to_str().unwrap(), &tree, Ok(response))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("policy marker"), "{error}");
+        assert!(Path::new(&tree.worktree_path).join("sentinel").exists());
+    }
+
+    #[tokio::test]
+    async fn hook_worktree_in_a_jj_repo_survives_failure_cleanup() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        git2::Repository::init(&source).unwrap();
+        std::fs::create_dir(source.join(".jj")).unwrap();
+        let tree = hook_tree(&source).await;
+        cleanup_worktree_on_failure(
+            source.to_str().unwrap(),
+            &tree.worktree_path,
+            tree.hook_owned,
+        )
+        .await;
+        assert!(Path::new(&tree.worktree_path).join("sentinel").exists());
+    }
+
+    #[test]
+    fn resume_request_carries_target_prompt_index() {
+        let json = r#"{"sessionId":"s1","sourceCwd":"/p","targetPromptIndex":1}"#;
+        let req: ResumeSessionInWorktreeRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.target_prompt_index, Some(1));
+        let json = r#"{"sessionId":"s1","sourceCwd":"/p"}"#;
+        let req: ResumeSessionInWorktreeRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.target_prompt_index, None);
+    }
     #[test]
     fn resume_request_deserializes_with_defaults() {
         let json = r#"{"sessionId":"s1","sourceCwd":"/project"}"#;
@@ -589,6 +880,7 @@ mod tests {
     #[test]
     fn resume_response_round_trips() {
         let resp = ResumeSessionInWorktreeResponse {
+            hook_owned: false,
             copy_warnings: vec![],
             meta: None,
             session_id: "forked-id".into(),
@@ -661,6 +953,7 @@ mod tests {
     #[test]
     fn resume_response_serializes_degree_when_set() {
         let resp = ResumeSessionInWorktreeResponse {
+            hook_owned: false,
             copy_warnings: vec![],
             meta: None,
             session_id: "s".into(),
@@ -703,6 +996,7 @@ mod tests {
     #[test]
     fn resume_response_camel_case_keys() {
         let resp = ResumeSessionInWorktreeResponse {
+            hook_owned: false,
             copy_warnings: vec![],
             meta: None,
             session_id: "s".into(),
@@ -947,11 +1241,13 @@ mod tests {
             worktree_type: None,
             restore_code: Some(true),
             git_ref: None,
+            target_prompt_index: None,
             meta: None,
         };
         let ops = fuigo_workspace::WorkspaceOps::for_test();
         let result = resume_session_in_worktree(
             &req,
+            &WorktreeHooks::default(),
             &ops,
             ShellWorktreeType::Linked,
             false,
@@ -966,6 +1262,143 @@ mod tests {
         assert!(
             msg.contains("not found locally") && msg.contains("registry"),
             "expected registry-unavailable error, got: {msg}"
+        );
+    }
+    /// `/fork --at 2` in a worktree of a 4-turn local session keeps exactly turns 1 and 2 (prompt indices 0 and 1).
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test code: fixtures write a session into a test-owned FUIGO_HOME"
+    )]
+    #[tokio::test]
+    async fn worktree_fork_at_turn_two_keeps_exactly_turns_one_and_two() {
+        use crate::session::info::Info;
+        use crate::session::storage::{Access, JsonlStorageAdapter, SessionUpdate, StorageAdapter};
+        use agent_client_protocol as acp;
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_path = tmp.path().join("repo");
+        std::fs::create_dir(&repo_path).unwrap();
+        init_git_repo(&repo_path);
+        std::fs::write(repo_path.join("file.txt"), "original").unwrap();
+        git_commit_all(&repo_path, "initial");
+        let source_cwd = repo_path.to_string_lossy().to_string();
+
+        let adapter = JsonlStorageAdapter::with_root(crate::util::fuigo_home::fuigo_home());
+        let parent = Info {
+            id: acp::SessionId::new("parent-four-turns"),
+            cwd: source_cwd.clone(),
+        };
+        adapter
+            .init_session(&parent, crate::session::persistence::default_model_id())
+            .await
+            .unwrap();
+        for i in 0..4usize {
+            let user = acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(
+                format!("turn {}", i + 1),
+            )))
+            .meta(serde_json::json!({ "promptIndex": i }).as_object().cloned());
+            let agent = acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(
+                format!("answer {}", i + 1),
+            )));
+            for u in [
+                acp::SessionUpdate::UserMessageChunk(user),
+                acp::SessionUpdate::AgentMessageChunk(agent),
+            ] {
+                adapter
+                    .append_update(
+                        &parent,
+                        &SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
+                            parent.id.clone(),
+                            u,
+                        ))),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let req = ResumeSessionInWorktreeRequest {
+            session_id: "parent-four-turns".to_string(),
+            source_cwd: source_cwd.clone(),
+            copy_mode: WorktreeCopyMode::Clean,
+            worktree_type: None,
+            restore_code: Some(false),
+            git_ref: None,
+            target_prompt_index: Some(1),
+            meta: None,
+        };
+        let ops = fuigo_workspace::WorkspaceOps::for_test();
+        let resp = resume_session_in_worktree(
+            &req,
+            &WorktreeHooks::default(),
+            &ops,
+            ShellWorktreeType::Linked,
+            false,
+            None,
+            None,
+            "test-agent",
+            false,
+        )
+        .await
+        .expect("worktree fork at turn 2 should succeed");
+        let child = Info {
+            id: acp::SessionId::new(resp.session_id.clone()),
+            cwd: resp.effective_cwd.clone(),
+        };
+        let loaded = adapter.load_session(&child, Access::Reader).await.unwrap();
+        let users: Vec<String> = loaded
+            .updates
+            .iter()
+            .filter_map(|u| match u {
+                SessionUpdate::Acp(n) => match &n.update {
+                    acp::SessionUpdate::UserMessageChunk(c) => match &c.content {
+                        acp::ContentBlock::Text(t) => Some(t.text.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, vec!["turn 1".to_string(), "turn 2".to_string()]);
+    }
+    #[tokio::test]
+    async fn resume_in_worktree_refuses_at_for_remote_sessions() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let req = ResumeSessionInWorktreeRequest {
+            session_id: "nonexistent-session-id".to_string(),
+            source_cwd: "/tmp/definitely-not-a-repo".to_string(),
+            copy_mode: WorktreeCopyMode::Dirty,
+            worktree_type: None,
+            restore_code: Some(true),
+            git_ref: None,
+            target_prompt_index: Some(1),
+            meta: None,
+        };
+        let ops = fuigo_workspace::WorkspaceOps::for_test();
+        let err = resume_session_in_worktree(
+            &req,
+            &WorktreeHooks::default(),
+            &ops,
+            ShellWorktreeType::Linked,
+            false,
+            None,
+            None,
+            "test-agent",
+            false,
+        )
+        .await
+        .expect_err("--at on a non-local session must be refused");
+        assert!(
+            err.to_string()
+                .contains("isn't supported for remote sessions"),
+            "got: {err}"
         );
     }
     fn init_git_repo(path: &std::path::Path) {
@@ -1020,6 +1453,7 @@ mod tests {
         git_commit_all(&repo_path, "initial");
         let source_cwd = repo_path.to_string_lossy().to_string();
         let wt_resp = create_worktree_for_resume(
+            &WorktreeHooks::default(),
             &source_cwd,
             WorktreeCopyMode::Clean,
             ShellWorktreeType::Linked,
@@ -1037,6 +1471,122 @@ mod tests {
         );
         assert!(wt_path.join("file.txt").exists());
         assert!(repo_path.join("file.txt").exists());
+    }
+    /// R-103(3): a worktree recreated for a stored session records its own copy time and root, so its project files are
+    /// judged by this tree, never by the copy time of the tree it replaced.
+    #[tokio::test]
+    async fn r103_a_rehydrated_worktree_records_its_own_copy_time() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_path = tmp.path().join("repo");
+        std::fs::create_dir(&repo_path).unwrap();
+        init_git_repo(&repo_path);
+        std::fs::write(repo_path.join("AGENTS.md"), "rules").unwrap();
+        git_commit_all(&repo_path, "initial");
+        let wt = tmp.path().join("wt");
+        let wt_str = wt.to_string_lossy().to_string();
+        let id = "r103-rehydrated";
+        // The stored session of the tree that was removed.
+        let old_copy = chrono::Utc::now() - chrono::Duration::days(3);
+        let info = crate::session::info::Info {
+            id: agent_client_protocol::SessionId::new(id),
+            cwd: wt_str.clone(),
+        };
+        let mut summary = crate::session::persistence::Summary::new(
+            &info,
+            crate::session::persistence::default_model_id(),
+        )
+        .unwrap();
+        summary.rules_cutoff = Some(old_copy - chrono::Duration::days(1));
+        summary.project_rules_cutoff = Some(old_copy);
+        let dir = crate::util::fuigo_home::sessions_cwd_dir(&wt_str).join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("summary.json"),
+            serde_json::to_vec(&summary).unwrap(),
+        )
+        .unwrap();
+        let before = chrono::Utc::now();
+        let req = RehydrateSessionRequest {
+            session_id: id.to_string(),
+            source_cwd: wt_str.clone(),
+            repo_root: repo_path.to_string_lossy().to_string(),
+            worktree_path: None,
+        };
+        // No registry: the tree is recreated, then the call stops before any download.
+        let _ =
+            rehydrate_session_in_worktree(&req, &fuigo_workspace::WorkspaceOps::for_test(), None)
+                .await;
+        assert!(wt.exists(), "premise: the tree was recreated");
+        let stored: crate::session::persistence::Summary =
+            serde_json::from_slice(&std::fs::read(dir.join("summary.json")).unwrap()).unwrap();
+        assert!(
+            stored.project_rules_cutoff.is_some_and(|at| at >= before),
+            "{:?}",
+            stored.project_rules_cutoff
+        );
+        assert_eq!(
+            stored.project_rules_root.map(std::path::PathBuf::from),
+            Some(fuigo_agent::prompt::agents_md::project_root(&wt))
+        );
+    }
+    /// R-110: `source_cwd` only locates the summary; the recorded root is the CREATED tree's, even when the two differ.
+    #[tokio::test]
+    async fn r110_a_recreated_tree_records_its_own_root_not_the_sources() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_path = tmp.path().join("repo");
+        std::fs::create_dir(&repo_path).unwrap();
+        init_git_repo(&repo_path);
+        std::fs::write(repo_path.join("AGENTS.md"), "rules").unwrap();
+        git_commit_all(&repo_path, "initial");
+        // A distinct source tree with its own root.
+        let src = tmp.path().join("src_tree");
+        std::fs::create_dir(&src).unwrap();
+        init_git_repo(&src);
+        let src_str = src.to_string_lossy().to_string();
+        let wt = tmp.path().join("wt");
+        let id = "r110-rehydrated";
+        let info = crate::session::info::Info {
+            id: agent_client_protocol::SessionId::new(id),
+            cwd: src_str.clone(),
+        };
+        let summary = crate::session::persistence::Summary::new(
+            &info,
+            crate::session::persistence::default_model_id(),
+        )
+        .unwrap();
+        let dir = crate::util::fuigo_home::sessions_cwd_dir(&src_str).join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("summary.json"),
+            serde_json::to_vec(&summary).unwrap(),
+        )
+        .unwrap();
+        let req = RehydrateSessionRequest {
+            session_id: id.to_string(),
+            source_cwd: src_str,
+            repo_root: repo_path.to_string_lossy().to_string(),
+            worktree_path: Some(wt.to_string_lossy().to_string()),
+        };
+        let _ =
+            rehydrate_session_in_worktree(&req, &fuigo_workspace::WorkspaceOps::for_test(), None)
+                .await;
+        assert!(wt.exists(), "premise: the tree was recreated");
+        let stored: crate::session::persistence::Summary =
+            serde_json::from_slice(&std::fs::read(dir.join("summary.json")).unwrap()).unwrap();
+        let want = fuigo_agent::prompt::agents_md::project_root(&wt);
+        assert_ne!(want, fuigo_agent::prompt::agents_md::project_root(&src));
+        assert_eq!(
+            stored.project_rules_root.map(std::path::PathBuf::from),
+            Some(want)
+        );
     }
     #[tokio::test]
     async fn create_worktree_for_resume_honors_git_ref() {
@@ -1067,6 +1617,7 @@ mod tests {
         std::fs::write(repo_path.join("dirty.txt"), "uncommitted").unwrap();
         let source_cwd = repo_path.to_string_lossy().to_string();
         let wt_resp = create_worktree_for_resume(
+            &WorktreeHooks::default(),
             &source_cwd,
             WorktreeCopyMode::Dirty,
             ShellWorktreeType::Linked,
@@ -1102,6 +1653,7 @@ mod tests {
         git_commit_all(&repo_path, "initial");
         let source_cwd = repo_path.to_string_lossy().to_string();
         let wt_resp = create_worktree_for_resume(
+            &WorktreeHooks::default(),
             &source_cwd,
             WorktreeCopyMode::Clean,
             ShellWorktreeType::Linked,
@@ -1112,7 +1664,7 @@ mod tests {
         .expect("worktree creation should succeed");
         let wt_path = std::path::Path::new(&wt_resp.worktree_path);
         assert!(wt_path.exists(), "worktree should exist before cleanup");
-        cleanup_worktree_on_failure(&source_cwd, &wt_resp.worktree_path).await;
+        cleanup_worktree_on_failure(&source_cwd, &wt_resp.worktree_path, wt_resp.hook_owned).await;
         assert!(
             !wt_path.exists(),
             "worktree directory should be removed after cleanup",
@@ -1164,6 +1716,94 @@ mod tests {
         assert!(result.checked_out, "should have performed checkout");
         assert_eq!(git_head_sha(&wt_path), first_sha);
     }
+
+    #[tokio::test]
+    async fn r365_http_hook_restore_refuses_source_subdirectory_before_stash() {
+        use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+        use axum::{Json, Router, routing::post};
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        fuigo_extra_ca::ensure_default_crypto_provider();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        init_git_repo(root);
+        let sub = root.join("subdirectory");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("tracked"), "first").unwrap();
+        git_commit_all(root, "first");
+        let first = git_head_sha(root);
+        std::fs::write(sub.join("tracked"), "second").unwrap();
+        git_commit_all(root, "second");
+        let second = git_head_sha(root);
+        std::fs::write(sub.join("tracked"), "dirty").unwrap();
+        let parent = crate::session::info::Info {
+            id: agent_client_protocol::SessionId::new("source"),
+            cwd: root.to_string_lossy().into_owned(),
+        };
+        let adapter = JsonlStorageAdapter::new();
+        adapter
+            .init_session(&parent, agent_client_protocol::ModelId::new("test"))
+            .await
+            .unwrap();
+        adapter
+            .append_chat_message(
+                &parent,
+                &fuigo_sampling_types::conversation::ConversationItem::user("seed"),
+            )
+            .await
+            .unwrap();
+        let mut summary = adapter.read_summary_sync(&parent).unwrap();
+        summary.head_commit = Some(first);
+        std::fs::write(
+            crate::session::persistence::session_dir(&parent).join("summary.json"),
+            serde_json::to_vec(&summary).unwrap(),
+        )
+        .unwrap();
+
+        let reply = serde_json::json!({"hookSpecificOutput":{"worktreePath":sub}});
+        let router = Router::new().route("/", post(move || async move { Json(reply) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut ctx = crate::test_support::lsp_runtime::ctx_with_toggle(Default::default());
+        let (specs, errors) = fuigo_hooks::config::parse_hooks_from_value(
+            &serde_json::json!({"WorktreeCreate":[{"hooks":[{"type":"http","url":format!("http://{addr}/")}]}]}),
+            "test",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut registry = fuigo_hooks::discovery::HookRegistry::default();
+        registry.append_specs(specs);
+        ctx.hook_registry = Some(std::sync::Arc::new(registry));
+        let hooks = WorktreeHooks::for_parent(&ctx, root).unwrap();
+        let req = serde_json::from_value(serde_json::json!({
+            "sessionId":"source", "sourceCwd":root, "restoreCode":true
+        }))
+        .unwrap();
+        let result = resume_session_in_worktree(
+            &req,
+            &hooks,
+            &fuigo_workspace::WorkspaceOps::for_test(),
+            ShellWorktreeType::Linked,
+            true,
+            None,
+            None,
+            "test",
+            false,
+        )
+        .await;
+        server.abort();
+        assert_eq!(
+            std::fs::read_to_string(sub.join("tracked")).unwrap(),
+            "dirty"
+        );
+        assert_eq!(git_head_sha(root), second);
+        let outcome = result.unwrap();
+        assert!(outcome.hook_owned && !outcome.code_restored);
+        assert!(open_db().unwrap().hook_path(&sub).unwrap().is_some());
+    }
+
     #[tokio::test]
     async fn checkout_persisted_head_noop_when_none() {
         let outcome = checkout_persisted_head_in_worktree("/tmp/irrelevant", None, "sess").await;

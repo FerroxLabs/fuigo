@@ -699,3 +699,88 @@ fn two_connections_interleave_without_loss_and_data_version_fires_foreign_only()
     expected.push("m2".to_owned());
     assert_eq!(final_ids, expected, "interleaved writes must all survive");
 }
+
+/// `seen` is additive: a v1 file written by 1.0.50 gains the table on open, keeps its version, and 1.0.50's own statements
+/// still run on it. `repo` grouping round-trips there as unknown text.
+#[test]
+fn seen_table_is_added_to_a_v1_file_without_a_version_bump() {
+    let tmp = TempDir::new().unwrap();
+    let db = default_db_path(tmp.path());
+    let path = {
+        let mut store = WorkspaceStore::open(&db).unwrap();
+        store
+            .insert_member(new_member(
+                "old",
+                MemberKind::Build,
+                MemberOrigin::Local,
+                100,
+            ))
+            .unwrap();
+        store.path().to_path_buf()
+    };
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch("DROP TABLE seen").unwrap();
+    drop(old);
+
+    let mut store = WorkspaceStore::open(&db).unwrap();
+    assert_eq!(store.schema_state(), SchemaState::Current);
+    let id = |s: &str| SessionId::new(s).unwrap();
+    store.mark_seen(&[(id("a"), 5), (id("b"), 7)]).unwrap();
+    store.mark_seen(&[(id("a"), 4)]).unwrap();
+    store.set_grouping(&Grouping::Repo).unwrap();
+    assert_eq!(
+        store.seen().unwrap(),
+        std::collections::HashMap::from([(id("a"), 4), (id("b"), 7)])
+    );
+    drop(store);
+
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    let version: u32 = reader
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+    let (member, grouping): (String, String) = reader
+        .query_row(
+            "SELECT session_id, (SELECT grouping FROM meta WHERE id = 0) FROM members",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((member.as_str(), grouping.as_str()), ("old", "repo"));
+}
+
+/// The `seen` table never grows without bound: the marks of the longest-unchanged sessions go first.
+#[test]
+fn seen_marks_are_bounded() {
+    let (_tmp, mut store) = temp_store();
+    let marks: Vec<_> = (0..MAX_SEEN as i64 + 3)
+        .map(|n| (SessionId::new(format!("s{n}")).unwrap(), n))
+        .collect();
+    store.mark_seen(&marks).unwrap();
+    let seen = store.seen().unwrap();
+    assert_eq!(seen.len(), MAX_SEEN);
+    assert_eq!(seen.values().min(), Some(&3));
+}
+
+/// W-TUI-85: `/fork` leaves the source session in the workspace, so the dashboard still lists it after quit and reopen.
+#[test]
+fn a_fork_source_is_still_listed_after_reopen() {
+    let tmp = TempDir::new().unwrap();
+    let db = default_db_path(tmp.path());
+    let source = new_member("source", MemberKind::Build, MemberOrigin::Local, 100);
+    let fork = new_member("fork", MemberKind::Build, MemberOrigin::Local, 200);
+    {
+        let mut store = WorkspaceStore::open(&db).unwrap();
+        store.insert_member(source.clone()).unwrap();
+        // `/fork`: the new session joins under its own id while the source stays a member
+        store.insert_member(fork.clone()).unwrap();
+    }
+    let snapshot = WorkspaceStore::open(&db).unwrap().snapshot().unwrap();
+    assert_eq!(
+        snapshot.members,
+        vec![
+            expected_member(&fork, None, None),
+            expected_member(&source, None, None)
+        ]
+    );
+}

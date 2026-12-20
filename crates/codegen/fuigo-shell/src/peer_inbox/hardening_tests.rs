@@ -319,6 +319,13 @@ async fn xs_p8f_a_start_cancelled_after_bind_leaves_no_socket() {
     }
     assert_eq!(socks(&home).len(), 1, "bound");
     drop(fut);
+    // The blocking bind step may still be running; its guard unlinks the socket when that step ends.
+    for _ in 0..200 {
+        if socks(&home).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     assert!(socks(&home).is_empty(), "the guard unlinked the orphan");
 }
 

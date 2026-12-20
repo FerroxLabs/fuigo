@@ -731,6 +731,7 @@ mod tests {
             model_family: None,
             base_url: Some("https://example.com".into()),
             mtls_cert_dir: Some("/run/model-identity".into()),
+            prompt_cache_ttl: Some(fuigo_sampling_types::PromptCacheTtl::H1),
             name: Some("Model M".into()),
             description: Some("desc".into()),
             notice: Some(fuigo_sampling_types::ModelNotice {

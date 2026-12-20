@@ -954,6 +954,7 @@ mod p70_deploy_key_display {
             plugin_dirs: Vec::new(),
             leader: false,
             no_leader: false,
+            acp_registry: false,
             headless: crate::app::cli::HeadlessArgs::default(),
             cli_chat_proxy_base_url: Some(
                 "https://proxy.p70.invalid/v1?key=p70cq-FAKE-7a8b9c0d".into(),

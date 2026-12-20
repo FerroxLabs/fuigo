@@ -58,11 +58,12 @@ pub use credential_env::{
     resolve_first_party_key_references,
 };
 pub use global_hook_sources::{
-    GlobalHookSource, GlobalHookSourceError, GlobalHookSourceKind, ResolvedGlobalHookSources,
-    TRUST_BOUNDARY_FILENAMES, ensure_fuigo_hook_slots, existing_ancestor_chain,
-    is_direct_hook_json_name, list_direct_hook_json_files, missing_configured_sources,
-    path_has_symlink_component, resolve_global_hook_sources, resolve_trust_boundary_sources,
-    unique_ancestors_rootward,
+    GlobalHookSource, GlobalHookSourceError, GlobalHookSourceKind, HOOK_RUN_DIR,
+    MCP_APPROVALS_FILENAME, REMOTE_AUTH_DIR, REMOTE_PAIRING_DIR, ResolvedGlobalHookSources,
+    TRUST_BOUNDARY_FILENAMES, ensure_fuigo_hook_slots, ensure_hook_run_dir,
+    existing_ancestor_chain, is_direct_hook_json_name, list_direct_hook_json_files,
+    missing_configured_sources, path_has_symlink_component, resolve_global_hook_sources,
+    resolve_trust_boundary_sources, unique_ancestors_rootward,
 };
 
 pub use config_layers::{
@@ -70,7 +71,8 @@ pub use config_layers::{
     load_dismissed_ids_from_home, load_effective_config_disk_only,
 };
 pub use env_overlay::{
-    FUIGO_CONFIG_ENV, FUIGO_CONFIG_PATH_ENV, OverlaySource, ResolvedOverlay, resolved_env_overlay,
+    FUIGO_CONFIG_ENV, FUIGO_CONFIG_PATH_ENV, OverlayDeny, OverlaySource, ResolvedOverlay,
+    overlay_denies, overlay_losses, resolved_env_overlay,
 };
 #[cfg(unix)]
 pub use global_hook_sources::{
@@ -135,6 +137,18 @@ pub use validation::{
 pub use version_overrides::{VersionOverrideError, apply_version_overrides};
 
 /// Parse an env var as a boolean; returns `None` if unset or unrecognized.
+/// Whether phone remote control is on: the requirements pin, then `FUIGO_REMOTE`, then `[features] remote_control`
+/// in the disk config layers, default off. The same order as `Feature::RemoteControl`, which the sandbox cannot use
+/// (fuigo-config-types depends on it).
+pub fn remote_control_enabled() -> bool {
+    let value =
+        |layer: Option<toml::Value>| layer?.get("features")?.get("remote_control")?.as_bool();
+    value(load_merged_requirements())
+        .or_else(|| env_bool("FUIGO_REMOTE"))
+        .or_else(|| value(load_effective_config_disk_only().ok()))
+        .unwrap_or(false)
+}
+
 pub fn env_bool(name: &str) -> Option<bool> {
     let value = std::env::var(name).ok()?;
     match value.trim().to_ascii_lowercase().as_str() {

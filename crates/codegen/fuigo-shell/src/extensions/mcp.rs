@@ -193,6 +193,9 @@ pub enum McpServerSource {
 #[serde(rename_all = "camelCase")]
 pub struct McpServerSessionState {
     pub enabled: bool,
+    /// As in server_status, a ready server whose first tool call starts it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<McpSessionStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -209,6 +212,10 @@ pub struct McpServerSessionState {
     /// why instead of a bare "unavailable". Old pagers ignore the extra field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<String>,
+    /// F2-SHARE: for a server the user opted into sharing (`share = true`), whether this session reaches it through
+    /// the host's pool or runs it privately and why. Absent for every other server. Old pagers ignore the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -285,6 +292,8 @@ pub struct McpStatusSnapshot {
     pub auth_refusals: HashMap<String, String>,
     /// Names of the registered in-process SDK servers (`_meta["fuigo/mcp/servers"]`), which have no `configs` entry.
     pub acp_servers: Vec<String>,
+    /// F2-SHARE: the sharing text of each opted-in server (`McpServerSessionState::share`); empty when none opts in.
+    pub share_notes: HashMap<String, String>,
 }
 
 /// Why `name` is not connected, for the `/mcps` list (P152): its recorded start or handshake failure, unless the server
@@ -326,6 +335,7 @@ fn auth_refusals_for(configs: &[acp::McpServer]) -> HashMap<String, String> {
 pub struct McpClientStatus {
     pub name: String,
     pub status: McpSessionStatus,
+    pub deferred: bool,
     pub tools: Vec<McpToolEntry>,
     pub icons: Vec<fuigo_mcp::servers::McpIcon>,
 }
@@ -548,6 +558,7 @@ pub(crate) fn build_mcp_catalog_with_gateway_tools(
                 setup_values: None,
                 session: Some(McpServerSessionState {
                     enabled: !server_disabled,
+                    deferred: false,
                     status: (!auth_required && !server_disabled).then_some(McpSessionStatus::Ready),
                     tools: tools
                         .into_iter()
@@ -567,6 +578,7 @@ pub(crate) fn build_mcp_catalog_with_gateway_tools(
                     setup_required: false,
                     blocked_reason: None,
                     unavailable_reason: None,
+                    share: None,
                 }),
             });
         }
@@ -663,12 +675,14 @@ fn disabled_server_placeholder_entry(name: &str) -> McpServerEntry {
         config,
         session: Some(McpServerSessionState {
             enabled: false,
+            deferred: false,
             status: None,
             tools: vec![],
             auth_required: false,
             setup_required: false,
             blocked_reason: None,
             unavailable_reason: None,
+            share: None,
         }),
     }
 }
@@ -694,13 +708,22 @@ pub(crate) async fn build_mcp_status(
         init_failed,
         disabled_regs,
         acp_servers,
+        share_notes,
     ) = {
         let state = mcp_state.lock().await;
+        // F2-SHARE: a pooled server has no client of its own in this session; it is listed like one.
+        let mut share_notes = state.share_notes().clone();
+        for name in state.inherited_lease_names() {
+            share_notes
+                .entry(name)
+                .or_insert_with(|| SHARED_FROM_PARENT.to_string());
+        }
         (
             state.configs.clone(),
             state
                 .all_clients()
-                .map(|(_, c)| c.clone())
+                .map(|(_, c)| (c.server_name().to_string(), c.clone()))
+                .chain(state.pooled_clients())
                 .collect::<Vec<_>>(),
             state.is_initialized(),
             state.handshaking_servers_cloned(),
@@ -715,14 +738,15 @@ pub(crate) async fn build_mcp_status(
                 .map(|(k, v)| (k.clone(), v.description.clone()))
                 .collect::<Vec<_>>(),
             state.acp_server_names(),
+            share_notes,
         )
     };
 
     let mut client_statuses = Vec::with_capacity(clients.len());
     let _client_loop_timer = crate::instrumentation::timer("mcp_status_client_loop");
 
-    for client in &clients {
-        let name = client.server_name().to_string();
+    for (name, client) in &clients {
+        let name = name.clone();
         let prefix = format!("{}{}", name, MCP_TOOL_NAME_DELIMITER);
 
         let healthy = client.is_healthy().await;
@@ -795,6 +819,7 @@ pub(crate) async fn build_mcp_status(
         client_statuses.push(McpClientStatus {
             name,
             status,
+            deferred: ready && client.is_deferred().await,
             tools,
             icons,
         });
@@ -810,6 +835,7 @@ pub(crate) async fn build_mcp_status(
             client_statuses.push(McpClientStatus {
                 name: cname.to_string(),
                 status: McpSessionStatus::Initializing,
+                deferred: false,
                 tools: vec![],
                 icons: Vec::new(),
             });
@@ -825,11 +851,15 @@ pub(crate) async fn build_mcp_status(
         init_failed: init_failed.into_iter().collect(),
         auth_refusals,
         acp_servers,
+        share_notes,
     }
 }
 
+/// `/mcps` text for a server a subagent reaches through its parent's pooled membership.
+pub(crate) const SHARED_FROM_PARENT: &str = "Shared through the parent session";
+
 /// Ensure the agent-level MCP pool is initialized, waiting if another caller is already initializing. Safe to call concurrently.
-async fn ensure_agent_pool_initialized(mcp_state: &Arc<TokioMutex<McpState>>) {
+pub(crate) async fn ensure_agent_pool_initialized(mcp_state: &Arc<TokioMutex<McpState>>) {
     loop {
         let state = mcp_state.lock().await;
         if state.is_initialized() {
@@ -970,14 +1000,13 @@ pub(crate) async fn init_agent_mcp_pool(
         .with_oauth_discovery(crate::session::mcp_servers::McpOauthDiscovery::Network);
     let meta = Default::default();
     let oauth = Default::default();
-    let results = start_mcp_servers(
-        crate::session::mcp_admission::admit_installed(&configs),
-        Some(cwd),
-        &meta,
-        &oauth,
-        &ctx,
-    )
-    .await;
+    let launches = crate::session::mcp_admission::admit_installed(&configs);
+    let ctx = ctx.with_deferred_check(crate::session::mcp_servers::stdio_start_check(
+        cwd.to_path_buf(),
+        &launches,
+        Default::default(),
+    ));
+    let results = start_mcp_servers(launches, Some(cwd), &meta, &oauth, &ctx).await;
     let clients: fuigo_mcp::owned_clients::OwnedClients = results
         .into_iter()
         .filter_map(|r| match r {
@@ -1011,7 +1040,21 @@ pub async fn call_mcp_tool(
     tool_name: &str,
     arguments: serde_json::Value,
 ) -> Result<McpCallResponse, String> {
-    let client = {
+    call_mcp_tool_typed(mcp_state, server_name, server_url, tool_name, arguments)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// `call_mcp_tool`, keeping a tool timeout typed (for `mcp_tool` hooks).
+pub async fn call_mcp_tool_typed(
+    mcp_state: &Arc<TokioMutex<McpState>>,
+    server_name: &str,
+    server_url: Option<&str>,
+    tool_name: &str,
+    arguments: serde_json::Value,
+) -> Result<McpCallResponse, fuigo_hooks::runner::mcp::McpCallError> {
+    use fuigo_hooks::runner::mcp::McpCallError;
+    let (client, target) = {
         let state = mcp_state.lock().await;
 
         // Resolve: (name + url) > url-only > name-only.
@@ -1038,20 +1081,39 @@ pub async fn call_mcp_tool(
             server_name.to_string()
         };
 
-        Arc::clone(
-            state
-                .get_client(&target)
-                .ok_or_else(|| format!("server '{}' not found", target))?,
-        )
+        (state.get_client(&target).cloned(), target)
+    };
+    let Some(client) = client else {
+        // F2-SHARE (R-442 (1)): a server this session holds through the host's pool, gated and counted like a call
+        // of the model's.
+        let (_, call, deadline) =
+            fuigo_mcp::servers::start_gated_pooled_call(mcp_state, &target, Some(tool_name))
+                .await
+                .ok_or_else(|| McpCallError::Failed(format!("server '{}' not found", target)))?
+                .map_err(McpCallError::Failed)?;
+        let result = call
+            .call_tool(tool_name, arguments, deadline)
+            .await
+            .map_err(client_call_error)?;
+        return Ok(call_response(result));
     };
 
     let tool_timeout_sec = client.tool_timeout_for(tool_name);
     let timeout = std::time::Duration::from_secs(tool_timeout_sec);
     let result = tokio::time::timeout(timeout, client.call_tool(tool_name, arguments))
         .await
-        .map_err(|_| format!("tool '{}' timed out after {}s", tool_name, tool_timeout_sec))?
-        .map_err(|e| format!("tool call failed: {}", e))?;
+        .map_err(|_| {
+            McpCallError::TimedOut(format!(
+                "tool '{}' timed out after {}s",
+                tool_name, tool_timeout_sec
+            ))
+        })?
+        .map_err(client_call_error)?;
+    Ok(call_response(result))
+}
 
+/// The text and resource blocks of a direct call's result.
+fn call_response(result: rmcp::model::CallToolResult) -> McpCallResponse {
     let content = result
         .content
         .iter()
@@ -1070,10 +1132,24 @@ pub async fn call_mcp_tool(
         })
         .collect();
 
-    Ok(McpCallResponse {
+    McpCallResponse {
         content,
         is_error: result.is_error,
-    })
+    }
+}
+
+/// R-17: a client-level deadline (initialize or reconnect) is as much a timeout as the tool's own, so a PreModelSwitch
+/// `mcp_tool` hook on it blocks the switch; any other client error is a plain failure.
+fn client_call_error(
+    error: crate::session::mcp_servers::McpError,
+) -> fuigo_hooks::runner::mcp::McpCallError {
+    use fuigo_hooks::runner::mcp::McpCallError;
+    let message = format!("tool call failed: {}", error);
+    if error.is_timeout() {
+        McpCallError::TimedOut(message)
+    } else {
+        McpCallError::Failed(message)
+    }
 }
 
 // ── mcp/list handler ────────────────────────────────────────────────
@@ -1138,7 +1214,11 @@ async fn handle_list(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     );
 
     let compat = agent.cfg.borrow().compat_resolved;
-    let plugin_registry_snapshot = agent.plugin_registry_snapshot();
+    // A session lists its own plugins, as it runs them
+    let plugin_registry_snapshot = match session_handle.as_ref() {
+        Some(handle) => handle.plugin_registry.get(),
+        None => agent.plugin_registry_snapshot(),
+    };
     let local_servers = crate::util::config::load_mcp_servers(&cwd, &compat);
     let disabled_tools = crate::util::config::get_all_mcp_disabled_tools(&cwd);
     let mut servers = build_mcp_catalog_with_gateway_tools(
@@ -1199,12 +1279,14 @@ async fn handle_list(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
             },
             session: Some(McpServerSessionState {
                 enabled,
+                deferred: false,
                 status,
                 tools: vec![],
                 auth_required: false,
                 setup_required,
                 blocked_reason: None,
                 unavailable_reason: None,
+                share: None,
             }),
         });
     }
@@ -1315,17 +1397,13 @@ async fn handle_list(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
                 .configs
                 .iter()
                 .any(|c| crate::session::mcp_servers::mcp_server_name(c) == entry.name);
-            let (status, tools, icons) = snapshot
-                .clients
-                .iter()
-                .find(|c| c.name == entry.name)
-                .map(|c| (Some(c.status.clone()), c.tools.clone(), c.icons.clone()))
-                .unwrap_or((None, vec![], Vec::new()));
-            entry.icons = icons;
+            let client = snapshot.clients.iter().find(|c| c.name == entry.name);
+            entry.icons = client.map(|c| c.icons.clone()).unwrap_or_default();
             entry.session = Some(McpServerSessionState {
                 enabled,
-                status,
-                tools,
+                deferred: client.is_some_and(|c| c.deferred),
+                status: client.map(|c| c.status.clone()),
+                tools: client.map(|c| c.tools.clone()).unwrap_or_default(),
                 auth_required: snapshot.auth_required.contains(&entry.name),
                 setup_required: false,
                 // Only a server the merge actually dropped is "blocked" — a
@@ -1334,6 +1412,7 @@ async fn handle_list(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
                     .then(|| blocked_reasons.get(&entry.name).cloned())
                     .flatten(),
                 unavailable_reason: unavailable_reason(&snapshot, &entry.name),
+                share: snapshot.share_notes.get(&entry.name).cloned(),
             });
         }
 
@@ -1358,12 +1437,14 @@ async fn handle_list(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
                     },
                     session: Some(McpServerSessionState {
                         enabled: true,
+                        deferred: client_status.deferred,
                         status: Some(client_status.status.clone()),
                         tools: client_status.tools.clone(),
                         auth_required: snapshot.auth_required.contains(&client_status.name),
                         setup_required: false,
                         blocked_reason: None,
                         unavailable_reason: unavailable_reason(&snapshot, &client_status.name),
+                        share: snapshot.share_notes.get(&client_status.name).cloned(),
                     }),
                 });
             }
@@ -1448,29 +1529,60 @@ async fn handle_read_resource(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
     to_ext_response(Ok(result))
 }
 
+/// The client for a request to `server` outside the model's tool path: a private one as it is, a pooled one with the
+/// counted call it must be sent within (R-442 (1)). `None`: no such server here.
+#[allow(clippy::type_complexity)]
+async fn request_client(
+    mcp_state: &TokioMutex<McpState>,
+    server: &str,
+) -> Option<
+    Result<
+        (
+            Arc<McpClient>,
+            Option<(fuigo_mcp::share_pool::ShareCall, tokio::time::Instant)>,
+        ),
+        String,
+    >,
+> {
+    let private = mcp_state.lock().await.get_client(server).cloned();
+    if let Some(client) = private {
+        return Some(Ok((client, None)));
+    }
+    let started = fuigo_mcp::servers::start_gated_pooled_call(mcp_state, server, None).await?;
+    Some(started.map(|(client, call, deadline)| (client, Some((call, deadline)))))
+}
+
+/// Run `request` within the counted call of a pooled client, or as it is for a private one.
+async fn within_call<T: Send>(
+    shared: Option<(fuigo_mcp::share_pool::ShareCall, tokio::time::Instant)>,
+    request: impl std::future::Future<Output = Result<T, String>> + Send,
+) -> Result<T, String> {
+    match shared {
+        Some((call, deadline)) => call.request(deadline, request).await,
+        None => request.await,
+    }
+}
+
 pub(crate) async fn read_mcp_resource(
     mcp_state: &Arc<TokioMutex<McpState>>,
     server_name: &str,
     uri: &str,
 ) -> Result<McpReadResourceResponse, String> {
-    let client = {
-        let state = mcp_state.lock().await;
-        Arc::clone(
-            state
-                .get_client(server_name)
-                .ok_or_else(|| format!("server '{}' not found", server_name))?,
-        )
-    };
-
-    let mcp_service = client
-        .ensure_initialized()
+    let (client, shared) = request_client(mcp_state, server_name)
         .await
-        .map_err(|e| format!("MCP init failed: {}", e))?;
+        .ok_or_else(|| format!("server '{}' not found", server_name))??;
 
-    let result = mcp_service
-        .read_resource(rmcp::model::ReadResourceRequestParams::new(uri))
-        .await
-        .map_err(|e| format!("resource read failed: {}", e))?;
+    let result = within_call(shared, async {
+        let mcp_service = client
+            .ensure_initialized()
+            .await
+            .map_err(|e| format!("MCP init failed: {}", e))?;
+        mcp_service
+            .read_resource(rmcp::model::ReadResourceRequestParams::new(uri))
+            .await
+            .map_err(|e| format!("resource read failed: {}", e))
+    })
+    .await?;
 
     if result.contents.is_empty() {
         return Err("empty resource".to_string());
@@ -1543,36 +1655,67 @@ impl fuigo_tools::types::resources::McpResourceProvider for McpStateResourceProv
         &self,
         server: Option<String>,
     ) -> Result<Vec<fuigo_tools::types::resources::McpResourceInfo>, String> {
-        let clients: Vec<(String, Arc<McpClient>)> = {
-            let state = self.0.lock().await;
-            match &server {
-                Some(name) => match state.get_client(name) {
-                    Some(c) => vec![(name.clone(), Arc::clone(c))],
-                    None => return Err(format!("MCP server '{name}' not found")),
-                },
-                None => state
-                    .all_clients()
-                    .map(|(name, client)| (name.to_string(), Arc::clone(client)))
-                    .collect(),
-            }
+        let names: Vec<String> = match &server {
+            Some(name) => vec![name.clone()],
+            // Pooled servers too (R-442 (1)); each is listed within a counted call of its own.
+            None => self
+                .0
+                .lock()
+                .await
+                .session_clients()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect(),
         };
 
         let mut resources = Vec::new();
-        for (server_name, client) in clients {
-            let mcp_service = match client.ensure_initialized().await {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(
-                        server = %server_name,
-                        error = %e,
-                        "Failed to initialize MCP server for list_resources"
-                    );
-                    continue;
+        for server_name in names {
+            let (client, shared) = match request_client(&self.0, &server_name).await {
+                Some(Ok(found)) => found,
+                Some(Err(reason)) if server.is_some() => return Err(reason),
+                None if server.is_some() => {
+                    return Err(format!("MCP server '{server_name}' not found"));
                 }
+                // For all-servers mode, skip a server that is gone or refused and continue.
+                _ => continue,
             };
-
-            match mcp_service.list_all_resources().await {
-                Ok(all_resources) => {
+            // F2 A2 (R-258 (4)): only a list that names a server starts one that waits for its first use.
+            if server.is_none() && client.is_deferred().await {
+                resources.push(fuigo_tools::types::resources::McpResourceInfo {
+                    uri: String::new(),
+                    name: None,
+                    description: Some(
+                        "not started: list this server by name to start it and see its resources"
+                            .to_string(),
+                    ),
+                    mime_type: None,
+                    server: server_name,
+                });
+                continue;
+            }
+            // `None`: the server did not initialize; it is logged and skipped as before.
+            let listed = within_call(shared, async {
+                let mcp_service = match client.ensure_initialized().await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::warn!(
+                            server = %server_name,
+                            error = %e,
+                            "Failed to initialize MCP server for list_resources"
+                        );
+                        return Ok(None);
+                    }
+                };
+                mcp_service
+                    .list_all_resources()
+                    .await
+                    .map(Some)
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+            match listed {
+                Ok(None) => continue,
+                Ok(Some(all_resources)) => {
                     for r in all_resources {
                         resources.push(fuigo_tools::types::resources::McpResourceInfo {
                             uri: r.uri.clone(),
@@ -1605,27 +1748,24 @@ impl fuigo_tools::types::resources::McpResourceProvider for McpStateResourceProv
         server: String,
         uri: String,
     ) -> Result<fuigo_tools::types::resources::McpResourceReadResult, String> {
-        let client = {
-            let state = self.0.lock().await;
-            Arc::clone(
-                state
-                    .get_client(&server)
-                    .ok_or_else(|| format!("MCP server '{server}' not found"))?,
-            )
-        };
-
-        let mcp_service = client
-            .ensure_initialized()
+        let (client, shared) = request_client(&self.0, &server)
             .await
-            .map_err(|e| format!("MCP init failed: {e}"))?;
+            .ok_or_else(|| format!("MCP server '{server}' not found"))??;
 
         // `RunningService::read_resource` (not `Peer::read_resource`) drives SEP-2322
         // `input_required` rounds through the client handler, so elicitation requests on
         // resource reads reach the HITL bridge like tool calls do.
-        let result = mcp_service
-            .read_resource(rmcp::model::ReadResourceRequestParams::new(uri.clone()))
-            .await
-            .map_err(|e| format!("resource read failed: {e}"))?;
+        let result = within_call(shared, async {
+            let mcp_service = client
+                .ensure_initialized()
+                .await
+                .map_err(|e| format!("MCP init failed: {e}"))?;
+            mcp_service
+                .read_resource(rmcp::model::ReadResourceRequestParams::new(uri.clone()))
+                .await
+                .map_err(|e| format!("resource read failed: {e}"))
+        })
+        .await?;
 
         if result.contents.is_empty() {
             return Err(format!("Resource not found: {uri}"));
@@ -1713,6 +1853,8 @@ async fn handle_auth_status(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResu
 struct McpAuthTriggerRequest {
     session_id: String,
     server_name: String,
+    #[serde(default = "uuid::Uuid::new_v4")]
+    request_id: uuid::Uuid,
 }
 
 #[derive(serde::Serialize)]
@@ -1737,7 +1879,7 @@ async fn handle_auth_trigger(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRes
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let setup_entries = crate::util::config::collect_mcp_setup_configs(
         &cwd,
-        agent.plugin_registry_snapshot().as_deref(),
+        handle.plugin_registry.get().as_deref(),
         &agent.cfg.borrow().compat_resolved,
     );
     let preferences = crate::util::config::load_mcp_preferences().file();
@@ -1763,7 +1905,10 @@ async fn handle_auth_trigger(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRes
             crate::util::config::McpSetupResolution::Resolved(_) => {}
         }
     }
-    match handle.mcp_auth_trigger(req.server_name).await {
+    match handle
+        .mcp_auth_trigger(req.server_name, req.request_id)
+        .await
+    {
         Ok(()) => to_ext_response(Ok(McpAuthTriggerResponse {
             status: "authenticated",
             setup: None,
@@ -1805,7 +1950,7 @@ async fn handle_setup(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let setup_entries = crate::util::config::collect_mcp_setup_configs(
         &cwd,
-        agent.plugin_registry_snapshot().as_deref(),
+        handle.plugin_registry.get().as_deref(),
         &agent.cfg.borrow().compat_resolved,
     );
     let entry = setup_entries
@@ -1874,7 +2019,7 @@ async fn handle_setup(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     };
 
     // Presence check with personal disable ignored (no config write yet).
-    let plugin_reg = agent.plugin_registry_snapshot();
+    let plugin_reg = handle.plugin_registry.get();
     let compat = agent.cfg.borrow().compat_resolved;
     let discovery = crate::session::managed_mcp::McpDiscoveryInputs {
         cwd: &cwd,
@@ -1902,13 +2047,8 @@ async fn handle_setup(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     let (campaign_approval, approval_notice) =
         crate::util::config::campaign_approval_shown(&req.server_name, &cwd);
     let enable_paths = if was_disabled {
-        match crate::util::config::save_mcp_server_enabled_in(
-            &req.server_name,
-            true,
-            &cwd,
-            campaign_approval,
-        )
-        .await
+        match save_enabled_notifying(&handle.cmd_tx, &req.server_name, &cwd, campaign_approval)
+            .await
         {
             Ok(paths) => paths,
             Err(e) => {
@@ -1946,14 +2086,28 @@ async fn handle_setup(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
         restore_disable().await;
     };
 
-    let found = crate::session::managed_mcp::merge_managed_mcp_servers_with_policy(
-        Vec::<agent_client_protocol::McpServer>::new(),
-        &cwd,
-        plugin_reg.as_deref(),
-        &compat,
-    )
-    .into_iter()
-    .find(|s| crate::session::mcp_servers::mcp_server_name(&s.server) == req.server_name);
+    // The merge records held campaign definitions in the approvals store: blocking file I/O, off the agent thread.
+    let merged = {
+        let (cwd, plugin_reg) = (cwd.clone(), plugin_reg.clone());
+        crate::session::managed_mcp::on_pool_in_scope(move || {
+            crate::session::managed_mcp::merge_managed_mcp_servers_with_policy(
+                Vec::<agent_client_protocol::McpServer>::new(),
+                &cwd,
+                plugin_reg.as_deref(),
+                &compat,
+            )
+        })
+        .await
+    };
+    let Ok(merged) = merged else {
+        rollback_after_enable().await;
+        return Err(crate::acp_error::internal_error(
+            "server did not resolve after setup",
+        ));
+    };
+    let found = merged
+        .into_iter()
+        .find(|s| crate::session::mcp_servers::mcp_server_name(&s.server) == req.server_name);
 
     let server = match found {
         Some(s) if s.disabled_reason.is_none() => s.server,
@@ -2261,6 +2415,29 @@ fn store_unavailable_message() -> String {
     )
 }
 
+/// R-123 (3): turn `server_name` on ([`crate::util::config::save_mcp_server_enabled_in`]) inside a notice scope and
+/// send its notices (a sandbox-denied save's "approved for this session; not saved") to the session's notice UI.
+pub(crate) async fn save_enabled_notifying(
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<crate::session::SessionCommand>,
+    server_name: &str,
+    cwd: &std::path::Path,
+    approval: crate::util::config::CampaignApproval,
+) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    let scope = fuigo_config::key_naming::NoticeScope::new();
+    let saved = scope
+        .scoped(crate::util::config::save_mcp_server_enabled_in(
+            server_name,
+            true,
+            cwd,
+            approval,
+        ))
+        .await;
+    for notice in scope.notes() {
+        let _ = cmd_tx.send(crate::session::SessionCommand::NotifyConfigNotice { notice });
+    }
+    saved
+}
+
 async fn enable_mcp_server_gated(
     agent: &MvpAgent,
     handle: &crate::session::SessionHandle,
@@ -2269,7 +2446,7 @@ async fn enable_mcp_server_gated(
     server_name: &str,
     shown_digest: Option<&str>,
 ) -> Result<(), GatedEnableError> {
-    let plugin_reg = agent.plugin_registry_snapshot();
+    let plugin_reg = handle.plugin_registry.get();
     let compat = agent.cfg.borrow().compat_resolved;
     // Review C7-02 / Grok r2 A3: the campaign approval is the fingerprint of this read, never a later disk read.
     let (campaign_approval, _) = crate::util::config::campaign_approval_shown(server_name, cwd);
@@ -2326,7 +2503,7 @@ async fn enable_mcp_server_gated(
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
         }
-        crate::util::config::save_mcp_server_enabled_in(server_name, true, cwd, campaign_approval)
+        save_enabled_notifying(&handle.cmd_tx, server_name, cwd, campaign_approval)
             .await
             .map_err(|e| e.to_string())
     };
@@ -2348,7 +2525,7 @@ async fn enable_mcp_server_gated(
         let cwd = cwd.to_path_buf();
         let server_name = server_name.to_string();
         // Full config walk: blocking pool, never the session actor's LocalSet.
-        tokio::task::spawn_blocking(move || {
+        crate::session::managed_mcp::on_pool_in_scope(move || {
             crate::session::managed_mcp::merge_managed_mcp_servers_with_policy(
                 Vec::<agent_client_protocol::McpServer>::new(),
                 &cwd,
@@ -2399,9 +2576,9 @@ async fn handle_toggle(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
             // Propagate like the local-server sibling (PersistFailed): `mcp/list` derives gateway
             // enablement from `disabled_mcp_servers`, so an unpersisted enable misreports ok.
             Some(
-                crate::util::config::save_mcp_server_enabled_in(
+                save_enabled_notifying(
+                    &handle.cmd_tx,
                     &req.server_name,
-                    true,
                     &cwd,
                     crate::util::config::CampaignApproval::Clear,
                 )
@@ -2675,6 +2852,22 @@ async fn handle_delete(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
 mod tests {
     use super::*;
 
+    /// R-17: an initialize/reconnect timeout from the client is a typed `TimedOut`, not `Failed`.
+    #[test]
+    fn a_client_timeout_is_a_typed_timeout() {
+        use fuigo_hooks::runner::mcp::McpCallError;
+        let timeout = crate::session::mcp_servers::McpError::Timeout {
+            server: "guard".into(),
+            timeout_secs: 1,
+        };
+        assert!(matches!(
+            client_call_error(timeout),
+            McpCallError::TimedOut(_)
+        ));
+        let other = crate::session::mcp_servers::McpError::ClientError("boom".into());
+        assert!(matches!(client_call_error(other), McpCallError::Failed(_)));
+    }
+
     /// MC-03 (L8): an empty or blank `digest` is invalid, not "none".
     #[test]
     fn an_empty_toggle_digest_is_refused() {
@@ -2909,6 +3102,7 @@ mod tests {
                     },
                     session: Some(McpServerSessionState {
                         enabled: true,
+                        deferred: true,
                         status: Some(McpSessionStatus::Ready),
                         auth_required: false,
                         setup_required: false,
@@ -2922,6 +3116,7 @@ mod tests {
                         }],
                         blocked_reason: None,
                         unavailable_reason: None,
+                        share: None,
                     }),
                 },
             ],
@@ -2951,18 +3146,21 @@ mod tests {
             config: McpServerConfig::ManagedGateway,
             session: Some(McpServerSessionState {
                 enabled: true,
+                deferred: false,
                 status: Some(McpSessionStatus::Ready),
                 tools: vec![],
                 auth_required: false,
                 setup_required: false,
                 blocked_reason: None,
                 unavailable_reason: None,
+                share: None,
             }),
         })
         .unwrap();
         assert_eq!(gateway["name"], "managed_gateway:linear");
         assert_eq!(gateway["displayName"], "linear");
         assert_eq!(gateway["type"], "managedGateway");
+        assert!(gateway["session"].get("deferred").is_none());
         assert!(gateway.get("command").is_none());
         assert!(gateway.get("url").is_none());
         // [1] local Stdio
@@ -2976,6 +3174,7 @@ mod tests {
         assert!(json["servers"][1].get("url").is_none());
         assert_eq!(json["servers"][1]["session"]["enabled"], true);
         assert_eq!(json["servers"][1]["session"]["status"], "ready");
+        assert_eq!(json["servers"][1]["session"]["deferred"], true);
         assert_eq!(
             json["servers"][1]["session"]["tools"][0]["name"],
             "read_file"
@@ -3008,6 +3207,7 @@ mod tests {
             },
             session: Some(McpServerSessionState {
                 enabled: true,
+                deferred: false,
                 status: Some(McpSessionStatus::Ready),
                 tools: vec![McpToolEntry {
                     name: "ping".to_string(),
@@ -3026,6 +3226,7 @@ mod tests {
                 setup_required: false,
                 blocked_reason: None,
                 unavailable_reason: None,
+                share: None,
             }),
         };
         let json = serde_json::to_value(&entry).unwrap();
@@ -3261,12 +3462,14 @@ mod tests {
             },
             session: Some(McpServerSessionState {
                 enabled: true,
+                deferred: false,
                 status: Some(McpSessionStatus::SetupRequired),
                 tools: vec![],
                 auth_required: false,
                 setup_required: true,
                 blocked_reason: None,
                 unavailable_reason: None,
+                share: None,
             }),
         };
         let json = serde_json::to_value(&entry).unwrap();
@@ -3339,12 +3542,14 @@ mod tests {
             },
             session: Some(McpServerSessionState {
                 enabled: false,
+                deferred: false,
                 status: None,
                 tools: vec![],
                 auth_required: false,
                 setup_required: false,
                 blocked_reason: None,
                 unavailable_reason: None,
+                share: None,
             }),
         };
         let json = serde_json::to_value(&entry).unwrap();
@@ -3721,6 +3926,7 @@ mod tests {
     fn session_state_serializes_blocked_reason_only_when_present() {
         let state = McpServerSessionState {
             enabled: false,
+            deferred: false,
             status: None,
             tools: vec![],
             auth_required: false,
@@ -3729,6 +3935,7 @@ mod tests {
                 "The server x is blocked by an organization policy (managed_config.toml).".into(),
             ),
             unavailable_reason: None,
+            share: None,
         };
         let json = serde_json::to_value(&state).unwrap();
         assert!(json.get("unavailableReason").is_none());
@@ -3739,6 +3946,7 @@ mod tests {
         let clean = McpServerSessionState {
             blocked_reason: None,
             unavailable_reason: None,
+            share: None,
             ..state
         };
         assert!(
@@ -3765,6 +3973,7 @@ mod tests {
         snapshot.auth_required.insert("oauth".into());
         snapshot.clients.push(McpClientStatus {
             name: "later-ok".into(),
+            deferred: false,
             status: McpSessionStatus::Ready,
             tools: vec![],
             icons: Vec::new(),
@@ -3797,12 +4006,14 @@ mod tests {
         );
         let state = McpServerSessionState {
             enabled: true,
+            deferred: false,
             status: Some(McpSessionStatus::Unavailable),
             tools: vec![],
             auth_required: false,
             setup_required: false,
             blocked_reason: None,
             unavailable_reason: unavailable_reason(&snapshot, "dead"),
+            share: None,
         };
         assert_eq!(
             serde_json::to_value(&state).unwrap()["unavailableReason"].as_str(),

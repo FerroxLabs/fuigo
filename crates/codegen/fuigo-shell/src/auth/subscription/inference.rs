@@ -174,7 +174,9 @@ const MODEL_CATALOG_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// The model IDs returned for the explicitly authenticated provider, in the provider's own
 /// order. A denial is surfaced; no hard-coded entitlement or fallback catalog.
-pub(crate) async fn model_ids(provider: SubscriptionProvider) -> Result<Vec<String>> {
+pub(crate) async fn models(
+    provider: SubscriptionProvider,
+) -> Result<Vec<super::catalog::CatalogModel>> {
     use fuigo_extra_ca::subscription::Recipient;
     let access = default_store()?.access(provider, None).await?;
     if access.is_unpersisted() {
@@ -199,19 +201,19 @@ pub(crate) async fn model_ids(provider: SubscriptionProvider) -> Result<Vec<Stri
     })
     .await
     .map_err(|_| SubscriptionError::Timeout)??;
-    parse_model_ids(provider, &body)
+    parse_models(provider, &body)
 }
 
 /// `fuigo models --provider X`: print the IDs, and refresh the cache `/model` reads.
 pub async fn cli_models(provider: SubscriptionProvider) -> Result<()> {
-    let models = model_ids(provider).await?;
+    let models = models(provider).await?;
     if let Some(home) = fuigo_dirs::resolve_fuigo_home() {
         let _ = super::catalog::write_cached_model_ids(Path::new(&home), provider, &models);
     }
     for model in models {
         fuigo_tty_utils::cli_println!(
             "{}",
-            serde_json::to_string(&model).map_err(|_| SubscriptionError::InvalidCredentials)?
+            serde_json::to_string(&model.id).map_err(|_| SubscriptionError::InvalidCredentials)?
         );
     }
     Ok(())
@@ -240,10 +242,14 @@ fn model_request(
         .build()
         .map_err(|_| SubscriptionError::InvalidCredentials)
 }
-fn parse_model_ids(
+/// Each model's id plus its full window: `max_context_window` when listed, else `context_window`.
+/// (ChatGPT lists both; no xAI size field is confirmed in this tree, so xAI reads the same names
+/// and gets none until it reports one. `effective_context_window_percent` is not carried: no
+/// model-entry field holds it.)
+fn parse_models(
     provider: SubscriptionProvider,
     body: &serde_json::Value,
-) -> Result<Vec<String>> {
+) -> Result<Vec<super::catalog::CatalogModel>> {
     let list = body
         .get(match provider {
             SubscriptionProvider::Chatgpt => "models",
@@ -253,14 +259,20 @@ fn parse_model_ids(
         .ok_or(SubscriptionError::InvalidCredentials)?;
     list.iter()
         .map(|item| {
-            item.get(match provider {
-                SubscriptionProvider::Chatgpt => "slug",
-                SubscriptionProvider::Xai => "id",
+            let id = item
+                .get(match provider {
+                    SubscriptionProvider::Chatgpt => "slug",
+                    SubscriptionProvider::Xai => "id",
+                })
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or(SubscriptionError::InvalidCredentials)?;
+            let size = |k: &str| item.get(k).and_then(|v| v.as_u64()).filter(|w| *w > 0);
+            Ok(super::catalog::CatalogModel {
+                id,
+                context_window: size("max_context_window").or_else(|| size("context_window")),
             })
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .ok_or(SubscriptionError::InvalidCredentials)
         })
         .collect()
 }
@@ -386,7 +398,7 @@ mod tests {
             assert_eq!(parsed.is_ok(), accepted);
             if let Ok(body) = parsed {
                 assert_eq!(
-                    parse_model_ids(SubscriptionProvider::Chatgpt, &body).unwrap(),
+                    ids(SubscriptionProvider::Chatgpt, &body),
                     vec!["fixture-model"]
                 );
             }
@@ -439,26 +451,49 @@ mod tests {
             }
         }
     }
+    fn ids(provider: SubscriptionProvider, body: &serde_json::Value) -> Vec<String> {
+        parse_models(provider, body)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect()
+    }
+    fn windows(provider: SubscriptionProvider, body: &serde_json::Value) -> Vec<Option<u64>> {
+        parse_models(provider, body)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.context_window)
+            .collect()
+    }
+    #[test]
+    fn listed_context_windows_are_parsed_and_the_max_wins() {
+        let body = serde_json::json!({"models":[
+            {"slug":"both","context_window":272000,"max_context_window":872000,"effective_context_window_percent":95},
+            {"slug":"default-only","context_window":272000},
+            {"slug":"none"}]});
+        assert_eq!(
+            windows(SubscriptionProvider::Chatgpt, &body),
+            vec![Some(872_000), Some(272_000), None]
+        );
+    }
     #[test]
     fn subscription_model_listing_uses_provider_response_only() {
         assert_eq!(
-            parse_model_ids(
+            ids(
                 SubscriptionProvider::Chatgpt,
                 &serde_json::json!({"models":[{"slug":"allowed-model"}]})
-            )
-            .unwrap(),
+            ),
             vec!["allowed-model"]
         );
         assert_eq!(
-            parse_model_ids(
+            ids(
                 SubscriptionProvider::Xai,
                 &serde_json::json!({"data":[{"id":"allowed-grok"}]})
-            )
-            .unwrap(),
+            ),
             vec!["allowed-grok"]
         );
         assert!(
-            parse_model_ids(
+            parse_models(
                 SubscriptionProvider::Xai,
                 &serde_json::json!({"error":"no entitlement"})
             )

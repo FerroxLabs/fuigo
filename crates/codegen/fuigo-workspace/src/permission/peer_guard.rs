@@ -29,6 +29,11 @@ impl PeerInfluence {
     pub fn outside(&self) -> &crate::permission::shell_access::OutsideGuard {
         &self.3
     }
+    /// The same influence with another outside-change guard, for a child held to its own copy of the repository.
+    pub fn with_outside(mut self, guard: crate::permission::shell_access::OutsideGuard) -> Self {
+        self.3 = guard;
+        self
+    }
     /// S7: the session tree's denial ring and carried denials (shared with subagents like the flag).
     pub fn denials(&self) -> &crate::permission::peer_denials::DenialLog {
         &self.2
@@ -103,7 +108,9 @@ pub(crate) fn is_peer_protected_path_extension(path: &Path) -> bool {
         return true;
     }
     crate::permission::policy::resolve_following_symlinks(path)
-        .is_some_and(|resolved| instruction_set_match(&resolved))
+        .into_iter()
+        .chain(fuigo_tools::util::path_match::system_names(path))
+        .any(|resolved| instruction_set_match(&resolved))
 }
 
 /// Lexical-only form of [`is_peer_protected_path_extension`] (no filesystem access), for walking many tree entries.
@@ -127,7 +134,9 @@ pub(crate) fn is_peer_bare_container(path: &Path) -> bool {
     };
     bare(&fuigo_paths::normalize_lexically(path))
         || crate::permission::policy::resolve_following_symlinks(path)
-            .is_some_and(|resolved| bare(&resolved))
+            .into_iter()
+            .chain(fuigo_tools::util::path_match::system_names(path))
+            .any(|resolved| bare(&resolved))
 }
 
 /// Directories under the Fuigo home that load rules, skills, agents, commands, plugins, hooks, peer config or memory.
@@ -220,7 +229,12 @@ fn instruction_set_match(path: &Path) -> bool {
     }
     // The runtime socket directory `$XDG_RUNTIME_DIR/fuigo/<hash>/peers`, used when the home path is too long for a socket
     // (S3.5): the inbox socket and locator may live there, so it is protected exactly like `<home>/peers`.
-    if runtime_peers_dir_for_home().is_some_and(|d| path.starts_with(&d)) {
+    if runtime_peers_dir_for_home().is_some_and(|d| {
+        path.starts_with(&d)
+            || fuigo_tools::util::path_match::system_names(&d)
+                .iter()
+                .any(|named| path.starts_with(named))
+    }) {
         return true;
     }
     // Git config: repo, worktree, submodule, and the user's own.

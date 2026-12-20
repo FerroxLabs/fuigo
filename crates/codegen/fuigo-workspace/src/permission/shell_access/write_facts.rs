@@ -49,6 +49,8 @@ pub(super) struct SymlinkFact {
 pub(super) struct GitDirSpelling<'a> {
     pub(super) lexical: &'a Path,
     pub(super) real: &'a Path,
+    /// macOS: its system names.
+    pub(super) named: &'a [std::path::PathBuf],
 }
 
 impl GitDirSpelling<'_> {
@@ -57,7 +59,15 @@ impl GitDirSpelling<'_> {
     /// that already follows a write, so failing closed cannot touch everyday commands.
     pub(super) fn contains(&self, path: &Path) -> bool {
         lexical_clean(path).starts_with(self.lexical)
-            || resolve_kernel_order(path).is_none_or(|real| real.starts_with(self.real))
+            || resolve_kernel_order(path).is_none_or(|real| {
+                let within = |p: &Path| {
+                    p.starts_with(self.real) || self.named.iter().any(|git| p.starts_with(git))
+                };
+                within(&real)
+                    || fuigo_tools::util::path_match::system_names(&real)
+                        .iter()
+                        .any(|name| within(name))
+            })
     }
 }
 
@@ -737,6 +747,7 @@ impl ShellWriteFacts {
             &GitDirSpelling {
                 lexical: git_dir,
                 real: &real_git,
+                named: &fuigo_tools::util::path_match::system_names(git_dir),
             },
             limit,
         )
@@ -1021,5 +1032,39 @@ impl ShellWriteFacts {
                     .writes_stay_within_in(base, resolve, within, concrete)
             })
         })
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    clippy::print_stdout,
+    reason = "test code: fixtures in a test-owned temp dir; a skipped volume is reported"
+)]
+#[cfg(all(test, target_os = "macos"))]
+mod macos_name_tests {
+    use super::*;
+
+    #[test]
+    fn the_git_directory_is_recognised_when_either_side_is_spelled_otherwise() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let git = root.join(".git");
+        std::fs::create_dir(&git).unwrap();
+        let data = std::path::PathBuf::from(format!("/System/Volumes/Data{}", git.display()));
+        if !data.exists() {
+            println!("skipped, this volume does not accept it: {data:?}");
+            return;
+        }
+        for (dir, asked) in [(&git, &data), (&data, &git)] {
+            let real = resolve_following_symlinks(dir).unwrap();
+            let names = fuigo_tools::util::path_match::system_names(dir);
+            let spelling = GitDirSpelling {
+                lexical: dir,
+                real: &real,
+                named: &names,
+            };
+            assert!(spelling.contains(&asked.join("config")), "{dir:?}");
+            assert!(!spelling.contains(&root.join("README.md")), "{dir:?}");
+        }
     }
 }

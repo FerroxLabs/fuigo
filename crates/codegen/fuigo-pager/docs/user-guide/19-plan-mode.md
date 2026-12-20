@@ -75,6 +75,7 @@ Scroll the plan with the arrow keys or `j`/`k`. The action bar shows these short
 | Shortcut | Action                                                                                               |
 | -------- | ---------------------------------------------------------------------------------------------------- |
 | `a`      | Approve the plan and start building. With pending comments, this reads `approve w/ comments` and sends them alongside the approval. |
+| `t`      | Approve, clear context and implement: a new session in the same folder starts with the plan, your edits and comments. This session drops the plan, and prompts you queued in it go back to its prompt box; if some were already sent, the review stays open until they are back, and you press `t` again. The new one asks for permission until your earlier permission mode is confirmed. |
 | `s`      | Request changes. Focus moves to the prompt so you can type revision notes; press `Enter` to send them. |
 | `c`      | Comment on the selected line or line range.                                                          |
 | `y`      | Copy the full plan to the clipboard.                                                                 |
@@ -133,6 +134,7 @@ During active plan mode, edits to the plan file are auto-approved without prompt
 This enforcement is independent of the permission mode:
 
 - **Always-approve (yolo) stays armed underneath plan mode.** Non-edit tools (bash commands, reads, MCP tools) still auto-run, but file edits are blocked until you approve exiting plan mode. Once the plan is approved, always-approve resumes for implementation.
+- **With the plan tools turned off** (`[toolset] disabled` or `--disallowed-tools`) the model can neither enter nor leave plan mode and there is no approval dialog. You can still enter it and leave it with Shift+Tab; the model gives its plan in its reply.
 - Bash commands are not inspected for file writes — plan mode blocks the edit tools, not shell redirection.
 - Subagents are not covered by the parent session's plan-mode edit gate. Each subagent starts with a fresh plan-mode tracker (`Inactive`), so a `general-purpose` (or other write-capable) subagent can edit files while the parent is still in plan mode — and it inherits the parent's permission mode (including always-approve). Read-only types such as `explore` remain limited by their own toolset.
 

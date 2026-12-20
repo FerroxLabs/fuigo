@@ -9,11 +9,16 @@ use crate::matcher::HookMatcher;
 
 pub use fuigo_config::HookProvenance;
 
+/// `[hooks] prompt_model` in `config.toml`: the model `prompt` and `agent` hooks use when they name none.
+pub const PROMPT_MODEL_KEY: &str = "prompt_model";
+
 /// Parsed `hooks` object. Unknown event names are skipped, not errors.
 #[derive(Debug)]
 pub struct HooksMap {
     pub events: HashMap<HookEventName, Vec<MatcherGroup>>,
     pub skipped_events: Vec<String>,
+    /// Load notes about keys that did load (an `Interrupt` group with a matcher).
+    pub notes: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +35,7 @@ impl HooksMap {
     ) -> Result<Self, String> {
         let mut events: HashMap<HookEventName, Vec<MatcherGroup>> = HashMap::new();
         let mut skipped_events = Vec::new();
+        let mut notes = Vec::new();
 
         for (key, val) in entries {
             let event_name = match HookEventName::parse_key(&key) {
@@ -41,7 +47,16 @@ impl HooksMap {
             };
 
             match parse_groups(val) {
-                Ok(groups) => events.entry(event_name).or_default().extend(groups),
+                Ok(groups) => {
+                    if key.eq_ignore_ascii_case("interrupt")
+                        && groups
+                            .iter()
+                            .any(|g| g.matcher.as_deref().is_some_and(|m| !m.is_empty()))
+                    {
+                        notes.push(interrupt_matcher_note());
+                    }
+                    events.entry(event_name).or_default().extend(groups)
+                }
                 Err(detail) => match group_errors {
                     GroupErrorPolicy::Fail => {
                         return Err(format!(
@@ -63,6 +78,7 @@ impl HooksMap {
         Ok(HooksMap {
             events,
             skipped_events,
+            notes,
         })
     }
 
@@ -129,13 +145,92 @@ pub struct RawHandler {
     pub input: Option<serde_json::Value>,
     /// Seconds (converted to milliseconds internally).
     pub timeout: Option<u64>,
-    /// `"failClosed": true`: a `PreToolUse` or `UserPromptSubmit` hook that fails (timeout, crash, bad output)
-    /// denies the call or blocks the prompt instead of letting it go ahead. Absent or false keeps the default fail-open.
+    /// `"failClosed": true`: a gate hook that fails (timeout, crash, bad output) blocks what its event gates instead
+    /// of letting it go ahead. Absent or false keeps the default fail-open. Alias of `"onFailure": "block"`.
     #[serde(default, rename = "failClosed", alias = "fail_closed")]
     pub fail_closed: bool,
+    /// Claude Code's spelling of `failClosed`: `"block"` sets it, `"continue"` (or absent) leaves it open.
+    /// Read from `extra` by `take_new_fields`, like `prompt`, `model` and `continueOnBlock`: a bad value is a note on
+    /// this hook, not a failure of the whole file.
+    #[serde(skip)]
+    pub on_failure: Option<OnFailure>,
+    /// `prompt` and `agent` handlers: the instruction (`$ARGUMENTS` is the event JSON).
+    #[serde(skip)]
+    pub prompt: Option<String>,
+    /// `prompt` and `agent` handlers: the model, by catalog id or alias.
+    #[serde(skip)]
+    pub model: Option<String>,
+    /// `prompt` handlers (`continueOnBlock`): a refusal goes back to the model instead of ending the turn.
+    #[serde(skip)]
+    pub continue_on_block: bool,
     /// Extra env vars, merged into [`HookSpec::extra_env`].
     #[serde(default, deserialize_with = "deserialize_optional_string_map")]
     pub env: HashMap<String, String>,
+    /// Every other key. Serde would drop them silently; the ones Claude Code gives a meaning to get a load note.
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// `onFailure` on a handler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnFailure {
+    Block,
+    Continue,
+}
+
+/// Default timeouts of model-evaluated handlers (F4 B6), whatever the event: a prompt hook makes one model call, an
+/// agent hook a short loop.
+const PROMPT_HOOK_DEFAULT_TIMEOUT_MS: u64 = 30_000;
+const AGENT_HOOK_DEFAULT_TIMEOUT_MS: u64 = 60_000;
+
+/// Claude Code handler fields Fuigo does not support, with what happens instead.
+const IGNORED_HANDLER_FIELDS: &[(&str, &str)] = &[
+    ("if", "it runs on every call its matcher matches"),
+    ("async", "it runs before the action, not in the background"),
+    (
+        "asyncRewake",
+        "it runs before the action, not in the background",
+    ),
+    ("once", "it runs every time its event fires"),
+];
+
+/// Read the handler fields 1.0.50 ignored (`onFailure`, `continueOnBlock`, `prompt`, `model`) from `extra`. A value of
+/// the wrong shape is a note on this hook and the field keeps its default, so one typo never drops the file's other
+/// hooks (warn, don't refuse).
+fn take_new_fields(handler: &mut RawHandler, name: &str, path: &Path, notes: &mut Vec<HookError>) {
+    fn take<T: serde::de::DeserializeOwned>(
+        extra: &mut HashMap<String, serde_json::Value>,
+        key: &str,
+        name: &str,
+        path: &Path,
+        notes: &mut Vec<HookError>,
+    ) -> Option<T> {
+        let value = extra.remove(key)?;
+        serde_json::from_value::<Option<T>>(value).unwrap_or_else(|e| {
+            notes.push(HookError::IgnoredSetting {
+                name: name.to_string(),
+                path: path.to_path_buf(),
+                detail: format!("\"{key}\" has a value Fuigo cannot read ({e}); it is ignored"),
+            });
+            None
+        })
+    }
+    handler.on_failure = take(&mut handler.extra, "onFailure", name, path, notes);
+    handler.prompt = take(&mut handler.extra, "prompt", name, path, notes);
+    handler.model = take(&mut handler.extra, "model", name, path, notes);
+    handler.continue_on_block =
+        take(&mut handler.extra, "continueOnBlock", name, path, notes).unwrap_or(false);
+}
+
+fn interrupt_matcher_note() -> String {
+    let values = <crate::event::StopCancelledReason as strum::IntoEnumIterator>::iter()
+        .map(crate::event::StopCancelledReason::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "\"Interrupt\" runs as Fuigo's StopCancelled event; its matcher tests Fuigo's reasons: {values}"
+    )
 }
 
 /// Hand-written `Debug` (P70): credential values print as `<redacted>` (headers and query parameters by name only), so a `{:?}` of this type in a log, panic or error cannot disclose them. Environment values print by name only: users put API keys there.
@@ -153,7 +248,12 @@ impl std::fmt::Debug for RawHandler {
             input,
             timeout,
             fail_closed,
+            on_failure,
+            prompt,
+            model,
+            continue_on_block,
             env,
+            extra,
         } = self;
         f.debug_struct("RawHandler")
             .field("handler_type", handler_type)
@@ -166,10 +266,15 @@ impl std::fmt::Debug for RawHandler {
             .field("input", &input.as_ref().map(|_| "<redacted>"))
             .field("timeout", timeout)
             .field("fail_closed", fail_closed)
+            .field("on_failure", on_failure)
+            .field("prompt", &prompt.as_ref().map(String::len))
+            .field("model", model)
+            .field("continue_on_block", continue_on_block)
             .field(
                 "env",
                 &env.keys().map(|k| (k, "<redacted>")).collect::<Vec<_>>(),
             )
+            .field("extra", &extra.keys().collect::<Vec<_>>())
             .finish()
     }
 }
@@ -231,11 +336,20 @@ fn session_end_default_timeout_ms() -> u64 {
 
 fn default_timeout_ms(event: crate::event::HookEventName) -> u64 {
     use crate::event::GateKind;
-    if event == crate::event::HookEventName::SessionEnd {
-        return session_end_default_timeout_ms();
+    use crate::event::HookEventName as E;
+    match event {
+        E::SessionEnd => return session_end_default_timeout_ms(),
+        // Set per event to match the reference, not taken from the gate kind (F4 B2).
+        E::PreModelSwitch | E::PostModelSwitch => return DEFAULT_PROMPT_GATE_TIMEOUT_MS,
+        E::PostToolBatch | E::WorktreeCreate | E::WorktreeRemove => {
+            return DEFAULT_VERIFICATION_GATE_TIMEOUT_MS;
+        }
+        _ => {}
     }
     match event.traits().gate {
-        GateKind::Stop | GateKind::PostTool => DEFAULT_VERIFICATION_GATE_TIMEOUT_MS,
+        GateKind::Stop | GateKind::PostTool | GateKind::Provide => {
+            DEFAULT_VERIFICATION_GATE_TIMEOUT_MS
+        }
         GateKind::Prompt => DEFAULT_PROMPT_GATE_TIMEOUT_MS,
         GateKind::Observe | GateKind::Tool | GateKind::Permission | GateKind::Compact => {
             DEFAULT_TIMEOUT_MS
@@ -251,6 +365,10 @@ pub enum HandlerType {
     Http,
     /// Calls a tool on a configured MCP server; its text result is read like a command hook's stdout.
     McpTool,
+    /// One model call that answers `{ok, reason}`.
+    Prompt,
+    /// A read-only child agent that answers `{ok, reason}`.
+    Agent,
 }
 
 /// What an `mcp_tool` handler calls.
@@ -269,6 +387,8 @@ impl HandlerType {
             Self::Command => "command",
             Self::Http => "http",
             Self::McpTool => "mcp_tool",
+            Self::Prompt => "prompt",
+            Self::Agent => "agent",
         }
     }
 }
@@ -281,6 +401,8 @@ impl std::str::FromStr for HandlerType {
             "command" => Ok(Self::Command),
             "http" => Ok(Self::Http),
             "mcp_tool" => Ok(Self::McpTool),
+            "prompt" => Ok(Self::Prompt),
+            "agent" => Ok(Self::Agent),
             _ => Err(()),
         }
     }
@@ -330,6 +452,23 @@ pub struct HookSpec {
     /// `mcp_tool` handlers only; `None` for every other type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_tool: Option<McpToolTarget>,
+    /// `prompt` and `agent` handlers only: the instruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// `prompt` and `agent` handlers only: the model as written (resolved at run time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// `prompt` handlers: a refusal goes back to the model instead of ending the turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continue_on_block: bool,
+    /// The name of the file the hook was defined in (never the path), for `/hooks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    /// The folder on whose trust this hook was loaded (the session folder the loader judged): set for a project's own
+    /// hooks, its plugins' and its agents', `None` for every other origin. The hook runs only while the folder is
+    /// trusted, see [`crate::trust::DisabledHooks::skip_reason`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
 }
 
 /// Hand-written `Debug` (P70): credential values print as `<redacted>` (headers and query parameters by name only), so a `{:?}` of this type in a log, panic or error cannot disclose them. Environment values print by name only: users put API keys there, and the command (which `extra_env` is expanded into) prints as present / absent.
@@ -355,6 +494,11 @@ impl std::fmt::Debug for HookSpec {
             extra_env,
             layer,
             mcp_tool,
+            prompt,
+            model,
+            continue_on_block,
+            source_file,
+            folder,
         } = self;
         f.debug_struct("HookSpec")
             .field("name", name)
@@ -386,6 +530,11 @@ impl std::fmt::Debug for HookSpec {
                     .as_ref()
                     .map(|t| (&t.server, &t.tool, t.input.is_some())),
             )
+            .field("prompt", &prompt.as_ref().map(String::len))
+            .field("model", model)
+            .field("continue_on_block", continue_on_block)
+            .field("source_file", source_file)
+            .field("folder", folder)
             .finish()
     }
 }
@@ -415,11 +564,14 @@ pub fn is_known_hook_placeholder(name: &str) -> bool {
     KNOWN_HOOK_PLACEHOLDERS.contains(&name)
 }
 
+/// Names reserved to the runner. Env file paths are set only for eligible command hooks.
 pub const RUNNER_ALWAYS_SET_ENV: &[&str] = &[
     "FUIGO_HOOK_EVENT",
     "FUIGO_HOOK_NAME",
     "FUIGO_SESSION_ID",
     "FUIGO_WORKSPACE_ROOT",
+    "FUIGO_ENV_FILE",
+    "CLAUDE_ENV_FILE",
     "CLAUDE_PROJECT_DIR",
 ];
 
@@ -579,12 +731,13 @@ pub fn parse_hooks_from_value_with_dir(
             "hooks: skipped unrecognized event names (check for typos)"
         );
     }
+    let skip_notes = unsupported_event_notes(&hooks_map.skipped_events, error_path);
 
     let name_prefix = error_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("unknown");
-    build_specs(
+    let (specs, mut errors) = build_specs(
         hooks_map,
         SpecContext {
             name_prefix,
@@ -594,7 +747,18 @@ pub fn parse_hooks_from_value_with_dir(
             // Agent frontmatter (project, user or plugin agents): not a tier that may name the saved key.
             may_name_saved_key: false,
         },
-    )
+    );
+    errors.extend(skip_notes);
+    (specs, errors)
+}
+
+/// The load notes for skipped event keys: only names Fuigo does not know (a malformed known event is a parse problem).
+fn unsupported_event_notes(skipped: &[String], path: &Path) -> Vec<HookError> {
+    skipped
+        .iter()
+        .filter(|key| HookEventName::parse_key(key).is_none())
+        .map(|key| HookError::unsupported_event(path, key))
+        .collect()
 }
 
 /// Build specs from config-layer `hooks` blocks, tagging each with its layer's `source_name`.
@@ -610,6 +774,11 @@ pub fn parse_hooks_from_config_layers(
     for layer in layers {
         let source_name = layer.source_name();
         let error_path = layer.path();
+        // `[hooks] prompt_model` is a setting, not an event (F4 B6).
+        let mut hooks = layer.hooks().clone();
+        if let Some(table) = hooks.as_table_mut() {
+            table.remove(PROMPT_MODEL_KEY);
+        }
         // Resolve relative commands against the layer's own dir, not the user home.
         let source_dir = match error_path.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
@@ -620,17 +789,17 @@ pub fn parse_hooks_from_config_layers(
         let strict = layer.provenance().is_managed_policy()
             || layer.provenance() == HookProvenance::UserRequirements;
         let parsed = if strict {
-            HooksMap::from_toml_value_strict(layer.hooks().clone()).or_else(|detail| {
+            HooksMap::from_toml_value_strict(hooks.clone()).or_else(|detail| {
                 tracing::error!(source = %source_name, error = %detail, "hooks: malformed event in a requirements or policy layer");
                 all_errors.push(HookError::ParseFile {
                     path: error_path.to_path_buf(),
                     detail,
                 });
                 // The error is reported once; the lenient parse still loads the layer's other events
-                HooksMap::from_toml_value(layer.hooks().clone()).map_err(|_| None)
+                HooksMap::from_toml_value(hooks.clone()).map_err(|_| None)
             })
         } else {
-            HooksMap::from_toml_value(layer.hooks().clone()).map_err(Some)
+            HooksMap::from_toml_value(hooks).map_err(Some)
         };
         let hooks_map = match parsed {
             Ok(map) => map,
@@ -650,6 +819,10 @@ pub fn parse_hooks_from_config_layers(
                 "hooks: skipped unrecognized or malformed events in config layer"
             );
         }
+        all_errors.extend(unsupported_event_notes(
+            &hooks_map.skipped_events,
+            error_path,
+        ));
         let (specs, errors) = build_specs(
             hooks_map,
             SpecContext {
@@ -685,6 +858,10 @@ pub fn parse_hook_file_with_key_naming(
 ) -> (Vec<HookSpec>, Vec<HookError>) {
     let specs = Vec::new();
     let mut errors = Vec::new();
+    // L-129: an empty hook file (a stub or a placeholder) defines no hooks; it is not a parse error.
+    if content.trim().is_empty() {
+        return (specs, errors);
+    }
 
     let top_level: serde_json::Value = match serde_json::from_str(content) {
         Ok(v) => v,
@@ -720,6 +897,7 @@ pub fn parse_hook_file_with_key_naming(
             "hooks: skipped unrecognized event names (check for typos)"
         );
     }
+    let skip_notes = unsupported_event_notes(&hooks_map.skipped_events, file_path);
 
     let source_dir = file_path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let file_stem = file_path
@@ -727,7 +905,7 @@ pub fn parse_hook_file_with_key_naming(
         .and_then(|s| s.to_str())
         .unwrap_or("unknown");
 
-    build_specs(
+    let (specs, mut errors) = build_specs(
         hooks_map,
         SpecContext {
             name_prefix: file_stem,
@@ -736,13 +914,32 @@ pub fn parse_hook_file_with_key_naming(
             provenance: HookProvenance::File,
             may_name_saved_key,
         },
-    )
+    );
+    errors.extend(skip_notes);
+    (specs, errors)
 }
 
 /// Build [`HookSpec`]s from a [`HooksMap`], shared by the JSON and config paths so the two never diverge.
 fn build_specs(hooks_map: HooksMap, ctx: SpecContext<'_>) -> (Vec<HookSpec>, Vec<HookError>) {
     let mut specs = Vec::new();
-    let mut errors = Vec::new();
+    let mut errors: Vec<HookError> = hooks_map
+        .notes
+        .iter()
+        .map(|detail| HookError::IgnoredSetting {
+            name: "Interrupt".into(),
+            path: ctx.error_path.to_path_buf(),
+            detail: detail.clone(),
+        })
+        .collect();
+    if hooks_map
+        .events
+        .contains_key(&HookEventName::PreSkillShellCommand)
+    {
+        errors.push(HookError::unsupported_event(
+            ctx.error_path,
+            HookEventName::PreSkillShellCommand.pascal_case(),
+        ));
+    }
 
     // Stable event order for reproducible output; source order kept within an event.
     let mut events: Vec<(HookEventName, Vec<MatcherGroup>)> =
@@ -769,6 +966,7 @@ fn build_specs(hooks_map: HooksMap, ctx: SpecContext<'_>) -> (Vec<HookSpec>, Vec
                     configured_matcher.clone(),
                     compiled_matcher.clone(),
                     &ctx,
+                    &mut errors,
                 ) {
                     Ok(spec) => specs.push(spec),
                     Err(e) => {
@@ -805,15 +1003,13 @@ fn resolve_group_matcher(
     }
 
     let compiled = match configured.as_deref() {
-        Some(pattern) => {
-            Some(
-                HookMatcher::new(pattern).map_err(|source| HookError::InvalidMatcher {
-                    name: group_label.to_string(),
-                    path: ctx.error_path.to_path_buf(),
-                    source,
-                })?,
-            )
-        }
+        Some(pattern) => Some(HookMatcher::for_event(event, pattern).map_err(|source| {
+            HookError::InvalidMatcher {
+                name: group_label.to_string(),
+                path: ctx.error_path.to_path_buf(),
+                source,
+            }
+        })?),
         None => None,
     };
     Ok((configured, compiled))
@@ -830,8 +1026,26 @@ struct SpecContext<'a> {
     may_name_saved_key: bool,
 }
 
+/// Events that take `prompt` and `agent` handlers, as in the reference (`PermissionRequest` takes `prompt` only).
+fn takes_model_hook(event: HookEventName, handler_type: HandlerType) -> bool {
+    use HookEventName as E;
+    match event.canonical() {
+        E::PreToolUse
+        | E::PostToolUse
+        | E::PostToolUseFailure
+        | E::PostToolBatch
+        | E::PermissionDenied
+        | E::Stop
+        | E::SubagentStop
+        | E::UserPromptSubmit => true,
+        E::PermissionRequest => handler_type == HandlerType::Prompt,
+        _ => false,
+    }
+}
+
 /// Build one [`HookSpec`] from a handler entry, or the [`HookError`] preventing it.
 /// `command`/`url` are env-expanded (unset refs kept for the runner); `matcher` is not, since `$` is the regex end anchor.
+/// Notes about a spec that still loads (ignored fields) go to `notes`.
 fn build_one_spec(
     mut handler: RawHandler,
     event: HookEventName,
@@ -839,19 +1053,9 @@ fn build_one_spec(
     configured_matcher: Option<String>,
     compiled_matcher: Option<HookMatcher>,
     ctx: &SpecContext<'_>,
+    notes: &mut Vec<HookError>,
 ) -> Result<HookSpec, HookError> {
-    let timeout_ms = match handler.timeout {
-        None | Some(0) => default_timeout_ms(event),
-        Some(secs) => {
-            let ms = secs.saturating_mul(1000);
-            if event == crate::event::HookEventName::SessionEnd {
-                ms.min(SESSION_END_HOOK_BUDGET_MAX_MS)
-            } else {
-                ms
-            }
-        }
-    };
-
+    take_new_fields(&mut handler, &name, ctx.error_path, notes);
     if !ctx.may_name_saved_key {
         refuse_saved_key_references(&mut handler, &name, ctx.error_path);
     }
@@ -868,9 +1072,25 @@ fn build_one_spec(
             });
         }
     };
+    let timeout_ms = match handler.timeout {
+        None | Some(0) => match handler_type {
+            HandlerType::Prompt => PROMPT_HOOK_DEFAULT_TIMEOUT_MS,
+            HandlerType::Agent => AGENT_HOOK_DEFAULT_TIMEOUT_MS,
+            _ => default_timeout_ms(event),
+        },
+        Some(secs) => {
+            let ms = secs.saturating_mul(1000);
+            if event == crate::event::HookEventName::SessionEnd {
+                ms.min(SESSION_END_HOOK_BUDGET_MAX_MS)
+            } else {
+                ms
+            }
+        }
+    };
 
     let mut args: Option<Vec<String>> = None;
     let mut mcp_tool = None;
+    let mut prompt = None;
     let shell = handler.shell.take();
     let (command, command_raw, url, url_raw) = match handler_type {
         HandlerType::Command => {
@@ -931,7 +1151,39 @@ fn build_one_spec(
             });
             (None, None, None, None)
         }
+        HandlerType::Prompt | HandlerType::Agent => {
+            // Skipped with a load warning, not refused: the file's other hooks still load.
+            if !takes_model_hook(event, handler_type) {
+                return Err(HookError::UnsupportedHandler {
+                    path: ctx.error_path.to_path_buf(),
+                    event: event.pascal_case().to_string(),
+                    handler: handler_type.as_str().to_string(),
+                });
+            }
+            let Some(text) = handler.prompt.take().filter(|p| !p.trim().is_empty()) else {
+                return Err(HookError::InvalidConfig {
+                    name,
+                    path: ctx.error_path.to_path_buf(),
+                    detail: format!(
+                        "{} handler requires a 'prompt' field",
+                        handler_type.as_str()
+                    ),
+                });
+            };
+            prompt = Some(text);
+            (None, None, None, None)
+        }
     };
+    for (field, effect) in IGNORED_HANDLER_FIELDS {
+        if handler.extra.contains_key(*field) {
+            notes.push(HookError::IgnoredSetting {
+                name: name.clone(),
+                path: ctx.error_path.to_path_buf(),
+                detail: format!("\"{field}\" is not supported; {effect}"),
+            });
+        }
+    }
+    let is_model_hook = matches!(handler_type, HandlerType::Prompt | HandlerType::Agent);
 
     Ok(HookSpec {
         name,
@@ -947,11 +1199,20 @@ fn build_one_spec(
         url,
         url_raw,
         timeout_ms,
-        fail_closed: handler.fail_closed,
+        fail_closed: handler.fail_closed || handler.on_failure == Some(OnFailure::Block),
         source_dir: ctx.source_dir.to_path_buf(),
         extra_env,
         layer: ctx.provenance,
         mcp_tool,
+        prompt,
+        model: handler.model.filter(|_| is_model_hook),
+        continue_on_block: handler.continue_on_block,
+        source_file: ctx
+            .error_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string),
+        folder: None,
     })
 }
 
@@ -1393,7 +1654,9 @@ mod tests {
                 SESSION_END_HOOK_BUDGET_DEFAULT_MS
             } else {
                 match spec.event.traits().gate {
-                    GateKind::Stop | GateKind::PostTool => DEFAULT_VERIFICATION_GATE_TIMEOUT_MS,
+                    GateKind::Stop | GateKind::PostTool | GateKind::Provide => {
+                        DEFAULT_VERIFICATION_GATE_TIMEOUT_MS
+                    }
                     GateKind::Prompt => DEFAULT_PROMPT_GATE_TIMEOUT_MS,
                     GateKind::Observe
                     | GateKind::Tool
@@ -1558,7 +1821,7 @@ mod tests {
         let json = r#"{
             "hooks": {
                 "PreToolUse": [
-                    { "hooks": [{ "type": "prompt", "command": "test" }] }
+                    { "hooks": [{ "type": "bogus", "command": "test" }] }
                 ]
             }
         }"#;
@@ -1747,9 +2010,11 @@ mod tests {
             }
         }"#;
         let (specs, errors) = parse_hook_file(json, Path::new("/tmp/settings.json"));
-        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
-        // PermissionRequest is a known event now; the other three are still skipped.
-        assert_eq!(specs.len(), 3);
+        // F4/H1 (B3): the one event Fuigo lacks is skipped with a load note, not silently.
+        assert_eq!(errors.len(), 1, "unexpected errors: {errors:?}");
+        assert!(errors[0].to_string().contains("TaskCreated"), "{errors:?}");
+        // FileChanged and WorktreeCreate are known events now.
+        assert_eq!(specs.len(), 5);
         let has_pre = specs.iter().any(|s| s.event == HookEventName::PreToolUse);
         let has_post = specs.iter().any(|s| s.event == HookEventName::PostToolUse);
         assert!(
@@ -2078,5 +2343,351 @@ mod tests {
             Some("kept")
         );
         assert_eq!(specs[0].extra_env.len(), 1);
+    }
+
+    // --- F4/H1 failing-first ---
+
+    #[test]
+    fn empty_and_whitespace_hook_file_loads_without_error() {
+        for content in ["", "  \n\t "] {
+            let (specs, errors) = parse_hook_file(content, Path::new("/tmp/hooks/empty.json"));
+            assert!(specs.is_empty());
+            assert!(errors.is_empty(), "{content:?}: {errors:?}");
+        }
+    }
+
+    fn fail_closed_flags(handlers: &str) -> Vec<bool> {
+        let json =
+            format!(r#"{{ "hooks": {{ "PreCompact": [ {{ "hooks": [ {handlers} ] }} ] }} }}"#);
+        let (specs, errors) = parse_hook_file(&json, Path::new("/tmp/hooks/test.json"));
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        specs.iter().map(|s| s.fail_closed).collect()
+    }
+
+    #[test]
+    fn on_failure_block_sets_fail_closed() {
+        assert_eq!(
+            fail_closed_flags(r#"{ "type": "command", "command": "a.sh", "onFailure": "block" }"#),
+            vec![true]
+        );
+    }
+
+    #[test]
+    fn on_failure_continue_and_absent_stay_open() {
+        assert_eq!(
+            fail_closed_flags(
+                r#"{ "type": "command", "command": "a.sh", "onFailure": "continue" },
+                   { "type": "command", "command": "b.sh" }"#
+            ),
+            vec![false, false]
+        );
+    }
+
+    #[test]
+    fn fail_closed_alias_still_parses() {
+        assert_eq!(
+            fail_closed_flags(
+                r#"{ "type": "command", "command": "a.sh", "failClosed": true },
+                   { "type": "command", "command": "b.sh", "fail_closed": true },
+                   { "type": "command", "command": "c.sh", "failClosed": true, "onFailure": "continue" }"#
+            ),
+            vec![true, true, true]
+        );
+    }
+
+    /// R-17: `[hooks] prompt_model` is a setting, so it is neither an unsupported event nor a malformed one, strict or not.
+    #[test]
+    fn prompt_model_in_config_toml_is_not_an_event() {
+        for provenance in [
+            HookProvenance::User,
+            HookProvenance::UserRequirements,
+            HookProvenance::Managed,
+        ] {
+            let value: toml::Value = toml::from_str(
+                "[hooks]\nprompt_model = \"haiku\"\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"a.sh\"\n",
+            )
+            .unwrap();
+            let layer =
+                fuigo_config::HookConfigLayer::new(provenance, "layer", value["hooks"].clone());
+            let (specs, errors) = parse_hooks_from_config_layers(std::slice::from_ref(&layer));
+            assert_eq!(specs.len(), 1, "{provenance:?}");
+            assert!(errors.is_empty(), "{provenance:?}: {errors:?}");
+        }
+    }
+
+    /// The three sites that only traced a skipped event (agent frontmatter, config layer, hook file) now report it.
+    #[test]
+    fn unknown_event_in_config_layer_is_a_load_error_entry() {
+        let mentions = |errors: &[HookError], event: &str| {
+            errors.iter().any(|e| e.to_string().contains(event))
+        };
+        let layer = config_layer(
+            "user",
+            "[[hooks.ConfigChange]]\n[[hooks.ConfigChange.hooks]]\ntype = \"command\"\ncommand = \"a.sh\"\n",
+        );
+        let (specs, errors) = parse_hooks_from_config_layers(std::slice::from_ref(&layer));
+        assert!(specs.is_empty());
+        assert!(
+            mentions(&errors, "ConfigChange"),
+            "config layer: {errors:?}"
+        );
+
+        let json = r#"{ "hooks": { "InstructionsLoaded": [ { "hooks": [ { "type": "command", "command": "a.sh" } ] } ],
+            "PreToolUse": [ { "hooks": [ { "type": "command", "command": "b.sh" } ] } ] } }"#;
+        let (specs, errors) = parse_hook_file(json, Path::new("/tmp/hooks/test.json"));
+        assert_eq!(specs.len(), 1, "the file's other events still load");
+        assert!(
+            mentions(&errors, "InstructionsLoaded"),
+            "hook file: {errors:?}"
+        );
+
+        let value = serde_json::json!({ "TaskCreated": [ { "hooks": [ { "type": "command", "command": "a.sh" } ] } ] });
+        let (specs, errors) = parse_hooks_from_value(&value, "agent:x");
+        assert!(specs.is_empty());
+        assert!(mentions(&errors, "TaskCreated"), "frontmatter: {errors:?}");
+    }
+
+    #[test]
+    fn if_and_async_fields_produce_a_load_note() {
+        let json = r#"{ "hooks": { "PreToolUse": [ { "matcher": "Bash", "hooks": [
+            { "type": "command", "command": "a.sh", "if": "Bash(rm *)", "async": true, "asyncRewake": true, "once": true }
+        ] } ] } }"#;
+        let (specs, errors) = parse_hook_file(json, Path::new("/tmp/hooks/test.json"));
+        assert_eq!(specs.len(), 1, "the hook still loads");
+        let text = errors
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for field in ["if", "async", "asyncRewake", "once"] {
+            assert!(
+                text.contains(&format!("\"{field}\" is not supported")),
+                "{field}: {text}"
+            );
+        }
+        assert!(
+            text.contains("it runs on every call its matcher matches"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn prompt_handler_parses_with_model_alias_and_continue_on_block() {
+        let json = r#"{ "hooks": { "PreToolUse": [ { "matcher": "Bash", "hooks": [
+            { "type": "prompt", "prompt": "Block any Bash that deletes files: $ARGUMENTS", "model": "haiku", "continueOnBlock": true, "timeout": 10 },
+            { "type": "agent", "prompt": "Check the diff" }
+        ] } ] } }"#;
+        let (specs, errors) = parse_hook_file(json, Path::new("/tmp/hooks/settings.json"));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(specs.len(), 2);
+        let p = &specs[0];
+        assert_eq!(p.handler_type, HandlerType::Prompt);
+        assert_eq!(
+            p.prompt.as_deref(),
+            Some("Block any Bash that deletes files: $ARGUMENTS")
+        );
+        assert_eq!(
+            p.model.as_deref(),
+            Some("haiku"),
+            "the alias is kept as written"
+        );
+        assert!(p.continue_on_block);
+        assert_eq!(p.timeout_ms, 10_000);
+        assert_eq!(p.source_file.as_deref(), Some("settings.json"));
+        assert!(p.command.is_none() && p.url.is_none());
+        let a = &specs[1];
+        assert_eq!(a.handler_type, HandlerType::Agent);
+        assert!(!a.continue_on_block);
+        assert!(a.model.is_none());
+    }
+
+    #[test]
+    fn prompt_handler_on_notification_is_skipped_with_a_warning_not_an_error() {
+        let json = r#"{ "hooks": {
+            "Notification": [ { "hooks": [ { "type": "prompt", "prompt": "x" } ] } ],
+            "PermissionRequest": [ { "hooks": [ { "type": "agent", "prompt": "x" }, { "type": "prompt", "prompt": "x" } ] } ],
+            "Stop": [ { "hooks": [ { "type": "command", "command": "a.sh" } ] } ]
+        } }"#;
+        let (specs, errors) = parse_hook_file(json, Path::new("/tmp/hooks/settings.json"));
+        let kept: Vec<_> = specs.iter().map(|s| (s.event, s.handler_type)).collect();
+        assert_eq!(
+            kept,
+            vec![
+                (HookEventName::PermissionRequest, HandlerType::Prompt),
+                (HookEventName::Stop, HandlerType::Command)
+            ],
+            "the file's other hooks still load"
+        );
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .all(|e| matches!(e, HookError::UnsupportedHandler { .. })),
+            "{errors:?}"
+        );
+        // A prompt hook with no prompt is a config error, not a skip.
+        let json = r#"{ "hooks": { "Stop": [ { "hooks": [ { "type": "prompt" } ] } ] } }"#;
+        let (specs, errors) = parse_hook_file(json, Path::new("/tmp/hooks/settings.json"));
+        assert!(specs.is_empty());
+        assert!(
+            matches!(errors.as_slice(), [HookError::InvalidConfig { .. }]),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn new_events_default_timeouts_follow_the_reference() {
+        for (event, ms) in [
+            (HookEventName::PreModelSwitch, 30_000),
+            (HookEventName::PostModelSwitch, 30_000),
+            (HookEventName::PostToolBatch, 600_000),
+            (HookEventName::WorktreeCreate, 600_000),
+            (HookEventName::WorktreeRemove, 600_000),
+            (HookEventName::CwdChanged, 5_000),
+            (HookEventName::FileChanged, 5_000),
+        ] {
+            assert_eq!(default_timeout_ms(event), ms, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn interrupt_with_a_matcher_and_pre_skill_shell_command_get_load_notes() {
+        let json = r#"{ "hooks": {
+            "Interrupt": [ { "matcher": "user_interrupt", "hooks": [ { "type": "command", "command": "a.sh" } ] } ],
+            "PreSkillShellCommand": [ { "hooks": [ { "type": "command", "command": "b.sh" } ] } ]
+        } }"#;
+        let (specs, errors) = parse_hook_file(json, Path::new("/tmp/hooks/settings.json"));
+        assert_eq!(specs.len(), 2, "both load");
+        assert!(
+            specs
+                .iter()
+                .any(|s| s.event == HookEventName::StopCancelled)
+        );
+        let text = errors
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("user_interrupt, permission_rejected"),
+            "{text}"
+        );
+        assert!(text.contains(crate::error::NEVER_FIRES_MARK), "{text}");
+        // Interrupt with no matcher behaves as documented and gets no note.
+        let json = r#"{ "hooks": { "Interrupt": [ { "hooks": [ { "type": "command", "command": "a.sh" } ] } ] } }"#;
+        assert!(
+            parse_hook_file(json, Path::new("/tmp/hooks/s.json"))
+                .1
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn config_layer_on_failure_and_prompt_fields_parse_from_toml() {
+        let layer = config_layer(
+            "user",
+            "[[hooks.PreCompact]]\n[[hooks.PreCompact.hooks]]\ntype = \"command\"\ncommand = \"a.sh\"\nonFailure = \"block\"\ntimeout = 3\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"prompt\"\nprompt = \"done?\"\n",
+        );
+        let (specs, errors) = parse_hooks_from_config_layers(std::slice::from_ref(&layer));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(specs.len(), 2);
+        let compact = specs
+            .iter()
+            .find(|s| s.event == HookEventName::PreCompact)
+            .unwrap();
+        assert!(compact.fail_closed);
+        assert_eq!(compact.timeout_ms, 3000);
+        let stop = specs
+            .iter()
+            .find(|s| s.event == HookEventName::Stop)
+            .unwrap();
+        assert_eq!(stop.prompt.as_deref(), Some("done?"));
+    }
+
+    /// R-17 (e): a bad value in a field 1.0.50 ignored (`onFailure`, `continueOnBlock`, `prompt`, `model`) is a load note
+    /// on that hook, not a parse failure of the whole file (warn, don't refuse).
+    #[test]
+    fn bad_new_field_value_is_a_note_and_the_file_still_loads() {
+        let json = serde_json::json!({ "hooks": {
+            "PreToolUse": [ { "hooks": [
+                { "type": "command", "command": "echo a", "onFailure": "Block" },
+                { "type": "command", "command": "echo b", "onFailure": "block" }
+            ] } ],
+            "Stop": [ { "hooks": [
+                { "type": "command", "command": "echo c", "continueOnBlock": "yes" },
+                { "type": "prompt", "prompt": "done?", "model": 5 }
+            ] } ],
+            "UserPromptSubmit": [ { "hooks": [ { "type": "prompt", "prompt": 7 } ] } ]
+        } });
+        let (specs, errors) = parse_hook_file(&json.to_string(), Path::new("/tmp/settings.json"));
+        let text: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+        let pre: Vec<&HookSpec> = specs
+            .iter()
+            .filter(|s| s.event == HookEventName::PreToolUse)
+            .collect();
+        assert_eq!(pre.len(), 2, "{text:?}");
+        assert_eq!(
+            pre.iter().map(|s| s.fail_closed).collect::<Vec<_>>(),
+            [false, true],
+            "an unreadable onFailure keeps the default"
+        );
+        let stop: Vec<&HookSpec> = specs
+            .iter()
+            .filter(|s| s.event == HookEventName::Stop)
+            .collect();
+        assert_eq!(stop.len(), 2, "{text:?}");
+        assert!(
+            stop.iter()
+                .all(|s| !s.continue_on_block && s.model.is_none())
+        );
+        for field in ["onFailure", "continueOnBlock", "model", "prompt"] {
+            assert!(
+                text.iter().any(|t| t.contains(&format!("\"{field}\""))),
+                "a note names {field}: {text:?}"
+            );
+        }
+        // The prompt hook whose prompt is unreadable has no prompt, so it alone is skipped.
+        assert!(
+            !specs
+                .iter()
+                .any(|s| s.event == HookEventName::UserPromptSubmit),
+            "{text:?}"
+        );
+    }
+
+    /// R-17 (f): prompt and agent handlers default to 30 s and 60 s on any event (B6); an explicit timeout wins.
+    #[test]
+    fn model_hooks_default_to_thirty_and_sixty_seconds() {
+        let json = r#"{ "hooks": {
+            "PreToolUse": [ { "hooks": [
+                { "type": "prompt", "prompt": "ok?" },
+                { "type": "agent", "prompt": "check" },
+                { "type": "prompt", "prompt": "x", "timeout": 7 },
+                { "type": "command", "command": "a.sh" }
+            ] } ],
+            "Stop": [ { "hooks": [
+                { "type": "prompt", "prompt": "done?" },
+                { "type": "agent", "prompt": "verify" }
+            ] } ]
+        } }"#;
+        let (specs, errors) = parse_hook_file(json, Path::new("/tmp/hooks/settings.json"));
+        assert!(errors.is_empty(), "{errors:?}");
+        let timeouts = |event| {
+            specs
+                .iter()
+                .filter(|s| s.event == event)
+                .map(|s| s.timeout_ms)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            timeouts(HookEventName::PreToolUse),
+            [
+                30_000,
+                60_000,
+                7_000,
+                default_timeout_ms(HookEventName::PreToolUse)
+            ]
+        );
+        assert_eq!(timeouts(HookEventName::Stop), [30_000, 60_000]);
     }
 }

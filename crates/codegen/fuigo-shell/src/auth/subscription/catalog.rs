@@ -2,7 +2,7 @@
 //! "who is signed in" read that `/model`, `/provider`, `/login`, the welcome screen
 //! and `fuigo login --status` all use.
 //!
-//! The cache holds model IDs only, never a credential. It is written atomically with
+//! The cache holds model IDs and their context windows only, never a credential. It is written atomically with
 //! owner-only permissions beside the credential store and refreshed from the provider's
 //! own model endpoint (the exact-recipient client in `inference`).
 // CLI printer: stdout goes through `fuigo_tty_utils::cli_println!`.
@@ -18,6 +18,16 @@ const MAX_MODEL_IDS: usize = 200;
 struct Cache {
     fetched_at: u64,
     ids: Vec<String>,
+    /// Full context window per id; absent in caches written before sizes were kept.
+    #[serde(default)]
+    context_windows: std::collections::BTreeMap<String, u64>,
+}
+
+/// One listed model: its id and, when the provider reports one, its full context window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogModel {
+    pub id: String,
+    pub context_window: Option<u64>,
 }
 
 impl SubscriptionProvider {
@@ -42,6 +52,14 @@ impl SubscriptionProvider {
     /// The inference endpoint (an exact-recipient subscription endpoint).
     pub fn endpoint(self) -> &'static str {
         self.sampling_kind().base_url()
+    }
+    /// The largest window the subscription endpoint accepts for any model (ChatGPT's
+    /// `max_context_window`); xAI reports none.
+    pub fn max_context_window(self) -> Option<std::num::NonZeroU64> {
+        match self {
+            Self::Chatgpt => std::num::NonZeroU64::new(872_000),
+            Self::Xai => None,
+        }
     }
     /// Catalogue key of one of this provider's models, e.g. `xai/grok-4`.
     pub fn model_key(self, id: &str) -> String {
@@ -73,6 +91,22 @@ fn cache_path(home: &Path, provider: SubscriptionProvider) -> std::path::PathBuf
         .join(format!("models-{}.json", provider.name()))
 }
 
+/// Cached full context windows by model id; ids the provider gave no size for are absent.
+pub fn cached_context_windows(
+    home: &Path,
+    provider: SubscriptionProvider,
+) -> std::collections::BTreeMap<String, u64> {
+    let Ok(bytes) = std::fs::read(cache_path(home, provider)) else {
+        return Default::default();
+    };
+    if bytes.len() > 1024 * 1024 {
+        return Default::default();
+    }
+    serde_json::from_slice::<Cache>(&bytes)
+        .map(|c| c.context_windows)
+        .unwrap_or_default()
+}
+
 /// Cached model IDs in catalogue order (best first). Empty when never fetched.
 pub fn cached_model_ids(home: &Path, provider: SubscriptionProvider) -> Vec<String> {
     let Ok(bytes) = std::fs::read(cache_path(home, provider)) else {
@@ -93,15 +127,26 @@ pub fn cached_model_ids(home: &Path, provider: SubscriptionProvider) -> Vec<Stri
 pub fn write_cached_model_ids(
     home: &Path,
     provider: SubscriptionProvider,
-    ids: &[String],
+    models: &[CatalogModel],
 ) -> std::io::Result<()> {
     let path = cache_path(home, provider);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    let ids = sanitize_ids(models.iter().map(|m| m.id.clone()));
+    let context_windows = models
+        .iter()
+        .filter(|m| ids.contains(&m.id))
+        .filter_map(|m| {
+            m.context_window
+                .filter(|w| *w > 0)
+                .map(|w| (m.id.clone(), w))
+        })
+        .collect();
     let body = serde_json::to_string(&Cache {
         fetched_at: now(),
-        ids: sanitize_ids(ids.iter().cloned()),
+        ids,
+        context_windows,
     })
     .map_err(std::io::Error::other)?;
     fuigo_config::fs_atomic::write_atomically(&path, &body, Some(0o600))
@@ -152,12 +197,13 @@ pub fn signed_in(home: &Path) -> Vec<SignedIn> {
 
 /// Fetch the live list and cache it. The only network call is the existing exact-recipient one.
 pub async fn refresh_catalog(provider: SubscriptionProvider) -> Result<Vec<String>> {
-    let ids = sanitize_ids(super::inference::model_ids(provider).await?);
+    let models = super::inference::models(provider).await?;
+    let ids = sanitize_ids(models.iter().map(|m| m.id.clone()));
     if ids.is_empty() {
         return Err(SubscriptionError::InvalidCredentials);
     }
     let home = fuigo_dirs::resolve_fuigo_home().ok_or(SubscriptionError::Storage)?;
-    write_cached_model_ids(Path::new(&home), provider, &ids)
+    write_cached_model_ids(Path::new(&home), provider, &models)
         .map_err(|_| SubscriptionError::Storage)?;
     Ok(ids)
 }
@@ -169,7 +215,7 @@ pub async fn refresh_stale_catalogs() {
         return;
     };
     refresh_stale_catalogs_with(Path::new(&home), |provider| async move {
-        super::inference::model_ids(provider).await
+        super::inference::models(provider).await
     })
     .await;
 }
@@ -180,18 +226,19 @@ pub async fn refresh_stale_catalogs() {
 pub async fn refresh_stale_catalogs_with<F, Fut>(home: &Path, mut fetch: F) -> usize
 where
     F: FnMut(SubscriptionProvider) -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<String>>>,
+    Fut: std::future::Future<Output = Result<Vec<CatalogModel>>>,
 {
     let mut refreshed = 0;
     for entry in signed_in(home) {
         if !catalog_is_stale(home, entry.provider) {
             continue;
         }
-        let Ok(ids) = fetch(entry.provider).await else {
+        let Ok(models) = fetch(entry.provider).await else {
             continue;
         };
-        let ids = sanitize_ids(ids);
-        if !ids.is_empty() && write_cached_model_ids(home, entry.provider, &ids).is_ok() {
+        if !sanitize_ids(models.iter().map(|m| m.id.clone())).is_empty()
+            && write_cached_model_ids(home, entry.provider, &models).is_ok()
+        {
             refreshed += 1;
         }
     }
@@ -239,8 +286,14 @@ pub(crate) async fn test_sign_in(
         .save(credential)
         .await
         .expect("fixture credential saved");
-    let ids: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
-    write_cached_model_ids(home, provider, &ids).expect("fixture cache written");
+    let models: Vec<CatalogModel> = ids
+        .iter()
+        .map(|s| CatalogModel {
+            id: (*s).to_owned(),
+            context_window: None,
+        })
+        .collect();
+    write_cached_model_ids(home, provider, &models).expect("fixture cache written");
 }
 
 #[allow(
@@ -267,6 +320,78 @@ mod tests {
         assert_eq!(ids, vec!["grok-4", "gpt-5.1-codex"]);
         let many = sanitize_ids((0..500).map(|i| format!("m{i}")));
         assert_eq!(many.len(), MAX_MODEL_IDS);
+    }
+
+    /// Write `raw` as the ChatGPT cache of a signed-in home; return the overrides and cached windows.
+    async fn read_cache(
+        raw: &str,
+    ) -> (
+        Vec<(String, crate::agent::config::ConfigModelOverride)>,
+        std::collections::BTreeMap<String, u64>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        test_sign_in(
+            dir.path(),
+            SubscriptionProvider::Chatgpt,
+            "a",
+            &["big", "plain"],
+        )
+        .await;
+        std::fs::write(cache_path(dir.path(), SubscriptionProvider::Chatgpt), raw).unwrap();
+        (
+            crate::agent::config::subscription_model_overrides(dir.path()),
+            cached_context_windows(dir.path(), SubscriptionProvider::Chatgpt),
+        )
+    }
+
+    /// The cache carries the provider's size per id; the override never sets a window itself (R-48:
+    /// the window is decided once, at the resolved pair, in `resolve_model_list`).
+    #[tokio::test]
+    async fn cached_context_windows_are_read_and_the_overrides_set_no_window() {
+        let (o, w) = read_cache(&format!(
+            r#"{{"fetched_at":{},"ids":["big","plain"],"context_windows":{{"big":872000}}}}"#,
+            now()
+        ))
+        .await;
+        assert_eq!(w, [("big".to_owned(), 872_000)].into_iter().collect());
+        assert!(o.iter().all(|(_, t)| t.context_window.is_none()));
+    }
+
+    /// The writer keeps a reported size next to its id and drops a zero size.
+    #[test]
+    fn written_windows_round_trip_beside_the_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = |id: &str, w| CatalogModel {
+            id: id.into(),
+            context_window: w,
+        };
+        write_cached_model_ids(
+            dir.path(),
+            SubscriptionProvider::Chatgpt,
+            &[
+                model("a", Some(872_000)),
+                model("b", None),
+                model("c", Some(0)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            cached_model_ids(dir.path(), SubscriptionProvider::Chatgpt),
+            ["a", "b", "c"]
+        );
+        assert_eq!(
+            cached_context_windows(dir.path(), SubscriptionProvider::Chatgpt),
+            [("a".to_owned(), 872_000)].into_iter().collect()
+        );
+    }
+
+    /// A cache written before sizes existed (ids only) still loads.
+    #[tokio::test]
+    async fn an_old_ids_only_cache_still_loads() {
+        let raw = format!(r#"{{"fetched_at":{},"ids":["big","plain"]}}"#, now());
+        let (o, w) = read_cache(&raw).await;
+        assert_eq!(o.len(), 2);
+        assert!(w.is_empty());
     }
 
     #[tokio::test]
@@ -340,6 +465,7 @@ mod tests {
         let body = serde_json::to_string(&Cache {
             fetched_at: now() - age,
             ids: ids.iter().map(|s| (*s).to_owned()).collect(),
+            context_windows: Default::default(),
         })
         .unwrap();
         std::fs::write(path, body).unwrap();
@@ -369,7 +495,14 @@ mod tests {
         let log = asked.clone();
         let n = refresh_stale_catalogs_with(dir.path(), move |p| {
             log.lock().unwrap().push(p);
-            async move { Ok(vec!["grok-5".to_owned(), "grok-4".to_owned()]) }
+            async move {
+                Ok(["grok-5", "grok-4"]
+                    .map(|id| CatalogModel {
+                        id: id.into(),
+                        context_window: None,
+                    })
+                    .to_vec())
+            }
         })
         .await;
         assert_eq!(n, 1);

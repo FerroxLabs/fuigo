@@ -247,7 +247,7 @@ impl From<&ConversationRequest> for rs::CreateResponse {
                 .prompt_cache_key
                 .clone()
                 .or_else(|| req.x_fuigo_conv_id.clone()),
-            prompt_cache_retention: None,
+            prompt_cache_retention: req.prompt_cache_ttl.and_then(|t| t.to_responses_api()),
             reasoning: Some(rs::Reasoning {
                 effort: req.reasoning_effort.map(|e| e.to_responses_api()),
                 // A summary is display-only; a non-interactive session never shows it

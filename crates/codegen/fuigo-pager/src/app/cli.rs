@@ -1,6 +1,8 @@
 pub use crate::headless::OutputFormat;
 use clap::{ArgAction, Parser, Subcommand, ValueHint};
 use clap_complete::Shell;
+use fuigo_shell::auth::LaunchCredential;
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 /// What `fuigo login --provider` accepts. `sso` is the deployment's OIDC / external-provider path.
@@ -60,6 +62,19 @@ pub enum PolicyCommand {
 /// Top-level commands for the pager binary.
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
+    /// Show version, account and system information.
+    About {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start an interactive session to write a project or user rule.
+    GenerateRule {
+        #[arg(long, conflicts_with = "user")]
+        project: bool,
+        #[arg(long)]
+        user: bool,
+        name: Option<String>,
+    },
     /// Run Fuigo without the interactive UI
     Agent(Box<AgentArgs>),
     /// Show the configuration Fuigo discovers for this directory
@@ -87,6 +102,9 @@ pub enum Command {
     },
     /// Choose how Fuigo reaches a model: Flux Router, a ChatGPT or Grok subscription, or a provider key
     Login {
+        /// Interactive sign-in launched by an ACP registry client.
+        #[arg(long, hide = true, exclusive = true)]
+        acp_terminal: bool,
         /// Skip the picker and sign in to this provider; never imports another application's credentials.
         #[arg(long, value_enum, conflicts_with_all = ["legacy", "oauth", "device_auth"])]
         provider: Option<LoginTarget>,
@@ -164,6 +182,7 @@ See ~/.fuigo/README.md for more information.
     /// Export or upload session trace data
     Trace(crate::trace_cmd::TraceArgs),
     /// Check for updates or install a specific version
+    #[command(visible_alias = "install")]
     Update {
         /// Check for updates without installing.
         #[arg(long)]
@@ -177,6 +196,9 @@ See ~/.fuigo/README.md for more information.
         /// Install a specific version (e.g. 0.1.150 or 0.1.151-alpha.2).
         #[arg(long)]
         version: Option<String>,
+        /// Install a specific version (alias: `fuigo install <version>`); same as `--version`.
+        #[arg(value_name = "VERSION", conflicts_with = "version")]
+        version_arg: Option<String>,
         /// Switch to the alpha release channel (faster updates, may have bugs).
         #[arg(long, conflicts_with_all = ["stable", "enterprise"])]
         alpha: bool,
@@ -223,7 +245,23 @@ See ~/.fuigo/README.md for more information.
     /// The dashboard shows every session, top-level and subagents.
     /// Disabled when `[dashboard].enabled = false` in `~/.fuigo/config.toml` or when the `FUIGO_AGENT_DASHBOARD=0` env var is set.
     Dashboard,
+    /// Manage phone remote control.
+    #[command(subcommand)]
+    Remote(RemoteCommand),
 }
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum RemoteCommand {
+    /// Show local Remote status.
+    Status,
+    /// List locally paired phones.
+    Devices,
+    /// Sign in with an emailed Murage code.
+    Login,
+    /// Sign out of Murage Remote.
+    Logout,
+}
+
 /// Arguments for the `wrap` subcommand: the command to run, then its args.
 #[derive(Debug, clap::Args, Clone)]
 pub struct WrapArgs {
@@ -371,6 +409,9 @@ pub struct AgentArgs {
     /// Start a new agent even when config enables leader mode.
     #[arg(long, conflicts_with = "leader")]
     pub no_leader: bool,
+    /// Enable registry terminal sign-in for a standalone stdio agent.
+    #[arg(long, conflicts_with = "leader")]
+    pub acp_registry: bool,
     #[command(flatten)]
     pub headless: HeadlessArgs,
     /// Override the CLI chat proxy base URL.
@@ -397,6 +438,7 @@ impl std::fmt::Debug for AgentArgs {
             plugin_dirs,
             leader,
             no_leader,
+            acp_registry,
             headless,
             cli_chat_proxy_base_url,
             fuigo_api_base_url,
@@ -411,6 +453,7 @@ impl std::fmt::Debug for AgentArgs {
             .field("plugin_dirs", plugin_dirs)
             .field("leader", leader)
             .field("no_leader", no_leader)
+            .field("acp_registry", acp_registry)
             .field("headless", headless)
             .field(
                 "cli_chat_proxy_base_url",
@@ -568,9 +611,134 @@ pub struct LeaderArgs {
     #[command(flatten)]
     pub headless: HeadlessArgs,
 }
+#[derive(Clone)]
+pub(super) struct LaunchValue(OsString);
+
+impl From<OsString> for LaunchValue {
+    fn from(value: OsString) -> Self {
+        Self(value)
+    }
+}
+
+impl std::fmt::Debug for LaunchValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+const LITERAL_WARNING: &str = "warning: a key given on the command line is visible to other processes and saved in shell history; prefer --api-key-file or FUIGO_API_KEY.";
+#[cfg(unix)]
+const READABLE_FILE_WARNING: &str = "warning: a credential file is readable by group or others.";
+
+fn uses_stdin(path: &LaunchValue) -> bool {
+    path.0 == "-" || path.0 == "/dev/stdin"
+}
+
+fn launch_value(
+    literal: Option<LaunchValue>,
+    file: Option<LaunchValue>,
+    cwd: Option<&std::path::Path>,
+    token_file: bool,
+    handoff: &mut bool,
+    _warn: &mut impl FnMut(&'static str),
+) -> anyhow::Result<Option<String>> {
+    use std::io::Read;
+    if let Some(value) = literal {
+        let value = value
+            .0
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("credential must be UTF-8"))?;
+        let value = value.trim();
+        anyhow::ensure!(
+            !value.is_empty() && !value.contains(char::is_control),
+            "expected a non-empty, single-line credential"
+        );
+        return Ok(Some(value.to_owned()));
+    }
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    let path = cwd.unwrap_or(std::path::Path::new("")).join(&file.0);
+    const MAX: usize = 64 * 1024;
+    let fd = path
+        .strip_prefix("/dev/fd")
+        .ok()
+        .and_then(|name| name.to_str()?.parse::<i32>().ok())
+        .filter(|fd| cfg!(unix) && *fd > 2);
+    let token_handoff = token_file && fd.is_some();
+    let header_max = fuigo_shell::auth::LAUNCH_TOKEN_HEADER_MAX;
+    let read_max = MAX
+        + if token_handoff {
+            header_max
+        } else {
+            usize::from(fd.is_some())
+        };
+    let mut bytes = Vec::new();
+    if uses_stdin(&file) {
+        std::io::stdin()
+            .lock()
+            .take(read_max as u64 + 1)
+            .read_to_end(&mut bytes)
+    } else {
+        std::fs::File::open(&path).and_then(|f| {
+            #[cfg(unix)]
+            if let Some(fd) = fd {
+                // SAFETY: do not pass an inherited credential descriptor on to tools or hooks.
+                if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let metadata = f.metadata()?;
+                if metadata.is_file() && metadata.permissions().mode() & 0o044 != 0 {
+                    _warn(READABLE_FILE_WARNING);
+                }
+            }
+            f.take(read_max as u64 + 1).read_to_end(&mut bytes)
+        })
+    }
+    .map_err(|e| anyhow::anyhow!("credential file '{}': {e}", path.display()))?;
+    if fd.is_some() && bytes.first() == Some(&0) {
+        *handoff = true;
+        if !token_file {
+            return std::str::from_utf8(&bytes[1..])
+                .ok()
+                .filter(|value| !value.is_empty() && !value.contains(char::is_control))
+                .map(|value| Some(value.to_owned()))
+                .ok_or_else(|| anyhow::anyhow!("invalid launch key handoff"));
+        }
+        anyhow::ensure!(
+            bytes
+                .iter()
+                .position(|&b| b == b'\n')
+                .is_some_and(|end| end < header_max && bytes.len() - end - 1 <= MAX),
+            "invalid launch token handoff length"
+        );
+        return String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| anyhow::anyhow!("launch token handoff must be UTF-8"));
+    }
+    anyhow::ensure!(
+        bytes.len() <= MAX,
+        "credential file '{}' exceeds 64 KiB",
+        path.display()
+    );
+    let first = bytes.split(|b| *b == b'\n').next().unwrap_or_default();
+    let value = std::str::from_utf8(first).unwrap_or_default().trim();
+    anyhow::ensure!(
+        !value.is_empty() && !value.contains(char::is_control),
+        "credential file '{}' needs a non-empty UTF-8 first line",
+        path.display()
+    );
+    Ok(Some(value.to_owned()))
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "fuigo",
+    args_override_self = true,
     version = fuigo_version::full_version(),
     about = "Fuigo TUI",
     disable_version_flag = true,
@@ -590,6 +758,18 @@ Commands:
 "
 )]
 pub struct PagerArgs {
+    /// Flux API key for this launch. Visible in process listings and shell history. Prefer --api-key-file.
+    #[arg(long, value_name = "KEY", conflicts_with = "api_key_file")]
+    pub(super) api_key: Option<LaunchValue>,
+    /// Read the API key from the first line of FILE (64 KiB maximum, - for stdin).
+    #[arg(long, value_name="FILE", value_hint=ValueHint::FilePath)]
+    pub(super) api_key_file: Option<LaunchValue>,
+    /// Session bearer token for this launch. Visible in process listings and shell history. Prefer --auth-token-file.
+    #[arg(long, value_name = "TOKEN", conflicts_with = "auth_token_file")]
+    pub(super) auth_token: Option<LaunchValue>,
+    /// Read the session token from the first line of FILE (64 KiB maximum, - for stdin).
+    #[arg(long, value_name="FILE", value_hint=ValueHint::FilePath)]
+    pub(super) auth_token_file: Option<LaunchValue>,
     /// Print version
     #[arg(short = 'v', short_alias = 'V', long = "version", action = ArgAction::SetTrue)]
     pub version: bool,
@@ -642,11 +822,13 @@ pub struct PagerArgs {
         value_delimiter = ','
     )]
     pub deny_rules: Vec<String>,
-    /// Single-turn prompt. Prints the response to stdout and exits.
+    /// Run one prompt and exit. Without prompt text, read piped stdin.
     #[clap(
         short = 'p',
         long = "single",
         alias = "print",
+        num_args = 0..=1,
+        default_missing_value = "",
         value_name = "PROMPT",
         conflicts_with_all = &["prompt_json",
         "prompt_file"]
@@ -669,6 +851,9 @@ pub struct PagerArgs {
         value_hint = ValueHint::FilePath
     )]
     pub prompt_file: Option<PathBuf>,
+    /// Append an image to a headless prompt (repeatable).
+    #[arg(long = "image", value_name = "PATH", value_hint = ValueHint::FilePath)]
+    pub images: Vec<PathBuf>,
     /// Send the prompt exactly as given.
     #[clap(long)]
     pub verbatim: bool,
@@ -677,7 +862,7 @@ pub struct PagerArgs {
     pub output_format: OutputFormat,
     /// Emit incremental `stream_event` lines (text/thinking deltas) alongside whole messages.
     /// Only affects `--output-format streaming-messages-json`.
-    #[clap(long = "include-partial-messages")]
+    #[clap(long = "include-partial-messages", alias = "stream-partial-output")]
     pub include_partial_messages: bool,
     /// JSON Schema for structured output. When set, the model is constrained to produce JSON matching this schema.
     /// Implies --output-format json.
@@ -714,6 +899,9 @@ pub struct PagerArgs {
         value_name = "PROMPT"
     )]
     pub system_prompt_override: Option<String>,
+    /// Read the system prompt from a UTF-8 file (up to 1 MiB).
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath, conflicts_with = "system_prompt_override")]
+    pub system_prompt_file: Option<PathBuf>,
     /// Resume a session by ID or title. Headless mode requires an ID or title; use --continue for the most recent session.
     /// In interactive mode, omitting the value resumes the most recent session.
     /// Non-ID values match session titles for the current directory, ignoring letter case; UUID-shaped values always mean IDs.
@@ -721,6 +909,7 @@ pub struct PagerArgs {
     #[arg(
         long = "resume",
         short = 'r',
+        allow_negative_numbers = true,
         value_name = "SESSION_ID_OR_TITLE",
         num_args = 0..= 1,
         default_missing_value = "",
@@ -739,7 +928,10 @@ pub struct PagerArgs {
     /// Materialization must therefore not re-run local title selection.
     #[clap(skip)]
     pub resume_target_pinned: bool,
-    /// Sandbox profile of the title-pinned session, captured at pin time from the selected summary (outer `None` means no title pin happened).
+    /// Project of a rank or most-recent target selected from local summaries.
+    #[clap(skip)]
+    pub pinned_local_resume_cwd: Option<String>,
+    /// Sandbox profile captured from the selected summary (outer `None` means no profile pin happened).
     /// The id-based peek cannot re-derive it: a legacy id duplicated across cwd dirs makes that lookup ambiguous.
     #[clap(skip)]
     pub(crate) pinned_resume_profile: Option<Option<String>>,
@@ -819,11 +1011,11 @@ pub struct PagerArgs {
     #[arg(long = "agents", value_name = "JSON")]
     pub agents_json: Option<String>,
     /// Built-in tools to allow (comma-separated).
-    #[arg(long = "tools", value_name = "TOOLS")]
-    pub cli_tools: Option<String>,
+    #[arg(long = "tools", value_name = "TOOLS", value_delimiter = ',', action = ArgAction::Append)]
+    pub cli_tools: Vec<String>,
     /// Built-in tools to remove (comma-separated).
-    #[arg(long = "disallowed-tools", value_name = "TOOLS")]
-    pub cli_disallowed_tools: Option<String>,
+    #[arg(long = "disallowed-tools", value_name = "TOOLS", value_delimiter = ',', action = ArgAction::Append)]
+    pub cli_disallowed_tools: Vec<String>,
     /// Maximum number of agent turns.
     #[arg(
         long = "max-turns",
@@ -939,6 +1131,7 @@ pub struct PagerArgs {
     /// Show the login screen even when credentials are already available.
     #[arg(long = "force-login", hide = true)]
     pub force_login: bool,
+    /// Reopen the sign-in picker after exec loses a session-only login.
     /// Use OAuth when the welcome screen starts authentication.
     #[arg(long = "oauth")]
     pub oauth: bool,
@@ -949,13 +1142,8 @@ pub struct PagerArgs {
     #[arg(long, conflicts_with = "leader", hide = true)]
     pub no_leader: bool,
     /// Initial prompt for the interactive session, e.g. `fuigo "fix the bug"` or `fuigo --worktree=feat "create this feature"`.
-    #[arg(
-        value_name = "PROMPT",
-        conflicts_with_all = &["single",
-        "prompt_json",
-        "prompt_file"]
-    )]
-    pub prompt: Option<String>,
+    #[arg(value_name = "PROMPT", conflicts_with_all = ["prompt_json", "prompt_file"])]
+    pub prompt: Vec<String>,
     /// Subcommand (e.g., `agent`).
     #[command(subcommand, next_display_order = 0)]
     pub command: Option<Command>,
@@ -1012,7 +1200,298 @@ fn strip_cur_dir(path: PathBuf) -> PathBuf {
         .filter(|component| !matches!(component, std::path::Component::CurDir))
         .collect()
 }
+pub struct LaunchIo {
+    pub stdin_tty: bool,
+    pub stdout_tty: bool,
+    pub read_stdin: fn() -> std::io::Result<String>,
+}
+
+pub fn launch_usage_error(error: &anyhow::Error) -> Option<&clap::Error> {
+    error.downcast_ref()
+}
+
 impl PagerArgs {
+    fn try_parse_cli_from(
+        argv: impl IntoIterator<Item = impl Into<std::ffi::OsString> + Clone>,
+    ) -> Result<Self, clap::Error> {
+        use clap::{CommandFactory, FromArgMatches, parser::ValueSource};
+
+        let mut argv: Vec<OsString> = argv.into_iter().map(Into::into).collect();
+        if matches!(argv.get(1..), Some(tail) if tail == [
+            "agent", "--acp-registry", "stdio", "login", "--acp-terminal",
+        ]) {
+            argv.drain(1..4);
+        }
+        let mut command = Self::command();
+        if fuigo_shell::auth::redacted_argv(argv.iter().cloned(), true).len() != argv.len() {
+            command = command.mut_subcommand("agent", |agent| {
+                agent.mut_arg("reauthenticate", |arg| arg.alias("reauthenticate"))
+            });
+        }
+        let mut matches = command.try_get_matches_from_mut(argv)?;
+        if matches
+            .subcommand_matches("agent")
+            .and_then(clap::ArgMatches::subcommand_name)
+            == Some("stdio")
+        {
+            // Check explicit options only, including explicit defaults. New pager options must opt in to stdio.
+            for arg in command.get_arguments() {
+                let id = arg.get_id().as_str();
+                if matches.value_source(id) == Some(ValueSource::CommandLine)
+                    && !matches!(
+                        id,
+                        "version"
+                            | "api_key"
+                            | "api_key_file"
+                            | "auth_token"
+                            | "auth_token_file"
+                            | "cwd"
+                            | "leader_socket"
+                            | "debug"
+                            | "debug_file"
+                            | "trust"
+                            | "model"
+                            | "reasoning_effort"
+                            | "yolo"
+                            | "permission_mode_flag"
+                            | "cli_tools"
+                            | "cli_disallowed_tools"
+                            | "max_turns"
+                            | "experimental_memory"
+                            | "no_memory"
+                            | "disable_web_search"
+                            | "compaction_mode"
+                            | "compaction_detail"
+                            | "no_auto_update"
+                            | "sandbox"
+                            | "leader"
+                            | "no_leader"
+                    )
+                {
+                    return Err(clap::Error::raw(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        format!("{arg} cannot be used with agent stdio\n"),
+                    ));
+                }
+            }
+        }
+        let mut args = Self::from_arg_matches_mut(&mut matches)?;
+        if args.version
+            && matches!(
+                args.command,
+                Some(Command::Login {
+                    acp_terminal: true,
+                    ..
+                })
+            )
+        {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--version cannot be used with login --acp-terminal\n",
+            ));
+        }
+        if let Some(Command::Agent(agent)) = &mut args.command
+            && agent.acp_registry
+        {
+            if !matches!(agent.mode, Some(AgentCmd::Stdio)) || args.leader {
+                return Err(clap::Error::raw(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "--acp-registry requires agent stdio without --leader\n",
+                ));
+            }
+            agent.no_leader = true;
+        }
+        Ok(args)
+    }
+
+    pub fn is_headless(&self) -> bool {
+        self.single.is_some()
+            || self.prompt_json.is_some()
+            || self.prompt_file.is_some()
+            || self.memory_flush
+    }
+
+    fn take_launch_credential(
+        &mut self,
+        stdin_in_use: bool,
+        mut warn: impl FnMut(&str),
+    ) -> anyhow::Result<Option<LaunchCredential>> {
+        let literal = self.api_key.is_some() || self.auth_token.is_some();
+        if !literal && self.api_key_file.is_none() && self.auth_token_file.is_none() {
+            return Ok(None);
+        }
+        if literal {
+            warn(LITERAL_WARNING);
+        }
+        anyhow::ensure!(!self.leader, "--leader conflicts with launch credentials");
+        if let Some(Command::Agent(agent)) = &mut self.command {
+            anyhow::ensure!(
+                !agent.leader && !matches!(agent.mode, Some(AgentCmd::Leader(_))),
+                "leader mode conflicts with launch credentials"
+            );
+            agent.no_leader = true;
+        } else {
+            self.no_leader = true;
+        }
+        let stdin_count = [&self.api_key_file, &self.auth_token_file]
+            .into_iter()
+            .flatten()
+            .filter(|v| uses_stdin(v))
+            .count();
+        anyhow::ensure!(
+            !stdin_in_use || stdin_count == 0,
+            "stdin can carry the key or the prompt, not both"
+        );
+        anyhow::ensure!(stdin_count < 2, "stdin cannot carry both credentials");
+        let cwd = self.cwd.as_deref();
+        let mut handoff = false;
+        let key = launch_value(
+            self.api_key.take(),
+            self.api_key_file.take(),
+            cwd,
+            false,
+            &mut handoff,
+            &mut warn,
+        )?;
+        let token = launch_value(
+            self.auth_token.take(),
+            self.auth_token_file.take(),
+            cwd,
+            true,
+            &mut handoff,
+            &mut warn,
+        )?;
+        let credential = LaunchCredential::from_launch_values(key, token)?;
+        let launched = if handoff {
+            None
+        } else if let Some(key) = credential.api_key.as_deref() {
+            Some(("key", key))
+        } else {
+            credential.token().map(|token| ("token", token))
+        };
+        if let Some((kind, launch_value)) = launched {
+            for name in fuigo_shell::agent::auth_method::FLUX_KEY_ENV_VARS {
+                if std::env::var(name)
+                    .is_ok_and(|value| !value.trim().is_empty() && value != launch_value)
+                {
+                    warn(&format!(
+                        "Using the {kind} given on the command line; {name} is set to a different key and is ignored for this run."
+                    ));
+                }
+            }
+        }
+        Ok(Some(credential))
+    }
+
+    fn resolve_credentials(&mut self, stdin_in_use: bool) -> anyhow::Result<()> {
+        if let Some(credential) = self.take_launch_credential(stdin_in_use, |line| {
+            fuigo_tty_utils::cli_eprintln!("{line}")
+        })? {
+            fuigo_shell::auth::set_launch_credential(credential)?;
+        }
+        Ok(())
+    }
+
+    pub fn resolve_launch(&mut self, io: LaunchIo) -> anyhow::Result<()> {
+        use std::io::Read as _;
+
+        let has_launch_input = self.api_key.is_some()
+            || self.api_key_file.is_some()
+            || self.auth_token.is_some()
+            || self.auth_token_file.is_some();
+        if has_launch_input
+            && (self.force_login
+                || matches!(
+                    self.command,
+                    Some(Command::Login { .. } | Command::Logout { .. })
+                )
+                || matches!(&self.command, Some(Command::Agent(agent)) if agent.reauthenticate))
+        {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                fuigo_shell::auth::launch_auth_refusal(),
+            )
+            .into());
+        }
+        if self.version {
+            return Ok(());
+        }
+        let mut prompt_from_stdin = false;
+        match &mut self.command {
+            Some(Command::Agent(agent)) if matches!(agent.mode, Some(AgentCmd::Stdio)) => {
+                if let Some(mode) = self.permission_mode_flag.as_deref()
+                    && !matches!(mode, "default" | "auto" | "bypassPermissions")
+                {
+                    anyhow::bail!("--permission-mode {mode} is not supported with agent stdio");
+                }
+                agent.model = agent.model.take().or(self.model.take());
+                agent.reasoning_effort = agent
+                    .reasoning_effort
+                    .take()
+                    .or(self.reasoning_effort.take());
+                agent.yolo |= self.yolo;
+                return self.resolve_credentials(true);
+            }
+            Some(Command::GenerateRule { user, name, .. }) => {
+                let scope = if *user { "--user" } else { "--project" };
+                self.prompt = vec![format!(
+                    "/generate-rule {scope} {}",
+                    name.as_deref().unwrap_or_default()
+                )];
+                self.command = None;
+            }
+            Some(_) => return self.resolve_credentials(false),
+            None => {
+                if let Some(single) = &mut self.single {
+                    for word in self.prompt.drain(..) {
+                        if !single.is_empty() {
+                            single.push(' ');
+                        }
+                        single.push_str(&word);
+                    }
+                    prompt_from_stdin = single.is_empty() && !io.stdin_tty;
+                } else if !self.prompt.is_empty() {
+                    let text = std::mem::take(&mut self.prompt).join(" ");
+                    if io.stdout_tty {
+                        self.prompt.push(text);
+                    } else {
+                        self.single = Some(text);
+                    }
+                }
+            }
+        }
+
+        if let Some(path) = &self.system_prompt_file {
+            let path = self
+                .cwd
+                .as_deref()
+                .unwrap_or(std::path::Path::new(""))
+                .join(path);
+            let mut text = String::new();
+            const MAX: usize = 1024 * 1024;
+            std::fs::File::open(&path)
+                .and_then(|file| file.take(MAX as u64 + 1).read_to_string(&mut text))
+                .map_err(|e| anyhow::anyhow!("--system-prompt-file '{}': {e}", path.display()))?;
+            anyhow::ensure!(
+                text.len() <= MAX,
+                "--system-prompt-file '{}': exceeds 1 MiB",
+                path.display()
+            );
+            self.system_prompt_override = Some(text);
+        }
+        if !self.images.is_empty() && !self.is_headless() {
+            fuigo_tty_utils::cli_eprintln!(
+                "warning: --image only applies to headless prompts, ignoring it"
+            );
+            self.images.clear();
+        }
+        self.resolve_credentials(prompt_from_stdin)?;
+        if prompt_from_stdin {
+            self.single = Some((io.read_stdin)()?);
+        }
+        Ok(())
+    }
+
     /// `--no-memory` wins over `--experimental-memory`. clap marks the two as conflicting, so both can only be set by
     /// constructing the struct directly; if the conflict is ever dropped, the safe reading is the one that writes no memory.
     pub fn memory_enabled_override(&self) -> Option<bool> {
@@ -1033,6 +1512,21 @@ impl PagerArgs {
             None
         }
     }
+    fn launch_error(error: &clap::Error, argv: impl IntoIterator<Item = OsString>) -> String {
+        if error.use_stderr() {
+            let args: Vec<_> = argv.into_iter().collect();
+            let safe = fuigo_shell::auth::redacted_argv(args.iter().cloned(), false);
+            if args != safe {
+                // Even a malformed value that clap mistook for an unknown option must stay private.
+                return match Self::try_parse_cli_from(safe) {
+                    Err(e) if e.use_stderr() => render_clap_error(&e),
+                    _ => "error: invalid credential arguments\n".into(),
+                };
+            }
+        }
+        render_clap_error(error)
+    }
+
     /// Parse CLI arguments without applying side effects.
     pub fn parse_cli() -> Self {
         // `args_os`: `args()` panics on an argument that is not valid UTF-8. Path-valued flags (`--cwd`) take the bytes
@@ -1046,7 +1540,7 @@ impl PagerArgs {
             .filter(|n| *n == "fuigo" || *n == "agent")
             .unwrap_or("fuigo")
             .to_owned();
-        match Self::try_parse_from(
+        match Self::try_parse_cli_from(
             std::iter::once(std::ffi::OsString::from(bin_name)).chain(std::env::args_os().skip(1)),
         ) {
             Ok(args) => args,
@@ -1054,7 +1548,7 @@ impl PagerArgs {
                 // clap prints an offending value (and help prints env values) raw, so its error is rendered to a
                 // string, passed through the terminal line filter and written here; clap's exit code is kept.
                 let to_stderr = e.use_stderr();
-                let text = render_clap_error(&e);
+                let text = Self::launch_error(&e, std::env::args_os());
                 if to_stderr {
                     fuigo_tty_utils::cli_eprint!("{text}");
                 } else {
@@ -1101,15 +1595,16 @@ impl PagerArgs {
     pub fn resume_most_recent(&self) -> bool {
         self.resume_session.as_deref() == Some("")
     }
+    pub fn is_ranked_resume(&self) -> bool {
+        self.session_to_resume()
+            .and_then(super::session_title_resolve::negative_resume_rank)
+            .is_some()
+    }
     pub(crate) fn local_resume_selection(
         &self,
     ) -> fuigo_shell::session::persistence::RecentSessionSelection {
         use fuigo_shell::session::unified_list::HeadlessPolicy;
-        let policy = if self.single.is_some()
-            || self.prompt_json.is_some()
-            || self.prompt_file.is_some()
-            || self.memory_flush
-        {
+        let policy = if self.is_headless() {
             HeadlessPolicy::Include
         } else {
             HeadlessPolicy::Exclude
@@ -1149,6 +1644,9 @@ impl PagerArgs {
     /// A matching flag, or no flag, resumes with the saved profile.
     pub fn startup_sandbox_profile(&self, saved: Option<&str>) -> SandboxStartup {
         let explicit = self.sandbox.as_deref().filter(|s| !s.is_empty());
+        if explicit.is_some() {
+            fuigo_shell::session::persistence::note_explicit_sandbox_flag();
+        }
         Self::resolve_startup_sandbox(explicit, saved.map(String::from))
     }
     /// Pin an explicit non-UUID, non-chat resume/load target to its canonical local session id, before the (irreversible) OS sandbox is applied.
@@ -1165,12 +1663,7 @@ impl PagerArgs {
     }
     /// Same as [`Self::pin_local_resume_target`] with an explicit cwd, so tests never mutate the process cwd.
     pub fn pin_local_resume_target_for_cwd(&mut self, cwd: Option<&str>) -> anyhow::Result<()> {
-        if self.command.is_none()
-            && (self.single.is_some()
-                || self.prompt_json.is_some()
-                || self.prompt_file.is_some()
-                || self.memory_flush)
-        {
+        if self.command.is_none() && self.is_headless() {
             crate::headless::validate_resume_target(
                 self.resume_session
                     .as_deref()
@@ -1178,6 +1671,22 @@ impl PagerArgs {
             )?;
         }
         if self.chat() {
+            return Ok(());
+        }
+        if self.resume_target() == ResumeTarget::MostRecentForCwd {
+            let cwd =
+                cwd.ok_or_else(|| anyhow::anyhow!("Cannot continue without a current directory"))?;
+            let summary = super::session_startup::select_local_resume(
+                cwd,
+                self.local_resume_selection(),
+                None,
+            )?;
+            self.pinned_resume_profile = Some(
+                fuigo_shell::session::persistence::resume_sandbox_pin(&summary, Some(cwd)),
+            );
+            self.pinned_local_resume_cwd = Some(cwd.to_owned());
+            self.resume_session = Some(summary.info.id.to_string());
+            self.continue_last_session = false;
             return Ok(());
         }
         let Some(target) = self.session_to_resume().map(str::to_owned) else {
@@ -1195,6 +1704,15 @@ impl PagerArgs {
                 "Resuming session {} (matched by title)",
                 fuigo_tty_utils::untrusted(id)
             );
+            self.pinned_resume_profile = Some(sandbox_profile.clone());
+        }
+        if let PinnedResumeTarget::Local {
+            ref cwd,
+            ref sandbox_profile,
+            ..
+        } = pinned
+        {
+            self.pinned_local_resume_cwd = Some(cwd.clone());
             self.pinned_resume_profile = Some(sandbox_profile.clone());
         }
         let Some(id) = pinned.id() else {
@@ -1228,13 +1746,7 @@ impl PagerArgs {
             ResumeTarget::SessionId(id) => {
                 fuigo_shell::session::persistence::resumed_session_sandbox_profile(Some(&id), cwd)
             }
-            ResumeTarget::MostRecentForCwd => {
-                fuigo_shell::session::persistence::resolve_recent_session_sandbox_profile(
-                    cwd,
-                    self.local_resume_selection(),
-                )
-            }
-            ResumeTarget::None => None,
+            ResumeTarget::MostRecentForCwd | ResumeTarget::None => None,
         }
     }
     /// Pure resolution of the explicit flag against the resumed session's saved profile.
@@ -1259,7 +1771,8 @@ impl PagerArgs {
     /// This is the `fuigo "<prompt>"` launch form; the headless `-p`/`--single` path is handled separately.
     pub fn initial_prompt(&self) -> Option<&str> {
         self.prompt
-            .as_deref()
+            .first()
+            .map(String::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
     }
@@ -1476,6 +1989,7 @@ mod tests {
             Some(Command::Doctor(crate::doctor_cmd::DoctorArgs {
                 json: false,
                 report: false,
+                zip: false,
                 command: None,
             }))
         ));
@@ -1486,6 +2000,7 @@ mod tests {
             Some(Command::Doctor(crate::doctor_cmd::DoctorArgs {
                 json: true,
                 report: false,
+                zip: false,
                 command: None,
             }))
         ));
@@ -1496,6 +2011,7 @@ mod tests {
             Some(Command::Doctor(crate::doctor_cmd::DoctorArgs {
                 json: false,
                 report: true,
+                zip: false,
                 command: None,
             }))
         ));
@@ -1516,6 +2032,7 @@ mod tests {
                             Some(Command::Doctor(crate::doctor_cmd::DoctorArgs {
                                 json: false,
             report: false,
+            zip: false,
                                                     command: Some(crate::doctor_cmd::DoctorCommand::Fix(
                                     crate::doctor_cmd::FixArgs { id: Some(ref parsed), yes: true }
                                 )),
@@ -1529,6 +2046,7 @@ mod tests {
             Some(Command::Doctor(crate::doctor_cmd::DoctorArgs {
                 json: false,
                 report: false,
+                zip: false,
                 command: Some(crate::doctor_cmd::DoctorCommand::Fix(
                     crate::doctor_cmd::FixArgs {
                         id: None,
@@ -1644,10 +2162,7 @@ mod tests {
                 .any(|c| c.is_control() || fuigo_tty_utils::is_unsafe_display_char(c)),
             "{line:?}"
         );
-        assert!(
-            line.contains("]52;c;c3RvbGVu") && line.contains("[8m"),
-            "{line:?}"
-        );
+        assert!(line.contains("' error: fake error: forged'"), "{line:?}");
         let line = sandbox_conflict_message(hostile, "workspace");
         assert!(
             !line
@@ -1835,6 +2350,35 @@ mod tests {
         assert!(args.single.is_none());
     }
     #[test]
+    fn install_alias_parses_as_update_with_version() {
+        let args =
+            PagerArgs::try_parse_from(["fuigo", "install", "1.0.51"]).expect("install parses");
+        assert!(matches!(
+            args.command,
+            Some(Command::Update { version_arg: Some(ref v), version: None, .. }) if v == "1.0.51"
+        ));
+    }
+    #[test]
+    fn update_positional_and_flag_conflict() {
+        assert!(
+            PagerArgs::try_parse_from(["fuigo", "update", "1.0.51", "--version", "1.0.52"])
+                .is_err()
+        );
+    }
+    #[test]
+    fn install_alias_without_version_is_update_not_prompt() {
+        let args = PagerArgs::try_parse_from(["fuigo", "install"]).expect("bare install parses");
+        assert!(matches!(
+            args.command,
+            Some(Command::Update {
+                version_arg: None,
+                ..
+            })
+        ));
+        assert!(args.prompt.is_empty());
+        assert_eq!(args.initial_prompt(), None);
+    }
+    #[test]
     fn bare_fuigo_has_no_initial_prompt() {
         let args = PagerArgs::try_parse_from(["fuigo"]).expect("bare fuigo parses");
         assert_eq!(args.initial_prompt(), None);
@@ -1857,6 +2401,101 @@ mod tests {
         assert!(help.contains("not revoked at the provider"));
         assert!(help.contains("Configured API keys and environment variables are unchanged"));
     }
+    #[test]
+    fn registry_terminal_login_accepts_both_exact_launches() {
+        for argv in [
+            &["fuigo", "login", "--acp-terminal"][..],
+            &[
+                "fuigo",
+                "agent",
+                "--acp-registry",
+                "stdio",
+                "login",
+                "--acp-terminal",
+            ],
+        ] {
+            let args = PagerArgs::try_parse_cli_from(argv.iter().copied()).expect("terminal argv");
+            assert!(matches!(
+                args.command,
+                Some(Command::Login {
+                    acp_terminal: true,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn registry_agent_flag_requires_stdio_and_conflicts_with_leader() {
+        let args = PagerArgs::try_parse_cli_from(["fuigo", "agent", "--acp-registry", "stdio"])
+            .expect("registry stdio");
+        assert!(matches!(args.command, Some(Command::Agent(agent))
+            if agent.acp_registry && agent.no_leader && matches!(agent.mode, Some(AgentCmd::Stdio))));
+        for argv in [
+            &["fuigo", "agent", "--acp-registry"][..],
+            &["fuigo", "agent", "--acp-registry", "serve"],
+            &["fuigo", "agent", "--acp-registry", "headless"],
+            &["fuigo", "agent", "--acp-registry", "leader"],
+            &["fuigo", "agent", "--acp-registry", "--leader", "stdio"],
+            &["fuigo", "--leader", "agent", "--acp-registry", "stdio"],
+        ] {
+            assert!(PagerArgs::try_parse_cli_from(argv.iter().copied()).is_err());
+        }
+    }
+
+    #[test]
+    fn registry_terminal_login_rejects_stray_options() {
+        for argv in [
+            &["fuigo", "login", "--acp-terminal", "--status"][..],
+            &["fuigo", "login", "--acp-terminal", "--provider", "flux"],
+            &["fuigo", "login", "--acp-terminal", "--oauth"],
+            &["fuigo", "login", "--acp-terminal", "--device-auth"],
+            &["fuigo", "login", "--acp-terminal", "--legacy"],
+            &["fuigo", "login", "--acp-terminal", "extra"],
+            &[
+                "fuigo",
+                "agent",
+                "--acp-registry",
+                "stdio",
+                "login",
+                "--acp-terminal",
+                "extra",
+            ],
+            &[
+                "fuigo",
+                "agent",
+                "--no-leader",
+                "--acp-registry",
+                "stdio",
+                "login",
+                "--acp-terminal",
+            ],
+            &[
+                "fuigo",
+                "--no-memory",
+                "agent",
+                "--acp-registry",
+                "stdio",
+                "login",
+                "--acp-terminal",
+            ],
+            &["fuigo", "agent", "stdio", "login", "--acp-terminal"],
+            &["fuigo", "--version", "login", "--acp-terminal"],
+            &["fuigo", "-v", "login", "--acp-terminal"],
+            &[
+                "fuigo",
+                "--version",
+                "agent",
+                "--acp-registry",
+                "stdio",
+                "login",
+                "--acp-terminal",
+            ],
+        ] {
+            assert!(PagerArgs::try_parse_cli_from(argv.iter().copied()).is_err());
+        }
+    }
+
     #[test]
     fn subscription_cli_parsing() {
         let models =
@@ -1923,7 +2562,7 @@ mod tests {
     fn subcommand_takes_precedence_over_positional_prompt() {
         let args = PagerArgs::try_parse_from(["fuigo", "logout"]).expect("subcommand parses");
         assert!(matches!(args.command, Some(Command::Logout { .. })));
-        assert!(args.prompt.is_none());
+        assert!(args.prompt.is_empty());
     }
     #[test]
     fn usage_command_parses_session_and_optional_turn() {
@@ -1946,11 +2585,570 @@ mod tests {
             })) if session_id == "sess-1"
         ));
     }
+    fn launch_warning_env() -> Option<Vec<fuigo_test_support::env::EnvGuard>> {
+        (!fuigo_test_support::env::rerun_in_own_process()).then(|| {
+            fuigo_shell::agent::auth_method::FLUX_KEY_ENV_VARS
+                .iter()
+                .map(|name| fuigo_test_support::env::EnvGuard::unset(name))
+                .collect()
+        })
+    }
+
     #[test]
-    fn positional_prompt_conflicts_with_headless_single() {
-        let err = PagerArgs::try_parse_from(["fuigo", "-p", "headless", "interactive"])
-            .expect_err("positional prompt + --single must conflict");
+    fn launch_flags_conflict_only_with_their_own_files_and_debug_redacts() {
+        let Some(_env) = launch_warning_env() else {
+            return;
+        };
+        let marker = uuid::Uuid::new_v4().to_string();
+        for flag in ["--api-key", "--auth-token"] {
+            let file = format!("{flag}-file");
+            assert!(PagerArgs::try_parse_from(["fuigo", flag, &marker, &file, "file"]).is_err());
+            for arg in [flag, &file] {
+                let args = PagerArgs::try_parse_from(["fuigo", arg, &marker]).unwrap();
+                let debug = format!("{args:?}");
+                assert!(debug.contains("<redacted>") && !debug.contains(&marker));
+            }
+        }
+        let mut args =
+            PagerArgs::try_parse_from(["fuigo", "--api-key", &marker, "--auth-token", &marker])
+                .unwrap();
+        let mut warnings = Vec::new();
+        let credential = args
+            .take_launch_credential(false, |line| warnings.push(line.to_owned()))
+            .unwrap()
+            .unwrap();
+        assert!(
+            credential.api_key.as_deref() == Some(marker.as_str())
+                && credential.token() == Some(marker.as_str())
+        );
+        assert_eq!(warnings, [LITERAL_WARNING]);
+        assert!(args.api_key.is_none() && args.auth_token.is_none());
+        assert!(
+            args.take_launch_credential(false, |_| panic!("unexpected warning"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Isolated input files.
+    fn launch_files_are_bounded_trimmed_and_quiet() {
+        let Some(_env) = launch_warning_env() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credential");
+        let marker = uuid::Uuid::new_v4().to_string();
+        for flag in ["--api-key-file", "--auth-token-file"] {
+            let parse =
+                || PagerArgs::try_parse_from(["fuigo", flag, path.to_str().unwrap()]).unwrap();
+            let read = || parse().take_launch_credential(false, |_| panic!("file warned"));
+            assert!(read().err().unwrap().to_string().contains("credential"));
+            let mut input = format!("  {marker}  \r\nignored").into_bytes();
+            input.resize(65536, b'x');
+            std::fs::write(&path, &input).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let mut args = parse();
+            let cred = args
+                .take_launch_credential(false, |_| panic!("file warned"))
+                .unwrap()
+                .unwrap();
+            assert!(cred.api_key.as_deref().or(cred.token()) == Some(marker.as_str()));
+            assert!(args.api_key_file.is_none() && args.auth_token_file.is_none());
+            input.push(b'x');
+            for invalid in [
+                input,
+                Vec::new(),
+                format!("  \n{marker}").into_bytes(),
+                vec![0xff],
+            ] {
+                std::fs::write(&path, invalid).unwrap();
+                let error = read().err().unwrap().to_string();
+                assert!(error.contains("credential") && !error.contains(&marker));
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Isolated input files.
+    fn r361_readable_credential_files_warn_and_still_work() {
+        let Some(_env) = launch_warning_env() else {
+            return;
+        };
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credential");
+        let marker = uuid::Uuid::new_v4().to_string();
+        std::fs::write(&path, &marker).unwrap();
+        for (flag, mode) in [("--api-key-file", 0o640), ("--auth-token-file", 0o604)] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let mut args =
+                PagerArgs::try_parse_from(["fuigo", flag, path.to_str().unwrap()]).unwrap();
+            let mut warnings = Vec::new();
+            let cred = args
+                .take_launch_credential(false, |line| warnings.push(line.to_owned()))
+                .unwrap()
+                .unwrap();
+            assert!(cred.api_key.as_deref().or(cred.token()) == Some(marker.as_str()));
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("group or others"));
+            assert!(!warnings[0].contains(&marker));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r361_elapsed_launch_token_ttl_survives_exec() {
+        use fuigo_shell::auth::{AuthError, AuthManager, FuigoComConfig};
+        const CHILD: &str = "FUIGO_TEST_R361_TOKEN_FD_PATH";
+        const TTL: u64 = 2;
+        if let Ok(path) = std::env::var(CHILD) {
+            let mut args =
+                PagerArgs::try_parse_from(["fuigo", "--auth-token-file", &path]).unwrap();
+            args.resolve_credentials(false).unwrap();
+            let fd: i32 = path.rsplit_once('/').unwrap().1.parse().unwrap();
+            // SAFETY: this is the inherited read descriptor used by the parser above.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+            let dir = tempfile::tempdir().unwrap();
+            let config = FuigoComConfig::default();
+            assert_eq!(config.auth_token_ttl, Some(TTL));
+            let auth = std::sync::Arc::new(AuthManager::new(dir.path(), config));
+            match auth.auth().await {
+                Err(AuthError::LaunchTokenExpired) => std::process::exit(10),
+                Ok(_) => std::process::exit(11),
+                Err(_) => panic!("unexpected auth error after launch token handoff"),
+            }
+        }
+
+        let credential =
+            LaunchCredential::from_launch_values(None, Some(uuid::Uuid::new_v4().to_string()))
+                .unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(TTL)).await;
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "FUIGO_TEST_R361_TOKEN_FD_PATH=$4 exec \"$1\" --exact \"$2\"",
+            "sh",
+        ])
+        .arg(std::env::current_exe().unwrap())
+        .arg(
+            concat!(
+                module_path!(),
+                "::r361_elapsed_launch_token_ttl_survives_exec"
+            )
+            .split_once("::")
+            .unwrap()
+            .1,
+        )
+        .env("FUIGO_AUTH_TOKEN_TTL", TTL.to_string());
+        credential.append_exec_args(&mut cmd).unwrap();
+        // After the test name, the carrier appends the file flag and then its descriptor path.
+        #[allow(clippy::disallowed_methods)] // The test waits for its own subprocess.
+        let output = cmd.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(10),
+            "11 means exec gave an expired token a new TTL"
+        );
+    }
+
+    #[test]
+    fn clap_never_echoes_a_malformed_launch_value() {
+        let marker = format!("--{}", uuid::Uuid::new_v4());
+        let argv = ["fuigo", "--api-key", &marker].map(OsString::from);
+        let err = PagerArgs::try_parse_cli_from(&argv).unwrap_err();
+        assert!(!PagerArgs::launch_error(&err, argv).contains(&marker));
+    }
+
+    #[test]
+    fn launch_stdin_clash_before_read() {
+        for flag in ["--api-key-file", "--auth-token-file"] {
+            for path in ["-", "/dev/stdin"] {
+                let mut args = PagerArgs::try_parse_from(["fuigo", flag, path, "-p"]).unwrap();
+                let err = args
+                    .resolve_launch(LaunchIo {
+                        stdin_tty: false,
+                        stdout_tty: false,
+                        read_stdin: || panic!("prompt consumed"),
+                    })
+                    .unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "stdin can carry the key or the prompt, not both"
+                );
+            }
+        }
+    }
+
+    fn launch(argv: &[&str], tty: bool) -> anyhow::Result<PagerArgs> {
+        let mut args = PagerArgs::try_parse_cli_from(argv)?;
+        args.resolve_launch(LaunchIo {
+            stdin_tty: tty,
+            stdout_tty: tty,
+            read_stdin: || Ok("from stdin".into()),
+        })?;
+        Ok(args)
+    }
+
+    #[test]
+    fn p_takes_flags_after_it_and_joins_words() {
+        let args = launch(&["fuigo", "-p", "--model", "m", "fix", "the", "bug"], true).unwrap();
+        assert_eq!(args.single.as_deref(), Some("fix the bug"));
+        assert_eq!(args.model.as_deref(), Some("m"));
+        assert_eq!(args.initial_prompt(), None);
+    }
+
+    #[test]
+    fn bare_p_reads_stdin_when_piped() {
+        let args = launch(&["fuigo", "-p"], false).unwrap();
+        assert_eq!(args.single.as_deref(), Some("from stdin"));
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = PagerArgs::try_parse_from([
+            "fuigo",
+            "-p",
+            "--cwd",
+            dir.path().to_str().unwrap(),
+            "--system-prompt-file",
+            "missing",
+        ])
+        .unwrap();
+        let err = args
+            .resolve_launch(LaunchIo {
+                stdin_tty: false,
+                stdout_tty: true,
+                read_stdin: || panic!("stdin read before launch validation"),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("--system-prompt-file"));
+        let tty = launch(&["fuigo", "-p"], true).unwrap();
+        assert!(
+            crate::headless::HeadlessPrompt::from_args(tty.single.as_deref(), None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("prompt is empty")
+        );
+    }
+
+    #[test]
+    fn positional_prompt_without_tty_runs_headless() {
+        let argv = ["fuigo", "fix", "it"];
+        let args = launch(&argv, false).unwrap();
+        assert_eq!(args.single.as_deref(), Some("fix it"));
+        assert_eq!(args.initial_prompt(), None);
+        let args = launch(&argv, true).unwrap();
+        assert_eq!(args.initial_prompt(), Some("fix it"));
+        assert!(args.single.is_none());
+    }
+
+    #[test]
+    fn system_prompt_string_naming_a_file_stays_literal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("instructions");
+        std::fs::write(&path, "untrusted").unwrap();
+        for flag in ["--system-prompt", "--system-prompt-override"] {
+            let args = launch(
+                &[
+                    "fuigo",
+                    "--cwd",
+                    dir.path().to_str().unwrap(),
+                    flag,
+                    "instructions",
+                ],
+                true,
+            )
+            .unwrap();
+            assert_eq!(args.system_prompt_override.as_deref(), Some("instructions"));
+            let args = launch(&["fuigo", flag, path.to_str().unwrap()], true).unwrap();
+            assert_eq!(args.system_prompt_override.as_deref(), path.to_str());
+        }
+    }
+
+    #[test]
+    fn system_prompt_file_reads_file_and_caps_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("instructions");
+        let argv = ["fuigo", "--system-prompt-file", path.to_str().unwrap()];
+        assert!(
+            launch(&argv, true)
+                .unwrap_err()
+                .to_string()
+                .contains("instructions")
+        );
+        let text = "a".repeat(1024 * 1024);
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(
+            launch(&argv, true)
+                .unwrap()
+                .system_prompt_override
+                .as_deref(),
+            Some(text.as_str())
+        );
+        std::fs::write(&path, text + "x").unwrap();
+        let error = launch(&argv, true).unwrap_err().to_string();
+        assert!(error.contains("instructions") && error.contains("1 MiB"));
+    }
+
+    #[test]
+    fn system_prompt_file_conflicts_with_string() {
+        let err = PagerArgs::try_parse_from([
+            "fuigo",
+            "--system-prompt-file",
+            "f",
+            "--system-prompt",
+            "s",
+        ])
+        .unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn repeated_switches_and_last_value_wins() {
+        let args = launch(
+            &["fuigo", "--debug", "-m", "a", "--debug", "--model", "b"],
+            true,
+        )
+        .unwrap();
+        assert!(args.debug);
+        assert_eq!(args.model.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn repeated_tools_join() {
+        let args = launch(
+            &[
+                "fuigo",
+                "--tools",
+                "a,b",
+                "--tools",
+                "c",
+                "--disallowed-tools",
+                "x",
+                "--disallowed-tools",
+                "y,z",
+                "--allow",
+                "a",
+                "--allow",
+                "b",
+                "--deny",
+                "x",
+                "--deny",
+                "y",
+            ],
+            true,
+        )
+        .unwrap();
+        assert_eq!(args.cli_tools, ["a", "b", "c"]);
+        assert_eq!(args.cli_disallowed_tools, ["x", "y", "z"]);
+        assert_eq!(args.allow_rules, ["a", "b"]);
+        assert_eq!(args.deny_rules, ["x", "y"]);
+    }
+
+    #[test]
+    fn interactive_images_are_ignored_without_reading_files() {
+        let args = launch(
+            &["fuigo", "--image", "missing.png", "--image", "missing.jpg"],
+            true,
+        )
+        .unwrap();
+        assert!(args.images.is_empty());
+        assert!(!args.is_headless());
+    }
+
+    #[test]
+    fn stream_partial_output_alias_parses() {
+        assert!(
+            launch(&["fuigo", "--stream-partial-output"], true)
+                .unwrap()
+                .include_partial_messages
+        );
+    }
+
+    #[test]
+    fn resume_negative_parses() {
+        for argv in [vec!["fuigo", "-r", "-2"], vec!["fuigo", "--resume=-2"]] {
+            assert_eq!(launch(&argv, true).unwrap().session_to_resume(), Some("-2"));
+        }
+    }
+
+    #[test]
+    fn is_headless_matches_all_former_predicates() {
+        for (argv, headless) in [
+            (vec!["fuigo"], false),
+            (vec!["fuigo", "task"], false),
+            (vec!["fuigo", "-p", "task"], true),
+            (vec!["fuigo", "--prompt-file", "f"], true),
+            (vec!["fuigo", "--prompt-json", "[]"], true),
+            (vec!["fuigo", "--memory-flush"], true),
+        ] {
+            let args = launch(&argv, true).unwrap();
+            assert_eq!(args.is_headless(), headless, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn agent_stdio_preserves_base_clap_parse() {
+        for args in [
+            "--cwd agent stdio",
+            "--worktree agent stdio",
+            "--resume agent stdio",
+            "-p agent stdio",
+            "--single agent stdio",
+            "-m X",
+            "-m X agent stdio",
+            "agent -m X stdio",
+            "--tools a,b agent stdio",
+            "--disallowed-tools x agent stdio",
+            "agent stdio",
+            "agent stdio --no-leader",
+            "agent --no-leader stdio",
+            "--permission-mode plan agent stdio",
+        ] {
+            let argv = std::iter::once("fuigo").chain(args.split_whitespace());
+            let base = PagerArgs::try_parse_from(argv.clone());
+            let actual = PagerArgs::try_parse_cli_from(argv);
+            match (base, actual) {
+                (Ok(base), Ok(actual)) => {
+                    assert_eq!(format!("{actual:?}"), format!("{base:?}"), "{args}")
+                }
+                (Err(base), Err(actual)) => {
+                    assert_eq!(actual.to_string(), base.to_string(), "{args}")
+                }
+                (Ok(_), Err(err)) => panic!("{args} was accepted by clap but failed with {err}"),
+                (Err(err), Ok(_)) => panic!("{args} bypassed clap error {err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn agent_stdio_uses_top_level_model_effort_and_approval() {
+        let args = launch(
+            &[
+                "fuigo", "-m", "m", "--effort", "high", "--yolo", "agent", "stdio",
+            ],
+            false,
+        )
+        .unwrap();
+        let Some(Command::Agent(agent)) = args.command else {
+            panic!("expected agent")
+        };
+        assert_eq!(agent.model.as_deref(), Some("m"));
+        assert_eq!(agent.reasoning_effort.as_deref(), Some("high"));
+        assert!(agent.yolo);
+        let args = launch(&["fuigo", "-m", "a", "agent", "-m", "b", "stdio"], false).unwrap();
+        assert!(
+            matches!(args.command, Some(Command::Agent(agent)) if agent.model.as_deref() == Some("b"))
+        );
+    }
+
+    #[test]
+    fn agent_stdio_diagnoses_unsupported_options_before_reading_stdin() {
+        for flag in [
+            "--minimal",
+            "--deny=read_file",
+            "--output-format=plain",
+            "--background-wait-timeout=600",
+            "--single=",
+            "--single=agent",
+            "--resume=agent",
+            "--worktree=agent",
+            "--single",
+            "--resume",
+            "--worktree",
+            "--system-prompt-file=missing",
+        ] {
+            // Separate bare options from the subcommand so clap doesn't take `agent` as their value.
+            let argv: &[&str] = match flag {
+                "--single" | "--resume" | "--worktree" => {
+                    &["fuigo", flag, "--no-leader", "agent", "stdio"]
+                }
+                _ => &["fuigo", flag, "agent", "stdio"],
+            };
+            let err = launch(argv, false).unwrap_err().to_string();
+            assert!(
+                err.contains(flag.split('=').next().unwrap()) && err.contains("agent stdio"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_as_cwd_leaves_stdio_as_the_prompt() {
+        let args = launch(&["fuigo", "--cwd", "agent", "stdio"], true).unwrap();
+        assert_eq!(args.cwd.as_deref(), Some(std::path::Path::new("agent")));
+        assert_eq!(args.initial_prompt(), Some("stdio"));
+        assert!(args.command.is_none());
+    }
+
+    #[test]
+    fn prompt_words_are_not_commands() {
+        for (argv, text) in [
+            (vec!["fuigo", "-p", "update"], "update"),
+            (vec!["fuigo", "--single=agent", "stdio"], "agent stdio"),
+            (vec!["fuigo", "-p", "--", "agent", "stdio"], "agent stdio"),
+        ] {
+            let args = launch(&argv, true).unwrap();
+            assert!(args.command.is_none());
+            assert_eq!(args.single.as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn remote_subcommands_and_literal_prompt_words_stay_distinct() {
+        assert!(matches!(
+            launch(&["fuigo", "remote", "status"], false)
+                .unwrap()
+                .command,
+            Some(Command::Remote(RemoteCommand::Status))
+        ));
+        assert!(matches!(
+            launch(&["fuigo", "remote", "devices"], false)
+                .unwrap()
+                .command,
+            Some(Command::Remote(RemoteCommand::Devices))
+        ));
+        let prompt = launch(&["fuigo", "-p", "--", "remote", "status"], false).unwrap();
+        assert!(prompt.command.is_none());
+        assert_eq!(prompt.single.as_deref(), Some("remote status"));
+    }
+
+    #[test]
+    fn about_and_generate_rule_are_subcommands() {
+        assert!(matches!(
+            launch(&["fuigo", "about", "--json"], false)
+                .unwrap()
+                .command,
+            Some(Command::About { json: true })
+        ));
+        for (argv, expected) in [
+            (vec!["fuigo", "generate-rule"], "/generate-rule --project"),
+            (
+                vec!["fuigo", "generate-rule", "--project", "format"],
+                "/generate-rule --project format",
+            ),
+            (
+                vec!["fuigo", "generate-rule", "--user", "style"],
+                "/generate-rule --user style",
+            ),
+        ] {
+            let args = launch(&argv, false).unwrap();
+            assert_eq!(args.initial_prompt(), Some(expected));
+            assert!(args.single.is_none() && args.command.is_none());
+        }
+        assert!(launch(&["fuigo", "generate-rule", "--project", "--user"], true).is_err());
+    }
+
+    #[test]
+    fn positional_prompt_joins_headless_single() {
+        for argv in [["fuigo", "-p", "b", "a"], ["fuigo", "a", "-p", "b"]] {
+            assert_eq!(launch(&argv, true).unwrap().single.as_deref(), Some("b a"));
+        }
     }
     #[test]
     fn worktree_flag_and_initial_prompt_combine() {

@@ -33,8 +33,41 @@ pub struct SkillOutput {
     pub error: Option<String>,
 }
 
-// Old `SkillToolImpl` + `impl Tool` deleted.
-// New implementation is in `fuigo_build/skill/`.
+impl SkillInfo {
+    pub fn expand(&self, body: &mut String, args: Option<&str>, session_id: Option<&str>) {
+        apply_substitutions(
+            body,
+            args,
+            &SubstitutionContext {
+                skill_dir: std::path::Path::new(&self.path)
+                    .parent()
+                    .and_then(|p| p.to_str()),
+                session_id,
+                plugin_root: self.plugin_root.as_deref(),
+                plugin_data: self.plugin_data.as_deref(),
+            },
+        );
+    }
+
+    pub fn fork_task(&self, prompt: String) -> fuigo_tool_types::TaskToolInput {
+        fuigo_tool_types::TaskToolInput {
+            prompt,
+            description: format!("Run /{}", self.dedup_key()),
+            subagent_type: self
+                .agent
+                .clone()
+                .unwrap_or_else(fuigo_tool_types::default_subagent_type),
+            subagent_type_specified: self.agent.is_some(),
+            run_in_background: Some(self.background),
+            capability_mode: None,
+            isolation: None,
+            resume_from: None,
+            cwd: None,
+            model: None,
+            task_id: None,
+        }
+    }
+}
 
 /// Build the formatted skill message shown to the model.
 ///
@@ -242,8 +275,8 @@ pub struct SubstitutionContext<'a> {
 ///
 /// | Variable | Alias | Description |
 /// |----------|-------|-------------|
-/// | `$ARGUMENTS` | | Full arguments string (empty if none) |
-/// | `$ARGUMENTS[N]` | | Nth argument (0-indexed, whitespace-split) |
+/// | `$ARGUMENTS` | `${ARGUMENTS}` | Full arguments string (empty if none) |
+/// | `$ARGUMENTS[N]` | `${ARGUMENTS[N]}` | Nth argument (0-indexed, whitespace-split) |
 /// | `$N` | | Shorthand for `$ARGUMENTS[N]` (no upper bound) |
 /// | `${SKILL_DIR}` | `${CLAUDE_SKILL_DIR}` | Directory containing the SKILL.md |
 /// | `${SESSION_ID}` | `${CLAUDE_SESSION_ID}` | Current session ID |
@@ -262,6 +295,18 @@ pub struct SubstitutionContext<'a> {
 ///
 /// Unknown `$` tokens are left unchanged.
 pub fn apply_substitutions(content: &mut String, args: Option<&str>, ctx: &SubstitutionContext) {
+    if content.contains("${ARGUMENTS") {
+        static BRACED: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"\$\{(ARGUMENTS(?:\[[0-9]+\])?)\}")
+                .map_err(
+                    |error| tracing::error!(%error, "braced-arguments pattern did not compile"),
+                )
+                .ok()
+        });
+        if let Some(braced) = BRACED.as_ref() {
+            *content = braced.replace_all(content, "$$$1").into_owned();
+        }
+    }
     let args_str = args.unwrap_or("");
     let argv: Vec<&str> = if args_str.is_empty() {
         vec![]
@@ -599,7 +644,7 @@ It has multiple lines."#;
             paths: None,
             enabled: true,
             body: Some("---\n\nParagraph after a markdown HR.".to_string()),
-            content_root: None,
+            ..Default::default()
         };
         let loaded = load_skill_content(&skill).await.unwrap();
         assert_eq!(loaded, "---\n\nParagraph after a markdown HR.");
@@ -634,7 +679,7 @@ It has multiple lines."#;
             paths: None,
             enabled: true,
             body: None,
-            content_root: None,
+            ..Default::default()
         };
         let err = load_skill_content(&skill).await.unwrap_err();
         assert!(err.contains("no preloaded body"), "{err}");
@@ -670,7 +715,7 @@ It has multiple lines."#;
             paths: None,
             enabled: true,
             body: None,
-            content_root: None,
+            ..Default::default()
         };
         assert_eq!(format_skill_name(&skill), "user:commit");
 
@@ -701,7 +746,7 @@ It has multiple lines."#;
             paths: None,
             enabled: true,
             body: None,
-            content_root: None,
+            ..Default::default()
         };
         assert_eq!(format_skill_name(&local_skill), "local:build");
     }
@@ -735,7 +780,7 @@ It has multiple lines."#;
             paths: None,
             enabled: true,
             body: None,
-            content_root: None,
+            ..Default::default()
         };
         // Plugin skills use plugin_name as prefix, not scope.
         assert_eq!(format_skill_name(&skill), "my-plugin:deploy");
@@ -775,7 +820,7 @@ It has multiple lines."#;
             paths: None,
             enabled: true,
             body: None,
-            content_root: None,
+            ..Default::default()
         };
 
         let content = "# Git Commit Skill\n\nYou are helping the user create a commit.";
@@ -859,6 +904,27 @@ Step 2: Check for bugs.
     }
 
     // ── apply_substitutions ─────────────────────────────────────────
+
+    #[test]
+    fn brace_arguments_expand() {
+        let mut body = "Review ${ARGUMENTS}".to_string();
+        apply_substitutions(&mut body, Some("a  b"), &Default::default());
+        assert_eq!(body, "Review a  b");
+    }
+
+    #[test]
+    fn brace_indexed_arguments_expand() {
+        let mut body = "${ARGUMENTS[1]} $0 ${ARGUMENTS[2]}".to_string();
+        apply_substitutions(&mut body, Some("a b"), &Default::default());
+        assert_eq!(body, "b a ");
+    }
+
+    #[test]
+    fn brace_token_suppresses_suffix() {
+        let mut body = "${ARGUMENTS[0]}".to_string();
+        apply_substitutions(&mut body, Some("a b"), &Default::default());
+        assert_eq!(body, "a");
+    }
 
     #[test]
     fn test_substitutions_arguments_full() {

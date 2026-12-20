@@ -501,6 +501,10 @@ fn dispose_of(
         }
         Verdict::Kept(_) | Verdict::Unnamed => return,
     };
+    if rec.workflow_copy_replaced(path) {
+        report.record_kept(path, &KeepReason::CheckFailed);
+        return;
+    }
     let removal = super::remove_worktree_with_delegate(path, delegate);
     let outcome = Removal::of(removal.is_ok(), not_a_repo);
     if let Err(error) = &removal {
@@ -571,6 +575,10 @@ fn reclaim_expired_worktrees(
         if Instant::now() >= deadline {
             report.not_judged += 1;
             stopped_at.get_or_insert_with(|| rec.id.clone());
+            continue;
+        }
+        if rec.workflow_copy_replaced(path) {
+            report.record_kept(path, &KeepReason::CheckFailed);
             continue;
         }
         if let Some(hook) = hook {

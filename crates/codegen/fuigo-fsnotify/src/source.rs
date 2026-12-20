@@ -26,6 +26,10 @@ const CHANNEL_CAPACITY: usize = 256;
 pub struct FsConfig {
     pub debounce_ms: u64,
     pub ignore_patterns: Vec<String>,
+    /// Watch only the repository metadata (`.git` HEAD, index and branch refs) plus the root itself, not every
+    /// directory. For a consumer that only tracks the current branch. A git-only source is never shared with a
+    /// caller that wants file events: the registry keys on this flag.
+    pub git_only: bool,
 }
 
 impl Default for FsConfig {
@@ -33,6 +37,7 @@ impl Default for FsConfig {
         Self {
             debounce_ms: 100,
             ignore_patterns: vec![],
+            git_only: false,
         }
     }
 }
@@ -68,6 +73,7 @@ impl FsEventSource {
         let raw_config = RawFsConfig {
             debounce_ms: config.debounce_ms,
             ignore_patterns: config.ignore_patterns,
+            git_only: config.git_only,
         };
         // Canonicalize once so discovery and the watcher resolve `.git`/`.sl`
         // from the *same* root. The watcher canonicalizes `cwd` internally

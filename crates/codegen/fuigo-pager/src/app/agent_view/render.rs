@@ -43,6 +43,7 @@ pub struct AppRenderParams<'a> {
     pub voice_available: bool,
     /// Mic open and streaming on the active surface; drives the recording row and the prompt voice overlay.
     pub voice_listening: bool,
+    pub voice_talking: bool,
     /// Interim transcript for the prompt overlay while dictating.
     pub voice_interim: Option<&'a str>,
     /// App-level Esc ownership snapshot; the single producer is `AppView::esc_owned_before_agent`.
@@ -51,6 +52,8 @@ pub struct AppRenderParams<'a> {
     pub esc_owned_before_agent: bool,
     /// The status row this frame paints, or `Off` when this frame has none.
     pub status_line: crate::views::status_line::StatusLineFrame,
+    /// A phone has an open tunnel to this process: the footer shows `rc` (REM/R3). Never a name, key or link.
+    pub remote_badge: bool,
 }
 /// What the bottom shortcuts bar renders this frame.
 enum ShortcutsBarContent {
@@ -901,6 +904,7 @@ impl AgentView {
         Option<(u16, u16)>,
         Option<crate::terminal::overlay::PostFlush>,
     ) {
+        self.clear_painted_rows();
         // Packet 12b: a new frame invalidates the peer dialog's "fixed rows were painted" proof; no dialog (flag off): no-ops.
         if self.owns_peer_ui() {
             self.peer.begin_frame();
@@ -920,6 +924,7 @@ impl AgentView {
             link_spans_out,
             app_params,
         );
+        self.note_painted_card();
         // The peer hold dialog is the LAST thing painted in the agent view, after every other layer, so nothing covers its rows.
         if self.owns_peer_ui()
             && let Some(d) = self.peer.dialog()
@@ -950,9 +955,11 @@ impl AgentView {
         let AppRenderParams {
             voice_available,
             voice_listening,
+            voice_talking,
             voice_interim,
             esc_owned_before_agent,
             status_line,
+            remote_badge,
         } = app_params;
         self.scrollback.begin_frame();
         self.in_dashboard_overlay = in_dashboard_overlay;
@@ -996,7 +1003,7 @@ impl AgentView {
                 || self.block_viewer.is_some()
                 || self.extensions_modal.is_some()
                 || self.agents_modal.is_some()
-                || self.btw_state.is_some()
+                || self.active_btw_state().is_some()
                 || self.line_viewer.is_some()
                 || self.active_modal.is_some())
         {
@@ -1362,6 +1369,10 @@ impl AgentView {
             .filter(|p| p.kind == crate::app::agent::QueueEntryKind::Cron)
             .filter_map(|p| p.task_id.as_deref())
             .collect();
+        self.tasks.goal = self
+            .goal_state
+            .as_ref()
+            .map(|g| (g.objective.clone(), g.status));
         self.tasks.sync(
             &self.session.bg_tasks,
             &self.subagent_sessions,
@@ -1463,7 +1474,7 @@ impl AgentView {
         } else {
             1
         };
-        let voice_recording_height = if voice_listening { 1 } else { 0 };
+        let voice_recording_height = u16::from(voice_listening || voice_talking);
         // A passive row group (not an overlay) above the prompt. Short terminals drop it, like the other optional rows, so the prompt, the
         // scrollback and the peer held row (which needs more than 6 scrollback rows) keep their space.
         let model_notice = if area.height <= agent::SHORT_TERMINAL_ROWS {
@@ -1478,9 +1489,13 @@ impl AgentView {
         });
         let _tool_usage_height = 0u16;
         let btw_height =
-            crate::views::btw_overlay::btw_panel_height(self.btw_state.as_ref(), inner_width);
+            crate::views::btw_overlay::btw_panel_height(self.active_btw_state(), inner_width)
+                + u16::from(self.btw_history_truncated);
         let cta_height = match &self.plugin_cta.phase {
             _ if privacy_banner => 0,
+            _ if self.limit_prompt.is_some() => self
+                .limit_banner()
+                .map_or(0, |text| text.lines().count() as u16),
             CtaPhase::Hidden => 0,
             CtaPhase::Matched { .. } if self.prompt.text().trim().is_empty() => 0,
             _ => 1,
@@ -1507,6 +1522,7 @@ impl AgentView {
             scrollbar_cfg: *scrollbar_cfg,
             timeline_width,
             prompt_height,
+            permission_card: permission_view_h > 0,
             tasks_height,
             catalog_height,
             todo_height,
@@ -2280,24 +2296,50 @@ impl AgentView {
         }
         self.last_btw_selection_model = ResolvedSelectionModel::default();
         self.last_btw_area = Rect::default();
+        let mut btw_area = layout.btw;
+        if self.btw_history_truncated && btw_area.height > 0 {
+            btw_area.height -= 1;
+            buf.set_stringn(
+                btw_area.x,
+                btw_area.bottom(),
+                "Saved /btw answers omitted",
+                usize::from(btw_area.width),
+                ratatui::style::Style::default().fg(theme.gray_dim),
+            );
+        }
+        let btw = if let Some(tab) = self.btw_tabs.get_mut(self.active_btw_tab) {
+            if btw_area.width >= 12 && btw_area.height >= 3 {
+                tab.unread = false;
+            }
+            Some(&tab.state)
+        } else {
+            self.btw_state.as_ref()
+        };
         if btw_height > 0
-            && let Some(ref btw) = self.btw_state
+            && let Some(btw) = btw
         {
             let tick = self.scrollback.animation_tick();
             let mut btw_links = crate::render::osc8::LinkOverlay::new();
             crate::views::btw_overlay::render_btw_panel(
                 buf,
                 btw,
-                layout.btw,
+                btw_area,
                 tick,
-                self.btw_focused && self.active_pane == AgentPane::Prompt,
+                self.active_pane == AgentPane::Btw,
                 Some(&mut self.hit_btw_close),
                 &mut self.last_btw_selection_model,
                 Some(&mut btw_links),
                 &self.media_link_paths,
                 self.scrollback.cwd(),
             );
-            self.last_btw_area = layout.btw;
+            crate::views::btw_overlay::render_btw_tabs(
+                buf,
+                btw_area,
+                &self.btw_tabs,
+                self.active_btw_tab,
+                self.active_pane == AgentPane::Btw,
+            );
+            self.last_btw_area = btw_area;
             if !btw_links.is_empty() {
                 self.last_link_overlay.extend_from(&btw_links);
                 self.visible_link_map.append_from_overlay(&btw_links);
@@ -2616,7 +2658,11 @@ impl AgentView {
             buf.set_string(
                 content_x + 2,
                 rec_area.y,
-                "Recording",
+                if voice_talking {
+                    "Voice mode · Recording"
+                } else {
+                    "Recording"
+                },
                 Style::default().fg(theme.accent_error).bg(bg),
             );
             let stop_str = "[stop]";
@@ -2639,6 +2685,20 @@ impl AgentView {
             self.hit_voice_stop_button.rect = Some(Rect::new(stop_x, rec_area.y, stop_w, 1));
         } else {
             self.hit_voice_stop_button.clear();
+            if voice_talking {
+                buf.set_stringn(
+                    layout.voice_recording.x + layout_cfg.block_pad_left,
+                    layout.voice_recording.y,
+                    "Voice mode · Ctrl+Space/F8",
+                    usize::from(
+                        layout
+                            .voice_recording
+                            .width
+                            .saturating_sub(layout_cfg.block_pad_left),
+                    ),
+                    Style::default().fg(theme.gray).bg(theme.bg_base),
+                );
+            }
         }
         self.follow_up_chips = match self.follow_ups.as_ref() {
             Some(fu) => agent::render_follow_ups(
@@ -2757,7 +2817,7 @@ impl AgentView {
         let mut prompt_post_flush: Option<crate::terminal::overlay::PostFlush> = None;
         if permission_view_h > 0 {
             let perm_area = layout.prompt;
-            if let Some(perm) = self.permission_queue.front() {
+            if let Some(perm) = self.permission_queue.front_mut() {
                 let followup_text = self.prompt.text();
                 let render_result = crate::views::permission_view::render_permission_view(
                     buf,
@@ -2798,6 +2858,7 @@ impl AgentView {
                         width: iarea.text_w,
                         height: prompt_h,
                     };
+                    let prompt_draw_area = prompt_draw_area.intersection(perm_area);
                     let prompt_result_inner = self.prompt.draw(
                         buf,
                         prompt_draw_area,
@@ -3011,7 +3072,9 @@ impl AgentView {
                     y: row_y,
                     width: text_w,
                     height: inline_prompt_h,
-                };
+                }
+                // On a short terminal the answer box is taller than the card: never draw below the card
+                .intersection(layout.prompt);
                 let prompt_result_inner = self.prompt.draw(
                     buf,
                     prompt_draw_area,
@@ -3167,7 +3230,7 @@ impl AgentView {
                 }
             }
             if let Some(ref qv) = self.question_view {
-                let inner_scrollbar_x = layout.prompt.x + layout.prompt.width - 1;
+                let inner_scrollbar_x = (layout.prompt.x + layout.prompt.width).saturating_sub(1);
                 let scroll_region = self
                     .question_scroll_region
                     .unwrap_or((question_area.y, question_area.y + question_area.height));
@@ -3278,19 +3341,21 @@ impl AgentView {
             let item_count = self.prompt.file_search.result_count();
             let item_rows = (item_count as u16).min(MAX_DROPDOWN_ROWS);
             if item_rows > 0 {
-                self.prompt.file_search.ensure_visible(item_rows as usize);
                 let bottom_border_y = if let Some(ipa) = self.inline_prompt_area {
                     ipa.y.saturating_sub(1)
                 } else {
                     layout.prompt.y.saturating_sub(1)
                 };
+                // On a short terminal the list gets the rows above the prompt, less its two borders
+                let item_rows = item_rows.min(bottom_border_y.saturating_sub(area.y + 1));
+                self.prompt.file_search.ensure_visible(item_rows as usize);
                 let panel_height = item_rows + 2;
                 let top_border_y = bottom_border_y.saturating_sub(panel_height - 1);
                 let panel_x = area.x + layout_cfg.eff_hpad_left(compact);
                 let panel_width = area.width.saturating_sub(
                     layout_cfg.eff_hpad_left(compact) + layout_cfg.eff_hpad_right(compact),
                 );
-                if top_border_y < bottom_border_y && panel_width > 4 {
+                if item_rows > 0 && panel_width > 4 {
                     let panel_area = Rect {
                         x: panel_x,
                         y: top_border_y,
@@ -3426,15 +3491,18 @@ impl AgentView {
             use ratatui::style::Modifier;
             let max_rows: u16 = 8;
             let result_count = self.prompt.history_search.result_count();
-            let item_rows = (result_count as u16).min(max_rows).max(1);
-            let panel_height = item_rows + 2;
             let bottom_border_y = layout.prompt.y.saturating_sub(1);
+            let item_rows = (result_count as u16)
+                .min(max_rows)
+                .max(1)
+                .min(bottom_border_y.saturating_sub(area.y + 1));
+            let panel_height = item_rows + 2;
             let top_border_y = bottom_border_y.saturating_sub(panel_height - 1);
             let panel_x = area.x + layout_cfg.eff_hpad_left(compact);
             let panel_width = area.width.saturating_sub(
                 layout_cfg.eff_hpad_left(compact) + layout_cfg.eff_hpad_right(compact),
             );
-            if panel_height >= 3 && top_border_y < bottom_border_y && panel_width > 4 {
+            if item_rows > 0 && panel_width > 4 {
                 let panel_area = Rect {
                     x: panel_x,
                     y: top_border_y,
@@ -3586,13 +3654,15 @@ impl AgentView {
                         let mut indices = &result.indices[..];
                         let mut col = items_x + prefix_w;
                         let max_col = items_x + prefix_w + text_width.saturating_sub(prefix_w);
-                        let preview: String = result
-                            .text
-                            .chars()
-                            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-                            .collect();
-                        for (ci, ch) in preview.chars().enumerate() {
-                            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
+                        let preview =
+                            fuigo_tty_utils::scrub_unsafe_display(&result.text, Some(' '));
+                        for (ci, ch) in unicode_segmentation::UnicodeSegmentation::graphemes(
+                            preview.as_ref(),
+                            true,
+                        )
+                        .enumerate()
+                        {
+                            let cw = unicode_width::UnicodeWidthStr::width(ch) as u16;
                             if col + cw > max_col {
                                 if col > items_x + prefix_w
                                     && let Some(cell) = buf.cell_mut((col.saturating_sub(1), row_y))
@@ -3607,7 +3677,7 @@ impl AgentView {
                             }
                             let st = if is_match { match_style } else { normal_style };
                             if let Some(cell) = buf.cell_mut((col, row_y)) {
-                                cell.set_symbol(&ch.to_string());
+                                cell.set_symbol(ch);
                                 cell.set_style(st);
                             }
                             col += cw;
@@ -3628,7 +3698,7 @@ impl AgentView {
                     }
                     if needs_scrollbar {
                         let sb_area = Rect {
-                            x: items_x + items_width - 1,
+                            x: (items_x + items_width).saturating_sub(1),
                             y: top_border_y + 1,
                             width: 1,
                             height: item_rows,
@@ -3658,6 +3728,7 @@ impl AgentView {
             ShortcutsBarContent::Surface(hints) => {
                 ShortcutsBar::new(&hints)
                     .with_pending(pending_hint)
+                    .with_right_text(remote_badge.then_some("rc"))
                     .render(layout.shortcuts, buf);
             }
             ShortcutsBarContent::Pane(hints) => {
@@ -3674,6 +3745,7 @@ impl AgentView {
                 ShortcutsBar::new(&hints)
                     .compact(5, help_hint)
                     .with_pending(pending_hint)
+                    .with_right_text(remote_badge.then_some("rc"))
                     .render(layout.shortcuts, buf);
             }
         }
@@ -3777,6 +3849,12 @@ impl AgentView {
                     .plan_approval_view
                     .as_ref()
                     .is_some_and(|pav| !pav.comments.is_empty());
+            // W-TUI-115: last, so a narrow bar drops it first; the footer has the button.
+            let clear_context = self
+                .plan_approval_view
+                .as_ref()
+                .is_some_and(|pav| pav.has_plan)
+                .then(|| HintItem::new(key!('t'), "approve, clear context"));
             let viewer_hints = if in_plan_approval && on_comment {
                 let mut h = vec![
                     HintItem::new(key!(Enter), "edit"),
@@ -3790,6 +3868,7 @@ impl AgentView {
                 h.push(HintItem::new(key!('y'), "copy plan"));
                 h.push(HintItem::new(key!('q'), "quit plan"));
                 h.push(HintItem::new(key!(Tab), "prompt"));
+                h.extend(clear_context);
                 h
             } else if in_plan_approval {
                 let mut h = vec![
@@ -3807,6 +3886,7 @@ impl AgentView {
                 }
                 h.push(HintItem::new(key!('v'), "select"));
                 h.push(HintItem::new(key!(Tab), "prompt"));
+                h.extend(clear_context);
                 h
             } else if is_plan_viewer {
                 let on_casual_comment = viewer
@@ -3840,6 +3920,15 @@ impl AgentView {
                 h.push(HintItem::new(key!('/'), "search"));
                 h.push(HintItem::new(key!(Esc), "close"));
                 h
+            } else if viewer.kind
+                == crate::views::file_search::line_viewer::LineViewerKind::WorkflowPreview
+            {
+                vec![
+                    HintItem::new(key!('/'), "search"),
+                    HintItem::new(key!(':'), "goto"),
+                    HintItem::new(key!('y'), "copy"),
+                    HintItem::new(key!(Esc), "close"),
+                ]
             } else {
                 let mut h = vec![HintItem::new(key!(Enter), "confirm")];
                 if self.vim_mode {
@@ -4960,6 +5049,7 @@ mod voice_recording_overlay_tests {
             super::AppRenderParams {
                 voice_available: listening,
                 voice_listening: listening,
+                voice_talking: false,
                 ..Default::default()
             },
         );

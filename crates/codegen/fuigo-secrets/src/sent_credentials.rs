@@ -37,7 +37,7 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 /// Credentials shorter than this (in `char`s) are not recorded, so they are never scrubbed.
@@ -174,10 +174,16 @@ fn escaped_before(hay: &[u8], start: usize) -> Option<u8> {
 
 /// One spelling to look for: its text, its truncated-prefix floor in `char`s, and for an in-blob base64 form its edges.
 #[derive(Clone, Copy)]
-pub(crate) struct Spelling<'a> {
-    pub(crate) text: &'a str,
+pub(crate) struct Spelling<T> {
+    pub(crate) text: T,
     pub(crate) floor: usize,
     pub(crate) edges: Edges,
+}
+
+impl<T: AsRef<str>> AsRef<[u8]> for Spelling<T> {
+    fn as_ref(&self) -> &[u8] {
+        self.text.as_ref().as_bytes()
+    }
 }
 
 impl Entry {
@@ -191,14 +197,14 @@ impl Entry {
     }
 
     /// Every spelling this entry matches: the value, then its base64 forms.
-    pub(crate) fn spellings(&self) -> impl Iterator<Item = Spelling<'_>> {
+    pub(crate) fn spellings(&self) -> impl Iterator<Item = Spelling<&str>> {
         std::iter::once(Spelling {
-            text: &self.value,
+            text: &*self.value,
             floor: MIN_TRUNCATED_PREFIX_CHARS,
             edges: Edges::default(),
         })
         .chain(self.encoded.iter().map(|e| Spelling {
-            text: &e.text,
+            text: &*e.text,
             floor: e.prefix_floor,
             edges: e.edges,
         }))
@@ -208,6 +214,30 @@ impl Entry {
 /// Most recently recorded at the back.
 static SENT: RwLock<VecDeque<Entry>> = RwLock::new(VecDeque::new());
 
+/// The index over [`SENT`] as it is now, shared by every scrub; `None` until the first scrub after a change.
+/// Locked only while [`SENT`] is (that lock first), so no one can see an index older than the list.
+static INDEX: Mutex<Option<Arc<Index<String>>>> = Mutex::new(None);
+
+fn index_slot() -> MutexGuard<'static, Option<Arc<Index<String>>>> {
+    INDEX.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The index over everything recorded so far, built once per change of the set; `None` when nothing is recorded.
+fn shared_index() -> Option<Arc<Index<String>>> {
+    let sent = SENT.read().unwrap_or_else(PoisonError::into_inner);
+    if sent.is_empty() {
+        return None;
+    }
+    if let Some(index) = index_slot().as_ref() {
+        return Some(Arc::clone(index));
+    }
+    // Built outside INDEX (still under SENT's read lock, so the list cannot change): a panic in the build, or in a panic hook that
+    // logs through the scrubbing sinks, must not find INDEX held by this thread. A concurrent first scrub may build too; the first
+    // stored wins.
+    let built = Arc::new(Index::new(&sent));
+    Some(Arc::clone(index_slot().get_or_insert(built)))
+}
+
 /// Remember `value` as a credential this process sent upstream.
 /// No-op for values shorter than [`MIN_CREDENTIAL_CHARS`]. Recording a value again moves it to the back.
 ///
@@ -215,21 +245,33 @@ static SENT: RwLock<VecDeque<Entry>> = RwLock::new(VecDeque::new());
 /// that is how the same value appears in a JSON log record or a `{:?}` log field, and in a JSON string logged inside
 /// a JSON record (the sampler logs raw SSE JSON through a JSON log layer).
 pub fn record(value: &str) {
+    record_at(value, Instant::now());
+}
+
+fn record_at(value: &str, now: Instant) {
     if value.chars().count() < MIN_CREDENTIAL_CHARS {
         return;
     }
-    let now = Instant::now();
     let mut sent = SENT
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    insert(&mut sent, value, now);
+    // Taken out before the list changes (a panic must not leave a stale index), put back when the same set was only
+    // reordered: every request records its credentials again, and the order changes no match.
+    let index = index_slot().take();
+    let mut changed = insert(&mut sent, value, now);
     let once = json_escaped(value);
     if once != value {
         let twice = json_escaped(&once);
-        insert(&mut sent, &once, now);
-        insert(&mut sent, &twice, now);
+        changed |= insert(&mut sent, &once, now);
+        changed |= insert(&mut sent, &twice, now);
     }
-    evict(&mut sent, now);
+    changed |= evict(&mut sent, now);
+    if changed {
+        drop(index);
+        crate::next_generation();
+    } else {
+        *index_slot() = index;
+    }
     drop(sent);
     // S2: a credential this process sent is never written to a session file or a log at rest either (design §4).
     crate::at_rest::record(value);
@@ -244,18 +286,21 @@ fn json_escaped(value: &str) -> String {
         .to_owned()
 }
 
-fn insert(sent: &mut VecDeque<Entry>, value: &str, now: Instant) {
+/// Returns whether `value` is new to the list.
+fn insert(sent: &mut VecDeque<Entry>, value: &str, now: Instant) -> bool {
     // A value recorded again keeps the forms computed the first time.
-    let encoded = match sent.iter().position(|e| &*e.value == value) {
+    let known = match sent.iter().position(|e| &*e.value == value) {
         Some(pos) => sent.remove(pos).map(|e| e.encoded),
         None => None,
-    }
-    .unwrap_or_else(|| encodings(value).into_boxed_slice());
+    };
+    let new = known.is_none();
+    let encoded = known.unwrap_or_else(|| encodings(value).into_boxed_slice());
     sent.push_back(Entry {
         value: value.into(),
         encoded,
         recorded: now,
     });
+    new
 }
 
 /// The base64 forms of `value` that are matched as well as `value` itself (see the module docs), at most
@@ -454,7 +499,9 @@ fn hex_digit(b: u8) -> Option<u8> {
 }
 
 /// Forget the oldest spellings beyond [`CAPACITY`], but never one recorded within [`RETAIN`] of `now`.
-fn evict(sent: &mut VecDeque<Entry>, now: Instant) {
+/// Returns whether any was forgotten.
+fn evict(sent: &mut VecDeque<Entry>, now: Instant) -> bool {
+    let before = sent.len();
     while sent.len() > MAX_SPELLINGS
         || (sent.len() > CAPACITY
             && sent
@@ -463,6 +510,7 @@ fn evict(sent: &mut VecDeque<Entry>, now: Instant) {
     {
         sent.pop_front();
     }
+    sent.len() < before
 }
 
 /// Record the credential material in one HTTP header value: the whole value and each credential it is composed of.
@@ -799,11 +847,7 @@ pub fn scrub_json_strings(value: &mut serde_json::Value) -> bool {
 /// Byte-level [`scrub`]: `None` when `bytes` contains no recorded credential.
 /// Works on bytes that are not UTF-8 (a log record may carry lossy text).
 pub fn scrub_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
-    let sent = SENT.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if sent.is_empty() {
-        return None;
-    }
-    let index = Index::new(&sent);
+    let index = shared_index()?;
     // Matches in the text as it is come in ascending order of start: merge overlapping ones as they are found, so a
     // dense haystack yields one range per disjoint run and not one per occurrence. The rest are merged below.
     let mut covered: Vec<(usize, usize)> = Vec::new();
@@ -913,11 +957,9 @@ pub(crate) fn incomplete_escape_len(before: &[u8]) -> usize {
 /// boundary of `text`; the result is one too (it is either `cut` or the end of an occurrence).
 pub fn safe_cut(text: &str, cut: usize) -> usize {
     let mut cut = cut.min(text.len());
-    let sent = SENT.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if sent.is_empty() {
+    let Some(index) = shared_index() else {
         return cut;
-    }
-    let index = Index::new(&sent);
+    };
     // Moving the cut right can land it inside a later, overlapping occurrence: repeat until stable. Occurrences in the
     // text as it is come in ascending order, so one pass follows a chain of them; nothing is stored per occurrence.
     loop {
@@ -1002,7 +1044,7 @@ impl Prefixes {
     /// a page-cache write). A head is a needle's first `k` bytes (all of a shorter needle), `k` the largest up to 16
     /// that keeps 64 distinct heads or fewer, the most the packed SIMD searcher takes: a long head is rarely a false
     /// lead (a recorded JSON value's `{"type":"` begins every transcript line). Built for an index that is kept (the
-    /// at-rest set's, once per generation), not for the display scrub's index of one call.
+    /// at-rest set's, once per generation), not for the display scrub's, which changes with the credentials sent.
     fn with_starts(needles: &[&[u8]]) -> Self {
         let mut prefixes = Self::new(needles);
         let usable: Vec<&[u8]> = prefixes.sorted.iter().map(|&(_, i)| needles[i]).collect();
@@ -1050,9 +1092,9 @@ const MAX_HEAD_GROUPS: usize = 8;
 ///
 /// One pass over `hay` whatever the number of needles: a position is compared only with the needles that begin with
 /// the two bytes found there, found through the bitmap of the needles' first two bytes.
-fn find_all(
+fn find_all<N: AsRef<[u8]>>(
     hay: &[u8],
-    needles: &[&[u8]],
+    needles: &[N],
     prefixes: &Prefixes,
     mut found: impl FnMut(usize, usize) -> bool,
 ) -> bool {
@@ -1069,7 +1111,7 @@ fn find_all(
         prefixes.sorted[first..]
             .iter()
             .take_while(|&&(p, _)| p == prefix)
-            .all(|&(_, idx)| !hay[i..].starts_with(needles[idx]) || found(idx, i))
+            .all(|&(_, idx)| !hay[i..].starts_with(needles[idx].as_ref()) || found(idx, i))
     };
     match Some(&prefixes.starts).filter(|starts| !starts.is_empty() && !prefilter_off()) {
         // The same positions in the same order, minus those where no needle's head begins: the smallest next head
@@ -1132,27 +1174,23 @@ pub(crate) struct CutOffTails {
 }
 
 impl CutOffTails {
-    pub(crate) fn new(spellings: &[Spelling<'_>]) -> Self {
+    pub(crate) fn new<T: AsRef<str>>(spellings: &[Spelling<T>]) -> Self {
         Self::with_limit(spellings, MAX_TAIL_PAIRS)
     }
 
-    fn with_limit(spellings: &[Spelling<'_>], limit: usize) -> Self {
+    fn with_limit<T: AsRef<str>>(spellings: &[Spelling<T>], limit: usize) -> Self {
         let (mut sorted, mut always) = (Vec::new(), Vec::new());
         let mut seen = vec![0u64; 1 << 10];
         let mut overflow = None;
         let mut pairs: Vec<u16> = Vec::new();
         for (idx, spelling) in spellings.iter().enumerate() {
-            let text = spelling.text.as_bytes();
-            let Some(floor) = spelling
-                .text
-                .char_indices()
-                .nth(spelling.floor)
-                .map(|(i, _)| i)
-            else {
+            let chars = spelling.text.as_ref();
+            let text = chars.as_bytes();
+            let Some(floor) = chars.char_indices().nth(spelling.floor).map(|(i, _)| i) else {
                 continue; // shorter than its floor: no cut-off beginning
             };
             pairs.clear();
-            for (len, _) in spelling.text.char_indices().filter(|&(i, _)| i >= floor) {
+            for (len, _) in chars.char_indices().filter(|&(i, _)| i >= floor) {
                 if len < 2 {
                     always.push(idx as u32);
                     pairs.clear();
@@ -1223,10 +1261,10 @@ thread_local! {
     static CUT_OFF_UNFILTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Every recorded spelling, indexed once per scrub for one pass over the text and over each decoded view of it.
-pub(crate) struct Index<'a> {
-    spellings: Vec<Spelling<'a>>,
-    needles: Vec<&'a [u8]>,
+/// Every recorded spelling, indexed for one pass over the text and over each decoded view of it. The display scrub's
+/// index owns its texts (`T = String`): it is shared and dropped with the set it was built from ([`shared_index`]).
+pub(crate) struct Index<T> {
+    spellings: Vec<Spelling<T>>,
     prefixes: Prefixes,
     views: Vec<View>,
     /// The longest spelling, in bytes.
@@ -1235,7 +1273,25 @@ pub(crate) struct Index<'a> {
     tails: std::sync::OnceLock<CutOffTails>,
 }
 
-impl<'a> Index<'a> {
+impl Index<String> {
+    fn new(sent: &VecDeque<Entry>) -> Self {
+        #[cfg(test)]
+        {
+            INDEX_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let free = !matches!(INDEX.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+            INDEX_FREE_IN_BUILD.store(free, std::sync::atomic::Ordering::Relaxed);
+        }
+        let owned = |s: Spelling<&str>| Spelling {
+            text: s.text.to_owned(),
+            floor: s.floor,
+            edges: s.edges,
+        };
+        let spellings = sent.iter().flat_map(Entry::spellings).map(owned);
+        Self::build(spellings.collect(), false)
+    }
+}
+
+impl<T: AsRef<str>> Index<T> {
     /// Test-only: whether the heads are past one packed searcher (more than 64 heads: groups, or the DFA).
     #[cfg(test)]
     pub(crate) fn heads_dfa(&self) -> bool {
@@ -1246,32 +1302,27 @@ impl<'a> Index<'a> {
                 .is_some_and(|one| one.kind() == aho_corasick::AhoCorasickKind::DFA)
     }
 
-    fn new(sent: &'a VecDeque<Entry>) -> Self {
-        Self::build(sent.iter().flat_map(Entry::spellings).collect(), false)
-    }
-
     /// The index over `spellings` (S2: the at-rest set's spellings, indexed once per generation, with the heads
     /// automaton).
-    pub(crate) fn from_spellings(spellings: Vec<Spelling<'a>>) -> Self {
+    pub(crate) fn from_spellings(spellings: Vec<Spelling<T>>) -> Self {
         Self::build(spellings, true)
     }
 
-    fn build(spellings: Vec<Spelling<'a>>, starts: bool) -> Self {
-        let needles: Vec<&'a [u8]> = spellings.iter().map(|s| s.text.as_bytes()).collect();
+    fn build(spellings: Vec<Spelling<T>>, starts: bool) -> Self {
+        let needles: Vec<&[u8]> = spellings.iter().map(AsRef::as_ref).collect();
         let prefixes = if starts {
             Prefixes::with_starts(&needles)
         } else {
             Prefixes::new(&needles)
         };
         let mut views = vec![View::Percent { plus: false }];
-        if spellings.iter().any(|s| s.text.contains(' ')) {
+        if spellings.iter().any(|s| s.text.as_ref().contains(' ')) {
             views.push(View::Percent { plus: true });
         }
         views.extend([View::Json, View::JsonTwice]);
         let longest = needles.iter().map(|n| n.len()).max().unwrap_or(0);
         Self {
             spellings,
-            needles,
             prefixes,
             views,
             longest,
@@ -1282,11 +1333,11 @@ impl<'a> Index<'a> {
     /// `found(spelling index, start)` for every occurrence in `hay` whose neighbours fit the spelling's edges, in
     /// ascending order of start. `found` returns false to stop; returns false when stopped.
     fn find(&self, hay: &[u8], mut found: impl FnMut(usize, usize) -> bool) -> bool {
-        find_all(hay, &self.needles, &self.prefixes, |idx, start| {
-            let spelling = self.spellings[idx];
+        find_all(hay, &self.spellings, &self.prefixes, |idx, start| {
+            let spelling = &self.spellings[idx];
             !spelling
                 .edges
-                .accept(hay, start, start + spelling.text.len())
+                .accept(hay, start, start + spelling.text.as_ref().len())
                 || found(idx, start)
         })
     }
@@ -1327,7 +1378,7 @@ impl<'a> Index<'a> {
             for &idx in &candidates {
                 let spelling = &self.spellings[idx as usize];
                 let prefix = [mark, mark - trim].into_iter().find_map(|end| {
-                    truncated_prefix_len(&hay[..end], spelling.text, spelling.floor)
+                    truncated_prefix_len(&hay[..end], spelling.text.as_ref(), spelling.floor)
                         .map(|len| end - len)
                         .filter(|&start| spelling.edges.accept(hay, start, end))
                 });
@@ -1352,7 +1403,7 @@ impl<'a> Index<'a> {
         found: &mut dyn FnMut(usize, usize) -> bool,
     ) -> bool {
         if !self.find(bytes, |idx, start| {
-            found(start, start + self.needles[idx].len())
+            found(start, start + self.spellings[idx].text.as_ref().len())
         }) {
             return false;
         }
@@ -1445,7 +1496,7 @@ impl<'a> Index<'a> {
                 owner <= done || owner > limit || found(at(start), at(end))
             };
             if !self.find(&buf, |idx, start| {
-                let end = start + self.needles[idx].len();
+                let end = start + self.spellings[idx].text.as_ref().len();
                 report(start, end, end)
             }) {
                 return false;
@@ -1519,10 +1570,19 @@ pub(crate) static REGISTRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::n
 /// Test-only: forget every recorded credential. The registry is process-wide; tests that assert on it reset it.
 #[doc(hidden)]
 pub fn clear_for_tests() {
-    SENT.write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clear();
+    let mut sent = SENT.write().unwrap_or_else(PoisonError::into_inner);
+    *index_slot() = None;
+    sent.clear();
 }
+
+/// Test-only: how many times an index over the sent credentials was built. Read under [`REGISTRY_TEST_LOCK`].
+#[cfg(test)]
+static INDEX_BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Test-only: whether INDEX was free (not held) during the last index build. Read under [`REGISTRY_TEST_LOCK`].
+#[cfg(test)]
+static INDEX_FREE_IN_BUILD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 mod tests {
@@ -3045,6 +3105,70 @@ mod tests {
     impl Drop for PlainRunsOff {
         fn drop(&mut self) {
             PLAIN_RUNS_OFF.with(|c| c.set(false));
+        }
+    }
+
+    // ---- R-431: one index per change of the set, shared by every scrub. ----
+
+    #[test]
+    fn the_index_lock_is_free_while_the_index_is_built() {
+        let _g = fresh();
+        record_at(KEY, Instant::now());
+        assert_eq!(scrub(KEY), PLACEHOLDER);
+        assert!(
+            INDEX_FREE_IN_BUILD.load(std::sync::atomic::Ordering::Relaxed),
+            "the build must run outside INDEX"
+        );
+    }
+
+    #[test]
+    fn the_index_is_built_once_per_change_of_the_set() {
+        let _g = fresh();
+        let start = INDEX_BUILDS.load(std::sync::atomic::Ordering::Relaxed);
+        let builds = || INDEX_BUILDS.load(std::sync::atomic::Ordering::Relaxed) - start;
+        let t0 = Instant::now();
+        record_at(KEY, t0);
+        for _ in 0..50 {
+            assert_eq!(scrub(KEY), PLACEHOLDER);
+            assert_eq!(safe_cut(KEY, 3), KEY.len());
+        }
+        assert_eq!(builds(), 1, "many scrubs, one build");
+        // Every request records its credentials again: the same set, only reordered.
+        record_at(KEY, t0);
+        assert_eq!(scrub(KEY), PLACEHOLDER);
+        assert_eq!(builds(), 1, "the same credential again");
+
+        let old = Arc::downgrade(&shared_index().expect("recorded"));
+        for i in 0..CAPACITY {
+            record_at(&format!("r431-cred-{i:04}"), t0);
+        }
+        assert!(
+            old.upgrade().is_none(),
+            "an index out of use keeps no credential in memory"
+        );
+        assert_eq!(
+            scrub(&format!("{KEY} r431-cred-0000")),
+            "<redacted> <redacted>"
+        );
+        assert_eq!(builds(), 2, "one more after a change");
+        // A known credential recorded past the window: nothing new, but the oldest leaves, from the index too.
+        record_at("r431-cred-0000", t0 + RETAIN + Duration::from_secs(1));
+        assert_eq!(
+            scrub(&format!("{KEY} r431-cred-0000")),
+            format!("{KEY} <redacted>")
+        );
+        assert_eq!(builds(), 3, "one more after an expiry");
+    }
+
+    #[test]
+    fn a_credential_recorded_by_another_thread_is_replaced_in_the_next_scrub() {
+        let _g = fresh();
+        record(KEY);
+        for i in 0..20 {
+            assert_eq!(scrub(KEY), PLACEHOLDER, "an index is in place");
+            let value = format!("r431-thread-{i:04}");
+            std::thread::scope(|s| s.spawn(|| record(&value)).join().unwrap());
+            assert_eq!(scrub(&format!("echo {value}")), "echo <redacted>");
         }
     }
 }

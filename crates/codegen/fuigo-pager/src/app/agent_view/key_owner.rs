@@ -5,6 +5,7 @@ use crate::app::app_view::InputOutcome;
 use crate::views::permission_view::{PermissionFocus, PermissionViewState};
 use crate::views::question_view::{QuestionFocus, QuestionViewState};
 use crate::views::shortcuts_bar::HintItem;
+use std::time::Instant;
 
 /// A card that blocks the agent until the user answers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,13 +27,23 @@ impl BlockingCard {
             Self::McpElicitation => "elicitation",
         };
         HintItem {
-            keys: vec![crate::key!(Tab), crate::key!(' ')],
+            keys: vec![crate::key!(Tab)],
             label: label.into(),
-            custom_display: Some("Tab/Space"),
+            custom_display: None,
             description: None,
             pinned: true,
         }
     }
+}
+
+/// One card, told apart from the next of its kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CardId {
+    Permission(usize),
+    CancelTurn,
+    Question(String, Instant),
+    McpElicitation(String),
+    Plan(String),
 }
 
 /// Who the keyboard reaches, in the order [`AgentView::handle_input`] asks for it.
@@ -143,6 +154,75 @@ impl AgentView {
         }
     }
 
+    /// The card in front, parked or not, and which one it is. `None` while a viewer, a menu or a subagent's view covers the cards.
+    pub(crate) fn front_card(&self) -> Option<CardId> {
+        if self.active_modal.is_some()
+            || self.active_subagent.is_some()
+            || self.block_viewer.is_some()
+            || self.peer.dialog_open()
+            || self.image_viewer.is_some()
+            || self.video_viewer.is_some()
+            || self.gboom.is_some()
+            || self.stoke.is_some()
+            || self.agents_modal.is_some()
+            || self.extensions_modal.is_some()
+        {
+            return None;
+        }
+        match self.key_owner_when_parked(false) {
+            KeyOwner::Card(BlockingCard::Permission) => self
+                .permission_queue
+                .front()
+                .map(|p| CardId::Permission(p.id)),
+            KeyOwner::Card(BlockingCard::CancelTurn) => Some(CardId::CancelTurn),
+            KeyOwner::Card(BlockingCard::Question) => self
+                .question_view
+                .as_ref()
+                .map(|q| CardId::Question(q.tool_call_id.clone(), q.opened_at)),
+            KeyOwner::Card(BlockingCard::McpElicitation) => self
+                .elicitation_view
+                .as_ref()
+                .map(|e| CardId::McpElicitation(e.tool_call_id.clone())),
+            KeyOwner::PlanApproval => self
+                .plan_approval_view
+                .as_ref()
+                .map(|p| CardId::Plan(p.tool_call_id.clone())),
+            _ => None,
+        }
+    }
+
+    /// Invalidate the previous frame even when an overlay skips the permission renderer.
+    pub(crate) fn clear_painted_rows(&mut self) {
+        for perm in &mut self.permission_queue {
+            perm.painted_rows.clear();
+        }
+    }
+
+    /// Start the card's clock after drawing. Rendering a diff can take most of the typing window.
+    pub(crate) fn note_painted_card(&mut self) {
+        self.note_card_geometry();
+        let card = self.front_card();
+        if self.painted_card.as_ref().is_none_or(|(c, _)| *c != card) {
+            self.painted_card = Some((card, Instant::now()));
+        }
+    }
+
+    /// Call after every frame: when the rows of the front permission card are not the ones the last frame showed, the clicks
+    /// and keys read before now were aimed at the old ones.
+    pub(crate) fn note_card_geometry(&mut self) {
+        let now = self.permission_queue.front().map(|p| {
+            (
+                p.id,
+                p.painted_rows.iter().map(|(i, _, y)| (*i, *y)).collect(),
+            )
+        });
+        if self.card_geometry != now {
+            self.geometry_at = Some(Instant::now());
+            self.last_permission_click = None;
+            self.card_geometry = now;
+        }
+    }
+
     /// The card the keys actually reach: `None` while something above it in [`Self::key_owner`] holds them, or while the card is parked.
     pub(crate) fn focused_card(&self) -> Option<BlockingCard> {
         match self.key_owner() {
@@ -164,6 +244,12 @@ impl AgentView {
             KeyOwner::Card(card) => Some(card),
             _ => None,
         }
+    }
+
+    /// A plan approval that is still pending, with the keyboard parked in the scrollback: `Tab` goes back to it before the dock or the Tasks pane.
+    pub(crate) fn parked_plan_approval(&self) -> bool {
+        self.active_pane == AgentPane::Scrollback
+            && self.key_owner_when_parked(false) == KeyOwner::PlanApproval
     }
 
     pub(crate) fn focused_permission(&self) -> Option<&PermissionViewState> {

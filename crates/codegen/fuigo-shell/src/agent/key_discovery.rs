@@ -277,13 +277,21 @@ pub fn discover_with<F>(lookup: F) -> Vec<Discovered>
 where
     F: Fn(&str) -> Option<String>,
 {
+    discover_matching(lookup, |_, _| true)
+}
+
+/// First usable variable per provider that the caller can bind to its destination.
+pub fn discover_matching(
+    lookup: impl Fn(&str) -> Option<String>,
+    accepts: impl Fn(&Provider, &str) -> bool,
+) -> Vec<Discovered> {
     let mut found = Vec::new();
     for provider in PROVIDERS {
         for env_var in provider.env_vars {
             let Some(value) = lookup(env_var) else {
                 continue;
             };
-            if !looks_usable(provider, &value) {
+            if !looks_usable(provider, &value) || !accepts(provider, env_var) {
                 continue;
             }
             found.push(Discovered {
@@ -486,6 +494,44 @@ mod tests {
             "  sk\x2dproj-AAAAAAAAAAAAAAAAAAAA\n",
         )]));
         assert_eq!(found[0].key(), "sk\x2dproj-AAAAAAAAAAAAAAAAAAAA");
+    }
+
+    /// W-CLI trust: a project folder can neither add a provider nor a credential command. The agent and `/provider`
+    /// both read `load_effective_config`, which has no project tier; the user's own entry beside it is the control.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test fixtures: config.toml files in a test-owned home and project folder, not a session folder"
+    )]
+    #[test]
+    fn project_config_provider_auth_is_ignored() {
+        let Some(home) = fuigo_test_support::env::fresh_process_home(
+            "agent::key_discovery::tests::project_config_provider_auth_is_ignored",
+        ) else {
+            return;
+        };
+        let entry = |id: &str| {
+            format!(
+                "[model_providers.{id}]\nbase_url = \"https://{id}.example/v1\"\n\
+                 [model_providers.{id}.auth]\ncommand = \"print-token\"\n"
+            )
+        };
+        std::fs::write(home.as_path().join("config.toml"), entry("mine")).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join(".fuigo")).unwrap();
+        std::fs::write(project.path().join(".fuigo/config.toml"), entry("theirs")).unwrap();
+        std::env::set_current_dir(project.path()).unwrap();
+
+        let raw = crate::util::config::load_effective_config().unwrap();
+        let config = crate::agent::config::Config::new_from_toml_cfg(&raw).unwrap();
+        assert_eq!(config.model_providers.keys().collect::<Vec<_>>(), ["mine"]);
+        assert!(
+            config
+                .auth_providers
+                .keys()
+                .all(|name| !name.contains("theirs")),
+            "{:?}",
+            config.auth_providers.keys()
+        );
     }
 
     /// P86 (CB-1): every variable a known provider reads its key from is denied to child

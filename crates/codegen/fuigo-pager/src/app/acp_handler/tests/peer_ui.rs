@@ -295,6 +295,7 @@ async fn permission_card_gets_a_and_no_release_is_sent() {
     paint(&app);
     let (msg, _rx) = make_permission_message("sess-1");
     handle(msg, &mut app);
+    assert!(app.agents[&AgentId(0)].front_card().is_none());
     let out = press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
     assert!(!is_peer_action(&out), "{out:?}");
     assert!(!peer(&app).dialog_open(), "the dialog is closed before the key is processed");
@@ -489,7 +490,7 @@ fn other_overlay_list_matches_the_draw_overlays() {
         ("render_cancel_turn_panel(", "blocking_card()"),
         ("render_rewind_overlay(", "rewind_state"),
         ("render_jump_overlay(", "jump_state"),
-        ("render_btw_panel(", "btw_state"),
+        ("render_btw_panel(", "active_btw_state()"),
         ("draw_active_modal(", "active_modal"),
         ("self.line_viewer", "line_viewer"),
         ("self.image_viewer", "image_viewer"),

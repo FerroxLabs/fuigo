@@ -131,10 +131,22 @@ pub(crate) async fn refuse_mode_layer_write(
     };
     let layers = sandbox
         .mode_layers()
-        .map(|layer| write_target(&layer).unwrap_or(layer));
+        .into_iter()
+        .flat_map(|layer| {
+            let names = fuigo_tools::util::path_match::system_names(&layer);
+            let names: Vec<PathBuf> = names.iter().map(|name| canonical_path(name)).collect();
+            std::iter::once(write_target(&layer).unwrap_or(layer)).chain(names)
+        })
+        .collect::<Vec<_>>();
     let refused = written_paths(&input, session.cwd()).iter().any(|path| {
         write_target(path)
             .is_none_or(|target| layers.iter().any(|layer| is_same_path(layer, &target)))
+            || fuigo_tools::util::path_match::system_names(path)
+                .iter()
+                .any(|name| {
+                    let name = canonical_path(name);
+                    layers.iter().any(|layer| is_same_path(layer, &name))
+                })
     });
     if refused {
         return Err(ToolError::new(

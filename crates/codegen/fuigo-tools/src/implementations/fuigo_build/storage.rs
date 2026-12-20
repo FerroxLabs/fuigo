@@ -101,6 +101,8 @@ pub(crate) struct SessionFileWriter {
     ext: &'static str,
     counter: Arc<AtomicU32>,
     bytes_written: Arc<AtomicU64>,
+    /// Set once the directory was scanned into `counter` and `bytes_written`.
+    scanned: Arc<tokio::sync::OnceCell<()>>,
     max_total_bytes: u64,
 }
 
@@ -112,6 +114,7 @@ impl SessionFileWriter {
             ext,
             counter: Arc::new(AtomicU32::new(0)),
             bytes_written: Arc::new(AtomicU64::new(0)),
+            scanned: Arc::default(),
             max_total_bytes,
         }
     }
@@ -127,34 +130,75 @@ impl SessionFileWriter {
         bytes: &[u8],
         ext_override: Option<&str>,
     ) -> anyhow::Result<PathBuf> {
-        let dir = session_folder.join(self.dir_name);
+        self.resume_from_disk(session_folder).await;
+        let n = self.counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let ext = ext_override.unwrap_or(self.ext);
+        // The number was reserved past every existing file, so nothing is replaced.
+        let result = self
+            .write_within_budget(session_folder, &format!("{n}.{ext}"), bytes)
+            .await;
+        if result.is_err() {
+            self.counter.fetch_sub(1, Ordering::Relaxed);
+        }
+        result
+    }
 
+    /// Save `bytes` as `<dir_name>/<name>` (replacing a file of that name), within the same byte budget as
+    /// [`Self::save`]. `name` must be a plain file name.
+    #[tracing::instrument(skip_all, fields(dir = self.dir_name))]
+    pub(crate) async fn save_named(
+        &self,
+        session_folder: &SessionFiles,
+        name: &str,
+        bytes: &[u8],
+    ) -> anyhow::Result<PathBuf> {
+        self.resume_from_disk(session_folder).await;
+        self.write_within_budget(session_folder, name, bytes).await
+    }
+
+    /// Lazy-init: scan existing files for counter resume + byte accounting, once per writer (and its clones), so a
+    /// writer shared across named saves (which never move the counter) does not count the disk again. Concurrent first
+    /// saves wait for the one scan. A missing directory is an empty one; another scan error is retried next save.
+    async fn resume_from_disk(&self, session_folder: &SessionFiles) {
+        let dir = session_folder.join(self.dir_name);
+        let _ = self
+            .scanned
+            .get_or_try_init(|| async {
+                let (max_n, total_bytes) =
+                    match scan_dir_stats(&dir, session_folder.writer(), self.dir_name).await {
+                        Ok(stats) => stats,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, 0),
+                        Err(e) => return Err(e),
+                    };
+                self.counter.fetch_max(max_n, Ordering::Relaxed);
+                self.bytes_written.fetch_add(total_bytes, Ordering::Relaxed);
+                Ok(())
+            })
+            .await;
+    }
+
+    /// Bytes counted against the budget so far.
+    #[cfg(test)]
+    pub(crate) fn bytes_counted(&self) -> u64 {
+        self.bytes_written.load(Ordering::Relaxed)
+    }
+
+    /// Write `<dir_name>/<file_name>` through the session writer if it fits the byte budget.
+    async fn write_within_budget(
+        &self,
+        session_folder: &SessionFiles,
+        file_name: &str,
+        bytes: &[u8],
+    ) -> anyhow::Result<PathBuf> {
         // The session folder is never written by path: the folder and the subdirectory are created by the writer's
         // first write (owner-only).
         let Some(writer) = session_folder.writer() else {
             anyhow::bail!("no session writer: refusing to write the session folder by path");
         };
-
-        // Lazy-init: scan existing files for counter resume + byte accounting.
-        // compare_exchange ensures only the winner initialises; losers no-op.
-        if self.counter.load(Ordering::Relaxed) == 0
-            && let Ok((max_n, total_bytes)) =
-                scan_dir_stats(&dir, session_folder.writer(), self.dir_name).await
-            && self
-                .counter
-                .compare_exchange(0, max_n, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            self.bytes_written.fetch_add(total_bytes, Ordering::Relaxed);
-        }
-
-        let n = self.counter.fetch_add(1, Ordering::Relaxed) + 1;
-
         let size = bytes.len() as u64;
         let new_total = self.bytes_written.fetch_add(size, Ordering::Relaxed) + size;
         if new_total > self.max_total_bytes {
             self.bytes_written.fetch_sub(size, Ordering::Relaxed);
-            self.counter.fetch_sub(1, Ordering::Relaxed);
             anyhow::bail!(
                 "byte budget exceeded: {}/{} bytes in {}",
                 new_total,
@@ -162,26 +206,16 @@ impl SessionFileWriter {
                 self.dir_name
             );
         }
-
-        let ext = ext_override.unwrap_or(self.ext);
-        let path = dir.join(format!("{n}.{ext}"));
-
-        // The writer's atomic replace: owner-only temp, sync, rename, directory sync. The number was reserved past
-        // every existing file, so nothing is replaced.
+        let path = session_folder.join(self.dir_name).join(file_name);
+        // The writer's atomic replace: owner-only temp, sync, rename, directory sync.
         let result: anyhow::Result<()> = writer
-            .replace_atomic(
-                Path::new(self.dir_name).join(format!("{n}.{ext}")),
-                bytes.to_vec(),
-            )
+            .replace_atomic(Path::new(self.dir_name).join(file_name), bytes.to_vec())
             .await
             .with_context(|| format!("persist to {}", path.display()));
-
         if let Err(e) = result {
-            self.counter.fetch_sub(1, Ordering::Relaxed);
             self.bytes_written.fetch_sub(size, Ordering::Relaxed);
             return Err(e);
         }
-
         tracing::debug!(bytes = size, "file saved");
         Ok(path)
     }
@@ -378,6 +412,92 @@ mod tests {
             tmp.path().join(".tmp9").exists(),
             "a writer-less scan removed a file by path"
         );
+    }
+
+    /// R-449: a named save (MCP previews, `<call id>.mcp.png`) replaces its own name and counts against the same
+    /// byte budget as the numbered files, including what is already on disk.
+    #[tokio::test]
+    async fn a_named_save_shares_the_byte_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::now_v7().to_string();
+        let files = SessionFiles::new(
+            tmp.path().to_path_buf(),
+            Some(SessionWriter::try_claim(id, tmp.path()).unwrap()),
+        );
+        let mut writer = SessionFileWriter::new("images", "png");
+        writer.max_total_bytes = 10;
+        writer.save(&files, b"1234", None).await.unwrap();
+        let named = writer
+            .save_named(&files, "c1.mcp.png", b"12345")
+            .await
+            .unwrap();
+        assert_eq!(named, tmp.path().join("images/c1.mcp.png"));
+        assert_eq!(std::fs::read(&named).unwrap(), b"12345");
+        let err = writer
+            .save_named(&files, "c2.mcp.png", b"12")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("byte budget"), "{err}");
+        assert!(!tmp.path().join("images/c2.mcp.png").exists());
+        let fresh = {
+            let mut w = SessionFileWriter::new("images", "png");
+            w.max_total_bytes = 10;
+            w
+        };
+        assert!(
+            fresh.save_named(&files, "c3.mcp.png", b"12").await.is_err(),
+            "files already on disk count"
+        );
+    }
+
+    /// R-449 review (F1): one writer shared by every preview save of a session counts the disk once, and concurrent
+    /// saves through it never pass the budget.
+    #[tokio::test]
+    async fn a_shared_writer_counts_the_disk_once_and_holds_the_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::now_v7().to_string();
+        let files = SessionFiles::new(
+            tmp.path().to_path_buf(),
+            Some(SessionWriter::try_claim(id, tmp.path()).unwrap()),
+        );
+        SessionFileWriter::new("images", "png")
+            .save_named(&files, "c0.mcp.png", b"1234")
+            .await
+            .unwrap();
+        let mut writer = SessionFileWriter::new("images", "png");
+        writer.max_total_bytes = 10;
+        writer
+            .save_named(&files, "c1.mcp.png", b"123")
+            .await
+            .unwrap();
+        writer
+            .save_named(&files, "c2.mcp.png", b"123")
+            .await
+            .expect("4 on disk + 3 + 3 fits 10: the disk is counted once");
+        assert_eq!(writer.bytes_counted(), 10);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::now_v7().to_string();
+        let files = SessionFiles::new(
+            tmp.path().to_path_buf(),
+            Some(SessionWriter::try_claim(id, tmp.path()).unwrap()),
+        );
+        let mut writer = SessionFileWriter::new("images", "png");
+        writer.max_total_bytes = 5;
+        let saves = (0..5).map(|i| {
+            let (writer, files) = (writer.clone(), files.clone());
+            tokio::spawn(async move {
+                writer
+                    .save_named(&files, &format!("p{i}.mcp.png"), b"12")
+                    .await
+                    .is_ok()
+            })
+        });
+        let mut saved = 0;
+        for save in saves.collect::<Vec<_>>() {
+            saved += usize::from(save.await.unwrap());
+        }
+        assert_eq!(saved, 2, "five concurrent 2-byte saves against 5 bytes");
     }
 
     #[tokio::test]

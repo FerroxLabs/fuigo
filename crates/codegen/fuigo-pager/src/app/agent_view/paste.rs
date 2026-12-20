@@ -255,9 +255,15 @@ impl AgentView {
     /// Call only when actually reissuing: the interject variant consumes the draft.
     pub(crate) fn resume_deferred_send(&mut self, kind: AgentDeferredSend) -> Option<Action> {
         match kind {
-            AgentDeferredSend::SendPrompt => {
-                let text = self.prompt.text().to_string();
-                (!text.trim().is_empty()).then_some(Action::SendPrompt(text))
+            AgentDeferredSend::SendPrompt(prompt) => {
+                let text = self.prompt.text().to_owned();
+                let prompt = if self.prompt.dictated() && !self.prompt.dictated_after_typed_slash()
+                {
+                    self.prompt.submission(text)
+                } else {
+                    prompt.edited(text)
+                };
+                (!prompt.text.trim().is_empty()).then_some(Action::ResumePromptAfterPaste(prompt))
             }
             AgentDeferredSend::Interject => {
                 let text = self.prompt.text().trim().to_string();
@@ -266,6 +272,7 @@ impl AgentView {
                 }
                 let image_notice = self.unbound_image_placeholder_notice();
                 let (text, images, chip_elements) = self.prompt.drain_send_now_payload();
+                let text = self.prompt.submission(text);
                 self.prompt.set_text("");
                 self.note_draft_consumed();
                 Some(Action::SendPromptNow {
@@ -465,19 +472,17 @@ impl AgentView {
         };
         Some((InputOutcome::Changed, completion))
     }
-    /// Persist a `PastedImage` to the session directory and insert it as an `[Image #N]` chip in the prompt.
+    /// Insert a `PastedImage` as an `[Image #N]` chip in the prompt and queue its write into the session directory.
+    /// The write ends in an fsync, which can take seconds on a busy disk, so it must not run on the event loop.
     ///
     /// **Does NOT call `refresh_slash`.**
     /// Callers do that once per logical paste event: the drag-and-drop classifier at its loop boundary, single-image callers right after the return.
     /// Refreshing at the caller keeps a drop of N images plus one path to a single refresh instead of N+1.
     ///
-    /// Returns `true` when the buffer was actually mutated (chip inserted), `false` when persistence or the cap rejected the insert.
+    /// Returns `true` when the buffer was actually mutated (chip inserted), `false` when the size limit or the cap rejected the insert.
     /// Callers that wrap an undo group around a batch of inserts use this to defer opening the group until at least one mutation lands.
     /// That avoids an empty undo step on Ctrl-Z.
-    fn handle_image_paste_from_data(
-        &mut self,
-        mut pasted: crate::prompt_images::PastedImage,
-    ) -> bool {
+    fn handle_image_paste_from_data(&mut self, pasted: crate::prompt_images::PastedImage) -> bool {
         if self.reject_shared_queue_image_edit(&pasted) {
             return false;
         }
@@ -488,18 +493,25 @@ impl AgentView {
             return false;
         }
         let preparation = pasted.preview_preparation();
-        if let Some(images_dir) = crate::prompt_images::session_images_dir(
+        let persist = crate::prompt_images::session_images_dir(
             self.session.session_id.as_ref(),
             &self.session.cwd,
-        ) && let Err(e) = crate::prompt_images::persist_to_session(&mut pasted, &images_dir)
-        {
-            tracing::warn!("failed to persist pasted image: {e}");
-            self.show_toast("Couldn't save pasted image");
-            return false;
-        }
+        )
+        .map(
+            |images_dir| crate::app::actions::Effect::PersistPromptImage {
+                agent_id: self.session.id,
+                image: pasted.clone(),
+                images_dir,
+            },
+        );
         if let Err(msg) = self.prompt.insert_image(pasted) {
             self.show_toast_ticks(&msg, 150);
             return false;
+        }
+        if let Some(persist) = persist {
+            // A send waits for the write, so the message still names the session's copy
+            self.paste_probe_in_flight += 1;
+            self.pending_effects.push(persist);
         }
         if let Some(preparation) = preparation {
             self.pending_effects
@@ -1304,6 +1316,7 @@ pub(super) mod paste_key_tests {
             "tc-1".into(),
             vec![question],
             crate::views::prompt_widget::StashedPrompt {
+                dictated: Default::default(),
                 text: String::new(),
                 cursor: 0,
                 images: Vec::new(),
@@ -1750,16 +1763,15 @@ pub(super) mod paste_key_tests {
         assert!(row.contains("[Copy as TSV]"), "row = {row:?}");
         let hits = &agent.inline_media_hits.mermaid_buttons;
         assert_eq!(hits.len(), 2);
-        assert!(
-            hits.iter()
-                .all(|(_, kind, _)| *kind == AffordanceKind::CopyText)
-        );
+        // The TSV button is the table's block copy: it also sets the HTML table (W-TUI-97)
+        assert_eq!(hits[0].1, AffordanceKind::CopyText);
+        assert_eq!(hits[1].1, AffordanceKind::CopyHtml);
         assert_eq!(hits[0].0.x, cols[0]);
         assert_eq!(hits[1].0.x, cols[1]);
         let texts = &agent.inline_media_hits.mermaid_sources;
         assert_eq!(texts[hits[0].2], "| a |\n| --- |\n| 1 |");
         assert_eq!(texts[hits[1].2], "a\n1");
-        let out = agent.handle_inline_media_click(cols[1], 0);
+        let out = agent.handle_inline_media_click(cols[0], 0);
         assert!(matches!(out, Some(InputOutcome::Changed)));
         assert!(agent.toast.is_some(), "the click reports the copy");
         assert!(

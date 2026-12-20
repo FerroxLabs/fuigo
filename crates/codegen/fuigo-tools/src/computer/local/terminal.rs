@@ -28,6 +28,9 @@ use super::SearchShadowConfig;
 #[cfg(unix)]
 use super::shell_state;
 
+use super::hook_env::HookExports;
+use crate::computer::types::HookExportIssues;
+
 struct SpawnResult {
     child: tokio::process::Child,
     process_group: crate::util::ProcessGroup,
@@ -40,6 +43,7 @@ struct SpawnResult {
 #[cfg_attr(not(unix), allow(dead_code))]
 struct ShellDump {
     tagged: String,
+    exports_version: u64,
     producer: crate::sandbox_launch::SpawnConfinement,
 }
 
@@ -249,6 +253,12 @@ enum TerminalCommand {
         reply: oneshot::Sender<Vec<TaskSnapshot>>,
     },
 
+    HookExports {
+        cwd: PathBuf,
+        body: String,
+        reply: oneshot::Sender<HookExportIssues>,
+    },
+
     GetShellCwd {
         reply: oneshot::Sender<Option<PathBuf>>,
     },
@@ -259,6 +269,8 @@ enum TerminalCommand {
 
     KillForegroundCommandsByOwner {
         owner_session_id: String,
+        /// Answered once the commands are killed and reaped; only a Code Mode batch waits for it.
+        settled: Option<oneshot::Sender<()>>,
     },
 
     KillTasksByOwner {
@@ -358,7 +370,9 @@ struct ProcessState {
     explicitly_killed: bool,
     kill_result_delivered: bool,
 
-    /// fd-4 state dump reader (persistent shell only); collected on exit to
+    cwd_after: Option<PathBuf>,
+
+    /// fd-4 state dump reader (persistent shell only), collected on exit to
     /// update the canonical `ShellState`.
     state_dump_handle: Option<tokio::task::JoinHandle<std::io::Result<ShellDump>>>,
 
@@ -384,6 +398,7 @@ impl Drop for ProcessState {
 impl ProcessState {
     fn to_result(&self) -> TerminalRunResult {
         TerminalRunResult {
+            cwd_after: self.cwd_after.clone(),
             combined_output: self.ring_output(),
             exit_code: self.lifecycle.exit_status().and_then(|s| s.exit_code),
             truncated: self.truncated,
@@ -606,6 +621,10 @@ struct LocalTerminalActor {
     /// construction like the env policy, so a shared backend cannot be re-pointed by a session.
     sandbox_launch: Option<Arc<dyn crate::sandbox_launch::SandboxLaunch>>,
 
+    hook_exports: HookExports,
+    #[cfg(unix)]
+    hook_exports_version: u64,
+
     /// Lazily initialized on first command when `persistent_shell` is true.
     #[cfg(unix)]
     shell_state: Option<shell_state::ShellState>,
@@ -668,6 +687,9 @@ impl LocalTerminalActor {
             persistent_shell,
             login_shell_capture,
             search_shadows,
+            hook_exports: HookExports::default(),
+            #[cfg(unix)]
+            hook_exports_version: 0,
             #[cfg(unix)]
             shell_state: None,
             #[cfg(unix)]
@@ -747,6 +769,7 @@ impl LocalTerminalActor {
                 hook: self.sandbox_hook(),
                 tool_call_id,
                 env_check,
+                hook_exports: &self.hook_exports,
             },
         )?;
         Ok(SpawnResult {
@@ -819,6 +842,8 @@ impl LocalTerminalActor {
             self.login_env.as_ref(),
             env,
         );
+        self.hook_exports
+            .apply(&mut plain, self.shell_env_policy.as_ref());
         judge_spawn_env(&plain, Vec::new, env_check)?;
         crate::sandbox_launch::prepare(
             self.sandbox_hook(),
@@ -939,15 +964,16 @@ impl LocalTerminalActor {
     fn install_persistent_dump(
         &mut self,
         tagged: &str,
+        exports_version: u64,
         producer: crate::sandbox_launch::SpawnConfinement,
-    ) {
+    ) -> Option<PathBuf> {
         let state_generation = self.shell_state_generation;
-        let Some(state) = self.shell_state.as_mut() else {
-            return;
-        };
+        let state = self.shell_state.as_mut()?;
+        let old_cwd = state.cwd.clone();
         match untag_dump_generation(tagged) {
             Some((generation, dump))
-                if generation == state_generation
+                if exports_version == self.hook_exports_version
+                    && generation == state_generation
                     && generation
                         == crate::util::shell_env_policy::credential_denylist_generation() =>
             {
@@ -957,6 +983,7 @@ impl LocalTerminalActor {
             Some((_, dump)) => state.update_cwd_from_dump(dump),
             None => tracing::debug!("untagged persistent-shell dump discarded"),
         }
+        (old_cwd != state.cwd).then(|| state.cwd.clone())
     }
 
     /// Spawn a command with persistent shell state: restore the prior snapshot
@@ -1096,10 +1123,12 @@ impl LocalTerminalActor {
         // The dump carries the denylist generation its command ran under, checked when it is
         // taken back as the shell's state (see `install_persistent_dump`).
         let spawn_generation = self.shell_state_generation;
+        let exports_version = self.hook_exports_version;
         let dump_handle = tokio::spawn(async move {
             let dump = shell_state::read_dump_from_pipe(prep.state_out_read).await?;
             Ok(ShellDump {
                 tagged: tag_dump_generation(spawn_generation, &dump),
+                exports_version,
                 producer: confinement,
             })
         });
@@ -1251,6 +1280,24 @@ impl LocalTerminalActor {
                 }
                 let _ = reply.send(snapshots);
             }
+            TerminalCommand::HookExports { cwd, body, reply } => {
+                #[cfg(unix)]
+                if self.persistent_shell {
+                    self.ensure_persistent_shell_initialized(&cwd).await;
+                    let mut exports = HookExports::default();
+                    let issues = exports.parse(&body);
+                    if !exports.0.is_empty()
+                        && let Some(state) = self.shell_state.as_mut()
+                    {
+                        state.apply_exports(&exports);
+                        self.hook_exports_version += 1;
+                    }
+                    let _ = reply.send(issues);
+                    return;
+                }
+                let _ = cwd;
+                let _ = reply.send(self.hook_exports.parse(&body));
+            }
             TerminalCommand::GetShellCwd { reply } => {
                 #[cfg(unix)]
                 let cwd = if self.persistent_shell {
@@ -1300,9 +1347,15 @@ impl LocalTerminalActor {
                     self.background_all_foreground_commands(owner_session_id.as_deref());
                 let _ = reply.send(backgrounded);
             }
-            TerminalCommand::KillForegroundCommandsByOwner { owner_session_id } => {
+            TerminalCommand::KillForegroundCommandsByOwner {
+                owner_session_id,
+                settled,
+            } => {
                 self.kill_foreground_commands_by_owner(&owner_session_id)
                     .await;
+                if let Some(settled) = settled {
+                    let _ = settled.send(());
+                }
             }
             TerminalCommand::KillTasksByOwner {
                 owner_session_id,
@@ -1427,6 +1480,7 @@ impl LocalTerminalActor {
             explicitly_killed: false,
             kill_result_delivered: false,
             state_dump_handle,
+            cwd_after: None,
             owner_session_id: request.owner_session_id.clone(),
             description: request.description.filter(|d| !d.trim().is_empty()),
         };
@@ -1583,6 +1637,7 @@ impl LocalTerminalActor {
             kill_result_delivered: false,
             // Spawned with the state wrapping so bg commands inherit the session env,
             // but the dump reader is discarded: hours-long tasks must not leak env mutations.
+            cwd_after: None,
             state_dump_handle: if self.persistent_shell {
                 drop(state_dump_handle);
                 None
@@ -1808,7 +1863,16 @@ impl LocalTerminalActor {
                         }
                     };
                     match joined {
-                        Ok(Ok(dump)) => self.install_persistent_dump(&dump.tagged, dump.producer),
+                        Ok(Ok(dump)) => {
+                            let cwd_after = self.install_persistent_dump(
+                                &dump.tagged,
+                                dump.exports_version,
+                                dump.producer,
+                            );
+                            if let Some(process) = self.processes.get_mut(task_id) {
+                                process.cwd_after = cwd_after;
+                            }
+                        }
                         Ok(Err(e)) => {
                             tracing::debug!("failed to read shell state dump: {e}");
                         }
@@ -2393,9 +2457,7 @@ impl LocalTerminalActor {
         for id in &fg_ids {
             if let Some(process) = self.processes.get_mut(id) {
                 send_sigkill_to_group(process);
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_secs(5), process.child.wait())
-                        .await;
+                let _ = tokio::time::timeout(crate::batch::END_BOUND, process.child.wait()).await;
                 if let Some(handle) = process.state_dump_handle.take() {
                     handle.abort();
                 }
@@ -2536,6 +2598,7 @@ impl LocalTerminalActor {
 pub struct LocalTerminalBackend {
     cmd_tx: mpsc::Sender<TerminalCommand>,
     cancel_token: CancellationToken,
+    persistent_shell: bool,
 }
 
 /// Prefix a persistent-shell dump with the credential denylist generation its command ran under.
@@ -2776,6 +2839,7 @@ impl LocalTerminalBackend {
         Self {
             cmd_tx,
             cancel_token,
+            persistent_shell,
         }
     }
 
@@ -2902,6 +2966,23 @@ impl TerminalBackend for LocalTerminalBackend {
         reply_rx.await.unwrap_or_default()
     }
 
+    async fn apply_hook_exports(&self, cwd: &std::path::Path, body: String) -> HookExportIssues {
+        let (reply, rx) = oneshot::channel();
+        let _ = self
+            .cmd_tx
+            .send(TerminalCommand::HookExports {
+                cwd: cwd.to_owned(),
+                body,
+                reply,
+            })
+            .await;
+        rx.await.unwrap_or_default()
+    }
+
+    fn tracks_shell_cwd(&self) -> bool {
+        cfg!(unix) && self.persistent_shell
+    }
+
     async fn get_shell_cwd(&self) -> Option<PathBuf> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
@@ -2942,8 +3023,24 @@ impl TerminalBackend for LocalTerminalBackend {
             .cmd_tx
             .send(TerminalCommand::KillForegroundCommandsByOwner {
                 owner_session_id: owner_session_id.to_string(),
+                settled: None,
             })
             .await;
+    }
+
+    async fn settle_foreground_commands_by_owner(&self, owner_session_id: &str) {
+        let (settled, done) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(TerminalCommand::KillForegroundCommandsByOwner {
+                owner_session_id: owner_session_id.to_string(),
+                settled: Some(settled),
+            })
+            .await
+            .is_ok()
+        {
+            let _ = done.await;
+        }
     }
 
     async fn kill_all_background_tasks_by_owner(&self, owner_session_id: &str) {
@@ -3734,6 +3831,7 @@ struct SpawnSandbox<'a> {
     /// The command whose environment is judged, for a call approved without a grant
     /// ([`env_check_for`]).
     env_check: Option<EnvCheck<'a>>,
+    hook_exports: &'a HookExports,
 }
 
 /// u35 g9: the command the shell runner judges the environment for: the user's command (isolation
@@ -3811,6 +3909,7 @@ fn spawn_shell_command(
         }
         plain.arg("-c").arg(&wrapped_command).current_dir(cwd);
         apply_child_env(&mut plain, shell_env_policy, login_env, env);
+        sandbox.hook_exports.apply(&mut plain, shell_env_policy);
         judge_spawn_env(&plain, Vec::new, sandbox.env_check)?;
         crate::sandbox_launch::prepare(
             sandbox.hook,
@@ -3859,6 +3958,7 @@ fn spawn_shell_command(
         cmd.envs(inv.env);
         layer_request_env(&mut cmd, env, active_policy);
         cmd.envs(crate::util::pager_env());
+        sandbox.hook_exports.apply(&mut cmd, shell_env_policy);
         crate::util::apply_fuigo_agent_marker(&mut cmd);
         // u37: the child never sees an empty `PATH` segment, and the judge sees what the child gets.
         crate::sandbox_launch::normalize_child_path(&mut cmd);
@@ -4030,6 +4130,7 @@ mod tests {
             block_waited: false,
             explicitly_killed: false,
             kill_result_delivered: false,
+            cwd_after: None,
             state_dump_handle: None,
             owner_session_id: None,
             description: None,
@@ -6407,7 +6508,7 @@ mod tests {
         );
 
         // SIGKILL escalation: the shell that ignored SIGTERM is gone.
-        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+        let pid: nix::libc::pid_t = std::fs::read_to_string(&pid_file)
             .unwrap()
             .trim()
             .parse()
@@ -6415,8 +6516,9 @@ mod tests {
         let mut gone = false;
         for _ in 0..100 {
             // SAFETY: signal 0 only probes for existence.
-            let rc = unsafe { libc::kill(pid, 0) };
-            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            let rc = unsafe { nix::libc::kill(pid, 0) };
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(nix::libc::ESRCH)
+            {
                 gone = true;
                 break;
             }
@@ -6424,7 +6526,7 @@ mod tests {
         }
         if !gone {
             // SAFETY: reap the stray before failing.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            unsafe { nix::libc::kill(pid, nix::libc::SIGKILL) };
         }
         assert!(gone, "the SIGTERM-ignoring shell was never killed");
     }
@@ -7383,6 +7485,51 @@ mod tests {
         backend.kill_task(&handle_b.task_id).await;
     }
 
+    /// R-427: the owner kill after a batch end settles this owner's foreground command only; a command the user put
+    /// in the background and another session's foreground command keep running.
+    #[tokio::test]
+    async fn owner_kill_after_a_batch_spares_backgrounded_and_other_sessions_commands() {
+        let backend = Arc::new(LocalTerminalBackend::new());
+        let mut own = make_owned_request("sleep 60", "session-a");
+        own.tool_call_id = "fg-a".to_string();
+        own.timeout = Duration::from_secs(300);
+        let mut other = make_owned_request("sleep 60", "session-b");
+        other.tool_call_id = "fg-b".to_string();
+        other.timeout = Duration::from_secs(300);
+        let mut background = make_owned_request("sleep 60", "session-a");
+        background.tool_call_id = "bg-a".to_string();
+        background.timeout = Duration::from_secs(300);
+
+        let background = backend.run_background(background).await.unwrap();
+        let runner = backend.clone();
+        let own = tokio::spawn(async move { runner.run(own).await });
+        let runner = backend.clone();
+        let other = tokio::spawn(async move { runner.run(other).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        backend
+            .kill_foreground_commands_after_batch("session-a")
+            .await;
+
+        let own = tokio::time::timeout(Duration::from_secs(10), own)
+            .await
+            .expect("the owner's foreground command was not settled")
+            .unwrap()
+            .unwrap();
+        assert_eq!(own.signal.as_deref(), Some("cancelled"));
+        assert!(!other.is_finished(), "another session's command was killed");
+        assert!(
+            backend
+                .get_task(&background.task_id)
+                .await
+                .is_some_and(|task| !task.completed),
+            "a command the user put in the background was killed"
+        );
+        backend.kill_foreground_commands_by_owner("session-b").await;
+        backend.kill_task(&background.task_id).await;
+        let _ = other.await;
+    }
+
     /// Stopping one of several commands that run in parallel (one tool call's command) leaves the others running.
     #[tokio::test]
     async fn killing_one_parallel_command_leaves_the_others_running() {
@@ -7470,6 +7617,55 @@ mod tests {
             );
             backend.kill_task(&bg.task_id).await;
         }
+    }
+
+    /// Opus R2 NOTE 1: outside a Code Mode batch, a Ctrl+C or Send Now kill only queues the kill, as on main.
+    #[tokio::test]
+    async fn cancel_kills_do_not_wait_for_the_terminal() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let backend = LocalTerminalBackend {
+            cmd_tx,
+            cancel_token: CancellationToken::new(),
+            persistent_shell: false,
+        };
+        tokio::time::timeout(Duration::from_secs(5), backend.kill_foreground_commands())
+            .await
+            .expect("a cancel kill waited for the terminal");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.kill_foreground_commands_by_owner("sub-a"),
+        )
+        .await
+        .expect("a subagent's cancel kill waited for the terminal");
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(TerminalCommand::KillForegroundCommands)
+        ));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(TerminalCommand::KillForegroundCommandsByOwner { settled: None, .. })
+        ));
+
+        // The batch path waits until the terminal has killed and reaped the commands.
+        let settle = backend.settle_foreground_commands_by_owner("parent");
+        tokio::pin!(settle);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut settle)
+                .await
+                .is_err()
+        );
+        let Ok(TerminalCommand::KillForegroundCommandsByOwner {
+            owner_session_id,
+            settled: Some(settled),
+        }) = cmd_rx.try_recv()
+        else {
+            panic!("missing the batch's settled kill");
+        };
+        assert_eq!(owner_session_id, "parent");
+        settled.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), settle)
+            .await
+            .expect("the batch kill did not return once settled");
     }
 
     /// Row 48.5, path "subagent cancel/finish": the owner-scoped kills (foreground and background) stop only that

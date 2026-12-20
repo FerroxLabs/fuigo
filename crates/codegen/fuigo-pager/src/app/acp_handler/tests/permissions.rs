@@ -256,6 +256,61 @@
         );
     }
 
+    /// W-TUI-74: auto mode's reason is on the card once Ctrl+F expands it, scrubbed, and never in the title or options.
+    #[test]
+    fn auto_review_reason_shows_on_the_expanded_card() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        for (meta, line) in [
+            (
+                serde_json::json!({"trigger": "auto_classifier_deny", "reason": "touches \u{1b}[31m~/.ssh"}),
+                "Auto-review: touches",
+            ),
+            (
+                serde_json::json!({"trigger": "auto_classifier_timeout"}),
+                "Auto-review: auto classifier timeout",
+            ),
+        ] {
+            let mut agent = make_agent(Some("s1"));
+            let mut request = permission_req_with_raw_input(None);
+            request.meta = serde_json::json!({"autoReview": meta}).as_object().cloned();
+            let (response_tx, _rx) = tokio::sync::oneshot::channel();
+            enqueue_permission(
+                fuigo_acp_lib::AcpArgs {
+                    request,
+                    response_tx,
+                },
+                &mut agent,
+            );
+            let draw = |agent: &mut AgentView| {
+                let area = ratatui::layout::Rect::new(0, 0, 90, 30);
+                let mut buf = ratatui::buffer::Buffer::empty(area);
+                agent.draw(
+                    area,
+                    &mut buf,
+                    &crate::actions::ActionRegistry::defaults(),
+                    &mut crate::scrollback::render::ScratchBuffer::new(),
+                    None,
+                    false,
+                    crate::app::agent_view::BannerSlotParams::none(),
+                    &crate::app::bundle::BundleState::default(),
+                    false,
+                    false,
+                    &mut Vec::new(),
+                    crate::app::agent_view::AppRenderParams::default(),
+                );
+                buf.content.iter().map(|c| c.symbol()).collect::<String>()
+            };
+            assert!(!draw(&mut agent).contains("Auto-review"));
+            agent.handle_input(
+                &Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+                &crate::actions::ActionRegistry::defaults(),
+            );
+            let screen = draw(&mut agent);
+            assert!(screen.contains(line), "{screen}");
+            assert!(!screen.contains('\u{1b}'));
+        }
+    }
+
     /// A hook that asks about a web search or a file deletion is named on the approval card, like it is for the other shapes.
     #[test]
     fn hook_ask_names_the_hook_on_web_search_and_file_delete_cards() {
@@ -477,6 +532,7 @@
             owner: None,
             last_editor: None,
             kind: "prompt".into(),
+            send_as_text: false,
             text: "server follow-up".into(),
             position: 0,
             combined_texts: None,

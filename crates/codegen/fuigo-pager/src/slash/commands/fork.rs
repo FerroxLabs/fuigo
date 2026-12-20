@@ -1,6 +1,6 @@
 //! `/fork`: branch the current session into a peer top-level agent.
 //!
-//! The command parses optional flags (`--worktree`, `--no-worktree`) and an optional free-form directive.
+//! The command parses optional flags (`--worktree`, `--no-worktree`, `--at N`) and an optional free-form directive.
 //! It returns [`Action::Fork`](crate::app::actions::Action::Fork) carrying a [`ForkArgs`] payload.
 //! The placeholder construction, modal routing, and effect emission live in `dispatch::dispatch_fork`.
 //! The fork itself is dispatched in `dispatch_fork_resolved`, after the worktree question is resolved and the placeholder spawn succeeds.
@@ -19,6 +19,8 @@ pub struct ForkArgs {
     /// Optional first prompt for the new session. Whitespace-trimmed.
     /// `None` when the user typed `/fork` (with or without flags) and no directive text; the new agent then opens with no first prompt.
     pub directive: Option<String>,
+    /// `--at N`: keep turns 1..=N (1-based, the count `shell_prompt_index_at` derives, plus one). `None` forks the whole session.
+    pub at_turn: Option<usize>,
 }
 
 /// Parse the raw argument string after `/fork`.
@@ -29,11 +31,10 @@ pub struct ForkArgs {
 ///
 /// Errors:
 /// - `--worktree` and `--no-worktree` cannot both appear.
-/// - `--at <turn>` returns a friendly "not supported in this version" message.
-///   The shell already supports the parameter as `fuigo_shell::session::fork::ForkSessionRequest::target_prompt_index`.
-///   A turn-picker UI is planned; rejecting the flag now tells the user the feature is deferred.
+/// - `--at` needs a turn number of 1 or more, and may appear once. The upper bound is checked by the dispatcher.
 pub fn parse_fork_args(args: &str) -> Result<ForkArgs, String> {
     let mut worktree_override: Option<bool> = None;
+    let mut at_turn: Option<usize> = None;
     let mut rest = args.trim_start();
 
     while !rest.is_empty() {
@@ -63,7 +64,21 @@ pub fn parse_fork_args(args: &str) -> Result<ForkArgs, String> {
                 rest = after.trim_start();
             }
             "--at" => {
-                return Err("--at is not supported in this version".into());
+                let bad = || "--at must be a turn number of 1 or more".to_string();
+                let (n, after) = match after.trim_start().split_once(char::is_whitespace) {
+                    Some(parts) => parts,
+                    None => (after.trim_start(), ""),
+                };
+                if at_turn.is_some() {
+                    return Err("--at specified twice".into());
+                }
+                at_turn = Some(
+                    n.parse::<usize>()
+                        .ok()
+                        .filter(|&n| n >= 1)
+                        .ok_or_else(bad)?,
+                );
+                rest = after.trim_start();
             }
             _ => break,
         }
@@ -77,6 +92,7 @@ pub fn parse_fork_args(args: &str) -> Result<ForkArgs, String> {
     Ok(ForkArgs {
         worktree_override,
         directive,
+        at_turn,
     })
 }
 
@@ -86,7 +102,7 @@ impl SlashCommand for ForkCommand {
     slash_meta! {
         name: "fork",
         description: "Branch the current session into a peer agent",
-        usage: "/fork [--worktree|--no-worktree] [directive]",
+        usage: "/fork [--worktree|--no-worktree] [--at N] [directive]",
         takes_args: true,
         args_required: false,
         session_scoped: true,
@@ -187,12 +203,32 @@ mod tests {
     }
 
     #[test]
-    fn parse_at_flag_returns_friendly_v1_error() {
-        let err = parse_fork_args("--at 3 directive").expect_err("--at must error in v1");
-        assert!(
-            err.contains("--at is not supported"),
-            "error should mention --at deferral: {err}"
-        );
+    fn parse_at_turn_with_directive() {
+        let parsed = parse_fork_args("--at 3 explore").expect("--at parse");
+        assert_eq!(parsed.at_turn, Some(3));
+        assert_eq!(parsed.directive.as_deref(), Some("explore"));
+    }
+
+    #[test]
+    fn parse_at_turn_combines_with_worktree_flags_in_any_order() {
+        let a = parse_fork_args("--worktree --at 2").expect("worktree then at");
+        assert_eq!((a.worktree_override, a.at_turn), (Some(true), Some(2)));
+        let b = parse_fork_args("--at 2 --worktree").expect("at then worktree");
+        assert_eq!((b.worktree_override, b.at_turn), (Some(true), Some(2)));
+    }
+
+    #[test]
+    fn parse_at_twice_is_an_error() {
+        let err = parse_fork_args("--at 2 --at 3").expect_err("duplicate --at must error");
+        assert!(err.contains("twice"), "{err}");
+    }
+
+    #[test]
+    fn parse_at_turn_rejects_bare_zero_text_and_negative() {
+        for bad in ["--at", "--at 0", "--at x", "--at -1"] {
+            let err = parse_fork_args(bad).expect_err(bad);
+            assert!(err.contains("--at must be a turn number"), "{bad}: {err}");
+        }
     }
 
     #[test]
@@ -280,15 +316,13 @@ mod tests {
     }
 
     #[test]
-    fn run_at_flag_returns_error_result() {
+    fn run_at_flag_returns_action_carrying_turn() {
         let models = ModelState::default();
         let mut ctx = make_ctx(&models);
         let cmd = ForkCommand;
         match cmd.run(&mut ctx, "--at 5") {
-            CommandResult::Error(msg) => {
-                assert!(msg.contains("--at is not supported"), "got: {msg}");
-            }
-            other => panic!("expected Error, got {other:?}"),
+            CommandResult::Action(Action::Fork(args)) => assert_eq!(args.at_turn, Some(5)),
+            other => panic!("expected Action(Fork(..)), got {other:?}"),
         }
     }
 

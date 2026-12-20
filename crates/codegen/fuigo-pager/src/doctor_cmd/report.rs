@@ -187,6 +187,8 @@ pub(super) struct SandboxFacts {
     pub degraded: Option<String>,
     pub backend: String,
     pub bwrap: Option<String>,
+    /// W-SEC-13: sandbox config problems (unreadable file, parse error, unknown key) that would otherwise be lost.
+    pub config_warnings: Vec<String>,
 }
 
 /// Everything the report prints, raw. [`render`] cleans each value.
@@ -260,6 +262,9 @@ pub(super) fn render(inputs: &ReportInputs, san: &Sanitizer) -> String {
         "bwrap",
         &s.bwrap.as_deref().map_or("not found".to_owned(), c),
     );
+    for warning in &s.config_warnings {
+        field(&mut out, "Sandbox config warning", &c(warning));
+    }
     field(&mut out, "Folder", &c(&inputs.cwd));
     field(&mut out, "Folder trust", &c(&inputs.trust));
 
@@ -342,18 +347,38 @@ pub(super) fn render(inputs: &ReportInputs, san: &Sanitizer) -> String {
     out
 }
 
+/// The machine facts this report and `fuigo about` share. Raw text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SystemFacts {
+    pub os: String,
+    pub kernel: Option<String>,
+    pub shell: Option<String>,
+    pub terminal: String,
+    pub install_method: String,
+}
+
+pub(crate) fn system_facts() -> SystemFacts {
+    let terminal_ctx = crate::terminal::standalone_terminal_context();
+    SystemFacts {
+        os: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        kernel: kernel_release(),
+        shell: std::env::var("SHELL").ok().filter(|s| !s.is_empty()),
+        terminal: format!(
+            "{} (multiplexer: {}, ssh: {}, TERM={})",
+            terminal_ctx.brand,
+            terminal_ctx.multiplexer,
+            if terminal_ctx.is_ssh { "yes" } else { "no" },
+            terminal_ctx.term_var.as_deref().unwrap_or("unset"),
+        ),
+        install_method: install_method(),
+    }
+}
+
 /// Read this machine into [`ReportInputs`]. Each probe is best effort: one that fails prints as unknown, never an error.
 pub(super) fn collect() -> ReportInputs {
     let cwd = std::env::current_dir().ok();
     let cwd_for_probes = cwd.clone().unwrap_or_else(|| PathBuf::from("."));
-    let terminal_ctx = crate::terminal::standalone_terminal_context();
-    let terminal = format!(
-        "{} (multiplexer: {}, ssh: {}, TERM={})",
-        terminal_ctx.brand,
-        terminal_ctx.multiplexer,
-        if terminal_ctx.is_ssh { "yes" } else { "no" },
-        terminal_ctx.term_var.as_deref().unwrap_or("unset"),
-    );
+    let system = system_facts();
     let effective = fuigo_shell::config::load_effective_config().ok();
     let config = effective.as_ref().map(config_summary).unwrap_or_default();
 
@@ -400,12 +425,12 @@ pub(super) fn collect() -> ReportInputs {
 
     ReportInputs {
         version: fuigo_version::full_version().to_owned(),
-        os: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
-        kernel: kernel_release(),
-        shell: std::env::var("SHELL").ok().filter(|s| !s.is_empty()),
-        terminal,
-        install_method: install_method(),
-        sandbox: collect_sandbox(&cwd_for_probes),
+        os: system.os,
+        kernel: system.kernel,
+        shell: system.shell,
+        terminal: system.terminal,
+        install_method: system.install_method,
+        sandbox: collect_sandbox(&cwd_for_probes, sandbox_config_warnings()),
         cwd: cwd.map_or_else(|| "unknown".to_owned(), |c| c.display().to_string()),
         trust: trust_text(&cwd_for_probes),
         config,
@@ -465,7 +490,11 @@ fn install_method() -> String {
     }
 }
 
-fn collect_sandbox(cwd: &Path) -> SandboxFacts {
+pub(super) fn sandbox_config_warnings() -> Vec<String> {
+    fuigo_sandbox::sandbox_config_warnings()
+}
+
+pub(super) fn collect_sandbox(cwd: &Path, config_warnings: Vec<String>) -> SandboxFacts {
     use fuigo_sandbox::command::detect::{BackendChoice, HostProbe};
     let (backend, available) = match HostProbe::run().preferred_backend() {
         BackendChoice::Selected(name) => (<&str>::from(name).to_owned(), true),
@@ -478,6 +507,7 @@ fn collect_sandbox(cwd: &Path) -> SandboxFacts {
         degraded: resolved.degraded.map(|d| <&str>::from(d).to_owned()),
         backend,
         bwrap: find_in_path("bwrap").map(|p| p.display().to_string()),
+        config_warnings,
     }
 }
 

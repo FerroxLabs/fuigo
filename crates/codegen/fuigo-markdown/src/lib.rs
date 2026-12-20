@@ -60,6 +60,41 @@ pub use syntax::Syntect;
 #[cfg(fuzzing)]
 pub use syntax::test_syntect;
 
+fn keep_terminal_text_char(c: char) -> bool {
+    matches!(c, '\n' | '\t')
+        || !(c.is_control()
+            || matches!(
+                c,
+                '\u{00ad}'
+                    | '\u{034f}'
+                    | '\u{061c}'
+                    | '\u{115f}'..='\u{1160}'
+                    | '\u{180e}'
+                    | '\u{200b}'
+                    | '\u{200e}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{2800}'
+                    | '\u{3164}'
+                    | '\u{feff}'
+                    | '\u{ffa0}'
+                    | '\u{fff9}'..='\u{fffb}'
+            ))
+}
+
+/// Drop terminal controls and bidi formatting from text while preserving tabs, newlines and joiners.
+pub fn scrub_terminal_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.chars().all(keep_terminal_text_char) {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(
+            text.chars()
+                .filter(|&c| keep_terminal_text_char(c))
+                .collect(),
+        )
+    }
+}
+
 /// Render markdown to ratatui Lines with full output including checkpoint.
 ///
 /// Runs the `url_scan` pass after parsing so the output's `hyperlinks` matches what `StreamingMarkdownRenderer::finish()` produces for the same input.

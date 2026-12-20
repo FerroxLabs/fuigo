@@ -92,6 +92,8 @@ pub enum ImportableItem {
     },
     /// A directory to add to `[paths] extra_skill_dirs` or `extra_rule_dirs`.
     PathEntry { kind: PathKind, path: String },
+    /// One of Claude Code's per-project memory notes (`name` is its file name), imported into workspace memory.
+    MemoryNote { name: String, body: String },
 }
 
 /// Hand-written `Debug`: an imported environment variable's value and a hook's command print as `<redacted>`
@@ -131,6 +133,12 @@ impl std::fmt::Debug for ImportableItem {
                 .debug_struct("PathEntry")
                 .field("kind", kind)
                 .field("path", path)
+                .finish(),
+            // A note body can hold anything the user told Claude: print its size only.
+            Self::MemoryNote { name, body } => f
+                .debug_struct("MemoryNote")
+                .field("name", name)
+                .field("body", &format!("<{} bytes>", body.len()))
                 .finish(),
         }
     }

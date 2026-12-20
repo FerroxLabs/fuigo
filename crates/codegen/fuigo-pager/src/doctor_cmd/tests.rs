@@ -1086,6 +1086,10 @@ fn hook_info_for_doctor(
             reason: reason.map(str::to_owned),
             fix_hint: fix_hint.map(str::to_owned),
         },
+        source_file: None,
+        prompt_preview: None,
+        model: None,
+        handler_kind: None,
     }
 }
 
@@ -1140,4 +1144,156 @@ fn row_81_b23_doctor_hook_commands_truncate_by_display_width() {
     let command = &row[row.find('界').unwrap()..];
     assert!(command.width() <= 60, "{command}");
     assert!(command.ends_with('…'), "{command}");
+}
+
+/// W-SEC-13: what the sandbox reports about its own config reaches `sandbox.config_warnings` and the printed report.
+#[test]
+fn doctor_sandbox_reports_config_warnings() {
+    let warning = "sandbox.toml: unknown key netwrk ignored".to_owned();
+    let facts = report::collect_sandbox(std::path::Path::new("."), vec![warning.clone()]);
+    assert_eq!(facts.config_warnings, vec![warning]);
+    let inputs = report::ReportInputs {
+        sandbox: facts,
+        ..Default::default()
+    };
+    let out = report::render(&inputs, &report::Sanitizer::from_env());
+    assert!(
+        out.contains("Sandbox config warning") && out.contains("unknown key netwrk ignored"),
+        "{out}"
+    );
+}
+
+/// R-19: a non-empty warning list shows in doctor JSON as `sandboxWarnings`; an empty one leaves the contract untouched.
+#[test]
+fn json_sandbox_warnings_appear_only_when_non_empty() {
+    let report = mixed_report();
+    let mut out = Vec::new();
+    write_report_with(&report, true, &["unknown key netwrk".to_owned()], &mut out).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        json["sandboxWarnings"],
+        serde_json::json!(["unknown key netwrk"])
+    );
+    let mut clean = Vec::new();
+    write_report_with(&report, true, &[], &mut clean).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&clean).unwrap();
+    assert!(json.get("sandboxWarnings").is_none());
+}
+
+/// W-CLI-38: the diagnostic ZIP holds the report and the redacted trace, nothing else, and only the owner can read it.
+#[test]
+fn doctor_zip_contains_report_and_redacted_trace_only() {
+    const SENT: &str = "fuigo-wcli38-SYNTH-diag-zip-key-01";
+    let _registry = crate::test_util::sent_credentials_lock();
+    fuigo_telemetry::sent_credentials::record(SENT);
+    let tmp = tempfile::tempdir().unwrap();
+    let session = tmp.path().join("sess-zip");
+    std::fs::create_dir_all(&session).unwrap();
+    std::fs::write(
+        session.join("updates.jsonl"),
+        format!("{}\n", serde_json::json!({"output": format!("key {SENT}")})),
+    )
+    .unwrap();
+    let trace = crate::trace_cmd::build_session_tar(
+        &session,
+        "sess-zip",
+        &fuigo_shell::agent::config::Config::default(),
+    )
+    .unwrap();
+
+    let path =
+        write_diagnostic_zip(&tmp.path().join("diagnostics"), "# report\n", Some(&trace)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let names: Vec<String> = zip.file_names().map(|n| n.unwrap().into_owned()).collect();
+    assert_eq!(names, ["report.md", "trace.tar.gz"]);
+    let mut report_md = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("report.md").unwrap(), &mut report_md).unwrap();
+    assert_eq!(report_md, "# report\n");
+    let mut packed = Vec::new();
+    std::io::Read::read_to_end(&mut zip.by_name("trace.tar.gz").unwrap(), &mut packed).unwrap();
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(&packed[..]));
+    let mut saw_updates = false;
+    for entry in tar.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut data).unwrap();
+        let text = String::from_utf8_lossy(&data);
+        assert!(!text.contains(SENT), "the trace carries the key: {text}");
+        saw_updates |= entry.path().unwrap().ends_with("updates.jsonl");
+    }
+    assert!(
+        saw_updates,
+        "control: the session's records are in the trace"
+    );
+}
+
+fn zip_summary(
+    id: &str,
+    updated: &str,
+    kind: Option<&str>,
+    messages: usize,
+    title: &str,
+) -> fuigo_shell::session::persistence::Summary {
+    serde_json::from_value(serde_json::json!({
+        "info": {"id": id, "cwd": "/work"},
+        "session_summary": title,
+        "created_at": updated,
+        "updated_at": updated,
+        "num_messages": messages,
+        "current_model_id": "m",
+        "session_kind": kind,
+    }))
+    .unwrap()
+}
+
+/// R-26: a recent headless run beats an older interactive session.
+#[test]
+fn zip_session_pick_prefers_recent_headless_over_older_interactive() {
+    let old = zip_summary("old", "2026-12-01T10:00:00Z", None, 4, "chat");
+    let run = zip_summary("run", "2026-12-02T10:00:00Z", Some("headless"), 2, "-p run");
+    let picked = pick_zip_session(vec![old, run]).unwrap();
+    assert_eq!(picked.info.id.to_string(), "run");
+}
+
+/// R-26: a newer empty husk is skipped; equal times pick the smaller id like startup.
+#[test]
+fn zip_session_pick_skips_unused_husk_and_breaks_ties_by_id() {
+    let real = zip_summary("real", "2026-12-01T10:00:00Z", None, 4, "chat");
+    let husk = zip_summary("husk", "2026-12-03T10:00:00Z", None, 0, "");
+    assert_eq!(
+        pick_zip_session(vec![real.clone(), husk.clone()])
+            .unwrap()
+            .info
+            .id
+            .to_string(),
+        "real"
+    );
+    assert!(pick_zip_session(vec![husk]).is_none());
+    let twin = zip_summary("aaa", "2026-12-01T10:00:00Z", None, 1, "x");
+    assert_eq!(
+        pick_zip_session(vec![real, twin])
+            .unwrap()
+            .info
+            .id
+            .to_string(),
+        "aaa"
+    );
+}
+
+/// R-26: a second `--zip` in the same second gets its own file.
+#[test]
+fn zip_twice_in_one_second_gets_unique_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("diagnostics");
+    let paths: Vec<_> = (0..3)
+        .map(|_| write_diagnostic_zip(&dir, "# report\n", None).unwrap())
+        .collect();
+    let unique: std::collections::HashSet<_> = paths.iter().collect();
+    assert_eq!(unique.len(), 3, "{paths:?}");
 }

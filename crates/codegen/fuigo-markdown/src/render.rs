@@ -1209,6 +1209,36 @@ mod tests {
         assert_eq!(lines_to_text(&raw.lines)[0], "![image](src.png)");
     }
 
+    /// W-TUI-24: reference links (`[t][id]`, `[t][]`, `[t]`) render exactly as the inline link, and the
+    /// `[id]: url` definition line is not shown.
+    #[test]
+    fn w_tui_24_reference_links_render_as_inline_links() {
+        let render = |text: &str| {
+            let (output, _) = render_markdown_ratatui_full(text, test_style::STYLE, true, None);
+            (lines_to_text(&output.lines), output.hyperlinks.len())
+        };
+        let (inline, inline_links) = render("see [refone](http://b.example/y) here\n\n");
+        assert_eq!(inline, vec!["see refone (http://b.example/y) here"]);
+        for src in [
+            "see [refone][1] here\n\n[1]: http://b.example/y\n",
+            "see [refone][] here\n\n[refone]: http://b.example/y\n",
+            "see [refone] here\n\n[refone]: http://b.example/y\n",
+        ] {
+            let (lines, links) = render(src);
+            let shown: Vec<&String> = lines.iter().filter(|l| !l.trim().is_empty()).collect();
+            assert_eq!(shown, vec![&inline[0]], "{src:?} rendered {lines:?}");
+            assert_eq!(links, inline_links, "{src:?} keeps one click target");
+        }
+        // Raw mode still shows the source.
+        let (raw, _) = render_markdown_ratatui_full(
+            "[refone][1]\n\n[1]: http://b.example/y\n",
+            test_style::STYLE,
+            false,
+            None,
+        );
+        assert_eq!(lines_to_text(&raw.lines)[0], "[refone][1]");
+    }
+
     /// Same regression for images: `![img](src)` should not show `[img`.
     #[test]
     fn test_pretty_image_bracket_removed() {
@@ -2976,6 +3006,31 @@ mod entity_tests {
     }
 
     #[test]
+    fn r404_btw_decoded_text_keeps_emoji_joiners_and_rtl_letters() {
+        let source = "a&#x202E;b 👩&#x200D;👩&#x200D;👧&#x200D;👦 العربية עברית";
+        let expected = "ab 👩\u{200D}👩\u{200D}👧\u{200D}👦 العربية עברית";
+        assert_eq!(pretty_lines(source), [expected]);
+        assert_eq!(pretty_lines("a&#9;b&#10;c"), ["a\tb", "c"]);
+        let table = format!("| text |\n|---|\n| {source} |");
+        let (output, _) = render_markdown_ratatui_full(&table, test_style::STYLE, true, None);
+        let painted = lines_to_text(&output.lines);
+        let body: String = painted
+            .iter()
+            .skip(3)
+            .filter_map(|line| line.strip_prefix('│')?.strip_suffix('│'))
+            .flat_map(str::chars)
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let expected_body: String = expected.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(body, expected_body, "{painted:?}");
+        assert_eq!(output.tables[0].cells[1].copy_text(), expected);
+        assert_eq!(
+            crate::scrub_terminal_text("a\u{1b}\u{7f}\u{85}\u{2069}b\n\t"),
+            "ab\n\t"
+        );
+    }
+
+    #[test]
     fn full_html5_named_entities_decoded() {
         // Beyond the XML core set: these must decode in prose just like they already do in table cells (via pulldown), keeping the two consistent
         let lines = pretty_lines("&mdash; &copy; &hellip; &rarr; &times;\n\n");
@@ -3008,6 +3063,69 @@ mod entity_tests {
                 "no control char injected: src={src:?} got={lines:#?}"
             );
         }
+    }
+
+    /// R-102: a reference link's destination is decoded by pulldown, so `&#27;` there must take the same refusal as prose:
+    /// no raw ESC, BEL or line feed reaches a span, a click target or the copied text.
+    #[test]
+    fn r102_reference_link_control_entities_are_not_injected() {
+        for src in [
+            "[x][1]\n\n[1]: <http://a/&#27;]52;c;x&#7;>\n",
+            "[x]\n\n[x]: <http://a/&#10;b>\n",
+        ] {
+            let (output, _) = render_markdown_ratatui_full(src, test_style::STYLE, true, None);
+            let joined = lines_to_text(&output.lines).join("\n");
+            assert!(
+                !joined.chars().any(|c| c.is_control() && c != '\n'),
+                "no control char in the lines: {src:?} got {joined:?}"
+            );
+            let shown = lines_to_text(&output.lines)
+                .into_iter()
+                .filter(|l| !l.trim().is_empty())
+                .count();
+            assert_eq!(
+                shown, 1,
+                "a decoded line feed adds no line: {src:?} got {joined:?}"
+            );
+            for link in &output.hyperlinks {
+                assert!(
+                    !link.url.chars().any(char::is_control),
+                    "no control char in a click target: {:?}",
+                    link.url
+                );
+            }
+        }
+    }
+
+    /// R-107: table cells and inline links take the same refusal as prose and reference links. A decoded control
+    /// entity in cell text, a cell link or an inline link reaches no line, copied cell or click target.
+    #[test]
+    fn r107_table_cell_and_inline_link_control_entities_are_not_injected() {
+        let has_control = |s: &str| s.chars().any(|c| c.is_control() && c != '\n');
+        let mut bad = Vec::new();
+        for src in [
+            "| a |\n|---|\n| x&#27;]52;c;y&#7; |\n",
+            "| a |\n|---|\n| [x](http://a/&#27;]52;c;y&#7;) |\n",
+            "| a |\n|---|\n| [x](<http://a/&#10;b>) |\n",
+            "See [x](http://a/&#27;]52;c;y&#7;) end.\n",
+        ] {
+            let (output, _) = render_markdown_ratatui_full(src, test_style::STYLE, true, None);
+            let joined = lines_to_text(&output.lines).join("\n");
+            if has_control(&joined) {
+                bad.push(format!("line {src:?}: {joined:?}"));
+            }
+            for cell in output.tables.iter().flat_map(|table| &table.cells) {
+                if cell.copy_text().chars().any(char::is_control) {
+                    bad.push(format!("copied cell {src:?}: {:?}", cell.copy_text()));
+                }
+            }
+            for link in &output.hyperlinks {
+                if link.url.chars().any(char::is_control) {
+                    bad.push(format!("click target {src:?}: {:?}", link.url));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "control characters got through: {bad:#?}");
     }
 
     #[test]

@@ -435,6 +435,7 @@ async fn the_event_pump_announces_holds_once_and_the_notices_with_escaped_text()
     );
     // Notice events: fixed text, escaped subject.
     let n = PeerNotice {
+        remote: None,
         message_id: "/etc/<x>\n".into(),
         from: String::new(),
         kind: NoticeKind::ProtectedFileChanged,
@@ -459,6 +460,7 @@ async fn the_event_pump_announces_holds_once_and_the_notices_with_escaped_text()
         let ev = notice_event(
             "s",
             &PeerNotice {
+                remote: None,
                 message_id: "m".into(),
                 from: String::new(),
                 kind,
@@ -515,6 +517,7 @@ async fn p13r2_a_hostile_peer_message_id_is_never_echoed_and_release_works_throu
     let n = notice_event(
         "s",
         &PeerNotice {
+            remote: None,
             message_id: HOSTILE.into(),
             from: String::new(),
             kind: NoticeKind::Released,
@@ -710,4 +713,102 @@ async fn p13r3_two_senders_reusing_a_message_id_have_distinct_held_ids_and_relea
         assert_eq!(r["heldId"].as_str(), Some(id.as_str()));
     }
     assert_eq!(f.st.held_count(), 0);
+}
+
+#[tokio::test]
+async fn unpaired_bytes() {
+    use fuigo_peer::Address;
+    use fuigo_peer::host::{
+        HostFuture, PeerHostError, PeerInboxStatus, PeerPage, PeerRow, Relation, SelfInfo,
+    };
+
+    const HOST: &str = "0123456789abcdef0123456789abcdef";
+    struct LocalList;
+    impl PeerHost for LocalList {
+        fn status(&self) -> PeerInboxStatus {
+            PeerInboxStatus::Ready
+        }
+
+        fn this_session(&self) -> Option<SelfInfo> {
+            Some(SelfInfo {
+                address: Address::new(HOST, "s", 1).unwrap(),
+                name: "local".into(),
+                session_ref: "ssssssss".into(),
+                is_subagent: false,
+            })
+        }
+
+        fn list(&self, _page: u32) -> HostFuture<'_, Result<PeerPage, PeerHostError>> {
+            Box::pin(async {
+                Ok(PeerPage {
+                    rows: vec![PeerRow {
+                        address: Address::new(HOST, "p", 2).unwrap(),
+                        name: "<other>".into(),
+                        session_ref: "pppppppp".into(),
+                        relation: Relation::Peer,
+                        remote: None,
+                    }],
+                    more: false,
+                    partial: false,
+                })
+            })
+        }
+
+        fn send(
+            &self,
+            _: fuigo_peer::host::SendRequest,
+        ) -> HostFuture<'_, Result<DeliveryOutcome, PeerHostError>> {
+            unreachable!("ACP listing never sends")
+        }
+    }
+
+    let _on = force_peer_messaging_for_test(true);
+    let session = Fake::new();
+    let (configured, _) = configure_impl(&session, cfg_req("s", "attended"), None)
+        .await
+        .unwrap();
+    let local_list = render_list_reply(&LocalList, 0).await.unwrap();
+    let listed = list_impl(&session, json!({"sessionId": "s", "page": 0}), None)
+        .await
+        .unwrap();
+    session.hold("m-1", "peer");
+    let held = session.snapshot().await;
+    let summary = held_row(&held[0], false);
+    let send = crate::acp_error::unknown_ext_method("fuigo/peer/send");
+    assert!(!METHODS.iter().any(|method| method.ends_with("/send")));
+    crate::assert_g0(
+        serde_json::to_vec(&(
+            configured,
+            listed,
+            local_list,
+            summary,
+            held_event("s", &held[0], 1),
+            send,
+            capability(),
+        ))
+        .unwrap(),
+        "e0dca6ee282a7de56e3d582e250df23b52e9b106ee074a73771f849f5cc20383",
+    );
+}
+
+#[tokio::test]
+async fn one_terminal_decision_has_no_unverified_token() {
+    let _on = force_peer_messaging_for_test(true);
+    let session = Fake::new();
+    opted_in(&session, "attended").await;
+    session.st.gate().set_interactive();
+    let routes = crate::peer_inbox::xpeer_tests::FakeRoutes::new();
+    let (env, origin) = routes.apply(test_envelope("remote", "laptop", "hello"));
+    session
+        .st
+        .submit_with_origin(env, T0, &Fake::live(), Some(origin));
+    let response = list_held_impl(&session, json!({"sessionId":"s"}), None)
+        .await
+        .unwrap();
+    let row = &response["held"][0];
+    assert!(row.get("remote").is_some());
+    assert!(row.get("token").is_none());
+    let request = rel(row["heldId"].as_str().unwrap(), "forged");
+    assert!(release_impl(&session, request, None).await.is_err());
+    assert!(session.delivered.lock().unwrap().is_empty());
 }

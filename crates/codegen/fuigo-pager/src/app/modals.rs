@@ -941,6 +941,7 @@ impl AgentView {
                                 self.active_modal = None;
                                 InputOutcome::Action(Action::OpenExtensionsModal {
                                     tab,
+                                    query: String::new(),
                                     trigger: fuigo_telemetry::events::ExtensionsModalTrigger::CommandPalette,
                                 })
                             }
@@ -1067,7 +1068,8 @@ impl AgentView {
             ActiveModal::SessionPicker {
                 entries,
                 state,
-                loading: _,
+                loading,
+                lanes,
                 previous_palette,
                 content_results,
                 content_loading,
@@ -1078,10 +1080,16 @@ impl AgentView {
             } => {
                 use crate::views::session_picker::{
                     CONTENT_EXPAND_OFFSET, PickerItem, SessionPickerWorktreeSelection,
-                    build_entry_map, effective_filter_query, session_picker_worktree_selection,
-                    sync_session_picker_query_expansion,
+                    build_entry_map, effective_filter_query, session_picker_row_painted,
+                    session_picker_worktree_selection, sync_session_picker_query_expansion,
                 };
 
+                let ready = !*loading && !lanes.awaiting_draw;
+                let row_painted = |state: &crate::views::picker::PickerState, i| {
+                    ready && session_picker_row_painted(state, i)
+                };
+                let minimal =
+                    self.prompt.slash_controller.screen_mode() == crate::app::ScreenMode::Minimal;
                 // Build grouped mapping using the shared helper (content rows included)
                 // Pin the current session's repo group using the live agent cwd.
                 let current_repo = crate::views::session_picker::repo_name_from_cwd(
@@ -1089,10 +1097,14 @@ impl AgentView {
                 );
                 let entry_map = build_entry_map(
                     entries.as_deref(),
-                    content_results.as_deref(),
+                    if minimal {
+                        None
+                    } else {
+                        content_results.as_deref()
+                    },
                     effective_filter_query(state.query(), entries_query.as_deref()),
                     true,
-                    *content_loading,
+                    !minimal && *content_loading,
                     *source_filter,
                     Some(current_repo.as_str()),
                 );
@@ -1140,8 +1152,22 @@ impl AgentView {
                     vim_normal_first: crate::appearance::cache::load_vim_mode(),
                 };
 
+                if !row_painted(state, state.selected) {
+                    *pending_delete = None;
+                }
                 match crate::views::session_picker::handle_pending_delete_key(pending_delete, ev) {
                     crate::views::session_picker::PendingDeleteKey::Confirm(pd) => {
+                        if crate::views::session_picker::pending_delete_from_selection(
+                            state.selected,
+                            &entry_map,
+                            entries.as_deref(),
+                            content_results.as_deref(),
+                        )
+                        .as_ref()
+                            != Some(&pd)
+                        {
+                            return InputOutcome::Changed;
+                        }
                         return InputOutcome::Action(Action::DeleteSession {
                             source: pd.source,
                             session_id: pd.session_id,
@@ -1165,6 +1191,9 @@ impl AgentView {
                         content_results.as_deref(),
                     )
                 {
+                    if !row_painted(state, state.selected) {
+                        return InputOutcome::Unchanged;
+                    }
                     return InputOutcome::Action(match selection {
                         SessionPickerWorktreeSelection::Fuzzy(original_index) => {
                             Action::PickSessionInWorktree(original_index)
@@ -1184,7 +1213,7 @@ impl AgentView {
                     *pending_delete = None;
                 }
                 match outcome {
-                    PickerOutcome::Selected(i) => {
+                    PickerOutcome::Selected(i) if row_painted(state, i) => {
                         match entry_map.get(i).and_then(|e| e.as_ref()) {
                             Some(PickerItem::Fuzzy { original_index }) => {
                                 // Don't clear active_modal here; dispatch_pick_session reads entries from it before clearing
@@ -1205,7 +1234,7 @@ impl AgentView {
                             None => InputOutcome::Changed,
                         }
                     }
-                    PickerOutcome::SubmitQuery => {
+                    PickerOutcome::SubmitQuery if !*loading && !lanes.foreign_loading => {
                         // Free-text load only for a UUID session id.
                         // Own the id before clearing the modal (state is a reborrow of `active_modal`)
                         let load_id =
@@ -1293,7 +1322,7 @@ impl AgentView {
                         }
                         None => InputOutcome::Changed,
                     },
-                    PickerOutcome::Copy(i) => {
+                    PickerOutcome::Copy(i) if row_painted(state, i) => {
                         if let Some(Some(PickerItem::Fuzzy { original_index })) = entry_map.get(i) {
                             InputOutcome::Action(Action::CopySessionId(*original_index))
                         } else {
@@ -1301,6 +1330,7 @@ impl AgentView {
                         }
                     }
                     PickerOutcome::QueryChanged => {
+                        state.hit_areas = None;
                         sync_session_picker_query_expansion(
                             entries.as_deref(),
                             content_results.as_deref(),
@@ -1327,7 +1357,7 @@ impl AgentView {
                     PickerOutcome::FilterCycled => {
                         InputOutcome::Action(Action::CycleSessionSourceFilter)
                     }
-                    PickerOutcome::Action('d') => {
+                    PickerOutcome::Action('d') if row_painted(state, state.selected) => {
                         *pending_delete =
                             crate::views::session_picker::pending_delete_from_selection(
                                 state.selected,
@@ -1340,6 +1370,9 @@ impl AgentView {
                     PickerOutcome::NonSelectableClick(_)
                     | PickerOutcome::TabChanged(_)
                     | PickerOutcome::Action(_) => InputOutcome::Changed,
+                    PickerOutcome::Selected(_)
+                    | PickerOutcome::Copy(_)
+                    | PickerOutcome::SubmitQuery => InputOutcome::Unchanged,
                 }
             }
             _ => InputOutcome::Changed,
@@ -2074,7 +2107,7 @@ impl AgentView {
                 let session_shortcuts: Vec<Shortcut> = if pending_delete.is_some() {
                     vec![
                         Shortcut {
-                            label: "y confirm delete",
+                            label: "y confirm delete (may be open elsewhere)",
                             clickable: false,
                             id: 0,
                         },
@@ -2196,6 +2229,7 @@ impl AgentView {
                         &filtered_indices,
                         state,
                         content_area.width,
+                        lanes,
                     );
                     let fields_vecs: Vec<Vec<PickerField>> = built
                         .iter()
@@ -2231,6 +2265,7 @@ impl AgentView {
                             &filtered_indices,
                             state,
                             content_start,
+                            lanes,
                         )
                     } else {
                         Vec::new()
@@ -2343,6 +2378,7 @@ impl AgentView {
                         self.scrollback.tick_count(),
                         mca.inner_x + mca.inner_width - 1,
                     );
+                    lanes.note_draw(*loading, !content_hit.item_rects.is_empty());
                     state.hit_areas = Some(picker::PickerHitAreas {
                         close_button: Rect::default(),
                         search_bar: search_bar_rect,
@@ -2351,6 +2387,9 @@ impl AgentView {
                         tab_rects: vec![],
                         filter_rect: None,
                     });
+                } else {
+                    lanes.note_draw(*loading, false);
+                    state.hit_areas = None;
                 }
             } else if let modal::ActiveModal::DocPicker {
                 entries,
@@ -2635,6 +2674,13 @@ mod session_picker_delete_tests {
             source_filter: crate::views::session_picker::SourceFilter::default(),
             pending_delete: None,
         });
+        draw_picker(agent);
+    }
+
+    fn draw_picker(agent: &mut AgentView) {
+        let area = ratatui::layout::Rect::new(0, 0, 100, 28);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        agent.draw_active_modal(area, &mut buf, crate::theme::Theme::current(), false);
     }
 
     fn key(c: char) -> Event {
@@ -2857,6 +2903,7 @@ mod session_picker_delete_tests {
             state.search_active = true;
             state.set_query("s");
         }
+        draw_picker(&mut agent);
 
         let worktree = Event::Key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
         let outcome = agent.handle_palette_or_arg_input(&worktree);
@@ -2877,10 +2924,21 @@ mod session_picker_delete_tests {
         {
             *source_filter = crate::views::session_picker::SourceFilter::All;
         }
+        draw_picker(&mut agent);
 
         let delete = agent.handle_palette_or_arg_input(&key('d'));
-        assert!(matches!(delete, InputOutcome::Changed));
         assert!(pending(&agent).is_none(), "foreign delete must not arm");
+        let Some(ActiveModal::SessionPicker { state, .. }) = &mut agent.active_modal else {
+            panic!("expected session picker");
+        };
+        match delete {
+            InputOutcome::Action(Action::TriggerDeepSearch) => assert_eq!(state.query(), "d"),
+            InputOutcome::Unchanged => assert!(state.query().is_empty()),
+            other => panic!("a painted foreign row leaves d available to search, got {other:?}"),
+        }
+        state.clear_query();
+        state.search_active = false;
+        draw_picker(&mut agent);
 
         let expand = agent.handle_palette_or_arg_input(&key('e'));
         assert!(
@@ -2931,6 +2989,7 @@ mod session_picker_delete_tests {
             // Grouped map: [repo header, row]; the row sits at index 1
             state.selected = 1;
         }
+        draw_picker(&mut agent);
         let out = agent.handle_palette_or_arg_input(&key_code(KeyCode::Enter));
         assert!(
             matches!(out, InputOutcome::Action(Action::PickSession(0))),

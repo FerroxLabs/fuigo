@@ -18,6 +18,7 @@
 mod config_values;
 mod error;
 mod hooks_cla;
+mod memory_notes;
 mod reporting;
 mod rewrite;
 mod scope;
@@ -31,6 +32,7 @@ pub use error::MigrationError;
 pub use hooks_cla::{
     HooksMerge, extract_hooks_from_settings_file, extract_hooks_from_settings_file_in, merge_hooks,
 };
+pub use memory_notes::{claude_project_slug, scan_memory_notes};
 pub use rewrite::{ConfigPatch, marker_config_text, merge_items_into_config};
 pub use scope::find_project_root;
 pub use source_cla::scan_importable_settings;

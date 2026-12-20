@@ -379,6 +379,7 @@ fn merge_section_session_explicit_value_does_not_drag_load_envrc() {
         auto_compact_threshold_percent: Some(70),
         load_envrc: None,
         title_policy: None,
+        auto_compact_max_tokens: None,
     };
     merge_section(&mut table, "session", &cfg);
     let session = table.get("session").unwrap().as_table().unwrap();
@@ -857,6 +858,7 @@ fn merge_section_session_load_envrc_does_not_drag_auto_compact() {
         load_envrc: Some(true),
         auto_compact_threshold_percent: None,
         title_policy: None,
+        auto_compact_max_tokens: None,
     };
     merge_section(&mut table, "session", &cfg);
     let s = table.get("session").unwrap().as_table().unwrap();
@@ -871,14 +873,75 @@ mod resolve_auto_compact {
     use super::super::super::RemoteSettings;
     use super::super::super::resolve::{
         DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, ENV_AUTO_COMPACT_THRESHOLD_PERCENT,
-        resolve_auto_compact_threshold_percent,
+        resolve_auto_compact_threshold,
     };
     use crate::agent::config::{Config, ConfigModelOverride, ModelInfo};
-    use std::sync::Mutex;
+    use fuigo_test_support::EnvGuard;
     const TEST_MODEL: &str = "grok-4.5";
     const OTHER_MODEL: &str = "grok-4.3";
-    /// Serialize tests that mutate `FUIGO_AUTO_COMPACT_THRESHOLD_PERCENT`.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    macro_rules! isolated_percent {
+        ($guard:expr) => {{
+            if fuigo_test_support::env::rerun_in_own_process() {
+                return;
+            }
+            $guard
+        }};
+    }
+    #[test]
+    fn explicit_user_percent_disables_default_cap() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        for (session, model, env) in [
+            (Some(95), None, ""),
+            (None, Some(95), ""),
+            (None, None, "95"),
+        ] {
+            let _g = EnvGuard::set(ENV_AUTO_COMPACT_THRESHOLD_PERCENT, env);
+            let mut cfg = make_cfg(session, model, Some(75));
+            cfg.remote_settings
+                .as_mut()
+                .unwrap()
+                .auto_compact_max_tokens = Some(250_000);
+            let threshold = resolve_auto_compact_threshold(&cfg, TEST_MODEL, None);
+            assert_eq!(threshold.effective(1_000_000, false), 95);
+        }
+    }
+
+    #[test]
+    fn explicit_max_tokens_applies_over_user_percent() {
+        let _g = isolated_percent!(EnvGuard::unset(ENV_AUTO_COMPACT_THRESHOLD_PERCENT));
+        let mut cfg = make_cfg(None, Some(95), Some(75));
+        cfg.session = toml::from_str("auto_compact_max_tokens = 300000").unwrap();
+        cfg.remote_settings
+            .as_mut()
+            .unwrap()
+            .auto_compact_max_tokens = Some(200_000);
+        let threshold = resolve_auto_compact_threshold(&cfg, TEST_MODEL, None);
+        assert_eq!(threshold.effective(1_000_000, false), 30);
+        assert_eq!(threshold.effective(1_000_000, true), 30);
+    }
+
+    #[test]
+    fn env_max_tokens_wins_over_session_and_remote() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let mut cfg = make_cfg(Some(95), None, Some(75));
+        cfg.session.auto_compact_max_tokens = Some(300_000);
+        cfg.remote_settings
+            .as_mut()
+            .unwrap()
+            .auto_compact_max_tokens = Some(200_000);
+        for (raw, expected) in [("100000", 10), ("0", 95), ("invalid", 30)] {
+            let _env = fuigo_test_support::EnvGuard::set("FUIGO_AUTO_COMPACT_MAX_TOKENS", raw);
+            assert_eq!(
+                resolve_auto_compact_threshold(&cfg, TEST_MODEL, None).effective(1_000_000, true),
+                expected
+            );
+        }
+    }
+
     /// Build a `Config` populated with optional per-source values for the `TEST_MODEL`.
     /// Any `None` argument means "that source is unset".
     fn make_cfg(
@@ -911,150 +974,167 @@ mod resolve_auto_compact {
         info.auto_compact_threshold_percent = gb_per_model;
         info
     }
+    fn resolve_auto_compact_threshold_percent(
+        cfg: &Config,
+        model: &str,
+        info: Option<&ModelInfo>,
+    ) -> u8 {
+        resolve_auto_compact_threshold(cfg, model, info)
+            .effective(info.map_or(0, |info| info.context_window.get()), true)
+    }
     fn resolve(cfg: &Config, gb_per_model: Option<u8>) -> u8 {
         let info = model_info(gb_per_model);
         resolve_auto_compact_threshold_percent(cfg, TEST_MODEL, Some(&info))
     }
-    /// RAII guard that swaps the env var for the duration of a test and restores the previous value on drop.
-    /// Acquires `ENV_LOCK` so two env-var tests never run concurrently.
-    struct EnvVarGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        prev: Option<String>,
-    }
-    impl EnvVarGuard {
-        fn set(value: &str) -> Self {
-            let lock = ENV_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let prev = std::env::var(ENV_AUTO_COMPACT_THRESHOLD_PERCENT).ok();
-            unsafe { std::env::set_var(ENV_AUTO_COMPACT_THRESHOLD_PERCENT, value) };
-            Self { _lock: lock, prev }
-        }
-        fn unset() -> Self {
-            let lock = ENV_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let prev = std::env::var(ENV_AUTO_COMPACT_THRESHOLD_PERCENT).ok();
-            unsafe { std::env::remove_var(ENV_AUTO_COMPACT_THRESHOLD_PERCENT) };
-            Self { _lock: lock, prev }
-        }
-    }
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            match self.prev.take() {
-                Some(v) => unsafe { std::env::set_var(ENV_AUTO_COMPACT_THRESHOLD_PERCENT, v) },
-                None => unsafe { std::env::remove_var(ENV_AUTO_COMPACT_THRESHOLD_PERCENT) },
-            }
-        }
-    }
     #[test]
     fn all_unset_returns_default_85() {
-        let _g = EnvVarGuard::unset();
+        let _g = isolated_percent!(EnvGuard::unset(ENV_AUTO_COMPACT_THRESHOLD_PERCENT));
         let cfg = make_cfg(None, None, None);
         assert_eq!(resolve(&cfg, None), DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT);
     }
     #[test]
     fn all_unset_no_model_info_returns_default_85() {
-        let _g = EnvVarGuard::unset();
+        let _g = isolated_percent!(EnvGuard::unset(ENV_AUTO_COMPACT_THRESHOLD_PERCENT));
         let cfg = make_cfg(None, None, None);
         assert_eq!(
             resolve_auto_compact_threshold_percent(&cfg, TEST_MODEL, None),
             DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT
         );
     }
+    fn resolve_with_window(cfg: &Config, window: u64) -> u8 {
+        let mut info = model_info(None);
+        info.context_window = std::num::NonZeroU64::new(window).unwrap();
+        resolve_auto_compact_threshold_percent(cfg, TEST_MODEL, Some(&info))
+    }
+    #[test]
+    fn a_window_of_800k_or_more_defaults_to_40_and_smaller_keeps_85() {
+        let _g = isolated_percent!(EnvGuard::unset(ENV_AUTO_COMPACT_THRESHOLD_PERCENT));
+        let cfg = make_cfg(None, None, None);
+        assert_eq!(resolve_with_window(&cfg, 1_000_000), 40);
+        assert_eq!(resolve_with_window(&cfg, 800_000), 40);
+        assert_eq!(resolve_with_window(&cfg, 272_000), 85);
+    }
+    #[test]
+    fn a_flux_row_reporting_a_million_input_tokens_compacts_at_40() {
+        let _g = isolated_percent!(EnvGuard::unset(ENV_AUTO_COMPACT_THRESHOLD_PERCENT));
+        let row = serde_json::json!({"id": "big-flux", "max_input_tokens": 1_000_000});
+        let entry =
+            crate::remote::client::parse_remote_model_value(&row, "https://x.test").unwrap();
+        let cfg = make_cfg(None, None, None);
+        assert_eq!(resolve_with_window(&cfg, entry.context_window.get()), 40);
+    }
+    #[test]
+    fn an_explicit_setting_overrides_the_large_window_default() {
+        let _g = isolated_percent!(EnvGuard::unset(ENV_AUTO_COMPACT_THRESHOLD_PERCENT));
+        assert_eq!(
+            resolve_with_window(&make_cfg(Some(70), None, None), 1_000_000),
+            70
+        );
+        assert_eq!(
+            resolve_with_window(&make_cfg(None, Some(60), None), 1_000_000),
+            60
+        );
+        assert_eq!(
+            resolve_with_window(&make_cfg(None, None, Some(90)), 1_000_000),
+            90
+        );
+    }
     #[test]
     fn gb_global_only() {
-        let _g = EnvVarGuard::unset();
+        let _g = isolated_percent!(EnvGuard::unset(ENV_AUTO_COMPACT_THRESHOLD_PERCENT));
         let cfg = make_cfg(None, None, Some(40));
         assert_eq!(resolve(&cfg, None), 40);
     }
     #[test]
     fn gb_per_model_beats_gb_global() {
-        let _g = EnvVarGuard::unset();
+        let _g = isolated_percent!(EnvGuard::unset(ENV_AUTO_COMPACT_THRESHOLD_PERCENT));
         let cfg = make_cfg(None, None, Some(40));
         assert_eq!(resolve(&cfg, Some(90)), 90);
     }
     #[test]
     fn user_session_beats_gb_per_model() {
-        let _g = EnvVarGuard::unset();
+        let _g = isolated_percent!(EnvGuard::unset(ENV_AUTO_COMPACT_THRESHOLD_PERCENT));
         let cfg = make_cfg(Some(75), None, None);
         assert_eq!(resolve(&cfg, Some(90)), 75);
     }
     #[test]
     fn user_session_beats_gb_global() {
-        let _g = EnvVarGuard::unset();
+        let _g = isolated_percent!(EnvGuard::unset(ENV_AUTO_COMPACT_THRESHOLD_PERCENT));
         let cfg = make_cfg(Some(75), None, Some(40));
         assert_eq!(resolve(&cfg, None), 75);
     }
     #[test]
     fn user_per_model_beats_user_session() {
-        let _g = EnvVarGuard::unset();
+        let _g = isolated_percent!(EnvGuard::unset(ENV_AUTO_COMPACT_THRESHOLD_PERCENT));
         let cfg = make_cfg(Some(75), Some(70), None);
         assert_eq!(resolve(&cfg, None), 70);
     }
     #[test]
     fn user_per_model_beats_gb_per_model() {
-        let _g = EnvVarGuard::unset();
+        let _g = isolated_percent!(EnvGuard::unset(ENV_AUTO_COMPACT_THRESHOLD_PERCENT));
         let cfg = make_cfg(None, Some(70), None);
         assert_eq!(resolve(&cfg, Some(90)), 70);
     }
     #[test]
     fn user_per_model_beats_gb_global() {
-        let _g = EnvVarGuard::unset();
+        let _g = isolated_percent!(EnvGuard::unset(ENV_AUTO_COMPACT_THRESHOLD_PERCENT));
         let cfg = make_cfg(None, Some(70), Some(40));
         assert_eq!(resolve(&cfg, None), 70);
     }
     #[test]
     fn user_per_model_beats_everything_below_env() {
-        let _g = EnvVarGuard::unset();
+        let _g = isolated_percent!(EnvGuard::unset(ENV_AUTO_COMPACT_THRESHOLD_PERCENT));
         let cfg = make_cfg(Some(75), Some(70), Some(40));
         assert_eq!(resolve(&cfg, Some(90)), 70);
     }
     #[test]
     fn env_beats_user_per_model() {
-        let _g = EnvVarGuard::set("50");
+        let _g = isolated_percent!(EnvGuard::set(ENV_AUTO_COMPACT_THRESHOLD_PERCENT, "50"));
         let cfg = make_cfg(Some(75), Some(70), Some(40));
         assert_eq!(resolve(&cfg, Some(90)), 50);
     }
     #[test]
     fn env_at_lower_bound_is_honored() {
-        let _g = EnvVarGuard::set("0");
+        let _g = isolated_percent!(EnvGuard::set(ENV_AUTO_COMPACT_THRESHOLD_PERCENT, "0"));
         let cfg = make_cfg(Some(75), None, None);
         assert_eq!(resolve(&cfg, None), 0);
     }
     #[test]
     fn env_at_upper_bound_is_honored() {
-        let _g = EnvVarGuard::set("100");
+        let _g = isolated_percent!(EnvGuard::set(ENV_AUTO_COMPACT_THRESHOLD_PERCENT, "100"));
         let cfg = make_cfg(Some(75), None, None);
         assert_eq!(resolve(&cfg, None), 100);
     }
     #[test]
     fn env_out_of_range_high_falls_through() {
-        let _g = EnvVarGuard::set("101");
+        let _g = isolated_percent!(EnvGuard::set(ENV_AUTO_COMPACT_THRESHOLD_PERCENT, "101"));
         let cfg = make_cfg(Some(75), None, None);
         assert_eq!(resolve(&cfg, None), 75);
     }
     #[test]
     fn env_out_of_range_negative_falls_through() {
-        let _g = EnvVarGuard::set("-1");
+        let _g = isolated_percent!(EnvGuard::set(ENV_AUTO_COMPACT_THRESHOLD_PERCENT, "-1"));
         let cfg = make_cfg(Some(75), None, None);
         assert_eq!(resolve(&cfg, None), 75);
     }
     #[test]
     fn env_unparseable_falls_through() {
-        let _g = EnvVarGuard::set("not-a-number");
+        let _g = isolated_percent!(EnvGuard::set(
+            ENV_AUTO_COMPACT_THRESHOLD_PERCENT,
+            "not-a-number"
+        ));
         let cfg = make_cfg(Some(75), None, None);
         assert_eq!(resolve(&cfg, None), 75);
     }
     #[test]
     fn env_empty_falls_through_to_default() {
-        let _g = EnvVarGuard::set("");
+        let _g = isolated_percent!(EnvGuard::set(ENV_AUTO_COMPACT_THRESHOLD_PERCENT, ""));
         let cfg = make_cfg(None, None, None);
         assert_eq!(resolve(&cfg, None), DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT);
     }
     #[test]
     fn user_per_model_for_other_model_does_not_match() {
-        let _g = EnvVarGuard::unset();
+        let _g = isolated_percent!(EnvGuard::unset(ENV_AUTO_COMPACT_THRESHOLD_PERCENT));
         let mut cfg = Config::default();
         cfg.session.auto_compact_threshold_percent = None;
         cfg.config_models.insert(
@@ -1068,7 +1148,7 @@ mod resolve_auto_compact {
     }
     #[test]
     fn user_per_model_for_other_model_falls_through_to_user_session() {
-        let _g = EnvVarGuard::unset();
+        let _g = isolated_percent!(EnvGuard::unset(ENV_AUTO_COMPACT_THRESHOLD_PERCENT));
         let mut cfg = Config::default();
         cfg.session.auto_compact_threshold_percent = Some(75);
         cfg.config_models.insert(
@@ -1082,7 +1162,7 @@ mod resolve_auto_compact {
     }
     #[test]
     fn missing_model_info_falls_through_to_gb_global() {
-        let _g = EnvVarGuard::unset();
+        let _g = isolated_percent!(EnvGuard::unset(ENV_AUTO_COMPACT_THRESHOLD_PERCENT));
         let cfg = make_cfg(None, None, Some(40));
         assert_eq!(
             resolve_auto_compact_threshold_percent(&cfg, TEST_MODEL, None),
@@ -1091,7 +1171,7 @@ mod resolve_auto_compact {
     }
     #[test]
     fn no_remote_settings_falls_through_to_default() {
-        let _g = EnvVarGuard::unset();
+        let _g = isolated_percent!(EnvGuard::unset(ENV_AUTO_COMPACT_THRESHOLD_PERCENT));
         let cfg = Config {
             remote_settings: None,
             ..Config::default()
@@ -1348,4 +1428,287 @@ fn features_merge_writes_subagent_model_inheritance_without_splatting_section() 
     );
     let reparsed = load_config_from_toml(&TomlValue::Table(root.clone()));
     assert_eq!(reparsed.features.subagent_model_inheritance, Some(true));
+}
+
+/// W-CLI-08 (lane G): run the real `update_config(f)` once per change in
+/// `changes` against a `config.toml` holding `before` in a private
+/// `FUIGO_HOME`, and return the file after each save. `None` in the parent of
+/// the own-process rerun (the child does the work).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures write a test-owned config.toml in a temp FUIGO_HOME"
+)]
+fn saved_over(before: &str, changes: &[fn(&mut Config)]) -> Option<Vec<String>> {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return None;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let _env = fuigo_test_support::EnvGuard::set("FUIGO_HOME", home.path());
+    let path = home.path().join("config.toml");
+    std::fs::write(&path, before).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut out = Vec::new();
+    for change in changes {
+        rt.block_on(update_config(*change)).unwrap();
+        out.push(std::fs::read_to_string(&path).unwrap());
+    }
+    Some(out)
+}
+
+#[test]
+#[serial_test::serial]
+fn update_config_writes_only_changed_key() {
+    let before = "[ui]\ncompact_mode = false\nmax_thoughts_width = 100\n";
+    let Some(out) = saved_over(before, &[|c| c.ui.compact_mode = true]) else {
+        return;
+    };
+    assert_eq!(
+        out[0], "[ui]\ncompact_mode = true\nmax_thoughts_width = 100\n",
+        "only the changed key is written; unchanged defaults stay off disk"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn clearing_a_setting_removes_its_key() {
+    let before = "[cli]\nshow_tips = false\nfuture_cli_knob = 1\n\n[ui]\ncompact_mode = false\n";
+    let Some(out) = saved_over(before, &[|c| c.cli.show_tips = None]) else {
+        return;
+    };
+    assert_eq!(
+        out[0], "[cli]\nfuture_cli_knob = 1\n\n[ui]\ncompact_mode = false\n",
+        "a setting the save cleared loses its key; the section's unmodeled key stays"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn unknown_keys_and_comments_survive() {
+    let before = "# my settings\n\
+                  [ui]\n\
+                  # why: small screen\n\
+                  compact_mode = false   # off for now\n\
+                  future_knob = \"x\"\n\
+                  \n\
+                  [some_future_section]\n\
+                  keep = 1 # still here\n";
+    let Some(out) = saved_over(before, &[|c| c.ui.compact_mode = true]) else {
+        return;
+    };
+    assert_eq!(
+        out[0],
+        before.replace("compact_mode = false", "compact_mode = true"),
+        "comments, ordering and unknown keys are left alone"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn deny_rules_round_trip_untouched_by_unrelated_save() {
+    let before = "[permission]\n\
+                  # reviewed by security\n\
+                  deny = [\"Bash(rm -rf *)\", \"Write(/etc/**)\"] # never loosen\n\
+                  \n\
+                  [ui]\n\
+                  compact_mode = false\n";
+    let Some(out) = saved_over(
+        before,
+        &[|c| c.ui.compact_mode = true, |c| c.ui.compact_mode = false],
+    ) else {
+        return;
+    };
+    let deny_block = "[permission]\n\
+                      # reviewed by security\n\
+                      deny = [\"Bash(rm -rf *)\", \"Write(/etc/**)\"] # never loosen\n";
+    assert!(
+        out[0].starts_with(deny_block),
+        "an unrelated save keeps [permission] deny byte for byte:\n{}",
+        out[0]
+    );
+    assert_eq!(out[1], before, "toggling back restores the file exactly");
+}
+
+#[test]
+#[serial_test::serial]
+fn sandbox_profile_round_trips_untouched_by_unrelated_save() {
+    let before = "[sandbox]\n\
+                  profile = \"strict\" # pinned by IT\n\
+                  \n\
+                  [ui]\n\
+                  compact_mode = false\n";
+    let Some(out) = saved_over(
+        before,
+        &[|c| c.ui.compact_mode = true, |c| c.ui.compact_mode = false],
+    ) else {
+        return;
+    };
+    assert!(
+        out[0].starts_with("[sandbox]\nprofile = \"strict\" # pinned by IT\n"),
+        "an unrelated save keeps sandbox.profile byte for byte:\n{}",
+        out[0]
+    );
+    assert_eq!(out[1], before, "toggling back restores the file exactly");
+}
+
+/// A file that only the loader's TOML 1.1 parser reads (a trailing comma in an
+/// inline table) still saves, through the whole-section render it always had.
+#[test]
+#[serial_test::serial]
+fn toml_1_1_only_file_still_saves() {
+    let before = "[ui]\ncompact_mode = false\n\n[some_future_section]\nx = { a = 1, }\n";
+    assert!(
+        before.parse::<toml_edit::DocumentMut>().is_err(),
+        "precondition: toml_edit rejects this 1.1-only file"
+    );
+    let Some(out) = saved_over(before, &[|c| c.ui.compact_mode = true]) else {
+        return;
+    };
+    let saved: TomlValue = toml::from_str(&out[0]).unwrap();
+    assert_eq!(saved["ui"]["compact_mode"].as_bool(), Some(true));
+    assert_eq!(saved["some_future_section"]["x"]["a"].as_integer(), Some(1));
+}
+
+/// The edit path writes strings that need escaping, arrays, new nested
+/// sections (no empty `[toolset]` header) and keys inside an inline table, and
+/// what it writes loads back to the same settings.
+#[test]
+#[serial_test::serial]
+fn edit_path_writes_escaped_values_new_sections_and_inline_tables() {
+    let before = "ui = { compact_mode = false }\n";
+    let tricky = "a \"q\" \\ b\nc\u{1}";
+    let Some(out) = saved_over(
+        before,
+        &[|c| {
+            c.ui.compact_mode = true;
+            c.ui.theme = Some("a \"q\" \\ b\nc\u{1}".to_owned());
+            c.skills.disabled = vec!["x\"y".to_owned(), "z\\w".to_owned()];
+            c.ask_user_question.timeout_secs = Some(30);
+        }],
+    ) else {
+        return;
+    };
+    assert!(
+        out[0].starts_with("ui = { compact_mode = true") && !out[0].contains("[ui]"),
+        "keys land inside the inline table:\n{}",
+        out[0]
+    );
+    assert!(
+        !out[0].lines().any(|l| l.trim() == "[toolset]"),
+        "no empty [toolset] header:\n{}",
+        out[0]
+    );
+    let loaded = load_config_from_toml(&fuigo_config::parse_user_config_layer(&out[0]).unwrap());
+    assert!(loaded.ui.compact_mode);
+    assert_eq!(loaded.ui.theme.as_deref(), Some(tricky));
+    assert_eq!(loaded.skills.disabled, ["x\"y", "z\\w"]);
+    assert_eq!(loaded.ask_user_question.timeout_secs, Some(30));
+}
+
+/// A user's explicit choice that equals the code default is still written when
+/// a managed tier sets a different value, so it keeps winning over that tier.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures write test-owned files in a temp FUIGO_HOME"
+)]
+#[test]
+#[serial_test::serial]
+fn default_equal_choice_is_written_over_a_managed_value() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let _env = fuigo_test_support::EnvGuard::set("FUIGO_HOME", home.path());
+    std::fs::write(
+        home.path().join("managed_config.toml"),
+        "[ui]\ncompact_mode = true\n",
+    )
+    .unwrap();
+    let path = home.path().join("config.toml");
+    std::fs::write(&path, "[ui]\nfuture_knob = 1\n").unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(update_config(|c| c.ui.compact_mode = false))
+        .unwrap();
+    let saved: TomlValue = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["ui"]["compact_mode"].as_bool(), Some(false));
+}
+
+/// The 1.1 fallback applies the diff: a cleared key goes, unknown keys and a
+/// default `[skills]` / `[privacy]` / `[consent]` section with unknown keys
+/// stay, and deny, permission rules and sandbox.profile survive.
+#[test]
+#[serial_test::serial]
+fn toml_1_1_fallback_applies_the_diff() {
+    let before = "[cli]\nshow_tips = false\nfuture_cli_knob = 1\n\n\
+                  [skills]\nfuture_skill_knob = 2\n\n\
+                  [privacy]\nfuture_privacy_knob = 3\n\n\
+                  [consent]\nfuture_consent_knob = 4\n\n\
+                  [permission]\ndeny = [\"Bash(rm -rf *)\"]\n\n\
+                  [[permission.rules]]\ntool = \"Bash\"\n\n\
+                  [sandbox]\nprofile = \"strict\"\n\n\
+                  [some_future_section]\nx = { a = 1, }\n";
+    assert!(before.parse::<toml_edit::DocumentMut>().is_err());
+    let Some(out) = saved_over(before, &[|c| c.cli.show_tips = None]) else {
+        return;
+    };
+    let saved: TomlValue = toml::from_str(&out[0]).unwrap();
+    assert!(
+        saved["cli"].get("show_tips").is_none(),
+        "cleared key removed"
+    );
+    assert_eq!(saved["cli"]["future_cli_knob"].as_integer(), Some(1));
+    assert_eq!(saved["skills"]["future_skill_knob"].as_integer(), Some(2));
+    assert_eq!(
+        saved["privacy"]["future_privacy_knob"].as_integer(),
+        Some(3)
+    );
+    assert_eq!(
+        saved["consent"]["future_consent_knob"].as_integer(),
+        Some(4)
+    );
+    assert_eq!(
+        saved["permission"]["deny"][0].as_str(),
+        Some("Bash(rm -rf *)")
+    );
+    assert_eq!(
+        saved["permission"]["rules"][0]["tool"].as_str(),
+        Some("Bash")
+    );
+    assert_eq!(saved["sandbox"]["profile"].as_str(), Some("strict"));
+    assert_eq!(saved["some_future_section"]["x"]["a"].as_integer(), Some(1));
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test-owned config in a temporary FUIGO_HOME"
+)]
+#[tokio::test]
+async fn r340_restore_preserves_comments_and_order() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let _env = fuigo_test_support::EnvGuard::set("FUIGO_HOME", home.path());
+    let path = home.path().join("config.toml");
+    let before = "# preferences\n[ui]\nvim_mode = true\npermission_mode = \"auto\" # default\ncompact_mode = false\n";
+    std::fs::write(&path, before).unwrap();
+    restore_ui_permission_mode("auto", "ask").await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        before.replace("auto", "ask")
+    );
+
+    let fallback = "x = { a = 1, }\n[ui]\npermission_mode = 'auto'\n";
+    std::fs::write(&path, fallback).unwrap();
+    restore_ui_permission_mode("auto", "ask").await.unwrap();
+    let saved = std::fs::read_to_string(path).unwrap();
+    assert_eq!(
+        parse_existing_config_toml(&saved).unwrap(),
+        parse_existing_config_toml(&fallback.replace("auto", "ask")).unwrap()
+    );
 }

@@ -1,9 +1,10 @@
 //! Decides what the row should become, from the config and the throttle, then applies it to [`crate::app::status_line`].
 //! Rendering is `views::status_line`.
 
+use std::sync::OnceLock;
 use std::time::Instant;
 
-use fuigo_status_line::{ResolvedStatusLine, StatusLineContext, StatusLineItem};
+use fuigo_status_line::{ResolvedStatusLine, StatusLineConfig, StatusLineContext, StatusLineItem};
 
 use super::app_view::{AppView, TickDemand};
 use super::status_line::{
@@ -21,9 +22,89 @@ enum StatusLineWork {
     Command(String),
 }
 
+/// The admin's status line and the `allow_managed_status_line_only` pin (W-CLI-28), as the pager applies them.
+#[derive(Debug, Default)]
+struct ManagedStatusLine {
+    line: Option<StatusLineConfig>,
+    pinned: bool,
+}
+
+// Unit tests set an admin line here instead of reading `/etc/fuigo`.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_ADMIN_LINE: std::cell::RefCell<Option<StatusLineConfig>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the row is drawn for the user's `[ui.status_line]` once the admin's line is applied.
+/// For the connect capability, which is read before any `AppView` exists.
+pub(crate) fn reserves_a_row_with_admin(user: &StatusLineConfig) -> bool {
+    effective_status_line(user, managed_status_line()).reserves_a_row()
+}
+
+/// Read once: the policy files are on disk and the row is drawn every frame.
+/// shortcut: an admin change applies at the next start, like the `[ui]` table it overrides (`load_initial_ui_config`).
+fn managed_status_line() -> &'static ManagedStatusLine {
+    #[cfg(test)]
+    if let Some(line) = TEST_ADMIN_LINE.with(|t| t.borrow().clone()) {
+        // Leaked: test-only, and the caller wants `'static`
+        return Box::leak(Box::new(ManagedStatusLine {
+            line: Some(line),
+            pinned: false,
+        }));
+    }
+    static MANAGED: OnceLock<ManagedStatusLine> = OnceLock::new();
+    MANAGED.get_or_init(|| {
+        // Unit tests must not read this machine's `/etc/fuigo`
+        if cfg!(test) {
+            return ManagedStatusLine::default();
+        }
+        let policy = fuigo_config::policy_sources::managed_status_line();
+        if let Some(source) = policy.pin.source() {
+            tracing::warn!(
+                source = %source.display(),
+                "allow_managed_status_line_only: a status line command from your own config does not run"
+            );
+        }
+        managed_from(policy)
+    })
+}
+
+/// A field the admin got wrong is dropped like in `[ui.status_line]`; a value that is not a table at all gives an empty line (no row).
+/// Either way the admin's line still owns the row: the user's line never fills in for a bad admin value.
+fn managed_from(policy: fuigo_config::policy_sources::ManagedStatusLine) -> ManagedStatusLine {
+    ManagedStatusLine {
+        line: policy
+            .line
+            .map(|(_, value)| serde_json::from_value(value).unwrap_or_default()),
+        pinned: policy.pin.is_disabled(),
+    }
+}
+
+/// The line the row follows: the managed one when set; else the user's, minus a command the pin forbids.
+fn effective_status_line<'a>(
+    user: &'a StatusLineConfig,
+    managed: &'a ManagedStatusLine,
+) -> &'a StatusLineConfig {
+    static OFF: OnceLock<StatusLineConfig> = OnceLock::new();
+    if let Some(line) = &managed.line {
+        return line;
+    }
+    if managed.pinned && matches!(user.resolve(), Some(ResolvedStatusLine::Command { .. })) {
+        return OFF.get_or_init(StatusLineConfig::default);
+    }
+    user
+}
+
 impl AppView {
+    /// Every read of the row's config goes through here, never `current_ui.status_line`, which settings saves write back
+    /// to the user's file and so must never hold the admin's line.
+    pub(crate) fn status_line_config(&self) -> &StatusLineConfig {
+        effective_status_line(&self.current_ui.status_line, managed_status_line())
+    }
+
     fn draws_a_row(&self) -> bool {
-        draws_a_row(&self.current_ui.status_line)
+        draws_a_row(self.status_line_config())
     }
 
     /// A fullscreen subagent draws the whole frame.
@@ -47,7 +128,7 @@ impl AppView {
             // A rename reaches the row from here, not from the site that renamed, so no writer of these fields has to know the row exists
             client_fields_changed: *self.status_line.client_fields() != self.client_owned_fields(),
             turn_timer_running: self.local_turn_elapsed().is_some()
-                && self.current_ui.status_line.changes_during_a_turn(),
+                && self.status_line_config().changes_during_a_turn(),
             has_agent: source.is_some(),
             forced: self.status_line.force_pending(),
             refresh_due: self.status_line.refresh_due(),
@@ -64,7 +145,7 @@ impl AppView {
         // Above the early return: a run outstanding when the row goes away is still owed its count, and the path below no longer reaches it
         self.status_line.abandon_if_past_deadline(now);
 
-        if self.current_ui.status_line.refresh_interval().is_none() {
+        if self.status_line_config().refresh_interval().is_none() {
             self.status_line.cancel_refresh_request();
         }
 
@@ -97,7 +178,7 @@ impl AppView {
     }
 
     fn status_line_work(&self, now: Instant) -> Option<StatusLineWork> {
-        let config = &self.current_ui.status_line;
+        let config = self.status_line_config();
         let Some(resolved) = config.resolve() else {
             // Not throttled, so a config with no visible effect is named on the first tick
             return Some(match config.problem_to_paint() {
@@ -206,7 +287,7 @@ impl AppView {
     }
 
     pub(crate) fn status_line_refresh_interval(&self) -> Option<std::time::Duration> {
-        self.current_ui.status_line.refresh_interval()
+        self.status_line_config().refresh_interval()
     }
 
     pub(crate) fn note_status_line_refresh_due(&mut self) {
@@ -272,7 +353,7 @@ impl AppView {
         if !self.draws_a_row() {
             return StatusLineFrame::Off;
         }
-        let padding = self.current_ui.status_line.padding();
+        let padding = self.status_line_config().padding();
         if self.status_line.source() != self.active_view.agent_id() {
             // Content settled for another agent says nothing about this one.
             return StatusLineFrame::Reserved { padding };

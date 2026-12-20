@@ -3,7 +3,8 @@
 //
 //   node scripts/test-release-provenance.js
 //
-// Needs only node, tar and npm (for `npm pack` of local directories). Nothing is published and
+// Needs node, tar and npm (for `npm pack` of local directories), plus bash and jq for the
+// workflow shell checks on Unix. Nothing is published and
 // the network is never touched: the registry is a fake `npm` shim placed first on PATH, and
 // the release workflow is checked as text.
 
@@ -14,6 +15,7 @@ const zlib = require('zlib');
 const crypto = require('crypto');
 const {execFileSync, spawnSync} = require('child_process');
 const assert = require('assert/strict');
+const {runInNewContext} = require('vm');
 
 const SCRIPTS = __dirname;
 const NPM_ROOT = path.resolve(SCRIPTS, '..', '..');
@@ -281,6 +283,14 @@ test('both registries stay pinned on the command line, and the module is the onl
     assert(/pinnedEnv\(home, extraEnv\)/.test(src), 'publicNpm must pass pinnedEnv(home, extraEnv)');
     assert(!/\.\.\.process\.env/.test(src), 'pinned-npm.js must never spread process.env');
 });
+test('packedRecord reads npm 10 and npm 12 pack output and rejects anything else', () => {
+    const rec = {name: 'fuigo', filename: 'fuigo-1.0.0.tgz'};
+    assert.deepEqual(pinned.packedRecord(JSON.stringify([rec])), rec);
+    assert.deepEqual(pinned.packedRecord(JSON.stringify({fuigo: rec})), rec);
+    for (const bad of [[], [rec, rec], {a: rec, b: rec}, {error: {code: 'E404'}}, null, 'x']) {
+        assert.throws(() => pinned.packedRecord(JSON.stringify(bad)), /unexpected npm pack --json output/);
+    }
+});
 test('fetchFromPublicRegistry accepts a matching dist.integrity and rejects a different one', () => {
     const fx = makeFixtureTarball('linux-x64');
     const spec = `@fuigo/linux-x64@${version}`;
@@ -444,10 +454,135 @@ const jobs = (() => {
     }
     return out;
 })();
+const stepsOf = job => jobs[job].split(/\n(?= {6}- )/).slice(1);
+const stepNamed = (job, name) => stepsOf(job).find(step => step.split('\n')[0] === `      - name: ${name}`);
+const dependencies = job => /^ {4}needs: (.+)$/m.exec(jobs[job])?.[1].replace(/[\[\]]/g, '').split(/,\s*/) ?? [];
+
+function conditionOf(body, indent) {
+    const raw = new RegExp(`^ {${indent}}if: (>-?\\n(?: {${indent + 2},}\\S[^\\n]*\\n)+|[^\\n]+)`, 'm').exec(body)?.[1] ?? 'true';
+    return raw.replace(/^>-?\n|^\$\{\{|\}\}$/g, '').trim();
+}
+
+function conditionRuns(condition, context, success) {
+    // Without a status function, Actions requires success across all ancestors or earlier steps.
+    const explicitStatus = /\b(?:success|failure|cancelled|always)\(\)/.test(condition);
+    return (explicitStatus || success) && runInNewContext(condition, {...context, success: () => success});
+}
+
+test('release jobs and publication steps follow the event and dependency results', () => {
+    const push = {event_name: 'push', ref_type: 'tag'};
+    const dispatch = {...push, event_name: 'workflow_dispatch'};
+    const fullBuild = {dry_run: false, from_trial_run: ''};
+    const reuseTrial = {...fullBuild, from_trial_run: '42'};
+    const releases = ['sign', 'publish', 'verify-published', 'github-release'];
+    const remoteVars = {
+        FUIGO_REMOTE_PAGE_ORIGIN: 'https://page.example.invalid',
+        FUIGO_REMOTE_PAGES_PROJECT: 'remote',
+        FUIGO_REMOTE_PAGES_ACCOUNT: 'fixture',
+    };
+    const unsetRemoteVars = Object.fromEntries(Object.keys(remoteVars).map(key => [key, '']));
+    const promotionGuard = 'Require an unpublished version for trial promotion';
+    const publishSteps = ['Publish platform packages', 'Wait until every platform package resolves', 'Publish meta package'];
+    const publication = [promotionGuard, ...publishSteps, 'Dry run summary'].map(name => {
+        const step = stepNamed('publish', name);
+        assert(step, `missing publication step: ${name}`);
+        return [name, conditionOf(step, 8)];
+    });
+    const scenarios = [
+        ['normal tag push', push, {}, 'build', releases, publishSteps],
+        ['full-build dispatch', dispatch, fullBuild, 'build', releases, publishSteps],
+        ['dry run', dispatch, {...fullBuild, dry_run: true}, 'build', releases.slice(0, 2), ['Dry run summary']],
+        ['dry run with a trial ID', dispatch, {...reuseTrial, dry_run: true}, 'build', releases.slice(0, 2), ['Dry run summary']],
+        ['from_trial_run publish', dispatch, reuseTrial, 'reuse', releases, [promotionGuard, ...publishSteps]],
+    ];
+    for (const [label, github, inputs, source, downstream, expectedSteps] of scenarios) {
+        const expected = ['build', 'reuse', 'security', ...releases].filter(job =>
+            [source, 'security', ...downstream].includes(job));
+        check(label, null, null, expected, expectedSteps);
+        const withRemote = downstream.includes('github-release') ? [...expected, 'remote-page'] : expected;
+        check(`${label}: Remote configured`, null, null, withRemote, expectedSteps, remoteVars);
+        check(`${label}: failed GitHub Release`, 'github-release', 'failure', expected, expectedSteps, remoteVars);
+        for (const job of [source, 'security', ...downstream.slice(0, -1)]) {
+            const remaining = job === source ? [source, 'security']
+                : job === 'security' ? [source, 'security', 'sign'] : expected.slice(0, expected.indexOf(job) + 1);
+            for (const outcome of ['failure', 'skipped', 'cancelled']) {
+                check(`${label}: ${job} ${outcome}`, job, outcome, remaining.filter(j => j !== job || outcome !== 'skipped'));
+            }
+        }
+
+        const healthy = Object.fromEntries(Object.keys(jobs).map(job => [job, {result: expected.includes(job) ? 'success' : 'skipped'}]));
+        for (const job of downstream) {
+            const needs = Object.fromEntries(dependencies(job).map(dep => [dep, healthy[dep]]));
+            assert.equal(conditionRuns(conditionOf(jobs[job], 4), {github, inputs, needs, cancelled: () => true}, false),
+                false, `${label}: ${job} starts after workflow cancellation`);
+        }
+
+        function check(description, broken, outcome, expectedJobs, expectedPublication, vars = unsetRemoteVars) {
+            const results = new Map();
+            const context = job => ({
+                github, inputs, vars, cancelled: () => false,
+                needs: Object.fromEntries(dependencies(job).map(dep => [dep, {result: result(dep)}])),
+            });
+            const success = job => dependencies(job).every(dep => result(dep) === 'success' && success(dep));
+            function result(job) {
+                if (!results.has(job)) {
+                    const runs = conditionRuns(conditionOf(jobs[job], 4), context(job), success(job));
+                    results.set(job, runs ? (job === broken ? outcome : 'success') : 'skipped');
+                }
+                return results.get(job);
+            }
+            assert.deepEqual(Object.keys(jobs).filter(job => result(job) !== 'skipped').sort(), [...expectedJobs].sort(), description);
+            if (expectedPublication) {
+                const activeSteps = success => publication.filter(([, condition]) =>
+                    conditionRuns(condition, context('publish'), success)).map(([name]) => name);
+                assert.deepEqual(activeSteps(true), expectedPublication, `${description}: publication steps`);
+                assert.deepEqual(activeSteps(false), [], `${description}: publication after a failed step`);
+            }
+        }
+    }
+});
+test('Remote Page build and deployment require the dedicated credential', () => {
+    const guard = stepNamed('remote-page', 'Check page deploy credential');
+    assert.match(guard, /secrets\.FUIGO_REMOTE_PAGES_TOKEN/);
+    assert.match(guard, /if \[ -n "\$CLOUDFLARE_API_TOKEN" \]; then/);
+    for (const step of stepsOf('remote-page').slice(1)) {
+        const condition = conditionOf(step, 8);
+        assert.equal(conditionRuns(condition, {steps: {credential: {outputs: {}}}}, true), false);
+        assert.equal(conditionRuns(condition, {steps: {credential: {outputs: {enabled: 'true'}}}}, true), true);
+    }
+});
+test('Remote Page installs its deploy tool from a committed lockfile before the deploy step and checks what is served', () => {
+    const steps = stepsOf('remote-page');
+    const at = text => steps.findIndex(step => step.includes(text));
+    const install = at('npm ci'), deploy = at('pages deploy');
+    assert(install > 0 && deploy > install, 'npm ci must run before the deploy step');
+    assert(!steps[install].includes('CLOUDFLARE_API_TOKEN'), 'the install step must not hold the deploy credential');
+    assert(steps[deploy].includes('CLOUDFLARE_API_TOKEN'));
+    assert(!/npx|wrangler@/.test(jobs['remote-page']), 'the deploy tool must come from the lockfile only');
+    const lock = readJson(path.join(REPO_ROOT, 'web/remote/deploy/package-lock.json'));
+    assert.match(lock.packages['node_modules/wrangler'].integrity, /^sha512-/);
+    assert.equal(readJson(path.join(REPO_ROOT, 'web/remote/deploy/package.json')).dependencies.wrangler, lock.packages['node_modules/wrangler'].version);
+    assert(/content-security-policy/i.test(steps[deploy]) && /\$policy/.test(steps[deploy]), 'the full policy line is compared');
+    assert(/find \. -type f/.test(steps[deploy]) && /cmp served "\$site\/\$file"/.test(steps[deploy]), 'every published file is compared');
+    assert(/for attempt in 1 2 3 4 5 6/.test(steps[deploy]) && /sleep 12/.test(steps[deploy]), 'the live check is tried up to six times');
+    assert(/for path in \/ \/app\.js \/sw\.js/.test(steps[deploy]), 'policy and cache headers are checked on the page, a script and the worker');
+    assert(/cache-control/i.test(steps[deploy]) && /grep -qvx 'no-cache'/.test(steps[deploy]), 'every cache-control value must be the one we set');
+});
 test('every npm publish asks for provenance', () => {
     const lines = wf.split('\n').filter(l => /npm publish\b/.test(l) && !l.trim().startsWith('#'));
     assert.equal(lines.length, 2, lines.join('\n'));
     for (const l of lines) assert(l.includes('--provenance'), l);
+});
+// W-DIST-06: npm trusted publishing (OIDC). No npm secret anywhere; npm itself must be new enough to exchange the token.
+test('release.yml names no npm token', () => {
+    assert(!/NPM_TOKEN|NODE_AUTH_TOKEN/.test(wf), 'release.yml still references an npm token');
+});
+test('publish job pins npm >= 11.5.1 before the first npm publish', () => {
+    const m = /npm install -g npm@(\d+)\.(\d+)\.(\d+)/.exec(jobs.publish);
+    assert(m, 'publish job does not pin npm');
+    const v = m.slice(1).map(Number), min = [11, 5, 1];
+    assert(v[0] !== min[0] ? v[0] > min[0] : v[1] !== min[1] ? v[1] > min[1] : v[2] >= min[2], `npm@${v.join('.')} is below 11.5.1`);
+    assert(m.index < jobs.publish.search(/^(?!\s*#).*\bnpm publish\b/m), 'npm is pinned after the first publish'); // any non-comment line: the platform loop publishes mid-line
 });
 // P203: the `sign` job also needs an OIDC token (Azure login for Authenticode signing). It is the only other
 // holder, it is bound to the `release` environment, and it can never publish to npm.
@@ -464,7 +599,7 @@ test('the sign job is bound to the release environment, cannot publish, and sign
     assert(/^ {4}environment: release$/m.test(jobs.sign), 'sign job is not bound to the release environment');
     assert(!/npm publish\b/.test(jobs.sign), 'sign job runs npm publish');
     assert(!/NODE_AUTH_TOKEN|NPM_TOKEN/.test(jobs.sign), 'sign job references an npm token');
-    assert(/^ {4}needs: \[build, sign, security\]$/m.test(jobs.publish), 'publish does not wait for sign');
+    assert(/^ {4}needs: \[build, reuse, sign, security\]$/m.test(jobs.publish), 'publish does not wait for sign and both input paths');
     assert(/name: unsigned-fuigo-\$\{\{ matrix\.npm_platform \}\}/.test(jobs.sign), 'sign does not consume the unsigned artifact');
     assert(/^ {10}name: fuigo-\$\{\{ matrix\.npm_platform \}\}$/m.test(jobs.sign), 'sign does not upload under the name publish consumes');
     assert(/azure\/login@[0-9a-f]{40}\b/.test(jobs.sign), 'azure/login is not pinned to a commit');
@@ -506,8 +641,112 @@ test('verify-published records digests and github-release compares them with the
     assert(layout > 0 && layout < cmp && cmp < create, 'compare must run after layout and before the release is created');
 });
 
-// audit S8-F6: every action is pinned to a full commit SHA, and a real release (tag push or dry_run == false)
-// never restores a build cache.
+const distribution = {
+    'bump-homebrew': ['gtm-homebrew', 'HOMEBREW_TAP_SSH_KEY', 'homebrew'],
+    'bump-scoop': ['gtm-scoop', 'SCOOP_BUCKET_SSH_KEY', 'scoop'],
+    'bump-aur': ['gtm-aur', 'AUR_SSH_KEY', 'aur'],
+    'sync-review-action': ['gtm-review', 'REVIEW_ACTION_SSH_KEY', 'review'],
+    'render-winget': [null, null, 'winget'],
+};
+for (const [id, [environment, secret, channel]] of Object.entries(distribution)) {
+    test(`${id} is isolated downstream of a verified stable tag release`, () => {
+        const job = jobs[id];
+        assert(job, `missing job ${id}`);
+        const [header, stepsText] = job.split(/^ {4}steps:\n/m);
+        assert.match(header, /^ {4}needs: github-release$/m);
+        const gate = header.match(/^ {4}if: >-\n((?: {6}[^\n]*\n)+)/m)[1].trim().replace(/\s+/g, ' ');
+        assert.equal(gate, "!cancelled() && github.repository == 'FerroxLabs/fuigo' && needs.github-release.result == 'success' && github.ref_type == 'tag' && !contains(github.ref_name, '-') && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false))");
+        const allow = (github, result, dryRun, cancelled = false) => Function('github', 'needs', 'inputs', 'contains', 'cancelled',
+            `return ${gate.replace('needs.github-release', "needs['github-release']")}`)(github, {'github-release': {result}}, {dry_run: dryRun}, (s, x) => s.includes(x), () => cancelled);
+        const tag = {repository: 'FerroxLabs/fuigo', ref_type: 'tag', ref_name: 'v1.2.3', event_name: 'push'};
+        assert(allow(tag, 'success', undefined));
+        assert(allow({...tag, event_name: 'workflow_dispatch'}, 'success', false));
+        assert(!allow({...tag, event_name: 'workflow_dispatch'}, 'success', true));
+        assert(!allow({...tag, event_name: 'schedule'}, 'success', false));
+        assert(!allow({...tag, ref_type: 'branch'}, 'success', false));
+        assert(!allow({...tag, ref_name: 'v1.2.3-rc.1'}, 'success', false));
+        assert(!allow({...tag, repository: 'fork/fuigo'}, 'success', false));
+        for (const result of ['skipped', 'failure', 'cancelled']) assert(!allow(tag, result, false));
+        assert(!allow(tag, 'success', false, true), 'a cancelled run must not start the job');
+        // With an upstream job skipped (build or reuse always is) GitHub skips any job whose if has no status function.
+        assert(conditionRuns(gate.replace('needs.github-release', "needs['github-release']"), {github: tag, inputs: {dry_run: false}, needs: {'github-release': {result: 'success'}},
+            contains: (s, x) => s.includes(x), cancelled: () => false}, false), 'the gate needs a status function');
+        assert.match(header, /^ {4}runs-on: ubuntu-24\.04$/m);
+        assert.match(header, /^ {4}timeout-minutes: 15$/m);
+        assert.match(header, /^ {4}continue-on-error: true$/m);
+        assert.match(header, /^ {4}permissions:\n {6}contents: read\n(?! {6}\S)/m);
+        assert.match(header, new RegExp(`^ {6}group: gtm-${channel}$`, 'm'));
+        assert.match(header, /^ {6}cancel-in-progress: false$/m);
+        assert.match(header, /^ {6}SUMS_DIGEST: \$\{\{ needs\.github-release\.outputs\.sums_digest \}\}$/m);
+        const steps = stepsText.split(/\n(?= {6}- )/);
+        assert.match(stepsText, /uses: actions\/checkout@[0-9a-f]{40}[\s\S]*?ref: \$\{\{ github\.sha \}\}\n +persist-credentials: false/);
+        assert.match(stepsText, new RegExp(`gtm\\.js prepare ${channel}`));
+        assert.equal(steps.filter(s => s.includes('GTM_API_TOKEN: ${{ github.token }}')).length, 1);
+        assert(steps.find(s => s.includes('GTM_API_TOKEN')).includes(`gtm.js prepare ${channel}`));
+        if (secret) {
+            assert.match(header, new RegExp(`^ {4}environment: ${environment}$`, 'm'));
+            assert(header.includes(`ENABLED: \${{ secrets.${secret} != '' }}`));
+            assert.deepEqual([...job.matchAll(/secrets\.(\w+)/g)].map(m => m[1]), [secret, secret]);
+            for (const step of steps.filter(s => /\b(?:uses|run):/.test(s))) {
+                if (/name: Report/.test(step)) {
+                    assert.match(step, /if: always\(\)/);
+                    assert.match(step, /GITHUB_STEP_SUMMARY/);
+                } else assert.match(step, /if: env\.ENABLED == 'true'/);
+            }
+            const writes = steps.filter(s => s.includes(`secrets.${secret}`));
+            assert.equal(writes.length, 1);
+            assert(writes[0].includes(`gtm.js push ${channel}`));
+            assert(!steps.slice(steps.indexOf(writes[0]) + 1).some(s => /secrets\.|uses:/.test(s)));
+        } else {
+            assert.doesNotMatch(job, /secrets\.|environment:|gtm\.js push/);
+            assert.match(stepsText, /uses: actions\/upload-artifact@/);
+            assert.match(stepsText, /name: winget-manifests/);
+        }
+        for (const [other, body] of Object.entries(jobs)) {
+            assert(!body.match(/^ {4}needs:.*$/m)?.[0].includes(id), `${other} depends on ${id}`);
+        }
+    });
+}
+test('every job with needs starts its condition with !cancelled()', () => {
+    for (const name of Object.keys(jobs).filter(j => dependencies(j).length)) {
+        assert(/^!cancelled\(\) &&/.test(conditionOf(jobs[name], 4)), `${name} must start its if with !cancelled() &&`);
+    }
+});
+test('the distribution tests cannot stop the npm publish but run in pull requests and preflight', () => {
+    assert.match(stepNamed('publish', 'Check versions'), /\n {8}env:\n {10}SKIP_DISTRIBUTION_TESTS: '1'\n/);
+    const script = fs.readFileSync(path.join(REPO_ROOT, 'scripts/release/test-release-scripts.sh'), 'utf8');
+    assert.match(script, /if \[ -n "\$\{SKIP_DISTRIBUTION_TESTS:-\}" \]; then\n[^\n]*\nelif node "\$HERE\/test-gtm\.js"/);
+    const lint = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/lint.yml'), 'utf8');
+    assert.match(lint, /pull_request:[\s\S]*run: scripts\/release\/test-release-scripts\.sh\n/);
+    assert.doesNotMatch(lint, /SKIP_DISTRIBUTION_TESTS/);
+    assert.doesNotMatch(fs.readFileSync(path.join(REPO_ROOT, 'scripts/release/preflight-local.sh'), 'utf8'), /SKIP_DISTRIBUTION_TESTS/);
+});
+test('public text names no AUR package until it exists under our account', () => {
+    const roots = ['README.md', 'docs', 'crates/codegen/fuigo-pager/docs', 'crates/codegen/fuigo-pager/npm/fuigo/README.md',
+        'github-action/review/README.md'];
+    const files = [];
+    const walk = p => {
+        const full = path.join(REPO_ROOT, p);
+        if (!fs.existsSync(full)) return;
+        if (fs.statSync(full).isDirectory()) fs.readdirSync(full).filter(n => n !== 'node_modules' && n !== 'strike').forEach(n => walk(path.join(p, n)));
+        else if (/\.(md|txt)$/.test(p)) files.push(p);
+    };
+    roots.forEach(walk);
+    assert(files.includes('README.md') && files.some(f => f.endsWith('01-getting-started.md')));
+    for (const f of files) {
+        assert.doesNotMatch(fs.readFileSync(path.join(REPO_ROOT, f), 'utf8'), /fuigo-bin|aur\.archlinux|makepkg|\bAUR\b/, f);
+    }
+    assert.match(fs.readFileSync(path.join(REPO_ROOT, 'RELEASE.md'), 'utf8'), /only after `fuigo-bin` exists under our own account/);
+});
+test('only the final GitHub Release read-back exports the checked sums digest', () => {
+    const job = jobs['github-release'];
+    assert.match(job, /sums_digest: \$\{\{ steps\.read_back\.outputs\.sums_digest \}\}/);
+    const step = job.split(/\n(?= {6}- )/).find(s => s.includes('id: read_back'));
+    assert.match(step, /name: Verify the release as the gh-release installer sees it/);
+    assert.match(step, /sha256sum -c -[\s\S]*sums_digest=.*GITHUB_OUTPUT/);
+});
+
+// audit S8-F6: every action is pinned to a full commit SHA.
 test('every uses: in release.yml is pinned to a 40-hex commit SHA', () => {
     const uses = [...wf.matchAll(/^\s*(?:- )?uses: (\S+)/gm)].map(m => m[1]);
     assert(uses.length > 10, `found only ${uses.length} uses: lines`);
@@ -523,7 +762,6 @@ const REVIEWED_ACTION_COMMITS = {
     'azure/artifact-signing-action': ['c7ab2a863ab5f9a846ddb8265964877ef296ee82'],
     'azure/login': ['f5d393ae46f8fde4be8b75f32e3fc50e654ad0ca'],
     'dtolnay/rust-toolchain': ['b725eda525362e7cf34af9a7243cac1e3f01a7ec'],
-    'Swatinem/rust-cache': ['d1527c8f67ef9af357290475d4af4b0fab8f12e0'],
 };
 function unreviewedPins(text) {
     const bad = [];
@@ -536,24 +774,271 @@ function unreviewedPins(text) {
 test('every pinned action matches the reviewed action-to-commit table', () => {
     assert.deepEqual(unreviewedPins(wf), []);
 });
-test('the reviewed-pin check rejects the annotated tag object that once stood for rust-cache', () => {
+test('the reviewed-pin check rejects an unknown SHA and the former annotated rust-cache tag', () => {
     const old = 'Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c';
     assert.deepEqual(unreviewedPins(`      - uses: ${old} # v2.9.3\n`), [old]);
+    const wrong = `actions/checkout@${'a'.repeat(40)}`;
+    assert.deepEqual(unreviewedPins(`      - uses: ${wrong}\n`), [wrong]);
 });
-test('the build job restores no target cache on a tag push or a real dispatch', () => {
-    const steps = jobs.build.split(/\n(?= {6}- )/).filter(st => /Swatinem\/rust-cache@/.test(st));
-    assert.equal(steps.length, 1, 'expected exactly one cache step in the build job');
-    const cond = /^ {8}if: (.*)$/m.exec(steps[0]);
-    assert(cond, 'the cache step is unconditional');
-    assert.equal(cond[1], "github.event_name == 'workflow_dispatch' && inputs.dry_run",
-        `cache condition does not exclude real releases: ${cond[1]}`);
+function cacheFree(body, job) {
+    // Review behavior at the pinned revision. Unknown actions and reusable workflows fail closed.
+    for (const step of body.split(/\n(?= {6}- )/)) {
+        const code = step.replace(/^\s*#.*$/gm, '');
+        const uses = /(?:^\s*(?:- )?|[{,]\s*)["']?uses["']?:\s*["']?([^\s"',}]+)/m.exec(code);
+        if (uses) {
+            const [action, sha] = uses[1].split('@');
+            assert(REVIEWED_ACTION_COMMITS[action]?.includes(sha), `${job}: unreviewed action on the release path: ${uses[1]}`);
+            if (action === 'actions/setup-node') {
+                assert(!/\b(?:package-manager-cache|cache)\s*["']?\s*:/m.test(code), `${job}: setup-node has cache settings`);
+            }
+            if (action === 'azure/artifact-signing-action') {
+                assert.match(step, /^\s*cache-dependencies: false$/m, `${job}: signing dependencies can restore a cache`);
+            }
+        }
+        assert(!/ACTIONS_(?:CACHE|RESULTS)_URL|artifactcache|@actions\/cache|\brestoreCache\b|\bgh cache\b/i.test(code),
+            `${job}: step uses a cache service`);
+    }
+}
+test('no job on a signing or publication path restores a cache on any event', () => {
+    // A dry-run build can supply a later promotion, so inspect steps even when their if is false on a tag push.
+    const releasePath = new Set(['sign', 'publish', 'github-release']);
+    for (const job of releasePath) {
+        cacheFree(jobs[job], job);
+        for (const dep of dependencies(job)) releasePath.add(dep);
+    }
+});
+test('the cache check rejects a dry-run restore, an unreviewed action and cache options on reviewed actions', () => {
+    const pin = 'a'.repeat(40);
+    assert.throws(() => cacheFree(`      - uses: Swatinem/rust-cache@${pin}\n        if: inputs.dry_run`, 'build'), /unreviewed action/);
+    assert.throws(() => cacheFree(`      - name: Prepare tools\n        uses: example/prepare@${pin}`, 'reuse'), /unreviewed action/);
+    const setupNode = `      - uses: actions/setup-node@${REVIEWED_ACTION_COMMITS['actions/setup-node'][0]}`;
+    assert.throws(() => cacheFree(`${setupNode}\n        with:\n          cache: npm`, 'publish'), /cache settings/);
+    const signing = stepsOf('sign').find(step => step.includes('uses: azure/artifact-signing-action@'));
+    assert.throws(() => cacheFree(signing.replace('cache-dependencies: false', 'cache-dependencies: true'), 'sign'), /can restore a cache/);
+});
+test('only the unprivileged reuse job reads another run, before signing', () => {
+    assert.match(jobs.reuse, /^    permissions:\n      actions: read\n      contents: read\n    \S/m);
+    const checkout = stepsOf('reuse').find(step => step.includes('uses: actions/checkout@'));
+    assert.match(checkout, /^          persist-credentials: false$/m);
+    assert(!/^    environment:|secrets\./m.test(jobs.reuse));
+    for (const [name, job] of Object.entries(jobs)) {
+        if (name !== 'reuse') assert(!/^\s*(actions: read|run-id:)/m.test(job), name);
+    }
+    assert.match(jobs.sign, /^    needs: \[build, reuse\]$/m);
+    assert.match(jobs.sign, /needs\.build\.result == 'skipped' && needs\.reuse\.result == 'success'/);
 });
 
-// audit S8-F7: the published packages' registry signatures and provenance attestations are checked after publish,
-// on real releases only, without touching what or how anything is published.
-test('verify-published runs npm audit signatures on the installed packages and only on a real release', () => {
+function runWorkflowStep(job, name, {env, cwd, prelude = '', context = {}} = {}) {
+    const step = stepNamed(job, name);
+    assert(step, `missing workflow step: ${job}: ${name}`);
+    const raw = /^ {8}run: \|\n((?: {10}[^\n]*\n?)+)/m.exec(step);
+    assert(raw, `missing shell body: ${job}: ${name}`);
+    const script = raw[1].replace(/^ {10}/gm, '').replace(/\$\{\{ (.+?) \}\}/g,
+        (_, expr) => String(runInNewContext(expr, context)));
+    const result = run('bash', ['-eo', 'pipefail', '-c', prelude + script], {env, cwd});
+    assert.ifError(result.error);
+    assert.notEqual(result.status, null, name);
+    return result;
+}
+
+test('both trial attempt checks reject a rerun, bracketing the download', () => {
+    const initial = 'Require a successful release dispatch on this commit';
+    const final = 'Confirm the trial stayed on attempt 1 during download';
+    const steps = stepsOf('reuse'), download = steps.filter(s => s.includes('actions/download-artifact@'));
+    assert.equal(download.length, 2);
+    assert(steps.indexOf(stepNamed('reuse', initial)) < steps.indexOf(download[0]));
+    assert(steps.indexOf(download[1]) < steps.indexOf(stepNamed('reuse', final)));
+    assert(steps.indexOf(stepNamed('reuse', final)) < steps.findIndex(s => s.includes('actions/upload-artifact@')));
+
+    const meta = {id: 42, head_sha: 'a'.repeat(40), path: '.github/workflows/release.yml',
+        event: 'workflow_dispatch', status: 'completed', conclusion: 'success'};
+    const prelude = 'gh() { printf "%s\\n" "$RESPONSE"; }\n';
+    for (const name of [initial, final]) {
+        const checkAttempt = runAttempt => runWorkflowStep('reuse', name, {prelude, env: {
+            TRIAL: String(meta.id), GITHUB_SHA: meta.head_sha, GITHUB_REPOSITORY: 'example/repo',
+            RESPONSE: JSON.stringify({...meta, run_attempt: runAttempt}),
+        }});
+        assert.equal(checkAttempt(1).status, 0, name);
+        for (const attempt of [2, '1', undefined]) {
+            const result = checkAttempt(attempt);
+            assert.equal(result.status, 1, `${name} accepted attempt ${attempt}`);
+            assert.match(result.stderr + result.stdout, /::error::/);
+        }
+    }
+}, {skip: !posixOnly});
+
+test('every release artifact hand-off records and checks its job output digest', () => {
+    const cwd = tmp('release-digests');
+    fs.symlinkSync(path.join(REPO_ROOT, 'scripts'), path.join(cwd, 'scripts'));
+    const output = path.join(cwd, 'output');
+    // The sign job's checkout holds the repo's bin/protoc; its signing input must not share that directory.
+    write(path.join(cwd, 'bin', 'protoc'), 'repo file');
+    const targets = Object.fromEntries([...jobs.build.matchAll(/target: ([^\s]+)\n +npm_platform: ([^\s]+)\n +bin: ([^\s]+)/g)]
+        .map(([, target, platform, bin]) => [platform, {target, bin}]));
+    assert.deepEqual(Object.keys(targets).sort(), PLATFORMS);
+    const signed = PLATFORMS.filter(p => !p.startsWith('linux-'));
+    const linux = PLATFORMS.filter(p => p.startsWith('linux-'));
+    const sources = Object.fromEntries(['build', 'reuse', 'sign'].map(job => [job, {}]));
+
+    function requiredStep(job, name, before) {
+        const step = stepNamed(job, name), steps = stepsOf(job);
+        assert(step, `${job}: missing ${name}`);
+        assert.equal(conditionOf(step, 8), 'true', name);
+        assert.doesNotMatch(step, /^ {8}continue-on-error:/m, name);
+        assert(steps.indexOf(step) < steps.findIndex(before), `${job}: misplaced ${name}`);
+        return step;
+    }
+
+    for (const [job, id, name, platforms] of [
+        ['build', 'digest', 'Hash the tested unsigned binary', PLATFORMS],
+        ['reuse', 'verified', 'Verify the exact trial file and SHA-256 manifest', PLATFORMS],
+        ['sign', 'signed', 'Record signed digest', signed],
+    ]) {
+        const upload = stepsOf(job).find(s => s.includes('actions/upload-artifact@') && s.includes('compression-level: 0'));
+        const step = requiredStep(job, name, s => s === upload);
+        assert(step.includes(`id: ${id}\n`));
+        const declarations = /^ {4}outputs:\n((?: {6}\S[^\n]*\n)+)/m.exec(jobs[job]);
+        assert.deepEqual(declarations?.[1].trim().split(/\n +/).sort(),
+            platforms.map(p => `${p}: ${'$'}{{ steps.${id}.outputs.${p} }}`));
+        if (job === 'sign') {
+            assert(stepsOf(job).indexOf(stepNamed(job, 'Guard - artifact to upload is signed')) < stepsOf(job).indexOf(step));
+        }
+        for (const platform of platforms) {
+            const {target, bin} = targets[platform];
+            const matrix = {target, bin, npm_platform: platform};
+            const env = {GITHUB_OUTPUT: output, RUNNER_TEMP: path.join(cwd, 'manifest'), PLATFORM: platform, BIN: bin};
+            const bytes = `${job}/${platform}`;
+            if (job === 'build') {
+                write(path.join(cwd, 'target', target, 'release-dist', bin), bytes);
+            } else if (job === 'reuse') {
+                write(path.join(cwd, platform, bin), bytes);
+                write(path.join(cwd, 'manifest', 'SHA256SUMS'), `${sha('sha256', bytes)}  ${platform}/${bin}\n`);
+            } else {
+                write(path.join(cwd, 'sign-input', bin), bytes);
+            }
+            write(output, '');
+            const context = {matrix, github: {event_name: 'push'}, inputs: {dry_run: false}};
+            const result = runWorkflowStep(job, name, {cwd, context, env});
+            assert.equal(result.status, 0, result.stderr);
+            const digest = sha('sha256', bytes);
+            assert.equal(fs.readFileSync(output, 'utf8'), `${platform}=${digest}\n`);
+            sources[job][platform] = digest;
+            if (job === 'sign') fs.unlinkSync(path.join(cwd, 'sign-input', bin));
+        }
+    }
+
+    const sign = 'Verify the unsigned digest before signing';
+    const linuxCheck = 'Verify the Linux digests before packaging';
+    const signedCheck = 'Verify the signed digests before packaging';
+    const assemble = stepNamed('publish', 'Assemble platform packages');
+    const signCheck = requiredStep('sign', sign, s => s.includes('name: Sign with Azure Artifact Signing'));
+    const linuxStep = requiredStep('publish', linuxCheck, s => s === assemble);
+    const signedStep = requiredStep('publish', signedCheck, s => s.includes('name: Verify binaries are signed'));
+    for (const [job, step] of [['sign', signCheck], ['publish', linuxStep], ['publish', signedStep]]) {
+        const steps = stepsOf(job), download = steps.findIndex(s => s.includes('actions/download-artifact@'));
+        assert(download >= 0 && download < steps.indexOf(step), `${job}: digest check must follow download`);
+    }
+    assert(stepsOf('publish').indexOf(signedStep) < stepsOf('publish').indexOf(assemble));
+    for (const firstUse of ['macOS signing is OFF', 'Sign, verify and notarize']) {
+        assert(stepsOf('sign').indexOf(signCheck) < stepsOf('sign').indexOf(stepNamed('sign', firstUse)));
+    }
+
+    for (const source of ['build', 'reuse']) {
+        const needs = Object.fromEntries(Object.entries(sources).map(([job, outputs]) =>
+            [job, job === source || job === 'sign' ? {result: 'success', outputs} : {result: 'skipped', outputs: {}}]));
+        const check = (job, name, step, platforms, producer, matrix = {}) => {
+            const envOf = needs => Object.fromEntries([...step.matchAll(/^ {10}(\w+_SHA256): \$\{\{ (.+?) \}\}$/gm)]
+                .map(([, key, expr]) => [key, runInNewContext(expr, {needs, matrix}) ?? '']));
+            const runCheck = needs => runWorkflowStep(job, name, {cwd, context: {matrix}, env: envOf(needs)});
+            const good = runCheck(needs);
+            assert.equal(good.status, 0, good.stderr);
+            for (const platform of platforms) {
+                for (const value of ['', '0'.repeat(64)]) {
+                    const outputs = {...needs[producer].outputs, [platform]: value};
+                    assert.notEqual(runCheck({...needs, [producer]: {...needs[producer], outputs}}).status, 0,
+                        `${name} accepted ${producer}/${platform}=${value}`);
+                }
+            }
+        };
+        for (const platform of signed) {
+            const {bin} = targets[platform];
+            const file = path.join(cwd, 'sign-input', bin);
+            write(file, `${source}/${platform}`);
+            check('sign', sign, signCheck, [platform], source, {bin, npm_platform: platform});
+            const extra = path.join(cwd, 'sign-input', 'unexpected.exe');
+            write(extra, 'unrecorded input');
+            const rejected = runWorkflowStep('sign', sign, {cwd, context: {matrix: {bin}},
+                env: {EXPECTED_SHA256: sources[source][platform]}});
+            assert.notEqual(rejected.status, 0, 'signing accepted a second file');
+            fs.unlinkSync(extra);
+            fs.unlinkSync(file);
+        }
+        for (const platform of PLATFORMS) {
+            const producer = linux.includes(platform) ? source : 'sign';
+            write(path.join(cwd, 'artifacts', `fuigo-${platform}`, targets[platform].bin), `${producer}/${platform}`);
+        }
+        check('publish', linuxCheck, linuxStep, linux, source);
+        check('publish', signedCheck, signedStep, signed, 'sign');
+    }
+}, {skip: !posixOnly});
+
+test('trial promotion requires a confirmed E404 for all seven versions', () => {
+    const name = 'Require an unpublished version for trial promotion';
+    const steps = stepsOf('publish'), guard = stepNamed('publish', name);
+    assert(guard, 'missing seven-version guard');
+    assert(steps.indexOf(guard) < steps.indexOf(stepNamed('publish', 'Publish platform packages')));
+    const cwd = tmp('registry-guard'), calls = path.join(cwd, 'calls');
+    const fixtures = path.join(REPO_ROOT, 'scripts/release/fixtures');
+    const npm11 = fs.readFileSync(path.join(fixtures, 'npm-11-e404.json'), 'utf8');
+    const npm12 = fs.readFileSync(path.join(fixtures, 'npm-12-e404.json'), 'utf8');
+    const npm12Stderr = fs.readFileSync(path.join(fixtures, 'npm-12-e404.stderr'), 'utf8');
+    const prelude = `npm() {
+        [ "$#" -eq 4 ] && [ "$1 $2 $4" = 'view --json version' ] || return 127
+        printf '%s\\n' "$3" >> "$CALLS"
+        if [ "$3" = "$EXISTING" ]; then printf '"%s"\\n' "$VERSION"; return 0; fi
+        if [ "$3" = "$UNCERTAIN" ]; then printf '%s\\n' 'npm error code ECONNRESET' >&2; return 1; fi
+        printf '%s' "$RESPONSE"
+        printf '%s' "$ERROR_RESPONSE" >&2
+        return "$STATUS"
+    }\n`;
+    const specs = ['fuigo', ...PLATFORMS.map(p => `@fuigo/${p}`)].map(pkg => `${pkg}@${version}`);
+    const check = (status, match, env) => {
+        write(calls, '');
+        const result = runWorkflowStep('publish', name, {cwd, prelude, env: {
+            VERSION: version, CALLS: calls, EXISTING: '', UNCERTAIN: '',
+            RESPONSE: npm11, ERROR_RESPONSE: '', STATUS: '1', ...env,
+        }});
+        assert.equal(result.status, status, result.stderr + result.stdout);
+        if (match) assert(result.stdout.includes(match), result.stdout + result.stderr);
+    };
+    for (const env of [{}, {RESPONSE: '', ERROR_RESPONSE: 'npm error code E404\n'},
+        {RESPONSE: '', ERROR_RESPONSE: npm11}, {RESPONSE: npm12, ERROR_RESPONSE: npm12Stderr}]) {
+        check(0, null, env);
+        assert.deepEqual(fs.readFileSync(calls, 'utf8').trim().split('\n'), specs);
+    }
+    for (const spec of specs) {
+        check(1, `${spec} already exists`, {EXISTING: spec});
+        check(1, `could not confirm ${spec}`, {UNCERTAIN: spec});
+    }
+    for (const env of [
+        {RESPONSE: '{"error":{"code":"E401"}}'},
+        {RESPONSE: JSON.stringify({error: {code: 'E404\n'}})},
+        {RESPONSE: npm11 + npm11},
+        {RESPONSE: 'invalid JSON', ERROR_RESPONSE: npm12Stderr},
+        {RESPONSE: '', ERROR_RESPONSE: ''},
+        {RESPONSE: '', ERROR_RESPONSE: 'npm error 500 message mentioning code E404\n'},
+        {RESPONSE: '', ERROR_RESPONSE: npm12Stderr + 'npm error code E500\n'},
+        {ERROR_RESPONSE: 'npm error code ECONNRESET\n'},
+        {ERROR_RESPONSE: '{"error":{"code":"E500"}}'},
+        {STATUS: '127'},
+        {STATUS: '0'},
+    ]) check(1, `fuigo@${version}`, env);
+}, {skip: !posixOnly});
+
+// audit S8-F7: the job graph above checks the real-release condition because the event clause
+// alone inherits skipped ancestors. Check the audit command and its platform here.
+test('verify-published runs npm audit signatures on the installed packages', () => {
     const job = jobs['verify-published'];
-    assert(/^ {4}if: github\.event_name == 'push' \|\| inputs\.dry_run == false$/m.test(job), 'verify-published runs on a dry run');
     const steps = job.split(/\n(?= {6}- )/).filter(st => /^\s+(?:if )?npm audit signatures(?:\s|$)/m.test(st));
     assert.equal(steps.length, 1, 'expected exactly one npm audit signatures step in verify-published');
     assert(!/^ {8}if:/m.test(steps[0]) || !/dry_run/.test(steps[0]), 'the step carries its own dry-run condition');

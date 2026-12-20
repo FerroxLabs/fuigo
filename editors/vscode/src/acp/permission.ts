@@ -105,7 +105,8 @@ function stripNull(o: any) {
   return Object.fromEntries(Object.entries(o ?? {}).filter(([, v]) => v != null));
 }
 
-// _fuigo/exit_plan_mode: outcome is approved | cancelled | abandoned, plus optional feedback
+// _fuigo/exit_plan_mode: outcome is approved | cancelled | abandoned, plus optional feedback; `revise` marks a cancel the
+// user chose, so the shell starts a revise turn even with no feedback
 // (fuigo-tools/src/implementations/fuigo_build/exit_plan_mode/types.rs).
 export const PLAN_APPROVE = '$(check) Approve plan and start';
 export const PLAN_REVISE = '$(edit) Keep planning (give feedback)';
@@ -113,7 +114,7 @@ export const PLAN_OPEN = '$(go-to-file) Open plan';
 
 export function planOutcome(picked: string | undefined, feedback?: string) {
   if (picked === PLAN_APPROVE) return { outcome: 'approved' };
-  if (picked === PLAN_REVISE) return feedback ? { outcome: 'cancelled', feedback } : { outcome: 'cancelled' };
+  if (picked === PLAN_REVISE) return feedback ? { outcome: 'cancelled', feedback, revise: true } : { outcome: 'cancelled', revise: true };
   return { outcome: 'abandoned' };
 }
 

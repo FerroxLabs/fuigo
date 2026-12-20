@@ -334,7 +334,12 @@ pub(super) fn handle_plugin_cta_mcps_loaded(
             let all_ready = servers
                 .iter()
                 .filter(|s| section_for(s) == section)
-                .all(|s| s.status == McpServerDisplayStatus::Ready);
+                .all(|s| {
+                    matches!(
+                        s.status,
+                        McpServerDisplayStatus::Ready | McpServerDisplayStatus::Deferred
+                    )
+                });
             let settled = any_plugin_server && all_ready;
             let timed_out = agent.plugin_cta.mcp_attempt >= CTA_MCP_POLL_MAX_ATTEMPTS;
             // Skills-only plugins show an empty plugin section even though the rest of the MCP list is populated

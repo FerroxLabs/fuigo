@@ -1157,6 +1157,7 @@ mod tests {
             output_file: "/tmp/output.txt".to_string(),
             output_delta: None,
             total_bytes: 0,
+            cwd_after: None,
             was_bare_echo: false,
         });
         let json = raw_output_json(&output, Some(&rw)).unwrap();

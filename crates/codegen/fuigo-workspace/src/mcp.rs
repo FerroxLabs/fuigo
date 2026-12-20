@@ -1296,6 +1296,7 @@ mod tests {
                 headers: Vec::new(),
                 local_agent_endpoint: false,
                 bearer_token_file: None,
+                headers_helper: None,
             },
             None,
             None,

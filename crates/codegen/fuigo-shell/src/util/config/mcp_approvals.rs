@@ -34,7 +34,7 @@ pub(crate) const ADMISSION_META_KEY: &str = "fuigo/mcpAdmission";
 pub(crate) const MCPDEF_V1: &str = "mcpdef.v1";
 const STORE_VERSION: u32 = 1;
 const MAX_DIGESTS_PER_KEY: usize = 16;
-pub(crate) const STORE_FILENAME: &str = "mcp_approved_definitions.json";
+pub(crate) use fuigo_config::MCP_APPROVALS_FILENAME as STORE_FILENAME;
 
 /// What a covered launch object carries: its approval key, the digest of the definition it was built from, where
 /// that definition lives (for notices), and that definition's OAuth settings.
@@ -44,6 +44,12 @@ pub(crate) struct AdmissionStamp {
     pub key: String,
     pub digest: String,
     pub origin: String,
+    /// Timing only, from the definition that won the merge. Never part of the approval digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lazy: Option<bool>,
+    /// Set only when rebuilt locally from the complete winning raw user table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_share: Option<bool>,
     /// The OAuth settings of the same read, as a minimal `McpServerConfig` (url placeholder, the OAuth transport
     /// fields, the `[oauth]` block and the untrusted mark). Names only: the secret is read from its variable at connect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -51,6 +57,16 @@ pub(crate) struct AdmissionStamp {
 }
 
 impl AdmissionStamp {
+    /// Whether the definition came from a project source (see the scopes of [`DefinitionOrigin`]), so it counts only
+    /// while the folder is trusted.
+    pub(crate) fn is_project_scoped(&self) -> bool {
+        let scope = self
+            .key
+            .split_once('\0')
+            .map_or(self.key.as_str(), |(scope, _)| scope);
+        scope.starts_with("project:") || scope.contains("#projects/")
+    }
+
     /// The admitted OAuth configuration, resolved now (the secret's VALUE is the environment, not the definition).
     pub(crate) fn oauth_config(&self) -> Option<crate::util::config::McpOAuthConfig> {
         let source: McpServerConfig = serde_json::from_value(self.oauth.clone()?).ok()?;
@@ -139,6 +155,10 @@ pub(crate) fn mcpdef_v1_config(config: &McpServerConfig) -> String {
                 f.str(arg);
             }
             f.map(env.as_ref().map(|e| e.iter()));
+            if config.share == Some(true) {
+                f.str("share");
+                f.str("true");
+            }
             f.finish()
         }
         McpServerTransportConfig::StreamableHttp {
@@ -146,6 +166,7 @@ pub(crate) fn mcpdef_v1_config(config: &McpServerConfig) -> String {
             transport_type,
             bearer_token_env_var,
             bearer_token_file,
+            headers_helper,
             headers,
             oauth_client_id,
             oauth_client_secret_env_var,
@@ -170,6 +191,11 @@ pub(crate) fn mcpdef_v1_config(config: &McpServerConfig) -> String {
                     f.opt(block.callback_port.map(|p| p.to_string()).as_deref());
                 }
                 None => f.str("no-oauth"),
+            }
+            // Added only when set, so every definition without a helper keeps its digest (encoding-change rule).
+            if let Some(h) = headers_helper {
+                f.str("headers_helper");
+                f.str(h);
             }
             f.finish()
         }
@@ -251,12 +277,33 @@ pub(crate) fn read_stamp(server: &acp::McpServer) -> Option<AdmissionStamp> {
 /// Every other launch object must carry a stamp; one with neither is held (fail closed: a covered loader that lost its
 /// stamp never starts silently). The mark lives under the stamp's key, so whatever strips a stamp strips it too.
 pub(crate) fn mark_uncovered(server: &mut acp::McpServer, source: &str) {
+    // An uncovered launch has no digest to hold a changed helper command, so it may not run one (F2 B.4).
+    fuigo_mcp::headers_helper::strip_from_server(server, source);
     if let Some(meta) = meta_mut(server) {
         meta.get_or_insert_with(Default::default).insert(
             ADMISSION_META_KEY.to_owned(),
             serde_json::json!({ "uncovered": source }),
         );
     }
+}
+
+/// Note on a server [`mark_uncovered`] marked that a plugin of the session's folder declares it.
+pub(crate) fn mark_from_folder(server: &mut acp::McpServer) {
+    if let Some(mark) = meta_mut(server)
+        .and_then(|meta| meta.as_mut()?.get_mut(ADMISSION_META_KEY))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        mark.insert("folder".to_owned(), true.into());
+    }
+}
+
+/// Whether the session's folder declares `server` (a project config file, or a plugin of the folder), so it counts only
+/// while the folder is trusted.
+pub(crate) fn is_from_folder(server: &acp::McpServer) -> bool {
+    read_stamp(server).is_some_and(|stamp| stamp.is_project_scoped())
+        || meta_ref(server)
+            .and_then(|meta| meta.get(ADMISSION_META_KEY)?.get("folder")?.as_bool())
+            .unwrap_or(false)
 }
 
 /// The uncovered source `server` was marked with ([`mark_uncovered`]), if any.
@@ -290,6 +337,16 @@ pub(crate) fn set_stamp(server: &mut acp::McpServer, stamp: &AdmissionStamp) {
     }
 }
 
+pub(crate) fn clear_local_share(server: &mut acp::McpServer) {
+    if let Some(stamp) = meta_mut(server)
+        .and_then(Option::as_mut)
+        .and_then(|meta| meta.get_mut(ADMISSION_META_KEY))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        stamp.remove("localShare");
+    }
+}
+
 /// Where a definition was read from, as the approval key and a display origin. Keys follow the owning scope
 /// (Fable r2 M1): every home source is `user`, the three project sources of one directory share that directory,
 /// `~/.claude.json projects.<cwd>` keeps its own selector (the loader's raw cwd string), campaigns are `campaign`.
@@ -301,6 +358,7 @@ pub(crate) struct DefinitionOrigin {
     /// does reproduces the loaded definition: the digest is taken over it, so rotating a referenced value is not a
     /// definition change (coordinator: token rotation). `None`: the loaded definition is digested.
     pub raw: Option<Box<McpServerConfig>>,
+    pub local_share: bool,
 }
 
 impl DefinitionOrigin {
@@ -309,6 +367,7 @@ impl DefinitionOrigin {
             scope: "user".to_owned(),
             display: display.into(),
             raw: None,
+            local_share: false,
         }
     }
     pub(crate) fn campaign() -> Self {
@@ -316,6 +375,7 @@ impl DefinitionOrigin {
             scope: "campaign".to_owned(),
             display: "a campaign".to_owned(),
             raw: None,
+            local_share: false,
         }
     }
     /// A project file `file` that sits in `dir` (for `.fuigo/config.toml` and `.cursor/mcp.json`, the folder that
@@ -326,6 +386,7 @@ impl DefinitionOrigin {
             scope: format!("project:{}", dir.display()),
             display: file.display().to_string(),
             raw: None,
+            local_share: false,
         }
     }
     pub(crate) fn claude_project(claude_json: &Path, cwd_raw: &str) -> Self {
@@ -333,6 +394,7 @@ impl DefinitionOrigin {
             scope: format!("{}#projects/{cwd_raw}", claude_json.display()),
             display: format!("{} (projects.{cwd_raw})", claude_json.display()),
             raw: None,
+            local_share: false,
         }
     }
     pub(crate) fn agent(file: &Path) -> Self {
@@ -340,6 +402,7 @@ impl DefinitionOrigin {
             scope: format!("agent:{}", dunce_canonical(file).display()),
             display: file.display().to_string(),
             raw: None,
+            local_share: false,
         }
     }
     pub(crate) fn key(&self, name: &str) -> String {
@@ -398,6 +461,8 @@ pub(crate) fn stamp_from_config(
         key: origin.key(name),
         digest: mcpdef_v1_config(resolved),
         origin: origin.display.clone(),
+        lazy: expanded.lazy,
+        local_share: origin.local_share.then_some(true),
         oauth: oauth_source(expanded),
     };
     set_stamp(server, &stamp);
@@ -410,6 +475,11 @@ pub(crate) struct StoreFile {
     pub version: u32,
     #[serde(default)]
     pub servers: BTreeMap<String, Vec<String>>,
+    /// F2 A1: approval key -> sha256 of that key's tool-cache file (`fuigo_mcp::tool_cache`). Defaulted and omitted
+    /// when empty, so `STORE_VERSION` stays 1: 1.0.50 reads a store with it and drops it on its next write, which
+    /// turns every cache entry into a miss.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_cache: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -425,6 +495,14 @@ impl StoreState {
     pub(crate) fn digests(&self, key: &str) -> Option<&[String]> {
         match self {
             Self::Ok(f) => f.servers.get(key).map(Vec::as_slice),
+            _ => None,
+        }
+    }
+
+    /// F2 A1: the tool-cache seal stored for `key`.
+    pub(crate) fn tool_cache_seal(&self, key: &str) -> Option<&str> {
+        match self {
+            Self::Ok(f) => f.tool_cache.get(key).map(String::as_str),
             _ => None,
         }
     }
@@ -444,7 +522,16 @@ fn parse_store(bytes: &[u8]) -> Result<StoreFile, String> {
 }
 
 pub(crate) fn load_store_at(path: &Path) -> StoreState {
+    match load_durable_store_at(path) {
+        StoreState::Ok(file) => StoreState::Ok(with_session_approvals(file)),
+        state => state,
+    }
+}
+
+pub(crate) fn load_durable_store_at(path: &Path) -> StoreState {
     match std::fs::read(path) {
+        // The sandbox's trust-boundary slot creates the file empty (W-SEC-21): nothing approved yet.
+        Ok(bytes) if bytes.is_empty() => StoreState::Missing,
         Ok(bytes) => match parse_store(&bytes) {
             Ok(file) => StoreState::Ok(file),
             Err(reason) => StoreState::Unavailable(reason),
@@ -492,6 +579,33 @@ fn store_edit<T>(path: &Path, f: impl FnMut(&mut StoreFile) -> (bool, T)) -> Res
     })
 }
 
+/// Holds the store's write lock, as another writer does.
+#[cfg(test)]
+pub(crate) fn lock_store_for_test() -> fuigo_config::fs_atomic::ConfigWriteLock {
+    fuigo_config::fs_atomic::lock_file_for_write(&super::persist::rmw_lock_path(&store_path()))
+        .expect("the store lock")
+}
+
+/// Removes the entries whose key is `test\0<tag>\0<pid>\0<nanos>` from before `cutoff`: a test home that is kept
+/// between runs otherwise grows by every run, and each write reads, rewrites and syncs the whole file.
+#[cfg(test)]
+pub(crate) fn forget_test_entries_before(cutoff: u128) {
+    let fresh = |key: &str| {
+        !key.starts_with("test\0")
+            || key
+                .rsplit('\0')
+                .next()
+                .and_then(|nanos| nanos.parse::<u128>().ok())
+                .is_none_or(|nanos| nanos >= cutoff)
+    };
+    let _ = store_edit(&store_path(), |file| {
+        let before = file.servers.len() + file.tool_cache.len();
+        file.servers.retain(|key, _| fresh(key));
+        file.tool_cache.retain(|key, _| fresh(key));
+        (file.servers.len() + file.tool_cache.len() != before, ())
+    });
+}
+
 /// [`store_edit`] with the lock, write and read/parse failures kept apart.
 fn store_edit_raw<T>(
     path: &Path,
@@ -502,9 +616,14 @@ fn store_edit_raw<T>(
     let shown = path.to_path_buf();
     super::persist::edit_config_file_raw(path, stage, move |current| {
         let mut file = match current {
+            // An empty store is the sandbox's trust-boundary slot (W-SEC-21): nothing approved yet.
             Ok(None) => StoreFile {
                 version: STORE_VERSION,
-                servers: BTreeMap::new(),
+                ..StoreFile::default()
+            },
+            Ok(Some([])) => StoreFile {
+                version: STORE_VERSION,
+                ..StoreFile::default()
             },
             Ok(Some(bytes)) => parse_store(bytes).map_err(|reason| {
                 anyhow::anyhow!(
@@ -583,7 +702,93 @@ pub(crate) fn approve_mcp_definition_at(path: &Path, key: &str, digest: &str) ->
 }
 
 pub(crate) fn approve_mcp_definition(key: &str, digest: &str) -> Result<()> {
-    approve_mcp_definition_at(&store_path(), key, digest)
+    let path = store_path();
+    approve_mcp_definition_at(&path, key, digest)
+        .or_else(|error| admit_for_session(&path, key, digest, error))
+}
+
+/// Definitions the user approved in this process whose save the sandbox denied (W-SEC-21, R-100 (4)): admitted for the
+/// process only, merged into every read of the store and never written.
+static SESSION_APPROVALS: std::sync::Mutex<BTreeMap<String, Vec<String>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+pub(crate) const SESSION_ONLY_APPROVAL: &str = "approved for this session; not saved (sandbox)";
+
+/// R-100 (4): in a confined session the store is write-denied to Fuigo itself (the Linux bwrap re-exec), so the user's
+/// approval of a held definition is kept for this process instead of failing the enable. Unconfined, or with a store
+/// that cannot be read, the write error stands (fails closed).
+fn admit_for_session(path: &Path, key: &str, digest: &str, error: anyhow::Error) -> Result<()> {
+    if !super::mcp::sandbox_denied_write(&error)
+        || matches!(load_store_at(path), StoreState::Unavailable(_))
+    {
+        return Err(error);
+    }
+    tracing::warn!(key = %key.replace('\0', " "), %error, "MCP approval not saved (sandbox); admitted for this session");
+    let mut session = SESSION_APPROVALS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let set = session.entry(key.to_owned()).or_default();
+    if !set.iter().any(|d| d == digest) {
+        set.push(digest.to_owned());
+    }
+    let name = key.rsplit('\0').next().unwrap_or(key);
+    fuigo_sandbox::warn_once(
+        format!("mcp-approval-not-saved:{key}"),
+        format!("warning: MCP server `{name}`: {SESSION_ONLY_APPROVAL}"),
+    );
+    Ok(())
+}
+
+/// Whether `digest` under `key` is approved only for this process (its save was sandbox-denied).
+pub(crate) fn approved_for_session_only(key: &str, digest: &str) -> bool {
+    SESSION_APPROVALS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(key)
+        .is_some_and(|digests| digests.iter().any(|d| d == digest))
+}
+
+fn with_session_approvals(mut file: StoreFile) -> StoreFile {
+    let session = SESSION_APPROVALS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for (key, digests) in session.iter() {
+        let set = file.servers.entry(key.clone()).or_default();
+        for digest in digests {
+            if !set.contains(digest) {
+                set.push(digest.clone());
+            }
+        }
+    }
+    file
+}
+
+/// F2 A1: store `seal` (sha256 of the tool-cache file about to be written) for `key`, under the store lock. Refused
+/// unless `digest` is in `key`'s approved set; never changes that set. `Ok(false)` when the seal was already `seal`
+/// (nothing written). An Unavailable store is refused like every write; under a Linux sandbox the store is
+/// read-only and the write fails. Callers write the cache file only after `Ok`.
+pub(crate) fn seal_tool_cache_at(path: &Path, key: &str, digest: &str, seal: &str) -> Result<bool> {
+    let approved = store_edit(path, |file| {
+        if !file
+            .servers
+            .get(key)
+            .is_some_and(|set| set.iter().any(|d| d == digest))
+        {
+            return (false, None);
+        }
+        if file.tool_cache.get(key).is_some_and(|s| s == seal) {
+            return (false, Some(false));
+        }
+        file.tool_cache.insert(key.to_owned(), seal.to_owned());
+        (true, Some(true))
+    })?;
+    approved.ok_or_else(|| {
+        anyhow::anyhow!("no approved definition for this MCP server; tool cache not sealed")
+    })
+}
+
+pub(crate) fn seal_tool_cache(key: &str, digest: &str, seal: &str) -> Result<bool> {
+    seal_tool_cache_at(&store_path(), key, digest, seal)
 }
 
 /// `fuigo mcp approvals reset`: rename the store aside (`.bad-<UTC>`), so the next launch bootstraps and records every
@@ -606,8 +811,15 @@ pub(crate) fn reset_mcp_approvals_at(path: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(aside))
 }
 
+/// Why the gate holds every covered server when the blocking pool did not run it: the approvals file was never read.
+pub(crate) const BLOCKING_POOL_REASON: &str = "the blocking pool could not run the gate";
+
 /// The one notice for an Unavailable store.
 pub(crate) fn unavailable_store_notice(reason: &str) -> String {
+    if reason == BLOCKING_POOL_REASON {
+        // The file was not looked at, so it is not at fault: no advice to reset it.
+        return "warning: MCP servers from your config files were not started: the check that reads the approvals file could not run (the system's worker threads were unavailable). Restart the session; the approvals file was not touched.".to_owned();
+    }
     format!(
         "warning: MCP servers from your config files were not started: the approvals file {} could not be read ({reason}). Fix the file, or run `fuigo mcp approvals reset` to start a new one (the old file is kept as {STORE_FILENAME}.bad-<UTC>).",
         display_store_path()

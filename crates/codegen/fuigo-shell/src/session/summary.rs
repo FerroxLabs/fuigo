@@ -22,6 +22,7 @@ enum State {
 
 pub(crate) struct SummaryConfig {
     pub(crate) sampling_client: OaiCompatClient,
+    pub(crate) auth_manager: Option<std::sync::Arc<crate::auth::AuthManager>>,
     pub(crate) model: String,
     pub(crate) policy: TitlePolicy,
     pub(crate) session_id: String,
@@ -92,17 +93,28 @@ impl SummaryGenerator {
                 }
 
                 // The helper client is built per agent, not per session: bind it to this session's park here.
-                let sampling_client =
-                    self.config
-                        .sampling_client
-                        .clone()
-                        .with_dispatch_gate(std::sync::Arc::new(
-                            crate::session::acp_session::ParkGate::new(
-                                self.config.session_id.clone(),
-                                crate::session::acp_session::CallRole::Side,
-                                None,
-                            ),
-                        ));
+                let mut gate = crate::session::acp_session::ParkGate::new(
+                    self.config.session_id.clone(),
+                    crate::session::acp_session::CallRole::Side,
+                    None,
+                )
+                .for_subagent(
+                    crate::session::quiesce::root_of(&self.config.session_id)
+                        != self.config.session_id,
+                );
+                if let Some(manager) = &self.config.auth_manager
+                    && self.config.sampling_client.subscription_kind().is_none()
+                {
+                    let (facts, _) = crate::agent::config::resolve_model_auth_facts_and_provider(
+                        &self.config.model,
+                    );
+                    gate = gate.with_launch_token(Some(manager), facts.byok);
+                }
+                let sampling_client = self
+                    .config
+                    .sampling_client
+                    .clone()
+                    .with_dispatch_gate(std::sync::Arc::new(gate));
                 let model = self.config.model.clone();
                 let session_id = self.config.session_id.clone();
                 let execution_admission = crate::session::execution_state::Execution::current(
@@ -242,6 +254,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let generator = SummaryGenerator::new(SummaryConfig {
             sampling_client: OaiCompatClient::new(fuigo_sampler::SamplerConfig::default()).unwrap(),
+            auth_manager: None,
             model: "unavailable-model".into(),
             policy,
             session_id: uuid::Uuid::new_v4().to_string(),
@@ -335,6 +348,7 @@ mod tests {
             OaiCompatClient::new(fuigo_sampler::SamplerConfig::default()).unwrap();
         let mut generator = SummaryGenerator::new(SummaryConfig {
             sampling_client,
+            auth_manager: None,
             model: String::new(),
             policy: TitlePolicy::default(),
             session_id: uuid::Uuid::new_v4().to_string(),

@@ -40,6 +40,29 @@ pub fn request_osc_bytes_with_nonce(nonce: Option<&str>) -> Vec<u8> {
     v
 }
 
+/// The bytes to write for a request: inside tmux the sequence needs the passthrough envelope, or tmux drops it.
+pub(crate) fn outgoing_request_bytes(nonce: Option<&str>, in_tmux: bool) -> Vec<u8> {
+    let request = request_osc_bytes_with_nonce(nonce);
+    if in_tmux {
+        fuigo_pager_render::terminal::tmux_passthrough(&request)
+    } else {
+        request
+    }
+}
+
+pub(crate) fn in_tmux() -> bool {
+    std::env::var_os("TMUX").is_some_and(|v| !v.is_empty())
+}
+
+/// The nonce of the `fuigo wrap` this one runs under, when that wrap is across an SSH hop: the clipboard is on its side.
+/// A wrap nested on the same machine answers for itself.
+pub(crate) fn outer_wrap_nonce() -> Option<String> {
+    if !fuigo_pager_render::terminal::terminal_context().is_ssh {
+        return None;
+    }
+    session_nonce()
+}
+
 /// The session nonce this process was started with, if any.
 fn session_nonce() -> Option<String> {
     [NONCE_ENV, NONCE_ENV_LC]
@@ -102,7 +125,10 @@ fn maybe_request_wrap_host_image_with(
 fn write_request_osc() -> std::io::Result<()> {
     use std::io::Write;
     fuigo_shell::util::with_locked_stderr(|stderr| {
-        stderr.write_all(&request_osc_bytes_with_nonce(session_nonce().as_deref()))?;
+        stderr.write_all(&outgoing_request_bytes(
+            session_nonce().as_deref(),
+            in_tmux(),
+        ))?;
         stderr.flush()
     })
 }
@@ -344,5 +370,18 @@ mod tests {
             None,
             || Err(std::io::Error::other("write failed")),
         ));
+    }
+
+    /// W-TUI-72: in tmux the request rides the passthrough envelope; outside it is unchanged.
+    #[test]
+    fn request_is_wrapped_for_tmux_only() {
+        assert_eq!(
+            outgoing_request_bytes(Some("n1"), true),
+            b"\x1bPtmux;\x1b\x1b]999;FuigoWrapClipboardImage?n1\x07\x1b\\"
+        );
+        assert_eq!(
+            outgoing_request_bytes(Some("n1"), false),
+            request_osc_bytes_with_nonce(Some("n1"))
+        );
     }
 }

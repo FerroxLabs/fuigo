@@ -372,7 +372,7 @@ async fn a_regex_error_is_the_same_with_and_without_rules() {
 /// Re-runs `test` as the user `nobody` when the process is root (root bypasses mode 000). Returns true when it did.
 pub(crate) fn reexec_as_nobody(test: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    if unsafe { libc::geteuid() } != 0 {
+    if unsafe { nix::libc::geteuid() } != 0 {
         return false;
     }
     let dir = tempfile::TempDir::new().unwrap();
@@ -569,14 +569,29 @@ pub(crate) fn argv_of_run(test: &str, deny: &str) -> String {
     )
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let st = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--test-threads=1"])
-        .env("RG_BIN_PATH", &wrapper)
-        .env("P198_ARGV_OUT", &out)
-        .env("P198_ARGV_LOG", &log)
-        .env("P198_ARGV_DENY", deny)
-        .output()
-        .unwrap();
+    // A sibling test thread that forked while the wrapper was open for writing holds that fd until it execs, and the
+    // child's exec of the wrapper fails with "Text file busy" (ETXTBSY) meanwhile: retry from an empty log.
+    let st = (0..20)
+        .map(|_| {
+            let _ = std::fs::remove_file(&log);
+            let _ = std::fs::remove_file(&out);
+            let st = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--test-threads=1"])
+                .env("RG_BIN_PATH", &wrapper)
+                .env("P198_ARGV_OUT", &out)
+                .env("P198_ARGV_LOG", &log)
+                .env("P198_ARGV_DENY", deny)
+                .output()
+                .unwrap();
+            let busy = String::from_utf8_lossy(&st.stdout).contains("Text file busy");
+            if busy {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            (st, busy)
+        })
+        .find(|(_, busy)| !busy)
+        .expect("the rg wrapper stayed busy")
+        .0;
     assert!(
         st.status.success(),
         "{}",

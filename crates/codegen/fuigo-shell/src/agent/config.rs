@@ -3,10 +3,12 @@ use crate::agent::model_providers::{
     ModelProviderConfig, auth_config_issues, model_provider_auth_name, parse_model_providers,
 };
 use crate::auth::{AuthManager, FuigoComConfig, OidcAuthConfig};
-use crate::remote::DEFAULT_CONTEXT_WINDOW;
+use crate::session::post_turn_display::PostTurnGate;
 use crate::{config::StorageMode, sampling::ApiBackend, tools::config::ShellToolsetConfig};
 use agent_client_protocol as acp;
+use fuigo_agent::config::resolve_disabled_tools;
 use fuigo_agent::prompt::skills::SkillsConfig;
+pub use fuigo_config_types::Preset;
 use fuigo_sampler::{AuthScheme, SamplerConfig};
 use fuigo_sampling_types::{
     CONTEXT_WINDOWS_META_KEY, CompactionAtTokens, CompactionsRemaining, MODEL_NOTICE_META_KEY,
@@ -1430,6 +1432,9 @@ pub struct ModelsConfig {
     pub subagent_rate_limit_max_attempts: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_tool_calls: Option<bool>,
+    /// Send `prompt_cache_key` on Chat Completions to every endpoint, not only FluxRouter's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<bool>,
 }
 
 /// Hand-written `Debug` (P70): credential values print as `<redacted>` (headers and query parameters by name only), so a `{:?}` of this type in a log, panic or error cannot disclose them.
@@ -1458,6 +1463,7 @@ impl std::fmt::Debug for ModelsConfig {
             inference_idle_timeout_secs,
             subagent_rate_limit_max_attempts,
             stream_tool_calls,
+            prompt_cache_key,
         } = self;
         f.debug_struct("ModelsConfig")
             .field("default", default)
@@ -1490,6 +1496,7 @@ impl std::fmt::Debug for ModelsConfig {
                 subagent_rate_limit_max_attempts,
             )
             .field("stream_tool_calls", stream_tool_calls)
+            .field("prompt_cache_key", prompt_cache_key)
             .finish()
     }
 }
@@ -1741,6 +1748,52 @@ impl crate::util::TrustRecordSink for UnifiedLogTrustSink {
     }
 }
 
+/// Code Mode trusts the process flag and owner/managed files.
+pub(crate) fn code_mode_enabled() -> bool {
+    if let Some(enabled) = fuigo_config::env_bool("FUIGO_CODE_MODE") {
+        return enabled;
+    }
+    let (Ok(user), Ok(managed), Ok(system)) = (
+        fuigo_config::load_from_disk(),
+        fuigo_config::load_managed_config(),
+        fuigo_config::load_system_managed_config(),
+    ) else {
+        return false;
+    };
+    [&user, &managed, &system]
+        .into_iter()
+        .find_map(|layer| layer.get("features")?.get("code_mode")?.as_bool())
+        .unwrap_or(false)
+}
+
+/// Install the forwarder and `[network] use_system_proxy` before the first HTTP client is built.
+/// Only the proxy reads the merged config. The forwarder must come from an owner or managed layer.
+pub fn install_system_proxy() {
+    let enabled = fuigo_config::ConfigLayers::load().is_ok_and(|layers| {
+        if let Some(value) = [&layers.user, &layers.managed, &layers.system_managed]
+            .into_iter()
+            .find_map(|layer| layer.get("flux_forwarder"))
+            && !value
+                .as_str()
+                .is_some_and(fuigo_extra_ca::fluxrouter::set_flux_forwarder)
+        {
+            fuigo_tty_utils::cli_eprintln!(
+                "warning: ignoring flux_forwarder, use a numeric loopback HTTP(S) base URL such as http://127.0.0.1:8080/v1"
+            );
+        }
+        use_system_proxy(&layers.effective_config_disk_only())
+    });
+    fuigo_extra_ca::system_proxy::set_use_system_proxy(enabled);
+}
+
+fn use_system_proxy(config: &toml::Value) -> bool {
+    config
+        .get("network")
+        .and_then(|network| network.get("use_system_proxy"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// Install the unified-log sink into `fuigo-shell-base`, which dispatches every
 /// trust-set write to it itself. The product binary calls this once at process
 /// start, before any code that can write the trust set; the Config paths call it
@@ -1795,6 +1848,8 @@ pub struct Config {
     pub goal: GoalConfig,
     #[serde(default)]
     pub workflows: WorkflowsConfig,
+    #[serde(default)]
+    pub limits: LimitsConfig,
     /// `[doom_loop_recovery]` section: the shared settings struct.
     /// ONE type serves this TOML table and the remote settings `doom_loop_recovery` object.
     /// See [`crate::util::config::DoomLoopRecoverySettings`].
@@ -1973,6 +2028,12 @@ pub struct Config {
     pub cli_agents: Vec<fuigo_agent::config::AgentDefinition>,
     #[serde(skip)]
     pub cli_agent_overrides: CliAgentOverrides,
+    /// R-136: `agent --permission-mode` was given. Only the bit: the mode itself grants nothing to the agent definition.
+    #[serde(skip)]
+    pub permission_mode_explicit: bool,
+    /// The stdio agent was explicitly launched from the ACP registry.
+    #[serde(skip)]
+    pub acp_registry: bool,
     /// Whether subagent (task tool) support is enabled.
     /// Enabled by default; disabled only via `FUIGO_SUBAGENTS=0` or `[subagents] enabled = false`.
     /// Not remotely gated.
@@ -2093,14 +2154,18 @@ pub struct CliAgentOverrides {
     pub permission_mode: Option<fuigo_agent::config::PermissionMode>,
 }
 impl CliAgentOverrides {
-    /// Apply to the *main-session* agent, which the operator defines directly: the flags are authoritative, so they replace the agent's own fields.
+    /// Apply to the main-session agent: tools and permission mode replace its fields; tool denies add to its own.
     /// Spawned subagents instead layer these on top of an author's definition; see [`Self::apply_to_subagent_definition`].
     pub(crate) fn apply_to_definition(&self, def: &mut fuigo_agent::config::AgentDefinition) {
         if let Some(ref tools) = self.tools {
             def.tools = tools.clone();
         }
         if let Some(ref dt) = self.disallowed_tools {
-            def.disallowed_tools = dt.clone();
+            for tool in dt {
+                if !def.disallowed_tools.contains(tool) {
+                    def.disallowed_tools.push(tool.clone());
+                }
+            }
         }
         if let Some(ref pm) = self.permission_mode {
             def.permission_mode = pm.clone();
@@ -2270,7 +2335,10 @@ mod title_policy_tests {
         let semantic_summary = config.is_feature_enabled(Feature::TurnSummary);
         for policy in [TitlePolicy::Local, TitlePolicy::Host] {
             config.session.title_policy = Some(policy);
-            assert!(!config.is_title_refresh_enabled());
+            assert_eq!(
+                config.title_refresh_gate(),
+                crate::session::post_turn_display::PostTurnGate::Off
+            );
             assert_eq!(
                 config.is_feature_enabled(Feature::TurnSummary),
                 semantic_summary
@@ -2288,10 +2356,13 @@ pub struct SessionConfig {
     pub title_policy: Option<TitlePolicy>,
     /// Context window usage percentage (0-100) at which auto-compact is triggered.
     /// `None` means the user didn't set it.
-    /// The resolver in `crate::util::config::resolve_auto_compact_threshold_percent` falls through to remote tiers and then the hardcoded default 85.
+    /// The resolver in `crate::util::config::resolve_auto_compact_threshold` falls through to remote tiers and then the window-dependent default.
     /// Read this field via the resolver, not directly, to honor the full precedence chain (env, per-model, remote, default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_threshold_percent: Option<u8>,
+    /// Absolute auto-compact cap, including non-interactive sessions. Zero disables the cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_max_tokens: Option<u64>,
     /// When enabled, the session will parse .envrc in the workspace directory and inject the environment variables into bash commands.
     /// Defaults to `true` when unset.
     /// `Option<bool>` so `None` round-trips as absent on disk (managed config wins over default).
@@ -2333,6 +2404,7 @@ impl Default for Config {
             features: Features::default(),
             goal: GoalConfig::default(),
             workflows: WorkflowsConfig::default(),
+            limits: LimitsConfig::default(),
             doom_loop_recovery: crate::util::config::DoomLoopRecoverySettings::default(),
             worktree: WorktreeConfigSection::default(),
             auto_mode: AutoModeConfig::default(),
@@ -2394,6 +2466,8 @@ impl Default for Config {
             remote_settings: None,
             cli_agents: Vec::new(),
             cli_agent_overrides: CliAgentOverrides::default(),
+            permission_mode_explicit: false,
+            acp_registry: false,
             subagents_enabled: true,
             subagents_max_depth: crate::config::SubagentsConfig::DEFAULT_MAX_DEPTH,
             subagents_max_concurrent:
@@ -2435,9 +2509,9 @@ impl Default for Config {
 /// `[features]` booleans read straight off the raw TOML, with no [`Features`] field.
 /// The catch-all in [`Features`] types every such key, so this list only decides which of them are known enough not to warn.
 /// A key missing from it costs a visible false alarm, not a silent hole in the check.
-/// `image_edit` is left out on purpose, because only a pin sets it, so a plain entry in a user's config stays an unrecognized key.
 pub(crate) const UNMIRRORED_BOOLEAN_FEATURES: &[&str] = &[
     "campaigns",
+    "image_edit",
     "remember_mode",
     "remote_fetch",
     "zdr_access_enabled",
@@ -2468,10 +2542,19 @@ fn non_boolean_feature_error(path: &str, value: &toml::Value) -> String {
 /// Config paths read by raw-layer resolvers, not [`Config`] serde fields, so `serde_ignored` must not report them as unrecognized keys.
 const NON_SERDE_CONFIG_PATHS: &[&str] = &[
     crate::util::config::SLASH_COMMAND_TAGS_CONFIG_PATH,
+    "presets",
     // P93: read from the user config file alone (`agent::relay_opt_in`), never through the merged `Config`.
     crate::agent::relay_opt_in::TRUSTED_RELAY_ORIGINS_CONFIG_PATH,
     // u35: the user's own always-approve lock, read from the user config file alone (`user_config_lock`).
     "ui.disable_bypass_permissions_mode",
+    // W-SEC-05 and W-SEC-08 (R-46(1)): fuigo-workspace reads these from the raw config layers.
+    // W-NET-04: `install_system_proxy` reads it before this struct is built.
+    "network.use_system_proxy",
+    "flux_forwarder",
+    "permission.block_writes_outside_working_directories",
+    "auto_mode.ask_tools",
+    // F1/G: read when a `second-opinion` run is launched (`config::workflows_advisor_model`).
+    "workflows.advisor_model",
 ];
 /// [`NON_SERDE_CONFIG_PATHS`] plus the multi-path groups, every registered feature, and every [`UNMIRRORED_BOOLEAN_FEATURES`] key.
 fn is_non_serde_config_path(path: &str) -> bool {
@@ -2646,6 +2729,18 @@ impl Config {
             }
         }
         for (id, provider) in &model_providers {
+            if let Some(builtin) = super::key_discovery::PROVIDERS
+                .iter()
+                .find(|p| p.id != id.as_str() && p.id.eq_ignore_ascii_case(id))
+            {
+                model_provider_warnings.push(
+                    super::config_model_override_parse::ConfigWarning::model_provider(
+                        id, None,
+                        super::config_model_override_parse::ConfigWarningKind::ConflictingFields,
+                        format!("[model_providers.{id}] differs only by case from built-in {} and is treated as its own provider, not as the built-in one", builtin.id),
+                    ),
+                );
+            }
             if let Some(auth) = &provider.auth {
                 let synthetic = model_provider_auth_name(id);
                 if auth_providers.contains_key(&synthetic) {
@@ -2790,6 +2885,29 @@ impl Config {
                     "unrecognized config key".to_owned(),
                 ),
             );
+        }
+        if config
+            .config_models
+            .values()
+            .any(|model| model.prompt_cache_ttl.is_some())
+        {
+            // Resolved entries, because the backend may come from the built-in catalog or a provider.
+            let resolved = resolve_model_list(&config, None);
+            for (key, model) in &config.config_models {
+                if let Some(ttl) = model.prompt_cache_ttl
+                    && let Some(entry) = resolved.get(key)
+                    && let Some(reason) = ttl.unsupported_reason(&entry.info.api_backend)
+                {
+                    config.config_warnings.push(
+                        super::config_model_override_parse::ConfigWarning::model(
+                            key,
+                            Some("prompt_cache_ttl"),
+                            super::config_model_override_parse::ConfigWarningKind::InvalidValue,
+                            reason.to_owned(),
+                        ),
+                    );
+                }
+            }
         }
         super::config_model_override_parse::log_config_warnings(&config.config_warnings);
         if config.fuigo_com_config.oidc.is_none() {
@@ -3024,6 +3142,28 @@ impl Config {
             sa.workflow_max_concurrent,
             remote.and_then(|r| r.workflow_max_concurrent_agents),
         );
+    }
+    /// Remove the `[toolset] disabled` tools from `def`, on top of what its author and the flags removed. Returns what
+    /// to tell the user.
+    pub(crate) fn apply_disabled_tools(
+        &self,
+        def: &mut fuigo_agent::config::AgentDefinition,
+    ) -> Vec<String> {
+        // Explicit opt-outs bind even curated profiles and tools injected later.
+        let mut disabled = self.toolset.disabled.clone();
+        if self.features.entries.flags.get("image_edit") == Some(&false) {
+            disabled.push("image_edit".into());
+        }
+        if self.goal.enabled == Some(false) {
+            disabled.push("update_goal".into());
+        }
+        if disabled.is_empty() {
+            return Vec::new();
+        }
+        let (entries, notes) = resolve_disabled_tools(&disabled, &def.tool_config.tools);
+        def.creation_denied.extend_from_slice(&entries);
+        def.disallowed_tools.extend(entries);
+        notes
     }
     /// Resolve all `#[serde(skip)]` runtime fields that have resolver functions.
     ///
@@ -3273,14 +3413,17 @@ impl Config {
     pub(crate) fn is_session_recap_enabled(&self) -> bool {
         self.is_feature_enabled(Feature::SessionRecap)
     }
-    pub(crate) fn is_turn_summary_enabled(&self) -> bool {
-        self.is_feature_enabled(Feature::TurnSummary)
+    pub(crate) fn turn_summary_gate(&self) -> PostTurnGate {
+        PostTurnGate::from_resolved(&self.feature(Feature::TurnSummary))
     }
     pub(crate) fn is_voice_mode_enabled(&self) -> bool {
         self.is_feature_enabled(Feature::VoiceMode)
     }
     pub(crate) fn is_two_pass_compaction_enabled(&self) -> bool {
         self.is_feature_enabled(Feature::TwoPassCompaction)
+    }
+    pub(crate) fn is_idle_compaction_enabled(&self) -> bool {
+        self.is_feature_enabled(Feature::IdleCompaction)
     }
     pub(crate) fn resolve_telemetry_mode(&self) -> Resolved<TelemetryMode> {
         if let Some(mode) = self.requirements.telemetry.pinned() {
@@ -3462,9 +3605,16 @@ impl Config {
     pub fn is_feature_enabled(&self, feature: Feature) -> bool {
         self.feature(feature).value
     }
-    pub(crate) fn is_title_refresh_enabled(&self) -> bool {
-        self.session.title_policy.unwrap_or_default() == TitlePolicy::Model
-            && self.resolve_title_refresh().value
+    pub(crate) fn title_refresh_gate(&self) -> PostTurnGate {
+        if self.session.title_policy.unwrap_or_default() != TitlePolicy::Model {
+            return PostTurnGate::Off;
+        }
+        let resolved = self.resolve_title_refresh();
+        // Unset it follows `turn_summary`, explicit or not.
+        if resolved.source == ConfigSource::Default {
+            return self.turn_summary_gate();
+        }
+        PostTurnGate::from_resolved(&resolved)
     }
     /// Not a registry row: a row's default is a value, this one is another feature's answer read at call time.
     /// Pinnable anyway, the pin being its own tier.
@@ -3505,7 +3655,7 @@ impl Config {
             .resolve()
     }
     /// `image_edit` tool gate.
-    /// Same denylist / requirement pattern as [`Self::resolve_image_gen`]; no `[features]` key (defaults on).
+    /// Same denylist / requirement pattern as [`Self::resolve_image_gen`]; defaults on.
     pub(crate) fn resolve_image_edit(&self) -> Resolved<bool> {
         use fuigo_tools::implementations::fuigo_build::IMAGE_EDIT_TOOL_NAME;
         if let Some(pinned) = self.requirements.image_edit.pinned() {
@@ -3518,7 +3668,10 @@ impl Config {
         {
             return Resolved::new(false, ConfigSource::Remote);
         }
-        BoolFlag::env("FUIGO_IMAGE_EDIT").default(true).resolve()
+        BoolFlag::env("FUIGO_IMAGE_EDIT")
+            .config(self.features.entries.flags.get("image_edit").copied())
+            .default(true)
+            .resolve()
     }
     /// `image_to_video` / `reference_to_video` (and `/imagine-video`). Default on.
     ///
@@ -4282,6 +4435,7 @@ pub fn apply_remote_settings_side_effects(settings: Option<&crate::util::config:
     crate::util::config::cache_remote_crash_handler_enabled(
         settings.and_then(|s| s.crash_handler_enabled),
     );
+    crate::util::config::cache_remote_idle_compaction(settings);
     apply_external_otel_remote_policy(settings);
     let image_normalize_cache_enabled = settings
         .and_then(|r| r.image_normalize_cache_enabled)
@@ -4342,7 +4496,7 @@ fn with_signed_in_subscription_models(cfg: &Config) -> IndexMap<String, ConfigMo
         for (key, entry) in crate::auth::key_models::model_overrides(
             home,
             |name| std::env::var(name).ok(),
-            |id| cfg.model_providers.get(id).and_then(|p| p.base_url.clone()),
+            &cfg.model_providers,
             own,
         ) {
             merged.entry(key).or_insert(entry);
@@ -4376,6 +4530,7 @@ pub(crate) fn resolve_model_list(
         tracing::debug!(count = defaults.len(), "loaded default models");
         resolved.extend(defaults);
     }
+    let mut catalog_reports = None;
     if let Some(mut prefetched) = prefetched {
         tracing::debug!(count = prefetched.len(), "loaded prefetched models");
         // P192: a remote catalog row never routes to a subscription's own inference endpoint.
@@ -4402,23 +4557,18 @@ pub(crate) fn resolve_model_list(
             }
             !vendor
         });
-        let default_cw = DEFAULT_CONTEXT_WINDOW;
+        // R-54(c): every row's own report, taken before any donor or sibling inheritance moves a value.
+        // A bundled row reports for its pair only where the live catalog has no row for it, so a live pin is
+        // never held at an older bundled figure (R-39(1)).
+        let mut reports = reported_windows(prefetched.values());
+        for (pair, w) in reported_windows(resolved.values()) {
+            reports.entry(pair).or_insert(w);
+        }
+        catalog_reports = Some(reports);
+        // A same-key bundled row donates metadata only; its window is a report for its own pair (R-54(c)).
         for (key, entry) in prefetched.iter_mut() {
             let donor = resolved.get(key);
             if let Some(donor) = donor {
-                if entry.info.context_window.get() == default_cw
-                    && donor.info.context_window.get() != default_cw
-                {
-                    tracing::debug!(
-                        model_key = %key,
-                        model = %entry.info.model,
-                        client_default = default_cw,
-                        inherited = donor.info.context_window.get(),
-                        donor_model = %donor.info.model,
-                        "prefetched model missing context_window, inheriting from hardcoded default"
-                    );
-                    entry.info.context_window = donor.info.context_window;
-                }
                 if entry.info.agent_type == DEFAULT_AGENT_TYPE {
                     entry.info.agent_type.clone_from(&donor.info.agent_type);
                 }
@@ -4439,6 +4589,10 @@ pub(crate) fn resolve_model_list(
             .collect();
         resolved = prefetched;
     }
+    // R-48: what each destination reports for its own (wire model, endpoint) pair, before any user table moves a row.
+    let reported = catalog_reports.unwrap_or_else(|| reported_windows(resolved.values()));
+    // Rows whose window the user set (on the table or its `[model_providers.<id>]`): user > provider.
+    let mut user_window: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Config entries that neither extend a catalog/prefetched base nor set `context_window` carry the 200K fallback;
     // they are the entries a same-slug catalog sibling should donate its real window to (and must never donate)
     let mut window_unset: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -4470,6 +4624,14 @@ pub(crate) fn resolve_model_list(
             }
         });
         let effective = with_provider.as_ref().unwrap_or(model_override);
+        if effective.context_window.is_some()
+            || effective
+                .context_windows
+                .as_ref()
+                .is_some_and(|w| !w.is_empty())
+        {
+            user_window.insert(key.clone());
+        }
         if effective.api_backend.is_some() {
             explicit_api_backend_keys.insert(key.clone());
         }
@@ -4550,40 +4712,45 @@ pub(crate) fn resolve_model_list(
         }
     }
     {
-        let default_cw = DEFAULT_CONTEXT_WINDOW;
-        let donors: std::collections::HashMap<String, (std::num::NonZeroU64, ApiBackend)> =
-            resolved
-                .iter()
-                .filter(|(key, e)| {
-                    e.info.context_window.get() != default_cw && !window_unset.contains(*key)
-                })
-                .map(|(_, e)| {
-                    (
-                        e.info.model.clone(),
-                        (e.info.context_window, e.info.api_backend.clone()),
-                    )
-                })
-                .collect();
+        // Same-slug siblings share the backend. A window is never copied across endpoints (R-54(c)); only a
+        // user's own window for the exact pair sizes a same-pair sibling that reports nothing (user > provider).
+        let donors: std::collections::HashMap<String, ApiBackend> = resolved
+            .iter()
+            .filter(|(key, e)| !e.info.window_unknown && !window_unset.contains(*key))
+            .map(|(_, e)| (e.info.model.clone(), e.info.api_backend.clone()))
+            .collect();
+        let mut user_pairs: std::collections::HashMap<WindowPair, std::num::NonZeroU64> =
+            std::collections::HashMap::new();
+        for (_, e) in resolved.iter().filter(|(k, _)| user_window.contains(*k)) {
+            user_pairs
+                .entry((e.info.model.clone(), pair_endpoint(&e.info.base_url)))
+                .and_modify(|w| *w = (*w).min(e.info.context_window))
+                .or_insert(e.info.context_window);
+        }
+        let mut sized_by_user = Vec::new();
         for (key, entry) in resolved.iter_mut() {
-            if let Some((donor_cw, donor_backend)) = donors.get(&entry.info.model) {
-                if entry.info.context_window.get() == default_cw || window_unset.contains(key) {
-                    tracing::debug!(
-                        model = %entry.info.model,
-                        from = default_cw,
-                        to = donor_cw.get(),
-                        "slug-match: inheriting context_window from sibling catalog entry"
-                    );
-                    entry.info.context_window = *donor_cw;
-                }
-                if !explicit_api_backend_keys.contains(key)
-                    && entry.info.api_backend == ApiBackend::default()
-                    && *donor_backend != ApiBackend::default()
-                {
-                    entry.info.api_backend.clone_from(donor_backend);
-                }
+            if (entry.info.window_unknown || window_unset.contains(key))
+                && !user_window.contains(key)
+                && let Some(w) = user_pairs.get(&(
+                    entry.info.model.clone(),
+                    pair_endpoint(&entry.info.base_url),
+                ))
+            {
+                entry.info.context_window = *w;
+                entry.info.window_unknown = false;
+                sized_by_user.push(key.clone());
+            }
+            if let Some(donor_backend) = donors.get(&entry.info.model)
+                && !explicit_api_backend_keys.contains(key)
+                && entry.info.api_backend == ApiBackend::default()
+                && *donor_backend != ApiBackend::default()
+            {
+                entry.info.api_backend.clone_from(donor_backend);
             }
         }
+        user_window.extend(sized_by_user);
     }
+    apply_known_window_limits(&mut resolved, &reported, &user_window);
     if let Some(ref global_agent_type) = cfg.models.agent_type {
         tracing::warn!(
             global_agent_type = %global_agent_type,
@@ -4604,6 +4771,155 @@ pub(crate) fn resolve_model_list(
     }
     resolved
 }
+type WindowPair = (String, String);
+
+/// Windows each destination reports for its own (wire model, endpoint) pair: the catalog rows (bundled
+/// or prefetched; rows with no reported size excluded) plus every subscription's cached listing. The smallest wins.
+fn reported_windows<'a>(
+    rows: impl Iterator<Item = &'a ModelEntry>,
+) -> std::collections::HashMap<WindowPair, std::num::NonZeroU64> {
+    let mut out = std::collections::HashMap::new();
+    let mut add = |pair: WindowPair, w: std::num::NonZeroU64| {
+        out.entry(pair)
+            .and_modify(|v: &mut std::num::NonZeroU64| *v = (*v).min(w))
+            .or_insert(w);
+    };
+    // R-54(b): only the flag means "no size"; a real 256000 is a report like any other.
+    for e in rows.filter(|e| !e.info.window_unknown) {
+        add(
+            (e.info.model.clone(), pair_endpoint(&e.info.base_url)),
+            e.info.context_window,
+        );
+    }
+    if let Some(home) = fuigo_dirs::resolve_fuigo_home() {
+        for p in crate::auth::subscription::SubscriptionProvider::ALL {
+            let cached = crate::auth::subscription::catalog::cached_context_windows(
+                std::path::Path::new(&home),
+                p,
+            );
+            for (id, w) in cached {
+                if let Some(w) = std::num::NonZeroU64::new(w) {
+                    add((id, pair_endpoint(p.endpoint())), w);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// R-54(d): the one spelling of an endpoint in a window pair: scheme, host, port, path without a trailing slash.
+pub(crate) fn pair_endpoint(url: &str) -> String {
+    match url::Url::parse(url.trim()) {
+        Ok(u) => format!(
+            "{}://{}{}{}",
+            u.scheme(),
+            u.host_str().unwrap_or_default(),
+            u.port().map(|p| format!(":{p}")).unwrap_or_default(),
+            u.path().trim_end_matches('/')
+        ),
+        Err(_) => url.trim().trim_end_matches('/').to_string(),
+    }
+}
+
+/// The working window of a pair nothing is known for (R-33).
+const UNKNOWN_WORKING_WINDOW: std::num::NonZeroU64 = std::num::NonZeroU64::new(200_000).unwrap();
+
+/// R-48 / R-54(a), the one window setter, for resolution and runtime alike: the window of a (wire model,
+/// endpoint) pair given what that destination reports, and whether anything filled it. It is the smallest
+/// known limit: the report, the endpoint cap, the bundled snapshot's input limit and the routed-lane floor.
+/// Only a destination-specific source fills (the report; the snapshot only on a subscription endpoint or
+/// the vendor's own API host, R-51); the cap, the snapshot and the floor otherwise only lower.
+pub(crate) fn window_for_pair(
+    model: &str,
+    base_url: &str,
+    report: Option<std::num::NonZeroU64>,
+) -> (std::num::NonZeroU64, bool) {
+    let snapshot = fuigo_models::snapshot_window(model).and_then(std::num::NonZeroU64::new);
+    let sub = fuigo_sampler::subscription::SubscriptionKind::for_endpoint(base_url).and_then(|k| {
+        crate::auth::subscription::SubscriptionProvider::ALL
+            .into_iter()
+            .find(|p| p.sampling_kind() == k)
+    });
+    let snapshot_fills = sub.is_some() || is_vendor_api_host(base_url);
+    let fill = [report, snapshot.filter(|_| snapshot_fills)]
+        .into_iter()
+        .flatten()
+        .min();
+    // R-54(e): the ChatGPT cap only caps; it never sizes an id nothing else knows.
+    let window = [
+        snapshot,
+        sub.and_then(|p| p.max_context_window()),
+        ROUTER_FLOORS.get(model).copied(),
+    ]
+    .into_iter()
+    .flatten()
+    .fold(fill.unwrap_or(UNKNOWN_WORKING_WINDOW), std::cmp::Ord::min);
+    (window, fill.is_some())
+}
+
+/// R-48: every non-user row's window comes from [`window_for_pair`] at its final pair, fed only that
+/// pair's own report. A user-set window wins outright.
+fn apply_known_window_limits(
+    resolved: &mut IndexMap<String, ModelEntry>,
+    reported: &std::collections::HashMap<WindowPair, std::num::NonZeroU64>,
+    user_window: &std::collections::HashSet<String>,
+) {
+    for (key, entry) in resolved.iter_mut() {
+        if user_window.contains(key) {
+            entry.info.window_user = true;
+            continue;
+        }
+        let info = &mut entry.info;
+        let report = reported
+            .get(&(info.model.clone(), pair_endpoint(&info.base_url)))
+            .copied();
+        let (window, known) = window_for_pair(&info.model, &info.base_url, report);
+        info.context_window = window;
+        info.window_unknown = !known;
+    }
+}
+
+/// R-51: each vendor's official API host. models.dev's provider `api` field is not in the committed
+/// snapshot (it keeps only limits), so the list is pinned. Exact scheme and host: a lookalike never matches.
+const VENDOR_API_HOSTS: [&str; 4] = [
+    "api.openai.com",
+    "api.x.ai",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+];
+
+fn is_vendor_api_host(base_url: &str) -> bool {
+    url::Url::parse(base_url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.port().is_none()
+            && u.host_str().is_some_and(|h| VENDOR_API_HOSTS.contains(&h))
+    })
+}
+
+/// Routed lanes (bundled `model_family == "flux"`, e.g. `flux-auto`, `flux-fast`) advertise their pool
+/// ceiling, so their bundled window is a floor whatever catalog the row came from.
+pub(crate) static ROUTER_FLOORS: std::sync::LazyLock<
+    std::collections::HashMap<String, std::num::NonZeroU64>,
+> = std::sync::LazyLock::new(|| {
+    let flux: Vec<_> = default_models(&EndpointsConfig::default())
+        .into_values()
+        .filter(|e| e.model_family.as_deref() == Some("flux"))
+        .collect();
+    let mut floors: std::collections::HashMap<String, std::num::NonZeroU64> = flux
+        .iter()
+        .map(|e| (e.model.clone(), e.context_window))
+        .collect();
+    // R-64: a variant inherits its parent row's limits (`flux-auto` -> `flux-standard`/`flux-reasoning`).
+    for e in &flux {
+        for v in &e.variants {
+            floors
+                .entry(v.model_id.clone())
+                .or_insert(v.context_window.unwrap_or(e.context_window));
+        }
+    }
+    floors
+});
+
 /// Layer 6 of [`resolve_model_list`]: fold the global `[models].extra_headers` into every model as a base.
 /// The presence check is case-insensitive because the sampler lowers these into an `http::HeaderMap`.
 /// A global `X-Foo` must not shadow a per-model `x-foo`.
@@ -4738,6 +5054,9 @@ pub(crate) fn effective_classifier_supports_re(
 pub struct ModelVariant {
     pub effort: ReasoningEffort,
     pub model_id: String,
+    /// This variant's own window when it differs from its parent row's (a routed lane's per-tier floor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<NonZeroU64>,
 }
 /// JSON-only subset of `ModelEntryConfig`.
 #[derive(Debug, Default, Deserialize)]
@@ -4848,6 +5167,7 @@ fn default_models(endpoints: &EndpointsConfig) -> IndexMap<String, ModelEntryCon
                 price: None,
                 stream_tool_calls: None,
                 laziness_detector: LazinessDetectorPerModelConfig::default(),
+                window_unknown: m.context_window.is_none(),
                 rate_limit_retry_threshold: None,
                 reasoning_summary: None,
             };
@@ -4997,6 +5317,9 @@ pub struct ModelEntryConfig {
     /// Defaults to the all-disabled state via `#[serde(default)]`.
     #[serde(default, skip_serializing_if = "is_default_laziness_detector")]
     pub laziness_detector: LazinessDetectorPerModelConfig,
+    /// True when a remote row reported no size and the bundled snapshot has none: `context_window` is then only the 200K working size.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub window_unknown: bool,
 }
 
 /// Hand-written `Debug` (P70): credential values print as `<redacted>` (headers and query parameters by name only), so a `{:?}` of this type in a log, panic or error cannot disclose them.
@@ -5046,6 +5369,7 @@ impl std::fmt::Debug for ModelEntryConfig {
             stream_tool_calls,
             reasoning_summary,
             laziness_detector,
+            window_unknown,
         } = self;
         f.debug_struct("ModelEntryConfig")
             .field("id", id)
@@ -5105,6 +5429,7 @@ impl std::fmt::Debug for ModelEntryConfig {
             .field("stream_tool_calls", stream_tool_calls)
             .field("reasoning_summary", reasoning_summary)
             .field("laziness_detector", laziness_detector)
+            .field("window_unknown", window_unknown)
             .finish()
     }
 }
@@ -5143,6 +5468,8 @@ pub struct ConfigModelOverride {
     /// Directory containing this model's mTLS client certificate and private key.
     /// Requires one HTTPS `base_url`; an alternate `api_base_url` is rejected.
     pub mtls_cert_dir: Option<PathBuf>,
+    /// How long the provider keeps this model's cached prompt: `5m` or `1h` (messages), `in_memory` or `24h` (responses).
+    pub prompt_cache_ttl: Option<fuigo_sampling_types::PromptCacheTtl>,
     pub name: Option<String>,
     pub description: Option<String>,
     /// `notice = "text"` or `{ text, severity, label }`; blank text clears the inherited notice.
@@ -5177,7 +5504,7 @@ pub struct ConfigModelOverride {
     /// Explicit request-body cap from `[model.<id>]`; overrides the provider's and the `api_backend` default.
     pub max_request_bytes: Option<NonZeroU64>,
     /// Per-model auto-compact threshold override (0-100) from `[model.<id>]`.
-    /// Read directly by `resolve_auto_compact_threshold_percent`.
+    /// Read directly by `resolve_auto_compact_threshold`.
     /// Intentionally NOT merged into `ModelInfo.auto_compact_threshold_percent` so the resolver can keep user-per-model distinct from GB-per-model.
     pub auto_compact_threshold_percent: Option<u8>,
     /// Per-model system-prompt identity; not merged into `ModelInfo` (tiered resolve).
@@ -5213,6 +5540,7 @@ impl std::fmt::Debug for ConfigModelOverride {
             model_family,
             base_url,
             mtls_cert_dir,
+            prompt_cache_ttl,
             name,
             description,
             notice,
@@ -5258,6 +5586,7 @@ impl std::fmt::Debug for ConfigModelOverride {
             .field("model_family", model_family)
             .field("base_url", &base_url.as_deref().map(fuigo_auth::redact_url))
             .field("mtls_cert_dir", mtls_cert_dir)
+            .field("prompt_cache_ttl", prompt_cache_ttl)
             .field("name", name)
             .field("description", description)
             .field("notice", notice)
@@ -5344,6 +5673,9 @@ impl ConfigModelOverride {
         if self.mtls_cert_dir.is_some() {
             entry.mtls_cert_dir.clone_from(&self.mtls_cert_dir);
         }
+        if self.prompt_cache_ttl.is_some() {
+            entry.prompt_cache_ttl = self.prompt_cache_ttl;
+        }
         if self.name.is_some() {
             entry.info.name.clone_from(&self.name);
         }
@@ -5392,6 +5724,7 @@ impl ConfigModelOverride {
         if let Some((cw, choices)) = windows {
             entry.info.context_window = cw;
             entry.info.context_windows = choices;
+            entry.info.window_unknown = false;
         }
         if self.max_request_bytes.is_some() {
             entry.info.max_request_bytes = self.max_request_bytes;
@@ -5536,7 +5869,7 @@ pub struct ModelInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_request_bytes: Option<NonZeroU64>,
     /// Per-model auto-compact threshold (0-100).
-    /// `None` defers to the global / default tiers in `resolve_auto_compact_threshold_percent`.
+    /// `None` defers to the global / default tiers in `resolve_auto_compact_threshold`.
     pub auto_compact_threshold_percent: Option<u8>,
     /// Per-model system-prompt identity (not UI picker `name`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5597,6 +5930,13 @@ pub struct ModelInfo {
     /// See [`LazinessDetectorPerModelConfig`].
     #[serde(default)]
     pub laziness_detector: LazinessDetectorPerModelConfig,
+    /// True when a remote row reported no size and the bundled snapshot has none: `context_window` is then only the 200K working size.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub window_unknown: bool,
+    /// R-48: `context_window` came from the user (`[model.x]` or its `[model_providers.*]`); no runtime report moves it.
+    /// Set by `resolve_model_list`; never serialized.
+    #[serde(skip)]
+    pub window_user: bool,
 }
 
 /// Hand-written `Debug` (P70): credential values print as `<redacted>` (headers and query parameters by name only), so a `{:?}` of this type in a log, panic or error cannot disclose them.
@@ -5647,6 +5987,8 @@ impl std::fmt::Debug for ModelInfo {
             stream_tool_calls,
             reasoning_summary,
             laziness_detector,
+            window_unknown,
+            window_user,
         } = self;
         f.debug_struct("ModelInfo")
             .field("id", id)
@@ -5710,6 +6052,8 @@ impl std::fmt::Debug for ModelInfo {
             .field("stream_tool_calls", stream_tool_calls)
             .field("reasoning_summary", reasoning_summary)
             .field("laziness_detector", laziness_detector)
+            .field("window_unknown", window_unknown)
+            .field("window_user", window_user)
             .finish()
     }
 }
@@ -5783,6 +6127,8 @@ impl ModelInfo {
             price: None,
             stream_tool_calls: None,
             laziness_detector: LazinessDetectorPerModelConfig::default(),
+            window_unknown: false,
+            window_user: false,
             rate_limit_retry_threshold: None,
             reasoning_summary: None,
         }
@@ -5830,6 +6176,8 @@ impl ModelInfo {
             price: entry.price,
             stream_tool_calls: entry.stream_tool_calls,
             laziness_detector: entry.laziness_detector.clone(),
+            window_unknown: entry.window_unknown,
+            window_user: false,
             rate_limit_retry_threshold: entry.rate_limit_retry_threshold,
             reasoning_summary: entry.reasoning_summary,
         }
@@ -5901,6 +6249,9 @@ pub struct ModelEntry {
     /// Local mTLS client identity directory selected with an explicit model-level `base_url`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtls_cert_dir: Option<PathBuf>,
+    /// Prompt-cache lifetime from `[model.<id>] prompt_cache_ttl`; config file only, the catalog never carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_ttl: Option<fuigo_sampling_types::PromptCacheTtl>,
     pub api_key: Option<String>,
     pub env_key: Option<EnvKeys>,
     /// Named credential helper (`[model.<id>] auth_provider = "<name>"`), resolved against `[auth_provider.<name>]` by `resolve_model_list`.
@@ -5918,6 +6269,7 @@ impl std::fmt::Debug for ModelEntry {
         let Self {
             info,
             mtls_cert_dir,
+            prompt_cache_ttl,
             api_key,
             env_key,
             auth_provider,
@@ -5926,6 +6278,7 @@ impl std::fmt::Debug for ModelEntry {
         f.debug_struct("ModelEntry")
             .field("info", info)
             .field("mtls_cert_dir", mtls_cert_dir)
+            .field("prompt_cache_ttl", prompt_cache_ttl)
             .field("api_key", &api_key.as_ref().map(|_| "<redacted>"))
             .field("env_key", env_key)
             .field("auth_provider", auth_provider)
@@ -5944,6 +6297,7 @@ impl ModelEntry {
         Self {
             info,
             mtls_cert_dir: None,
+            prompt_cache_ttl: None,
             api_key: None,
             env_key: None,
             auth_provider: None,
@@ -5957,6 +6311,7 @@ impl ModelEntry {
         Self {
             info: ModelInfo::from_config(entry),
             mtls_cert_dir: None,
+            prompt_cache_ttl: None,
             api_key: entry.api_key.clone(),
             env_key: entry.env_key.clone(),
             auth_provider: None,
@@ -6130,6 +6485,22 @@ pub struct GoalConfig {
     )]
     pub skeptic_models: Vec<crate::util::config::GoalRoleModel>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimitsConfig {
+    pub failover_model: Option<String>,
+    pub max_auto_wait_hours: u64,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            failover_model: None,
+            max_auto_wait_hours: 12,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkflowsConfig {
@@ -6461,6 +6832,7 @@ pub(crate) fn resolve_credentials(
             fuigo_chat_state::AuthType::ApiKey,
         )
     } else if let Some(key) = session_key
+        && crate::auth::launch_credential().is_none_or(|launch| launch.api_key.is_none())
         && session_may_be_sent_to(&info.model, &info.base_url)
     {
         (
@@ -6763,14 +7135,17 @@ fn resolve_aux_model_sampling_config_inner(
         .or_else(|| crate::agent::auth_method::read_fuigo_api_key_env().ok())
         .or_else(|| endpoints.deployment_key.clone());
     if let Some(bearer) = fuigo_bearer {
+        let aux_model = catalog_entry
+            .as_ref()
+            .map_or_else(|| model_id.to_owned(), |e| e.info.model.clone());
+        // R-64: the fallback window comes from the one rule, never a bare 200000 above a known limit.
+        let aux_window = window_for_pair(&aux_model, &inference_base_url, None).0;
         let entry = ModelEntry {
             info: ModelInfo {
                 user_selectable: true,
                 id: None,
                 model_family: None,
-                model: catalog_entry
-                    .map(|e| e.info.model)
-                    .unwrap_or_else(|| model_id.to_owned()),
+                model: aux_model,
                 base_url: inference_base_url,
                 name: None,
                 description: None,
@@ -6782,7 +7157,7 @@ fn resolve_aux_model_sampling_config_inner(
                 extra_headers: IndexMap::new(),
                 query_params: IndexMap::new(),
                 env_http_headers: IndexMap::new(),
-                context_window: NonZeroU64::new(200_000).unwrap(),
+                context_window: aux_window,
                 context_windows: Vec::new(),
                 max_request_bytes: None,
                 notice: None,
@@ -6808,6 +7183,8 @@ fn resolve_aux_model_sampling_config_inner(
                 price: None,
                 stream_tool_calls: None,
                 laziness_detector: LazinessDetectorPerModelConfig::default(),
+                window_unknown: false,
+                window_user: false,
                 rate_limit_retry_threshold: None,
                 reasoning_summary: None,
             },
@@ -6816,6 +7193,7 @@ fn resolve_aux_model_sampling_config_inner(
             auth_provider: None,
             api_base_url: None,
             mtls_cert_dir: None,
+            prompt_cache_ttl: None,
         };
         let credentials = resolve_credentials_enforced(&entry, session_key, disable_api_key_auth);
         let mut sampler = sampling_config_for_model(
@@ -7107,6 +7485,7 @@ pub(crate) fn sampling_config_for_model(
         header_injector: None,
         dispatch_gate: None,
         mtls_cert_dir: model.mtls_cert_dir.clone(),
+        prompt_cache_ttl: model.prompt_cache_ttl,
     };
     if let Some(provider) = model.effective_auth_provider() {
         crate::auth::subscription::inference::configure(
@@ -7224,6 +7603,8 @@ fn resolve_hidden_default_web_search_sampling_config(
             price: None,
             stream_tool_calls: None,
             laziness_detector: LazinessDetectorPerModelConfig::default(),
+            window_unknown: false,
+            window_user: false,
             rate_limit_retry_threshold: None,
             reasoning_summary: None,
         },
@@ -7232,6 +7613,7 @@ fn resolve_hidden_default_web_search_sampling_config(
         auth_provider: None,
         api_base_url: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
     };
     let credentials = resolve_credentials_enforced(&entry, session_key, disable_api_key_auth);
     let mut sampler = sampling_config_for_model(
@@ -7438,3 +7820,14 @@ impl ModelSwitchIncompatibleAgentError {
 #[cfg(test)]
 #[path = "config_tests.rs"]
 mod tests;
+
+#[test]
+fn user_presets_are_recognized_by_the_raw_config_reader() {
+    let raw =
+        toml::from_str::<toml::Value>("[presets.1]\nmodel = 'sample'\npermission_mode = 'ask'")
+            .unwrap();
+    let mut base = toml::Value::try_from(Config::default()).unwrap();
+    crate::config::deep_merge_toml(&mut base, &raw);
+    let (_, unused) = Config::deserialize_collecting_unrecognized(base, &raw).unwrap();
+    assert!(unused.is_empty());
+}

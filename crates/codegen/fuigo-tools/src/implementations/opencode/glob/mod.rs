@@ -258,7 +258,7 @@ impl fuigo_tool_runtime::Tool for GlobTool {
             .arg(&input.pattern);
         // P198 round 3: no excludes. With rules, `--null` records are judged below and a denied file is dropped.
         let mut result_filter = crate::util::read_deny::RgNullStream::new_files(
-            crate::util::read_deny::ResultFilter::new(&cwd, &deny_read_globs),
+            crate::util::read_deny::ResultFilter::new(&cwd, &search_dir, &deny_read_globs),
         );
         let filtering = result_filter.is_active();
         if filtering {
@@ -1107,5 +1107,28 @@ mod tests {
         )
         .await;
         assert!(out.contains("public.txt"), "{out}");
+    }
+
+    /// R-46(5): a glob rooted inside `/proc` drops a process's private files (the filter is built for the search
+    /// root, not the cwd).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn glob_rooted_in_proc_drops_private_files() {
+        let tmp = TempDir::new().unwrap();
+        let output = fuigo_tool_runtime::Tool::run(
+            &GlobTool,
+            test_ctx(test_resources(tmp.path()).into_shared()),
+            GlobInput {
+                pattern: "environ".to_string(),
+                path: Some(format!("/proc/{}", std::process::id())),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !output.tool_output_for_prompt.contains("environ"),
+            "{}",
+            output.tool_output_for_prompt
+        );
     }
 }

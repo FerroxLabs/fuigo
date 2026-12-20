@@ -6,9 +6,11 @@ use crate::discovery::{SubagentEntry, SubagentSource};
 use crate::error::AgentBuildError;
 use crate::prompt::context::{PromptAudience, PromptContext};
 use crate::system_reminder::ReminderPolicy;
+use fuigo_tool_types::SubagentCapabilityMode;
 use fuigo_tools::bridge::ToolBridge;
 use fuigo_tools::computer::types::{AsyncFileSystem, TerminalBackend};
 use fuigo_tools::implementations::fuigo_build::task::model_policy::TaskModelSelection;
+use fuigo_tools::implementations::fuigo_build::task::types::SubagentCapabilityModeExt;
 use fuigo_tools::notification::ToolNotificationHandle;
 use fuigo_tools::registry::types::SessionContext;
 use fuigo_tools::types::tool::ToolKind;
@@ -20,6 +22,64 @@ use std::sync::Arc;
 fn claude_tool_kind(name: &str) -> Option<ToolKind> {
     fuigo_tools::types::kind_for(name)
 }
+pub(crate) fn profile_child_types(definition: &AgentDefinition) -> Option<Vec<String>> {
+    let mut allowed_types;
+    {
+        let mut saw_directive = false;
+        let types: Vec<String> = definition
+            .tools
+            .iter()
+            .filter_map(|t| {
+                let caps = AGENT_TASK_CLASSIFIER_RE.captures(t)?;
+                saw_directive = true;
+                caps.get(1)
+            })
+            .flat_map(|m| m.as_str().split(','))
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>();
+        let types = {
+            let mut seen = std::collections::HashSet::new();
+            types
+                .into_iter()
+                .filter(|t| seen.insert(t.clone()))
+                .collect::<Vec<_>>()
+        };
+        allowed_types = if !saw_directive && !definition.tools.is_empty() {
+            Some(vec![])
+        } else if types.is_empty() {
+            None
+        } else {
+            Some(types)
+        };
+    }
+    if !definition.disallowed_tools.is_empty() {
+        let has_bare_deny = definition.disallowed_tools.iter().any(|d| {
+            AGENT_TASK_CLASSIFIER_RE
+                .captures(d)
+                .is_some_and(|caps| caps.get(1).is_none_or(|m| m.as_str().trim().is_empty()))
+        });
+        if has_bare_deny {
+            allowed_types = Some(vec![]);
+        } else {
+            let denied_types: Vec<String> = definition
+                .disallowed_tools
+                .iter()
+                .filter_map(|d| AGENT_TASK_CLASSIFIER_RE.captures(d)?.get(1))
+                .flat_map(|m| m.as_str().split(','))
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !denied_types.is_empty()
+                && let Some(ref mut allowed) = allowed_types
+            {
+                allowed.retain(|t| !denied_types.iter().any(|d| d.eq_ignore_ascii_case(t)));
+            }
+        }
+    }
+    allowed_types
+}
+
 /// Builds an Agent from an AgentDefinition and session context.
 ///
 /// Two main flows:
@@ -106,7 +166,6 @@ pub struct AgentBuilder {
     background_workflows_enabled: bool,
     ask_user_question_enabled: bool,
     subagent_toggle: HashMap<String, bool>,
-    task_model_slugs: Vec<String>,
     task_model_selection: TaskModelSelection,
     skills_config: crate::prompt::skills::SkillsConfig,
     /// Resolved vendor-compat config governing which vendor (`.claude`/`.cursor`) dirs are scanned for skills / rules / AGENTS.md.
@@ -140,6 +199,12 @@ pub struct AgentBuilder {
     /// Folder-trust verdict for `working_directory`: gates project AGENTS.md/rules and project skills.
     /// Defaults to untrusted, so every host that builds an agent must pass its verdict explicitly.
     project_trusted: bool,
+    /// When the session began; the touch tracker announces, never injects, an instruction file written since. `None`
+    /// (a host with no session record) uses the build time.
+    session_created_at: Option<std::time::SystemTime>,
+    /// The recorded cutoff for a project's files when later than `session_created_at`: a worktree's copy time
+    /// (R-92(A)), with the root of the tree it copied (R-103(3)). `None` judges them by `session_created_at` too.
+    project_rules_cutoff: Option<(std::time::SystemTime, PathBuf)>,
     /// Cap on the session-start skills scan; `None` uses `skill_discovery_timeout()`.
     skill_discovery_timeout: Option<std::time::Duration>,
 }
@@ -259,7 +324,6 @@ impl AgentBuilder {
             background_workflows_enabled: false,
             ask_user_question_enabled: true,
             subagent_toggle: HashMap::new(),
-            task_model_slugs: Vec::new(),
             task_model_selection: TaskModelSelection::default(),
             skills_config: Default::default(),
             compat: Default::default(),
@@ -275,8 +339,25 @@ impl AgentBuilder {
             persisted_announced_skill_names: None,
             preloaded_skills: None,
             project_trusted: false,
+            session_created_at: None,
+            project_rules_cutoff: None,
             skill_discovery_timeout: None,
         }
+    }
+    /// The session's creation time, kept across a resume and a rebuild (R-62).
+    pub fn with_session_created_at(mut self, created_at: std::time::SystemTime) -> Self {
+        self.session_created_at = Some(created_at);
+        self
+    }
+    /// The session's recorded cutoff for project files and the root it was recorded for (R-92(A), R-103(3)); see
+    /// `project_rules_cutoff`. No root judges every tree by `session_created_at`.
+    pub fn with_project_rules_cutoff(
+        mut self,
+        at: std::time::SystemTime,
+        root: Option<PathBuf>,
+    ) -> Self {
+        self.project_rules_cutoff = root.map(|root| (at, root));
+        self
     }
     /// Set the folder-trust verdict for `working_directory`; untrusted omits project instructions and project skills.
     pub fn with_project_trusted(mut self, project_trusted: bool) -> Self {
@@ -599,13 +680,8 @@ impl AgentBuilder {
         self.background_workflows_enabled = enabled;
         self
     }
-    /// Set public model slugs advertised in the FuigoBuild Task description.
-    pub fn with_task_model_slugs(mut self, slugs: Vec<String>) -> Self {
-        self.task_model_slugs = slugs;
-        self
-    }
     /// Whether subagents may be given an explicit model. [`TaskModelSelection::Inherited`] locks every subagent to the
-    /// parent model: the `task` tool does not advertise `model`, its description stops offering model slugs, and a
+    /// parent model: the `task` tool does not advertise `model`, its description stops explaining it, and a
     /// call that names a model is refused. Latched at build time, so a session keeps one answer.
     pub fn with_task_model_selection(mut self, selection: TaskModelSelection) -> Self {
         self.task_model_selection = selection;
@@ -706,7 +782,10 @@ impl AgentBuilder {
     pub async fn build(mut self) -> Result<Agent, AgentBuildError> {
         let mut definition = self.resolve_definition();
         let working_dir_str = self.working_directory.to_str().unwrap_or(".").to_string();
-        let skill_info = if let Some(preloaded) = self.preloaded_skills.take() {
+        let skill_info = if definition.only_reads_files {
+            definition.discover_skills = false;
+            Vec::new()
+        } else if let Some(preloaded) = self.preloaded_skills.take() {
             preloaded
         } else if definition.discover_skills {
             // Session start pays this scan; it must not be able to wedge the session on a slow
@@ -748,15 +827,8 @@ impl AgentBuilder {
         let tool_bridge_builder = ToolBridge::get_builder();
         let state_path = self.state_path.clone().unwrap_or_default();
         let mut tool_config = definition.tool_config.clone();
-        if !definition.inject_default_tools && tool_config.tools.is_empty() {
-            return Err(AgentBuildError::InvalidConfig(format!(
-                "agent '{}' declares a curated toolset (inject_default_tools = false) \
-                 but its tool list is empty; if the toolset is a registry preset \
-                 (e.g. the external harness), the provider crate's register() must run \
-                 at process startup before any agent is built",
-                definition.name
-            )));
-        }
+        let reads_mcp =
+            self.prompt_audience == PromptAudience::Subagent && definition.read_only_keeps_mcp();
         if definition.inject_default_tools {
             if self.memory_backend.is_some() {
                 use fuigo_tools::implementations::memory;
@@ -808,6 +880,15 @@ impl AgentBuilder {
                     .push((&fuigo_tools::implementations::opencode::OpenCodeWriteTool).into());
             }
             ensure_plan_mode_tools(&mut tool_config, !self.is_non_interactive);
+            // Built-in `explore` and `plan` reach the parent's MCP servers; dropped below when there are none.
+            if reads_mcp {
+                tool_config
+                    .tools
+                    .push((&fuigo_tools::implementations::search_tool::SearchTool).into());
+                tool_config
+                    .tools
+                    .push((&fuigo_tools::implementations::use_tool::UseTool).into());
+            }
         }
         let active_agent_message = fuigo_tools::registry::types::ToolConfig::for_tool::<
             fuigo_tools::implementations::fuigo_build::SendSubagentMessageTool,
@@ -831,6 +912,7 @@ impl AgentBuilder {
         }
         // A subagent reaches only its own family, through `send_subagent_message`; the peer tools are not offered to it at all.
         if self.peer_messaging_tools
+            && !definition.has_empty_curated_toolset()
             && self.prompt_audience != crate::prompt::context::PromptAudience::Subagent
         {
             use fuigo_tools::implementations::fuigo_build::{
@@ -931,7 +1013,6 @@ impl AgentBuilder {
             {
                 task_tc.description_override = Some(build_task_description_with(
                     &subagents,
-                    &self.task_model_slugs,
                     self.task_model_selection,
                 ));
             }
@@ -954,6 +1035,7 @@ impl AgentBuilder {
             if !has_satisfier(ToolNamespace::FuigoBuild, "run_terminal_cmd", true)
                 && !has_satisfier(ToolNamespace::FuigoBuildConcise, "run_terminal_cmd", true)
                 && !has_satisfier(ToolNamespace::OpenCode, "bash", false)
+                && !has_satisfier(ToolNamespace::FuigoBuild, "monitor", false)
             {
                 let lifecycle = ["get_task_output", "wait_tasks", "kill_task"];
                 tool_config
@@ -991,39 +1073,22 @@ impl AgentBuilder {
             ni.insert("non_interactive".into(), serde_json::Value::Bool(true));
             merge_tool_params(&mut tool_config, &["FuigoBuild:ask_user_question"], &ni);
         }
-        if !definition.disallowed_tools.is_empty() {
-            let before: std::collections::HashSet<String> =
-                tool_config.tools.iter().map(|tc| tc.id.clone()).collect();
-            tool_config
-                .tools
-                .retain(|tc| !tool_id_matches(&definition.disallowed_tools, &tc.id));
-            let after: std::collections::HashSet<String> =
-                tool_config.tools.iter().map(|tc| tc.id.clone()).collect();
-            let removed: std::collections::HashSet<&String> = before.difference(&after).collect();
-            for d in &definition.disallowed_tools {
-                if AGENT_TASK_CLASSIFIER_RE.is_match(d) {
-                    continue;
-                }
-                let matched = removed.iter().any(|&id| tool_id_eq(d, id));
-                if !matched {
-                    tracing::warn!(agent = %definition.name, tool = %d, "disallowedTools entry matched nothing");
-                }
-            }
+        // Bind the standard file tools after injection and before applying the session and profile restrictions.
+        if definition.only_reads_files {
+            use fuigo_tools::implementations::fuigo_build;
+            tool_config.tools = vec![
+                (&fuigo_build::ReadFileTool).into(),
+                (&fuigo_build::GrepTool).into(),
+                (&fuigo_build::ListDirTool).into(),
+            ];
         }
         // P01. Allowlist entries that matched no known tool, carried onto the built Agent
         // so a caller can tell the user which names did nothing.
         let mut unresolved_allowlist_entries: Vec<String> = Vec::new();
         if !definition.tools.is_empty() {
-            let has_agent_entry = definition
-                .tools
-                .iter()
-                .any(|t| AGENT_TASK_CLASSIFIER_RE.is_match(t));
-            let task_deps = ["task", "get_task_output", "kill_task", "wait_tasks"];
             let registered_tool_ids = tool_bridge_builder.known_tool_ids();
             let present_kinds: std::collections::HashSet<ToolKind> =
                 tool_config.tools.iter().filter_map(|tc| tc.kind).collect();
-            let mut allow_kinds: std::collections::HashSet<ToolKind> =
-                std::collections::HashSet::new();
             let mut unresolved: Vec<&str> = Vec::new();
             let mut recognized_but_unavailable: Vec<&str> = Vec::new();
             for t in &definition.tools {
@@ -1037,13 +1102,8 @@ impl AgentBuilder {
                     continue;
                 }
                 match claude_tool_kind(t) {
-                    Some(kind) => {
-                        if present_kinds.contains(&kind) {
-                            allow_kinds.insert(kind);
-                        } else {
-                            recognized_but_unavailable.push(t);
-                        }
-                    }
+                    Some(kind) if present_kinds.contains(&kind) => {}
+                    Some(_) => recognized_but_unavailable.push(t),
                     None if registered_tool_ids.iter().any(|id| tool_id_eq(t, id)) => {
                         recognized_but_unavailable.push(t);
                     }
@@ -1069,12 +1129,9 @@ impl AgentBuilder {
             // resolve still bind. That is the same shape as the
             // `recognized_but_unavailable` branch just above, which already ignores
             // unusable entries while keeping the allowlist in force.
-            tool_config.tools.retain(|tc| {
-                tool_id_matches(&definition.tools, &tc.id)
-                    || tc.kind.is_some_and(|k| allow_kinds.contains(&k))
-                    || (has_agent_entry && task_deps.contains(&short_tool_name(&tc.id)))
-                    || matches!(tc.kind, Some(ToolKind::SearchTool | ToolKind::UseTool))
-            });
+            tool_config
+                .tools
+                .retain(|tc| definition.selector_allows(&tc.id, tc.kind));
             if unresolved.is_empty() {
                 tracing::debug!(agent = %definition.name, allowed = ?definition.tools, "tools allowlist applied");
             } else {
@@ -1090,61 +1147,20 @@ impl AgentBuilder {
                     unresolved.iter().map(|t| (*t).to_string()).collect();
             }
         }
+        let allow = definition.session_tools_allowlist.as_deref();
         tool_config
             .tools
-            .retain(|tc| definition.session_tools_allowed(&tc.id));
+            .retain(|tc| allow.is_none_or(|a| tool_id_matches(a, &tc.id)));
+        definition.allowed_subagent_types = profile_child_types(&definition);
+        if let Some(types) = definition
+            .profile_grant
+            .as_ref()
+            .and_then(|g| g.child_types.as_ref())
         {
-            let mut saw_directive = false;
-            let types: Vec<String> = definition
-                .tools
-                .iter()
-                .filter_map(|t| {
-                    let caps = AGENT_TASK_CLASSIFIER_RE.captures(t)?;
-                    saw_directive = true;
-                    caps.get(1)
-                })
-                .flat_map(|m| m.as_str().split(','))
-                .map(|s| s.trim().to_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>();
-            let types = {
-                let mut seen = std::collections::HashSet::new();
-                types
-                    .into_iter()
-                    .filter(|t| seen.insert(t.clone()))
-                    .collect::<Vec<_>>()
-            };
-            definition.allowed_subagent_types = if !saw_directive && !definition.tools.is_empty() {
-                Some(vec![])
-            } else if types.is_empty() {
-                None
-            } else {
-                Some(types)
-            };
-        }
-        if !definition.disallowed_tools.is_empty() {
-            let has_bare_deny = definition.disallowed_tools.iter().any(|d| {
-                AGENT_TASK_CLASSIFIER_RE
-                    .captures(d)
-                    .is_some_and(|caps| caps.get(1).is_none_or(|m| m.as_str().trim().is_empty()))
-            });
-            if has_bare_deny {
-                definition.allowed_subagent_types = Some(vec![]);
-            } else {
-                let denied_types: Vec<String> = definition
-                    .disallowed_tools
-                    .iter()
-                    .filter_map(|d| AGENT_TASK_CLASSIFIER_RE.captures(d)?.get(1))
-                    .flat_map(|m| m.as_str().split(','))
-                    .map(|s| s.trim().to_lowercase())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !denied_types.is_empty()
-                    && let Some(ref mut allowed) = definition.allowed_subagent_types
-                {
-                    allowed.retain(|t| !denied_types.iter().any(|d| d.eq_ignore_ascii_case(t)));
-                }
-            }
+            definition
+                .allowed_subagent_types
+                .get_or_insert_with(|| types.clone())
+                .retain(|t| types.contains(t));
         }
         {
             let mut task_params = serde_json::Map::new();
@@ -1156,10 +1172,9 @@ impl AgentBuilder {
             }
         }
         if definition.allowed_subagent_types.as_deref() == Some(&[]) {
-            let task_deps = ["task", "get_task_output", "kill_task", "wait_tasks"];
             tool_config
                 .tools
-                .retain(|tc| !task_deps.contains(&short_tool_name(&tc.id)));
+                .retain(|tc| short_tool_name(&tc.id) != "task");
             for tc in &mut tool_config.tools {
                 if short_tool_name(&tc.id) == "run_terminal_cmd" {
                     let params = tc.params.get_or_insert_with(Default::default);
@@ -1173,7 +1188,65 @@ impl AgentBuilder {
                 !fuigo_tools::implementations::fuigo_build::is_workflow_tool(tool.kind, &tool.id)
             });
         }
-        let use_backend_search = self.backend_search;
+        // The one place a subagent's capability mode binds the finished list: nothing may add a tool below this. A main
+        // agent's profile is not limited by its mode (it never was).
+        // Strict agents (hook, judge, advisor) go further: they also drop web, plan, memory and MCP. Join them here.
+        if self.prompt_audience == PromptAudience::Subagent
+            && let Some(mode) = definition.capability_mode
+        {
+            if mode == SubagentCapabilityMode::ReadOnly {
+                // An agent file may list a tool without its kind, or with a wrong one.
+                let kinds = tool_bridge_builder.known_tool_kinds();
+                for tool in &mut tool_config.tools {
+                    tool.kind = kinds.get(&tool.id).copied().or(tool.kind);
+                }
+                // `memory:` notes need these two editing tools, and no other: the session limits them to the notes folder.
+                let mut kept = tool_config.tools.clone();
+                kept.retain(|tool| match tool.kind {
+                    Some(ToolKind::SearchTool | ToolKind::UseTool) => reads_mcp,
+                    _ => {
+                        definition.memory.is_some()
+                            && ["FuigoBuild:search_replace", "OpenCode:write"]
+                                .contains(&tool.id.as_str())
+                    }
+                });
+                mode.filter_tool_config(&mut tool_config);
+                tool_config.tools.extend(kept);
+            }
+            let mut ceiling = serde_json::Map::new();
+            ceiling.insert("capability_mode".into(), mode.as_str().into());
+            merge_tool_params(&mut tool_config, &["FuigoBuild:task"], &ceiling);
+        }
+        {
+            let mut deny = definition.disallowed_tools.clone();
+            deny.extend(definition.session_tools_denylist.iter().flatten().cloned());
+            let unmet = |cfg: &fuigo_tools::registry::types::ToolServerConfig| {
+                tool_bridge_builder
+                    .validate_config(cfg)
+                    .into_iter()
+                    .filter(|e| e.category.as_deref() == Some("requirements"))
+                    .map(|e| e.tool)
+                    .collect::<Vec<_>>()
+            };
+            tool_config
+                .tools
+                .retain(|tc| !tool_id_matches(&deny, &tc.id));
+            if let Some(grant) = &definition.profile_grant {
+                tool_config.tools.retain(|tc| grant.allows(&tc.id));
+            }
+            while let Some(id) = unmet(&tool_config).into_iter().next() {
+                let before = tool_config.tools.len();
+                tool_config.tools.retain(|tc| tc.id != id);
+                if tool_config.tools.len() == before {
+                    break; // not a tool of ours: finalize reports it as it always did
+                }
+                fuigo_config::mcp_bearer_file::record_note(format!(
+                    "[toolset] disabled: {} removed because its support tool is off.",
+                    short_tool_name(&id)
+                ));
+            }
+        }
+        let use_backend_search = self.backend_search && !definition.only_reads_files;
         let web_search_enabled = self.web_search_config.is_enabled();
         let tool_bridge = ToolBridge::finalize_builder(
             tool_bridge_builder,
@@ -1210,6 +1283,9 @@ impl AgentBuilder {
         )
         .await
         .map_err(|e| AgentBuildError::ToolError(e.to_string()))?;
+        if definition.only_reads_files {
+            tool_bridge.toolset().seal();
+        }
         if let Some(bytes) = self.mcp_max_output_bytes {
             tool_bridge.toolset().resources.lock().await.insert(
                 fuigo_tools::types::resources::TruncationCfg(
@@ -1223,62 +1299,55 @@ impl AgentBuilder {
         if let Some(names) = self.persisted_announced_skill_names {
             tool_bridge.restore_announced_skill_names(names).await;
         }
-        let mut agents_md_files = if definition.agents_md {
-            crate::prompt::agents_md::read_agents_config_with_paths(
+        let mut startup_rules = if definition.agents_md {
+            crate::prompt::agents_md::read_startup_rules_with_paths(
                 &working_dir_str,
                 self.compat,
                 self.project_trusted,
+                reminders_enabled(&tool_bridge).await,
             )
             .await
         } else {
-            vec![]
+            crate::prompt::agents_md::StartupRules::default()
         };
+        // R-68, R-81(1)(2): a rebuild or resume judges start-up text and descriptions against the session start too;
+        // a file written since is left out here and the next touch announces it by path.
+        let cutoffs = self.session_created_at.map(|rules| {
+            crate::prompt::agents_md::rule_cutoffs(
+                rules,
+                self.project_rules_cutoff
+                    .as_ref()
+                    .map(|(at, root)| (*at, root.as_path())),
+                &self.working_directory,
+            )
+        });
+        let dropped = cutoffs
+            .clone()
+            .map(|cutoffs| {
+                crate::prompt::agents_md::drop_written_since(&mut startup_rules, cutoffs)
+            })
+            .unwrap_or_default();
+        let mut agents_md_files = startup_rules.files;
+        let mut instruction_seed = instruction_seed(
+            startup_rules.held,
+            startup_rules.agent_fetched,
+            cutoffs.unwrap_or_else(|| std::time::SystemTime::now().into()),
+            self.working_directory.clone(),
+        );
+        instruction_seed.announce = dropped;
         {
-            let initial_paths: Vec<PathBuf> = agents_md_files
-                .iter()
-                .map(|c| PathBuf::from(&c.file_path))
-                .collect();
-            let git_root = git2::Repository::discover(&self.working_directory)
-                .ok()
-                .and_then(|repo| repo.workdir().map(|p| p.to_path_buf()));
-            let gitignore = crate::prompt::ignore::build_gitignore(git_root.as_deref());
-            let canonical_cwd = dunce::canonicalize(&self.working_directory)
-                .unwrap_or_else(|_| self.working_directory.clone());
-            let canonical_root = git_root.as_ref().and_then(|r| dunce::canonicalize(r).ok());
-            let chain: Vec<PathBuf> = if let Some(ref root) = canonical_root {
-                let mut dirs = Vec::new();
-                let mut current = Some(canonical_cwd.as_path());
-                while let Some(dir) = current {
-                    dirs.push(dir.to_path_buf());
-                    if dir == root.as_path() {
-                        break;
-                    }
-                    current = dir.parent();
-                }
-                dirs
-            } else {
-                vec![]
-            };
-            if let Some(gi) = gitignore.as_ref()
-                && let Some(root) = git_root.as_ref()
-            {
-                tool_bridge
-                    .seed_gitignore_filter(gi.clone(), root.clone())
-                    .await;
-            }
-            // Runtime (nested) AGENTS.md discovery walks up to the git root; without one the tracker discovers nothing.
-            // An untrusted project must not get instructions injected when a file under its tree is read.
-            let agents_md_discovery_root =
-                agents_md_discovery_root(self.project_trusted, git_root.as_deref());
-            tool_bridge
-                .seed_agents_md(
-                    initial_paths,
-                    agents_md_discovery_root,
-                    chain,
-                    gitignore,
-                    self.compat,
-                )
-                .await;
+            let git_root = seed_instruction_tracker(
+                &tool_bridge,
+                &self.working_directory,
+                agents_md_files
+                    .iter()
+                    .map(|c| PathBuf::from(&c.file_path))
+                    .collect(),
+                self.project_trusted,
+                self.compat,
+                instruction_seed,
+            )
+            .await;
             let listing_skills = if preloaded_skill_paths.is_empty() {
                 skill_info.clone()
             } else {
@@ -1353,10 +1422,10 @@ impl AgentBuilder {
         }
         let mut hosted_tools = Vec::new();
         if use_backend_search {
-            if web_search_enabled && definition.hosted_tool_allowed("web_search") {
+            if web_search_enabled && definition.permits_hosted("web_search") {
                 hosted_tools.push(fuigo_sampling_types::HostedTool::WebSearch { options: None });
             }
-            if definition.hosted_tool_allowed("x_search") {
+            if definition.permits_hosted("x_search") {
                 hosted_tools.push(fuigo_sampling_types::HostedTool::XSearch { options: None });
             }
             fuigo_sampling_types::apply_tool_overrides(
@@ -1444,38 +1513,23 @@ fn builtin_tools_fragment(name: BuiltinAgentName) -> String {
         )
 }
 const TASK_MODEL_PARAM: &str = "${{ params.task.model }}";
-/// Under [`TaskModelSelection::Inherited`] the description offers no slugs and names no `model` argument.
+/// Under [`TaskModelSelection::Inherited`] the description names no `model` argument.
 fn inherited_model_guidance() -> String {
     "\n\nEvery subagent runs on the same model as the parent agent in this session.".to_string()
 }
-fn task_model_guidance(model_slugs: &[String]) -> String {
-    let mut model_slugs = model_slugs.to_vec();
-    model_slugs.sort_unstable();
-    model_slugs.dedup();
-    if model_slugs.is_empty() {
-        return format!(
-            "\n\nNo explicit model slugs are currently available. \
-             Omit `{TASK_MODEL_PARAM}` to inherit the parent model."
-        );
-    }
-    let model_list = model_slugs
-        .into_iter()
-        .map(|slug| format!("- {slug}"))
-        .collect::<Vec<_>>()
-        .join("\n");
+/// Names no model: the list changes when `/v1/models` answers late, and this text is part of the prefix a provider caches.
+/// The refusal of an unknown name (`TaskModelValidator`) lists the names this user may choose.
+fn task_model_guidance() -> String {
     format!(
-        "\n\nIf the user explicitly asks for the model of a subagent/task, you may ONLY use model slugs from this list:\n\
-         {model_list}\n\n\
+        "\n\nIf the user explicitly asks for the model of a subagent/task, pass that name as `{TASK_MODEL_PARAM}`; \
+         an unknown name returns an error that lists the valid ones. \
          If the user does not explicitly request a model, omit `{TASK_MODEL_PARAM}` to inherit the parent model."
     )
 }
 /// [`build_task_description_with`] for a session whose subagents may be given an explicit model.
 #[cfg(test)]
-pub(crate) fn build_task_description(
-    subagents: &[SubagentEntry],
-    model_slugs: &[String],
-) -> String {
-    build_task_description_with(subagents, model_slugs, TaskModelSelection::Selectable)
+pub(crate) fn build_task_description(subagents: &[SubagentEntry]) -> String {
+    build_task_description_with(subagents, TaskModelSelection::Selectable)
 }
 /// Build the Task tool description with the effective subagent list, for a session whose subagent model choice is
 /// `selection`.
@@ -1486,7 +1540,6 @@ pub(crate) fn build_task_description(
 /// User-defined entries carry `None` so their raw `description` is used verbatim (markdown is fine; it's model-facing text).
 pub(crate) fn build_task_description_with(
     subagents: &[SubagentEntry],
-    model_slugs: &[String],
     selection: TaskModelSelection,
 ) -> String {
     let descriptors: Vec<fuigo_tool_types::SubagentDescriptor> = subagents
@@ -1505,7 +1558,7 @@ pub(crate) fn build_task_description_with(
         .collect();
     let mut description = fuigo_tool_types::build_task_description(&descriptors, &TASK_TOOL_NAMING);
     description.push_str(&match selection {
-        TaskModelSelection::Selectable => task_model_guidance(model_slugs),
+        TaskModelSelection::Selectable => task_model_guidance(),
         TaskModelSelection::Inherited => inherited_model_guidance(),
     });
     description
@@ -1530,6 +1583,39 @@ fn resolve_shell_for_prompt() -> String {
 mod tests {
     use super::*;
     use crate::config::AgentScope;
+    #[tokio::test]
+    async fn r331_hashline_grant_at_start_and_wake() {
+        use fuigo_tools::implementations::fuigo_build_hashline::HashlineReadTool;
+        let mut def = AgentDefinition::builtin_defaults("reader", "Read only");
+        def.inject_default_tools = false;
+        def.tool_config
+            .tools
+            .retain(|t| t.id == "FuigoBuild:read_file");
+        let grant = def.profile_grant().unwrap();
+        def.profile_grant = Some(Arc::new(grant.clone()));
+        def.override_file_tools(vec![(&HashlineReadTool).into()]);
+        let (agent, _) = round2_build(def.clone(), false).await;
+        assert_eq!(round2_names(&agent).await, ["hashline_read"]);
+        grant.constrain(&mut def);
+        let (agent, _) = round2_build(def, false).await;
+        assert_eq!(round2_names(&agent).await, ["hashline_read"]);
+    }
+
+    #[test]
+    fn r331_injection_can_gain_new_tools() {
+        let mut def = AgentDefinition::builtin_defaults("custom", "With defaults");
+        def.disallowed_tools.push("read_file".into());
+        let grant = def.profile_grant().unwrap();
+        assert!(!grant.allows("FuigoBuild:read_file"));
+        assert!(grant.allows("FuigoBuild:future_tool"));
+        def.inject_default_tools = false;
+        assert!(
+            !def.profile_grant()
+                .unwrap()
+                .allows("FuigoBuild:future_tool")
+        );
+    }
+
     async fn active_agent_message_tool_count(enabled: Option<bool>, predeclared: bool) -> usize {
         use fuigo_tools::computer::local::LocalTerminalBackend;
         let mut definition = crate::config::AgentDefinition::default_fuigo_build();
@@ -1665,7 +1751,7 @@ mod tests {
                 SubagentSource::Builtin(BuiltinAgentName::Explore),
             ),
         ];
-        let desc = build_task_description(&subagents, &[]);
+        let desc = build_task_description(&subagents);
         assert!(
             desc.contains(
                 "Has access to: ${{ tools.by_kind.execute }}, ${{ tools.by_kind.read }}, ${{ tools.by_kind.edit }}, ${{ tools.by_kind.list }}, ${{ tools.by_kind.search }}${%- if tools.by_kind.web_search %}, ${{ tools.by_kind.web_search }}${%- endif %}${%- if tools.by_kind.plan %}, and ${{ tools.by_kind.plan }}${%- endif %}."
@@ -1690,7 +1776,7 @@ mod tests {
                 scope: AgentScope::Project,
             },
         )];
-        let desc = build_task_description(&subagents, &[]);
+        let desc = build_task_description(&subagents);
         assert!(desc.contains("- **code-reviewer**: Reviews code for bugs and style issues."));
         assert!(
             !desc.contains(fuigo_tool_types::GENERAL_PURPOSE_SUBAGENT.tools_template),
@@ -1706,7 +1792,7 @@ mod tests {
                 scope: AgentScope::User,
             },
         )];
-        let desc = build_task_description(&subagents, &[]);
+        let desc = build_task_description(&subagents);
         assert!(
             desc.contains("${{ some.template }}"),
             "template-like syntax in user descriptions should be rendered verbatim"
@@ -1727,7 +1813,7 @@ mod tests {
                 path: std::path::PathBuf::new(),
             },
         }];
-        let desc = build_task_description(&subagents, &[]);
+        let desc = build_task_description(&subagents);
         assert!(
             desc.contains("- **notes**: My custom notes agent."),
             "a project agent should use its own description"
@@ -1744,7 +1830,7 @@ mod tests {
             "Explore.",
             SubagentSource::Builtin(BuiltinAgentName::Explore),
         )];
-        let desc = build_task_description(&subagents, &[]);
+        let desc = build_task_description(&subagents);
         assert!(
             desc.contains("${{ tools.by_kind.task }}"),
             "should use tools.by_kind.task template variable"
@@ -1763,31 +1849,6 @@ mod tests {
         );
     }
     #[test]
-    fn build_task_description_lists_public_model_slugs() {
-        let subagents = vec![entry(
-            "explore",
-            "Explore.",
-            SubagentSource::Builtin(BuiltinAgentName::Explore),
-        )];
-        let desc = build_task_description(
-            &subagents,
-            &["zeta".to_string(), "alpha".to_string(), "alpha".to_string()],
-        );
-        assert!(desc.contains("- alpha\n- zeta"));
-        assert!(desc.contains("${{ params.task.model }}"));
-    }
-    #[test]
-    fn build_task_description_handles_empty_model_catalog() {
-        let subagents = vec![entry(
-            "explore",
-            "Explore.",
-            SubagentSource::Builtin(BuiltinAgentName::Explore),
-        )];
-        let desc = build_task_description(&subagents, &[]);
-        assert!(desc.contains("${{ params.task.model }}"));
-        assert!(!desc.contains("- alpha"));
-    }
-    #[test]
     fn task_model_guidance_resolves_model_param_override() {
         use fuigo_tools::types::template_renderer::TemplateRenderer;
         use fuigo_tools::types::tool::ToolKind;
@@ -1799,7 +1860,7 @@ mod tests {
             )]),
         );
         let rendered = renderer
-            .render(&task_model_guidance(&["alpha".to_string()]))
+            .render(&task_model_guidance())
             .expect("model guidance should render");
         assert!(rendered.contains("`child_model`"));
         assert!(!rendered.contains("params.task.model"));
@@ -1822,7 +1883,7 @@ mod tests {
             "GP agent.",
             SubagentSource::Builtin(BuiltinAgentName::GeneralPurpose),
         )];
-        let desc = build_task_description(&subagents, &[]);
+        let desc = build_task_description(&subagents);
         assert!(
             desc.contains("resume_from"),
             "should reference the resume_from parameter"
@@ -2163,7 +2224,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn curated_empty_toolset_fails_agent_build() {
+    async fn curated_empty_toolset_stays_empty() {
         use fuigo_tools::computer::local::LocalTerminalBackend;
         use fuigo_tools::notification::ToolNotificationHandle;
         let mut profile = crate::config::AgentDefinition::default_fuigo_build();
@@ -2175,17 +2236,13 @@ mod tests {
             ToolNotificationHandle::noop(),
         )
         .from_definition(profile)
+        .with_peer_messaging_tools(true)
+        .with_backend_search(true)
         .build()
-        .await;
-        match result {
-            Ok(_) => panic!("empty curated toolset must be rejected at build time"),
-            Err(err) => {
-                assert!(
-                    matches!(err, AgentBuildError::InvalidConfig(_)),
-                    "expected InvalidConfig, got: {err:?}"
-                )
-            }
-        }
+        .await
+        .unwrap();
+        assert!(result.tool_definitions().await.is_empty());
+        assert!(result.hosted_tools().is_empty());
     }
     /// The ask_user_question params merge must run after `ensure_plan_mode_tools`.
     /// A profile that does NOT pre-declare the tool still gets the shell-resolved timeout params on the injected instance.
@@ -2395,6 +2452,339 @@ mod tests {
         .build()
         .await
         .unwrap()
+    }
+    async fn round2_build(
+        def: crate::config::AgentDefinition,
+        subagents: bool,
+    ) -> (crate::agent::Agent, Vec<String>) {
+        let scope = fuigo_config::key_naming::NoticeScope::new();
+        let agent = scope
+            .scoped(
+                AgentBuilder::new(
+                    std::env::temp_dir(),
+                    Arc::new(fuigo_tools::computer::local::LocalTerminalBackend::new()),
+                    fuigo_tools::notification::ToolNotificationHandle::noop(),
+                )
+                .from_definition(def)
+                .with_subagents_enabled(subagents)
+                .build(),
+            )
+            .await
+            .expect("the session starts");
+        (agent, scope.notes())
+    }
+    async fn round2_names(agent: &crate::agent::Agent) -> Vec<String> {
+        agent
+            .tool_definitions()
+            .await
+            .iter()
+            .map(|d| d.function.name.clone())
+            // The MCP meta tools outlive any `tools` allowlist (`restrictive_allowlist_keeps_mcp_access`)
+            .filter(|n| n != "search_tool" && n != "use_tool")
+            .collect()
+    }
+    #[tokio::test]
+    async fn round3_removed_read_file_removes_editor() {
+        for session_allowlist in [false, true] {
+            let mut def = crate::config::AgentDefinition::default_fuigo_build();
+            if session_allowlist {
+                def.session_tools_allowlist = Some(vec!["read_file".into()]);
+            } else {
+                def.tools = vec!["read_file".into()];
+            }
+            let (entries, notes) = crate::config::resolve_disabled_tools(
+                &["read_file".into()],
+                &def.tool_config.tools,
+            );
+            assert!(notes.is_empty(), "{notes:?}");
+            def.disallowed_tools = entries;
+            let (agent, notes) = round2_build(def, true).await;
+            assert!(round2_names(&agent).await.is_empty());
+            assert!(notes.is_empty(), "{notes:?}");
+        }
+        for source in ["profile", "disabled", "session", "allowlist", "tool_config"] {
+            let mut def = crate::config::AgentDefinition::default_fuigo_build();
+            def.tools = vec!["read_file".into(), "search_replace".into()];
+            match source {
+                "disabled" => {
+                    def.disallowed_tools = crate::config::resolve_disabled_tools(
+                        &["read_file".into()],
+                        &def.tool_config.tools,
+                    )
+                    .0;
+                }
+                "session" => def.session_tools_denylist = Some(vec!["read_file".into()]),
+                "allowlist" => def.tools = vec!["search_replace".into()],
+                "tool_config" => {
+                    def.tools.clear();
+                    def.inject_default_tools = false;
+                    def.tool_config
+                        .tools
+                        .retain(|tc| short_tool_name(&tc.id) == "search_replace");
+                }
+                _ => def.disallowed_tools = vec!["read_file".into()],
+            }
+            let (agent, notes) = round2_build(def, true).await;
+            assert!(round2_names(&agent).await.is_empty(), "{source}");
+            assert_eq!(
+                notes,
+                ["[toolset] disabled: search_replace removed because its support tool is off."],
+                "{source}"
+            );
+        }
+    }
+    #[tokio::test]
+    async fn round3_removals_are_transitive() {
+        let mut def = crate::config::AgentDefinition::default_fuigo_build();
+        def.tools = ["run_terminal_cmd", "Agent"].map(String::from).into();
+        def.disallowed_tools = vec!["get_task_output".into()];
+        let (agent, notes) = round2_build(def, true).await;
+        assert!(round2_names(&agent).await.is_empty());
+        assert_eq!(notes.len(), 4, "{notes:?}");
+        for name in ["run_terminal_cmd", "task", "kill_task", "wait_tasks"] {
+            let expected =
+                format!("[toolset] disabled: {name} removed because its support tool is off.");
+            assert_eq!(
+                notes.iter().filter(|n| **n == expected).count(),
+                1,
+                "{notes:?}"
+            );
+        }
+    }
+    #[tokio::test]
+    async fn round2_disabled_codex_visible_name() {
+        let mut def = crate::config::AgentDefinition::codex();
+        let (base, _) = round2_build(def.clone(), true).await;
+        let base = base.tool_definitions().await;
+        assert!(base.iter().any(|d| d.function.name == "grep_files"));
+        let (entries, notes) =
+            crate::config::resolve_disabled_tools(&["grep_files".into()], &def.tool_config.tools);
+        assert!(notes.is_empty(), "{notes:?}");
+        def.disallowed_tools = entries;
+        let (agent, notes) = round2_build(def, true).await;
+        assert!(notes.is_empty(), "{notes:?}");
+        let expected: Vec<_> = base
+            .into_iter()
+            .filter(|d| d.function.name != "grep_files")
+            .collect();
+        // `spawn_subagent` lists the tools a child has, so its text loses the name too
+        let rest = |defs: Vec<_>| {
+            let mut v = serde_json::to_value(defs).unwrap();
+            v.as_array_mut()
+                .unwrap()
+                .retain(|d| d["function"]["name"] != "spawn_subagent");
+            v
+        };
+        assert_eq!(rest(agent.tool_definitions().await), rest(expected));
+    }
+    #[tokio::test]
+    async fn round2_monitor_keeps_controls_unless_named() {
+        for subagents in [false, true] {
+            let mut def = crate::config::AgentDefinition::default_fuigo_build();
+            def.disallowed_tools = vec!["task".into(), "run_terminal_cmd".into()];
+            let (agent, notes) = round2_build(def.clone(), subagents).await;
+            let names = round2_names(&agent).await;
+            for name in [
+                "monitor",
+                "get_command_or_subagent_output",
+                "kill_command_or_subagent",
+            ] {
+                assert!(names.iter().any(|n| n == name), "{names:?}");
+            }
+            assert!(notes.is_empty(), "{notes:?}");
+            assert!(
+                !names
+                    .iter()
+                    .any(|n| n == "spawn_subagent" || n == "run_terminal_command")
+            );
+            def.disallowed_tools
+                .extend(["get_task_output".into(), "kill_task".into()]);
+            let (agent, _) = round2_build(def.clone(), subagents).await;
+            let names = round2_names(&agent).await;
+            assert!(names.iter().any(|n| n == "monitor"));
+            assert!(
+                !names
+                    .iter()
+                    .any(|n| n == "get_command_or_subagent_output"
+                        || n == "kill_command_or_subagent")
+            );
+            def.disallowed_tools = vec!["task".into(), "run_terminal_cmd".into(), "monitor".into()];
+            let (agent, _) = round2_build(def, subagents).await;
+            let names = round2_names(&agent).await;
+            assert!(
+                !names
+                    .iter()
+                    .any(|n| n == "get_command_or_subagent_output"
+                        || n == "kill_command_or_subagent")
+            );
+        }
+    }
+    #[tokio::test]
+    async fn round2_allowlist_drops_missing_support_with_one_note() {
+        for session_allowlist in [false, true] {
+            let mut def = crate::config::AgentDefinition::default_fuigo_build();
+            let tools = vec!["read_file".into(), "scheduler_list".into()];
+            if session_allowlist {
+                def.session_tools_allowlist = Some(tools);
+            } else {
+                def.tools = tools;
+            }
+            let (agent, notes) = round2_build(def, true).await;
+            assert_eq!(round2_names(&agent).await, ["read_file"]);
+            assert_eq!(
+                notes,
+                ["[toolset] disabled: scheduler_list removed because its support tool is off."]
+            );
+        }
+    }
+    /// `[toolset] disabled`: every tool the user may name can be named alone, and the session still starts. The tools
+    /// that are there only for it go with it; nothing else does.
+    #[tokio::test]
+    async fn any_one_tool_can_be_disabled() {
+        let names = |agent: &crate::agent::Agent| {
+            let bridge = std::sync::Arc::clone(agent.tool_bridge());
+            async move {
+                bridge
+                    .tool_definitions()
+                    .await
+                    .iter()
+                    .map(|d| d.function.name.clone())
+                    .collect::<Vec<_>>()
+            }
+        };
+        let build = |disallowed: Vec<String>, subagents: bool| async move {
+            let mut def = crate::config::AgentDefinition::default_fuigo_build();
+            def.disallowed_tools = disallowed;
+            AgentBuilder::new(
+                std::env::temp_dir(),
+                Arc::new(fuigo_tools::computer::local::LocalTerminalBackend::new()),
+                fuigo_tools::notification::ToolNotificationHandle::noop(),
+            )
+            .from_definition(def)
+            .with_subagents_enabled(subagents)
+            .build()
+            .await
+            .expect("the session starts")
+        };
+        let all = names(&build(vec![], true).await).await;
+        assert!(all.iter().any(|n| n == "spawn_subagent"), "{all:?}");
+        for name in &all {
+            let (entries, notes) = crate::config::resolve_disabled_tools(
+                std::slice::from_ref(name),
+                &crate::config::AgentDefinition::default_fuigo_build()
+                    .tool_config
+                    .tools,
+            );
+            assert!(notes.is_empty(), "{name}: {notes:?}");
+            let scope = fuigo_config::key_naming::NoticeScope::new();
+            let built = scope.scoped(build(entries, true)).await;
+            let notes = scope.notes();
+            let left = names(&built).await;
+            let gone: Vec<&str> = all
+                .iter()
+                .filter(|n| !left.contains(n))
+                .map(String::as_str)
+                .collect();
+            let expected: &[&str] = match name.as_str() {
+                "scheduler_create" => &["scheduler_create", "scheduler_delete", "scheduler_list"],
+                "enter_plan_mode" | "exit_plan_mode" => &["enter_plan_mode", "exit_plan_mode"],
+                "spawn_subagent" => &["spawn_subagent"],
+                "read_file" => &["read_file", "search_replace"],
+                "get_command_or_subagent_output" => &[
+                    "get_command_or_subagent_output",
+                    "run_terminal_command",
+                    "spawn_subagent",
+                ],
+                "kill_command_or_subagent" => &[
+                    "kill_command_or_subagent",
+                    "run_terminal_command",
+                    "spawn_subagent",
+                ],
+                name => &[name],
+            };
+            assert_eq!(notes.len(), expected.len() - 1, "{name}: {notes:?}");
+            let mut gone = gone;
+            gone.sort_unstable();
+            assert_eq!(gone, expected, "disabling {name}");
+        }
+        // A monitor still needs controls, unless they are named too.
+        let (entries, notes) = crate::config::resolve_disabled_tools(
+            &[
+                "run_terminal_command".into(),
+                "Agent".into(),
+                "kill_task".into(),
+                "read_file".into(),
+                "search_replace".into(),
+            ],
+            &crate::config::AgentDefinition::default_fuigo_build()
+                .tool_config
+                .tools,
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+        let left = names(&build(entries, true).await).await;
+        for gone in [
+            "run_terminal_command",
+            "kill_command_or_subagent",
+            "read_file",
+        ] {
+            assert!(!left.iter().any(|n| n == gone), "{left:?}");
+        }
+        let child = build(vec!["run_terminal_cmd".into()], false).await;
+        assert!(
+            names(&child)
+                .await
+                .iter()
+                .any(|n| n == "kill_command_or_subagent")
+        );
+    }
+    /// Names that remove nothing are told to the user once; every registered tool is known.
+    #[test]
+    fn unknown_disabled_names_are_noted_once() {
+        let given: Vec<String> = [
+            "web_fetch",
+            "image_edit",
+            "x_search",
+            "Agent(explore)",
+            "bash",
+            "nope\u{7}",
+        ]
+        .map(String::from)
+        .into();
+        let (entries, notes) = crate::config::resolve_disabled_tools(
+            &given,
+            &crate::config::AgentDefinition::default_fuigo_build()
+                .tool_config
+                .tools,
+        );
+        assert_eq!(entries, given[..4]);
+        assert_eq!(
+            notes,
+            ["[toolset] disabled: no built-in tool is named bash, nope; ignored."]
+        );
+        let guide = include_str!("../../fuigo-pager/docs/user-guide/05-configuration.md");
+        let table = guide
+            .split_once("| Name | Name the model sees")
+            .and_then(|(_, rest)| rest.split_once("\n\n"))
+            .expect("the guide lists the tools")
+            .0;
+        let documented: Vec<String> = table
+            .lines()
+            .filter(|row| row.starts_with("| `"))
+            .flat_map(|row| {
+                row.split('|')
+                    .take(3)
+                    .flat_map(|cell| cell.split('`').skip(1).step_by(2))
+            })
+            .map(str::to_owned)
+            .collect();
+        assert!(documented.len() > 30, "{documented:?}");
+        let (_, notes) = crate::config::resolve_disabled_tools(
+            &documented,
+            &crate::config::AgentDefinition::default_fuigo_build()
+                .tool_config
+                .tools,
+        );
+        assert!(notes.is_empty(), "{notes:?}");
     }
     /// Build a default agent under a session allowlist and the agent's own allowlist, returning the effective (short) tool names.
     async fn session_clamp_tool_names(
@@ -3004,6 +3394,53 @@ mod tests {
         .await
         .expect("agent should build for backend-search test case")
     }
+    /// F1/G (R-250 B): whatever the session would add, such an agent has the three file tools, and no server adds one later.
+    #[tokio::test]
+    async fn an_agent_that_only_reads_files_gets_nothing_added() {
+        use fuigo_tools::computer::local::LocalTerminalBackend;
+        let build = |only_reads_files: bool| {
+            let mut def = crate::config::AgentDefinition::default_fuigo_build();
+            def.only_reads_files = only_reads_files;
+            AgentBuilder::new(
+                std::env::temp_dir(),
+                Arc::new(LocalTerminalBackend::new()),
+                ToolNotificationHandle::noop(),
+            )
+            .from_definition(def)
+            .with_write_file_enabled(true)
+            .with_mcp_configured(true)
+            .with_peer_messaging_tools(true)
+            .with_backend_search(true)
+            .build()
+        };
+        let names = async |agent: &crate::agent::Agent| {
+            let mut names: Vec<String> = agent
+                .tool_definitions()
+                .await
+                .into_iter()
+                .map(|tool| tool.function.name)
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        let add = async |agent: &crate::agent::Agent| {
+            let tool = fuigo_tools::implementations::memory::MemorySearchImpl;
+            agent
+                .tool_bridge()
+                .register_mcp_tools("server__late".into(), tool, None)
+                .await
+        };
+        let usual = build(false).await.expect("agent");
+        assert!(names(&usual).await.contains(&"write".to_owned()));
+        add(&usual)
+            .await
+            .expect("the premise: a server can add a tool");
+
+        let reader = build(true).await.expect("agent");
+        assert!(reader.hosted_tools().is_empty());
+        add(&reader).await.expect_err("no later tool");
+        assert_eq!(names(&reader).await, ["grep", "list_dir", "read_file"]);
+    }
     #[tokio::test]
     async fn disallowed_web_search_strips_function_and_hosted_tools() {
         let agent = build_with_web_search(true, true, &["web_search"], None).await;
@@ -3122,7 +3559,6 @@ mod tests {
         )
         .from_definition(def)
         .with_subagents_enabled(true)
-        .with_task_model_slugs(vec!["alpha-model".into(), "beta-model".into()])
         .with_task_model_selection(selection)
         .build()
         .await
@@ -3143,7 +3579,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn selectable_task_advertises_model_and_offers_slugs() {
+    async fn selectable_task_advertises_model_and_says_how_to_find_a_name() {
         let (_agent, task) = task_definition(vec![], vec![], TaskModelSelection::Selectable).await;
         let task = task.expect("the default toolset has a task tool");
         assert!(
@@ -3153,13 +3589,13 @@ mod tests {
         );
         let description = task.function.description.unwrap_or_default();
         assert!(
-            description.contains("alpha-model") && description.contains("beta-model"),
+            description.contains("an unknown name returns an error that lists the valid ones"),
             "{description}"
         );
     }
 
     #[tokio::test]
-    async fn inherited_task_withdraws_the_model_argument_and_the_slug_list() {
+    async fn inherited_task_withdraws_the_model_argument_and_its_guidance() {
         let (_agent, task) = task_definition(vec![], vec![], TaskModelSelection::Inherited).await;
         let task = task.expect("the default toolset has a task tool");
         let props = property_names(&task);
@@ -3167,7 +3603,7 @@ mod tests {
         assert!(props.iter().any(|name| name == "prompt"), "{props:?}");
         let description = task.function.description.unwrap_or_default();
         assert!(
-            !description.contains("alpha-model") && !description.contains("beta-model"),
+            !description.contains("an unknown name returns"),
             "{description}"
         );
         assert!(
@@ -3221,7 +3657,7 @@ mod tests {
             .description
             .unwrap_or_default();
         assert!(
-            description.contains("**explore**") && description.contains("alpha-model"),
+            description.contains("**explore**") && description.contains("an unknown name returns"),
             "{description}"
         );
     }
@@ -3333,6 +3769,100 @@ mod skill_discovery_budget_tests {
 
 /// Where runtime (nested) AGENTS.md discovery may walk up to.
 /// Only a trusted project gets one; without a root the tracker discovers nothing, mirroring the skill-discovery gate.
+/// The touch tracker's seed from start-up discovery: the held rules, and the agent-fetched ones the first message lists.
+pub fn instruction_seed(
+    held: Vec<fuigo_tools::types::rule_kind::ParsedRule>,
+    agent_fetched: Vec<crate::prompt::agents_md::RequestableRule>,
+    cutoffs: impl Into<fuigo_tools::types::agents_md_tracker::RuleCutoffs>,
+    cwd: PathBuf,
+) -> fuigo_tools::types::agents_md_tracker::InstructionSeed {
+    let cutoffs = cutoffs.into();
+    fuigo_tools::types::agents_md_tracker::InstructionSeed {
+        held,
+        agent_fetched: agent_fetched
+            .into_iter()
+            .map(|rule| fuigo_tools::types::rule_kind::ParsedRule {
+                full_path: PathBuf::from(rule.file_path),
+                scope_dir: PathBuf::new(),
+                body: String::new(),
+                kind: fuigo_tools::types::rule_kind::RuleKind::AgentFetched,
+                description: Some(rule.description),
+            })
+            .collect(),
+        since: Some(cutoffs.rules),
+        project: cutoffs.project,
+        cwd: Some(cwd),
+        list_on_touch: false,
+        announce: Vec::new(),
+    }
+}
+
+/// Whether the toolset sends touch reminders; concise mode turns them off, so nothing could activate a held rule.
+pub async fn reminders_enabled(tool_bridge: &ToolBridge) -> bool {
+    tool_bridge
+        .toolset()
+        .resources
+        .lock()
+        .await
+        .get::<fuigo_tools::types::resources::SystemRemindersEnabled>()
+        .is_none_or(|enabled| enabled.0)
+}
+
+/// Seed the gitignore filter and the touch tracker for `working_directory`: the start-up files already sent
+/// (`initial_paths`), the discovery root (none when untrusted) and `instructions`. Returns the git root. The build calls
+/// it, and so does a late folder-trust grant (R-62).
+pub async fn seed_instruction_tracker(
+    tool_bridge: &ToolBridge,
+    working_directory: &std::path::Path,
+    initial_paths: Vec<PathBuf>,
+    project_trusted: bool,
+    compat: fuigo_tools::types::compat::CompatConfig,
+    instructions: fuigo_tools::types::agents_md_tracker::InstructionSeed,
+) -> Option<PathBuf> {
+    let git_root = git2::Repository::discover(working_directory)
+        .ok()
+        .and_then(|repo| repo.workdir().map(|p| p.to_path_buf()));
+    let gitignore = crate::prompt::ignore::build_gitignore(git_root.as_deref());
+    let canonical_cwd =
+        dunce::canonicalize(working_directory).unwrap_or_else(|_| working_directory.to_path_buf());
+    let canonical_root = git_root.as_ref().and_then(|r| dunce::canonicalize(r).ok());
+    let chain: Vec<PathBuf> = if let Some(ref root) = canonical_root {
+        let mut dirs = Vec::new();
+        let mut current = Some(canonical_cwd.as_path());
+        while let Some(dir) = current {
+            dirs.push(dir.to_path_buf());
+            if dir == root.as_path() {
+                break;
+            }
+            current = dir.parent();
+        }
+        dirs
+    } else {
+        vec![]
+    };
+    if let Some(gi) = gitignore.as_ref()
+        && let Some(root) = git_root.as_ref()
+    {
+        tool_bridge
+            .seed_gitignore_filter(gi.clone(), root.clone())
+            .await;
+    }
+    // Runtime (nested) AGENTS.md discovery walks up to the git root; without one the tracker discovers nothing.
+    // An untrusted project must not get instructions injected when a file under its tree is read.
+    let agents_md_discovery_root = agents_md_discovery_root(project_trusted, git_root.as_deref());
+    tool_bridge
+        .seed_agents_md(
+            initial_paths,
+            agents_md_discovery_root,
+            chain,
+            gitignore,
+            compat,
+            instructions,
+        )
+        .await;
+    git_root
+}
+
 fn agents_md_discovery_root(
     project_trusted: bool,
     git_root: Option<&std::path::Path>,
@@ -3362,6 +3892,261 @@ mod nested_agents_md_trust_tests {
             Some(PathBuf::from("/repo"))
         );
         assert_eq!(agents_md_discovery_root(true, None), None);
+    }
+}
+
+/// R-61: the real `build()` path keeps a description-only `.md` rule in the first message, lists a description-only
+/// `.mdc` rule for the agent to fetch, and holds a `paths:`-scoped rule for the touch tracker.
+#[cfg(test)]
+mod startup_rules_wiring_tests {
+    use super::*;
+    use fuigo_tools::computer::local::LocalTerminalBackend;
+    use fuigo_tools::notification::ToolNotificationHandle;
+
+    #[tokio::test]
+    async fn description_only_md_rule_is_still_in_the_first_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        git2::Repository::init(tmp.path()).expect("git init");
+        let rules = tmp.path().join(".fuigo/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(
+            rules.join("db.md"),
+            "---\ndescription: Use for database work\n---\ndb-rule-body\n",
+        )
+        .unwrap();
+        let cursor = tmp.path().join(".cursor/rules");
+        std::fs::create_dir_all(&cursor).unwrap();
+        std::fs::write(
+            cursor.join("api.mdc"),
+            "---\ndescription: Use for api work\n---\napi-rule-body\n",
+        )
+        .unwrap();
+        std::fs::write(
+            rules.join("ts.md"),
+            "---\npaths:\n  - \"src/**/*.ts\"\n---\nts-rule-body\n",
+        )
+        .unwrap();
+        let agent = AgentBuilder::new(
+            tmp.path().to_path_buf(),
+            Arc::new(LocalTerminalBackend::new()),
+            ToolNotificationHandle::noop(),
+        )
+        .with_project_trusted(true)
+        .build()
+        .await
+        .expect("agent builds");
+        let files = &agent.prompt_context().agents_md_files;
+        assert!(
+            files.iter().any(|f| f.content.contains("db-rule-body")),
+            "a description-only .md rule stays Global"
+        );
+        assert!(!files.iter().any(|f| f.content.contains("api-rule-body")));
+        assert!(!files.iter().any(|f| f.content.contains("ts-rule-body")));
+        let listed = agent.tool_bridge().agent_requestable_rules().await;
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].full_path.ends_with("api.mdc"));
+        assert_eq!(listed[0].description.as_deref(), Some("Use for api work"));
+    }
+
+    /// R-68(a): a rebuild or resume judges AGENTS.md and Global rule text against the session start, so a file written
+    /// since is left out of the prompt; one older than the session is kept.
+    #[tokio::test]
+    async fn global_text_written_since_the_session_start_is_left_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        git2::Repository::init(tmp.path()).expect("git init");
+        std::fs::write(tmp.path().join("AGENTS.md"), "late-agents-body\n").unwrap();
+        let rules = tmp.path().join(".fuigo/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("g.md"), "late-global-body\n").unwrap();
+        let build = |since: std::time::SystemTime| {
+            let root = tmp.path().to_path_buf();
+            async move {
+                AgentBuilder::new(
+                    root,
+                    Arc::new(LocalTerminalBackend::new()),
+                    ToolNotificationHandle::noop(),
+                )
+                .with_project_trusted(true)
+                .with_session_created_at(since)
+                .build()
+                .await
+                .expect("agent builds")
+            }
+        };
+        let hour = std::time::Duration::from_secs(3600);
+        let started_before = build(std::time::SystemTime::now() - hour).await;
+        let files = &started_before.prompt_context().agents_md_files;
+        assert!(!files.iter().any(|f| f.content.contains("late-agents-body")));
+        assert!(!files.iter().any(|f| f.content.contains("late-global-body")));
+        let started_after = build(std::time::SystemTime::now() + hour).await;
+        let files = &started_after.prompt_context().agents_md_files;
+        assert!(files.iter().any(|f| f.content.contains("late-agents-body")));
+        assert!(files.iter().any(|f| f.content.contains("late-global-body")));
+    }
+
+    /// R-88(2): `.fuigo/rules` linked this session to an old folder is late at start-up too: a rebuild leaves the old
+    /// rule's text out of the prompt.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rules_folder_linked_since_the_session_start_is_left_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        git2::Repository::init(&root).expect("git init");
+        std::fs::create_dir_all(root.join("old-rules")).unwrap();
+        std::fs::write(root.join("old-rules/g.md"), "OLD-LINKED-BODY\n").unwrap();
+        std::fs::create_dir_all(root.join(".fuigo")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let since = std::time::SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::os::unix::fs::symlink(root.join("old-rules"), root.join(".fuigo/rules")).unwrap();
+        let agent = AgentBuilder::new(
+            root.clone(),
+            Arc::new(LocalTerminalBackend::new()),
+            ToolNotificationHandle::noop(),
+        )
+        .with_project_trusted(true)
+        .with_session_created_at(since)
+        .build()
+        .await
+        .expect("agent builds");
+        assert!(
+            !agent
+                .prompt_context()
+                .agents_md_files
+                .iter()
+                .any(|f| f.content.contains("OLD-LINKED-BODY")),
+            "a rule reached through a folder link made this session is not injected"
+        );
+    }
+
+    /// R-81(1)(2): a repo `AGENTS.md` and an `.mdc` description written since the session start stay out of the
+    /// prompt and the listing, and the next touch announces each by path (no pre-marked folder hides them).
+    #[tokio::test]
+    async fn late_start_up_files_are_announced_on_the_next_touch() {
+        use fuigo_tools::types::agents_md_tracker::{AgentsMdTracker, Instruction};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        git2::Repository::init(&root).expect("git init");
+        std::fs::write(root.join("AGENTS.md"), "late-agents-body\n").unwrap();
+        let cursor = root.join(".cursor/rules");
+        std::fs::create_dir_all(&cursor).unwrap();
+        std::fs::write(
+            cursor.join("x.mdc"),
+            "---\ndescription: LATE-DESCRIPTION\n---\nbody\n",
+        )
+        .unwrap();
+        let agent = AgentBuilder::new(
+            root.clone(),
+            Arc::new(LocalTerminalBackend::new()),
+            ToolNotificationHandle::noop(),
+        )
+        .with_project_trusted(true)
+        .with_session_created_at(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+        )
+        .build()
+        .await
+        .expect("agent builds");
+        assert!(
+            agent
+                .tool_bridge()
+                .agent_requestable_rules()
+                .await
+                .is_empty(),
+            "a late description is not listed"
+        );
+        let resources = agent.tool_bridge().shared_resources().await;
+        let mut resources = resources.lock().await;
+        let tracker = resources.get_mut::<AgentsMdTracker>().expect("seeded");
+        let items = tracker.instructions_for(&root.join("a.rs"), None).await;
+        for name in ["AGENTS.md", "x.mdc"] {
+            assert!(
+                items
+                    .iter()
+                    .any(|i| matches!(i, Instruction::Announce { path } if path.ends_with(name))),
+                "{name} announced: {items:?}"
+            );
+        }
+        assert!(
+            !items
+                .iter()
+                .any(|i| matches!(i, Instruction::Inject { .. } | Instruction::Listed { .. })),
+            "{items:?}"
+        );
+    }
+
+    /// R-81(7): in a trusted folder that is not a git repository, a held `paths:` rule activates on a matching touch.
+    #[tokio::test]
+    async fn held_rule_activates_on_touch_outside_git() {
+        use fuigo_tools::types::agents_md_tracker::{AgentsMdTracker, Instruction};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let rules = root.join(".fuigo/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(
+            rules.join("ts.md"),
+            "---\npaths:\n  - \"src/**/*.ts\"\n---\nNO-GIT-TS-BODY\n",
+        )
+        .unwrap();
+        let agent = AgentBuilder::new(
+            root.clone(),
+            Arc::new(LocalTerminalBackend::new()),
+            ToolNotificationHandle::noop(),
+        )
+        .with_project_trusted(true)
+        .with_session_created_at(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+        )
+        .build()
+        .await
+        .expect("agent builds");
+        let resources = agent.tool_bridge().shared_resources().await;
+        let mut resources = resources.lock().await;
+        let tracker = resources.get_mut::<AgentsMdTracker>().expect("seeded");
+        let items = tracker.instructions_for(&root.join("src/a.ts"), None).await;
+        assert!(
+            items.iter().any(
+                |i| matches!(i, Instruction::Inject { body, .. } if body.contains("NO-GIT-TS-BODY"))
+            ),
+            "{items:?}"
+        );
+    }
+
+    /// R-81(7): concise mode sends no touch reminders, so a `paths:`-scoped `.md` rule loads always, as in 1.0.50. The
+    /// built-in concise agent loads no instruction files at all; an agent with the concise tools and instruction files
+    /// on is the case that would lose the rule.
+    #[tokio::test]
+    async fn scoped_md_rule_loads_always_in_concise_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        git2::Repository::init(tmp.path()).expect("git init");
+        let rules = tmp.path().join(".fuigo/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(
+            rules.join("ts.md"),
+            "---\npaths:\n  - \"src/**/*.ts\"\n---\nconcise-ts-body\n",
+        )
+        .unwrap();
+        let agent = AgentBuilder::new(
+            tmp.path().to_path_buf(),
+            Arc::new(LocalTerminalBackend::new()),
+            ToolNotificationHandle::noop(),
+        )
+        .from_definition(crate::config::AgentDefinition {
+            agents_md: true,
+            ..crate::config::AgentDefinition::fuigo_build_concise()
+        })
+        .with_project_trusted(true)
+        .build()
+        .await
+        .expect("agent builds");
+        assert!(!reminders_enabled(agent.tool_bridge()).await);
+        assert!(
+            agent
+                .prompt_context()
+                .agents_md_files
+                .iter()
+                .any(|f| f.content.contains("concise-ts-body"))
+        );
     }
 }
 
@@ -3412,5 +4197,155 @@ mod nested_agents_md_builder_gate_tests {
             dunce::canonicalize(seeded).unwrap(),
             dunce::canonicalize(repo.path()).unwrap()
         );
+    }
+}
+
+/// `read-only` binds the finished tool list of a subagent, after everything the builder adds.
+#[cfg(test)]
+mod read_only_subagent_tests {
+    use super::*;
+    use fuigo_tools::computer::local::LocalTerminalBackend;
+    use fuigo_tools::implementations::fuigo_build::image_gen::ImageGenConfig;
+    use fuigo_tools::implementations::fuigo_build::video_gen::VideoGenConfig;
+    use std::collections::BTreeSet;
+
+    const CHANGING: [&str; 5] = [
+        "write",
+        "image_gen",
+        "image_edit",
+        "image_to_video",
+        "reference_to_video",
+    ];
+
+    async fn definitions(
+        definition: AgentDefinition,
+        audience: PromptAudience,
+    ) -> Vec<serde_json::Value> {
+        AgentBuilder::new(
+            std::env::temp_dir(),
+            Arc::new(LocalTerminalBackend::new()),
+            ToolNotificationHandle::noop(),
+        )
+        .from_definition(definition)
+        .with_prompt_audience(audience)
+        .with_subagents_enabled(true)
+        .with_mcp_configured(true)
+        .with_image_gen_config(ImageGenConfig::Enabled {
+            api_key: "k".into(),
+            base_url: "http://127.0.0.1:1".into(),
+            extra_headers: Default::default(),
+            image_gen_enabled: true,
+            image_edit_enabled: true,
+            model_override: None,
+            edit_model_override: None,
+            tier_restricted: false,
+        })
+        .with_video_gen_config(VideoGenConfig::Enabled {
+            api_key: "k".into(),
+            base_url: "http://127.0.0.1:1".into(),
+            extra_headers: Default::default(),
+            zdr_video_output_s3: None,
+            tier_restricted: false,
+            zdr_restricted: false,
+        })
+        .build()
+        .await
+        .expect("agent builds")
+        .tool_definitions()
+        .await
+        .into_iter()
+        .map(|definition| serde_json::to_value(definition).expect("definition"))
+        .collect()
+    }
+
+    async fn tools(definition: AgentDefinition) -> BTreeSet<String> {
+        definitions(definition, PromptAudience::Subagent)
+            .await
+            .iter()
+            .filter_map(|d| d["function"]["name"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn with_mode(mode: SubagentCapabilityMode) -> AgentDefinition {
+        AgentDefinition {
+            capability_mode: Some(mode),
+            ..AgentDefinition::default_fuigo_build()
+        }
+    }
+
+    fn set<const N: usize>(names: [&str; N]) -> BTreeSet<String> {
+        names.map(str::to_owned).into()
+    }
+
+    /// The whole list, so a tool the builder starts to add shows up here.
+    #[tokio::test]
+    async fn a_read_only_subagent_gets_exactly_the_reading_tools() {
+        let explore = [
+            "enter_plan_mode",
+            "exit_plan_mode",
+            "grep",
+            "list_dir",
+            "read_file",
+            "search_tool",
+            "use_tool",
+        ];
+        assert_eq!(tools(AgentDefinition::explore()).await, set(explore));
+        let mut plan = set(explore);
+        plan.insert("todo_write".into());
+        assert_eq!(tools(AgentDefinition::plan()).await, plan);
+        // Any other agent: the MCP helpers go, starting subagents stays.
+        let own = set([
+            "enter_plan_mode",
+            "exit_plan_mode",
+            "get_command_or_subagent_output",
+            "grep",
+            "kill_command_or_subagent",
+            "list_dir",
+            "read_file",
+            "spawn_subagent",
+            "todo_write",
+        ]);
+        let read_only = with_mode(SubagentCapabilityMode::ReadOnly);
+        assert_eq!(tools(read_only.clone()).await, own);
+
+        // `memory:` adds the two tools for notes, never `apply_patch`, whose targets are not in its path argument.
+        let mut notes = AgentDefinition {
+            memory: Some(crate::config::MemoryScope::Project),
+            ..read_only
+        };
+        notes
+            .tool_config
+            .tools
+            .push(fuigo_tools::registry::types::ToolConfig::from_id(
+                "Codex:apply_patch",
+            ));
+        let mut expected = own;
+        expected.extend(set(["search_replace", "write"]));
+        assert_eq!(tools(notes).await, expected);
+    }
+
+    /// The other modes and a main agent keep what they had, descriptions and schemas included.
+    #[tokio::test]
+    async fn other_agents_keep_their_tools_unchanged() {
+        for (mode, audience) in [
+            (SubagentCapabilityMode::ReadOnly, PromptAudience::Primary),
+            (SubagentCapabilityMode::Execute, PromptAudience::Subagent),
+            (SubagentCapabilityMode::ReadWrite, PromptAudience::Subagent),
+            (SubagentCapabilityMode::All, PromptAudience::Subagent),
+        ] {
+            let offered = definitions(with_mode(mode), audience).await;
+            let plain = AgentDefinition::default_fuigo_build();
+            assert_eq!(offered, definitions(plain, audience).await, "{mode:?}");
+            for tool in CHANGING {
+                assert!(
+                    offered.iter().any(|d| d["function"]["name"] == tool),
+                    "{mode:?} lost {tool}"
+                );
+            }
+        }
+        // `explore` as the main agent keeps its tools too, without the MCP helpers of the subagent.
+        let main = definitions(AgentDefinition::explore(), PromptAudience::Primary).await;
+        let has = |tool: &str| main.iter().any(|d| d["function"]["name"] == tool);
+        assert!(has("write") && !has("use_tool"), "{main:?}");
     }
 }

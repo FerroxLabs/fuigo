@@ -404,8 +404,10 @@
             entries: Vec::new(),
             running_prompt_id: Some("prompt-running".to_string()),
             running_text: None,
+            running_send_as_text: None,
             running_kind: None,
             running_combined_texts: None,
+            withdrawn_ids: None,
         };
         let raw = serde_json::value::to_raw_value(&shell_payload).unwrap();
         let json_str = raw.get().to_string();
@@ -730,7 +732,7 @@
             Effect::SendPrompt {
                 text, prompt_id, ..
             } => {
-                assert_eq!(text, "second");
+                assert_eq!(text.text, "second");
                 prompt_id.clone()
             }
             other => panic!("expected immediate SendPrompt, got {other:?}"),
@@ -1079,6 +1081,8 @@
 
         dispatch(
             Action::TaskComplete(TaskResult::SessionLoaded {
+                restored_permission_mode: None,
+                plan_review_restoring: false,
                 attempt: 0,
                 agent_id: id,
                 session_id: acp::SessionId::new("sess-1"),
@@ -1197,6 +1201,8 @@
 
         dispatch(
             Action::TaskComplete(TaskResult::SessionLoaded {
+                restored_permission_mode: None,
+                plan_review_restoring: false,
                 attempt: 0,
                 agent_id: id,
                 session_id: acp::SessionId::new("sess-1"),
@@ -1238,6 +1244,8 @@
 
         dispatch(
             Action::TaskComplete(TaskResult::SessionLoaded {
+                restored_permission_mode: None,
+                plan_review_restoring: false,
                 attempt: 0,
                 agent_id: id,
                 session_id: acp::SessionId::new("sess-1"),
@@ -1276,6 +1284,8 @@
             .apply_follow_ups("resp-1".into(), vec!["a".into()]);
         dispatch(
             Action::TaskComplete(TaskResult::SessionLoaded {
+                restored_permission_mode: None,
+                plan_review_restoring: false,
                 attempt: 0,
                 agent_id: id,
                 session_id: acp::SessionId::new("sess-1"),
@@ -1310,6 +1320,8 @@
         }
         dispatch(
             Action::TaskComplete(TaskResult::SessionLoaded {
+                restored_permission_mode: None,
+                plan_review_restoring: false,
                 attempt: 0,
                 agent_id: id,
                 session_id: acp::SessionId::new("sess-1"),
@@ -1509,14 +1521,17 @@
                 owner: None,
                 last_editor: None,
                 kind: "bash".to_string(),
+                send_as_text: false,
                 text: "ls -la".to_string(),
                 position: 0,
                 combined_texts: None,
             }],
             running_prompt_id: None,
             running_text: None,
+            running_send_as_text: None,
             running_kind: None,
             running_combined_texts: None,
+            withdrawn_ids: None,
         };
         let json = serde_json::to_string(&shell).unwrap();
         let mirror: crate::app::prompt_queue::QueueChanged = serde_json::from_str(&json).unwrap();
@@ -1762,7 +1777,7 @@
             id,
             crate::app::acp_handler::PendingRunningAdoption {
                 prompt_id: "p1".to_string(),
-                text: Some("first".to_string()),
+                text: Some("first".into()),
                 combined_texts: None,
                 kind: "prompt".to_string(),
                 turn_ended: false,
@@ -2000,6 +2015,18 @@
             len_before + 1,
             "the next turn's user message must render after a failed reload"
         );
+    }
+
+    /// Opus note: switching the tab to another session clears the plan-turn hold (that session's plan turn holds
+    /// nothing here); re-binding the same id after a load keeps it.
+    #[test]
+    fn bind_session_id_clears_the_plan_turn_hold_only_on_id_change() {
+        let mut agent = make_agent(Some("sess-a"));
+        agent.plan_resume_pending = true;
+        agent.bind_session_id(acp::SessionId::new("sess-a"));
+        assert!(agent.plan_resume_pending, "a same-id rebind dropped the hold");
+        agent.bind_session_id(acp::SessionId::new("sess-b"));
+        assert!(!agent.plan_resume_pending, "another session's hold survived the switch");
     }
 
     /// The bind helper resets the per-session cursor/highwater only when the bound id actually changes.
@@ -2370,6 +2397,7 @@
         match last_session_event(&agent.scrollback) {
             Some(SessionEvent::TurnCompleted {
                 elapsed: Some(elapsed),
+                tokens: None,
             }) => assert!(
                 elapsed.as_secs() >= 4,
                 "completion marker must reflect the back-dated start, got {elapsed:?}"
@@ -2496,6 +2524,8 @@
 
         dispatch(
             Action::TaskComplete(TaskResult::SessionLoaded {
+                restored_permission_mode: None,
+                plan_review_restoring: false,
                 attempt: 0,
                 agent_id: id,
                 session_id: acp::SessionId::new("sess-1"),
@@ -2593,4 +2623,41 @@
                 .contains_key("p1"),
             "a row draining to running keeps its painted block for the adoption"
         );
+    }
+
+    /// R-6: a send-now sent at a stale `expected_version` no-ops shell-side and the row comes back still queued at a higher version.
+    /// The painted block retires and a toast says the row is still queued; an unchanged version keeps the block.
+    #[test]
+    fn queue_changed_stale_send_now_retires_block_and_toasts() {
+        fn changed_at(version: u64) -> acp::ExtNotification {
+            let params = serde_json::json!({
+                "sessionId": "sess-1",
+                "entries": [{
+                    "id": "p1", "version": version, "owner": "A",
+                    "kind": "prompt", "text": "text p1", "position": 0,
+                }],
+            });
+            acp::ExtNotification::new(
+                "fuigo/queue/changed",
+                std::sync::Arc::from(serde_json::value::to_raw_value(&params).unwrap()),
+            )
+        }
+        let mut app = make_app_with_agent("sess-1");
+        assert!(handle_ext_notification(&changed_at(1), &mut app));
+        {
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            agent.session.state = AgentState::TurnRunning;
+            agent.session.current_prompt_id = Some("p-running".into());
+            crate::app::dispatch::arm_send_now_and_paint(agent, "p1", None);
+            assert!(agent.send_now_painted_blocks.contains_key("p1"));
+        }
+        // Same version: the row is merely re-broadcast; the block stays.
+        handle_ext_notification(&changed_at(1), &mut app);
+        assert!(app.agents[&AgentId(0)].send_now_painted_blocks.contains_key("p1"));
+        // Higher version, still queued: the send-now no-opped.
+        handle_ext_notification(&changed_at(3), &mut app);
+        let agent = &app.agents[&AgentId(0)];
+        assert!(agent.send_now_painted_blocks.is_empty(), "stale send-now block must retire");
+        let toast = agent.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+        assert!(toast.contains("still queued"), "toast was {toast:?}");
     }

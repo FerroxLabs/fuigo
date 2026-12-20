@@ -1418,7 +1418,9 @@ fn failed_slash_model_switch_changes_nothing() {
     assert!(
         !effects.iter().any(|e| matches!(
             e,
-            Effect::PersistSetting { .. } | Effect::PersistPreferredModel { .. }
+            Effect::PersistSetting { .. }
+                | Effect::ClearSetting { .. }
+                | Effect::PersistPreferredModel { .. }
         )),
         "nothing may be saved after a refused switch: {effects:?}",
     );
@@ -1590,6 +1592,8 @@ fn session_success_arms_finish_startup_obligation() {
             scheduler_background_loops: None,
         },
         TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
             attempt: 0,
             agent_id: id,
             session_id: "resumed-session".into(),
@@ -2801,18 +2805,24 @@ fn rollback_reverts_thread_local_cache_too() {
     .unwrap();
 }
 
-/// `set_yolo_mode_inner` is the backstop: even a (stale) rollback value of "always-approve" must not re-enable yolo under the pin.
+/// The pin is the backstop: even a (stale) rollback to "always-approve" must not re-enable yolo under it, for the tab or the
+/// window default.
 #[test]
 fn rollback_to_always_approve_blocked_by_policy_pin() {
-    use crate::settings::SettingValue;
     let mut app = test_app_with_agent();
     app.yolo_policy_block = Some(POLICY_WARNING);
 
     let effects = dispatch(
-        Action::TaskComplete(TaskResult::SettingPersistFailed {
-            key: "permission_mode",
-            rollback_value: SettingValue::Enum("always-approve"),
-            error: "permission denied".into(),
+        Action::TaskComplete(TaskResult::PermissionModeSaveFailed {
+            rollback: "always-approve",
+            before: crate::app::actions::PermissionModeSnapshot {
+                tab: AgentId(0),
+                tab_restored: false,
+                default_yolo: true,
+                window_mode: Some("always-approve"),
+                request: 0,
+            },
+            error: crate::config_write_queue::WriteFailure::unqueued("permission denied"),
         }),
         &mut app,
     );
@@ -3308,14 +3318,9 @@ fn config_write_actions_dispatch_to_effects_only() {
         ),
         "{effects:?}"
     );
-    let provider = fuigo_shell::agent::key_discovery::PROVIDERS
-        .iter()
-        .find(|p| p.id == "anthropic")
-        .unwrap();
     let request = crate::slash::commands::provider::ProviderWriteRequest {
-        provider,
-        model_id: "m".into(),
-        env_key: provider.env_vars[0],
+        id: "anthropic".into(),
+        op: crate::slash::commands::provider::ProviderOp::Show,
         config_path: std::path::PathBuf::from("/nonexistent/config.toml"),
     };
     let effects = dispatch(Action::WriteProviderConfig(request), &mut app);
@@ -3372,14 +3377,24 @@ fn a_finished_agents_modal_write_updates_the_open_modal() {
 fn a_finished_provider_write_is_reported_in_the_agents_scrollback() {
     let mut app = test_app_with_agent();
     let before = app.agents[&AgentId(0)].scrollback.len();
-    dispatch_task_result(
+    let effects = dispatch_task_result(
         TaskResult::ProviderConfigWritten {
             report_to: crate::app::actions::ConfigWriteReport::Agent(AgentId(0)),
             result: Ok("Wrote [model_providers.anthropic]".into()),
+            offer: Some("anthropic".into()),
         },
         &mut app,
     );
+    // R-221 (5): on screen already, and only then is the provider asked for its models.
     assert_eq!(app.agents[&AgentId(0)].scrollback.len(), before + 1);
+    assert!(
+        matches!(
+            &effects[..],
+            [Effect::OfferProviderModels { id, report_to: crate::app::actions::ConfigWriteReport::Agent(AgentId(0)) }]
+                if id == "anthropic"
+        ),
+        "{effects:?}"
+    );
 }
 #[test]
 fn context_window_set_records_the_selection_and_reports_it() {
@@ -3525,5 +3540,400 @@ async fn r5_3_logout_keeps_session_on_failure_and_exits_on_success() {
         } else {
             assert!(matches!(app.auth_state, AuthState::Pending { error: None }));
         }
+    }
+}
+
+/// R-22 (Astra M): the settings modal that started a switch must not stay open over the hook's confirm dialog (it
+/// would keep the keyboard).
+#[test]
+fn a_model_switch_ask_closes_the_modal_under_the_dialog() {
+    use crate::views::modal::ActiveModal;
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent.active_modal = Some(ActiveModal::CommandPalette {
+        entries: vec![],
+        state: crate::views::picker::PickerState::input_active(),
+        window: crate::views::modal_window::ModalWindowState::new(),
+    });
+    agent.session.model_switch_pending = true;
+    dispatch(
+        Action::TaskComplete(TaskResult::SwitchModelComplete {
+            agent_id: id,
+            model_id: acp::ModelId::new(std::sync::Arc::from("costly-model")),
+            effort: None,
+            result: Err(SwitchModelError::HookAsk {
+                reason: "costly model".into(),
+                confirm_token: "TOKEN-9".to_string().into(),
+                source: "picker",
+            }),
+            prev_model_id: None,
+        }),
+        &mut app,
+    );
+    assert!(
+        app.agents[&id].question_view.is_some(),
+        "the confirm dialog opens"
+    );
+    assert!(
+        app.agents[&id].active_modal.is_none(),
+        "no modal stays open over the dialog"
+    );
+}
+
+/// F4 B4: a `PreModelSwitch` ask opens a yes/no dialog with the hook's reason; yes resends the switch once with the
+/// shell-minted token and the original label, no sends nothing. The token is never shown.
+#[test]
+fn pager_model_switch_ask_confirms_with_the_minted_token() {
+    use crate::views::question_view::LocalQuestionKind;
+    for confirmed in [true, false] {
+        let mut app = test_app_with_agent();
+        let id = AgentId(0);
+        let model_id = acp::ModelId::new(std::sync::Arc::from("costly-model"));
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .session
+            .model_switch_pending = true;
+        let effects = dispatch(
+            Action::TaskComplete(TaskResult::SwitchModelComplete {
+                agent_id: id,
+                model_id: model_id.clone(),
+                effort: None,
+                result: Err(SwitchModelError::HookAsk {
+                    reason: "costly model".into(),
+                    confirm_token: "TOKEN-5678".to_string().into(),
+                    source: "command",
+                }),
+                prev_model_id: None,
+            }),
+            &mut app,
+        );
+        assert!(effects.is_empty());
+        let qv = app.agents[&id]
+            .question_view
+            .as_ref()
+            .expect("confirm dialog");
+        assert!(qv.questions[0].question.contains("costly model"));
+        assert!(!qv.questions[0].question.contains("TOKEN-5678"));
+        let Some(LocalQuestionKind::ModelSwitchConfirm {
+            model_id: asked,
+            effort,
+            confirm_token,
+            source,
+        }) = app
+            .agents
+            .get_mut(&id)
+            .unwrap()
+            .question_view
+            .take()
+            .unwrap()
+            .local_kind
+        else {
+            panic!("expected the model switch confirm dialog");
+        };
+        assert_eq!(asked, model_id);
+        let effects = dispatch(
+            Action::ModelSwitchConfirmAnswered {
+                confirmed,
+                model_id: asked,
+                effort,
+                confirm_token,
+                source,
+            },
+            &mut app,
+        );
+        if !confirmed {
+            assert!(effects.is_empty());
+            continue;
+        }
+        match effects.as_slice() {
+            [
+                Effect::SwitchModel {
+                    model_id: resent,
+                    source,
+                    confirm_token: Some(token),
+                    ..
+                },
+            ] => {
+                assert_eq!(resent, &model_id);
+                assert_eq!(*source, "command");
+                assert_eq!(token.0, "TOKEN-5678");
+            }
+            other => panic!("yes must resend the switch with the token, got {other:?}"),
+        }
+        assert!(app.agents[&id].session.model_switch_pending);
+    }
+}
+
+#[test]
+fn limit_choice_queues_continue_once_and_only_after_a_successful_switch() {
+    for switch in [true, false] {
+        let mut app = test_app_with_agent();
+        let id = AgentId(0);
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.show_limit(&serde_json::json!({"limit":{
+            "provider_id":"first","model_id":"original","kind":"usage",
+            "reset_at":(chrono::Utc::now()+chrono::Duration::minutes(10)).to_rfc3339()
+        },"failoverModel":"alternate"}));
+        let choose = |app: &mut AppView| dispatch(Action::ChooseLimit { switch }, app);
+        let effects = choose(&mut app);
+        let [
+            Effect::ResumeLimit {
+                session_id,
+                model,
+                delay,
+                ticket,
+                confirm_token: None,
+            },
+        ] = effects.as_slice()
+        else {
+            panic!()
+        };
+        assert_eq!(model.is_some(), switch);
+        assert_eq!(delay.is_zero(), switch);
+        assert!(choose(&mut app).is_empty());
+        let reply = |result| {
+            Action::TaskComplete(TaskResult::LimitReady {
+                session_id: session_id.clone(),
+                switched: switch,
+                ticket: *ticket,
+                result,
+            })
+        };
+        if switch {
+            assert!(
+                dispatch(
+                    reply(Err(SwitchModelError::Other("refused".into()))),
+                    &mut app
+                )
+                .is_empty()
+            );
+            assert!(app.agents[&id].limit_prompt.is_some());
+            assert_eq!(app.agents[&id].session.queue_len(), 0);
+            let retry = choose(&mut app);
+            let [Effect::ResumeLimit { ticket, .. }] = retry.as_slice() else {
+                panic!()
+            };
+            let proof = crate::app::actions::SecretKey(uuid::Uuid::new_v4().to_string());
+            let ask = SwitchModelError::HookAsk {
+                reason: "confirm".into(),
+                confirm_token: proof.clone(),
+                source: "limit",
+            };
+            assert!(
+                dispatch(
+                    Action::TaskComplete(TaskResult::LimitReady {
+                        session_id: session_id.clone(),
+                        switched: true,
+                        ticket: *ticket,
+                        result: Err(ask),
+                    }),
+                    &mut app
+                )
+                .is_empty()
+            );
+            assert_eq!(app.agents[&id].session.queue_len(), 0);
+            let Some(crate::views::question_view::LocalQuestionKind::ModelSwitchConfirm {
+                model_id,
+                effort,
+                confirm_token,
+                source,
+            }) = app
+                .agents
+                .get_mut(&id)
+                .unwrap()
+                .question_view
+                .take()
+                .unwrap()
+                .local_kind
+            else {
+                panic!()
+            };
+            let confirmed = dispatch(
+                Action::ModelSwitchConfirmAnswered {
+                    confirmed: true,
+                    model_id,
+                    effort,
+                    confirm_token,
+                    source,
+                },
+                &mut app,
+            );
+            let [
+                Effect::ResumeLimit {
+                    ticket,
+                    confirm_token: Some(token),
+                    ..
+                },
+            ] = confirmed.as_slice()
+            else {
+                panic!()
+            };
+            assert_eq!(token, &proof);
+            assert!(
+                matches!(dispatch(Action::TaskComplete(TaskResult::LimitReady{session_id:session_id.clone(),switched:true,ticket:*ticket,result:Ok(())}),&mut app).as_slice(),[Effect::SendPrompt{text,..}] if text.as_str() == "continue" && !text.is_literal())
+            );
+        } else {
+            assert!(
+                matches!(dispatch(reply(Ok(())),&mut app).as_slice(),[Effect::SendPrompt{text,..}] if text.as_str() == "continue" && !text.is_literal())
+            );
+        }
+        assert!(dispatch(reply(Ok(())), &mut app).is_empty());
+    }
+}
+
+#[test]
+fn limit_resume_keeps_an_existing_queued_prompt_literal() {
+    use fuigo_shell::extensions::prompt_meta::PromptText;
+
+    for switch in [false, true] {
+        let mut app = test_app_with_agent();
+        let id = AgentId(0);
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.show_limit(&serde_json::json!({"limit":{
+            "provider_id":"first","model_id":"original","kind":"usage",
+            "reset_at":(chrono::Utc::now()+chrono::Duration::minutes(10)).to_rfc3339()
+        },"failoverModel":"alternate"}));
+        agent
+            .session
+            .enqueue_prompt_with_skill_tokens(PromptText::literal("/hooks-trust".into()), vec![]);
+        let effects = dispatch(Action::ChooseLimit { switch }, &mut app);
+        let [
+            Effect::ResumeLimit {
+                session_id, ticket, ..
+            },
+        ] = effects.as_slice()
+        else {
+            panic!("expected a limit resume effect");
+        };
+        let effects = dispatch(
+            Action::TaskComplete(TaskResult::LimitReady {
+                session_id: session_id.clone(),
+                ticket: *ticket,
+                switched: switch,
+                result: Ok(()),
+            }),
+            &mut app,
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::SendPrompt { text, .. }] if text.as_str() == "/hooks-trust" && text.is_literal()
+        ));
+        let queue = &app.agents[&id].session.pending_prompts;
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].text, PromptText::from("continue"));
+    }
+}
+
+#[test]
+fn another_clients_turn_during_f7_hook_leaves_prompts_unblocked() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    app.agents
+        .get_mut(&id)
+        .unwrap()
+        .show_limit(&serde_json::json!({
+            "limit": {"provider_id":"first","model_id":"original","kind":"usage"},
+            "failoverModel":"alternate"
+        }));
+    let effects = dispatch(Action::ChooseLimit { switch: true }, &mut app);
+    let [
+        Effect::ResumeLimit {
+            session_id,
+            ticket,
+            model: Some(_),
+            ..
+        },
+    ] = effects.as_slice()
+    else {
+        panic!()
+    };
+    let agent = app.agents.get_mut(&id).unwrap();
+    assert!(agent.session.model_switch_pending);
+    agent.session.models.model_changed_during_switch = true;
+    crate::app::dispatch::queue::apply_turn_start_shim(
+        agent,
+        "remote".into(),
+        Some("other client".into()),
+        "prompt",
+        None,
+    );
+    assert!(agent.limit_prompt.is_none());
+    assert!(
+        dispatch_task_result(
+            TaskResult::LimitReady {
+                session_id: session_id.clone(),
+                ticket: *ticket,
+                switched: true,
+                result: Ok(()),
+            },
+            &mut app
+        )
+        .is_empty()
+    );
+    assert_eq!(app.agents[&id].session.queue_len(), 0);
+    dispatch(end_turn(), &mut app);
+    let sent = dispatch(Action::SendPrompt("next".into()), &mut app);
+    assert!(
+        sent.iter()
+            .any(|e| matches!(e, Effect::SendPrompt { text, .. } if text.as_str() == "next"))
+    );
+    assert!(!app.agents[&id].session.model_switch_pending);
+    assert!(!app.agents[&id].session.models.model_changed_during_switch);
+}
+
+#[test]
+fn f6_ticket_expires_on_a_typed_turn_or_model_switch() {
+    for switch in [false, true] {
+        let mut app = test_app_with_agent();
+        let id = AgentId(0);
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .show_limit(&serde_json::json!({"limit":{
+                "provider_id":"first","model_id":"original","kind":"usage",
+                "reset_at":(chrono::Utc::now()+chrono::Duration::minutes(10)).to_rfc3339()
+            }}));
+        let effects = dispatch(Action::ChooseLimit { switch: false }, &mut app);
+        let [
+            Effect::ResumeLimit {
+                session_id, ticket, ..
+            },
+        ] = effects.as_slice()
+        else {
+            panic!()
+        };
+        if switch {
+            let sent = dispatch(
+                Action::SwitchModel {
+                    model_id: acp::ModelId::new("other"),
+                    effort: None,
+                },
+                &mut app,
+            );
+            assert!(matches!(sent.as_slice(), [Effect::SwitchModel { .. }]));
+        } else {
+            let sent = dispatch(Action::SendPrompt("new task".into()), &mut app);
+            assert!(
+                sent.iter().any(
+                    |e| matches!(e, Effect::SendPrompt{text,..} if text.as_str() == "new task")
+                )
+            );
+        }
+        assert!(
+            dispatch(
+                Action::TaskComplete(TaskResult::LimitReady {
+                    session_id: session_id.clone(),
+                    ticket: *ticket,
+                    switched: false,
+                    result: Ok(()),
+                }),
+                &mut app
+            )
+            .is_empty()
+        );
+        assert_eq!(app.agents[&id].session.queue_len(), 0);
+        assert!(app.agents[&id].limit_prompt.is_none());
     }
 }

@@ -456,3 +456,228 @@ fn find_session_updates_file(sid: &str) -> Option<PathBuf> {
     }
     None
 }
+
+/// Press `t` ("approve, clear context") on the review in view, run what it asks for, and count the take-backs it sent.
+fn press_clear_context(client: &mut ClusterClient) -> usize {
+    use super::super::app_view::{ActiveView, InputOutcome};
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    let ActiveView::Agent(id) = client.app.active_view else {
+        panic!("an agent is in view")
+    };
+    let agent = client.app.agents.get_mut(&id).expect("agent");
+    agent
+        .plan_approval_view
+        .as_mut()
+        .expect("the review is open")
+        .shortcuts_armed = true;
+    let outcome = agent.handle_input(
+        &Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE)),
+        &crate::actions::ActionRegistry::defaults(),
+    );
+    let InputOutcome::Action(action) = outcome else {
+        panic!("t is a shortcut of the review")
+    };
+    let effects = dispatch::dispatch(action, &mut client.app);
+    let sent = effects
+        .iter()
+        .filter(|e| matches!(e, super::super::actions::Effect::QueueRemove { .. }))
+        .count();
+    client.process_effects(effects);
+    sent
+}
+
+/// R-203, against the real session actor with follow-up "steer": a prompt the shell holds is queued while the old turn
+/// waits on the review. `t` takes it back and keeps the review open, a second press before the shell's own update sends
+/// nothing more, and only a press after the update starts the plan, in one new tab. With `edited_elsewhere` the row
+/// changes first, so the first removal is stale: the row stays queued and is not in the prompt box, and `t` asks again.
+/// The old session never gives the queued prompt to the model.
+async fn clear_context_waits_for_the_session_actor(edited_elsewhere: bool) {
+    use fuigo_test_support::{InferenceEndpoint, InferenceRequestMatcher, ScriptedResponse, sse};
+    const QUEUED: &str = "QUEUED_IMPLEMENT_THIS_PLAN";
+    let mut cluster = PagerLeaderCluster::start().await;
+    std::fs::write(
+        effective_fuigo_home().join("config.toml"),
+        "[ui]\nfollow_up_behavior = \"steer\"\n",
+    )
+    .expect("config");
+    assert!(
+        fuigo_shell::util::config::follow_up_steer_enabled().await,
+        "the shell steers"
+    );
+    let mut a = cluster.client("cluster-a", false).await;
+    cluster.server.set_response("All done.");
+    let sid = a.new_session().await;
+    let plan = a
+        .agent_for_session(&sid)
+        .plan_file_path()
+        .expect("plan path");
+    std::fs::create_dir_all(plan.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&plan, "# Plan\n\n1. Do the thing\n").expect("plan");
+    let _tool_turn = [
+        cluster.server.expect_response(
+            "present the plan (responses)",
+            InferenceRequestMatcher::foreground(InferenceEndpoint::Responses),
+            ScriptedResponse::sse(sse::responses_api_reasoning_then_tool_call_events(
+                "ready",
+                "call_plan",
+                "exit_plan_mode",
+                "{}",
+                "test-model",
+            )),
+        ),
+        cluster.server.expect_response(
+            "present the plan (chat completions)",
+            InferenceRequestMatcher::foreground(InferenceEndpoint::ChatCompletions),
+            ScriptedResponse::sse(sse::chat_completions_reasoning_then_tool_call_events(
+                "ready",
+                "call_plan",
+                "exit_plan_mode",
+                "{}",
+                "test-model",
+            )),
+        ),
+    ];
+    a.act(Action::SendPrompt("present the plan".into()));
+    a.pump_until("the review opens", |app| {
+        app.agents
+            .values()
+            .any(|agent| agent.plan_approval_view.is_some())
+    })
+    .await;
+    a.act(Action::SendPrompt(QUEUED.into()));
+    a.pump_until("the shell holds the queued prompt", |app| {
+        app.agents.values().any(|agent| {
+            agent.optimistic_queue_ids.is_empty()
+                && agent.shared_queue.iter().any(|row| row.text == QUEUED)
+        })
+    })
+    .await;
+
+    let in_stash = |client: &ClusterClient| {
+        let agent = client.agent_for_session(&sid);
+        let review = agent
+            .plan_approval_view
+            .as_ref()
+            .expect("the review stays open");
+        occurrences(&review.stashed_prompt.text, QUEUED)
+    };
+    if edited_elsewhere {
+        let row = a.agent_for_session(&sid).shared_queue[0].clone();
+        let params = serde_json::json!({
+            "sessionId": sid,
+            "id": row.id,
+            "newText": format!("{QUEUED} edited"),
+        });
+        let edit = acp::ExtNotification::new(
+            "fuigo/queue/edit",
+            serde_json::value::to_raw_value(&params)
+                .expect("params")
+                .into(),
+        );
+        acp_send(edit, &a.app.acp_tx).await.expect("edit sent");
+        // The edit is not shown here yet, so this removal names the old version.
+        let sent = press_clear_context(&mut a);
+        assert_eq!(a.app.agents.len(), 1, "no new tab yet");
+        assert_eq!(sent, 1, "one take-back");
+        a.pump_until("the edited row comes back", move |app| {
+            app.agents.values().any(|agent| {
+                agent
+                    .shared_queue
+                    .iter()
+                    .any(|now| now.id == row.id && now.version > row.version)
+            })
+        })
+        .await;
+        for _ in 0..50 {
+            a.pump_once();
+            tokio::time::sleep(PUMP_TICK).await;
+        }
+        assert_eq!(a.agent_for_session(&sid).shared_queue.len(), 1, "kept");
+        assert_eq!(
+            in_stash(&a),
+            0,
+            "the row is queued, so it is not in the box"
+        );
+        assert_eq!(a.app.agents.len(), 1, "no new tab");
+    }
+
+    let sent = press_clear_context(&mut a);
+    assert_eq!(a.app.agents.len(), 1, "no new tab yet");
+    assert_eq!(sent, 1, "one take-back");
+    assert_eq!(in_stash(&a), 0, "still queued, so not in the box too");
+    assert_eq!(press_clear_context(&mut a), 0, "already asked for");
+    assert_eq!(a.app.agents.len(), 1, "no new tab yet");
+    a.pump_until("the shell took the row out", |app| {
+        app.agents.values().any(|agent| {
+            let review = agent.plan_approval_view.as_ref();
+            agent.shared_queue.is_empty()
+                && review.is_some_and(|review| review.stashed_prompt.text.contains(QUEUED))
+        })
+    })
+    .await;
+    assert_eq!(in_stash(&a), 1, "back once");
+    assert_eq!(a.app.agents.len(), 1, "only a key press starts the plan");
+
+    assert_eq!(press_clear_context(&mut a), 0);
+    assert_eq!(a.app.agents.len(), 2);
+    let old = a.agent_for_session(&sid);
+    assert!(old.plan_approval_view.is_none());
+    assert_eq!(occurrences(old.prompt.text(), QUEUED), 1);
+    a.pump_until("both sessions come to rest", |app| {
+        app.agents.values().all(|agent| {
+            agent.session.session_id.is_some()
+                && matches!(agent.session.state, AgentState::Idle)
+                && agent.session.pending_prompts.is_empty()
+        })
+    })
+    .await;
+    for _ in 0..50 {
+        a.pump_once();
+        tokio::time::sleep(PUMP_TICK).await;
+    }
+    let bodies: Vec<String> = cluster
+        .server
+        .request_bodies()
+        .iter()
+        .map(|body| body.to_string())
+        .collect();
+    assert!(
+        bodies
+            .iter()
+            .any(|body| body.contains("Implement this plan. The user reviewed and approved it.")),
+        "the new tab implements the plan"
+    );
+    assert!(
+        !bodies.iter().any(|body| body.contains(QUEUED)),
+        "the queued prompt never reached the model"
+    );
+    a.sever();
+}
+
+#[test]
+#[ignore = "leader-cluster: needs single-process isolation (process-global env + fuigo_home OnceLock in the shared lib test binary); run: cargo test -p fuigo-pager --lib -- app::leader_cluster --ignored --test-threads=1"]
+#[serial_test::serial(FUIGO_HOME)]
+fn clear_context_takes_a_steered_prompt_back_before_the_old_turn_resumes() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    tokio::task::LocalSet::new().block_on(&rt, clear_context_waits_for_the_session_actor(false));
+}
+
+#[test]
+#[ignore = "leader-cluster: needs single-process isolation (process-global env + fuigo_home OnceLock in the shared lib test binary); run: cargo test -p fuigo-pager --lib -- app::leader_cluster --ignored --test-threads=1"]
+#[serial_test::serial(FUIGO_HOME)]
+fn clear_context_keeps_the_review_open_when_a_take_back_is_stale() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    tokio::task::LocalSet::new().block_on(&rt, clear_context_waits_for_the_session_actor(true));
+}

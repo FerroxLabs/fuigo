@@ -15,6 +15,7 @@ use crate::key;
 use crate::notifications::NotificationService;
 use crate::render::draw::CursorState;
 use crate::scrollback::render::ScratchBuffer;
+use crate::settings::SettingValue;
 use crate::views::prompt_widget::PromptWidget;
 use crate::views::welcome::WelcomePromptFocus;
 use agent_client_protocol as acp;
@@ -273,6 +274,17 @@ pub const SLOW_TICK_INTERVAL: Duration = Duration::from_millis(83);
 pub const REST_TICK_INTERVAL: Duration = Duration::from_millis(500);
 /// Welcome toast lifetime (wall clock, so the duration holds whether the event loop is ticking Slow or Fast).
 const WELCOME_TOAST_DURATION: Duration = Duration::from_secs(2);
+/// The tasks pane of `id` lists the sessions forked from it that are still open (W-TUI-102).
+pub(crate) fn sync_fork_rows(agents: &mut IndexMap<AgentId, AgentView>, id: AgentId) {
+    let forks = agents
+        .iter()
+        .filter(|(_, a)| a.session.forked_from == Some(id))
+        .map(|(tab, a)| (*tab, crate::views::session_title::entry_title(a)))
+        .collect();
+    if let Some(agent) = agents.get_mut(&id) {
+        agent.tasks.forks = forks;
+    }
+}
 fn reconnect_success_hides_mismatch(current: Option<&str>, incoming: &str) -> bool {
     current.is_some_and(crate::acp::is_version_mismatch_banner)
         && (incoming.starts_with("Reconnected.") || incoming.starts_with("Session restored."))
@@ -305,7 +317,11 @@ pub enum VoiceState {
     #[default]
     Idle,
     /// A start was requested before the lazy pipeline existed; the event loop spawns it once and then opens the mic.
-    ColdStart { hold: bool, target: VoiceTarget },
+    ColdStart {
+        hold: bool,
+        target: VoiceTarget,
+        submit_snapshot: Option<(acp::SessionId, u64)>,
+    },
     /// Mic is open and streaming audio to STT.
     Recording {
         /// Identifies this capture to the pipeline and on every event it emits.
@@ -315,6 +331,7 @@ pub enum VoiceState {
         hold: bool,
         target: VoiceTarget,
         interim: Option<String>,
+        submit_snapshot: Option<(acp::SessionId, u64)>,
     },
     /// Capture was explicitly stopped (Esc / Ctrl+Space / [stop] / Ctrl+Space release).
     /// The target (and the last interim) are kept so a trailing STT final still lands without the overlay flickering in the meantime.
@@ -326,6 +343,7 @@ pub enum VoiceState {
         session: u64,
         target: VoiceTarget,
         interim: Option<String>,
+        submit_snapshot: Option<(acp::SessionId, u64)>,
     },
 }
 impl VoiceState {
@@ -354,6 +372,20 @@ impl VoiceState {
             | Self::Recording { target, .. }
             | Self::Stopping { target, .. } => Some(*target),
             Self::Idle => None,
+        }
+    }
+    fn disarm_auto_submit(&mut self) {
+        match self {
+            Self::Idle => {}
+            Self::ColdStart {
+                submit_snapshot, ..
+            }
+            | Self::Recording {
+                submit_snapshot, ..
+            }
+            | Self::Stopping {
+                submit_snapshot, ..
+            } => *submit_snapshot = None,
         }
     }
     /// The live partial transcript shown in the prompt overlay, if any.
@@ -629,6 +661,34 @@ pub struct PendingFeedbackTraceUpload {
     pub agent_id: AgentId,
     pub session_id: acp::SessionId,
 }
+/// A sign-in the user left with Esc (W-TUI-77).
+pub struct CancelledSignIn {
+    pub request_seq: u64,
+    /// `None` for the login the shell runs itself.
+    pub provider: Option<fuigo_shell::auth::subscription::SubscriptionProvider>,
+    pub abort: tokio::task::AbortHandle,
+}
+
+impl Drop for CancelledSignIn {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
+pub(crate) struct SettingEdit {
+    pub before: SettingValue,
+    pub after: SettingValue,
+    pub result: Option<Result<(), crate::config_write_queue::WriteFailure>>,
+}
+
+/// The worker writes in edit order, but JoinSet may return the receipts in any order.
+#[derive(Default)]
+pub(crate) struct SettingSaves {
+    pub confirmed_live: Option<SettingValue>,
+    pub first: usize,
+    pub pending: std::collections::VecDeque<SettingEdit>,
+}
+
 /// Root view component: owns all application state.
 pub struct AppView {
     /// Taken by whichever path reaches a usable session (or interactive idle) first.
@@ -667,6 +727,12 @@ pub struct AppView {
     pub cursor: CursorState,
     /// Pending double-press confirmation (quit, etc.).
     pub pending_action: Option<PendingAction>,
+    /// See [`AppView::note_ctrl_c`].
+    pub(crate) last_ctrl_c: Option<Instant>,
+    pub(crate) ctrl_c_held: bool,
+    /// A release of the `c` key came in since the last Ctrl+C press.
+    pub(crate) ctrl_c_released: bool,
+    pub(crate) key_releases_reported: bool,
     /// Pending exit-session confirmation for slash command path.
     /// Set when `/home` is first typed; confirmed on second invocation within TTL.
     pub exit_session_pending: Option<Instant>,
@@ -771,6 +837,10 @@ pub struct AppView {
     /// Populated from `fuigo/sessions/list` polls and `fuigo/sessions/changed` broadcasts.
     /// Empty in non-leader mode, which gates roster rendering.
     pub leader_roster: Vec<crate::app::roster::RosterEntry>,
+    /// Phone peeks of other processes' rows in flight and their replies (REM/R3); empty unless a phone is paired.
+    pub(crate) phone_peeks: crate::phone::endpoint::RemotePeeks,
+    /// Remote control in this process (REM/R3): absent, with nothing polled or allocated, unless it runs.
+    pub(crate) phone: crate::phone::remote::Slot,
     /// Local on-disk session list (dormant/idle sessions) shown on the dashboard when NOT in leader mode.
     /// There is no live leader roster to poll outside leader mode.
     /// We fetch the same `fuigo/session/list` the resume picker uses and render those as idle rows.
@@ -780,7 +850,7 @@ pub struct AppView {
     /// Whether the dashboard is currently loading local sessions (non-leader mode).
     pub dashboard_sessions_loading: bool,
     /// The single SQLite workspace connection owned by this pager process.
-    /// Opened lazily, only after dashboard v2 is entered.
+    /// Opened for read marks in either dashboard mode.
     pub workspace_store: Option<fuigo_dashboard_store::WorkspaceStore>,
     /// Initial workspace view read from [`Self::workspace_store`].
     pub workspace_snapshot: Option<fuigo_dashboard_store::WorkspaceSnapshot>,
@@ -1024,6 +1094,28 @@ pub struct AppView {
     /// Cleared on user Shift+Tab / settings / CLI claim.
     /// Not inferred from the rendered permission string.
     pub permission_mode_from_soft_default: bool,
+    /// A permission flag was given on the command line, so it wins over a resumed session's stored mode (F3-SNAP-14).
+    pub permission_mode_from_cli: bool,
+    /// F3-SNAP-14 (R-93): tabs running the approval mode the shell restored for their session. The window default (the
+    /// mirror `/new` seeds from) never re-anchors to such a tab, until the user changes the mode there.
+    pub mode_from_session: std::collections::HashSet<AgentId>,
+    pub(crate) setting_saves: std::collections::HashMap<crate::settings::SettingKey, SettingSaves>,
+    /// R-117: the last confirmed mode state while changes are in flight (what a refused change goes back to).
+    pub confirmed_modes: crate::app::actions::ConfirmedModes,
+    /// R-146 (1): per tab, the end of its latest permission mode change task; the next one waits for it.
+    pub mode_change_chain:
+        std::collections::HashMap<crate::app::agent::AgentId, tokio::sync::oneshot::Receiver<()>>,
+    /// R-152 (Fable R7 M3): per tab, the request id of the newest permission mode change sent to the effect runner.
+    pub mode_change_latest: std::collections::HashMap<
+        crate::app::agent::AgentId,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+    >,
+    /// R-154: per tab, the session its in-flight changes were sent to, and the request id through which they no longer
+    /// apply (set once the tab closes or runs another session); a save task checks it right before it writes.
+    pub mode_change_bound: std::collections::HashMap<
+        crate::app::agent::AgentId,
+        (acp::SessionId, std::sync::Arc<std::sync::atomic::AtomicU64>),
+    >,
     /// The "shared leader is out of date, mode not saved" notice was shown (once per window).
     pub out_of_date_leader_mode_notice_shown: bool,
     /// Whether the **auto** permission-mode feature gate is enabled.
@@ -1101,6 +1193,7 @@ pub struct AppView {
     /// Startup resume target that missed local id/title resolution and was deferred to the worktree resume handler (set from materialization).
     /// Worktree failure messages append the no-match hint only for this exact target.
     pub resume_local_miss: Option<String>,
+    pub pinned_local_resume: Option<(String, PathBuf)>,
     pub agent_override: Option<serde_json::Value>,
     /// ACP-advertised commands seeded into every new `AgentSession`.
     /// Autocomplete thus has shell builtins and skills before any runtime `AvailableCommandsUpdate` arrives.
@@ -1145,6 +1238,8 @@ pub struct AppView {
     pub session_only_model: Option<agent_client_protocol::ModelId>,
     /// The subscription sign-in in progress, if any.
     pub subscription_signin: Option<fuigo_shell::auth::subscription::SubscriptionProvider>,
+    /// W-TUI-77: the sign-in Esc hid, still waiting for the browser. Dropping it stops it.
+    pub cancelled_sign_in: Option<CancelledSignIn>,
     /// One neutral line under the picker heading, or the welcome tip slot after a sign-in.
     pub sign_in_notice: Option<String>,
     /// The auth method ID to use for login.
@@ -1279,9 +1374,10 @@ pub struct AppView {
     pub voice_ui_active: bool,
     /// Optional `[voice]` overrides from config (`api_base`, `language`, …).
     pub voice_config: fuigo_voice::VoiceConfig,
-    /// Auth for STT (OAuth session via shell `AuthManager`, or `FUIGO_API_KEY`).
-    /// `None` until the pipeline is first started (lazy on `/voice`).
+    /// Destination-bound auth for voice requests.
+    /// Installed by the connected pager before voice commands can run.
     pub voice_auth: Option<fuigo_voice::SharedVoiceAuth>,
+    pub(crate) speaker: crate::voice::speak::Speaker,
     /// Commands into the voice pipeline (start/stop capture; toggle, not hold).
     pub voice_cmd_tx: Option<tokio::sync::mpsc::Sender<fuigo_voice::VoiceCommand>>,
     /// The dictation state (idle / queued / recording / stopping), including the live interim transcript.
@@ -1649,6 +1745,10 @@ impl AppView {
             scratch: ScratchBuffer::new(),
             cursor: CursorState::new(),
             pending_action: None,
+            last_ctrl_c: None,
+            ctrl_c_held: false,
+            ctrl_c_released: false,
+            key_releases_reported: false,
             exit_session_pending: None,
             scroll_state: MouseScrollState::default(),
             scroll_config: ScrollConfig::from_settings(),
@@ -1750,6 +1850,13 @@ impl AppView {
             default_yolo: false,
             launch_plan_mode: false,
             permission_mode_from_soft_default: true,
+            permission_mode_from_cli: false,
+            mode_from_session: Default::default(),
+            setting_saves: Default::default(),
+            confirmed_modes: Default::default(),
+            mode_change_chain: Default::default(),
+            mode_change_latest: Default::default(),
+            mode_change_bound: Default::default(),
             out_of_date_leader_mode_notice_shown: false,
             auto_mode_gate: fuigo_shell::util::config::auto_permission_mode_enabled_from_disk(),
             yolo_policy_block: None,
@@ -1775,6 +1882,7 @@ impl AppView {
             restore_code: None,
             suppress_code_restore_once: None,
             resume_local_miss: None,
+            pinned_local_resume: None,
             agent_override: None,
             bootstrap_acp_commands,
             auth_methods: Vec::new(),
@@ -1804,6 +1912,7 @@ impl AppView {
             pick_make_default: false,
             session_only_model: None,
             subscription_signin: None,
+            cancelled_sign_in: None,
             sign_in_notice: None,
             login_method_id: None,
             auth_start_mode: AuthMode::Pending,
@@ -1864,6 +1973,8 @@ impl AppView {
             auto_topup: None,
             billing_poll_wanted: false,
             leader_roster: Vec::new(),
+            phone_peeks: Default::default(),
+            phone: Default::default(),
             dashboard_local_sessions: Vec::new(),
             dashboard_sessions_loading: false,
             workspace_store: None,
@@ -1893,6 +2004,7 @@ impl AppView {
             voice_ui_active: false,
             voice_config: fuigo_voice::VoiceConfig::default(),
             voice_auth: None,
+            speaker: Default::default(),
             voice_cmd_tx: None,
             voice_state: VoiceState::Idle,
             voice_next_session: 1,
@@ -1908,6 +2020,7 @@ impl AppView {
             model_id: self.cli_model_override.clone()?,
             effort: None,
             prev_model_id: None,
+            source: "picker",
         })
     }
     /// Voice capture is available: the in-prompt dictation overlay can show and Ctrl+Space can start capture.
@@ -1923,10 +2036,17 @@ impl AppView {
     pub fn voice_can_start_pipeline(&self) -> bool {
         self.voice_mode_enabled && fuigo_voice::AUDIO_SUPPORTED
     }
+    pub(crate) fn disable_voice_talk(&mut self) {
+        self.speaker.disable();
+        self.voice_state.disarm_auto_submit();
+    }
     /// Sync voice availability into slash surfaces, cheatsheet, and settings.
     /// Mirrors `apply_session_recap_available` for `/recap`.
     pub fn apply_voice_mode_enabled(&mut self, enabled: bool) {
         self.voice_mode_enabled = enabled;
+        if !enabled {
+            self.disable_voice_talk();
+        }
         crate::app::VOICE_MODE_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
         for agent in self.agents.values_mut() {
             agent.set_voice_mode_available(enabled);
@@ -1973,9 +2093,12 @@ impl AppView {
             && !self.is_api_key_auth
             && !self.has_external_auth_provider
             && is_restricted_tier(self.subscription_tier.as_deref());
+        // D4: a local dictation server never reaches the cloud, so the tier gate does not apply to `/voice`
+        let local_stt = self.voice_config.local_stt_url.is_some();
         let names: Vec<String> = if restricted {
             TIER_RESTRICTED_COMMANDS
                 .iter()
+                .filter(|n| !(local_stt && **n == "voice"))
                 .map(|n| (*n).to_string())
                 .collect()
         } else {
@@ -1989,6 +2112,12 @@ impl AppView {
             dashboard.set_restricted_commands(&names);
         }
         self.tier_restricted_commands = names;
+    }
+    /// Startup re-apply for a local STT server: a no-op without `local_stt_url`, so a signed-out or no-`auth_meta` start keeps its slash commands.
+    pub fn reapply_tier_restrictions_for_local_stt(&mut self) {
+        if self.voice_config.local_stt_url.is_some() {
+            self.apply_tier_restrictions();
+        }
     }
     /// Whether voice mode is withheld for the current subscription tier (free / X Basic personal accounts).
     /// Derived from the computed [`Self::tier_restricted_commands`] deny list so it stays in lockstep with the slash-command gate.
@@ -2089,6 +2218,26 @@ impl AppView {
             .position(|(known, _)| *known == session)?;
         self.voice_detached.remove(at).map(|(_, target)| target)
     }
+    pub(crate) fn voice_submit_snapshot(
+        &self,
+        target: VoiceTarget,
+    ) -> Option<(acp::SessionId, u64)> {
+        let VoiceTarget::Agent(id) = target else {
+            return None;
+        };
+        let agent = self.agents.get(&id)?;
+        let session = agent.session.session_id.as_ref()?;
+        (self.speaker.enabled()
+            && self.active_view == ActiveView::Agent(id)
+            && !self.is_scroll_blocking_modal_open()
+            && !agent.is_subagent_view
+            && !agent.attached_as_viewer
+            && agent.external_prompt_editor_access()
+                != super::agent_view::ExternalPromptEditorAccess::OwnedElsewhere
+            && agent.prompt_input_mode == super::agent_view::PromptInputMode::Normal)
+            .then(|| (session.clone(), agent.prompt.text_revision()))
+    }
+
     /// Open the mic now (pipeline already up) and enter [`VoiceState::Recording`] bound to `target`.
     /// `hold` marks a Ctrl+Space hold-press start.
     ///
@@ -2106,7 +2255,14 @@ impl AppView {
         // finished making. Remember where its words belong before losing the
         // binding.
         self.voice_detach_current_session();
+        let submit_snapshot = match &mut self.voice_state {
+            VoiceState::ColdStart {
+                submit_snapshot, ..
+            } => submit_snapshot.take(),
+            _ => self.voice_submit_snapshot(target),
+        };
         self.voice_state = VoiceState::Recording {
+            submit_snapshot,
             session,
             hold,
             target,
@@ -2145,6 +2301,7 @@ impl AppView {
             session,
             target,
             interim,
+            submit_snapshot,
             ..
         } = &mut self.voice_state
         else {
@@ -2153,8 +2310,10 @@ impl AppView {
         let session = *session;
         let target = *target;
         let interim = interim.take();
+        let submit_snapshot = submit_snapshot.take();
         self.voice_send_reliably(fuigo_voice::VoiceCommand::PttRelease { session });
         self.voice_state = VoiceState::Stopping {
+            submit_snapshot,
             session,
             target,
             interim,
@@ -2251,6 +2410,10 @@ impl AppView {
     /// earlier revision of this function checked a field the Enter handler does
     /// not even read.
     fn voice_enter_would_reach_the_dictated_box(&self) -> bool {
+        self.voice_enter_reaches_the_box(false)
+    }
+    /// [`Self::voice_enter_would_reach_the_dictated_box`]; `multiline_counts` also accepts a multiline box, where bare Enter is a newline.
+    fn voice_enter_reaches_the_box(&self, multiline_counts: bool) -> bool {
         if !self.voice_target_on_active_surface() {
             return false;
         }
@@ -2266,7 +2429,7 @@ impl AppView {
                 // - `any_dropdown_open`: the composer's own slash, file-search,
                 //   completion and history-search popups, where Enter accepts
                 //   the highlighted entry.
-                agent.active_pane == crate::views::agent::ActivePane::Prompt
+                matches!(agent.active_pane, crate::views::agent::ActivePane::Prompt | crate::views::agent::ActivePane::Btw)
                     && agent.no_input_overlay_pending()
                     && !agent.modal_owns_input()
                     && !agent.prompt.any_dropdown_open()
@@ -2274,13 +2437,15 @@ impl AppView {
                     // Mod+Enter, so intercepting it would stop the dictation for
                     // a key that was never a submit -- and then advise pressing
                     // Enter again, which only inserts another newline.
-                    && !agent.multiline_mode
+                    && (multiline_counts || !agent.multiline_mode)
             }),
             // The dashboard's Enter belongs to the row list unless the input
             // itself holds focus: with the list focused it attaches or creates
             // an agent (`dispatch_send_action`), which is not ours to swallow.
             Some(VoiceTarget::DashboardDispatch) => self.dashboard.as_ref().is_some_and(|d| {
-                !d.list_focused && !d.dispatch.any_dropdown_open() && !d.multiline_mode
+                !d.list_focused
+                    && !d.dispatch.any_dropdown_open()
+                    && (multiline_counts || !d.multiline_mode)
             }),
             // The peek reply needs its own focus check for the same reason
             // dispatch needs `list_focused`: with the rows focused, Enter
@@ -2290,16 +2455,42 @@ impl AppView {
                     .as_ref()
                     .is_some_and(|p| p.focused && p.question.is_none())
                     && !d.peek_reply.any_dropdown_open()
-                    && !d.multiline_mode
+                    && (multiline_counts || !d.multiline_mode)
+            }),
+            None => false,
+        }
+    }
+    /// A card, modal, dropdown or the dashboard's row list owns Enter on the surface the dictation is bound to.
+    /// The same predicates as [`Self::voice_enter_would_reach_the_dictated_box`], without its focus and multiline tests.
+    fn voice_enter_owned_by_overlay(&self) -> bool {
+        match self.voice_recording_target() {
+            Some(VoiceTarget::Agent(id)) => self.agents.get(&id).is_some_and(|agent| {
+                !agent.no_input_overlay_pending()
+                    || agent.modal_owns_input()
+                    || agent.prompt.any_dropdown_open()
+            }),
+            Some(VoiceTarget::DashboardDispatch) => self
+                .dashboard
+                .as_ref()
+                .is_some_and(|d| d.list_focused || d.dispatch.any_dropdown_open()),
+            Some(VoiceTarget::DashboardPeekReply(_)) => self.dashboard.as_ref().is_some_and(|d| {
+                !d.peek
+                    .as_ref()
+                    .is_some_and(|p| p.focused && p.question.is_none())
+                    || d.peek_reply.any_dropdown_open()
             }),
             None => false,
         }
     }
     /// Auto-release the mic if the user navigates away from the box that started recording (another agent / dashboard popup / a changed peek row).
     /// Keeps stop controls and the recording session aligned.
-    /// Run by the event loop each tick; no-op unless recording.
+    /// In-flight transcripts still reach their draft after a tab move, but require Enter.
     pub fn enforce_voice_session_bound(&mut self) {
-        if !self.voice_state.listening() || self.voice_target_on_active_surface() {
+        if self.voice_state.session().is_none() || self.voice_target_on_active_surface() {
+            return;
+        }
+        if !self.voice_state.listening() {
+            self.voice_state.disarm_auto_submit();
             return;
         }
         // A hard teardown, so an in-flight recording is dropped rather than
@@ -2322,7 +2513,13 @@ impl AppView {
         if key.code != KeyCode::Esc || !key.modifiers.is_empty() {
             return None;
         }
-        if self.voice_listening() {
+        if self.speaker.esc_can_interrupt() {
+            self.speaker.interrupt();
+            Some(InputOutcome::Changed)
+        } else if self.voice_listening() && self.speaker.enabled() {
+            self.voice_reset();
+            Some(InputOutcome::Changed)
+        } else if self.voice_listening() {
             Some(InputOutcome::Action(Action::VoiceToggle))
         } else if self.voice_state.pending_cold_start() {
             self.voice_reset();
@@ -2362,29 +2559,45 @@ impl AppView {
             return true;
         }
         self.import_claude_modal.is_some()
+            || self.phone.pairing_open()
+            || self.speaker.esc_can_interrupt()
             || self.voice_listening()
             || self.voice_state.pending_cold_start()
     }
-    /// Commit interim on real send keys only (not multiline bare Enter).
-    fn maybe_commit_voice_interim_before_submit_key(&mut self, key: &crossterm::event::KeyEvent) {
+    /// Commit interim on send keys, and on a multiline bare Enter while a preview is live (its empty-box rule would send the queue).
+    /// Returns true when the key is used up: a preview was there but nothing landed (only `/` or `!`),
+    /// so the now-empty box must not send a queued row or cancel the turn. A card or dropdown that owns the key keeps it.
+    pub(crate) fn maybe_commit_voice_interim_before_submit_key(
+        &mut self,
+        key: &crossterm::event::KeyEvent,
+    ) -> bool {
+        let had_interim = self.voice_interim().is_some_and(|t| !t.trim().is_empty());
+        // A card, modal or open menu owns the key: the preview stays as it is (a commit would close an open slash menu).
+        if self.voice_enter_owned_by_overlay() {
+            return false;
+        }
+        // Asked before the commit, which ends the recording target. A dead preview is swallowed only where Enter would have
+        // reached the dictated box (multiline counted): not on the queue, scrollback, jump, rewind or line viewer.
+        let box_owns_key = had_interim && self.voice_enter_reaches_the_box(true);
         if self.registry.matches_id(ActionId::InterjectPrompt, key) {
-            let _ = crate::voice::commit_interim_into_prompt(self);
-            return;
+            let landed = crate::voice::commit_interim_into_prompt(self);
+            return box_owns_key && landed.is_none() && self.voice_interim().is_none();
         }
         let multiline = match self.active_view {
             ActiveView::Agent(id) => self.agents.get(&id).is_some_and(|a| a.multiline_mode),
             ActiveView::AgentDashboard => self.dashboard.as_ref().is_some_and(|d| d.multiline_mode),
             _ => false,
         };
-        let is_send = if multiline {
-            crate::input::is_mod_enter(key)
-        } else {
-            matches!(key.code, KeyCode::Enter)
-                || self.registry.matches_id(ActionId::SendPrompt, key)
-        };
-        if is_send {
-            let _ = crate::voice::commit_interim_into_prompt(self);
+        // Only bare Enter and Shift/Alt+Enter commit: another Enter chord (Ctrl+Enter where send-now is elsewhere) is not a send key.
+        let bare_enter = key.code == KeyCode::Enter && key.modifiers.is_empty();
+        let is_send = bare_enter
+            || crate::input::is_mod_enter(key)
+            || (!multiline && self.registry.matches_id(ActionId::SendPrompt, key));
+        if !is_send {
+            return false;
         }
+        let landed = crate::voice::commit_interim_into_prompt(self);
+        box_owns_key && landed.is_none() && self.voice_interim().is_none()
     }
     /// The active agent's view, when an agent tab is focused.
     ///
@@ -2618,9 +2831,99 @@ impl AppView {
     pub fn remove_roster_entry(&mut self, sid: &str) {
         self.leader_roster.retain(|e| e.session_id != sid);
     }
+
+    pub(crate) fn dashboard_poll_enabled(&self) -> bool {
+        matches!(self.active_view, ActiveView::AgentDashboard)
+            && !(self.leader_mode && self.workspace_dashboard_enabled)
+    }
+
+    pub(crate) fn dashboard_poll(&self) -> Vec<super::actions::Effect> {
+        use super::actions::Effect;
+        let mut effects = Vec::new();
+        if self.dashboard_poll_enabled() {
+            if !self.leader_mode {
+                effects.push(Effect::FetchDashboardRegistry);
+            }
+            if !self.workspace_dashboard_enabled {
+                effects.push(if self.leader_mode {
+                    Effect::FetchRoster
+                } else {
+                    Effect::FetchDashboardSessions
+                });
+            }
+        }
+        effects
+    }
+
+    /// Hand off work discovered while painting. A pending mark still needs saving after an attach or exit.
+    pub(crate) fn dashboard_effects(&mut self) -> Vec<super::actions::Effect> {
+        use super::actions::Effect;
+        let mut effects = Vec::new();
+        let Some(d) = self.dashboard.as_mut() else {
+            return effects;
+        };
+        let open = matches!(self.active_view, ActiveView::AgentDashboard);
+        if !self.workspace_write_in_flight
+            && !self.workspace_store_loading
+            && (!self.workspace_dashboard_enabled || self.workspace_store.is_some())
+            && ((open && d.load_seen) || !d.dirty_seen.is_empty() || d.save_grouping)
+        {
+            self.workspace_write_in_flight = true;
+            d.load_seen = false;
+            effects.push(Effect::SyncDashboardSeen {
+                store: self.workspace_store.take(),
+                marks: std::mem::take(&mut d.dirty_seen),
+                grouping: std::mem::take(&mut d.save_grouping).then_some(d.grouping),
+            });
+        }
+        if !open {
+            return effects;
+        }
+        if !d.tail_loading
+            && let Some(remote) = d.selected_remote()
+            && remote.pid.is_some()
+            && !d.tail.as_ref().is_some_and(|(address, change, _)| {
+                address == &remote.address && *change == remote.entry.last_change_unix_ms
+            })
+        {
+            effects.push(Effect::RemoteTail {
+                address: remote.address.clone(),
+                change: remote.entry.last_change_unix_ms,
+                cwd: remote.entry.cwd.clone(),
+            });
+            d.tail_loading = true;
+        }
+        if d.grouping == crate::views::dashboard::Grouping::Repo && !d.repos_loading {
+            let paths: std::collections::BTreeSet<_> = self
+                .agents
+                .values()
+                .filter_map(|a| a.session.cwd.to_str())
+                .chain(
+                    self.dashboard_local_sessions
+                        .iter()
+                        .chain(&self.leader_roster)
+                        .map(|e| e.cwd.as_str()),
+                )
+                .chain(
+                    self.workspace_snapshot
+                        .iter()
+                        .flat_map(|s| &s.members)
+                        .filter_map(|m| m.cwd.as_deref()),
+                )
+                .filter(|cwd| !cwd.is_empty() && !d.repos.contains_key(*cwd))
+                .map(str::to_owned)
+                .collect();
+            if !paths.is_empty() {
+                d.repos_loading = true;
+                effects.push(Effect::DashboardRepos(paths.into_iter().collect()));
+            }
+        }
+        effects
+    }
+
     /// The roster source the dashboard renders alongside locally-hosted agents.
     /// In leader mode this is the live leader roster (FleetView).
-    /// With no leader there is nothing to poll, so we fall back to the local on-disk session list ([`Self::dashboard_local_sessions`]).
+    /// Without a leader the local on-disk list supplements the registry.
     /// The dashboard thus still shows idle/dormant sessions instead of being empty.
     pub fn dashboard_roster(&self) -> &[crate::app::roster::RosterEntry] {
         if self.leader_mode {
@@ -2644,28 +2947,33 @@ impl AppView {
             mut entries,
             running_prompt_id,
             running_text: _,
+            running_send_as_text: _,
             running_kind: _,
             running_combined_texts: _,
+            withdrawn_ids: _,
         } = changed;
         let mut rekeyed_echo_ids: Vec<(String, String)> = Vec::new();
-        let running_row: Option<(String, String)> = running_prompt_id.as_ref().and_then(|pid| {
+        let running_row = running_prompt_id.as_ref().and_then(|pid| {
             self.shared_prompt_queues
                 .get(&session_id)
                 .and_then(|q| q.iter().find(|e| &e.id == pid))
-                .map(|e| (e.kind.clone(), e.text.clone()))
+                .cloned()
         });
         if let Some(opt) = self.optimistic_prompt_echoes.get_mut(&session_id) {
             opt.retain(|e| {
                 let id_matches_running = running_prompt_id.as_deref() == Some(e.id.as_str());
                 let id_matches_entry = entries.iter().any(|x| x.id == e.id);
+                let same_prompt = |row: &crate::app::prompt_queue::QueueEntryWire| {
+                    row.kind == e.kind && row.text == e.text && row.send_as_text == e.send_as_text
+                };
                 let content_match_id = running_row
                     .as_ref()
-                    .filter(|(kind, text)| *kind == e.kind && *text == e.text)
+                    .filter(|row| same_prompt(row))
                     .and_then(|_| running_prompt_id.clone())
                     .or_else(|| {
                         entries
                             .iter()
-                            .find(|x| x.kind == e.kind && x.text == e.text)
+                            .find(|row| same_prompt(row))
                             .map(|x| x.id.clone())
                     });
                 let retired = id_matches_running || id_matches_entry || content_match_id.is_some();
@@ -2704,16 +3012,18 @@ impl AppView {
         &mut self,
         session_id: &str,
         prompt_id: &str,
-        text: &str,
+        text: impl Into<fuigo_shell::extensions::prompt_meta::PromptText>,
         kind: &str,
     ) {
+        let text = text.into();
         let entry = crate::app::prompt_queue::QueueEntryWire {
             id: prompt_id.to_string(),
             version: 0,
             owner: None,
             last_editor: None,
             kind: kind.to_string(),
-            text: text.to_string(),
+            send_as_text: text.is_literal(),
+            text: text.text,
             combined_texts: None,
             position: 0,
         };
@@ -3000,10 +3310,14 @@ impl AppView {
         // frame. Non-key events are handled inside (`event_disturbs_screen`). No dialog: all no-ops.
         for agent in self.agents.values_mut() {
             agent.peer.clear_key_taken();
+            agent.input_arrived = Some(arrived_at);
         }
         let focus_before = self.focus_signature();
         let outcome =
             self.handle_input_at_with_paste_provenance_inner(ev, arrived_at, paste_provenance);
+        for agent in self.agents.values_mut() {
+            agent.input_arrived = None;
+        }
         if matches!(ev, Event::Key(_)) && !self.agents.values().any(|a| a.peer.key_taken()) {
             self.note_screen_disturbed();
         }
@@ -3024,6 +3338,7 @@ impl AppView {
     pub(crate) fn note_focus_change_since(&mut self, before: (ActiveView, Option<String>)) {
         if self.focus_signature() != before {
             for agent in self.agents.values_mut() {
+                agent.prompt.disarm_unknown_slash();
                 agent.peer_view_changed();
             }
         }
@@ -3045,6 +3360,11 @@ impl AppView {
             Event::Key(k) if k.kind != KeyEventKind::Release => Some(k),
             _ => None,
         };
+        if key_event.is_some() {
+            // REM/R5: no phone push while someone is typing here.
+            self.notification_service.note_key();
+        }
+        self.note_ctrl_c(ev, arrived_at);
         if Self::event_disturbs_screen(ev) {
             self.note_screen_disturbed();
         }
@@ -3057,6 +3377,20 @@ impl AppView {
             }
             self.last_known_terminal_rows = *rows;
             self.apply_effective_compact();
+        }
+        // The pairing screen of `/remote` takes every event while it is up; only real presses reach it (no release or
+        // repeat), a terminal paste reaches only the hidden Enter-offer input (R-456 (3)), and nothing reaches anything else.
+        if self.phone.pairing_open() {
+            match ev {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    crate::phone::remote::key(self, *key);
+                }
+                Event::Paste(text) if paste_provenance == PasteProvenance::Terminal => {
+                    crate::phone::remote::paste(self, text);
+                }
+                _ => {}
+            }
+            return InputOutcome::Changed;
         }
         if let Some(key) = key_event
             && let Some(pending) = &self.pending_action
@@ -3073,9 +3407,23 @@ impl AppView {
                 })
             );
             if !stale_idle_arm_while_busy && !pending.expired() && pending.shortcut.matches(key) {
+                if self.ctrl_c_held {
+                    return InputOutcome::Changed;
+                }
                 let action = self.pending_action.take().unwrap().action;
                 return InputOutcome::Action(action);
             }
+            self.pending_action = None;
+        }
+        // A click, paste or focus change leaves the fork row without a key press; the fork-close confirm must not survive it (hover and key release keep it)
+        if matches!(
+            self.pending_action.as_ref().map(|p| &p.action),
+            Some(Action::CloseForkTab(_))
+        ) && match ev {
+            Event::Mouse(m) => !matches!(m.kind, MouseEventKind::Moved),
+            Event::Paste(_) | Event::FocusGained | Event::FocusLost => true,
+            _ => false,
+        } {
             self.pending_action = None;
         }
         let modal_open = self.is_scroll_blocking_modal_open();
@@ -3263,6 +3611,7 @@ impl AppView {
                     is_zdr_blocked: zdr_blocked,
                     sp_entries: &mut self.session_picker_entries,
                     sp_loading,
+                    sp_lanes: &self.session_picker_lanes,
                     sp_state: &mut self.session_picker_state,
                     sp_content_results: &self.session_picker_content_results,
                     sp_content_loading: self.session_picker_content_loading,
@@ -3306,6 +3655,12 @@ impl AppView {
                 if overlay_active {
                     if let Event::Key(key) = ev
                         && key.kind != KeyEventKind::Release
+                        && !(key.modifiers.is_empty()
+                            && matches!(key.code, KeyCode::Left | KeyCode::Right)
+                            && self
+                                .agents
+                                .get(&id)
+                                .is_some_and(AgentView::btw_tabs_focused))
                     {
                         let lookup = self
                             .registry
@@ -3450,8 +3805,9 @@ impl AppView {
                 }
                 if let Event::Key(key) = ev
                     && key.kind != KeyEventKind::Release
+                    && self.maybe_commit_voice_interim_before_submit_key(key)
                 {
-                    self.maybe_commit_voice_interim_before_submit_key(key);
+                    return InputOutcome::Changed;
                 }
                 if self.screen_mode.is_minimal()
                     && let Event::Key(key) = ev
@@ -3510,8 +3866,9 @@ impl AppView {
                 }
                 if let Event::Key(key) = ev
                     && key.kind != KeyEventKind::Release
+                    && self.maybe_commit_voice_interim_before_submit_key(key)
                 {
-                    self.maybe_commit_voice_interim_before_submit_key(key);
+                    return InputOutcome::Changed;
                 }
                 let attached_raw = self.dashboard.as_ref().and_then(|d| d.attached_agent);
                 let attached = attached_raw.filter(|id| self.agents.contains_key(id));
@@ -3629,10 +3986,18 @@ impl AppView {
                         None => InputOutcome::Unchanged,
                     }
                 } else if let Some(ref mut dashboard) = self.dashboard {
+                    use crate::views::dashboard::DashboardRowId;
+                    let peek_agent = dashboard.peek.as_ref().and_then(|peek| match peek.row {
+                        DashboardRowId::TopLevel(id)
+                        | DashboardRowId::Subagent { parent: id, .. } => self.agents.get_mut(&id),
+                        _ => None,
+                    });
                     let outcome = dashboard.handle_input_with_paste_provenance(
                         ev,
+                        arrived_at,
                         &self.registry,
                         paste_provenance,
+                        peek_agent,
                     );
                     self.pending_effects.append(&mut dashboard.pending_effects);
                     outcome
@@ -3649,6 +4014,21 @@ impl AppView {
         }
         if let InputOutcome::Action(Action::ExitSessionConfirmed) = &outcome {
             return InputOutcome::Action(Action::ExitSession);
+        }
+        // The fork's draft lives on its own view, so the confirm is armed here; the second press fires through the pending fast path above
+        if let (InputOutcome::Action(Action::CloseForkTab(fork)), Some(key)) = (&outcome, key_event)
+            && self
+                .agents
+                .get(fork)
+                .is_some_and(|a| !a.prompt.text().is_empty() || a.prompt.has_images())
+        {
+            self.pending_action = Some(PendingAction::with_ttl(
+                Action::CloseForkTab(*fork),
+                KeyShortcut::from(*key),
+                Some("close the fork and drop its unsent draft"),
+                crate::views::dashboard::state::CONFIRM_WINDOW,
+            ));
+            return InputOutcome::Changed;
         }
         if let InputOutcome::ArmPending {
             action,
@@ -3790,7 +4170,8 @@ impl AppView {
         id: &AgentId,
         key: &crossterm::event::KeyEvent,
     ) -> bool {
-        self.current_ui.single_ctrl_c_quit.unwrap_or(false)
+        !self.ctrl_c_held
+            && self.current_ui.single_ctrl_c_quit.unwrap_or(false)
             && key!('c', CONTROL).matches(key)
             && self.registry.matches_id(ActionId::CancelTurn, key)
             && self.running_workflow_count() == 0
@@ -3807,6 +4188,33 @@ impl AppView {
             .map(|agent| agent.workflow_runs.iter().filter(|r| r.is_active()).count())
             .sum()
     }
+    /// R-321: without release reports, unmarked presses use the normal double-press window.
+    fn note_ctrl_c(&mut self, ev: &Event, arrived_at: Instant) {
+        let Event::Key(key) = ev else {
+            return;
+        };
+        if key.kind == KeyEventKind::Release {
+            self.key_releases_reported = true;
+            self.ctrl_c_released |= key.code == KeyCode::Char('c');
+            return;
+        }
+        self.ctrl_c_held = false;
+        if key.code == KeyCode::Char('c')
+            && key.modifiers == crossterm::event::KeyModifiers::CONTROL
+        {
+            let last = self.last_ctrl_c.replace(arrived_at);
+            let released = std::mem::take(&mut self.ctrl_c_released);
+            // R-325: a gap of a second or more is a release the terminal never reported
+            let still_down = last.is_some_and(|l| {
+                arrived_at.saturating_duration_since(l) < std::time::Duration::from_secs(1)
+            }) && self.key_releases_reported
+                && !released;
+            self.ctrl_c_held = key.kind == KeyEventKind::Repeat || still_down;
+        }
+        for agent in self.agents.values_mut() {
+            agent.ctrl_c_held = self.ctrl_c_held;
+        }
+    }
     /// Apply quit confirmation (double-press).
     /// Used both for direct global quit and for escalated quit from agent-level cancel.
     fn apply_quit_confirmation(
@@ -3816,6 +4224,9 @@ impl AppView {
         let Some(key) = key_event else {
             return InputOutcome::Action(Action::Quit);
         };
+        if self.ctrl_c_held {
+            return InputOutcome::Changed;
+        }
         let Some(def) = self.registry.find(ActionId::Quit) else {
             return InputOutcome::Action(Action::Quit);
         };
@@ -3933,6 +4344,7 @@ struct WelcomeInputCtx<'a> {
     sp_entries: &'a mut Option<Vec<SessionPickerEntry>>,
     /// Mirrors the render's `session_picker_loading` param: the spinner-only picker still owns input (Esc must dismiss it, not hit the hidden menu).
     sp_loading: bool,
+    sp_lanes: &'a crate::views::session_picker::SessionPickerLanes,
     sp_state: &'a mut crate::views::picker::PickerState,
     sp_content_results: &'a Option<Vec<fuigo_shell::extensions::session_search::SearchSessionHit>>,
     sp_content_loading: bool,
@@ -4129,6 +4541,11 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
     }
     if (ctx.sp_entries.is_some() || ctx.sp_loading) && matches!(ctx.auth_state, AuthState::Done) {
         use crate::views::picker::{PickerConfig, PickerOutcome, handle_picker_input};
+        use crate::views::session_picker::session_picker_row_painted;
+        let ready = !ctx.sp_loading && !ctx.sp_lanes.awaiting_draw;
+        let row_painted = |state: &crate::views::picker::PickerState, i| {
+            ready && session_picker_row_painted(state, i)
+        };
         let source_filter = *ctx.sp_source_filter;
         let current_repo =
             crate::views::session_picker::repo_name_from_cwd(&ctx.cwd.to_string_lossy());
@@ -4185,8 +4602,22 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
             search_only_on_slash: false,
             vim_normal_first: crate::appearance::cache::load_vim_mode(),
         };
+        if !row_painted(ctx.sp_state, ctx.sp_state.selected) {
+            *ctx.sp_pending_delete = None;
+        }
         match crate::views::session_picker::handle_pending_delete_key(ctx.sp_pending_delete, ev) {
             crate::views::session_picker::PendingDeleteKey::Confirm(pd) => {
+                if crate::views::session_picker::pending_delete_from_selection(
+                    ctx.sp_state.selected,
+                    &entry_map,
+                    ctx.sp_entries.as_deref(),
+                    ctx.sp_content_results.as_deref(),
+                )
+                .as_ref()
+                    != Some(&pd)
+                {
+                    return InputOutcome::Changed;
+                }
                 return InputOutcome::Action(Action::DeleteSession {
                     source: pd.source,
                     session_id: pd.session_id,
@@ -4213,6 +4644,9 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                 ctx.sp_entries.as_deref(),
                 ctx.sp_content_results.as_deref(),
             ) {
+                if !row_painted(ctx.sp_state, ctx.sp_state.selected) {
+                    return InputOutcome::Unchanged;
+                }
                 return InputOutcome::Action(match selection {
                     SessionPickerWorktreeSelection::Fuzzy(original_index) => {
                         Action::PickSessionInWorktree(original_index)
@@ -4232,24 +4666,26 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
             *ctx.sp_pending_delete = None;
         }
         match outcome {
-            PickerOutcome::Selected(i) => match entry_map.get(i).and_then(|e| e.as_ref()) {
-                Some(PickerItem::Fuzzy { original_index }) => {
-                    return InputOutcome::Action(Action::PickSession(*original_index));
-                }
-                Some(PickerItem::Content { hit_index }) => {
-                    if let Some(hits) = ctx.sp_content_results.as_ref()
-                        && let Some(hit) = hits.get(*hit_index)
-                    {
-                        return InputOutcome::Action(Action::PickContentSession {
-                            session_id: hit.session_id.clone(),
-                            cwd: hit.cwd.clone(),
-                        });
+            PickerOutcome::Selected(i) if row_painted(ctx.sp_state, i) => {
+                match entry_map.get(i).and_then(|e| e.as_ref()) {
+                    Some(PickerItem::Fuzzy { original_index }) => {
+                        return InputOutcome::Action(Action::PickSession(*original_index));
                     }
-                    return InputOutcome::Changed;
+                    Some(PickerItem::Content { hit_index }) => {
+                        if let Some(hits) = ctx.sp_content_results.as_ref()
+                            && let Some(hit) = hits.get(*hit_index)
+                        {
+                            return InputOutcome::Action(Action::PickContentSession {
+                                session_id: hit.session_id.clone(),
+                                cwd: hit.cwd.clone(),
+                            });
+                        }
+                        return InputOutcome::Changed;
+                    }
+                    None => return InputOutcome::Changed,
                 }
-                None => return InputOutcome::Changed,
-            },
-            PickerOutcome::SubmitQuery => {
+            }
+            PickerOutcome::SubmitQuery if !ctx.sp_loading && !ctx.sp_lanes.foreign_loading => {
                 if let Some(sid) =
                     crate::views::session_picker::session_id_for_direct_load(ctx.sp_state.query())
                 {
@@ -4322,13 +4758,14 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                 }
                 return InputOutcome::Changed;
             }
-            PickerOutcome::Copy(i) => {
+            PickerOutcome::Copy(i) if row_painted(ctx.sp_state, i) => {
                 if let Some(Some(PickerItem::Fuzzy { original_index })) = entry_map.get(i) {
                     return InputOutcome::Action(Action::CopySessionId(*original_index));
                 }
                 return InputOutcome::Changed;
             }
             PickerOutcome::QueryChanged => {
+                ctx.sp_state.hit_areas = None;
                 sync_session_picker_query_expansion(
                     ctx.sp_entries.as_deref(),
                     ctx.sp_content_results.as_deref(),
@@ -4355,7 +4792,7 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
             PickerOutcome::FilterCycled => {
                 return InputOutcome::Action(Action::CycleSessionSourceFilter);
             }
-            PickerOutcome::Action('d') => {
+            PickerOutcome::Action('d') if row_painted(ctx.sp_state, ctx.sp_state.selected) => {
                 *ctx.sp_pending_delete =
                     crate::views::session_picker::pending_delete_from_selection(
                         ctx.sp_state.selected,
@@ -4369,6 +4806,9 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
             | PickerOutcome::TabChanged(_)
             | PickerOutcome::Action(_) => {
                 return InputOutcome::Changed;
+            }
+            PickerOutcome::Selected(_) | PickerOutcome::Copy(_) | PickerOutcome::SubmitQuery => {
+                return InputOutcome::Unchanged;
             }
         }
     }
@@ -5487,6 +5927,7 @@ impl AppView {
                             mouse_pos: self.last_mouse_pos,
                             is_zdr_blocked: zdr_blocked_for_draw,
                             session_picker: self.session_picker_entries.as_deref(),
+                            session_picker_lanes: &self.session_picker_lanes,
                             session_picker_loading:
                                 crate::views::session_picker::loading_spinner_active(
                                     self.session_picker_entries.as_deref(),
@@ -5565,6 +6006,13 @@ impl AppView {
                         }
                         self.welcome_announcement.truncated = result.announcement_truncated;
                         self.welcome_announcement.rect = result.announcement_rect;
+                        self.session_picker_lanes.note_draw(
+                            self.session_picker_loading,
+                            result
+                                .session_picker_hit_areas
+                                .as_ref()
+                                .is_some_and(|hit| !hit.item_rects.is_empty()),
+                        );
                         self.session_picker_state.hit_areas = result.session_picker_hit_areas;
                         if let Some(modal) = self.import_claude_modal.as_mut() {
                             let theme = crate::theme::Theme::current();
@@ -5613,6 +6061,7 @@ impl AppView {
                                 compact,
                             );
                         }
+                        crate::phone::remote::render(&self.phone, full_area, f.buffer_mut());
                         if let Some(fps) = &fps_overlay {
                             fps.render(full_area, f.buffer_mut());
                         }
@@ -5722,6 +6171,7 @@ impl AppView {
                         {
                             d.restore_peek_viewport(agents);
                         }
+                        sync_fork_rows(agents, id);
                         if let Some(agent) = agents.get_mut(&id) {
                             let announcement_banner_h =
                                 crate::views::announcements::session_banner_height(
@@ -5769,9 +6219,11 @@ impl AppView {
                                 AppRenderParams {
                                     voice_available,
                                     voice_listening,
+                                    voice_talking: self.speaker.enabled(),
                                     voice_interim: voice_interim.as_deref(),
                                     esc_owned_before_agent,
                                     status_line: status_line_frame.clone(),
+                                    remote_badge: self.phone.badge(),
                                 },
                             );
                             if let Some(modal) = self.import_claude_modal.as_mut() {
@@ -5792,6 +6244,7 @@ impl AppView {
                                     compact,
                                 );
                             }
+                            crate::phone::remote::render(&self.phone, full_area, f.buffer_mut());
                             if let Some(fps) = &fps_overlay {
                                 fps.render(full_area, f.buffer_mut());
                             }
@@ -5886,6 +6339,7 @@ impl AppView {
                                             &title,
                                             dashboard,
                                             |inner, buf| {
+                                                sync_fork_rows(agents, agent_id);
                                                 if let Some(agent) = agents.get_mut(&agent_id) {
                                                     agent.draw(
                                                     inner,
@@ -5927,6 +6381,7 @@ impl AppView {
                                     compact,
                                 );
                             }
+                            crate::phone::remote::render(&self.phone, full_area, f.buffer_mut());
                             if let Some(fps) = &fps_overlay {
                                 fps.render(full_area, f.buffer_mut());
                             }
@@ -5945,6 +6400,7 @@ impl AppView {
                     }
                 }
             }
+            crate::phone::remote::render(&self.phone, full_area, f.buffer_mut());
             if let Some(fps) = &fps_overlay {
                 fps.render(full_area, f.buffer_mut());
             }
@@ -5953,6 +6409,14 @@ impl AppView {
             }
             (None, Self::merge_escapes(notif_escapes, None))
         });
+        if (!matches!(self.active_view, ActiveView::AgentDashboard)
+            || self.tutorial.is_some()
+            || fps_overlay.is_some()
+            || scroll_debug_panel.is_some())
+            && let Some(panel) = self.dashboard.as_mut().and_then(|d| d.peek.as_mut())
+        {
+            panel.painted_options = None;
+        }
         if let Some(started) = fps_frame_started {
             self.fps_hud.record(started.elapsed());
         }
@@ -6079,7 +6543,7 @@ impl AppView {
     /// True when any modal that should swallow scroll input is open.
     fn is_scroll_blocking_modal_open(&self) -> bool {
         let cloud_modal_open = false;
-        matches!(self.active_view, ActiveView::Agent(id) if self.agents.get(&id).is_some_and(|a| a.extensions_modal.is_some() || a.active_modal.is_some()))
+        matches!(self.active_view, ActiveView::Agent(id) if self.agents.get(&id).is_some_and(|a| a.extensions_modal.is_some() || a.agents_modal.is_some() || a.active_modal.is_some()))
             || self.import_claude_modal.is_some()
             || self.new_worktree_dialog.is_some()
             || self.welcome_doc_viewer.is_some()
@@ -6348,7 +6812,7 @@ impl AppView {
                 .is_some_and(McpInitProgress::is_visible)
                 && spinner_frame_tick;
             needs_redraw |= matches!(
-                agent.btw_state,
+                agent.active_btw_state(),
                 Some(crate::views::btw_overlay::BtwOverlayState::Loading { .. })
             ) && spinner_frame_tick;
             needs_redraw |= agent
@@ -6725,7 +7189,7 @@ impl AppView {
                         .is_some_and(McpInitProgress::is_visible)
                     || agent.plugin_cta.phase.is_spinner()
                     || matches!(
-                        agent.btw_state,
+                        agent.active_btw_state(),
                         Some(crate::views::btw_overlay::BtwOverlayState::Loading { .. })
                     )
                     || agent.drain_blocked()

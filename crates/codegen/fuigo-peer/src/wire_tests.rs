@@ -500,3 +500,239 @@ fn mutated_frames_never_panic_and_never_yield_an_invalid_envelope() {
     // The loop is not vacuous: unmutated-enough frames still decode.
     assert!(decoded_ops > 0 && decoded_sends > 0);
 }
+
+// ---- F1 lane A: the dashboard ops `roster` and `stop` ------------------------------------------------------------------
+
+fn roster_row(fill: char) -> RosterRow {
+    let text = |cap: usize| -> String {
+        // `fill` may be a character JSON escapes: the caps count wire bytes, so the text is cut to fit.
+        std::iter::repeat_n(fill, cap).collect::<String>()
+    };
+    let sid: String = std::iter::repeat_n('a', MAX_ADDRESS_SESSION_ID_CHARS).collect();
+    RosterRow {
+        address: Address::new(HOST, &sid, u64::MAX).unwrap(),
+        session_ref: roster_text(&text(MAX_ID_BYTES), MAX_ID_BYTES),
+        title: roster_text(&text(ROSTER_TITLE_BYTES), ROSTER_TITLE_BYTES),
+        cwd: roster_text(&text(ROSTER_CWD_BYTES), ROSTER_CWD_BYTES),
+        repo_key: Some("0123456789abcdef".into()),
+        repo_name: Some(roster_text(
+            &text(ROSTER_REPO_NAME_BYTES),
+            ROSTER_REPO_NAME_BYTES,
+        )),
+        is_worktree: true,
+        model_id: Some(roster_text(&text(ROSTER_MODEL_BYTES), ROSTER_MODEL_BYTES)),
+        activity: RosterActivity::NeedsInput,
+        pending: Some(roster_text(
+            &text(ROSTER_PENDING_BYTES),
+            ROSTER_PENDING_BYTES,
+        )),
+        last_turn_summary: Some(roster_text(
+            &text(ROSTER_SUMMARY_BYTES),
+            ROSTER_SUMMARY_BYTES,
+        )),
+        last_change_unix_ms: i64::MIN,
+        pid: u32::MAX,
+    }
+}
+
+#[test]
+fn f1a_roster_and_stop_round_trip_and_the_version_is_still_1() {
+    assert_eq!(WIRE_VERSION, 1);
+    let ops = [
+        Op::Roster { page: 0 },
+        Op::Roster {
+            page: MAX_LIST_PAGES - 1,
+        },
+        Op::Stop {
+            session_ref: BoundedId::new("3f2a9c10-aaaa").unwrap(),
+        },
+    ];
+    for op in ops {
+        op.validate().unwrap();
+        let json = serde_json::to_string(&op).unwrap();
+        assert_eq!(serde_json::from_str::<Op>(&json).unwrap(), op, "{json}");
+    }
+    assert_eq!(
+        serde_json::to_value(Op::Roster { page: 2 }).unwrap(),
+        serde_json::json!({"op": "roster", "page": 2})
+    );
+    let replies = [
+        Reply::Roster {
+            rows: vec![roster_row('x')],
+            more: true,
+        },
+        Reply::Stop { stopped: true },
+    ];
+    for reply in replies {
+        reply.validate().unwrap();
+        let json = serde_json::to_string(&reply).unwrap();
+        assert_eq!(serde_json::from_str::<Reply>(&json).unwrap(), reply);
+    }
+    // Unknown fields stay refused on the new shapes.
+    assert!(serde_json::from_str::<Op>(r#"{"op":"stop","session_ref":"a","x":1}"#).is_err());
+    assert!(serde_json::from_str::<Reply>(r#"{"reply":"stop","stopped":true,"x":1}"#).is_err());
+}
+
+#[test]
+fn f1a_a_full_roster_page_at_every_cap_fits_one_frame() {
+    // `\` and `"` are the characters JSON grows; a multi-byte one checks the cut lands on a character boundary.
+    for fill in ['x', '\\', '"', '界', '\u{202E}'] {
+        let rows: Vec<RosterRow> = (0..ROSTER_PAGE_ROWS).map(|_| roster_row(fill)).collect();
+        let reply = Reply::Roster { rows, more: true };
+        reply.validate().unwrap();
+        let bytes = serde_json::to_vec(&reply).unwrap();
+        assert!(
+            check_wire_frame(bytes.len()).is_ok(),
+            "{fill:?}: {} bytes over the frame cap",
+            bytes.len()
+        );
+    }
+}
+
+#[test]
+fn f1a_roster_rows_over_a_cap_or_with_hidden_characters_are_refused() {
+    let ok = roster_row('x');
+    let over = |cap: usize| -> String { std::iter::repeat_n('x', cap + 1).collect() };
+    let mut cases: Vec<RosterRow> = Vec::new();
+    let mut r = ok.clone();
+    r.title = over(ROSTER_TITLE_BYTES);
+    cases.push(r);
+    let mut r = ok.clone();
+    r.cwd = over(ROSTER_CWD_BYTES);
+    cases.push(r);
+    let mut r = ok.clone();
+    // Under the byte cap, over it in wire bytes.
+    r.cwd = std::iter::repeat_n('\\', ROSTER_CWD_BYTES / 2 + 1).collect();
+    cases.push(r);
+    let mut r = ok.clone();
+    r.session_ref = over(MAX_ID_BYTES);
+    cases.push(r);
+    let mut r = ok.clone();
+    r.repo_name = Some(over(ROSTER_REPO_NAME_BYTES));
+    cases.push(r);
+    let mut r = ok.clone();
+    r.model_id = Some(over(ROSTER_MODEL_BYTES));
+    cases.push(r);
+    let mut r = ok.clone();
+    r.pending = Some(over(ROSTER_PENDING_BYTES));
+    cases.push(r);
+    let mut r = ok.clone();
+    r.last_turn_summary = Some(over(ROSTER_SUMMARY_BYTES));
+    cases.push(r);
+    let mut r = ok.clone();
+    r.title = "a\nforged row".into();
+    cases.push(r);
+    let mut r = ok.clone();
+    r.pending = Some("evil\u{202E}txt".into());
+    cases.push(r);
+    let mut r = ok.clone();
+    r.repo_key = Some("0123456789ABCDEF".into());
+    cases.push(r);
+    let mut r = ok.clone();
+    r.repo_key = Some("0123".into());
+    cases.push(r);
+    for (i, row) in cases.into_iter().enumerate() {
+        let reply = Reply::Roster {
+            rows: vec![row],
+            more: false,
+        };
+        assert!(reply.validate().is_err(), "case {i} accepted");
+    }
+    let too_many = Reply::Roster {
+        rows: vec![ok; ROSTER_PAGE_ROWS + 1],
+        more: false,
+    };
+    assert!(too_many.validate().is_err());
+    assert!(
+        Op::Roster {
+            page: MAX_LIST_PAGES
+        }
+        .validate()
+        .is_err()
+    );
+}
+
+#[test]
+fn f1a_roster_text_neutralises_hidden_characters_and_cuts_at_the_cap() {
+    assert_eq!(roster_text("plain", 200), "plain");
+    assert_eq!(roster_text("a\nb\u{202E}c", 200), "a&#xA;b&#x202E;c");
+    let long: String = std::iter::repeat_n('é', 300).collect();
+    let cut = roster_text(&long, ROSTER_TITLE_BYTES);
+    assert!(wire_len(&cut) <= ROSTER_TITLE_BYTES && cut.ends_with('…'));
+    let quotes: String = std::iter::repeat_n('"', 150).collect();
+    assert!(wire_len(&roster_text(&quotes, ROSTER_TITLE_BYTES)) <= ROSTER_TITLE_BYTES);
+}
+
+pub(crate) fn assert_g0(bytes: Vec<u8>, expected: &str) {
+    use sha2::{Digest, Sha256};
+
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected);
+    let mut mutant = bytes;
+    mutant[0] ^= 1;
+    assert_ne!(format!("{:x}", Sha256::digest(&mutant)), expected);
+}
+
+#[test]
+fn unpaired_bytes() {
+    fn append(frames: &mut Vec<u8>, value: &impl serde::Serialize) {
+        let bytes = serde_json::to_vec(value).unwrap();
+        frames.extend((bytes.len() as u32).to_be_bytes());
+        frames.extend(bytes);
+    }
+
+    let mut frames = Vec::new();
+    append(&mut frames, &Hello::new(hid(HOST)));
+    for op in all_ops() {
+        append(&mut frames, &op);
+    }
+    for reply in all_replies() {
+        append(&mut frames, &reply);
+    }
+    for op in [
+        Op::Roster { page: 0 },
+        Op::Stop {
+            session_ref: BoundedId::new("3f2a9c10-aaaa").unwrap(),
+        },
+        Op::Send {
+            to: addr(),
+            envelope: envelope(),
+            watch: true,
+        },
+    ] {
+        append(&mut frames, &op);
+    }
+    for reply in [
+        Reply::Roster {
+            rows: vec![roster_row('x')],
+            more: true,
+        },
+        Reply::Stop { stopped: true },
+        Reply::Send {
+            outcome: DeliveryOutcome::Held {
+                reason: HoldReason::PolicyHold,
+                expires_at: 300,
+            },
+        },
+        Reply::Send {
+            outcome: DeliveryOutcome::Watching {},
+        },
+        Reply::Send {
+            outcome: DeliveryOutcome::Unknown {},
+        },
+    ] {
+        append(&mut frames, &reply);
+    }
+    append(
+        &mut frames,
+        &HostRow {
+            host_id: hid(HOST),
+            pid: 42,
+            started: 1_700_000_000,
+            dir: HostDir::Home,
+        },
+    );
+    assert_g0(
+        frames,
+        "3f2a6de3c2f5c66643a05a5d78455fad15481e1e0586f5d99205e84009b1b46e",
+    );
+}

@@ -2,10 +2,15 @@
 //! One real agent over ACP with the turn summary explicitly enabled, so only the non-interactive gate can suppress them.
 //! The non-interactive session completes three turns without a turn-summary, title-refresh or model first-prompt title request.
 //! An interactive session on the same agent still issues all three.
+//! Without that explicit setting, the turn summary and title refresh also need a client that declared
+//! `fuigo/postTurnDisplay` at `initialize` (R-158).
 #[allow(dead_code)]
 mod acp_harness;
 
-use acp_harness::{AutoApproveClient, RPC_TIMEOUT, connect_and_auth, prompt_turn, run_agent_test};
+use acp_harness::{
+    AutoApproveClient, RPC_TIMEOUT, close_and_release, connect_and_auth, connect_client_with_meta,
+    prompt_turn, run_agent_test, spawn_agent_local,
+};
 use agent_client_protocol::{self as acp, Agent as _};
 use fuigo_test_support::mock_server::LogEntry;
 use serde_json::json;
@@ -66,8 +71,62 @@ fn is_model_title(request: &LogEntry) -> bool {
         })
 }
 
+/// Three turns of an interactive session (a new one, or `load`ed) on a fresh agent whose client did or did not declare
+/// the display capability.
+async fn three_turns(
+    cwd: &std::path::Path,
+    declares: bool,
+    load: Option<&acp::SessionId>,
+) -> acp::SessionId {
+    let meta = if declares {
+        json!({ "fuigo/postTurnDisplay": true })
+    } else {
+        json!({})
+    };
+    let (conn, _) = connect_client_with_meta(
+        AutoApproveClient,
+        "post-turn-display",
+        spawn_agent_local(),
+        meta.as_object().cloned().expect("object"),
+    )
+    .await;
+    let session = match load {
+        None => open_session(&conn, cwd, false).await,
+        Some(session) => {
+            let meta = json!({ "startupHints": { "nonInteractive": false } });
+            let request = acp::LoadSessionRequest::new(session.clone(), cwd.to_path_buf())
+                .meta(meta.as_object().cloned());
+            tokio::time::timeout(RPC_TIMEOUT, conn.load_session(request))
+                .await
+                .expect("session/load timed out")
+                .expect("session/load failed");
+            session.clone()
+        }
+    };
+    for round in 0..3 {
+        prompt_turn(
+            &conn,
+            &session,
+            &format!("Round {round}: reply DONE without using tools."),
+        )
+        .await;
+    }
+    // The side calls start at the last completion: give them time to reach the mock before the client goes away.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    close_and_release(&conn, &[&session]).await;
+    session
+}
+
+/// (turn summary seen, title refresh seen)
+fn post_turn_calls(requests: &[LogEntry], session: &acp::SessionId) -> (bool, bool) {
+    let requests = inference_for(requests, session);
+    assert!(requests.len() >= 3, "the turns must reach the model");
+    let seen = |prefix: &str| requests.iter().any(|r| req_id(r).starts_with(prefix));
+    (seen("fuigo-turn-summary-"), seen("fuigo-title-refresh-"))
+}
+
 #[test]
-fn non_interactive_sessions_skip_dashboard_side_calls() {
+fn dashboard_side_calls_need_an_interactive_client_that_displays_them() {
     run_agent_test(|cwd, mock| async move {
         // run_agent_test pins the turn summary off; turn it back on before the agent resolves config (title refresh follows it)
         // SAFETY: the only other live threads are the mock's HTTP workers, which never read env.
@@ -145,6 +204,48 @@ fn non_interactive_sessions_skip_dashboard_side_calls() {
         assert!(
             violations.is_empty(),
             "non-interactive session issued dashboard side calls: {violations:?}"
+        );
+
+        // `interactive` above declared nothing: an explicit "on" runs the calls anyway.
+        // SAFETY: as above; every agent of this test resolves config on this thread, after the change.
+        unsafe { std::env::remove_var("FUIGO_TURN_SUMMARY") };
+        let undeclared = three_turns(&cwd, false, None).await;
+        let undeclared_calls = post_turn_calls(&mock.requests(), &undeclared);
+        let declared = three_turns(&cwd, true, None).await;
+        three_turns(&cwd, true, Some(&undeclared)).await;
+        unsafe { std::env::set_var("FUIGO_TURN_SUMMARY", "false") };
+        let switched_off = three_turns(&cwd, true, None).await;
+        let requests = mock.requests();
+        assert_eq!(
+            post_turn_calls(&requests, &declared),
+            (true, true),
+            "a client that displays them gets both"
+        );
+        // R-160: the mock is this agent's Flux host, so every call says what it is for.
+        for request in inference_for(&requests, &declared) {
+            let purpose = match req_id(request) {
+                id if id.starts_with("fuigo-turn-summary-") => "turn_summary",
+                id if id.starts_with("fuigo-title-refresh-") => "title_refresh",
+                _ if is_model_title(request) => "title",
+                _ => "answer",
+            };
+            let want = format!("fuigo-purpose:{purpose},fuigo-agent:main");
+            assert_eq!(request.header("x-litellm-tags"), Some(want.as_str()));
+        }
+        assert_eq!(
+            undeclared_calls,
+            (false, false),
+            "a client that declared nothing pays for neither"
+        );
+        assert_eq!(
+            post_turn_calls(&requests, &undeclared),
+            (true, true),
+            "the same session gets both once a client that displays them loads it"
+        );
+        assert_eq!(
+            post_turn_calls(&requests, &switched_off),
+            (false, false),
+            "an explicit off wins over the declaration"
         );
     });
 }

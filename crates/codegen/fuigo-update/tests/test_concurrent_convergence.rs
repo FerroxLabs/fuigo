@@ -89,14 +89,17 @@ fn fake_managed_install(version: &str) {
 
 /// Fake `gh` that logs argv to `<dir>/gh-args.log`.
 /// It answers `release list --exclude-pre-releases` from `<dir>/gh-stable-only-stdout`.
-/// For `release download ... --output <path>` it writes an executable `exit 0` script to the output path.
+/// For `release download ... --output <path>` it writes [`small_good_artifact`] (executable) to the output path.
 /// For `--pattern SHA256SUMS` it writes the release's checksum file, listing that script under the
 /// asset name of the requested tag (R110: the gh-release installer verifies the download against it).
 fn fake_gh_serving_releases(dir: &std::path::Path) -> String {
     let dq = format!("'{}'", dir.to_string_lossy().replace('\'', "'\\''"));
     let platform = host_platform();
-    // sha256 of `#!/bin/sh\nexit 0\n` ([`small_good_artifact`]).
-    let sha = "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb";
+    // sha256 of [`small_good_artifact`], the script written below.
+    let sha = {
+        use sha2::Digest as _;
+        format!("{:x}", sha2::Sha256::digest(small_good_artifact()))
+    };
     format!(
         r#"#!/bin/sh
 echo "$@" >> {dq}/gh-args.log
@@ -117,7 +120,7 @@ case "$*" in
       tag="$3"
       printf '%s  fuigo-%s-{platform}\n' {sha} "${{tag#v}}" > "$out"
     elif [ -n "$out" ]; then
-      printf '#!/bin/sh\nexit 0\n' > "$out"
+      printf '%s\n' '#!/bin/sh' 'n=${{0##*/}}; v=${{n#fuigo-}}; echo "fuigo ${{v%-*-*}}"; exit 0' > "$out"
       chmod +x "$out"
     fi
     ;;

@@ -324,6 +324,8 @@ fn fork_initiation_supersedes_open_reload_window() {
     // The fork's own SessionLoaded is not deferred; it settles the batch
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
             attempt: 0,
             agent_id: id,
             session_id: acp::SessionId::new("sess-fork"),
@@ -545,7 +547,7 @@ fn dispatch_fork_no_flag_always_opens_question_modal() {
         .as_ref()
         .expect("modal must be open");
     match qv.local_kind.as_ref().expect("local_kind must be set") {
-        crate::views::question_view::LocalQuestionKind::Fork { directive } => {
+        crate::views::question_view::LocalQuestionKind::Fork { directive, .. } => {
             assert_eq!(directive.as_deref(), Some("debug timeout"));
         }
         other => panic!("expected Fork, got {other:?}"),
@@ -652,10 +654,10 @@ fn p152_typing_an_unknown_answer_to_the_fork_question_creates_no_worktree() {
 }
 
 /// P152 (Astra r1 #4): the typed-answer fallback is for the worktree questions only. On an ACP `ask_user_question`
-/// card, letters that name no option (`e`, `s`) keep their base behaviour: they do not open the typed ("Other") answer
-/// and do not move the cursor, so a following Enter still answers with the focused option.
+/// card, one letter that names no option does not open the typed ("Other") answer or move the cursor. A second letter
+/// typed right after it is a word, and the whole word becomes the typed answer (W-TUI-54).
 #[test]
-fn p152_letters_on_an_acp_question_do_not_start_a_typed_answer() {
+fn p152_one_letter_on_an_acp_question_does_not_start_a_typed_answer() {
     use crate::views::question_view::QuestionViewState;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use fuigo_tools::implementations::fuigo_build::ask_user_question::{Question, QuestionOption};
@@ -679,19 +681,20 @@ fn p152_letters_on_an_acp_question_do_not_start_a_typed_answer() {
         !agent.question_view.as_ref().unwrap().no_freeform,
         "the ACP card offers a typed answer"
     );
-    for c in "es".chars() {
-        let _ = agent
-            .handle_question_key_for_test(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
-    }
+    let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    let _ = agent.handle_question_key_for_test(&key('e'));
     let qv = agent
         .question_view
         .as_ref()
         .expect("the ACP question stays open");
     assert!(
         !qv.is_on_freeform_row(),
-        "typed letters must not open the typed answer on an ACP question"
+        "one letter must not open the typed answer on an ACP question"
     );
     assert_eq!(qv.cursor(), 0, "the focused option is unchanged");
+    let _ = agent.handle_question_key_for_test(&key('s'));
+    assert!(agent.question_view.as_ref().unwrap().is_on_freeform_row());
+    assert_eq!(agent.prompt.text(), "es");
 }
 
 #[test]
@@ -738,6 +741,7 @@ fn dispatch_fork_resolved_no_worktree_emits_fork_effect() {
                 parent_cwd,
                 parent_is_worktree,
                 new_session_id: None,
+                at_turn: None,
             },
         ] => {
             assert_eq!(*agent_id, AgentId(1));
@@ -1052,6 +1056,7 @@ fn dispatch_fork_answered_re_dispatches_to_dispatch_fork_resolved() {
         Action::ForkAnswered {
             worktree: false,
             directive: Some("answered directive".into()),
+            at_turn: None,
             persist_mode: None,
         },
         &mut app,
@@ -1072,6 +1077,7 @@ fn dispatch_fork_answered_worktree_true_emits_create_worktree_session() {
         Action::ForkAnswered {
             worktree: true,
             directive: None,
+            at_turn: None,
             persist_mode: None,
         },
         &mut app,
@@ -1090,6 +1096,7 @@ fn dispatch_fork_answered_worktree_false_emits_fork_session() {
         Action::ForkAnswered {
             worktree: false,
             directive: None,
+            at_turn: None,
             persist_mode: None,
         },
         &mut app,
@@ -1139,6 +1146,7 @@ fn dispatch_fork_answered_with_persist_always_updates_mode_and_emits_effect() {
         Action::ForkAnswered {
             worktree: true,
             directive: None,
+            at_turn: None,
             persist_mode: Some(crate::app::app_view::WorktreeMode::Always),
         },
         &mut app,
@@ -1574,6 +1582,7 @@ fn translate_local_submit_yes_returns_worktree_true_action() {
     )
     .with_local_kind(LocalQuestionKind::Fork {
         directive: Some("d".into()),
+        at_turn: None,
     });
     // Set selection to option 0 ("Yes" in production).
     state.selections[0] = crate::views::question_view::QuestionSelection::Single(Some(0));
@@ -1583,6 +1592,7 @@ fn translate_local_submit_yes_returns_worktree_true_action() {
         crate::app::app_view::InputOutcome::Action(Action::ForkAnswered {
             worktree,
             directive,
+            at_turn: _,
             persist_mode,
         }) => {
             assert!(worktree);
@@ -1615,7 +1625,10 @@ fn translate_local_submit_no_returns_worktree_false_action() {
         vec![q],
         crate::views::prompt_widget::StashedPrompt::default(),
     )
-    .with_local_kind(LocalQuestionKind::Fork { directive: None });
+    .with_local_kind(LocalQuestionKind::Fork {
+        directive: None,
+        at_turn: None,
+    });
     // Option 1 is "No", so worktree=false
     state.selections[0] = crate::views::question_view::QuestionSelection::Single(Some(1));
     let kind = state.local_kind.take().unwrap();
@@ -1624,6 +1637,7 @@ fn translate_local_submit_no_returns_worktree_false_action() {
         crate::app::app_view::InputOutcome::Action(Action::ForkAnswered {
             worktree,
             directive,
+            at_turn: _,
             persist_mode,
         }) => {
             assert!(!worktree);
@@ -1656,7 +1670,10 @@ fn translate_local_submit_always_returns_persist_always_for_fork() {
         vec![q],
         crate::views::prompt_widget::StashedPrompt::default(),
     )
-    .with_local_kind(LocalQuestionKind::Fork { directive: None });
+    .with_local_kind(LocalQuestionKind::Fork {
+        directive: None,
+        at_turn: None,
+    });
     state.selections[0] = crate::views::question_view::QuestionSelection::Single(Some(2));
     let kind = state.local_kind.take().unwrap();
     let outcome = crate::app::agent_view::translate_local_submit_for_test(&state, kind, false);
@@ -1698,7 +1715,10 @@ fn translate_local_submit_never_returns_persist_never_for_fork() {
         vec![q],
         crate::views::prompt_widget::StashedPrompt::default(),
     )
-    .with_local_kind(LocalQuestionKind::Fork { directive: None });
+    .with_local_kind(LocalQuestionKind::Fork {
+        directive: None,
+        at_turn: None,
+    });
     state.selections[0] = crate::views::question_view::QuestionSelection::Single(Some(3));
     let kind = state.local_kind.take().unwrap();
     let outcome = crate::app::agent_view::translate_local_submit_for_test(&state, kind, false);
@@ -1743,6 +1763,7 @@ fn handle_ask_user_question_pushes_system_block_when_displaced_local_fork_modal(
         QuestionViewState::new("local-fork".into(), vec![q], stashed).with_local_kind(
             LocalQuestionKind::Fork {
                 directive: Some("dropped".into()),
+                at_turn: None,
             },
         ),
     );
@@ -1836,6 +1857,8 @@ fn fork_does_not_reapply_cli_model_or_effort_override() {
     );
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
             attempt: 0,
             agent_id: fork_id,
             session_id: acp::SessionId::new("sess-fork"),
@@ -1855,4 +1878,157 @@ fn fork_does_not_reapply_cli_model_or_effort_override() {
         "a fork must not switch the model back to the launch model/effort: {effects:?}"
     );
     assert!(!app.agents[&fork_id].session.model_switch_pending);
+}
+
+// ── `/fork --at N` ───────────────────────────────────────────────
+
+fn fork_at_args(
+    worktree: Option<bool>,
+    at_turn: Option<usize>,
+) -> crate::slash::commands::fork::ForkArgs {
+    crate::slash::commands::fork::ForkArgs {
+        worktree_override: worktree,
+        at_turn,
+        ..Default::default()
+    }
+}
+
+/// Parent with `n` user turns (plus an interjection that must not count).
+fn fork_app_with_turns(n: usize) -> AppView {
+    let mut app = fork_test_app();
+    let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+    for i in 0..n {
+        let mut b = UserPromptBlock::new(format!("turn {i}"));
+        b.prompt_index = Some(i);
+        agent.scrollback.push_block(RenderBlock::UserPrompt(b));
+        agent
+            .scrollback
+            .push_block(RenderBlock::agent_message("ok"));
+        let mut inter = UserPromptBlock::new("interjection".to_string());
+        inter.is_interjection = true;
+        agent.scrollback.push_block(RenderBlock::UserPrompt(inter));
+    }
+    app
+}
+
+/// One definition of a turn: the picker row N, `/fork --at N` and the rewind index (N - 1) name the same prompt, interjections included in the session.
+#[test]
+fn picker_fork_at_and_rewind_number_turns_the_same_with_interjections() {
+    let app = fork_app_with_turns(3);
+    let sb = &app.agents[&AgentId(0)].scrollback;
+    let picker = sb.timeline_entries();
+    assert_eq!(picker.len(), 3, "interjections are not picker turns");
+    for e in &picker {
+        let idx = sb.index_of_id(e.prompt_entry_id).unwrap();
+        assert_eq!(
+            crate::app::dispatch::shell_prompt_index_at(sb, idx),
+            Some(e.turn_idx),
+            "picker row {} must be rewind index {}",
+            e.turn_idx + 1,
+            e.turn_idx
+        );
+    }
+    let mut app = app;
+    let last = picker.len();
+    let effects = dispatch(
+        Action::Fork(fork_at_args(Some(false), Some(last))),
+        &mut app,
+    );
+    assert!(
+        matches!(effects.as_slice(), [Effect::ForkSession { at_turn: Some(n), .. }] if *n == last),
+        "--at {last} is the picker's last row: {effects:?}"
+    );
+}
+
+#[test]
+fn fork_at_turn_plain_cwd_lands_at_turn_n() {
+    let mut app = fork_app_with_turns(3);
+    let effects = dispatch(Action::Fork(fork_at_args(Some(false), Some(2))), &mut app);
+    match effects.as_slice() {
+        [Effect::ForkSession { at_turn, .. }] => assert_eq!(*at_turn, Some(2)),
+        other => panic!("expected ForkSession, got {other:?}"),
+    }
+}
+
+#[test]
+fn fork_at_turn_worktree_lands_at_turn_n() {
+    let mut app = fork_app_with_turns(3);
+    let effects = dispatch(Action::Fork(fork_at_args(Some(true), Some(2))), &mut app);
+    match effects.as_slice() {
+        [Effect::CreateWorktreeSession { at_turn, .. }] => assert_eq!(*at_turn, Some(2)),
+        other => panic!("expected CreateWorktreeSession, got {other:?}"),
+    }
+}
+
+#[test]
+fn fork_at_turn_survives_the_worktree_question() {
+    let mut app = fork_app_with_turns(3);
+    let effects = dispatch(Action::Fork(fork_at_args(None, Some(2))), &mut app);
+    assert!(effects.is_empty(), "modal opens, no effect yet");
+    let qv = app.agents[&AgentId(0)]
+        .question_view
+        .as_ref()
+        .expect("modal");
+    assert!(matches!(
+        qv.local_kind,
+        Some(crate::views::question_view::LocalQuestionKind::Fork {
+            at_turn: Some(2),
+            ..
+        })
+    ));
+    let effects = dispatch(
+        Action::ForkAnswered {
+            worktree: false,
+            directive: None,
+            at_turn: Some(2),
+            persist_mode: None,
+        },
+        &mut app,
+    );
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::ForkSession {
+            at_turn: Some(2),
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn fork_at_turn_out_of_range_toasts_and_does_nothing() {
+    let mut app = fork_app_with_turns(3);
+    for n in [0usize, 4] {
+        let effects = dispatch(Action::Fork(fork_at_args(Some(false), Some(n))), &mut app);
+        assert!(effects.is_empty(), "--at {n} must not fork");
+        assert_eq!(app.agents.len(), 1, "--at {n} must not add a placeholder");
+    }
+}
+
+#[test]
+fn fork_without_at_leaves_at_turn_none() {
+    let mut app = fork_app_with_turns(3);
+    let effects = dispatch(Action::Fork(fork_at_args(Some(false), None)), &mut app);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::ForkSession { at_turn: None, .. }]
+    ));
+}
+
+#[test]
+fn fork_at_earlier_turn_adds_the_files_notice_but_last_turn_does_not() {
+    let notice = |app: &AppView| {
+        let child = &app.agents[&AgentId(1)];
+        (0..child.scrollback.len()).any(|i| {
+            child
+                .scrollback
+                .get(i)
+                .is_some_and(|e| format!("{:?}", e.block).contains("Files are as they are now"))
+        })
+    };
+    let mut early = fork_app_with_turns(3);
+    dispatch(Action::Fork(fork_at_args(Some(false), Some(2))), &mut early);
+    assert!(notice(&early));
+    let mut last = fork_app_with_turns(3);
+    dispatch(Action::Fork(fork_at_args(Some(false), Some(3))), &mut last);
+    assert!(!notice(&last));
 }

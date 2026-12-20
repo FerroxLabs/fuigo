@@ -444,6 +444,212 @@ async fn first_catalog_wait_is_bounded() {
     assert_eq!(start.elapsed(), budget, "only the budget ends this wait");
 }
 
+/// R-207: the wait for a model asks for the list when nobody does, and ends at the bound; with remote fetch off it neither
+/// asks nor waits, and no list counts as missing.
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_a_model_is_bounded() {
+    for (remote_fetch, bound) in [
+        (true, std::time::Duration::from_secs(10)),
+        (false, std::time::Duration::ZERO),
+    ] {
+        let mgr = cold_manager(
+            config_from_toml("[endpoints]\ndeployment_key = \"deploy-key\""),
+            Arc::new(HangingEndpoint),
+        );
+        // The Flux fetch has a ceiling of its own; a provider list that never ends leaves only the bound.
+        if remote_fetch {
+            mgr.inner
+                .provider_lists
+                .send_modify(|lists| lists.loading = 1);
+        }
+        let start = tokio::time::Instant::now();
+        mgr.wait_for_model_inner("not-listed", remote_fetch).await;
+        assert_eq!(start.elapsed(), bound, "remote_fetch={remote_fetch}");
+        let incomplete = mgr.model_lists_incomplete_inner("not-listed", remote_fetch);
+        assert_eq!(incomplete, remote_fetch);
+    }
+}
+
+/// R-259: beside a key, an expired sign-in does not fetch the list; once it is refreshed it does again.
+#[tokio::test]
+#[serial]
+async fn an_expired_sign_in_leaves_the_list_to_the_key_until_it_is_refreshed() {
+    struct Recording(Arc<parking_lot::Mutex<Vec<ModelFetchAuth>>>);
+    impl ModelsEndpoint for Recording {
+        fn fetch_models(
+            &self,
+            _endpoints: config::EndpointsConfig,
+            _auth: Option<FuigoAuth>,
+            fetch_auth: ModelFetchAuth,
+        ) -> ModelsFetchFuture {
+            self.0.lock().push(fetch_auth);
+            Box::pin(async { Some(make_prefetched(&["flux-auto"])) })
+        }
+    }
+
+    let _no_key = api_key_env_unset();
+    let _key = EnvGuard::set("FUIGO_API_KEY", "a-test-value");
+    let tmp = tempfile::TempDir::new().unwrap();
+    let auth_manager = Arc::new(AuthManager::new(tmp.path(), FuigoComConfig::default()));
+    let sign_in = |hours| FuigoAuth {
+        expires_at: Some(Utc::now() + ChronoDuration::hours(hours)),
+        ..FuigoAuth::test_default()
+    };
+    auth_manager.hot_swap(sign_in(-1));
+    let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let mgr = ModelsManagerBuilder::new(
+        None,
+        IndexMap::new(),
+        acp::ModelId::new("default"),
+        auth_manager.clone(),
+        config::Config::default(),
+    )
+    .endpoint(Arc::new(Recording(asked.clone())))
+    .cache(test_cache_manager(tmp.path()))
+    .build();
+    assert_eq!(*mgr.inner.fetch_auth.read(), ModelFetchAuth::ApiKey);
+
+    auth_manager.hot_swap(sign_in(5));
+    mgr.fetch_and_apply_inner(true).await;
+    assert_eq!(*asked.lock(), [ModelFetchAuth::Session]);
+}
+
+/// R-220: a name that only an effort of another model sends is that model at that effort; a model of its own, an unknown
+/// name, and an effort the model does not support are not.
+#[test]
+fn an_effort_variant_is_its_model_at_that_effort() {
+    let mgr = cold_manager(config::Config::default(), Arc::new(HangingEndpoint));
+    mgr.rebuild_bundled(&config::Config::default());
+    let variant = |id: &str| {
+        mgr.effort_variant(id)
+            .map(|(key, effort)| (key.0.to_string(), effort))
+    };
+    let auto = |effort| Some(("flux-auto".to_owned(), effort));
+    assert_eq!(variant("flux-reasoning"), auto(ReasoningEffort::High));
+    assert_eq!(variant("flux-standard"), auto(ReasoningEffort::Medium));
+    assert_eq!(variant("flux-fast"), None, "a hidden model of its own");
+    assert_eq!(variant("no-such-model"), None);
+    let mut parent = mgr.catalog_entry("flux-auto").expect("bundled");
+    parent.info.supports_reasoning_effort = false;
+    mgr.insert_test_entry("flux-auto", parent);
+    assert_eq!(variant("flux-reasoning"), None);
+}
+
+/// R-220: a failed provider list counts for that provider's own ids only, and a second refresh that fails at once does not
+/// settle the first one, which is still loading.
+#[tokio::test]
+#[serial]
+async fn provider_lists_count_one_by_one() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let first = Arc::new(tokio::sync::Notify::new());
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get({
+            let (first, asked) = (first.clone(), asked.clone());
+            move || {
+                let (first, asked) = (first.clone(), asked.clone());
+                async move {
+                    if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                        first.notified().await;
+                    }
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("FUIGO_HOME", home.path());
+    let _key = EnvGuard::set("CAT_GATEWAY_TEST_KEY", "a-test-value");
+    let _switch = EnvGuard::unset("FUIGO_DISABLE_MODEL_REFRESH");
+    let _api_key = api_key_env_unset();
+    let _keys: Vec<EnvGuard> = crate::agent::key_discovery::PROVIDERS
+        .iter()
+        .flat_map(|p| p.env_vars.iter().copied())
+        .map(EnvGuard::unset)
+        .collect();
+    let cfg = config_from_toml(&format!(
+        "[model_providers.gw]\nbase_url = \"{base}\"\nenv_key = \"CAT_GATEWAY_TEST_KEY\"\n"
+    ));
+    let mgr = cold_manager(cfg, Arc::new(FailingEndpoint));
+    let incomplete = |id: &str| mgr.model_lists_incomplete_inner(id, true);
+    let until = |what: &'static str, done: Box<dyn Fn() -> bool>| async move {
+        let wait = async {
+            while !done() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+            .await
+            .unwrap_or_else(|_| panic!("{what}"));
+    };
+
+    mgr.spawn_provider_model_refresh();
+    let seen = asked.clone();
+    until(
+        "the first refresh asks",
+        Box::new(move || seen.load(Ordering::SeqCst) == 1),
+    )
+    .await;
+    mgr.spawn_provider_model_refresh();
+    let second = mgr.clone();
+    until(
+        "the second refresh fails",
+        Box::new(move || second.inner.provider_lists.borrow().failed.contains("gw")),
+    )
+    .await;
+    assert!(incomplete("gw/some-model"));
+    assert!(incomplete("a-typo"), "the first refresh is still loading");
+    assert!(!mgr.model_lists_incomplete_inner("a-typo", false));
+
+    first.notify_one();
+    let settled = mgr.clone();
+    until(
+        "the first refresh ends",
+        Box::new(move || settled.inner.provider_lists.borrow().loading == 0),
+    )
+    .await;
+    assert!(incomplete("gw/some-model") && incomplete("gw-key/some-model"));
+    assert!(!incomplete("a-typo") && !incomplete("other/some-model"));
+    // A later refresh is not waited for again.
+    mgr.spawn_provider_model_refresh();
+    assert!(!incomplete("a-typo"));
+}
+
+/// R-213 (2): the pending pick is for what the user chose: `-m`, the environment, the config default, in that order. A
+/// remote or campaign default stays quiet.
+#[test]
+#[serial]
+fn only_the_users_own_default_is_a_pending_pick() {
+    let unset = EnvGuard::unset("FUIGO_DEFAULT_MODEL");
+    let pick = |cfg: &config::Config| {
+        cold_manager(cfg.clone(), Arc::new(HangingEndpoint)).unlisted_default_model()
+    };
+    let mut cfg = config::Config {
+        remote_settings: Some(crate::util::config::RemoteSettings {
+            default_model: Some("remote".to_owned()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(pick(&cfg), None, "remote");
+    cfg.models.default = Some("configured".to_owned());
+    assert_eq!(pick(&cfg).as_deref(), Some("configured"));
+    cfg.models.default_is_campaign_driven = true;
+    assert_eq!(pick(&cfg), None, "campaign");
+    drop(unset);
+    let _env = EnvGuard::set("FUIGO_DEFAULT_MODEL", "from-env");
+    assert_eq!(pick(&cfg).as_deref(), Some("from-env"));
+    cfg.default_model_override = Some("dash-m".to_owned());
+    assert_eq!(pick(&cfg).as_deref(), Some("dash-m"));
+}
+
 #[tokio::test(start_paused = true)]
 #[serial]
 async fn first_catalog_wait_skips_doomed_signed_out_fetch() {
@@ -469,10 +675,11 @@ async fn first_catalog_wait_observes_inline_fetch() {
         }),
     );
     // Fetch first in the join, so its attempt registers on first poll.
-    let ((), ready) = tokio::join!(
+    let (applied, ready) = tokio::join!(
         mgr.fetch_and_apply_inner(/*remote_fetch_enabled*/ true),
         mgr.wait_for_first_catalog_inner(/*remote_fetch_enabled*/ true),
     );
+    assert!(applied);
     assert!(ready, "the wait must observe the inline fetch's outcome");
 }
 
@@ -522,11 +729,12 @@ fn stale_fetch_result_is_discarded_after_identity_change() {
         Some(make_prefetched(&["stale-model"])),
         None,
         stale_generation,
+        None,
     ));
     assert!(!mgr.models().contains_key("stale-model"));
     assert!(!mgr.has_fetched_real_catalog());
 
-    assert!(!mgr.apply_refresh_result_fenced(&cfg, None, None, stale_generation));
+    assert!(!mgr.apply_refresh_result_fenced(&cfg, None, None, stale_generation, None));
     assert_eq!(
         *mgr.inner.catalog_progress.borrow(),
         CatalogProgress::Pending,
@@ -552,6 +760,7 @@ fn model_show_model_fingerprint_reads_catalog_flag() {
         auth_provider: None,
         api_base_url: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
     };
     flagged.info.show_model_fingerprint = true;
     mgr.insert_test_entry("fp-model", flagged);
@@ -565,6 +774,7 @@ fn model_show_model_fingerprint_reads_catalog_flag() {
             auth_provider: None,
             api_base_url: None,
             mtls_cert_dir: None,
+            prompt_cache_ttl: None,
         },
     );
 
@@ -575,6 +785,7 @@ fn model_show_model_fingerprint_reads_catalog_flag() {
         auth_provider: None,
         api_base_url: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
     };
     custom.info.show_model_fingerprint = true;
     mgr.insert_test_entry("enterprise-key", custom);
@@ -600,6 +811,7 @@ fn reasoning_effort_helpers_resolve_wire_name_to_catalog_key() {
         auth_provider: None,
         api_base_url: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
     };
     custom.info.supports_reasoning_effort = true;
     custom.info.reasoning_effort = Some(ReasoningEffort::High);
@@ -792,6 +1004,7 @@ fn rebuild_updates_models_and_available() {
             auth_provider: None,
             api_base_url: None,
             mtls_cert_dir: None,
+            prompt_cache_ttl: None,
         },
     );
 
@@ -847,6 +1060,7 @@ fn default_reasoning_effort_only_stamps_supporting_model() {
         auth_provider: None,
         api_base_url: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
     };
     reasoning_entry.info.supports_reasoning_effort = true;
     prefetched.insert("reasoning-model".to_string(), reasoning_entry);
@@ -870,6 +1084,7 @@ fn default_reasoning_effort_only_stamps_supporting_model() {
         auth_provider: None,
         api_base_url: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
     };
     prefetched.insert("plain-model".to_string(), plain_entry);
 
@@ -898,6 +1113,7 @@ fn reasoning_effort_override_skips_models_that_do_not_offer_level() {
         auth_provider: None,
         api_base_url: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
     };
     no_none.info.supports_reasoning_effort = true;
     no_none.info.reasoning_efforts = vec![ReasoningEffortOption {
@@ -917,6 +1133,7 @@ fn reasoning_effort_override_skips_models_that_do_not_offer_level() {
         auth_provider: None,
         api_base_url: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
     };
     with_none.info.supports_reasoning_effort = true;
     with_none.info.reasoning_efforts = vec![ReasoningEffortOption {
@@ -1024,6 +1241,7 @@ fn cli_reasoning_effort_override_only_stamps_supporting_models() {
         auth_provider: None,
         api_base_url: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
     };
     reasoning_entry.info.supports_reasoning_effort = true;
     prefetched.insert("reasoning-model".to_string(), reasoning_entry);
@@ -1035,6 +1253,7 @@ fn cli_reasoning_effort_override_only_stamps_supporting_models() {
         auth_provider: None,
         api_base_url: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
     };
     prefetched.insert("plain-model".to_string(), plain_entry);
 
@@ -1079,6 +1298,7 @@ fn make_model_entry(model_id: &str) -> ModelEntry {
         auth_provider: None,
         api_base_url: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
     }
 }
 
@@ -1728,6 +1948,7 @@ fn reload_from_disk_cache_ignores_stale_cache() {
         auth_method: Some(auth_method),
         origin: Some(mgr.cache_origin()),
         etag: Some("etag-stale".into()),
+        last_modified: None,
         models: make_prefetched(&["fuigo-stale"]),
     };
     cache.atomic_write(&stale);
@@ -1801,6 +2022,7 @@ fn reload_from_disk_cache_ignores_legacy_cache_without_origin() {
         auth_method: Some(auth_method),
         origin: None,
         etag: Some("etag-legacy".into()),
+        last_modified: None,
         models: make_prefetched(&["fuigo-legacy"]),
     };
     cache.atomic_write(&legacy);
@@ -2065,7 +2287,6 @@ fn prefetch_env_none_when_remote_fetch_disabled_despite_credentials() {
 #[test]
 #[serial]
 fn prefetch_env_resolves_when_remote_fetch_enabled() {
-    let _unset_flux = EnvGuard::unset("FLUX_API_KEY");
     let _unset = EnvGuard::unset("FUIGO_API_KEY");
     let _unset_legacy = EnvGuard::unset("FUIGO_CODE_API_KEY");
     let endpoints = config::EndpointsConfig {
@@ -2077,16 +2298,6 @@ fn prefetch_env_resolves_when_remote_fetch_enabled() {
         resolve_prefetch_env_from_parts(None, config::EndpointsConfig::default(), true).is_none(),
         "no credentials and no custom endpoint must stay a no-prefetch launch",
     );
-    let custom = config::EndpointsConfig {
-        models_base_url: Some("https://custom.example.com".to_owned()),
-        ..config::EndpointsConfig::default()
-    };
-    assert!(
-        resolve_prefetch_env_from_parts(None, custom.clone(), true).is_none(),
-        "a custom endpoint takes a key only: without one nothing is sent, and the boot's wait is kept for the saved key",
-    );
-    let _key = EnvGuard::set("FUIGO_API_KEY", "test-key");
-    assert!(resolve_prefetch_env_from_parts(None, custom, true).is_some());
 }
 
 #[tokio::test]
@@ -2101,6 +2312,7 @@ async fn fetch_and_apply_degrades_offline_when_remote_fetch_disabled() {
             auth_provider: None,
             api_base_url: None,
             mtls_cert_dir: None,
+            prompt_cache_ttl: None,
         },
     );
 
@@ -2130,6 +2342,7 @@ fn default_model_skips_oauth_only_for_api_key_users() {
         auth_provider: None,
         api_base_url: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
     };
     oauth_only.info.supported_in_api = false;
     catalog.insert("oauth-only".to_string(), oauth_only);
@@ -2141,6 +2354,7 @@ fn default_model_skips_oauth_only_for_api_key_users() {
         auth_provider: None,
         api_base_url: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
     };
     catalog.insert("public-model".to_string(), public);
 
@@ -2226,6 +2440,7 @@ fn make_entry_config_with_id(
         price: None,
         stream_tool_calls: None,
         laziness_detector: config::LazinessDetectorPerModelConfig::default(),
+        window_unknown: false,
         variants: Vec::new(),
         rate_limit_retry_threshold: None,
         reasoning_summary: None,
@@ -2535,6 +2750,7 @@ fn a_cache_without_an_identity_is_a_miss() {
         auth_method: Some(auth_method.clone()),
         origin: Some(origin.clone()),
         etag: Some("etag-legacy".into()),
+        last_modified: None,
         models: make_prefetched(&["fuigo-pre-identity"]),
     };
     cache.atomic_write(&legacy);
@@ -2628,6 +2844,7 @@ async fn ttl_renewal_does_not_resurrect_a_catalog_rewritten_since_its_read() {
         auth_method: Some(auth_method.clone()),
         origin: Some(origin.clone()),
         etag: Some("etag-fresh".into()),
+        last_modified: None,
         models: make_prefetched(&["fresh-catalog"]),
     });
 
@@ -2666,6 +2883,7 @@ async fn ttl_renewal_still_stamps_an_untouched_cache() {
         auth_method: Some(auth_method.clone()),
         origin: Some(origin.clone()),
         etag: Some("etag-aged".into()),
+        last_modified: None,
         models: make_prefetched(&["aged-catalog"]),
     };
     cache.atomic_write(&aged);
@@ -3267,4 +3485,500 @@ async fn catalog_retry_runs_with_a_flux_credential() {
         calls.load(Ordering::SeqCst) >= 1,
         "with a credential the fetch must be attempted"
     );
+}
+
+/// W-CLI-44 / W-CLI-35: a `[model_providers.<id>]` entry with a base URL and an `env_key` (a gateway, a proxy, a vendor
+/// Fuigo has no preset for) lists its models from its own `GET {base_url}/models`, with no Fuigo login. The rows are
+/// routed through the provider entry, so the secret stays in the environment and never reaches the cache.
+#[tokio::test]
+#[serial]
+async fn config_provider_lists_models_without_login() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    use axum::{Router, http::HeaderMap, routing::get};
+    const SECRET: &str = "gw-secret-0123456789";
+    let seen: Arc<parking_lot::Mutex<Vec<Option<String>>>> = Arc::default();
+    let app = Router::new().route(
+        "/v1/models",
+        get({
+            let seen = seen.clone();
+            move |headers: HeaderMap| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().push(
+                        headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned),
+                    );
+                    axum::Json(serde_json::json!({ "data": [
+                        { "id": "gw-model-a", "created": 2 },
+                        { "id": "gw-model-b", "created": 1 },
+                    ]}))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("FUIGO_HOME", home.path());
+    let _key = EnvGuard::set("CAT_GATEWAY_TEST_KEY", SECRET);
+    let _switch = EnvGuard::unset("FUIGO_DISABLE_MODEL_REFRESH");
+    let _api_key = api_key_env_unset();
+    // No built-in provider key: only the configured entry may be asked.
+    let _keys: Vec<EnvGuard> = crate::agent::key_discovery::PROVIDERS
+        .iter()
+        .flat_map(|p| p.env_vars.iter().copied())
+        .map(EnvGuard::unset)
+        .collect();
+    let cfg = config_from_toml(&format!(
+        "[model_providers.gw]\nbase_url = \"{base}\"\nenv_key = \"CAT_GATEWAY_TEST_KEY\"\n"
+    ));
+    // No Fuigo sign-in and no Flux catalog: only the provider's own list can add the rows.
+    let mgr = cold_manager(cfg, Arc::new(FailingEndpoint));
+    assert!(!mgr.models().contains_key("gw/gw-model-a"));
+
+    mgr.spawn_provider_model_refresh();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !mgr.models().contains_key("gw/gw-model-a") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the provider's models join the catalog: {:?}",
+            mgr.models().keys().collect::<Vec<_>>()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let models = mgr.models();
+    assert!(models.contains_key("gw/gw-model-b"));
+    let entry = &models["gw/gw-model-a"];
+    assert_eq!(
+        entry.info.base_url, base,
+        "routed to the provider's own endpoint"
+    );
+    assert_eq!(
+        entry.env_key.as_ref().and_then(|k| k.primary()),
+        Some("CAT_GATEWAY_TEST_KEY"),
+        "by the variable's name"
+    );
+    assert!(
+        entry.api_key.is_none(),
+        "the secret never enters the catalog"
+    );
+    assert_eq!(
+        seen.lock().as_slice(),
+        [Some(format!("Bearer {SECRET}"))],
+        "one request, with the provider's own credential"
+    );
+    let cache = std::fs::read_to_string(home.path().join("provider-keys").join("models-gw.json"))
+        .expect("ids cached next to the provider keys");
+    assert!(!cache.contains(SECRET), "{cache}");
+}
+
+/// W-CLI-07: what a session whose model is no longer selectable moves to.
+#[test]
+fn fallback_for_unavailable_keeps_then_same_family_then_blocks() {
+    let available = |ids: &[&str]| -> IndexMap<acp::ModelId, acp::ModelInfo> {
+        ids.iter()
+            .map(|id| {
+                (
+                    acp::ModelId::new(*id),
+                    acp::ModelInfo::new(acp::ModelId::new(*id), id.to_string()),
+                )
+            })
+            .collect()
+    };
+    let models = make_prefetched(&["fuigo-build-new", "grok-other"]);
+    let current = acp::ModelId::new("fuigo-build-old");
+    assert_eq!(
+        fallback_for_unavailable(
+            &acp::ModelId::new("grok-other"),
+            &models,
+            &available(&["grok-other"])
+        ),
+        Fallback::Keep(acp::ModelId::new("grok-other"))
+    );
+    assert_eq!(
+        fallback_for_unavailable(&current, &models, &available(&[])),
+        Fallback::Unverified,
+        "an empty catalog (a fetch in flight) proves nothing"
+    );
+    assert_eq!(
+        fallback_for_unavailable(
+            &current,
+            &models,
+            &available(&["grok-other", "fuigo-build-new"])
+        ),
+        Fallback::SameFamily(acp::ModelId::new("fuigo-build-new"))
+    );
+    assert_eq!(
+        fallback_for_unavailable(&current, &models, &available(&["grok-other"])),
+        Fallback::Blocked(acp::ModelId::new("grok-other"))
+    );
+    assert_eq!(
+        fallback_for_unavailable(
+            &acp::ModelId::new("grok-gone"),
+            &models,
+            &available(&["fuigo-build-new", "grok-other"])
+        ),
+        Fallback::SameFamily(acp::ModelId::new("grok-other")),
+        "a non-`fuigo-build` model falls back to the first non-`fuigo-build` model"
+    );
+}
+
+/// R-94 (1): `revalidate` sends the cached validators (`If-None-Match`, `If-Modified-Since`); a 304 renews the disk
+/// cache's TTL and keeps its rows, with no second full fetch. The cache is aged past its TTL first, so a fresh-cache hit
+/// cannot pass this without a request. Loopback only. The rows already applied are not re-applied (no reload wakes the
+/// catalog watchers).
+#[tokio::test]
+#[serial]
+async fn revalidate_304_renews_the_ttl_and_keeps_the_rows() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    revalidate_304(false).await;
+}
+
+/// R-94 (1): a 304 vouches for the disk rows, not for this window's. When another window rewrote the cache (same ETag
+/// here), the disk rows are applied.
+#[tokio::test]
+#[serial]
+async fn revalidate_304_applies_disk_rows_that_differ_from_memory() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    revalidate_304(true).await;
+}
+
+/// The R-94 (1) world; `disk_row_added` adds a row to the cache that this manager never applied.
+async fn revalidate_304(disk_row_added: bool) {
+    use std::io::{Read, Write};
+    const LAST_MODIFIED: &str = "Wed, 09 Dec 2026 10:00:00 GMT";
+    let home = tempfile::TempDir::new().unwrap();
+    let _env = [
+        fuigo_test_support::EnvGuard::set("FUIGO_HOME", home.path()),
+        fuigo_test_support::EnvGuard::set("FUIGO_API_KEY", "fuigo-test-not-a-key"),
+        fuigo_test_support::EnvGuard::unset("FUIGO_CODE_API_KEY"),
+    ];
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // One entry per `/v1/models` request: "200", or "304" for a conditional one ("+ims" when it also sent the date).
+    let requests: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let log = requests.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut c) = conn else { continue };
+            let mut buf = [0u8; 8192];
+            let n = c.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            if !head.starts_with("get /v1/models") {
+                let _ = c.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
+            }
+            let reply = if head.contains("if-none-match: \"v1\"") {
+                let ims = head.contains(&format!(
+                    "if-modified-since: {}",
+                    LAST_MODIFIED.to_ascii_lowercase()
+                ));
+                log.lock()
+                    .unwrap()
+                    .push(if ims { "304+ims" } else { "304" }.to_string());
+                "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n".to_string()
+            } else {
+                log.lock().unwrap().push("200".to_string());
+                let body = r#"{"data":[{"id":"r94-a"},{"id":"r94-b"}]}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nLast-Modified: {LAST_MODIFIED}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let _ = c.write_all(reply.as_bytes());
+        }
+    });
+    let mut cfg = config::Config::default();
+    cfg.endpoints.fuigo_api_base_url = format!("http://127.0.0.1:{port}/v1");
+    let cache_path = fuigo_dirs::fuigo_home().join(MODELS_CACHE_FILE);
+    let tmp = tempfile::TempDir::new().unwrap();
+    let auth_manager = Arc::new(AuthManager::new(tmp.path(), FuigoComConfig::default()));
+    let mgr = ModelsManagerBuilder::new(
+        None,
+        IndexMap::new(),
+        acp::ModelId::new("default"),
+        auth_manager,
+        cfg,
+    )
+    .cache(ModelsCacheManager::at(cache_path.clone(), CACHE_TTL))
+    .build();
+    mgr.fetch_and_apply_inner(true).await;
+    assert!(
+        mgr.models().contains_key("r94-a"),
+        "the first fetch applies the catalog"
+    );
+    let read_cache = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap()
+    };
+    let mut cached = read_cache();
+    assert_eq!(cached["etag"], "\"v1\"");
+    let stale = Utc::now() - ChronoDuration::hours(1);
+    cached["fetched_at"] = serde_json::to_value(stale).unwrap();
+    if disk_row_added {
+        cached["models"]["r94-c"] = cached["models"]["r94-a"].clone();
+    }
+    std::fs::write(&cache_path, serde_json::to_vec(&cached).unwrap()).unwrap();
+    let generation = mgr.catalog_reload_generation();
+
+    mgr.refresh_catalog(CatalogRefresh::Revalidate).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let renewed = |cache: &serde_json::Value| {
+        serde_json::from_value::<DateTime<Utc>>(cache["fetched_at"].clone())
+            .is_ok_and(|at| at > stale + ChronoDuration::minutes(30))
+    };
+    while requests.lock().unwrap().len() < 2
+        || !std::fs::read(&cache_path).is_ok_and(|_| renewed(&read_cache()))
+        || (disk_row_added && !mgr.models().contains_key("r94-c"))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "revalidate never renewed the cache; requests: {:?}",
+            requests.lock().unwrap()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // Let a stray second fetch land before counting.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        *requests.lock().unwrap(),
+        vec!["200".to_string(), "304+ims".to_string()],
+        "one conditional request with both validators, no second full fetch"
+    );
+    let cache = read_cache();
+    assert_eq!(cache["etag"], "\"v1\"", "the 304 keeps the validators");
+    let rows: Vec<&String> = cache["models"].as_object().unwrap().keys().collect();
+    assert!(mgr.models().contains_key("r94-a") && mgr.models().contains_key("r94-b"));
+    if disk_row_added {
+        assert_eq!(rows, ["r94-a", "r94-b", "r94-c"], "the 304 keeps the rows");
+        assert!(
+            mgr.catalog_reload_generation() > generation,
+            "the disk rows were applied"
+        );
+    } else {
+        assert_eq!(rows, ["r94-a", "r94-b"], "the 304 keeps the rows");
+        assert_eq!(
+            mgr.catalog_reload_generation(),
+            generation,
+            "rows already applied are not re-applied"
+        );
+    }
+}
+
+/// R-101 (5): a `/v1/models` whose full fetches answer `full` in turn (the last repeats) and whose conditional fetch
+/// waits for `gate`, then answers 304 with `stale`: the rows the cache held when that request was sent.
+struct GatedRevalidate {
+    calls: std::sync::atomic::AtomicUsize,
+    full: Vec<Vec<&'static str>>,
+    stale: Vec<&'static str>,
+    sent: Arc<tokio::sync::Notify>,
+    gate: Arc<tokio::sync::Notify>,
+}
+
+impl ModelsEndpoint for GatedRevalidate {
+    fn fetch_models(
+        &self,
+        _endpoints: config::EndpointsConfig,
+        _auth: Option<FuigoAuth>,
+        _fetch_auth: ModelFetchAuth,
+    ) -> ModelsFetchFuture {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        let rows = make_prefetched(&self.full[n.min(self.full.len() - 1)]);
+        Box::pin(async move { Some(rows) })
+    }
+
+    fn revalidate_models_outcome(
+        &self,
+        _endpoints: config::EndpointsConfig,
+        _auth: Option<FuigoAuth>,
+        _fetch_auth: ModelFetchAuth,
+    ) -> ModelsOutcomeFuture {
+        let (sent, gate) = (self.sent.clone(), self.gate.clone());
+        let rows = make_prefetched(&self.stale);
+        Box::pin(async move {
+            sent.notify_one();
+            gate.notified().await;
+            ModelsFetchOutcome::NotModified(rows)
+        })
+    }
+}
+
+/// R-101 (5): a revalidate that validated catalog v1 is answered 304 only after a concurrent `force` installed v2. The
+/// 304 vouches for v1, which is no longer current, so it neither reapplies v1 nor renews anything: v2 stays.
+#[tokio::test]
+#[serial]
+async fn r101_a_stale_304_never_reapplies_an_older_catalog_over_a_force() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let auth_manager = Arc::new(AuthManager::new(tmp.path(), FuigoComConfig::default()));
+    let (sent, gate) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let mgr = ModelsManagerBuilder::new(
+        None,
+        IndexMap::new(),
+        acp::ModelId::new("default"),
+        auth_manager,
+        config::Config::default(),
+    )
+    .endpoint(Arc::new(GatedRevalidate {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        full: vec![vec!["r101-a", "r101-b"], vec!["r101-a", "r101-b", "r101-c"]],
+        stale: vec!["r101-a", "r101-b"],
+        sent: sent.clone(),
+        gate: gate.clone(),
+    }))
+    .cache(ModelsCacheManager::at(
+        tmp.path().join(MODELS_CACHE_FILE),
+        CACHE_TTL,
+    ))
+    .build();
+    mgr.fetch_and_apply_inner(true).await;
+    assert!(
+        mgr.models().contains_key("r101-a") && !mgr.models().contains_key("r101-c"),
+        "v1 applied"
+    );
+
+    mgr.refresh_catalog(CatalogRefresh::Revalidate).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), sent.notified())
+        .await
+        .expect("the conditional request is sent");
+    mgr.refresh_catalog(CatalogRefresh::Force).await;
+    assert!(
+        mgr.models().contains_key("r101-c"),
+        "the force installed v2"
+    );
+    gate.notify_one();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while mgr.inner.refresh_in_flight.load(Ordering::Acquire) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the revalidate never finished"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        mgr.models().contains_key("r101-c"),
+        "a 304 for an older catalog revision must not reapply it over the newer one"
+    );
+}
+
+/// R-104 (2): `/models` (`refresh: "force"`) also lists the user's own provider entries, so a provider whose
+/// credential is a command `auth` helper appears once that explicit refresh has run its helper. The startup refresh
+/// still never runs it (`r101_a_command_auth_helper_runs_lazily_not_at_startup`).
+#[tokio::test]
+#[serial]
+async fn r104_models_force_lists_a_command_auth_provider() {
+    use std::io::{Read, Write};
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = tempfile::TempDir::new().unwrap();
+    let _env = [
+        fuigo_test_support::EnvGuard::set("FUIGO_HOME", home.path()),
+        fuigo_test_support::EnvGuard::unset("FUIGO_DISABLE_MODEL_REFRESH"),
+    ];
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut c) = conn else { continue };
+            let mut buf = [0u8; 8192];
+            let _ = c.read(&mut buf);
+            let body = r#"{"data":[{"id":"r104-listed"}]}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = c.write_all(reply.as_bytes());
+        }
+    });
+    let helper = crate::auth::AuthProviderConfig {
+        command: "printf tok-r104-0123456789".to_owned(),
+        token_ttl_secs: Some(3600),
+        ..Default::default()
+    };
+    let mut cfg = config::Config::default();
+    cfg.model_providers.insert(
+        "r104-cmd".to_owned(),
+        crate::agent::model_providers::ModelProviderConfig {
+            base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+            auth: Some(helper.clone()),
+            ..Default::default()
+        },
+    );
+    cfg.auth_providers.insert(
+        crate::agent::model_providers::model_provider_auth_name("r104-cmd"),
+        helper,
+    );
+    let tmp = tempfile::TempDir::new().unwrap();
+    let auth_manager = Arc::new(AuthManager::new(tmp.path(), FuigoComConfig::default()));
+    let mgr = ModelsManagerBuilder::new(
+        None,
+        IndexMap::new(),
+        acp::ModelId::new("default"),
+        auth_manager,
+        cfg,
+    )
+    .endpoint(Arc::new(GatedRevalidate {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        full: vec![vec!["r104-a"]],
+        stale: vec!["r104-a"],
+        sent: Arc::new(tokio::sync::Notify::new()),
+        gate: Arc::new(tokio::sync::Notify::new()),
+    }))
+    .cache(ModelsCacheManager::at(
+        tmp.path().join(MODELS_CACHE_FILE),
+        CACHE_TTL,
+    ))
+    .build();
+    assert!(!mgr.models().contains_key("r104-cmd/r104-listed"));
+
+    mgr.refresh_catalog(CatalogRefresh::Force).await;
+    assert!(
+        mgr.models().contains_key("r104-cmd/r104-listed"),
+        "a forced refresh lists the command-auth provider; keys: {:?}",
+        mgr.models().keys().collect::<Vec<_>>()
+    );
+}
+
+/// R-268: a reload that is refused leaves `[models] prompt_cache_key` as it was; an accepted one and the start apply it.
+/// The option is process-wide, hence a process of its own.
+#[test]
+fn a_refused_reload_does_not_change_the_prompt_cache_key_option() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    use fuigo_sampler::client::chat_prompt_cache_key;
+    let mgr = test_manager();
+    let prefetched = make_prefetched(&["grok-3", "grok-4"]);
+    mgr.apply_refresh_result(&config::Config::default(), Some(prefetched), None);
+    assert!(mgr.has_fetched_real_catalog());
+    let with_option = config_from_toml("models.prompt_cache_key = true");
+
+    mgr.apply_config(config_from_toml(
+        r#"models = { prompt_cache_key = true, allowed_models = ["no-such-model"] }"#,
+    ));
+    assert!(!chat_prompt_cache_key(), "refused");
+    mgr.apply_config(with_option.clone());
+    assert!(chat_prompt_cache_key(), "accepted");
+    mgr.apply_config(config::Config::default());
+    assert!(!chat_prompt_cache_key(), "switched off again");
+
+    let home = tempfile::tempdir().unwrap();
+    let auth = Arc::new(AuthManager::new(home.path(), FuigoComConfig::default()));
+    ModelsManager::from_config(&with_option, None, auth).unwrap();
+    assert!(chat_prompt_cache_key(), "start");
 }

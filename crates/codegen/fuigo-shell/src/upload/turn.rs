@@ -414,7 +414,7 @@ pub(crate) fn parse_agent_profile_from_meta(
             Err(e) => {
                 tracing::error!(
                     error = %e,
-                    "Failed to parse _meta.agentProfile JSON object, falling back to default agent"
+                    "Failed to parse _meta.agentProfile JSON object"
                 );
                 None
             }

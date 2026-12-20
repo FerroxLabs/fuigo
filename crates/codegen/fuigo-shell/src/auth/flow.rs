@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::io::AsyncBufReadExt as _;
 use tokio::sync::{mpsc, oneshot};
 pub(crate) type StderrCallback = Box<dyn Fn(&str)>;
-/// Reject a cached credential that lacks `oidc_issuer`, has a mismatched issuer, or whose team principal violates the `force_login_team_uuid` pin.
+/// Reject a cached credential that lacks `oidc_issuer`, has a mismatched issuer, came from a different `auth_provider_command`, or whose team principal violates the `force_login_team_uuid` pin.
 /// Interactive login then starts fresh instead of reusing a stale or wrong-team session.
 fn is_cached_credential_compatible(auth: &FuigoAuth, fuigo_com_config: &FuigoComConfig) -> bool {
     let expected_issuer = fuigo_com_config
@@ -24,6 +24,17 @@ fn is_cached_credential_compatible(auth: &FuigoAuth, fuigo_com_config: &FuigoCom
         _ => true,
     };
     if !issuer_compatible {
+        return false;
+    }
+    // A login minted by an external helper is reused only while that same helper command is configured.
+    if let Some(id) = auth.external_provider_id.as_deref()
+        && fuigo_com_config
+            .auth_provider_command
+            .as_deref()
+            .map(crate::auth::external_auth::provider_id)
+            .as_deref()
+            != Some(id)
+    {
         return false;
     }
     if let Some(policy) = crate::auth::oidc::login_principal_policy(fuigo_com_config) {
@@ -1752,6 +1763,34 @@ mod tests {
             &cfg,
         ));
     }
+    /// W-SEC-15: a cached external login is reused only while `auth_provider_command` is the command that minted it.
+    #[test]
+    fn w_sec_15_external_login_follows_the_provider_command() {
+        use crate::auth::external_auth::provider_id;
+        let cmd = "printf '%s' fuigo-ext-token";
+        let cfg = FuigoComConfig {
+            auth_provider_command: Some(cmd.to_string()),
+            ..FuigoComConfig::default()
+        };
+        let stamped = |id: Option<String>| FuigoAuth {
+            auth_mode: AuthMode::External,
+            external_provider_id: id,
+            ..oidc_auth(GROK_OAUTH2_ISSUER)
+        };
+        assert!(is_cached_credential_compatible(
+            &stamped(Some(provider_id(cmd))),
+            &cfg
+        ));
+        assert!(!is_cached_credential_compatible(
+            &stamped(Some(provider_id("other-helper --login"))),
+            &cfg
+        ));
+        assert!(is_cached_credential_compatible(&stamped(None), &cfg));
+        assert!(!is_cached_credential_compatible(
+            &stamped(Some(provider_id(cmd))),
+            &FuigoComConfig::default()
+        ));
+    }
     fn ensure_crypto_provider() {
         let _ = jsonwebtoken::crypto::rust_crypto::DEFAULT_PROVIDER.install_default();
     }
@@ -2033,14 +2072,16 @@ mod tests {
             "wrong-team token must not be usable via current()"
         );
         assert!(
-            !auth_path.exists(),
+            crate::auth::storage::read_auth_json(&auth_path)
+                .unwrap()
+                .is_empty(),
             "wrong-team auth.json must be cleared, forcing a compliant re-login"
         );
     }
     /// Mock OIDC IdP whose `/token` endpoint never responds, so a refresh attempt hangs until the caller bounds it.
     async fn start_hanging_oidc_idp() -> (String, tokio::task::JoinHandle<()>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let (listener, base) =
+            crate::auth::oidc::test_helpers::bind_mock_issuer("127.0.0.1:0").await;
         let b = base.clone();
         let app = axum::Router::new()
             .route(

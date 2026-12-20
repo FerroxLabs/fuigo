@@ -23,9 +23,29 @@ use tracing::debug;
 /// 1. If `NO_PROXY` contains `target_host` (or a matching domain suffix / CIDR), return `None`.
 /// 2. If `HTTPS_PROXY` (or `https_proxy`) is set, return its value.
 /// 3. If `HTTP_PROXY` (or `http_proxy`) is set, return its value.
-/// 4. Otherwise return `None`.
+/// 4. Otherwise the OS proxy, if the user opted in (`[network] use_system_proxy`) and no proxy variable is set.
+/// 5. Otherwise return `None`.
 pub(crate) fn resolve_proxy_for_host(target_host: &str) -> Option<String> {
-    resolve_proxy_for_host_with(target_host, |key| std::env::var(key))
+    resolve_proxy_or_system(
+        target_host,
+        |key| std::env::var(key),
+        fuigo_extra_ca::system_proxy::active_proxy_for,
+    )
+}
+
+/// The OS proxy applies `NO_PROXY` itself, so a host the environment excludes stays direct here too.
+fn resolve_proxy_or_system<F>(
+    target_host: &str,
+    env: F,
+    system_proxy: impl Fn(&url::Url) -> Option<url::Url>,
+) -> Option<String>
+where
+    F: for<'a> Fn(&'a str) -> Result<String, std::env::VarError>,
+{
+    resolve_proxy_for_host_with(target_host, env).or_else(|| {
+        let url = url::Url::parse(&format!("https://{target_host}")).ok()?;
+        Some(system_proxy(&url)?.into())
+    })
 }
 
 /// Testable inner implementation that accepts a custom env-var reader.
@@ -380,6 +400,37 @@ mod tests {
         assert!(is_host_bypassed("db.internal.example", no_proxy));
         assert!(is_host_bypassed("git.corp.example", no_proxy));
         assert!(is_host_bypassed("localhost", no_proxy));
+    }
+
+    /// R-194: the relay uses the opted-in OS proxy when the environment names none.
+    #[test]
+    fn the_system_proxy_is_used_after_the_environment() {
+        let none = |_: &str| Err(std::env::VarError::NotPresent);
+        let system = |url: &url::Url| {
+            (url.host_str() != Some("direct.example"))
+                .then(|| url::Url::parse("http://proxy.corp:3128").unwrap())
+        };
+        let url = resolve_proxy_or_system("relay.example", none, system).unwrap();
+        assert_eq!(
+            parse_proxy_url(&url).unwrap(),
+            ("proxy.corp".to_owned(), 3128)
+        );
+        assert_eq!(
+            resolve_proxy_or_system("direct.example", none, system),
+            None
+        );
+        assert_eq!(
+            resolve_proxy_or_system("relay.example", none, |_| None),
+            None
+        );
+        let env = |key: &str| match key {
+            "HTTPS_PROXY" => Ok("http://env:1".to_owned()),
+            _ => Err(std::env::VarError::NotPresent),
+        };
+        assert_eq!(
+            resolve_proxy_or_system("relay.example", env, system).as_deref(),
+            Some("http://env:1")
+        );
     }
 
     // ===== resolve_proxy_for_host_with =====

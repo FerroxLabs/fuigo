@@ -6,7 +6,7 @@ use super::lock::{Identity, LockStep};
 use super::*;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -34,7 +34,7 @@ fn test_only_delete_locked_file(path: &Path) {
 
 /// A child process (this test binary re-run on `child_holder`) that takes the lock and holds it until killed.
 fn spawn_holder(lock: &Path) -> Child {
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let mut child = fuigo_test_support::env::child_command()
         .args([
             "--exact",
             "leader::starter_identity_tests::child_holder",

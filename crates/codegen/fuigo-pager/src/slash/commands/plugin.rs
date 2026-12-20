@@ -21,6 +21,7 @@ impl SlashCommand for HooksCommand {
     fn run(&self, _ctx: &mut CommandExecCtx, _args: &str) -> CommandResult {
         CommandResult::Action(Action::OpenExtensionsModal {
             tab: ExtensionsTab::Hooks,
+            query: String::new(),
             trigger: ExtensionsModalTrigger::SlashCommand,
         })
     }
@@ -40,6 +41,7 @@ impl SlashCommand for PluginsCommand {
     fn run(&self, _ctx: &mut CommandExecCtx, _args: &str) -> CommandResult {
         CommandResult::Action(Action::OpenExtensionsModal {
             tab: ExtensionsTab::Plugins,
+            query: String::new(),
             trigger: ExtensionsModalTrigger::SlashCommand,
         })
     }
@@ -58,6 +60,7 @@ impl SlashCommand for MarketplaceCommand {
     fn run(&self, _ctx: &mut CommandExecCtx, _args: &str) -> CommandResult {
         CommandResult::Action(Action::OpenExtensionsModal {
             tab: ExtensionsTab::Marketplace,
+            query: String::new(),
             trigger: ExtensionsModalTrigger::SlashCommand,
         })
     }
@@ -70,13 +73,31 @@ impl SlashCommand for SkillsCommand {
     slash_meta! {
         name: "skills",
         description: "View skills",
-        usage: "/skills",
+        usage: "/skills [query]",
     }
 
-    fn run(&self, _ctx: &mut CommandExecCtx, _args: &str) -> CommandResult {
+    fn run(&self, _ctx: &mut CommandExecCtx, args: &str) -> CommandResult {
         CommandResult::Action(Action::OpenExtensionsModal {
             tab: ExtensionsTab::Skills,
+            query: args.trim().to_owned(),
             trigger: ExtensionsModalTrigger::SlashCommand,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skills_uses_arguments_as_initial_query() {
+        let models = crate::acp::model_state::ModelState::default();
+        let mut ctx = super::super::tests::make_ctx(&models);
+        assert!(matches!(
+            SkillsCommand.run(&mut ctx, "  fix ci  "),
+            CommandResult::Action(Action::OpenExtensionsModal {
+                tab: ExtensionsTab::Skills, query, ..
+            }) if query == "fix ci"
+        ));
     }
 }

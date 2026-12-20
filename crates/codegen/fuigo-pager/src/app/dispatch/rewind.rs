@@ -177,6 +177,10 @@ pub(super) fn dispatch_rewind_picker_select(app: &mut AppView, prompt_index: usi
         },
     );
     let preview = point.and_then(|p| p.prompt_preview.clone());
+    let shell_note = agent
+        .rewind_points
+        .as_deref()
+        .and_then(|pts| crate::views::rewind::shell_unknown_note(pts, prompt_index));
 
     let anchor = find_user_prompt_entry_for_shell_index(&agent.scrollback, prompt_index);
     if let Some(entry_idx) = anchor {
@@ -191,6 +195,7 @@ pub(super) fn dispatch_rewind_picker_select(app: &mut AppView, prompt_index: usi
         anchor.unwrap_or(0),
         draft,
         preview,
+        shell_note,
         confirm,
     )
 }
@@ -433,6 +438,7 @@ fn begin_rewind(
     anchor: usize,
     draft: Option<StashedPrompt>,
     prompt_preview: Option<String>,
+    shell_note: Option<String>,
     confirm: bool,
 ) -> Vec<Effect> {
     if confirm {
@@ -441,6 +447,7 @@ fn begin_rewind(
                 target_prompt_index: target,
                 active_idx: 0,
                 prompt_preview,
+                shell_note,
             },
             anchor_entry_idx: anchor,
             stashed_draft: draft,
@@ -477,6 +484,51 @@ fn restored_files_block(msg: &str, files: &[String]) -> String {
         out.push_str(&format!("\n  and {} more", files.len() - MAX));
     }
     out
+}
+
+/// The result block: restored paths, then what shell commands changed that stays as it is, then a moved HEAD (F3 §3.6).
+pub(crate) fn rewind_result_block(
+    msg: &str,
+    response: &crate::views::rewind::RewindResponse,
+) -> String {
+    const MAX: usize = 20;
+    let mut out = restored_files_block(msg, &response.reverted_files);
+    if !response.not_restored.is_empty() {
+        out.push_str("\nNot restored:");
+        for f in response.not_restored.iter().take(MAX) {
+            out.push_str(&format!("\n  {} ({})", f.path, f.reason));
+        }
+        if response.not_restored.len() > MAX {
+            out.push_str(&format!(
+                "\n  and {} more",
+                response.not_restored.len() - MAX
+            ));
+        }
+    }
+    if !response.unchecked.is_empty() {
+        out.push_str("\nIdentity not checked (restored as before):");
+        for f in response.unchecked.iter().take(MAX) {
+            out.push_str("\n  ");
+            out.push_str(f);
+        }
+        if response.unchecked.len() > MAX {
+            out.push_str(&format!("\n  and {} more", response.unchecked.len() - MAX));
+        }
+    }
+    if let Some(head) = &response.head_moved {
+        out.push_str(&format!(
+            "\nA command in these turns moved HEAD from {} to {}. Fuigo restored files only; HEAD and the index were not changed.",
+            head.from, head.to
+        ));
+    }
+    out
+}
+
+/// The result needs the transcript, not a toast: files changed, or something stays as it is.
+fn result_needs_block(response: &crate::views::rewind::RewindResponse) -> bool {
+    !response.reverted_files.is_empty()
+        || !response.not_restored.is_empty()
+        || response.head_moved.is_some()
 }
 
 pub(super) fn dispatch_rewind_success(
@@ -551,13 +603,10 @@ pub(super) fn dispatch_rewind_success(
         if let Some(draft) = stashed_draft {
             agent.prompt.restore(draft);
         }
-        if app.screen_mode.is_minimal() || !response.reverted_files.is_empty() {
+        if app.screen_mode.is_minimal() || result_needs_block(&response) {
             agent
                 .scrollback
-                .push_block(RenderBlock::system(restored_files_block(
-                    &msg,
-                    &response.reverted_files,
-                )));
+                .push_block(RenderBlock::system(rewind_result_block(&msg, &response)));
         } else {
             agent.show_toast(&msg);
         }
@@ -590,7 +639,7 @@ pub(super) fn dispatch_rewind_success(
                 target_block
                     .filter(|ub| !ub.resumed_images.is_empty())
                     .map(|ub| crate::app::agent_view::SentPromptAttachments {
-                        text: ub.text.clone(),
+                        text: ub.text.clone().into(),
                         images: ub.resumed_images.clone(),
                         chip_elements: Vec::new(),
                         sent_image_numbers: ub.sent_image_numbers.clone(),
@@ -631,15 +680,12 @@ pub(super) fn dispatch_rewind_success(
         crate::memory_release::release_retained_memory("rewind-truncate");
     }
 
-    if app.screen_mode.is_minimal() || !response.reverted_files.is_empty() {
+    if app.screen_mode.is_minimal() || result_needs_block(&response) {
         // Minimal has no toast area and can't erase committed lines, so the confirmation stays in scrollback there.
         // The restored files are listed in scrollback in every mode, so the user can see exactly what changed.
         agent
             .scrollback
-            .push_block(RenderBlock::system(restored_files_block(
-                &msg,
-                &response.reverted_files,
-            )));
+            .push_block(RenderBlock::system(rewind_result_block(&msg, &response)));
     } else {
         agent.show_toast(&msg);
     }
@@ -648,7 +694,7 @@ pub(super) fn dispatch_rewind_success(
         agent.prompt.set_text_discarding_images(prompt_text);
         if let Some(sent) = sent {
             // Chip ranges fit only the text they were taken on; the images re-chip by their `[Image #N]` text either way
-            if sent.text == *prompt_text {
+            if sent.text.text == *prompt_text {
                 agent.prompt.restore_chip_elements(&sent.chip_elements);
             }
             agent.prompt.set_images(sent.images);
@@ -702,6 +748,7 @@ pub(super) fn handle_rewind_points_loaded(
         if let Some(point) = resolved {
             let target = point.prompt_index;
             let preview = point.prompt_preview.clone();
+            let shell_note = crate::views::rewind::shell_unknown_note(&points, target);
             let anchor = find_user_prompt_entry_for_shell_index(&agent.scrollback, target);
             let draft = stashed.or_else(|| stash_prompt(&mut agent.prompt));
             if let Some(entry_idx) = anchor {
@@ -714,6 +761,7 @@ pub(super) fn handle_rewind_points_loaded(
                 anchor.unwrap_or(0),
                 draft,
                 preview,
+                shell_note,
                 confirm,
             );
         }

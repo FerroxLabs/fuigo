@@ -300,7 +300,7 @@ pub(crate) async fn spawn_session_actor(
     initial_total_tokens: u64,
     mut startup_hints: StartupHints,
     client_type: ClientType,
-    auto_compact_threshold_percent: u8,
+    auto_compact_threshold: crate::session::AutoCompactThreshold,
     system_prompt_label: String,
     compaction_mode: fuigo_chat_state::CompactionMode,
     compaction_verbatim_input: bool,
@@ -375,7 +375,11 @@ pub(crate) async fn spawn_session_actor(
     inherited_permission_handle: Option<fuigo_workspace::permission::PermissionHandle>,
     api_key_provider: Option<fuigo_tools::types::SharedApiKeyProvider>,
     image_description_model: String,
-    hook_registry_override: Option<std::sync::Arc<fuigo_hooks::discovery::HookRegistry>>,
+    // The override registry and the notes its build produced (disk and plugin hooks), so `/hooks` shows them
+    hook_registry_override: Option<(
+        std::sync::Arc<fuigo_hooks::discovery::HookRegistry>,
+        Vec<fuigo_hooks::error::HookError>,
+    )>,
     workspace_ops: fuigo_workspace::WorkspaceOps,
     cli_permission_rules: Vec<fuigo_workspace::permission::types::PermissionRule>,
     launch_policy: Option<Arc<fuigo_workspace::permission::launch_policy::LaunchPolicy>>,
@@ -411,6 +415,9 @@ pub(crate) async fn spawn_session_actor(
     }
     let wf_sid: String = session_info.id.0.to_string();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    if startup_hints.is_subagent {
+        client_caps.register_child(&cmd_tx);
+    }
     // The servers the session's own agent definition declares (`mcpServers` in agent.md) win over the disk/client
     // merge by name. A child session gets its definition's servers from the spawn that created it.
     let mut mcp_servers = mcp_servers;
@@ -432,7 +439,13 @@ pub(crate) async fn spawn_session_actor(
             notice: notice.clone(),
         });
     }
-    mcp_servers = admission.servers();
+    mcp_servers = crate::agent::folder_trust::installable_mcp_servers(
+        startup_hints
+            .parent_cwd
+            .as_deref()
+            .unwrap_or_else(|| tool_context.cwd.as_path()),
+        admission.servers(),
+    );
     tracing::info!(
         "Session '{}' created with {} MCP servers",
         session_info.id.0,
@@ -496,6 +509,19 @@ pub(crate) async fn spawn_session_actor(
             project_trusted,
         )
         .await;
+        // W-SEC-05 (R-46(4)): the flag without a sandbox stops only the writes Fuigo parses; say so once.
+        if let Some(warning) = crate::config::block_outside_without_sandbox_warning(
+            permission_config
+                .as_ref()
+                .is_some_and(|c| c.block_writes_outside),
+            fuigo_sandbox::requested_confinement_profile().is_some(),
+            &crate::config::BLOCK_OUTSIDE_WARNED,
+        ) {
+            tracing::warn!("{warning}");
+            if startup_hints.non_interactive {
+                fuigo_tty_utils::cli_eprintln!("{warning}");
+            }
+        }
         let deny_read_globs = permission_config
             .as_ref()
             .map(fuigo_workspace::permission::resolution::deny_read_globs_from_config)
@@ -588,6 +614,10 @@ pub(crate) async fn spawn_session_actor(
         }
         (permissions, permission_events_rx, deny_read_globs)
     };
+    let hook_agent = startup_hints.hook_agent;
+    if hook_agent {
+        super::hook_dispatch::warn_hook_output_limit(sampling_config.subscription);
+    }
     let initial_prompt_index = conversation
         .iter()
         .filter(|item| {
@@ -642,7 +672,8 @@ pub(crate) async fn spawn_session_actor(
     };
     let web_search_config = if disable_web_search {
         fuigo_tools::implementations::WebSearchConfig::Disabled
-    } else if let Some(cfg) = web_search_sampling_config {
+    } else if let Some(mut cfg) = web_search_sampling_config {
+        crate::tools::config::tag_web_search(&mut cfg, startup_hints.is_subagent);
         if let Some(api_key) = cfg.api_key {
             fuigo_tools::implementations::WebSearchConfig::Enabled {
                 api_key,
@@ -698,6 +729,7 @@ pub(crate) async fn spawn_session_actor(
     let chat_state_sampling_config = fuigo_sampling_types::SamplingConfig {
         base_url: sampling_config.base_url.clone(),
         mtls_cert_dir: sampling_config.mtls_cert_dir.clone(),
+        prompt_cache_ttl: sampling_config.prompt_cache_ttl,
         model: sampling_config.model.clone(),
         max_completion_tokens: sampling_config.max_completion_tokens,
         temperature: sampling_config.temperature,
@@ -714,6 +746,9 @@ pub(crate) async fn spawn_session_actor(
         reasoning_summary: sampling_config.reasoning_summary,
         stream_tool_calls: Some(sampling_config.stream_tool_calls),
     };
+    let window = chat_state_sampling_config.context_window.get();
+    let auto_compact_threshold_percent =
+        auto_compact_threshold.effective(window, startup_hints.non_interactive);
     let actor_pruning_config = fuigo_chat_state::PruningConfig {
         enabled: session_pruning_config.enabled,
         keep_last_n_turns: session_pruning_config.keep_last_n_turns,
@@ -752,7 +787,9 @@ pub(crate) async fn spawn_session_actor(
         finalization_gate: Default::default(),
         pending_inputs: VecDeque::new(),
         edit_holds: HashMap::new(),
+        withdrawn_ids: Vec::new(),
         pending_notifications: Vec::new(),
+        scheduled_file_reminders: Default::default(),
         notifications_suppressed: false,
         rewindable: false,
         front_message_committed: false,
@@ -851,6 +888,9 @@ pub(crate) async fn spawn_session_actor(
         tool_context.gateway.is_some(),
         cursor_harness,
     );
+    // R-30(a): shell snapshots are local only when commands run in this process's filesystem.
+    let commands_on_client =
+        commands_run_on_client(terminal_backend_kind, parent_terminal_backend.as_ref());
     let effective_cfg = matches!(
         terminal_backend_kind,
         TerminalBackendKind::LocalPersistent | TerminalBackendKind::LocalNonPersistent
@@ -1128,6 +1168,7 @@ pub(crate) async fn spawn_session_actor(
             event_tx.clone(),
             session_info.id.clone(),
             gateway_enabled.clone(),
+            tool_context.prompt_scope.clone(),
         )));
         if let Some(ref pool) = parent_mcp_pool {
             state.import_shared_clients(pool);
@@ -1158,12 +1199,20 @@ pub(crate) async fn spawn_session_actor(
         (Arc::new(TokioMutex::new(state)), admitted_mcp_servers)
     };
     let rebuild_spec = std::sync::Arc::new(crate::session::agent_rebuild::AgentRebuildSpec {
+        rule_cutoffs: crate::session::agent_rebuild::session_cutoffs(
+            &session_info,
+            &startup_hints,
+            &session_writer,
+        ),
         working_directory: tool_context.cwd.as_path().to_path_buf(),
         terminal_backend: terminal_backend.clone(),
         fs_backend: fs_backend.clone(),
         tools_notification_handle: tools_notification_handle.clone(),
         bridge_state_path: bridge_state_path.clone(),
         session_writer: Some(session_writer.clone()),
+        inline_image_previews: fuigo_tools::types::resources::InlineImagePreviews(
+            client_caps.inline_image_previews.clone(),
+        ),
         session_env: tool_context.session_env.clone(),
         models_manager: models_manager.clone(),
         compaction_policy,
@@ -1394,10 +1443,16 @@ pub(crate) async fn spawn_session_actor(
             prompt_display_cwd.as_deref(),
             tool_context.cwd.as_path(),
         );
+    // R-103(4): a trusted child in concise mode also gets the requestable block in its first message.
+    let first_instructions = if is_subagent_spawn && built_trusted && !head_withheld {
+        subagent_first_instructions(&agent, &session_info.cwd, prompt_display_cwd.as_deref()).await
+    } else {
+        agent.agents_md_user_reminder()
+    };
     if !delivered
         && !startup_hints.preserve_inherited_system
         && !conversation_has_project_instructions(&conversation)
-        && let Some(agents_md_reminder) = agent.agents_md_user_reminder()
+        && let Some(agents_md_reminder) = first_instructions
     {
         // F1: a summarized fork's background drops only the parent-rendered files this reminder carries, proven by marks.
         if is_subagent_spawn && built_trusted && !head_withheld {
@@ -1460,6 +1515,9 @@ pub(crate) async fn spawn_session_actor(
         &conversation,
     );
     persist_chat_history_jsonl_sync(&session_info, Some(&session_writer), &conversation);
+    let code_mode_enabled = crate::agent::config::code_mode_enabled();
+    let code_mode_retained = super::code_mode::CodeMode::was_accepted(&conversation);
+    let code_mode_bridge = agent.tool_bridge().clone();
     chat_state_handle.replace_conversation(conversation);
     let feedback_client = feedback_proxy_url.map(|base_url| {
         let mut client =
@@ -1572,10 +1630,15 @@ pub(crate) async fn spawn_session_actor(
         .as_deref()
         .unwrap_or(crate::agent::config::DEFAULT_AGENT_TYPE)
         .to_owned();
+    let restricted_profile = agent.definition().profile_grant.is_some();
+    let agent_tools = agent.tool_bridge().toolset().builtin_tool_names().into();
     let allowed_subagent_types_for_handle = agent.definition().allowed_subagent_types.clone();
-    let mut hook_discovery_errors: Vec<fuigo_hooks::error::HookError> = Vec::new();
+    let hook_discovery_errors: Vec<fuigo_hooks::error::HookError>;
+    let plugins_trusted = startup_hints.plugins_trusted;
+    let mut hooks_trusted = None;
     let built_hook_registry: Option<Arc<fuigo_hooks::discovery::HookRegistry>> =
-        if let Some(override_reg) = hook_registry_override {
+        if let Some((override_reg, override_errors)) = hook_registry_override {
+            hook_discovery_errors = override_errors;
             if startup_hints.is_subagent {
                 // A subagent's override IS its parent's live registry: it inherits the parent's gate, never re-derives it
                 Some(override_reg)
@@ -1583,6 +1646,7 @@ pub(crate) async fn spawn_session_actor(
                 let cwd_path = std::path::Path::new(&session_info.cwd);
                 let project_trusted =
                     SessionActor::session_hook_trust(cwd_path, remote_settings.as_ref());
+                hooks_trusted = Some(project_trusted);
                 Some(SessionActor::revalidate_override_plugin_hooks(
                     override_reg,
                     plugin_registry_handle.as_ref(),
@@ -1595,6 +1659,7 @@ pub(crate) async fn spawn_session_actor(
             let cwd_path = std::path::Path::new(&session_info.cwd);
             let project_trusted =
                 SessionActor::session_hook_trust(cwd_path, remote_settings.as_ref());
+            hooks_trusted = Some(project_trusted);
             // The initial load includes the session's plugin hooks: before this, plugin hooks fired only after something triggered a reload
             // A subagent reaches this branch only when its parent fires no hooks at all, and it adds no plugin hooks of its own here:
             // hooks follow the parent's decision, whatever plugins the child's own folder registry holds
@@ -1751,8 +1816,17 @@ pub(crate) async fn spawn_session_actor(
                     });
                     continue;
                 }
-                let registry_snapshot = registry::WorkflowRegistry::scan(Some(&launch_cwd));
                 use fuigo_tools::implementations::fuigo_build::workflow::WorkflowSource;
+                if let WorkflowSource::Name { name } = &input.source
+                    && registry::is_unlisted_builtin(name)
+                {
+                    let _ = ack.send(WorkflowLaunchAck::Rejected {
+                        code: "workflow_user_only",
+                        detail: format!("only the user starts '{name}', by typing /{name}"),
+                    });
+                    continue;
+                }
+                let registry_snapshot = registry::WorkflowRegistry::scan(Some(&launch_cwd));
                 let resolved = match &input.source {
                     WorkflowSource::Name { name } => registry_snapshot.resolve_by_name(name),
                     WorkflowSource::Script { script } => registry::resolve_inline(script.clone()),
@@ -1947,11 +2021,11 @@ pub(crate) async fn spawn_session_actor(
     let resolved_tool_overrides: std::sync::Arc<
         arc_swap::ArcSwapOption<fuigo_sampling_types::ToolOverrides>,
     > = std::sync::Arc::new(arc_swap::ArcSwapOption::empty());
-    let title_refresh_enabled = effective_config.is_title_refresh_enabled();
+    let title_refresh_enabled = effective_config.title_refresh_gate();
     let initial_title_refresh_idx =
         crate::session::helpers::session_summary::initial_title_refresh_idx(
             title_refresh_watermark,
-            title_refresh_enabled,
+            title_refresh_enabled != crate::session::post_turn_display::PostTurnGate::Off,
             title_refresh_turns_at_spawn,
         );
     if title_refresh_watermark.is_none() && initial_title_refresh_idx == 0 {
@@ -2013,6 +2087,7 @@ pub(crate) async fn spawn_session_actor(
     let ship_guard = tool_context.ship_guard.clone();
     let session = Arc::new_cyclic(|weak: &std::sync::Weak<SessionActor>| SessionActor {
         status_wake: Default::default(),
+        me: weak.clone(),
         session_info: session_info.clone(),
         transient_retry_enabled: !startup_hints.is_subagent
             && crate::util::config::resolve_turn_transient_retry(
@@ -2071,17 +2146,29 @@ pub(crate) async fn spawn_session_actor(
         attach_non_interactive: std::rc::Rc::new(std::cell::Cell::new(
             startup_hints.non_interactive,
         )),
+        commands_on_client,
         startup_hints,
+        permission_mode_order: tokio::sync::Mutex::new(()),
         forked_tool_override,
         compaction: super::compaction_config::CompactionConfig {
             threshold_percent: std::cell::Cell::new(auto_compact_threshold_percent),
+            threshold_source: std::cell::RefCell::new(auto_compact_threshold),
             force_compact: force_compact.clone(),
             context_window_override,
             context_window_selection: context_window_selection.clone(),
             count: std::sync::atomic::AtomicU64::new(0),
-            validation_tokens_before: std::sync::atomic::AtomicU64::new(0),
-            auto_compact_suppressed: std::sync::atomic::AtomicU8::new(0),
+            density: Default::default(),
+            flux_cap: Default::default(),
+            cut_notice: Default::default(),
+            idle: Default::default(),
+            auto_compact_suppressed: std::sync::atomic::AtomicU8::new(if hook_agent {
+                super::compaction_config::SUPPRESS_ALWAYS
+            } else {
+                super::compaction_config::SUPPRESS_NONE
+            }),
             overflow_compactions_since_response: std::cell::Cell::new(0),
+            ineffective: Default::default(),
+            size_refused: Default::default(),
             previous_model: std::cell::Cell::new(None),
             compaction_mode,
             verbatim_input: compaction_verbatim_input,
@@ -2254,6 +2341,7 @@ pub(crate) async fn spawn_session_actor(
         head_holder_owed: std::cell::Cell::new(head_holder_owed),
         trust_reply_wait_armed: std::cell::Cell::new(withheld_pending),
         start_reserved: std::rc::Rc::new(std::cell::Cell::new(false)),
+        plan_restore_holds: std::cell::Cell::new(0),
         owns_permission_manager,
         repo_status_prefetch: crate::session::repo_status_prefix::RepoStatusPrefetchState::new(
             repo_status_plan,
@@ -2263,6 +2351,7 @@ pub(crate) async fn spawn_session_actor(
         prefix_carries_fallback_date: std::cell::Cell::new(initial_prefix_carries_fallback_date),
         last_search_prompt_index: std::sync::atomic::AtomicI64::new(-1),
         last_api_request_at: std::sync::atomic::AtomicI64::new(0),
+        hook_watch: Default::default(),
         hook_registry: std::cell::RefCell::new(built_hook_registry),
         hook_registry_live: hook_registry_for_handle.clone(),
         turn_report: Default::default(),
@@ -2275,6 +2364,11 @@ pub(crate) async fn spawn_session_actor(
         hook_load_errors: std::cell::RefCell::new(_hook_load_errors),
         plugin_registry: std::cell::RefCell::new(plugin_registry.clone()),
         plugin_registry_live: plugin_registry_for_handle.clone(),
+        mcp_merge: crate::session::acp_session::McpMergeState {
+            plugins_trusted: std::cell::Cell::new(plugins_trusted),
+            hooks_trusted: std::cell::Cell::new(hooks_trusted),
+            ..Default::default()
+        },
         scheduler_handle_live: scheduler_handle_for_handle.clone(),
         plugin_registry_handle,
         events: crate::session::events::EventTracker::new(&session_writer),
@@ -2286,9 +2380,16 @@ pub(crate) async fn spawn_session_actor(
         recap_epoch: std::cell::Cell::new(0),
         turn_summary_task: std::cell::RefCell::new(None),
         turn_summary_generation: std::cell::Cell::new(0),
-        turn_summary_enabled: effective_config.is_turn_summary_enabled(),
+        turn_summary_enabled: effective_config.turn_summary_gate(),
         title_refresh_enabled,
         last_sent_tool_specs: std::cell::RefCell::new(None),
+        code_mode: super::code_mode::CodeMode::new(
+            weak.clone(),
+            code_mode_enabled,
+            code_mode_retained,
+            &code_mode_bridge,
+        ),
+        last_switch_auto: std::cell::Cell::new(false),
         title_refresh_task: std::cell::RefCell::new(None),
         title_refresh_generation: std::cell::Cell::new(0),
         next_title_refresh_idx: std::cell::Cell::new(initial_title_refresh_idx),
@@ -2309,6 +2410,7 @@ pub(crate) async fn spawn_session_actor(
     if owns_permission_manager {
         session.wire_permission_prompt_notification();
     }
+    super::hook_dispatch::register_model_hook_session(&session);
     super::sampler_turn::bind_refusal_prompt(
         &session.session_info.id.to_string(),
         &session.refusal_prompt,
@@ -2366,6 +2468,13 @@ pub(crate) async fn spawn_session_actor(
     if let Some(client) = managed_gateway_tool_client.clone() {
         session.tool_bridge_handle().update_resource(client).await;
     }
+    if session.code_mode.available() {
+        // Shell tools that do not stamp an owner by default read this, so Stop and Send Now can settle their commands.
+        session
+            .tool_bridge_handle()
+            .update_resource(fuigo_tools::types::resources::CodeModeOn)
+            .await;
+    }
     {
         let plan_path = session.plan_mode.lock().plan_file_path().to_path_buf();
         session
@@ -2414,6 +2523,9 @@ pub(crate) async fn spawn_session_actor(
             if let Some(config) =
                 crate::peer_inbox::driver::default_admission(session.startup_hints.is_subagent)
             {
+                if crate::peer_inbox::driver::direct_pager() {
+                    session.peer_admission.gate().set_interactive();
+                }
                 session.peer_admission.configure(config);
             }
         }
@@ -2570,6 +2682,7 @@ pub(crate) async fn spawn_session_actor(
                             session_id.clone(),
                             tool_call_id.clone(),
                             crate::session::pending_interaction::PendingKind::Question,
+                            questions_for_response.first().map(|q| q.question.clone()),
                         );
                     tokio::select! {
                         biased;
@@ -2693,6 +2806,8 @@ pub(crate) async fn spawn_session_actor(
             permission_handle: permissions_for_handle,
             attribution_callback: attribution_callback_for_handle,
             agent_name: agent_name_for_handle,
+            agent_tools,
+            restricted_profile,
             managed_mcp_proxy_base_url,
             session_default_agent_profile,
             allowed_subagent_types: allowed_subagent_types_for_handle,
@@ -2764,7 +2879,7 @@ pub(crate) async fn spawn_session_on_thread(
     initial_total_tokens: u64,
     startup_hints: StartupHints,
     client_type: ClientType,
-    auto_compact_threshold_percent: u8,
+    auto_compact_threshold: crate::session::AutoCompactThreshold,
     system_prompt_label: String,
     compaction_mode: fuigo_chat_state::CompactionMode,
     compaction_verbatim_input: bool,
@@ -2840,7 +2955,11 @@ pub(crate) async fn spawn_session_on_thread(
     inherited_permission_handle: Option<fuigo_workspace::permission::PermissionHandle>,
     api_key_provider: Option<fuigo_tools::types::SharedApiKeyProvider>,
     image_description_model: String,
-    hook_registry_override: Option<std::sync::Arc<fuigo_hooks::discovery::HookRegistry>>,
+    // The override registry and the notes its build produced (disk and plugin hooks), so `/hooks` shows them
+    hook_registry_override: Option<(
+        std::sync::Arc<fuigo_hooks::discovery::HookRegistry>,
+        Vec<fuigo_hooks::error::HookError>,
+    )>,
     workspace_ops: fuigo_workspace::WorkspaceOps,
     cli_permission_rules: Vec<fuigo_workspace::permission::types::PermissionRule>,
     launch_policy: Option<Arc<fuigo_workspace::permission::launch_policy::LaunchPolicy>>,
@@ -2982,7 +3101,7 @@ pub(crate) async fn spawn_session_on_thread(
                         initial_total_tokens,
                         startup_hints,
                         client_type,
-                        auto_compact_threshold_percent,
+                        auto_compact_threshold,
                         system_prompt_label,
                         compaction_mode,
                         compaction_verbatim_input,
@@ -3180,6 +3299,9 @@ impl crate::session::mcp_restart::RestartActions for SessionRestartActions {
     fn unregister_server_tools(&self, server: &str) {
         self.session.unregister_server_tools(server);
     }
+    async fn park_deferred(&self, server: &str, cooling: bool) -> bool {
+        self.session.park_deferred(server, cooling).await
+    }
     fn push_status(&self, payload: &crate::session::mcp_dispatcher::McpServerStatusPayload) {
         crate::session::mcp_restart::forward_status(&self.session.notifications.gateway, payload);
     }
@@ -3202,6 +3324,17 @@ enum TerminalBackendKind {
     AcpClient,
     LocalPersistent,
     LocalNonPersistent,
+}
+/// Whether this session's commands run on the ACP client (R-30(a)): its own client terminal, or a parent's it reuses.
+fn commands_run_on_client(
+    kind: TerminalBackendKind,
+    parent: Option<&std::sync::Arc<dyn fuigo_tools::computer::types::TerminalBackend>>,
+) -> bool {
+    match kind {
+        TerminalBackendKind::AcpClient => true,
+        TerminalBackendKind::ReuseParent => parent.is_some_and(|p| p.runs_on_client()),
+        TerminalBackendKind::LocalPersistent | TerminalBackendKind::LocalNonPersistent => false,
+    }
 }
 fn select_terminal_backend_kind(
     is_subagent: bool,
@@ -3283,7 +3416,26 @@ mod resumed_prefix_fallback_tests {
 }
 #[cfg(test)]
 mod terminal_backend_select_tests {
-    use super::{TerminalBackendKind, select_terminal_backend_kind};
+    use super::{TerminalBackendKind, commands_run_on_client, select_terminal_backend_kind};
+    /// R-30(a) parent case: a subagent reusing a parent's client terminal runs its commands on the client, so it takes
+    /// no local snapshot; one reusing a local terminal does.
+    #[tokio::test]
+    async fn a_subagent_under_a_client_terminal_parent_runs_commands_on_the_client() {
+        use fuigo_tools::computer::types::TerminalBackend;
+        let kind = select_terminal_backend_kind(true, true, false, false, false);
+        assert_eq!(kind, TerminalBackendKind::ReuseParent);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client: std::sync::Arc<dyn TerminalBackend> =
+            std::sync::Arc::new(crate::terminal::AcpTerminalAdapter::new(
+                fuigo_acp_lib::AcpAgentGatewaySender::new(tx),
+                agent_client_protocol::SessionId::new("parent"),
+            ));
+        let local: std::sync::Arc<dyn TerminalBackend> =
+            std::sync::Arc::new(fuigo_tools::computer::local::LocalTerminalBackend::new());
+        assert!(commands_run_on_client(kind, Some(&client)));
+        assert!(!commands_run_on_client(kind, Some(&local)));
+        assert!(commands_run_on_client(TerminalBackendKind::AcpClient, None));
+    }
     #[test]
     fn subagent_with_parent_reuses_parent() {
         assert_eq!(

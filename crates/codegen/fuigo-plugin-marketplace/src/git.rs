@@ -407,9 +407,9 @@ fn run_git_timed(cmd: &mut Command, what: &str, timeout: Duration) -> Result<(),
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::piped());
     #[allow(clippy::disallowed_methods)] // The child is enrolled before any waiter thread starts
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to run git {what}: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        fuigo_agent::plugins::git_install::git_spawn_error(&format!("git {what}"), &e)
+    })?;
     let group = match fuigo_tty_utils::global_process_scope().enroll_std(&child) {
         Ok(group) => group,
         Err(error) => {
@@ -816,6 +816,18 @@ mod tests {
             );
             assert!(!marker.exists(), "{invocation:?} ran the ext helper");
         }
+    }
+
+    /// A missing git binary says "install git" for marketplace sync and probe, not a raw OS error (R-77 item 2).
+    #[test]
+    #[allow(clippy::disallowed_methods)] // a spawn that must fail: the binary does not exist
+    fn a_missing_git_binary_says_install_git() {
+        let mut cmd = Command::new("/nonexistent/no-git");
+        let err = run_git_timed(&mut cmd, "ls-remote", Duration::from_secs(5)).unwrap_err();
+        assert_eq!(
+            err,
+            "git is not installed. Install git, then restart Fuigo."
+        );
     }
 
     #[test]

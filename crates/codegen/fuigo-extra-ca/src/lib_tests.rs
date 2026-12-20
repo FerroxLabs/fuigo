@@ -174,18 +174,28 @@ fn select_bundle_precedence() {
     use std::ffi::OsString;
     let os = OsString::from;
     let p = std::path::PathBuf::from;
-    // Bundle wins; empty disables both; empty is treated as unset.
+    // Bundle wins; an empty bundle disables all three; any other empty value is treated as unset.
     assert_eq!(
-        select_bundle(Some(os("/b")), Some(os("/s"))),
+        select_bundle(Some(os("/b")), Some(os("/s")), Some(os("/n"))),
         Some((ENV_FUIGO_EXTRA_CA_BUNDLE, p("/b")))
     );
-    assert_eq!(select_bundle(Some(os("")), Some(os("/s"))), None);
     assert_eq!(
-        select_bundle(None, Some(os("/s"))),
+        select_bundle(Some(os("")), Some(os("/s")), Some(os("/n"))),
+        None
+    );
+    assert_eq!(
+        select_bundle(None, Some(os("/s")), Some(os("/n"))),
         Some((ENV_SSL_CERT_FILE, p("/s")))
     );
-    assert_eq!(select_bundle(None, Some(os(""))), None);
-    assert_eq!(select_bundle(None, None), None);
+    assert_eq!(select_bundle(None, Some(os("")), Some(os(""))), None);
+    for ssl in [None, Some(os(""))] {
+        assert_eq!(
+            select_bundle(None, ssl, Some(os("/n"))),
+            Some((ENV_NODE_EXTRA_CA_CERTS, p("/n")))
+        );
+    }
+    assert_eq!(select_bundle(Some(os("")), None, Some(os("/n"))), None);
+    assert_eq!(select_bundle(None, None, None), None);
 }
 
 #[test]

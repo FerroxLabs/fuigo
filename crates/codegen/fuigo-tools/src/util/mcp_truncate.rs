@@ -147,6 +147,9 @@ pub struct McpTruncateContext {
     pub(crate) session_writer: Option<fuigo_session_writer::SessionWriter>,
     pub(crate) shell_tool: String,
     pub(crate) call_id: String,
+    /// The attached client draws MCP image thumbnails ([`crate::types::resources::InlineImagePreviews`]); only then
+    /// is a preview saved.
+    pub(crate) inline_previews: bool,
 }
 
 impl McpTruncateContext {
@@ -171,12 +174,16 @@ impl McpTruncateContext {
                     .and_then(|r| r.tool_for_kind(ToolKind::Execute))
                     .map(str::to_string)
                     .unwrap_or_else(|| "bash".to_string());
+                let inline_previews = guard
+                    .get::<crate::types::resources::InlineImagePreviews>()
+                    .is_some_and(|f| f.0.load(std::sync::atomic::Ordering::Relaxed));
                 Self {
                     max_output_bytes,
                     session_folder,
                     session_writer,
                     shell_tool,
                     call_id,
+                    inline_previews,
                 }
             }
             Err(_) => Self {
@@ -184,6 +191,7 @@ impl McpTruncateContext {
                 session_folder: None,
                 session_writer: None,
                 shell_tool: "bash".to_string(),
+                inline_previews: false,
                 call_id,
             },
         }
@@ -285,6 +293,7 @@ pub async fn truncate_tool_output(
                 MCPOutputDetails::OkayOutput(t) | MCPOutputDetails::Error(t) => std::mem::take(t),
             };
             let ExtractionResult { mut text, images } = extract_base64_images(raw);
+            save_preview_image(images.first(), trunc_ctx).await;
             mcp.extracted_images = images;
             truncate_mcp_text(&mut text, trunc_ctx).await;
             match mcp.output_mut() {
@@ -301,14 +310,488 @@ pub async fn truncate_tool_output(
     output
 }
 
+/// Give a direct MCP call (the model called `server__tool` itself, so it never passes through
+/// [`truncate_tool_output`]) the same saved preview. Its text still carries the data URIs; it is scanned,
+/// not changed. A no-op when the output is not MCP or carries no image.
+pub async fn attach_preview_image(output: &ToolOutput, ctx: &ToolCallContext) {
+    let ToolOutput::MCP(mcp) = output else {
+        return;
+    };
+    // A client that does not draw thumbnails never pays for scanning the text.
+    let trunc_ctx = McpTruncateContext::from_tool_ctx(ctx, "mcp").await;
+    if !trunc_ctx.inline_previews {
+        return;
+    }
+    let (MCPOutputDetails::OkayOutput(text) | MCPOutputDetails::Error(text)) = mcp.output();
+    if !text.contains("data:image/") {
+        return;
+    }
+    attach_preview_with(mcp, &trunc_ctx).await;
+}
+
+async fn attach_preview_with(mcp: &crate::types::output::MCPOutput, ctx: &McpTruncateContext) {
+    let (MCPOutputDetails::OkayOutput(text) | MCPOutputDetails::Error(text)) = mcp.output();
+    let Some(found) = crate::util::base64_images::try_extract_base64_images(text) else {
+        return;
+    };
+    save_preview_image(found.images.first(), ctx).await;
+}
+
+/// File name of an MCP call's saved preview under `<session>/images/`. The pager derives the same name from the
+/// ACP tool call id, so no path ever rides on the tool output, the ACP update or the session's saved updates.
+pub fn mcp_preview_file_name(call_id: &str) -> String {
+    format!("{}.mcp.png", sanitized_stem(call_id))
+}
+
+/// Largest MCP preview, per side, before anything is decoded.
+const PREVIEW_MAX_SIDE: u32 = 8192;
+/// Decoder allocation cap for one MCP preview.
+const PREVIEW_MAX_ALLOC: u64 = 128 * 1024 * 1024;
+
+/// Decode an MCP image (PNG, JPEG, GIF or WebP only) under explicit limits and re-encode it as PNG, so the draw
+/// path only ever sends PNG bytes and never decodes a tool-supplied file. A PNG that decodes within the limits is
+/// kept as it is (no re-encode). `None` for any other format, a side over [`PREVIEW_MAX_SIDE`] (refused from the
+/// header, before the pixels), more than [`PREVIEW_MAX_ALLOC`], or bad data.
+fn preview_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    use image::ImageFormat;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let format = reader.format()?;
+    if !matches!(
+        format,
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
+    ) {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(PREVIEW_MAX_SIDE);
+    limits.max_image_height = Some(PREVIEW_MAX_SIDE);
+    limits.max_alloc = Some(PREVIEW_MAX_ALLOC);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    if format == ImageFormat::Png {
+        return Some(bytes.to_vec());
+    }
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png)
+        .ok()?;
+    Some(png)
+}
+
+/// Largest saved preview PNG; the pager refuses inline media from 64 MiB.
+const PREVIEW_MAX_PNG_BYTES: usize = 32 * 1024 * 1024;
+
+/// Preview decodes in flight at once, process-wide (each may hold up to [`PREVIEW_MAX_ALLOC`]).
+static PREVIEW_DECODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// How long a tool result waits for its preview (a decode slot, then the decode) before it goes out without one.
+const PREVIEW_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run `work` on a blocking thread holding one of `slots`, giving up after `deadline` (the wait for a slot included).
+/// A decode that outlives the deadline keeps its slot until it returns, so the cap holds while it still runs.
+async fn bounded_blocking<T: Send + 'static>(
+    slots: &'static tokio::sync::Semaphore,
+    deadline: std::time::Duration,
+    work: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    tokio::time::timeout(deadline, async move {
+        let slot = slots.acquire().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            work()
+        })
+        .await
+        .ok()?
+    })
+    .await
+    .ok()?
+}
+
+/// The one `images/` writer of a session folder, so every preview save of that session (concurrent ones and
+/// subagents writing the same folder included) shares one byte count against the 1 GB budget.
+/// shortcut: an entry stays for the life of the process (a few bytes per session folder that saved a preview); evict
+/// on session close if a process ever serves very many sessions.
+fn preview_writer(
+    folder: &std::path::Path,
+) -> crate::implementations::fuigo_build::storage::SessionFileWriter {
+    use crate::implementations::fuigo_build::storage::SessionFileWriter;
+    static WRITERS: std::sync::LazyLock<
+        parking_lot::Mutex<std::collections::HashMap<PathBuf, SessionFileWriter>>,
+    > = std::sync::LazyLock::new(Default::default);
+    WRITERS
+        .lock()
+        .entry(folder.to_path_buf())
+        .or_insert_with(|| SessionFileWriter::new("images", "png"))
+        .clone()
+}
+
+/// Save an MCP result's first image as `<session>/images/<call id>.mcp.png` (through the session writer, owner-only,
+/// within the session's shared `images/` byte budget), so a terminal that draws thumbnails shows it the way it shows a
+/// generated image. Nothing is saved unless the attached client draws thumbnails, without a session writer, when
+/// [`preview_png`] refuses the bytes or is not done within [`PREVIEW_DEADLINE`] (the tool result then goes out as
+/// text), or over [`PREVIEW_MAX_PNG_BYTES`]; the bytes are never logged. A use_tool call saves twice under its one
+/// call id (the inner MCP call, then its own pass): the same image, replaced, and counted twice against the budget
+/// (conservative). Returns the saved path.
+async fn save_preview_image(
+    image: Option<&crate::util::base64_images::ExtractedImage>,
+    ctx: &McpTruncateContext,
+) -> Option<PathBuf> {
+    use crate::implementations::fuigo_build::storage::SessionFiles;
+    use base64::Engine as _;
+    if !ctx.inline_previews {
+        return None;
+    }
+    let image = image?;
+    let folder = ctx.session_folder.clone()?;
+    let files = SessionFiles::new(folder.clone(), Some(ctx.session_writer.clone()?));
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&image.data)
+        .ok()?;
+    let png = bounded_blocking(&PREVIEW_DECODES, PREVIEW_DEADLINE, move || {
+        preview_png(&bytes)
+    })
+    .await?;
+    if png.len() > PREVIEW_MAX_PNG_BYTES {
+        return None;
+    }
+    match preview_writer(&folder)
+        .save_named(&files, &mcp_preview_file_name(&ctx.call_id), &png)
+        .await
+    {
+        Ok(path) => Some(path),
+        Err(e) => {
+            tracing::debug!(error = %e, "MCP image preview not saved");
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::util::base64_images::IMAGE_CONTENT_PLACEHOLDER;
 
+    /// A real PNG big enough (noise defeats compression) to pass the extractor's tiny-icon floor.
+    fn noise_png() -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(64, 64, |x, y| {
+            let v = (x * 131 + y * 251 + x * y * 17) as u8;
+            image::Rgba([v, v.wrapping_mul(3), v ^ 0x5a, 255])
+        });
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    fn screenshot_output(png: &[u8]) -> ToolOutput {
+        image_output(png, "png")
+    }
+
+    fn image_output(bytes: &[u8], subtype: &str) -> ToolOutput {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        ToolOutput::MCP(crate::types::output::MCPOutput::okay_output(
+            "browser_take_screenshot".into(),
+            "playwright".into(),
+            format!("Took a screenshot\ndata:image/{subtype};base64,{b64}"),
+        ))
+    }
+
+    /// A noise image of `w`x`h` encoded as `format` (noise keeps it over the extractor's tiny-icon floor).
+    fn noise_image(w: u32, h: u32, format: image::ImageFormat) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(w, h, |x, y| {
+            let v = (x * 131 + y * 251 + x * y * 17) as u8;
+            image::Rgb([v, v.wrapping_mul(3), v ^ 0x5a])
+        });
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), format)
+            .unwrap();
+        out
+    }
+
+    /// The saved preview is a PNG with the same pixels as `original`.
+    fn assert_same_pixels(path: &std::path::Path, original: &[u8]) {
+        let saved = std::fs::read(path).unwrap();
+        assert_eq!(
+            image::guess_format(&saved).unwrap(),
+            image::ImageFormat::Png,
+            "only PNG is saved"
+        );
+        assert_eq!(
+            image::load_from_memory(&saved).unwrap().to_rgba8(),
+            image::load_from_memory(original).unwrap().to_rgba8()
+        );
+    }
+
+    /// Where the preview of the call `cfg` describes is saved.
+    fn preview_path(cfg: &McpTruncateContext) -> PathBuf {
+        cfg.session_folder
+            .as_ref()
+            .unwrap()
+            .join("images")
+            .join(mcp_preview_file_name(&cfg.call_id))
+    }
+
+    /// The serialized output carries no path and no preview field (only the pager derives the name).
+    fn assert_no_path_in(out: &ToolOutput, dir: &std::path::Path) {
+        let json = serde_json::to_string(out).unwrap();
+        assert!(!json.contains("preview"), "{json:.200}");
+        assert!(!json.contains(&dir.display().to_string()), "{json:.200}");
+    }
+
+    /// R-449 note 2: a JPEG is decoded under limits off the draw thread and saved as a PNG, so the terminal
+    /// never decodes it.
+    #[tokio::test]
+    async fn a_normal_jpeg_becomes_a_png_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with_folder(dir.path().to_path_buf(), 20_000);
+        let jpeg = noise_image(64, 64, image::ImageFormat::Jpeg);
+        truncate_tool_output(image_output(&jpeg, "jpeg"), &cfg).await;
+        let path = preview_path(&cfg);
+        assert!(path.to_string_lossy().ends_with(".mcp.png"), "{path:?}");
+        let bytes = std::fs::read(&path).expect("preview saved");
+        assert_eq!(
+            image::guess_format(&bytes).unwrap(),
+            image::ImageFormat::Png
+        );
+        let saved = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((saved.width(), saved.height()), (64, 64));
+    }
+
+    /// R-449 note 2: a valid JPEG one pixel wider than the cap is refused from its header (the limits), not
+    /// decoded; it would decode fine without them. Nothing is written and the row stays text.
+    #[tokio::test]
+    async fn an_oversized_jpeg_is_refused_without_decoding_its_pixels() {
+        let jpeg = noise_image(PREVIEW_MAX_SIDE + 1, 2, image::ImageFormat::Jpeg);
+        assert!(
+            image::load_from_memory(&jpeg).is_ok(),
+            "a real image: only the limits refuse it"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with_folder(dir.path().to_path_buf(), 20_000);
+        let ToolOutput::MCP(out) = truncate_tool_output(image_output(&jpeg, "jpeg"), &cfg).await
+        else {
+            panic!("expected MCP");
+        };
+        assert_eq!(out.extracted_images.len(), 1, "the model still gets it");
+        assert!(!dir.path().join("images").exists(), "nothing written");
+    }
+
+    /// R-449 note 2: BMP and TIFF are not MCP preview formats (they never display at rest).
+    #[test]
+    fn bmp_and_tiff_are_not_previewed() {
+        for format in [image::ImageFormat::Bmp, image::ImageFormat::Tiff] {
+            assert!(
+                preview_png(&noise_image(64, 64, format)).is_none(),
+                "{format:?}"
+            );
+        }
+        assert!(preview_png(&noise_image(64, 64, image::ImageFormat::Png)).is_some());
+    }
+
+    /// R-449 note 3: with no attached client that draws thumbnails (IDE, ACP, iTerm2, Windows, minimal mode) nothing
+    /// is written, on either path.
+    #[tokio::test]
+    async fn no_preview_is_saved_for_a_client_that_does_not_draw_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg_with_folder(dir.path().to_path_buf(), 20_000);
+        cfg.inline_previews = false;
+        let out = truncate_tool_output(screenshot_output(&noise_png()), &cfg).await;
+        assert_no_path_in(&out, dir.path());
+        let ToolOutput::MCP(direct) = screenshot_output(&noise_png()) else {
+            unreachable!()
+        };
+        attach_preview_with(&direct, &cfg).await;
+        assert!(!dir.path().join("images").exists(), "nothing written");
+    }
+
+    /// R-449: an MCP screenshot is saved beside generated images under its call id; the output (and so the ACP
+    /// update and the saved session) carries no path. Another call gets its own file.
+    #[tokio::test]
+    async fn mcp_image_is_saved_as_a_preview_beside_generated_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg_with_folder(dir.path().to_path_buf(), 20_000);
+        let png = noise_png();
+        let out = truncate_tool_output(screenshot_output(&png), &cfg).await;
+        let first = preview_path(&cfg);
+        assert_same_pixels(&first, &png);
+        assert_no_path_in(&out, dir.path());
+        let ToolOutput::MCP(mcp) = &out else {
+            panic!("expected MCP");
+        };
+        assert_eq!(
+            mcp.extracted_images.len(),
+            1,
+            "the model still gets the image"
+        );
+        cfg.call_id = "call-two".into();
+        truncate_tool_output(screenshot_output(&png), &cfg).await;
+        assert_ne!(preview_path(&cfg), first);
+        assert_same_pixels(&preview_path(&cfg), &png);
+        assert_same_pixels(&first, &png);
+    }
+
+    /// R-449: a direct MCP call keeps its data URIs in the text (the session extracts them later); its
+    /// first image is still saved as the preview.
+    #[tokio::test]
+    async fn a_direct_mcp_call_gets_a_preview_without_changing_its_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with_folder(dir.path().to_path_buf(), 20_000);
+        let png = noise_png();
+        let ToolOutput::MCP(mcp) = screenshot_output(&png) else {
+            unreachable!()
+        };
+        attach_preview_with(&mcp, &cfg).await;
+        assert_same_pixels(&preview_path(&cfg), &png);
+    }
+
+    /// R-449 review (F1): a decode not done by the deadline is given up, so the tool result goes out without its
+    /// preview instead of waiting for it.
+    #[tokio::test]
+    async fn a_slow_preview_is_given_up_at_the_deadline() {
+        let slots: &'static tokio::sync::Semaphore =
+            Box::leak(Box::new(tokio::sync::Semaphore::new(2)));
+        let started = std::time::Instant::now();
+        let got = bounded_blocking(slots, std::time::Duration::from_millis(50), || {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            Some(())
+        })
+        .await;
+        assert_eq!(got, None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "waited {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// R-449 review (F1): at most two decodes run at once, and one that outlived its deadline still holds its slot
+    /// until it returns; a third waits for a slot within its own deadline, then gives up without running.
+    #[tokio::test]
+    async fn preview_decodes_are_capped_even_after_a_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let slots: &'static tokio::sync::Semaphore =
+            Box::leak(Box::new(tokio::sync::Semaphore::new(2)));
+        let short = std::time::Duration::from_millis(20);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Arc::new(std::sync::Mutex::new(held));
+        for _ in 0..2 {
+            let held = held.clone();
+            let got = bounded_blocking(slots, short, move || {
+                let _ = held.lock().unwrap().recv();
+                Some(())
+            })
+            .await;
+            assert_eq!(got, None, "given up at the deadline");
+        }
+        let ran = std::sync::Arc::new(AtomicBool::new(false));
+        let third = ran.clone();
+        let got = bounded_blocking(slots, std::time::Duration::from_millis(100), move || {
+            third.store(true, Ordering::SeqCst);
+            Some(())
+        })
+        .await;
+        assert_eq!(got, None);
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "a third decode ran while two were still running"
+        );
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        let got = bounded_blocking(slots, std::time::Duration::from_secs(5), || Some(())).await;
+        assert_eq!(got, Some(()), "the slots come back when the decodes return");
+    }
+
+    /// R-449 review (F1): a PNG that decodes within the limits is saved as it came (no re-encode).
+    #[tokio::test]
+    async fn a_png_preview_is_saved_without_a_re_encode() {
+        use image::ImageEncoder as _;
+        let img = image::RgbaImage::from_fn(64, 64, |x, y| {
+            let v = (x * 131 + y * 251 + x * y * 17) as u8;
+            image::Rgba([v, v.wrapping_mul(3), v ^ 0x5a, 255])
+        });
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new_with_quality(
+            &mut png,
+            image::codecs::png::CompressionType::Best,
+            image::codecs::png::FilterType::Paeth,
+        )
+        .write_image(&img, 64, 64, image::ExtendedColorType::Rgba8)
+        .unwrap();
+        assert_ne!(png, noise_png(), "differs from the default encoding");
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with_folder(dir.path().to_path_buf(), 20_000);
+        truncate_tool_output(screenshot_output(&png), &cfg).await;
+        assert_eq!(std::fs::read(preview_path(&cfg)).unwrap(), png);
+    }
+
+    /// R-449 review (F1): every preview save of one session folder goes through one writer, so concurrent saves
+    /// share one byte count against the `images/` budget.
+    #[tokio::test]
+    async fn preview_saves_of_a_session_share_one_budget() {
+        use crate::implementations::fuigo_build::storage::SessionFiles;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with_folder(dir.path().to_path_buf(), 20_000);
+        let files = SessionFiles::new(dir.path().to_path_buf(), cfg.session_writer.clone());
+        let (a, b) = (preview_writer(dir.path()), preview_writer(dir.path()));
+        a.save_named(&files, "x.mcp.png", b"1234").await.unwrap();
+        assert_eq!(b.bytes_counted(), 4, "one count per session folder");
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(preview_writer(other.path()).bytes_counted(), 0);
+    }
+
+    /// A second save under one call id (use_tool: the inner MCP call, then its own pass) replaces the file.
+    #[tokio::test]
+    async fn a_second_save_for_one_call_replaces_its_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with_folder(dir.path().to_path_buf(), 20_000);
+        cfg.session_writer
+            .as_ref()
+            .unwrap()
+            .replace_atomic_sync(
+                std::path::Path::new("images").join(mcp_preview_file_name(&cfg.call_id)),
+                b"earlier",
+            )
+            .unwrap();
+        let png = noise_png();
+        truncate_tool_output(screenshot_output(&png), &cfg).await;
+        assert_same_pixels(&preview_path(&cfg), &png);
+    }
+
+    /// Without a session writer nothing is written, and bytes that are not an image are never saved.
+    #[tokio::test]
+    async fn mcp_image_preview_needs_a_writer_and_a_real_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg_with_folder(dir.path().to_path_buf(), 20_000);
+        cfg.session_writer = None;
+        truncate_tool_output(screenshot_output(&noise_png()), &cfg).await;
+        assert!(!dir.path().join("images").exists());
+
+        let cfg = cfg_with_folder(dir.path().to_path_buf(), 20_000);
+        let junk = format!("data:image/png;base64,{}", "A".repeat(4096));
+        let ToolOutput::MCP(out) = truncate_tool_output(
+            ToolOutput::MCP(crate::types::output::MCPOutput::okay_output(
+                "t".into(),
+                "s".into(),
+                junk,
+            )),
+            &cfg,
+        )
+        .await
+        else {
+            panic!("expected MCP");
+        };
+        assert_eq!(out.extracted_images.len(), 1);
+        assert!(
+            !dir.path().join("images").exists(),
+            "not an image: never written"
+        );
+    }
+
     fn cfg_with_folder(folder: PathBuf, max: usize) -> McpTruncateContext {
         McpTruncateContext {
             max_output_bytes: max,
+            inline_previews: true,
             session_writer: Some(
                 fuigo_session_writer::SessionWriter::try_claim(
                     uuid::Uuid::now_v7().to_string(),
@@ -483,6 +966,7 @@ mod tests {
                 .unwrap(),
             ),
             shell_tool: "bash".to_string(),
+            inline_previews: false,
             call_id: "../../evil".to_string(),
         };
 
@@ -508,6 +992,7 @@ mod tests {
             session_folder: None,
             session_writer: None,
             shell_tool: "bash".to_string(),
+            inline_previews: false,
             call_id: "call-test".to_string(),
         };
 
@@ -615,6 +1100,7 @@ mod tests {
             session_folder: None,
             session_writer: None,
             shell_tool: "bash".to_string(),
+            inline_previews: false,
             call_id: "call-img".to_string(),
         };
         let payload = "B".repeat(50_000);

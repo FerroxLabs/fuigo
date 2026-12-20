@@ -119,6 +119,18 @@ pub(crate) const H_GROK_CONV_ID: &str = "x-grok-conv-id";
 /// OpenRouter sticky-routing header (openrouter.ai prompt-caching guide).
 pub(crate) const H_OPENROUTER_SESSION_ID: &str = "x-session-id";
 
+pub(crate) const OPENROUTER_ATTRIBUTION_HEADERS: [(&str, &str); 2] = [
+    ("http-referer", "https://github.com/FerroxLabs/fuigo"),
+    ("x-openrouter-title", "Fuigo"),
+];
+
+static OPENROUTER_ATTRIBUTION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Install the CLI's attribution choice and return the installed value. The first call wins.
+pub fn install_openrouter_attribution(enabled: bool) -> bool {
+    *OPENROUTER_ATTRIBUTION.get_or_init(|| enabled)
+}
+
 /// The provider cache header `base_url`'s host documents, if any. Decided like
 /// `fuigo_extra_ca::fluxrouter::is_fluxrouter_url`: an exact host after `Url::parse` (userinfo separated,
 /// host lowercased), DNS root dot removed, so lookalikes such as `api.x.ai.evil.example` get nothing.
@@ -180,6 +192,25 @@ const CLIENT_IDENTITY_HEADERS: [&str; 4] = [
     H_USER_ID,
     H_CLIENT_IDENTIFIER,
 ];
+
+const H_SPEND_TAGS: &str = fuigo_sampling_types::RequestPurpose::SPEND_TAGS_HEADER;
+
+/// Appends what this call is for to the spend tags, keeping any value the user configured.
+/// Only for a Flux-routed request: no other provider is told.
+fn append_spend_tags(
+    headers: &mut HeaderMap,
+    purpose: fuigo_sampling_types::RequestPurpose,
+    is_subagent: bool,
+) {
+    let tags = purpose.spend_tags(is_subagent);
+    let value = match headers.get(H_SPEND_TAGS) {
+        Some(own) if !own.is_empty() => [own.as_bytes(), b",", tags.as_bytes()].concat(),
+        _ => tags.into_bytes(),
+    };
+    if let Ok(value) = HeaderValue::from_bytes(&value) {
+        headers.insert(H_SPEND_TAGS, value);
+    }
+}
 
 /// Per-request `x-fuigo-*` headers. Optional fields are skipped when empty/`None`.
 struct FuigoRequestHeaders<'a> {
@@ -666,6 +697,21 @@ struct StreamOptions {
     include_usage: bool,
 }
 
+/// `[models] prompt_cache_key`: the user says the other Chat Completions endpoints take the field too. FluxRouter always
+/// gets it; strict providers refuse it. Process-wide, like the user config it comes from.
+static CHAT_PROMPT_CACHE_KEY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `[models] prompt_cache_key` is in force.
+pub fn chat_prompt_cache_key() -> bool {
+    CHAT_PROMPT_CACHE_KEY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Apply `[models] prompt_cache_key`, from the next request on.
+pub fn set_chat_prompt_cache_key(on: bool) {
+    CHAT_PROMPT_CACHE_KEY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// FluxRouter's request-body opt-out of its response cache, sent as `"cache": {"no-cache": true, "no-store": true}`.
 /// FluxRouter answers byte-identical requests from an exact-match cache, which replayed one empty model reply to every retry of an agent turn.
 /// Agent turns are never safely replayable, and a header (`Cache-Control`) does not bypass that cache; this body field does.
@@ -780,10 +826,14 @@ pub struct SamplingClient {
     /// Awaited before a request is dispatched (not yet used; see the park dispatch gate).
     #[allow(dead_code)] // awaited by the dispatch point once WP-C lands
     dispatch_gate: Option<crate::config::SharedDispatchGate>,
+    /// The purpose of a request sent outside a receipt scope (see [`Self::with_unscoped_purpose`]).
+    unscoped_purpose: fuigo_sampling_types::RequestPurpose,
     /// Longest a streaming request waits for response headers; the stream idle timer only starts after them.
     header_timeout: std::time::Duration,
     /// Endpoint URL builder, resolved once from `base_url` and `query_params`.
     endpoint: EndpointTemplate,
+    /// Reqwest moves endpoint userinfo into Authorization before dispatch.
+    endpoint_has_userinfo: bool,
     /// Whether every request body carries [`CacheBypass`]: only for FluxRouter's API host, and never on a subscription transport.
     fluxrouter_cache_bypass: bool,
     /// Whether this client's destination may receive `x-fuigo-*` identity headers. P15, P30.
@@ -821,6 +871,7 @@ struct ClientDefaults {
     auth_scheme: AuthScheme,
     stream_tool_calls: bool,
     reasoning_summary: Option<fuigo_sampling_types::ReasoningSummary>,
+    prompt_cache_ttl: Option<fuigo_sampling_types::PromptCacheTtl>,
     extra_response_includes: Vec<String>,
     doom_loop_recovery: Option<fuigo_sampling_types::DoomLoopRecoveryPolicy>,
 }
@@ -985,6 +1036,12 @@ pub(crate) fn upstream_headers(headers: &HeaderMap) -> fuigo_sampling_types::err
             .and_then(|v| v.to_str().ok())
             .filter(|s| fuigo_sampling_types::error::is_upstream_slug(s))
             .map(str::to_owned),
+        limit_retry_after_s: headers
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|wait| *wait > 7200),
         retry_after_s: headers
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
@@ -1266,11 +1323,14 @@ impl SamplingClient {
             auth_scheme: config.auth_scheme,
             stream_tool_calls: config.stream_tool_calls,
             reasoning_summary: config.reasoning_summary,
+            prompt_cache_ttl: config.prompt_cache_ttl,
             extra_response_includes: config.extra_response_includes,
             doom_loop_recovery: config.doom_loop_recovery,
         };
 
         let endpoint = EndpointTemplate::new(&config.base_url, &config.query_params);
+        let endpoint_has_userinfo = reqwest::Url::parse(&config.base_url)
+            .is_ok_and(|url| !url.username().is_empty() || url.password().is_some());
         let fluxrouter_cache_bypass = config.subscription.is_none()
             && fuigo_extra_ca::fluxrouter::is_fluxrouter_url(&config.base_url);
         let cache_header = provider_cache_header(&config.base_url);
@@ -1290,8 +1350,10 @@ impl SamplingClient {
             bearer_resolver: config.bearer_resolver,
             header_injector: config.header_injector,
             dispatch_gate: config.dispatch_gate,
+            unscoped_purpose: Default::default(),
             header_timeout: std::time::Duration::from_secs(config.idle_timeout_secs.unwrap_or(300)),
             endpoint,
+            endpoint_has_userinfo,
             fluxrouter_cache_bypass,
             identity_disclosure: identity,
             provider_cache_header: cache_header,
@@ -1314,6 +1376,33 @@ impl SamplingClient {
         error
     }
 
+    fn apply_openrouter_attribution(&self, request: &mut reqwest::Request, enabled: bool) {
+        let url = request.url();
+        let allowed = enabled
+            && !self.endpoint_has_userinfo
+            && url.scheme() == "https"
+            && url.port_or_known_default() == Some(443)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && matches!(url.host_str(), Some("openrouter.ai" | "openrouter.ai."));
+        let headers = request.headers_mut();
+        if !allowed {
+            for (name, _) in OPENROUTER_ATTRIBUTION_HEADERS {
+                headers.remove(name);
+            }
+        } else if OPENROUTER_ATTRIBUTION_HEADERS
+            .iter()
+            .all(|(name, _)| !headers.contains_key(*name))
+        {
+            for (name, value) in OPENROUTER_ATTRIBUTION_HEADERS {
+                headers.insert(
+                    HeaderName::from_static(name),
+                    HeaderValue::from_static(value),
+                );
+            }
+        }
+    }
+
     async fn dispatch_request(
         &self,
         mut request: reqwest::Request,
@@ -1324,11 +1413,11 @@ impl SamplingClient {
             request.url(),
             self.flux_base_url.as_deref(),
         ));
-        // Low-level callers still receive a receipt, but without guessing purpose
-        // or claiming that receiving response headers settled streaming usage.
+        // Low-level callers still receive a receipt, but with only the purpose they stated
+        // and without claiming that receiving response headers settled streaming usage.
         let fallback = (!crate::request_accounting::is_scoped()).then(|| {
             Attempt::new(
-                &ConversationRequest::new(),
+                &ConversationRequest::new().with_purpose(self.unscoped_purpose),
                 &uuid::Uuid::new_v4().to_string(),
                 1,
             )
@@ -1383,7 +1472,17 @@ impl SamplingClient {
                 .await;
             }
             crate::request_accounting::clamp_deadline(&mut request)?;
+            self.apply_openrouter_attribution(
+                &mut request,
+                OPENROUTER_ATTRIBUTION.get().copied().unwrap_or(false),
+            );
             crate::sent_credentials::record_request(&request, &self.configured_header_values);
+            // After `record_request`, which must see the user's own tag value unchanged and not learn ours.
+            if route.0 {
+                let (purpose, _) = crate::request_accounting::current_policy();
+                let is_subagent = self.dispatch_gate.as_ref().is_some_and(|g| g.is_subagent());
+                append_spend_tags(request.headers_mut(), purpose, is_subagent);
+            }
             // The guard stays armed through every await and fallible step above: a cancel or error anywhere before this
             // point never sent anything and refunds the slot once. From here the attempt counts as sent.
             admitted.disarm();
@@ -1418,12 +1517,22 @@ impl SamplingClient {
         result
     }
 
+    /// States what this client's raw stream calls are for; `conversation_collect` and the actor read it from the request.
+    pub fn with_unscoped_purpose(mut self, purpose: fuigo_sampling_types::RequestPurpose) -> Self {
+        self.unscoped_purpose = purpose;
+        self
+    }
+
     /// Sets the gate awaited right before every request leaves the process (see `dispatch_request`).
     /// For clients built without a session that are later bound to one.
     #[must_use]
     pub fn with_dispatch_gate(mut self, gate: crate::config::SharedDispatchGate) -> Self {
         self.dispatch_gate = Some(gate);
         self
+    }
+
+    pub fn subscription_kind(&self) -> Option<crate::subscription::SubscriptionKind> {
+        self.subscription
     }
 
     pub fn api_backend(&self) -> ApiBackend {
@@ -1571,6 +1680,22 @@ impl SamplingClient {
             .to_owned()
     }
 
+    fn responses_error_code(
+        &self,
+        status: reqwest::StatusCode,
+        body: &[u8],
+        size: Option<(u64, u64)>,
+    ) -> Option<fuigo_sampling_types::ApiErrorCode> {
+        size.filter(|(input, window)| {
+            input > window
+                && status == reqwest::StatusCode::BAD_GATEWAY
+                && fuigo_extra_ca::fluxrouter::is_fluxrouter_url(&self.base_url)
+                && serde_json::from_slice::<serde::de::IgnoredAny>(body).is_err()
+        })
+        .map(|_| fuigo_sampling_types::ApiErrorCode::parse("context_window_exceeded"))
+        .or_else(|| parse_error_code(body))
+    }
+
     /// Log the NAMES of a request's headers at debug level (P70). No value is logged: any header, whatever its name,
     /// may have been mapped to a credential by `extra_headers` / `env_http_headers`, and a name-based denylist
     /// (`authorization`, `api-key`, `token`, `secret`) misses `Cookie`, `x-credential` and the like.
@@ -1611,6 +1736,11 @@ impl SamplingClient {
         if request.top_p.is_none() {
             request.top_p = self.defaults.top_p;
         }
+
+        // The conversation id, as the Responses mapping falls back to.
+        let takes_key =
+            self.fluxrouter_cache_bypass || self.subscription.is_none() && chat_prompt_cache_key();
+        request.prompt_cache_key = request.x_fuigo_conv_id.clone().filter(|_| takes_key);
 
         Ok(request)
     }
@@ -2098,7 +2228,10 @@ impl SamplingClient {
         // A failed refusal-body read must not discard a known Flux refusal status.
         let bytes = match response.bytes().await {
             Ok(bytes) => bytes,
-            Err(_) if !status.is_success() && upstream_headers.flux_routed => Default::default(),
+            Err(_) if !status.is_success() && upstream_headers.flux_routed => {
+                request.input_estimate_and_window = None;
+                Default::default()
+            }
             Err(error) => return Err(SamplingError::Http(error)),
         };
 
@@ -2131,7 +2264,11 @@ impl SamplingClient {
                 model_metadata,
                 retry_after_secs,
                 should_retry,
-                error_code: parse_error_code(bytes.as_ref()),
+                error_code: self.responses_error_code(
+                    status,
+                    bytes.as_ref(),
+                    request.input_estimate_and_window,
+                ),
                 upstream_state: fuigo_sampling_types::error::parse_error_state(bytes.as_ref()),
                 upstream_type: fuigo_sampling_types::error::parse_error_type(bytes.as_ref()),
                 upstream_details: upstream_headers.with_body(status.as_u16(), bytes.as_ref()),
@@ -2285,6 +2422,7 @@ impl SamplingClient {
             let bytes = match response.bytes().await {
                 Ok(bytes) => bytes,
                 Err(_) if !status.is_success() && upstream_headers.flux_routed => {
+                    request.input_estimate_and_window = None;
                     Default::default()
                 }
                 Err(error) => return Err(SamplingError::Http(error)),
@@ -2304,7 +2442,11 @@ impl SamplingClient {
                 model_metadata,
                 retry_after_secs,
                 should_retry,
-                error_code: parse_error_code(bytes.as_ref()),
+                error_code: self.responses_error_code(
+                    status,
+                    bytes.as_ref(),
+                    request.input_estimate_and_window,
+                ),
                 upstream_state: fuigo_sampling_types::error::parse_error_state(bytes.as_ref()),
                 upstream_type: fuigo_sampling_types::error::parse_error_type(bytes.as_ref()),
                 upstream_details: upstream_headers.with_body(status.as_u16(), bytes.as_ref()),
@@ -2767,6 +2909,12 @@ impl SamplingClient {
             request.max_output_tokens = self.defaults.max_completion_tokens;
         }
 
+        // This client's value, and only for its own model: a request naming another model sends no lifetime.
+        request.prompt_cache_ttl = self
+            .defaults
+            .prompt_cache_ttl
+            .filter(|_| request.model.as_deref() == Some(self.defaults.model.as_str()));
+
         if self.subscription.is_some() {
             crate::subscription::retain_reasoning_for_model(
                 &mut request.items,
@@ -2840,6 +2988,7 @@ impl SamplingClient {
         let responses_request: rs::CreateResponse = (&request).into();
 
         let mut wrapper = CreateResponseWrapper::new(responses_request);
+        wrapper.input_estimate_and_window = request.input_estimate_and_window;
         wrapper.x_fuigo_conv_id = x_fuigo_conv_id;
         wrapper.x_fuigo_req_id = x_fuigo_req_id;
         wrapper.x_fuigo_session_id = x_fuigo_session_id;
@@ -2877,6 +3026,7 @@ impl SamplingClient {
         let responses_request: rs::CreateResponse = (&request).into();
 
         let mut wrapper = CreateResponseWrapper::new(responses_request);
+        wrapper.input_estimate_and_window = request.input_estimate_and_window;
         wrapper.x_fuigo_conv_id = x_fuigo_conv_id;
         wrapper.x_fuigo_req_id = x_fuigo_req_id;
         wrapper.x_fuigo_session_id = x_fuigo_session_id;
@@ -3160,6 +3310,265 @@ mod tests {
     use indexmap::IndexMap;
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
+
+    #[derive(Debug)]
+    struct AttributionInjector(&'static [&'static str]);
+
+    impl crate::config::HeaderInjector for AttributionInjector {
+        fn inject(&self, headers: &mut HeaderMap) {
+            for name in self.0 {
+                headers.append(
+                    HeaderName::from_bytes(name.as_bytes()).expect("header name"),
+                    HeaderValue::from_static("late-attribution-test-value"),
+                );
+            }
+        }
+    }
+
+    fn attribution_test_config() -> SamplerConfig {
+        let mut config = minimal_config();
+        config.base_url = "https://openrouter.ai/api/v1".to_owned();
+        config.extra_headers = IndexMap::from([
+            (
+                "http-referer".to_owned(),
+                "literal-attribution-test-value".to_owned(),
+            ),
+            (
+                "HTTP-REFERER".to_owned(),
+                "second-literal-attribution-test-value".to_owned(),
+            ),
+            (
+                "X-OpenRouter-Title".to_owned(),
+                "literal-title-test-value".to_owned(),
+            ),
+            (
+                "x-openrouter-title".to_owned(),
+                "second-literal-title-test-value".to_owned(),
+            ),
+        ]);
+        config.header_injector = Some(std::sync::Arc::new(AttributionInjector(&[
+            "HTTP-Referer",
+            "x-OPENROUTER-title",
+        ])));
+        config
+    }
+
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "serializes sent-credential registry resets"
+    )]
+    #[tokio::test]
+    async fn openrouter_attribution_is_stripped_on_final_origin_change_and_redirect_refused() {
+        let _guard = crate::sent_credentials::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        use fuigo_secrets::sent_credentials::{clear_for_tests, scrub};
+        for streaming in [false, true] {
+            clear_for_tests();
+            let sink = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("second origin");
+            let location = format!("http://{}/sink", sink.local_addr().unwrap());
+            let (send, mut received) = tokio::sync::mpsc::channel(1);
+            let origin = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("first origin");
+            let final_url = format!("http://{}/v1/completions", origin.local_addr().unwrap());
+            let origin_task = tokio::spawn(async move {
+                axum::serve(
+                    origin,
+                    Router::new().route(
+                        "/v1/completions",
+                        post(move |headers: HeaderMap| async move {
+                            let _ = send.try_send(headers);
+                            (
+                                axum::http::StatusCode::TEMPORARY_REDIRECT,
+                                [("location", location)],
+                            )
+                        }),
+                    ),
+                )
+                .await
+            });
+            let client = SamplingClient::new(attribution_test_config()).expect("sampler");
+            let mut request = client
+                .post("https://openrouter.ai/api/v1/completions")
+                .builder
+                .build()
+                .expect("prepared request");
+            *request.url_mut() = reqwest::Url::parse(&final_url).expect("loopback URL");
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.dispatch_request(request, streaming),
+            )
+            .await
+            .expect("dispatch timed out");
+            origin_task.abort();
+            let headers = received.recv().await.expect("request reached first origin");
+            assert!(result.is_err(), "cross-origin 307 was followed");
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), sink.accept())
+                    .await
+                    .is_err(),
+                "second origin received a connection"
+            );
+            assert!(!headers.contains_key("http-referer"));
+            assert!(!headers.contains_key("x-openrouter-title"));
+            for value in [
+                "literal-attribution-test-value",
+                "second-literal-attribution-test-value",
+                "literal-title-test-value",
+                "second-literal-title-test-value",
+                "late-attribution-test-value",
+            ] {
+                assert!(
+                    scrub(value) == value,
+                    "removed attribution entered the registry"
+                );
+            }
+        }
+        clear_for_tests();
+    }
+
+    #[test]
+    fn openrouter_attribution_uses_the_final_https_origin_on_each_prepared_request() {
+        for streaming in [false, true] {
+            for url in [
+                "https://openrouter.ai/api/v1",
+                "https://OPENROUTER.AI/api/v1",
+                "https://openrouter.ai./api/v1",
+                "https://openrouter.ai:443/api/v1?destination=not-openrouter.invalid",
+            ] {
+                // A retry builds a fresh client and request from the same config.
+                for _ in 0..2 {
+                    let client = SamplingClient::new(minimal_config()).expect("sampler");
+                    let mut builder = client.post(url).builder;
+                    if streaming {
+                        builder = builder.header(ACCEPT, "text/event-stream");
+                    }
+                    let mut request = builder.build().expect("prepared request");
+                    client.apply_openrouter_attribution(&mut request, true);
+                    for (name, value) in OPENROUTER_ATTRIBUTION_HEADERS {
+                        let all = request.headers().get_all(name);
+                        assert_eq!(all.iter().count(), 1, "{url}: {name}");
+                        assert_eq!(all.iter().next().unwrap(), value);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn openrouter_attribution_strips_duplicates_on_every_ineligible_url() {
+        let client = SamplingClient::new(attribution_test_config()).expect("sampler");
+        for (url, enabled) in [
+            ("https://openrouter.ai/api/v1", false),
+            ("http://openrouter.ai/api/v1", true),
+            ("https://openrouter.ai:444/api/v1", true),
+            ("https://user:password@openrouter.ai/api/v1", true),
+            ("https://user@openrouter.ai/api/v1", true),
+            ("https://openrouter.ai.evil.example/api/v1", true),
+            ("https://evilopenrouter.ai/api/v1", true),
+            ("https://api.openrouter.ai/api/v1", true),
+            ("https://openrouter.ai../api/v1", true),
+            ("https://127.0.0.1/api/v1", true),
+            ("https://api.fluxrouter.ai/api/v1", true),
+            (
+                "https://proxy.invalid/openrouter.ai?host=openrouter.ai",
+                true,
+            ),
+        ] {
+            let mut request = client.post(url).builder.build().expect("prepared request");
+            *request.url_mut() = reqwest::Url::parse(url).expect("final URL");
+            for (name, _) in OPENROUTER_ATTRIBUTION_HEADERS {
+                assert!(request.headers().get_all(name).iter().count() > 1);
+            }
+            client.apply_openrouter_attribution(&mut request, enabled);
+            for (name, _) in OPENROUTER_ATTRIBUTION_HEADERS {
+                assert!(!request.headers().contains_key(name), "{name} survived");
+            }
+        }
+    }
+
+    #[test]
+    fn openrouter_attribution_vetoes_endpoint_userinfo_even_after_reqwest_extracts_it() {
+        for base_url in [
+            "https://fixture-user@openrouter.ai/api/v1",
+            "https://:fixture-password@openrouter.ai/api/v1",
+        ] {
+            let client = SamplingClient::new(SamplerConfig {
+                base_url: base_url.to_owned(),
+                ..attribution_test_config()
+            })
+            .expect("sampler");
+            let mut request = client
+                .post(client.endpoint("chat/completions"))
+                .builder
+                .build()
+                .expect("prepared request");
+            assert!(request.url().username().is_empty() && request.url().password().is_none());
+            client.apply_openrouter_attribution(&mut request, true);
+            for (name, _) in OPENROUTER_ATTRIBUTION_HEADERS {
+                assert!(!request.headers().contains_key(name), "{name} survived");
+            }
+        }
+    }
+
+    #[test]
+    fn openrouter_attribution_keeps_explicit_values_and_records_sent_credentials() {
+        use fuigo_secrets::sent_credentials::{clear_for_tests, scrub};
+        let _guard = crate::sent_credentials::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let url = "https://openrouter.ai/api/v1";
+        for (name, value, source) in [
+            ("http-referer", "https://example.invalid/client", "literal"),
+            ("x-openrouter-title", "env-attribution-test-value", "env"),
+            (
+                "x-openrouter-title",
+                "late-attribution-test-value",
+                "injector",
+            ),
+        ] {
+            clear_for_tests();
+            let mut config = minimal_config();
+            match source {
+                "literal" => {
+                    config
+                        .extra_headers
+                        .insert(name.to_owned(), value.to_owned());
+                }
+                "env" => {
+                    install_env_header_resolver(super::env_header_resolver_tests::in_memory_first);
+                    config
+                        .env_http_headers
+                        .insert(name.to_owned(), "GTM_ATTRIBUTION_TEST".to_owned());
+                }
+                "injector" => {
+                    config.header_injector = Some(std::sync::Arc::new(AttributionInjector(&[
+                        "x-openrouter-title",
+                    ])));
+                }
+                _ => unreachable!("unknown attribution source"),
+            }
+            let client = SamplingClient::new(config).expect("sampler");
+            let mut request = client.post(url).builder.build().expect("prepared request");
+            client.apply_openrouter_attribution(&mut request, true);
+            for (header, _) in OPENROUTER_ATTRIBUTION_HEADERS {
+                let sent = request.headers().get_all(header);
+                assert_eq!(sent.iter().count(), usize::from(header == name));
+                if header == name {
+                    assert!(
+                        sent.iter().next().unwrap() == value,
+                        "explicit value replaced"
+                    );
+                }
+            }
+            crate::sent_credentials::record_request(&request, &client.configured_header_values);
+            assert!(scrub(value) == "<redacted>", "{source} value survived");
+        }
+        clear_for_tests();
+    }
 
     /// The model-limit headers are read off the PROVIDER's response, so their names are the
     /// provider's spelling. The 1.0.1 mechanical rebrand rewrote them to `x-fuigo-*`, which no
@@ -3628,8 +4037,206 @@ mod tests {
             header_injector: None,
             dispatch_gate: None,
             mtls_cert_dir: None,
+            prompt_cache_ttl: None,
             rate_limit_retry_threshold: None,
             reasoning_summary: None,
+        }
+    }
+
+    async fn fluxfit2_mock_error(
+        backend: ApiBackend,
+        streaming: bool,
+        status: u16,
+        body: &str,
+        size: Option<(u64, u64)>,
+        flux: bool,
+    ) -> SamplingError {
+        let expected_path = match backend {
+            ApiBackend::Responses => "/v1/responses",
+            ApiBackend::ChatCompletions => "/v1/chat/completions",
+            ApiBackend::Messages => "/v1/messages",
+        };
+        let body = body.to_owned();
+        let app = Router::new().route(
+            expected_path,
+            post(move || {
+                let body = body.clone();
+                async move { (axum::http::StatusCode::from_u16(status).unwrap(), body) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let host = if flux {
+            "api.fluxrouter.ai"
+        } else {
+            "api.fluxrouter.ai.other.invalid"
+        };
+        let base_url = format!("http://{host}:{}/v1", addr.port());
+        let mut client = SamplingClient::new(SamplerConfig {
+            base_url: base_url.clone(),
+            // Even a configured Flux route must not widen FLUXFIT's exact host check.
+            flux_base_url: Some(base_url),
+            api_backend: backend.clone(),
+            ..minimal_config()
+        })
+        .unwrap();
+        // test client for a loopback mock: no TLS, and the host name is pinned to the mock address
+        #[allow(clippy::disallowed_methods)]
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .resolve(host, addr)
+            .timeout(std::time::Duration::from_secs(3))
+            .default_headers(client.default_headers.clone())
+            .build()
+            .unwrap();
+        client.http = http;
+        let request = ConversationRequest {
+            input_estimate_and_window: size,
+            items: vec![fuigo_sampling_types::ConversationItem::user("hello")],
+            ..Default::default()
+        };
+        let error = match (backend, streaming) {
+            (ApiBackend::Responses, true) => {
+                client.conversation_stream_responses(request).await.err()
+            }
+            (ApiBackend::Responses, false) => client.conversation_responses(request).await.err(),
+            (ApiBackend::ChatCompletions, true) => client.conversation_stream(request).await.err(),
+            (ApiBackend::ChatCompletions, false) => client.conversation(request).await.err(),
+            (ApiBackend::Messages, true) => {
+                client.conversation_stream_messages(request).await.err()
+            }
+            (ApiBackend::Messages, false) => client.conversation_messages(request).await.err(),
+        }
+        .expect("the mock refuses the request");
+        server.abort();
+        assert!(
+            matches!(&error, SamplingError::Api { status: s, .. } if s.as_u16() == status),
+            "{error:?}"
+        );
+        error
+    }
+
+    // Fails before FLUXFIT2: the measured phrase is absent from the shared size detector.
+    #[tokio::test]
+    async fn fluxfit2_measured_400_phrase_is_anchored() {
+        for backend in [ApiBackend::ChatCompletions, ApiBackend::Messages] {
+            for streaming in [false, true] {
+                for (body, overflow) in [
+                    (
+                        r#"{"error":{"message":"exceeded model token limit: 262144"}}"#,
+                        true,
+                    ),
+                    (
+                        r#"{"error":{"message":"invalid_request_error: exceeded model token limit: 262144"}}"#,
+                        true,
+                    ),
+                    (
+                        r#"{"error":{"message":"invalid_request_error: user quoted exceeded model token limit: 262144 in prose"}}"#,
+                        false,
+                    ),
+                ] {
+                    let error =
+                        fluxfit2_mock_error(backend.clone(), streaming, 400, body, None, true)
+                            .await;
+                    assert_eq!(error.is_context_length_error(), overflow, "{body}");
+                    assert_eq!(error.is_retry_vetoed(), overflow, "{body}");
+                }
+            }
+        }
+    }
+
+    // Fails before FLUXFIT2: the first bare 502 is retryable even above a known window.
+    // Every unchanged case shares that positive control, so each test fails on the old behavior.
+    #[tokio::test]
+    async fn fluxfit2_bare_502_requires_flux_responses_over_a_known_window() {
+        let over = Some((300_000, 262_144));
+        let nested = format!("{}0{}", "[".repeat(200), "]".repeat(200));
+        for streaming in [false, true] {
+            for (backend, status, body, size, flux, overflow) in [
+                (ApiBackend::Responses, 502, "", over, true, true),
+                (ApiBackend::Responses, 502, "Bad Gateway", over, true, true),
+                (
+                    ApiBackend::Responses,
+                    502,
+                    "<html>502 Bad Gateway</html>",
+                    over,
+                    true,
+                    true,
+                ),
+                (
+                    ApiBackend::Responses,
+                    502,
+                    "",
+                    Some((200_000, 262_144)),
+                    true,
+                    false,
+                ),
+                (
+                    ApiBackend::Responses,
+                    502,
+                    "",
+                    Some((262_144, 262_144)),
+                    true,
+                    false,
+                ),
+                (ApiBackend::Responses, 502, "", None, true, false),
+                (ApiBackend::Responses, 502, "", over, false, false),
+                (
+                    ApiBackend::Responses,
+                    502,
+                    r#"{"error":{"message":"upstream unavailable","code":"server_error"}}"#,
+                    over,
+                    true,
+                    false,
+                ),
+                (ApiBackend::Responses, 502, "{}", over, true, false),
+                (ApiBackend::Responses, 502, "null", over, true, false),
+                (
+                    ApiBackend::Responses,
+                    502,
+                    r#""Bad Gateway""#,
+                    over,
+                    true,
+                    false,
+                ),
+                (ApiBackend::Responses, 502, "[]", over, true, false),
+                (ApiBackend::Responses, 502, "1e9999", over, true, false),
+                (
+                    ApiBackend::Responses,
+                    502,
+                    nested.as_str(),
+                    over,
+                    true,
+                    false,
+                ),
+                (ApiBackend::Responses, 503, "", over, true, false),
+                (ApiBackend::ChatCompletions, 502, "", over, true, false),
+                (ApiBackend::Messages, 502, "", over, true, false),
+            ] {
+                let error =
+                    fluxfit2_mock_error(backend.clone(), streaming, status, body, size, flux).await;
+                assert_eq!(
+                    error.is_context_length_error(),
+                    overflow,
+                    "{backend:?} {body} {size:?} flux={flux}"
+                );
+                let decision = crate::retry::classify_error(&error, 0, 3, 2);
+                if overflow {
+                    assert!(
+                        matches!(decision, crate::retry::RetryDecision::Fatal(_)),
+                        "{decision:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            decision,
+                            crate::retry::RetryDecision::RetryWithClientRebuild { .. }
+                        ),
+                        "{decision:?}"
+                    );
+                }
+            }
         }
     }
 
@@ -3651,6 +4258,7 @@ mod tests {
             search_parameters: None,
             response_format: None,
             reasoning_effort: None,
+            prompt_cache_key: None,
             x_fuigo_conv_id: None,
             x_fuigo_req_id: None,
             x_fuigo_session_id: None,
@@ -3752,6 +4360,102 @@ mod tests {
         check(&other, &flux, &streaming);
         check(&other, &flux, &responses);
         check(&other, &flux, &messages);
+    }
+
+    struct SubagentGate;
+    impl fuigo_sampling_types::DispatchGate for SubagentGate {
+        fn is_subagent(&self) -> bool {
+            true
+        }
+        fn wait_open(&self) -> fuigo_sampling_types::DispatchGateFuture<'_> {
+            Box::pin(async {})
+        }
+    }
+
+    /// R-160: every purpose reaches Flux in the tag header on all three routes, another provider gets no header, and the
+    /// body is the same bytes either way.
+    #[tokio::test]
+    async fn purpose_reaches_flux_in_a_header_and_no_other_provider() {
+        use fuigo_sampling_types::RequestPurpose as P;
+        type Seen = (Option<String>, Bytes);
+        let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Seen>();
+        let app = Router::new().fallback(move |headers: axum::http::HeaderMap, body: Bytes| {
+            let tags = headers
+                .get(H_SPEND_TAGS)
+                .map(|v| v.to_str().unwrap().to_owned());
+            let _ = tx.send((tags, body));
+            async { axum::http::StatusCode::BAD_REQUEST }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let config = |backend: &ApiBackend, flux: bool| SamplerConfig {
+            base_url: base_url.clone(),
+            flux_base_url: flux.then(|| base_url.clone()),
+            api_backend: backend.clone(),
+            ..minimal_config()
+        };
+        let ask = || {
+            ConversationRequest::from_items(vec![fuigo_sampling_types::ConversationItem::user(
+                "hello",
+            )])
+        };
+        for backend in [
+            ApiBackend::ChatCompletions,
+            ApiBackend::Responses,
+            ApiBackend::Messages,
+        ] {
+            let flux = SamplingClient::new(config(&backend, true)).unwrap();
+            let other = SamplingClient::new(config(&backend, false)).unwrap();
+            let _ = other
+                .conversation_collect(ask().with_purpose(P::Title))
+                .await;
+            let (tags, plain_body) = seen.recv().await.unwrap();
+            assert_eq!(tags, None, "{backend:?}: only Flux is told");
+            for (purpose, word) in [
+                (P::Work, "answer"),
+                (P::Completion, "answer"),
+                (P::Title, "title"),
+                (P::TitleRefresh, "title_refresh"),
+                (P::Recap, "recap"),
+                (P::TurnSummary, "turn_summary"),
+                (P::Compaction, "compaction"),
+                (P::Memory, "memory"),
+                (P::Verification, "verification"),
+                (P::GoalControl, "goal"),
+                (P::WebSearch, "web_search"),
+                (P::Unknown, "other"),
+            ] {
+                let _ = flux.conversation_collect(ask().with_purpose(purpose)).await;
+                let (tags, body) = seen.recv().await.unwrap();
+                let want = format!("fuigo-purpose:{word},fuigo-agent:main");
+                assert_eq!(tags, Some(want), "{backend:?}");
+                assert_eq!(body, plain_body, "{backend:?}: the body must not change");
+            }
+
+            // A raw stream (compaction) states its purpose on the client; the user's own tags stay first.
+            let mut tagged = config(&backend, true);
+            tagged
+                .extra_headers
+                .insert("X-LiteLLM-Tags".to_owned(), "team:blue".to_owned());
+            let raw = SamplingClient::new(tagged)
+                .unwrap()
+                .with_dispatch_gate(std::sync::Arc::new(SubagentGate))
+                .with_unscoped_purpose(P::Compaction);
+            match backend {
+                ApiBackend::ChatCompletions => drop(raw.conversation_stream(ask()).await),
+                ApiBackend::Responses => drop(raw.conversation_stream_responses(ask()).await),
+                ApiBackend::Messages => drop(raw.conversation_stream_messages(ask()).await),
+            }
+            assert_eq!(
+                seen.recv().await.unwrap().0.as_deref(),
+                Some("team:blue,fuigo-purpose:compaction,fuigo-agent:subagent"),
+                "{backend:?}"
+            );
+        }
+        server.abort();
     }
 
     async fn capture_response_body(streaming: bool) -> serde_json::Value {
@@ -5317,11 +6021,11 @@ mod env_header_resolver_tests {
     use super::*;
 
     /// Stands in for the shell's resolver: one name answered from memory, every other name from the environment.
-    fn in_memory_first(var: &str) -> Option<String> {
-        if var == "P08_SAMPLER_KEY_VAR" {
-            Some("p08-sampler-runtime-FAKE".to_owned())
-        } else {
-            std::env::var(var).ok()
+    pub(super) fn in_memory_first(var: &str) -> Option<String> {
+        match var {
+            "P08_SAMPLER_KEY_VAR" => Some("p08-sampler-runtime-FAKE".to_owned()),
+            "GTM_ATTRIBUTION_TEST" => Some("env-attribution-test-value".to_owned()),
+            _ => std::env::var(var).ok(),
         }
     }
 

@@ -229,7 +229,7 @@ const DEFAULT_PROVIDER_TIMEOUT_SECS: u64 = 30;
 /// A configured value outside the range is honored up to the bound and draws a parse warning, since a turn waits on the mint.
 pub(crate) const PROVIDER_TIMEOUT_CEILING_SECS: u64 = 600;
 /// Caps on the helper's captured output so a runaway command can't exhaust memory before the timeout fires.
-/// A bearer (even a large JWT) is far under the stdout cap; stderr only ever appears truncated in the failure log.
+/// A bearer (even a large JWT) is far under the stdout cap; stderr is drained and never shown.
 const PROVIDER_STDOUT_CAP_BYTES: u64 = 1 << 20; // 1 MiB
 const PROVIDER_STDERR_CAP_BYTES: u64 = 64 << 10; // 64 KiB
 
@@ -327,7 +327,7 @@ async fn run_capped(
     let mut err_buf = Vec::new();
 
     // One extra stdout byte so an over-cap write is detectable, not truncated.
-    // The stderr read is advisory (it only feeds the failure log), so only stdout governs the mint
+    // The stderr read only drains the pipe, so only stdout governs the mint
     let capture = async {
         let (out_res, err_res) = tokio::join!(
             read_capped(stdout, PROVIDER_STDOUT_CAP_BYTES + 1, &mut out_buf),
@@ -371,6 +371,19 @@ fn resolve_program(command: &str, cwd: Option<&std::path::Path>) -> std::path::P
         return dir.join(path);
     }
     std::path::PathBuf::from(command)
+}
+
+/// The helper's command name for an error: the program of an `args` helper. A shell line has no name of its own, and any
+/// part of it may be a secret.
+fn helper_name(config: &AuthProviderConfig) -> String {
+    config
+        .args
+        .as_ref()
+        .and_then(|_| std::path::Path::new(config.command.trim()).file_name())
+        .map_or_else(
+            || "the shell command".to_owned(),
+            |name| format!("`{}`", name.to_string_lossy()),
+        )
 }
 
 async fn mint_provider_token(
@@ -420,7 +433,7 @@ async fn mint_provider_token(
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        // Capture stderr for the failure log; inheriting corrupts the TUI.
+        // Drained and dropped: it may hold a token, and inheriting corrupts the TUI.
         .stderr(Stdio::piped())
         // Reaps the direct child if the future is dropped; `run_capped` additionally kills the whole process group on timeout
         .kill_on_drop(true);
@@ -446,13 +459,8 @@ async fn mint_provider_token(
 
     let parsed = match parse_token_output(&output) {
         Ok(parsed) => parsed,
-        Err(e) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!(
-                "{e} (stderr: {})",
-                crate::util::truncate(stderr.trim(), 300)
-            );
-        }
+        // The helper's output may be a token, so it is never repeated (R-221 (4)).
+        Err(e) => anyhow::bail!("{} {e}", helper_name(config)),
     };
     let expires_at = parsed
         .expires_at

@@ -33,6 +33,7 @@ reqwest = { workspace = true, features = ["multipart"] }
 fuigo-tty-utils = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 # `test-util` gives the recording-loop tests a paused clock, so the 10s
 # no-speech watchdog can be exercised without sleeping for 10 real seconds.
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }

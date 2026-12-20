@@ -210,7 +210,12 @@ pub(crate) fn path_key_target(
     } else {
         fuigo_tools::types::resources::resolve_model_path(cwd, display, raw)
     };
-    let target = crate::permission::policy::resolve_following_symlinks(&abs).unwrap_or(abs);
+    // One file, one key: its system name where it has one, else the resolved spelling.
+    let target = (fuigo_tools::util::path_match::system_names(&abs)
+        .into_iter()
+        .next())
+    .or_else(|| crate::permission::policy::resolve_following_symlinks(&abs))
+    .unwrap_or(abs);
     Some(
         fuigo_paths::normalize_lexically(&target)
             .to_string_lossy()
@@ -236,7 +241,8 @@ fn path_key_spellings(raw: &str, cwd: &Path, display: Option<&Path>, literal: bo
         .to_string_lossy()
         .into_owned();
     let mut out = vec![lexical];
-    if let Some(r) = crate::permission::policy::resolve_following_symlinks(&abs) {
+    let resolved = crate::permission::policy::resolve_following_symlinks(&abs).into_iter();
+    for r in resolved.chain(fuigo_tools::util::path_match::system_names(&abs)) {
         let r = fuigo_paths::normalize_lexically(&r)
             .to_string_lossy()
             .into_owned();

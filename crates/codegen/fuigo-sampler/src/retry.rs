@@ -141,6 +141,78 @@ pub fn retry_after_or_backoff(attempt: u32, retry_after_secs: Option<u64>) -> Du
     }
 }
 
+/// Called after the last retry, including the session's wait budget.
+pub fn limit_hit(
+    error: &crate::SamplingErrorInfo,
+    provider: &str,
+    model: &str,
+) -> Option<fuigo_sampling_types::limit::LimitHit> {
+    use fuigo_sampling_types::{
+        limit::{LimitHit, LimitKind},
+        refusal::Action,
+    };
+    let upstream = error.upstream();
+    let class = upstream.classification();
+    let kind = match class.action {
+        // An unclassified Flux 429 also pauses the prompt. It carries no evidence of a usage cap.
+        Action::Pause if upstream.resets_at.is_none() => LimitKind::Rate,
+        Action::Pause => LimitKind::Usage,
+        Action::Stop
+            if matches!(
+                class.reason.as_str(),
+                "accountCeiling"
+                    | "keyBudget"
+                    | "keyLifetime"
+                    | "keyTokens"
+                    | "botBudget"
+                    | "planAllowance"
+                    | "freeCap"
+                    | "freeCredit"
+                    | "requestCap"
+                    | "planCap"
+                    | "credit"
+                    | "spendCap"
+                    | "hourly"
+            ) =>
+        {
+            LimitKind::Usage
+        }
+        Action::Stop
+            if class.reason == "fluxStop"
+                && upstream
+                    .codes
+                    .iter()
+                    .any(|code| code == "free_tier_exhausted") =>
+        {
+            LimitKind::Usage
+        }
+        Action::Stop => return None,
+        _ if error.kind == crate::SamplingErrorKind::RateLimited => LimitKind::Rate,
+        _ => return None,
+    };
+    // retry_after_secs also includes token-bucket refills. Only the upstream envelope identifies Retry-After.
+    let reset_at = upstream
+        .resets_at
+        .as_deref()
+        .filter(|_| upstream.flux_routed)
+        .and_then(|date| date.parse::<chrono::DateTime<chrono::Utc>>().ok())
+        .or_else(|| {
+            chrono::Utc::now().checked_add_signed(chrono::Duration::try_seconds(
+                upstream
+                    .limit_retry_after_s
+                    .or(upstream.retry_after_s)?
+                    .try_into()
+                    .ok()?,
+            )?)
+        });
+    Some(LimitHit {
+        kind,
+        reset_at,
+        provider_id: provider.into(),
+        model_id: model.into(),
+    })
+}
+
 #[derive(Debug)]
 pub enum RetryDecision {
     Retry {
@@ -491,6 +563,50 @@ mod tests {
             upstream_type: None,
             upstream_details: Default::default(),
         }
+    }
+
+    #[test]
+    fn limit_at_give_up_uses_only_the_actual_reset() {
+        use fuigo_sampling_types::limit::LimitKind;
+        let mut err = api_err(StatusCode::TOO_MANY_REQUESTS, "busy");
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-ratelimit-reset-tokens", "8s".parse().unwrap());
+        if let SamplingError::Api {
+            retry_after_secs, ..
+        } = &mut err
+        {
+            *retry_after_secs =
+                crate::client::extract_retry_after(StatusCode::TOO_MANY_REQUESTS, &headers);
+            assert_eq!(*retry_after_secs, Some(8));
+        }
+        let RetryDecision::Fatal(err) = classify_error(&err, 1, 15, 2) else {
+            panic!()
+        };
+        let mut info = crate::SamplingErrorInfo::from(&err);
+        let hit = |info: &crate::SamplingErrorInfo| limit_hit(info, "p", "m").unwrap();
+        assert_eq!(hit(&info).kind, LimitKind::Rate);
+        assert!(hit(&info).reset_at.is_none());
+        headers.insert("retry-after", "300".parse().unwrap());
+        info.upstream_details = crate::client::upstream_headers(&headers);
+        let now = chrono::Utc::now();
+        assert!((hit(&info).reset_at.unwrap() - now).num_seconds() >= 300);
+        headers.insert("retry-after", "86400".parse().unwrap());
+        info.upstream_details = crate::client::upstream_headers(&headers).with_body(429, b"{}");
+        assert!((hit(&info).reset_at.unwrap() - now).num_seconds() >= 86400);
+        info.upstream_details.flux_routed = true;
+        info.upstream_details = info.upstream_details.with_body(
+            429,
+            br#"{"error":{"code":"hourly_burn_limit","resets_at":"2035-01-01T04:05:00Z"}}"#,
+        );
+        assert_eq!(hit(&info).kind, LimitKind::Usage);
+        assert_eq!(
+            hit(&info).reset_at.unwrap().to_rfc3339(),
+            "2035-01-01T04:05:00+00:00"
+        );
+        info.upstream_details = info
+            .upstream_details
+            .with_body(403, br#"{"error":{"code":"key_revoked"}}"#);
+        assert!(limit_hit(&info, "p", "m").is_none());
     }
 
     #[test]

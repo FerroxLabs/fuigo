@@ -1446,9 +1446,18 @@ pub struct CopySessionResult {
     pub source_permission_policy: Option<fuigo_workspace::permission::launch_policy::PolicyBinding>,
 }
 
+/// Only the workflow runner can supply this when bootstrapping a child from stored history.
+#[derive(Debug, Clone)]
+pub struct WorkflowBootstrap {
+    pub(crate) child: crate::session::persistence::WorkflowChild,
+    pub(crate) resume: bool,
+}
+
 /// Options for copying session data during fork
 #[derive(Debug, Clone)]
 pub struct CopySessionOptions {
+    /// Set only by the child runner, never by a client-supplied session kind.
+    pub workflow: Option<WorkflowBootstrap>,
     /// Parent session ID to set in the forked session's summary.
     pub parent_session_id: Option<String>,
     /// Model ID override for the forked session (None keeps the source model).
@@ -1503,11 +1512,15 @@ pub struct CopySessionOptions {
     /// The original workspace directory this worktree session was spawned from.
     /// Propagated to the forked session's `Summary::source_workspace_dir`.
     pub source_workspace_dir: Option<String>,
+    /// R-92(A): set only by a fork that copied a new worktree for the target, to the copy time; the target's project
+    /// files are judged from it. Otherwise the target keeps the source's recorded cutoff.
+    pub project_rules_cutoff: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Default for CopySessionOptions {
     fn default() -> Self {
         Self {
+            workflow: None,
             parent_session_id: None,
             new_model_id: None,
             target_prompt_index: None,
@@ -1527,6 +1540,7 @@ impl Default for CopySessionOptions {
             inherited_prefix_len: None,
             strip_reasoning: false,
             source_workspace_dir: None,
+            project_rules_cutoff: None,
         }
     }
 }
@@ -2119,6 +2133,8 @@ pub struct RewindPointsUndo {
     pub(crate) previous: Option<Vec<u8>>,
     /// What the rewind's rewrite wrote: a put-back keeps whatever was appended after it.
     pub(crate) written: Vec<u8>,
+    /// What the rewind left at the files it wrote (R-65 (1)): a put-back keeps it, since those writes stay.
+    pub(crate) rewound: Vec<fuigo_workspace::session::file_state::RewoundIdentity>,
 }
 
 /// The journal a rewind writes just before its durable copy (P164, K19): what the rewind rewrites
@@ -2136,6 +2152,8 @@ pub mod rewind_crash_seam {
     /// Where the rewind stops.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Stage {
+        /// The files are written back; `rewind_points.jsonl` is not rewritten yet (R-71 (3)).
+        AfterFileWrites,
         /// `rewind_points.jsonl` was rewritten (its journal and durable copy are on disk); the conversation is not saved.
         AfterPointsRewrite,
         /// The rewound conversation is saved; nothing after it ran (no `RewindMarker`, no cleanup).
@@ -2144,14 +2162,16 @@ pub mod rewind_crash_seam {
         BeforeCleanup,
     }
 
-    static ARMED: std::sync::Mutex<Option<(String, Stage)>> = std::sync::Mutex::new(None);
+    /// One slot per session, so tests running side by side do not disarm each other.
+    static ARMED: std::sync::Mutex<Vec<(String, Stage)>> = std::sync::Mutex::new(Vec::new());
 
     /// Stop the next rewind of `session_id` at `stage`.
     pub fn arm(session_id: &str, stage: Stage) {
-        *ARMED
+        let mut armed = ARMED
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((session_id.to_owned(), stage));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        armed.retain(|(id, _)| id != session_id);
+        armed.push((session_id.to_owned(), stage));
     }
 
     static HISTORY_READS: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
@@ -2181,13 +2201,9 @@ pub mod rewind_crash_seam {
         let mut armed = ARMED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let hit = armed
-            .as_ref()
-            .is_some_and(|(id, at)| id == session_id && *at == stage);
-        if hit {
-            *armed = None;
-        }
-        hit
+        let before = armed.len();
+        armed.retain(|(id, at)| !(id == session_id && *at == stage));
+        armed.len() != before
     }
 }
 
@@ -2247,6 +2263,9 @@ pub enum RewindPointsRewrite {
     TruncateFrom(usize),
     /// A conversation-only rewind: fold the points of prompts `target_index` and later into the one before.
     MergeFrom(usize),
+    /// A file rewind to `target_index` that stopped part way (R-65 (1)): no row is dropped; the files it wrote are
+    /// saved with what it left there.
+    Identities(usize),
 }
 
 /// Abstracts over different storage backends (JSONL, SQLite, etc.)
@@ -2367,7 +2386,7 @@ pub trait StorageAdapter: Send + Sync {
 
     /// Update the current model in summary (delegates to `update_current_model_and_agent` with `agent_name = None`).
     async fn update_current_model(&self, info: &Info, model_id: &acp::ModelId) -> io::Result<()> {
-        self.update_current_model_and_agent(info, model_id, None, None, None)
+        self.update_current_model_and_agent(info, Some(model_id), None, None, None)
             .await
     }
 
@@ -2377,7 +2396,7 @@ pub trait StorageAdapter: Send + Sync {
     async fn update_current_model_and_agent(
         &self,
         info: &Info,
-        model_id: &acp::ModelId,
+        model_id: Option<&acp::ModelId>,
         agent_name: Option<&str>,
         reasoning_effort: Option<Option<ReasoningEffort>>,
         context_window: Option<Option<std::num::NonZeroU64>>,
@@ -2521,11 +2540,13 @@ pub trait StorageAdapter: Send + Sync {
     /// [`Self::end_rewind_points_rewrite`]. A failed rewrite leaves the file as it was and removes the copy.
     /// Before the copy it writes the rewind's journal (P164): `conversation` is what the rewind then commits, `None`
     /// for a rewind that leaves the conversation as it is (FilesOnly). A load that finds the copy left behind uses it to
-    /// finish or undo that rewind.
+    /// finish or undo that rewind. `rewound`: what the rewind left at the files it wrote, given to the rows that stay,
+    /// and kept by a put-back or an undo, since those writes stay (R-65 (1)).
     async fn rewrite_rewind_points_holding(
         &self,
         info: &Info,
         rewrite: RewindPointsRewrite,
+        rewound: Vec<fuigo_workspace::session::file_state::RewoundIdentity>,
         conversation: Option<RewindConversation>,
     ) -> io::Result<RewindPointsUndo>;
 
@@ -2612,6 +2633,13 @@ pub trait StorageAdapter: Send + Sync {
         info: &Info,
         entry: &crate::session::persistence::BtwEntry,
     ) -> io::Result<()>;
+
+    /// Read up to `limit` successful side answers ordered by when the questions were asked, newest last.
+    async fn read_btw_history(
+        &self,
+        info: &Info,
+        limit: usize,
+    ) -> io::Result<Vec<crate::session::persistence::BtwEntry>>;
 
     /// Write a compaction checkpoint file to `compaction_checkpoints/{checkpoint_id}.json`.
     async fn write_compaction_checkpoint(

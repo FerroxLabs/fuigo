@@ -99,6 +99,16 @@ fn stash() -> std::sync::MutexGuard<'static, Stash> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+type SignInGenerations = BTreeMap<(PathBuf, SubscriptionProvider), u64>;
+/// Counts, per store and provider, the sign-outs and new sign-ins of this process. A TUI sign-in remembers the number it
+/// started at; once that has moved on, its late save is refused (see `SubscriptionStore::save_at`).
+fn sign_in_generations() -> std::sync::MutexGuard<'static, SignInGenerations> {
+    static GENERATIONS: Mutex<SignInGenerations> = Mutex::new(BTreeMap::new());
+    GENERATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Separate file and stable advisory lock shared by all Fuigo processes.
 #[derive(Clone)]
 pub struct SubscriptionStore {
@@ -265,10 +275,39 @@ impl SubscriptionStore {
         }
         result
     }
+    /// Supersede every sign-in to `provider` that is still under way: one the user approved may be exchanging its code in
+    /// a task nothing can stop, and must not be saved after a sign-out or over a newer sign-in. Returns the new number.
+    pub fn supersede_sign_ins(&self, provider: SubscriptionProvider) -> u64 {
+        let mut generations = sign_in_generations();
+        let generation = generations
+            .entry((self.root.clone(), provider))
+            .or_default();
+        *generation += 1;
+        *generation
+    }
+    /// How often sign-ins to `provider` were superseded in this process.
+    pub fn sign_in_generation(&self, provider: SubscriptionProvider) -> u64 {
+        sign_in_generations()
+            .get(&(self.root.clone(), provider))
+            .copied()
+            .unwrap_or_default()
+    }
+    #[cfg(test)]
     pub(super) async fn save(&self, credential: Credential) -> Result<()> {
+        self.save_at(credential, None).await
+    }
+    /// Save a new sign-in. `generation` is the number it started at; `None` (CLI login) is never superseded.
+    pub(super) async fn save_at(
+        &self,
+        credential: Credential,
+        generation: Option<u64>,
+    ) -> Result<()> {
         credential.validate(credential.provider, &credential.account)?;
         credential.access()?;
         let _lock = self.lock().await?;
+        if generation.is_some_and(|g| g != self.sign_in_generation(credential.provider)) {
+            return Err(SubscriptionError::Cancelled);
+        }
         let mut records = self.read()?;
         let key = self.stash_key(credential.provider, &credential.account);
         let entry = records.entry(credential.provider).or_default();
@@ -346,6 +385,9 @@ impl SubscriptionStore {
         reason = "auth state under FUIGO_HOME (~/.fuigo/auth*); not inside a session folder"
     )]
     pub async fn logout_all(&self) -> Result<()> {
+        for provider in SubscriptionProvider::ALL {
+            self.supersede_sign_ins(provider);
+        }
         let forget_all = || {
             stash().entries.retain(|(root, _, _), _| root != &self.root);
         };
@@ -398,6 +440,7 @@ impl SubscriptionStore {
         provider: SubscriptionProvider,
         account: Option<&str>,
     ) -> Result<()> {
+        self.supersede_sign_ins(provider);
         // An explicit sign-out also ends any session-only credential. Cleared again once the
         // lock is held: a refresh holds it while it has the stash out and may put it back
         // before releasing (see `Stash`). From then on this process's session-only credential

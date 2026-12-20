@@ -9,7 +9,7 @@
 //! (A marker forged to name the exact launcher pid and test is deliberate misuse, not something this guards against.)
 
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 /// SSH variables that make `is_remote_session()` / `terminal_context().is_ssh` report a remote session.
@@ -89,7 +89,7 @@ pub fn try_run_self_in_child(
             "{name}: re-exec child did not recognise itself (marker {raw:?}); refusing to recurse"
         );
     }
-    let mut cmd = Command::new(std::env::current_exe().expect("test executable"));
+    let mut cmd = crate::env::child_command();
     cmd.args(["--exact", &name, "--test-threads=1"])
         .env(MARKER, format!("{}|{name}|{payload}", std::process::id()))
         .stdin(Stdio::null())
@@ -220,6 +220,35 @@ mod tests {
                 ("SSH_CLIENT", None),
             ],
         );
+    }
+
+    /// The child starts from the environment as it was before `main`, plus the explicit edits.
+    #[test]
+    fn child_does_not_inherit_a_variable_set_in_the_parent_but_gets_its_edits() {
+        const VAR: &str = "FUIGO_TEST_SUPPORT_PARENT_ONLY_REEXEC";
+        if child_payload().is_some() {
+            assert!(std::env::var_os(VAR).is_none(), "the child inherited {VAR}");
+            for key in crate::env::child_environment_tests::FLUX_KEYS {
+                assert_ne!(
+                    std::env::var(key).as_deref(),
+                    Ok("parent-only-value"),
+                    "{key}"
+                );
+            }
+            assert_eq!(
+                std::env::var("FUIGO_TEST_SUPPORT_EDIT").as_deref(),
+                Ok("yes")
+            );
+            assert!(
+                std::env::var_os("PATH").is_some(),
+                "the pre-main PATH is kept"
+            );
+            return;
+        }
+        let _set = crate::env::EnvGuard::set(VAR, "1");
+        let _keys = crate::env::child_environment_tests::FLUX_KEYS
+            .map(|key| crate::env::EnvGuard::set(key, "parent-only-value"));
+        run_self_in_child("", &[("FUIGO_TEST_SUPPORT_EDIT", Some("yes"))]);
     }
 
     /// A child that never finishes is killed at the deadline and the failure names the test.

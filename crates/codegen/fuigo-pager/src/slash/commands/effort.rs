@@ -354,6 +354,17 @@ mod tests {
             current_title: None,
         };
         let items = cmd.suggest_args(&ctx, "").unwrap();
+        let model = super::super::model::ModelCommand;
+        let selection = model.suggest_args(&ctx, "").unwrap().remove(0);
+        assert!(selection.insert_text.ends_with(' '));
+        let chained = model.suggest_args(&ctx, &selection.insert_text).unwrap();
+        assert_eq!(chained.len(), items.len());
+        for (choice, level) in chained.iter().zip(&items) {
+            assert_eq!(
+                choice.insert_text,
+                format!("Reasoning X {}", level.insert_text)
+            );
+        }
         assert_eq!(items.len(), EFFORT_LEVELS.len());
         assert_eq!(items[0].insert_text, "xhigh");
         assert_eq!(items[1].insert_text, "high");

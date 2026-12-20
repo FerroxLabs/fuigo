@@ -13,6 +13,7 @@ fn key(c: KeyCode) -> KeyEvent {
 
 fn hold() -> PeerHold {
     PeerHold {
+        remote: None,
         message_id: "msg-1".into(),
         from_name: "lane a".into(),
         from_ref: "ab12".into(),
@@ -674,4 +675,41 @@ fn p28_refused_row_says_the_sender_is_told_only_when_it_is() {
         ev(serde_json::Value::Null),
         Some(crate::peer_ui_state::PeerEvent::Refused(_, false))
     ));
+}
+
+#[test]
+fn choice_is_inbound_only() {
+    let choice = MachineChoice {
+        pair: PairRef([3; 16]),
+        generation: 1,
+        enabled: false,
+    };
+    assert_eq!(
+        choice.checkbox(),
+        "[ ] Deliver messages from this machine without asking"
+    );
+    assert_eq!(
+        choice.warning(),
+        "The other machine’s agent can then have this session read files in its folder and send them back without asking you. This can spend money even while you’re away. This applies to every opted-in session here. Sessions that can run commands or edit files without asking still hold messages. For now, only sessions with a limited set of reading and messaging tools can receive them automatically."
+    );
+}
+
+#[test]
+fn origin_survives() {
+    let _on = force_peer_ui_for_test(true);
+    let mut hold = hold();
+    hold.remote = Some(RemoteDisplay {
+        pair: PairRef([4; 16]),
+        label: "laptop\u{202e}\nclaimed host".into(),
+    });
+    let text = held_row_text(&hold, 1);
+    assert!(text.starts_with("Remote peer · laptop"));
+    assert_clean_one_line(&text);
+    let dialog = PeerHoldDialog::open(hold).unwrap();
+    assert!(
+        dialog
+            .lines(1, 52)
+            .first()
+            .is_some_and(|line| line.starts_with("Remote peer"))
+    );
 }

@@ -32,7 +32,9 @@ impl AgentView {
     /// The owners: rewind, the `/btw` panel, or a pending permission / question / cancel-turn / plan-approval overlay.
     /// One predicate keeps dispatch, key, mouse, and scroll routing from disagreeing on the owner.
     pub(crate) fn jump_slot_taken(&self) -> bool {
-        self.rewind_state.is_some() || self.btw_state.is_some() || !self.no_input_overlay_pending()
+        self.rewind_state.is_some()
+            || self.active_btw_state().is_some()
+            || !self.no_input_overlay_pending()
     }
 
     /// Drop the picker when another overlay owns the input slot ([`Self::jump_slot_taken`]), so it can't eat wheel/keys while hidden.

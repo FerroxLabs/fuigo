@@ -11,6 +11,7 @@
         app.voice_state = crate::app::app_view::VoiceState::ColdStart {
             hold: false,
             target: crate::app::app_view::VoiceTarget::DashboardDispatch,
+            submit_snapshot: None,
         };
 
         let affected = handle_ext_notification(&voice_settings_update(false), &mut app);
@@ -235,6 +236,8 @@
         );
         crate::app::dispatch::dispatch(
             Action::TaskComplete(TaskResult::SessionLoaded {
+                restored_permission_mode: None,
+                plan_review_restoring: false,
                 attempt: 0,
                 agent_id: AgentId(0),
                 session_id: acp::SessionId::new("sess-loop-load"),
@@ -671,20 +674,28 @@
     }
 
     /// Positive wiring: a push carrying permission_mode, with the latch held, must reach the applier through the real handler.
-    /// The handler reads the ambient effective config to decide WHICH mode wins (exact outcomes are pinned on the applier with injected TOML).
-    /// So this asserts what the applier does on any host: the sentinel display is rewritten to a canonical mode and the latch is preserved.
+    /// The handler reads the effective config of the home to decide WHICH mode wins (exact outcomes are pinned on the applier with injected TOML).
+    /// The test runs in its own process with its own empty home, so the user's config cannot change it. It asserts what the applier does:
+    /// the sentinel display is rewritten to a canonical mode and the latch is preserved.
     #[test]
     fn permission_mode_soft_default_push_reaches_applier() {
+        // The handler reads the config of the home: this test gets its own, empty one, so the user's own
+        // `[ui] permission_mode` cannot decide the outcome.
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
         let mut app = make_app_with_agent("sess-wire-pm");
         app.auto_mode_gate = true;
         app.permission_mode_from_soft_default = true;
         // Outside the applier's output alphabet; only the applier rewrites it
         app.current_ui.permission_mode = Some("sentinel-not-a-mode".into());
 
+        // R-146 (2): a push that tightens (or keeps) the window default reaches it at once.
         let push = acp::ExtNotification::new(
             "fuigo/settings/update",
             serde_json::value::to_raw_value(&serde_json::json!({
-                "permission_mode": "always-approve",
+                "permission_mode": "ask",
             }))
             .unwrap()
             .into(),
@@ -705,28 +716,29 @@
         );
     }
 
+    /// R-146 (2), Astra: under the soft-default latch, a push that would loosen the window default (what `/new` and the
+    /// settings show) is not applied at once: it is never saved or told to a session, so nothing confirms it. It takes
+    /// effect at the next launch. A push that tightens applies at once. The latch stays set either way.
     #[test]
-    fn permission_mode_soft_default_applies_remote_always_approve() {
+    fn soft_default_push_under_the_latch_loosens_nothing_at_once() {
         let mut app = make_app_with_agent("sess-pm");
         app.auto_mode_gate = true;
+        app.yolo_policy_block = None;
         app.permission_mode_from_soft_default = true;
         app.current_ui.permission_mode = None;
         app.default_yolo = false;
-
-        super::super::settings::apply_soft_default_permission_mode(
-            &mut app,
-            None,
-            Some("always-approve"),
-        );
-        assert!(app.default_yolo, "remote always-approve must arm default_yolo");
-        assert_eq!(
-            app.current_ui.permission_mode.as_deref(),
-            Some("always-approve"),
-        );
-        assert!(
-            app.permission_mode_from_soft_default,
-            "a soft re-arm must keep SoftDefault origin"
-        );
+        for remote in ["always-approve", "auto"] {
+            super::super::settings::apply_soft_default_permission_mode(&mut app, None, Some(remote));
+            assert!(!app.default_yolo, "{remote}: always-approve is not armed");
+            assert_eq!(app.current_ui.permission_mode, None, "{remote}: the window default waits");
+            assert!(app.permission_mode_from_soft_default, "the latch stays");
+        }
+        app.default_yolo = true;
+        app.current_ui.permission_mode = Some("always-approve".into());
+        super::super::settings::apply_soft_default_permission_mode(&mut app, None, Some("auto"));
+        assert!(!app.default_yolo, "a tightening push applies at once");
+        assert_eq!(app.current_ui.permission_mode.as_deref(), Some("auto"));
+        assert!(app.permission_mode_from_soft_default);
         assert!(
             app.pending_effects.is_empty(),
             "a soft default must never be persisted to disk"
@@ -795,4 +807,229 @@
             Some("ask"),
             "gated-off Auto must display as Ask"
         );
+    }
+
+    fn r383_speaker_fixture() -> AppView {
+        let mut app = make_app_with_agent("sess-1");
+        app.active_view = crate::app::app_view::ActiveView::Agent(AgentId(0));
+        app.voice_config.api_base = "https://api.fluxrouter.ai".into();
+        app.voice_auth = fuigo_voice::StaticVoiceAuth::shared("fixture");
+        app.agents[&AgentId(0)].session.state = AgentState::TurnRunning;
+        app.agents[&AgentId(0)].session.current_prompt_id = Some("turn".into());
+        app
+    }
+
+    #[test]
+    fn r383_inactive_first_chunk_mutes_the_rest_of_the_turn() {
+        let mut app = r383_speaker_fixture();
+        app.speaker.enable_for_test(std::sync::Arc::new(crate::voice::speak::SilentPlayer));
+        let active = app.active_view;
+        app.active_view = crate::app::app_view::ActiveView::Welcome;
+        handle(make_agent_chunk_message("sess-1", "```sh\n"), &mut app);
+        app.active_view = active;
+        handle(make_agent_chunk_message("sess-1", "Inside a fence. "), &mut app);
+        crate::voice::speak::advance(&mut app);
+        assert!(!app.speaker.playing(), "returning mid-fence scheduled playback");
+    }
+
+    #[test]
+    fn r383_enabling_speech_mid_turn_mutes_the_rest_of_the_turn() {
+        let mut app = r383_speaker_fixture();
+        handle(make_agent_chunk_message("sess-1", "```sh\n"), &mut app);
+        crate::voice::speak::handle_event(&mut app, crate::voice::speak::SpeakerEvent::Checked(
+            Ok(fuigo_voice::tts::TtsClient::new().unwrap()),
+        ));
+        handle(make_agent_chunk_message("sess-1", "Inside a fence. "), &mut app);
+        crate::voice::speak::advance(&mut app);
+        assert!(!app.speaker.playing(), "enabling mid-fence scheduled playback");
+    }
+
+    #[test]
+    fn r383_acp_speaker_admits_only_live_visible_assistant_text() {
+        use crate::app::app_view::{VoiceState, VoiceTarget};
+        use acp::{ContentBlock, ContentChunk, SessionUpdate, TextContent};
+        for scenario in ["replay", "loading", "viewer", "hidden", "other-prompt", "recording",
+                         "server-started", "reasoning", "tool", "live"] {
+            let mut app = r383_speaker_fixture();
+            let id = AgentId(0);
+            app.speaker.enable_for_test(std::sync::Arc::new(crate::voice::speak::SilentPlayer));
+            let chunk = || ContentChunk::new(ContentBlock::Text(TextContent::new("A sentence. ")));
+            let mut meta = acp::Meta::new();
+            let update = match scenario {
+                "replay" => {
+                    meta.insert("isReplay".into(), true.into());
+                    SessionUpdate::AgentMessageChunk(chunk())
+                }
+                "reasoning" => SessionUpdate::AgentThoughtChunk(chunk()),
+                "tool" => SessionUpdate::ToolCall(acp::ToolCall::new(
+                    acp::ToolCallId::new("tool"), "Tool output.",
+                )),
+                _ => SessionUpdate::AgentMessageChunk(chunk()),
+            };
+            match scenario {
+                "loading" => app.agents[&id].session.loading_replay = true,
+                "viewer" => app.agents[&id].attached_as_viewer = true,
+                "hidden" => app.active_view = crate::app::app_view::ActiveView::Welcome,
+                "other-prompt" => { meta.insert("promptId".into(), "other".into()); }
+                "server-started" => {
+                    app.agents[&id].session.current_prompt_id = Some("scheduler-fired-fixture".into());
+                }
+                "recording" => {
+                    app.voice_state = VoiceState::Recording {
+                        session: 1,
+                        hold: true,
+                        target: VoiceTarget::Agent(id),
+                        interim: None,
+                        submit_snapshot: None,
+                    };
+                }
+                _ => {}
+            }
+            let (response_tx, _rx) = tokio::sync::oneshot::channel();
+            handle(AcpClientMessage::SessionNotification(fuigo_acp_lib::AcpArgs {
+                request: acp::SessionNotification::new(acp::SessionId::new("sess-1"), update)
+                    .meta(Some(meta)),
+                response_tx,
+            }), &mut app);
+            crate::voice::speak::advance(&mut app);
+            assert_eq!(app.speaker.playing(), scenario == "live", "{scenario}");
+        }
+    }
+
+    #[test]
+    fn r412_reconcile_adoption_speaks_only_a_turn_seen_from_its_first_chunk() {
+        for buffered in [true, false] {
+            let mut app = r383_speaker_fixture();
+            let id = AgentId(0);
+            app.speaker.enable_for_test(std::sync::Arc::new(crate::voice::speak::SilentPlayer));
+            app.pending_running_adoptions.insert(
+                id,
+                crate::app::acp_handler::PendingRunningAdoption {
+                    prompt_id: "next".into(),
+                    text: Some("queued voice prompt".into()),
+                    combined_texts: None,
+                    kind: "prompt".into(),
+                    turn_ended: false,
+                },
+            );
+            // The queued voice prompt was sent by this client.
+            app.agents.get_mut(&id).unwrap().note_self_originated_prompt("next");
+            if buffered {
+                handle(make_agent_chunk_message_with_prompt("sess-1", "```bash\n", "next", false), &mut app);
+                assert!(!app.agents[&id].pending_adoption_updates.is_empty());
+            }
+            app.agents[&id].pending_turn_end_reconcile = Some(crate::app::agent_view::PendingTurnEnd {
+                prompt_id: "turn".into(),
+                stop_reason: Some("end_turn".into()),
+                agent_result: None,
+                cancel_trigger: None,
+                cancellation_category: None,
+                cancellation_context: None,
+                error_kind: None,
+                verdicts: None,
+                tokens: None,
+                received_at: std::time::Instant::now()
+                    - (crate::app::dispatch::TURN_END_RECONCILE_GRACE
+                        + std::time::Duration::from_secs(1)),
+            });
+            assert!(crate::app::dispatch::reconcile_overdue_turn_ends(&mut app).is_some());
+            assert_eq!(app.agents[&id].session.current_prompt_id.as_deref(), Some("next"));
+            handle(make_agent_chunk_message_with_prompt("sess-1", "rm -rf build. ", "next", false), &mut app);
+            crate::voice::speak::advance(&mut app);
+            assert_eq!(
+                app.speaker.playing(),
+                !buffered,
+                "buffered={buffered}: a turn is spoken only when its first chunk reached the gate"
+            );
+        }
+    }
+
+    #[test]
+    fn r419_a_dropped_stale_chunk_does_not_reopen_speech_mid_turn() {
+        let mut app = r383_speaker_fixture();
+        handle(make_agent_chunk_message("sess-1", "```sh\n"), &mut app);
+        app.speaker.enable_for_test(std::sync::Arc::new(crate::voice::speak::SilentPlayer));
+        // A chunk of this client's earlier turn arrives late and is dropped by the prompt-id gate.
+        app.agents.get_mut(&AgentId(0)).unwrap().note_self_originated_prompt("old");
+        handle(make_agent_chunk_message_with_prompt("sess-1", "old text. ", "old", false), &mut app);
+        handle(make_agent_chunk_message("sess-1", "Inside a fence. "), &mut app);
+        crate::voice::speak::advance(&mut app);
+        assert!(!app.agents[&AgentId(0)].attached_as_viewer);
+        assert_eq!(app.agents[&AgentId(0)].session.current_prompt_id.as_deref(), Some("turn"));
+        assert!(!app.speaker.playing(), "a dropped stale chunk made the running turn speak mid-fence");
+    }
+
+    #[test]
+    fn r423_many_dropped_stale_chunks_never_push_out_the_running_turn() {
+        let mut app = r383_speaker_fixture();
+        handle(make_agent_chunk_message("sess-1", "```sh\n"), &mut app);
+        app.speaker.enable_for_test(std::sync::Arc::new(crate::voice::speak::SilentPlayer));
+        // Late chunks of more earlier turns than the memory holds are all dropped by the prompt-id gate.
+        for old in ["old-1", "old-2", "old-3", "old-4", "old-5"] {
+            app.agents.get_mut(&AgentId(0)).unwrap().note_self_originated_prompt(old);
+            handle(make_agent_chunk_message_with_prompt("sess-1", "old text. ", old, false), &mut app);
+        }
+        handle(make_agent_chunk_message("sess-1", "Inside a fence. "), &mut app);
+        crate::voice::speak::advance(&mut app);
+        assert_eq!(app.agents[&AgentId(0)].session.current_prompt_id.as_deref(), Some("turn"));
+        assert!(!app.speaker.playing(), "dropped stale chunks pushed the running turn out and it spoke mid-fence");
+    }
+
+    #[test]
+    fn r419_a_dropped_first_chunk_still_keeps_the_adopted_turn_quiet() {
+        for dropped_by in ["prompt-id mismatch", "full adoption buffer"] {
+            let mut app = r383_speaker_fixture();
+            let id = AgentId(0);
+            app.speaker.enable_for_test(std::sync::Arc::new(crate::voice::speak::SilentPlayer));
+            let adopt = |app: &mut AppView| {
+                app.pending_running_adoptions.insert(
+                    id,
+                    crate::app::acp_handler::PendingRunningAdoption {
+                        prompt_id: "next".into(),
+                        text: Some("queued voice prompt".into()),
+                        combined_texts: None,
+                        kind: "prompt".into(),
+                        turn_ended: false,
+                    },
+                );
+            };
+            app.agents.get_mut(&id).unwrap().note_self_originated_prompt("next");
+            if dropped_by == "full adoption buffer" {
+                adopt(&mut app);
+                let thought = agent_client_protocol::SessionUpdate::AgentThoughtChunk(
+                    agent_client_protocol::ContentChunk::new("thinking".into()),
+                );
+                let agent = app.agents.get_mut(&id).unwrap();
+                agent.pending_adoption_updates = vec![
+                    ("next".into(), thought, Default::default());
+                    crate::app::agent_view::MAX_PENDING_ADOPTION_UPDATES
+                ];
+            }
+            // The opening fence of the next turn reaches the gate and is dropped there.
+            handle(make_agent_chunk_message_with_prompt("sess-1", "```bash\n", "next", false), &mut app);
+            if dropped_by == "prompt-id mismatch" {
+                assert!(app.agents[&id].pending_adoption_updates.is_empty());
+                assert!(!app.agents[&id].attached_as_viewer);
+                adopt(&mut app);
+            }
+            app.agents[&id].pending_turn_end_reconcile = Some(crate::app::agent_view::PendingTurnEnd {
+                prompt_id: "turn".into(),
+                stop_reason: Some("end_turn".into()),
+                agent_result: None,
+                cancel_trigger: None,
+                cancellation_category: None,
+                cancellation_context: None,
+                error_kind: None,
+                verdicts: None,
+                tokens: None,
+                received_at: std::time::Instant::now()
+                    - (crate::app::dispatch::TURN_END_RECONCILE_GRACE
+                        + std::time::Duration::from_secs(1)),
+            });
+            assert!(crate::app::dispatch::reconcile_overdue_turn_ends(&mut app).is_some());
+            assert_eq!(app.agents[&id].session.current_prompt_id.as_deref(), Some("next"), "{dropped_by}");
+            handle(make_agent_chunk_message_with_prompt("sess-1", "rm -rf build. ", "next", false), &mut app);
+            crate::voice::speak::advance(&mut app);
+            assert!(!app.speaker.playing(), "{dropped_by}: speech started mid-reply after a dropped first chunk");
+        }
     }

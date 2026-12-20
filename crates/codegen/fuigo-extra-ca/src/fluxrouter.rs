@@ -8,8 +8,8 @@
 //! * **FluxRouter-operated** — this module. A COMPILED host check against [`FLUXROUTER_API_HOST`]. It
 //!   decides **identity disclosure**: whether the `x-fuigo-*` identity headers (account id, tenant UUID,
 //!   persisted machine id, client version and identifier) may go on the wire, via
-//!   [`IdentityDisclosure`]. It also decides whether a FluxRouter-only request body field may be sent
-//!   ([`is_fluxrouter_url`]). Nothing a user configures can widen it.
+//!   [`IdentityDisclosure`]. Configuration cannot widen identity disclosure. Request extensions
+//!   ([`is_fluxrouter_url`]) also follow a declared local forwarder.
 //! * **User-configured API origin** — `fuigo_shell_base::util::TrustedApiOrigins` and its free
 //!   predicates (`is_fuigo_api_bearer_url`, `is_configured_api_origin`, `is_fuigo_api_url`). Derived
 //!   from `[endpoints]`. It decides **credential delivery**: where the session bearer and
@@ -47,16 +47,55 @@
 /// FluxRouter's API host. It serves `/v1` (Chat Completions, Responses) and `/anthropic` (Messages).
 pub const FLUXROUTER_API_HOST: &str = "api.fluxrouter.ai";
 
-/// Whether `url` addresses [`FLUXROUTER_API_HOST`], on any scheme, port or path.
-///
-/// An exact host match after `Url::parse` (which lowercases the host and separates userinfo, so
-/// `https://api.fluxrouter.ai@evil.example/` is `evil.example`) and removal of the DNS root dot.
-/// Lookalikes such as `api.fluxrouter.ai.evil.example`, and the website `fluxrouter.ai`, are not the API.
+use reqwest::Url;
+use std::sync::OnceLock;
+
+static FORWARDER: OnceLock<Url> = OnceLock::new();
+
+/// Proxy exclusion covers the entire listener, including /key/info.
+pub fn forwarder_origin() -> Option<url::Origin> {
+    FORWARDER.get().map(Url::origin)
+}
+
+/// Called once at startup from the owner or managed layer. Never grants identity or origin trust.
+pub fn set_flux_forwarder(base: &str) -> bool {
+    let Ok(url) = Url::parse(base) else {
+        return false;
+    };
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    loopback
+        && matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && !base.contains('$')
+        && FORWARDER.get_or_init(|| url.clone()) == &url
+}
+
+fn api_host(url: &Url) -> bool {
+    url.host_str()
+        .is_some_and(|host| host.trim_end_matches('.') == FLUXROUTER_API_HOST)
+}
+
+/// Flux request features follow the exact API host or the declared base and its child paths.
 pub fn is_fluxrouter_url(url: &str) -> bool {
-    reqwest::Url::parse(url).is_ok_and(|parsed| {
-        parsed
-            .host_str()
-            .is_some_and(|host| host.trim_end_matches('.') == FLUXROUTER_API_HOST)
+    Url::parse(url).is_ok_and(|url| {
+        api_host(&url)
+            || FORWARDER.get().is_some_and(|base| {
+                url.scheme() == base.scheme()
+                    && url.origin() == base.origin()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url
+                        .path()
+                        .strip_prefix(base.path().trim_end_matches('/'))
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
     })
 }
 
@@ -110,8 +149,7 @@ pub fn is_fluxrouter_url(url: &str) -> bool {
 /// `fuigo_sampler`'s `apply_identity_headers` logs every withholding, and `warn`s with the
 /// remedy named when the config actually carried an identity to withhold.
 pub fn is_fluxrouter_operated_url(url: &str) -> bool {
-    is_fluxrouter_url(url)
-        && reqwest::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "https")
+    Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "https" && api_host(&parsed))
 }
 
 /// The identity-disclosure decision for one destination: may the `x-fuigo-*` identity headers go there?
@@ -155,8 +193,8 @@ impl IdentityDisclosure {
     /// withheld. Nothing configured can widen it, exactly as for [`Self::for_destination`].
     pub fn for_websocket_destination(url: &str) -> Self {
         Self {
-            permitted: is_fluxrouter_url(url)
-                && reqwest::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "wss"),
+            permitted: Url::parse(url)
+                .is_ok_and(|parsed| parsed.scheme() == "wss" && api_host(&parsed)),
         }
     }
 

@@ -16,7 +16,7 @@
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -318,7 +318,6 @@ fn race(a: Role, b: Role) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_path_buf();
     seed(&home, a, b);
-    let exe = std::env::current_exe().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let mut harness = Harness {
         children: Vec::new(),
@@ -328,7 +327,7 @@ fn race(a: Role, b: Role) {
     let roles = [a, b];
     for role in roles {
         let peer = if role == a { b } else { a };
-        let mut cmd = Command::new(&exe);
+        let mut cmd = fuigo_test_support::env::child_command();
         for var in AUTH_ENV {
             cmd.env_remove(var);
         }

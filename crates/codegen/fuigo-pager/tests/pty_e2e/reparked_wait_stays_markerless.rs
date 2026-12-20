@@ -8,9 +8,14 @@ use super::common::*;
 #[cfg(unix)]
 const CANCEL_HINT: &str = "Ctrl+c:cancel";
 
-/// Between-parks sentinel: collapsed execute blocks render "Run <description>", not the command's stdout.
+/// The id-extraction hold and the between-parks command, folded into one row (W-TUI-120).
+/// The fold needs the two to be consecutive, so it also shows that park #1 left no row between them.
 #[cfg(unix)]
-const MIDWORK: &str = "between-parks content";
+const FOLDED: &str = "Ran 2 commands";
+
+/// Parked status cue.
+#[cfg(unix)]
+const PARKED_CUE: &str = "1 command still running";
 
 /// Final scripted answer after park #2's wait returns.
 #[cfg(unix)]
@@ -26,8 +31,13 @@ async fn reparked_wait_stays_markerless() {
     // Gates the id-extraction hold: created once the wait scripts are enqueued.
     let id_ready_flag = content.home().join("repark_id_ready_flag");
 
+    // Also ends when the temp home is deleted, so a failed run leaves no loop behind
     let gated_loop = |flag: &std::path::Path| {
-        format!("while [ ! -e {} ]; do /bin/sleep 0.2; done", flag.display())
+        format!(
+            "while [ -d {} ] && [ ! -e {} ]; do /bin/sleep 0.2; done",
+            content.home().display(),
+            flag.display()
+        )
     };
 
     // Tool call 1: the flag-gated background command.
@@ -102,10 +112,10 @@ async fn reparked_wait_stays_markerless() {
         short_wait_args,
     );
 
-    // Tool call 4: foreground work between the parks (`MIDWORK` is the on-screen sentinel).
+    // Tool call 4: foreground work between the parks (`FOLDED` is the on-screen sentinel once it finishes).
     let midwork_args = json!({
         "command": "echo repark-midwork-done",
-        "description": MIDWORK
+        "description": "between-parks content"
     })
     .to_string();
     let _midwork_turn = expect_tool_turn(
@@ -134,7 +144,7 @@ async fn reparked_wait_stays_markerless() {
     let park_one = wait_until(Duration::from_secs(90), || {
         harness.update(Duration::from_millis(100));
         let screen = harness.screen_contents();
-        screen.contains("1 command still running")
+        screen.contains(PARKED_CUE)
             && screen.contains("send a message to interrupt")
             && !screen.contains("Worked for")
     });
@@ -146,10 +156,10 @@ async fn reparked_wait_stays_markerless() {
     );
 
     harness
-        .wait_for_text(MIDWORK, Duration::from_secs(60))
+        .wait_for_text(FOLDED, Duration::from_secs(60))
         .unwrap_or_else(|_| {
             panic!(
-                "between-parks content never rendered; screen:\n{}\n--- non-system messages ---\n{}",
+                "between-parks command never folded into {FOLDED:?}; screen:\n{}\n--- non-system messages ---\n{}",
                 harness.screen_contents(),
                 dump_non_system_messages(&content.request_bodies())
             )
@@ -168,7 +178,7 @@ async fn reparked_wait_stays_markerless() {
     let park_two = wait_until(Duration::from_secs(30), || {
         harness.update(Duration::from_millis(100));
         let screen = harness.screen_contents();
-        screen.contains("1 command still running") && !screen.contains("Worked for")
+        screen.contains(PARKED_CUE) && !screen.contains("Worked for")
     });
     assert!(
         park_two,
@@ -176,13 +186,25 @@ async fn reparked_wait_stays_markerless() {
         harness.screen_contents()
     );
     let screen = harness.screen_contents();
-    // U+2800 through U+28FF are the braille spinner glyphs
-    let midwork_at = screen
-        .rfind(MIDWORK)
-        .expect("between-parks content on screen");
-    let below_midwork = &screen[midwork_at..];
+    let (_, below_fold) = screen
+        .rsplit_once(FOLDED)
+        .unwrap_or_else(|| panic!("{FOLDED:?} must stay on screen; screen:\n{screen}"));
+    // Nothing else on the folded row, and the cue is the next text under it: neither park wrote a row
     assert!(
-        !below_midwork
+        below_fold
+            .lines()
+            .next()
+            .is_some_and(|l| l.trim().is_empty())
+            && below_fold
+                .trim_start()
+                .lines()
+                .next()
+                .is_some_and(|l| l.contains(PARKED_CUE)),
+        "no transcript row for either park; screen:\n{screen}"
+    );
+    // U+2800 through U+28FF are the braille spinner glyphs
+    assert!(
+        !below_fold
             .chars()
             .any(|c| ('\u{2800}'..='\u{28FF}').contains(&c)),
         "parked look keeps the spinner hidden during park #2; screen:\n{screen}"

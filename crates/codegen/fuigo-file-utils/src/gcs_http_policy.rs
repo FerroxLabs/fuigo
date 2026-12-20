@@ -25,7 +25,9 @@ fn guarded(client: reqwest::Client) -> middleware::ClientWithMiddleware {
 
 #[allow(clippy::disallowed_methods)] // reviewed 0.13 TLS/redirect builder with pre-dispatch middleware
 pub(crate) fn client() -> reqwest::Result<middleware::ClientWithMiddleware> {
-    configure(reqwest::Client::builder()).build().map(guarded)
+    configure(fuigo_extra_ca::proxy_gate!(reqwest::Client::builder()))
+        .build()
+        .map(guarded)
 }
 
 fn configure(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
@@ -64,7 +66,7 @@ pub(crate) fn install_auth_policy() -> anyhow::Result<()> {
     let result = INSTALLED.get_or_init(|| {
         use gcloud_storage::client::google_cloud_auth::http_transport;
         http_transport::install(http_transport::Policy {
-            configure,
+            configure: |builder| configure(fuigo_extra_ca::proxy_gate!(builder)),
             check_url: |url| fuigo_extra_ca::dispatch::check_url(url).map_err(|e| e.to_string()),
         })
     });

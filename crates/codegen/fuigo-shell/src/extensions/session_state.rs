@@ -187,10 +187,13 @@ fn sanitize_summary_for_host(summary: &mut serde_json::Map<String, Value>, id: &
         "fuigo_home",
         crate::session::persistence::fuigo_home_string(),
     );
-    set_or_remove(
-        summary,
-        "sandbox_profile",
-        fuigo_sandbox::configured_profile_name().map(String::from),
+    // This host's stamp, as `remote/pull.rs` saves it: the profile before the block-outside switch and whether
+    // someone chose it, never the remote host's marker.
+    let (profile, explicit) = fuigo_sandbox::session_profile_stamp();
+    set_or_remove(summary, "sandbox_profile", profile.map(String::from));
+    summary.insert(
+        "sandbox_profile_explicit".to_string(),
+        Value::Bool(explicit),
     );
 }
 
@@ -347,6 +350,26 @@ mod tests {
         ] {
             assert!(!summary.contains_key(gone), "{gone} should be dropped");
         }
+    }
+
+    /// R-90: a mirrored import saves this host's profile stamp, not the remote host's explicit marker.
+    #[test]
+    fn rs_sanitize_summary_takes_this_hosts_profile_stamp() {
+        let mut summary = json!({
+            "info": { "id": "s1", "cwd": "/remote" },
+            "sandbox_profile": "off",
+            "sandbox_profile_explicit": true,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        sanitize_summary_for_host(&mut summary, "s-new", "/local");
+        let (profile, explicit) = fuigo_sandbox::session_profile_stamp();
+        assert_eq!(
+            summary.get("sandbox_profile").and_then(Value::as_str),
+            profile
+        );
+        assert_eq!(summary["sandbox_profile_explicit"], json!(explicit));
     }
 
     #[test]

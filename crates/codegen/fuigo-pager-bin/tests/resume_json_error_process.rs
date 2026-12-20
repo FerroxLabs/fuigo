@@ -57,3 +57,33 @@ async fn a_resume_that_fails_before_the_session_opens_prints_one_json_error() {
         "{doc}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_project_resume_uses_the_headless_output_format() {
+    let server = MockInferenceServer::start().await.expect("mock server");
+    server.preset_allow_access();
+    let sandbox = TestSandbox::builder().git().mock_url(server.url()).build();
+    for (resume, format, value, message) in [
+        ("--continue", "--json-schema", "{}", "No session found"),
+        ("--continue", "--output-format", "json", "No session found"),
+        (
+            "--continue",
+            "--output-format",
+            "streaming-json",
+            "No session found",
+        ),
+        ("--resume=-1", "--output-format", "json", "Cannot resume -1"),
+    ] {
+        let mut cmd = tokio::process::Command::new(pager_binary());
+        cmd.args(["-p", "next", "--trust", resume, format, value])
+            .current_dir(sandbox.workspace());
+        let result = run_headless_in_sandbox_borrowed(cmd, &sandbox).await;
+        assert!(!result.timed_out, "{}", result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{}", result.stderr);
+        assert!(result.stderr.contains(message), "{}", result.stderr);
+        let doc: serde_json::Value = serde_json::from_str(&result.stdout)
+            .unwrap_or_else(|e| panic!("{resume} {format} {value}: {e}\n{}", result.stdout));
+        assert_eq!(doc["type"], "error", "{doc}");
+        assert!(doc["message"].as_str().unwrap().contains(message), "{doc}");
+    }
+}

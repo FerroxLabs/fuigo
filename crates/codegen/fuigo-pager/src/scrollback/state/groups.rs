@@ -16,7 +16,7 @@ use std::ops::Range;
 use indexmap::IndexMap;
 
 use super::types::EntryLayoutInfo;
-use super::verb_group::{RunStep, run_step, scan_run_forward};
+use super::verb_group::{RunStep, block_failed, run_step, scan_run_forward};
 use crate::scrollback::block::BlockContent;
 use crate::scrollback::entry::{EntryId, ScrollbackEntry};
 use crate::scrollback::types::DisplayMode;
@@ -150,13 +150,20 @@ fn scan_verb_runs(
             }
         }
 
+        // W-TUI-120: a failed (or denied) command, edit or tool member keeps its group open, so a fold never hides a failure
+        let failed_action = (i..scan.end).any(|j| {
+            entry_at(j).is_some_and(|e| {
+                matches!(run_step(e, show_thinking), RunStep::Member(k) if k.is_action())
+                    && matches!(&e.block, crate::scrollback::block::RenderBlock::ToolCall(b) if block_failed(b))
+            })
+        });
         let first_id = *entries.get_index(i).expect("index within entries").0;
         spans.push(GroupSpan {
             range: i..scan.end,
             kind: GroupKind::VerbRun {
                 members: scan.members,
             },
-            expanded: expanded_groups.contains(&first_id),
+            expanded: failed_action || expanded_groups.contains(&first_id),
         });
         i = scan.end;
     }
@@ -379,6 +386,12 @@ mod tests {
         ScrollbackEntry::new(RenderBlock::execute("ls")).with_display_mode(DisplayMode::Collapsed)
     }
 
+    /// A collapsed user `!` command: groupable, never verb-folded (W-TUI-120), so it stays truncation filler.
+    fn plain_cmd() -> ScrollbackEntry {
+        ScrollbackEntry::new(RenderBlock::bash_execute("ls"))
+            .with_display_mode(DisplayMode::Collapsed)
+    }
+
     fn thought() -> ScrollbackEntry {
         ScrollbackEntry::new(RenderBlock::thinking("hmm")).with_display_mode(DisplayMode::Collapsed)
     }
@@ -419,7 +432,7 @@ mod tests {
     fn verb_run_breaks_truncation_and_both_spans_project() {
         let mut list = vec![skill_read(), skill_read()];
         for i in 0..19 {
-            list.push(if i % 3 == 2 { thought() } else { execute() });
+            list.push(if i % 3 == 2 { thought() } else { plain_cmd() });
         }
         let entries = map(list);
         let mut layout = seeded_layout(entries.len());
@@ -463,9 +476,48 @@ mod tests {
         }
     }
 
+    /// W-TUI-120: two or more consecutive command/edit/MCP/other rows fold into one verb run; a lone command keeps its
+    /// own row; a failed member keeps its group expanded so the failure is never hidden.
+    #[test]
+    fn w_tui_120_consecutive_action_rows_fold() {
+        let entries = map(vec![execute(), execute()]);
+        let spans = scan(&entries, 10, &HashSet::new(), true, true);
+        assert_eq!(
+            spans,
+            vec![GroupSpan {
+                range: 0..2,
+                kind: GroupKind::VerbRun { members: 2 },
+                expanded: false,
+            }]
+        );
+        let refs: Vec<&ScrollbackEntry> = entries.values().collect();
+        let label = super::super::verb_group::verb_group_header_label(
+            &refs,
+            0,
+            refs.len(),
+            true,
+            &crate::theme::Theme::current(),
+        );
+        assert_eq!(label.text, "Ran 2 commands");
+
+        let lone = map(vec![execute()]);
+        assert!(scan(&lone, 10, &HashSet::new(), true, true).is_empty());
+
+        let failed = ScrollbackEntry::new(RenderBlock::execute_with_output(
+            "false",
+            "",
+            Some("exit 1"),
+        ))
+        .with_display_mode(DisplayMode::Collapsed);
+        let with_failure = map(vec![execute(), failed]);
+        let spans = scan(&with_failure, 10, &HashSet::new(), true, true);
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].expanded, "a failed member keeps its group open");
+    }
+
     #[test]
     fn runs_at_or_under_budget_produce_no_truncation_span() {
-        let entries = map((0..11).map(|_| execute()).collect());
+        let entries = map((0..11).map(|_| plain_cmd()).collect());
         let mut layout = seeded_layout(entries.len());
         let spans = scan_and_project(&entries, &mut layout, 10, &HashSet::new());
         assert!(spans.is_empty());
@@ -509,7 +561,7 @@ mod tests {
 
     #[test]
     fn expanded_truncation_becomes_collapse_header_counting_rest() {
-        let entries = map((0..13).map(|_| execute()).collect());
+        let entries = map((0..13).map(|_| plain_cmd()).collect());
         let mut layout = seeded_layout(entries.len());
         let expanded: HashSet<EntryId> = [EntryId::new(0)].into();
         let spans = scan_and_project(&entries, &mut layout, 10, &expanded);
@@ -529,9 +581,9 @@ mod tests {
     #[test]
     fn hidden_thinking_flows_through_truncation_without_participating() {
         // 12 executes with a hidden thought interleaved: the run still truncates, the thought neither counts nor gets written
-        let mut list: Vec<ScrollbackEntry> = (0..6).map(|_| execute()).collect();
+        let mut list: Vec<ScrollbackEntry> = (0..6).map(|_| plain_cmd()).collect();
         list.push(thought());
-        list.extend((0..6).map(|_| execute()));
+        list.extend((0..6).map(|_| plain_cmd()));
         let entries = map(list);
         let mut layout = seeded_layout(entries.len());
         let spans = scan(
@@ -585,6 +637,73 @@ mod tests {
         assert!(spans.len() >= 2);
         for pair in spans.windows(2) {
             assert!(pair[0].range.end <= pair[1].range.start);
+        }
+    }
+
+    /// R-449: an MCP row showing a screenshot thumbnail (use_tool or direct call) never folds into a verb
+    /// run, so the run's header cannot hide the image; without graphics the same rows fold as before.
+    #[test]
+    fn mcp_thumbnail_rows_stay_out_of_verb_runs() {
+        use crate::scrollback::blocks::tool::{OtherToolCallBlock, UseToolCallBlock};
+        use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+        // The overlay check reads the process-wide minimal-mode switch; hold the lock its tests flip it under.
+        let _modes = crate::theme::cache::pin_theme();
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("1.mcp.png");
+        image::RgbaImage::from_pixel(64, 32, image::Rgba([1, 2, 3, 255]))
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        let row = |block: ToolCallBlock| {
+            ScrollbackEntry::new(RenderBlock::ToolCall(block))
+                .with_display_mode(DisplayMode::Collapsed)
+        };
+        let use_tool = |image: bool| {
+            let mut b = UseToolCallBlock::new("playwright__browser_click");
+            if image {
+                b.image_ref = crate::prompt_images::ScrollbackImageRef::from_path(&png);
+            }
+            row(ToolCallBlock::UseTool(b))
+        };
+        let direct = |image: bool| {
+            let mut b = OtherToolCallBlock::new("playwright__browser_click", "");
+            if image {
+                b.mcp_preview = crate::prompt_images::ScrollbackImageRef::from_path(&png);
+            }
+            row(ToolCallBlock::Other(b))
+        };
+        let rows = || {
+            map(vec![
+                use_tool(false),
+                use_tool(false),
+                use_tool(true),
+                direct(false),
+                direct(false),
+                direct(true),
+            ])
+        };
+        let folded = |i: usize| {
+            scan(&rows(), 50, &HashSet::new(), true, true)
+                .iter()
+                .any(|s| s.range.contains(&i))
+        };
+        {
+            let _g = set_protocol_for_test(GraphicsProtocol::Kitty);
+            assert!(folded(0) && folded(3), "the plain MCP rows still fold");
+            assert!(
+                !folded(2),
+                "the use_tool screenshot row stays out of the run"
+            );
+            assert!(
+                !folded(5),
+                "the direct-call screenshot row stays out of the run"
+            );
+        }
+        {
+            let _g = set_protocol_for_test(GraphicsProtocol::None);
+            assert!(
+                folded(2) && folded(5),
+                "without graphics every row folds as before"
+            );
         }
     }
 }

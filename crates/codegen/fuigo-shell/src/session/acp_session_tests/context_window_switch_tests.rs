@@ -25,6 +25,8 @@ fn switch(selection: SwitchContextWindow, supported: &[u64]) -> ContextWindowSwi
     ContextWindowSwitch {
         selection,
         supported: supported.iter().copied().map(w).collect(),
+        auto: false,
+        origin_auto: None,
     }
 }
 
@@ -65,7 +67,7 @@ async fn selection_applies_to_the_sampling_config_and_is_persisted() {
                     false,
                     false,
                     true,
-                    85,
+                    85.into(),
                     switch(
                         SwitchContextWindow::Set(Some(w(400_000))),
                         &[100_000, 400_000],
@@ -108,7 +110,7 @@ async fn a_window_the_model_does_not_list_is_refused_and_forgotten() {
                     false,
                     false,
                     true,
-                    85,
+                    85.into(),
                     switch(
                         SwitchContextWindow::Set(Some(w(400_000))),
                         &[100_000, 400_000],
@@ -126,7 +128,7 @@ async fn a_window_the_model_does_not_list_is_refused_and_forgotten() {
                     false,
                     false,
                     true,
-                    85,
+                    85.into(),
                     switch(
                         SwitchContextWindow::Set(Some(w(900_000))),
                         &[100_000, 400_000],
@@ -161,7 +163,7 @@ async fn a_plain_switch_carries_the_selection_only_while_the_new_model_lists_it(
                     false,
                     false,
                     true,
-                    85,
+                    85.into(),
                     switch(
                         SwitchContextWindow::Set(Some(w(400_000))),
                         &[100_000, 400_000],
@@ -178,7 +180,7 @@ async fn a_plain_switch_carries_the_selection_only_while_the_new_model_lists_it(
                     false,
                     false,
                     true,
-                    85,
+                    85.into(),
                     switch(SwitchContextWindow::Preserve, &[200_000, 400_000]),
                 )
                 .await
@@ -193,7 +195,7 @@ async fn a_plain_switch_carries_the_selection_only_while_the_new_model_lists_it(
                     false,
                     false,
                     true,
-                    85,
+                    85.into(),
                     switch(SwitchContextWindow::Preserve, &[128_000]),
                 )
                 .await
@@ -224,7 +226,7 @@ async fn selected_window_is_the_compaction_basis_and_survives_server_overflow_ru
                     false,
                     false,
                     true,
-                    80,
+                    80.into(),
                     switch(
                         SwitchContextWindow::Set(Some(w(400_000))),
                         &[100_000, 400_000],
@@ -265,4 +267,137 @@ async fn selected_window_is_the_compaction_basis_and_survives_server_overflow_ru
             assert!(cleared);
         })
         .await;
+}
+
+async fn switch_threshold(
+    actor: &Arc<SessionActor>,
+    selection: SwitchContextWindow,
+    model: Option<&crate::agent::config::ModelInfo>,
+) -> (u64, u8) {
+    let threshold = crate::util::config::resolve_auto_compact_threshold(
+        &crate::agent::config::Config::default(),
+        "wide",
+        model,
+    );
+    let window = model.map_or(1_000_000, |info| info.context_window.get());
+    actor
+        .handle_set_session_model(
+            target("wide", window),
+            false,
+            false,
+            false,
+            true,
+            threshold,
+            switch(selection, &[256_000, 1_000_000, 2_000_000]),
+        )
+        .await
+        .unwrap();
+    let info = actor.build_session_info().await.context;
+    (info.total, info.auto_compact_threshold_percent)
+}
+
+async fn with_threshold_test(test: impl std::future::Future<Output = ()>) {
+    if !fuigo_test_support::env::rerun_in_own_process() {
+        let _home = fuigo_test_support::FuigoHome::new();
+        let _percent = fuigo_test_support::EnvGuard::unset("FUIGO_AUTO_COMPACT_THRESHOLD_PERCENT");
+        let _cap = fuigo_test_support::EnvGuard::unset("FUIGO_AUTO_COMPACT_MAX_TOKENS");
+        tokio::task::LocalSet::new().run_until(test).await;
+    }
+}
+
+async fn threshold_actor(total_tokens: u64, window: u64) -> SessionActor {
+    let (gateway, _) = mpsc::unbounded_channel();
+    let (persistence, _) = mpsc::unbounded_channel();
+    create_test_actor(total_tokens, window, 85, gateway, persistence).await
+}
+
+#[tokio::test]
+async fn cap_uses_the_actor_window_after_selection_and_override() {
+    with_threshold_test(async {
+        for (window_override, expected) in
+            [(None, (256_000, 85)), (Some(w(2_000_000)), (2_000_000, 20))]
+        {
+            let mut actor = threshold_actor(1_000, 100_000).await;
+            actor.compaction.context_window_override = window_override;
+            let selection = SwitchContextWindow::Set(Some(w(256_000)));
+            let current = switch_threshold(&Arc::new(actor), selection, None).await;
+            assert_eq!(current, expected);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cap_applies_on_restore_with_saved_window() {
+    with_threshold_test(async {
+        let actor = Arc::new(threshold_actor(1_000, 100_000).await);
+        actor
+            .compaction
+            .context_window_selection
+            .store(2_000_000, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            switch_threshold(&actor, SwitchContextWindow::Preserve, None).await,
+            (2_000_000, 20)
+        );
+        let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+        cfg.context_window = w(500_000);
+        actor.chat_state_handle.update_sampling_config(cfg);
+        let info = actor.build_session_info().await.context;
+        assert_eq!(
+            (info.total, info.auto_compact_threshold_percent),
+            (500_000, 80)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn r368_headless_switch_keeps_the_catalog_percentage() {
+    with_threshold_test(async {
+        let mut actor = threshold_actor(600_000, 256_000).await;
+        actor.startup_hints.non_interactive = true;
+        let actor = Arc::new(actor);
+        let mut model = crate::agent::config::ModelInfo::fallback("wide");
+        model.context_window = w(256_000);
+        let selection = SwitchContextWindow::Set(Some(w(1_000_000)));
+        let current = switch_threshold(&actor, selection, Some(&model)).await;
+        assert_eq!(current, (1_000_000, 85));
+        assert!(actor.check_auto_compact_needed().await.is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn r368_trigger_and_prefire_use_consistent_switch_settings() {
+    with_threshold_test(async {
+        let actor = threshold_actor(60_000, 256_000).await;
+        let mut next = actor.chat_state_handle.get_sampling_config().await.unwrap();
+        next.context_window = w(2_000_000);
+        let threshold = crate::util::config::resolve_auto_compact_threshold(
+            &crate::agent::config::Config::default(),
+            "test",
+            None,
+        );
+        actor.set_compaction_threshold(256_000, threshold.clone());
+        let (trigger, prefire, ()) = tokio::join!(
+            biased;
+            actor.check_auto_compact_needed(),
+            actor.should_prefire_two_pass(),
+            async {
+                // The preceding futures have queued their first reads. Publish the switch before their next reads.
+                actor.set_compaction_threshold(next.context_window.get(), threshold);
+                actor.chat_state_handle.update_sampling_config(next);
+            },
+        );
+        assert_eq!((trigger.is_some(), prefire), (false, false));
+        assert_eq!(
+            actor
+                .build_session_info()
+                .await
+                .context
+                .auto_compact_threshold_percent,
+            20
+        );
+    })
+    .await;
 }

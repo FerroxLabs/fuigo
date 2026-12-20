@@ -391,6 +391,8 @@ fn judge(
             base_policy: policy,
             base_prompt_policy: prompt_policy,
             cwd,
+            session_cwd: cwd,
+            shell_cwd: None,
             display_cwd: None,
             yolo: false,
             default_prompts: true,
@@ -400,6 +402,7 @@ fn judge(
             patch_targets: &[],
             read_spellings: &[],
             sandbox_cover: cover,
+            outside: None,
         },
     )
 }
@@ -782,6 +785,8 @@ fn default_config_decisions_are_pinned() {
             base_policy: None,
             base_prompt_policy: PromptPolicy::Ask,
             cwd: &cwd,
+            session_cwd: &cwd,
+            shell_cwd: None,
             display_cwd: None,
             yolo: false,
             default_prompts: false,
@@ -791,6 +796,7 @@ fn default_config_decisions_are_pinned() {
             patch_targets: &[],
             read_spellings: &[],
             sandbox_cover: None,
+            outside: None,
         };
         assert_eq!(
             hub_policy_verdict(&bash(cmd), &ctx),

@@ -20,7 +20,7 @@ steps:
     timeout_ms: 20000
   - action: paste_clipboard_image
     image: memory_test_image
-  - action: assert_contains
+  - action: wait_for_text
     text: "Image #1"
   # Move cursor to image chip to trigger overlay preview graphics.
   - action: keys

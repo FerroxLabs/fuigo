@@ -2,8 +2,10 @@
 
 use super::*;
 use crate::app::dispatch::{recap_unavailable_toast, scrollback_has_user_messages};
+use crate::views::btw_overlay::{BtwOverlayState, BtwSavedAnswer, BtwSavedHistory};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
-fn send_minimal_btw(app: &mut AppView, question: &str) -> uuid::Uuid {
+fn send_btw(app: &mut AppView, question: &str) -> uuid::Uuid {
     match dispatch(
         Action::SendBtw {
             question: question.into(),
@@ -19,15 +21,27 @@ fn send_minimal_btw(app: &mut AppView, question: &str) -> uuid::Uuid {
                 ..
             },
         ] => *id,
-        other => panic!("expected correlated minimal /btw effect, got {other:?}"),
+        other => panic!("expected one correlated /btw effect, got {other:?}"),
     }
 }
 
-fn esc() -> crossterm::event::Event {
-    crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
-        crossterm::event::KeyCode::Esc,
-        crossterm::event::KeyModifiers::NONE,
-    ))
+fn btw_key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn esc() -> Event {
+    btw_key(KeyCode::Esc)
+}
+
+fn answer_btw(app: &mut AppView, request_id: uuid::Uuid, answer: &str) {
+    dispatch(
+        Action::TaskComplete(TaskResult::BtwResponse {
+            agent_id: AgentId(0),
+            result: Ok(answer.into()),
+            request_id: Some(request_id),
+        }),
+        app,
+    );
 }
 
 #[test]
@@ -228,17 +242,17 @@ fn fullscreen_btw_response_after_esc_does_not_reopen_the_panel() {
         &mut app,
     );
     assert!(matches!(
-        app.agents[&id].btw_state,
+        app.agents[&id].active_btw_state(),
         Some(crate::views::btw_overlay::BtwOverlayState::Loading { .. })
     ));
     app.agents.get_mut(&id).unwrap().active_pane = crate::app::agent_view::AgentPane::Prompt;
 
-    let request_id = app.agents[&id]
-        .btw_request_id
+    let request_id = app.agents[&id].btw_tabs[0]
+        .request_id
         .expect("fullscreen /btw has an id");
 
     let _ = app.handle_input(&esc());
-    assert!(app.agents[&id].btw_state.is_none());
+    assert!(app.agents[&id].active_btw_state().is_none());
 
     dispatch(
         Action::TaskComplete(TaskResult::BtwResponse {
@@ -250,7 +264,7 @@ fn fullscreen_btw_response_after_esc_does_not_reopen_the_panel() {
     );
 
     assert!(
-        app.agents[&id].btw_state.is_none(),
+        app.agents[&id].active_btw_state().is_none(),
         "a late answer must not reopen a cancelled /btw panel"
     );
 }
@@ -305,7 +319,7 @@ fn fullscreen_btw_esc_after_answer_sends_no_cancel() {
         },
         &mut app,
     );
-    let request_id = app.agents[&id].btw_request_id;
+    let request_id = app.agents[&id].btw_tabs[0].request_id;
     dispatch(
         Action::TaskComplete(TaskResult::BtwResponse {
             agent_id: id,
@@ -318,89 +332,259 @@ fn fullscreen_btw_esc_after_answer_sends_no_cancel() {
 
     let _ = app.handle_input(&esc());
 
-    assert!(app.agents[&id].btw_state.is_none());
+    assert!(app.agents[&id].active_btw_state().is_none());
     assert!(app.pending_effects.is_empty());
 }
 
-/// A second `/btw` while the first still loads: the first answer, delivered late, is dropped and the second panel keeps waiting for its own answer.
 #[test]
-fn fullscreen_late_first_btw_answer_never_lands_in_the_second_panel() {
-    use crate::views::btw_overlay::BtwOverlayState;
+fn fullscreen_btw_second_question_leaves_both_in_flight() {
+    let mut app = test_app_with_agent();
+    let first = send_btw(&mut app, "first");
+    let second = send_btw(&mut app, "second");
+
+    let agent = &app.agents[&AgentId(0)];
+    assert_ne!(first, second);
+    assert_eq!(agent.btw_tabs.len(), 2);
+    for (tab, id) in agent.btw_tabs.iter().zip([first, second]) {
+        assert_eq!(tab.request_id, Some(id));
+        assert!(matches!(tab.state, BtwOverlayState::Loading { .. }));
+    }
+    assert_eq!(agent.active_btw_tab, 1);
+}
+
+#[test]
+fn fullscreen_btw_routes_each_answer_in_either_order() {
+    for reverse in [false, true] {
+        let mut app = test_app_with_agent();
+        let first = send_btw(&mut app, "first");
+        let second = send_btw(&mut app, "second");
+        let mut replies = [(first, "one"), (second, "two")];
+        if reverse {
+            replies.reverse();
+        }
+        for (index, (request, answer)) in replies.into_iter().enumerate() {
+            answer_btw(&mut app, request, answer);
+            if index == 0 {
+                let agent = &app.agents[&AgentId(0)];
+                let outstanding = if reverse { first } else { second };
+                assert!(agent.btw_tabs.iter().any(|tab| {
+                    tab.request_id == Some(outstanding)
+                        && matches!(tab.state, BtwOverlayState::Loading { .. })
+                }));
+            }
+        }
+        let agent = &app.agents[&AgentId(0)];
+        assert_eq!(agent.btw_tabs.len(), 2);
+        for (tab, (q, a)) in agent
+            .btw_tabs
+            .iter()
+            .zip([("first", "one"), ("second", "two")])
+        {
+            assert!(
+                matches!(&tab.state, BtwOverlayState::Done {question, content, ..}
+                if question == q && content.text() == a)
+            );
+        }
+        assert_eq!(agent.active_btw_tab, 1);
+    }
+}
+
+#[test]
+fn r376_btw_answers_leave_typing_and_suggestions_with_the_prompt() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let send = |app: &mut AppView, q: &str| {
-        dispatch(
-            Action::SendBtw {
-                question: q.into(),
-                images: Vec::new(),
-            },
-            app,
-        )
-    };
-    let first_effects = send(&mut app, "first question");
-    let [
-        Effect::SendBtw {
-            request_id: Some(first),
-            ..
-        },
-    ] = first_effects.as_slice()
-    else {
-        panic!("expected one /btw send, got {first_effects:?}");
-    };
-    let first = *first;
-    let second_effects = send(&mut app, "second question");
-    let [
-        Effect::CancelBtw {
-            request_id: cancelled,
-            ..
-        },
-        Effect::SendBtw {
-            request_id: Some(second),
-            ..
-        },
-    ] = second_effects.as_slice()
-    else {
-        panic!("expected cancel of the first then send of the second, got {second_effects:?}");
-    };
-    let second = *second;
+    app.agents.get_mut(&id).unwrap().active_pane = ActivePane::Prompt;
+    let first = send_btw(&mut app, "first");
+    let second = send_btw(&mut app, "second");
+    answer_btw(&mut app, second, "second answer");
+    let _ = app.handle_input(&btw_key(KeyCode::Char('x')));
     assert_eq!(
-        *cancelled, first,
-        "the superseded request is cancelled on the shell"
+        app.agents[&id].prompt.text(),
+        "x",
+        "the reply must leave typing in the prompt"
     );
-    assert_ne!(first, second, "every /btw request has its own id");
+    assert_eq!(app.agents[&id].btw_tabs.len(), 2);
 
+    let _ = app.handle_input(&btw_key(KeyCode::Backspace));
+    let _ = app.handle_input(&btw_key(KeyCode::Left));
+    assert_eq!(app.agents[&id].active_btw_tab, 1);
+    crate::appearance::cache::set_prompt_suggestions(true);
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent
+        .prompt
+        .prompt_suggestion
+        .set_suggestion_for_test("run the tests");
+    agent.refresh_prompt_suggestion_gate();
+    assert!(agent.prompt.prompt_suggestion_visible());
+    let _ = app.handle_input(&btw_key(KeyCode::Right));
+    assert_eq!(app.agents[&id].prompt.text(), "run the tests");
+
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent
+        .prompt
+        .prompt_suggestion
+        .set_suggestion_for_test("run the tests again");
+    let _ = app.handle_input(&btw_key(KeyCode::F(4)));
+    let _ = app.handle_input(&btw_key(KeyCode::Right));
+    assert_eq!(app.agents[&id].prompt.text(), "run the tests again");
+    let _ = app.handle_input(&btw_key(KeyCode::F(4)));
+    assert!(app.agents[&id].btw_tabs_focused());
+    let _ = app.handle_input(&btw_key(KeyCode::Left));
+    assert_eq!(app.agents[&id].active_btw_tab, 0);
+    answer_btw(&mut app, first, "first answer");
+    assert!(
+        app.agents[&id].btw_tabs_focused(),
+        "a reply preserves deliberate focus"
+    );
+    let _ = app.handle_input(&btw_key(KeyCode::Char('x')));
+    assert_eq!(app.agents[&id].btw_tabs.len(), 1);
+    assert_eq!(app.agents[&id].prompt.text(), "run the tests again");
+}
+
+#[test]
+fn r376_btw_restored_text_is_scrubbed_before_display_and_folding() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let binding_epoch = app.agents[&id].session_binding_epoch;
+    app.agents.get_mut(&id).unwrap().active_pane = ActivePane::Prompt;
+    app.agents.get_mut(&id).unwrap().btw_history_pending = true;
     dispatch(
-        Action::TaskComplete(TaskResult::BtwResponse {
+        Action::TaskComplete(TaskResult::BtwHistoryLoaded {
             agent_id: id,
-            result: Ok("first answer".into()),
-            request_id: Some(first),
+            binding_epoch,
+            result: Ok(BtwSavedHistory {
+                truncated: None,
+                answers: vec![BtwSavedAnswer {
+                    question: "\x1b[31mquestion\x1b[0m\x07\u{202e}".into(),
+                    answer: "\x1b[31mline one\x1b[0m\x07\u{2068}\nline two\u{2069}".into(),
+                }],
+            }),
         }),
         &mut app,
     );
+    let Some(BtwOverlayState::Done {
+        question, content, ..
+    }) = app.agents[&id].active_btw_state()
+    else {
+        panic!("expected a restored answer");
+    };
+    assert_eq!(question.trim(), "question");
+    assert_eq!(content.text(), "line one\nline two");
+
+    let _ = app.handle_input(&esc());
+    let agent = &app.agents[&id];
+    let block = agent
+        .scrollback
+        .iter_entries()
+        .find_map(|(_, entry)| match &entry.block {
+            RenderBlock::Btw(block) => Some(block),
+            _ => None,
+        })
+        .expect("dismissal folds the restored answer into scrollback");
+    assert_eq!(block.question.trim(), "question");
+    assert_eq!(block.content().text(), "line one\nline two");
+}
+
+#[test]
+fn fullscreen_btw_hidden_answer_is_unread_until_arrow_navigation_shows_it() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    app.agents.get_mut(&id).unwrap().active_pane = ActivePane::Prompt;
+    let first = send_btw(&mut app, "first");
+    let second = send_btw(&mut app, "second");
+
+    answer_btw(&mut app, first, "first answer");
+    let agent = &app.agents[&id];
+    assert!(agent.btw_tabs[0].unread);
+    assert_eq!(agent.active_btw_tab, 1);
     assert!(
-        matches!(
-            &app.agents[&id].btw_state,
-            Some(BtwOverlayState::Loading { question }) if question == "second question"
-        ),
-        "a late first answer must leave the second panel waiting, got {:?}",
-        app.agents[&id].btw_state
+        agent.active_pane != crate::app::agent_view::AgentPane::Btw,
+        "a hidden reply leaves focus with the composer"
     );
 
+    let _ = app.handle_input(&btw_key(KeyCode::F(4)));
+    let _ = app.handle_input(&btw_key(KeyCode::Left));
+    assert_eq!(app.agents[&id].active_btw_tab, 0);
+    assert!(!app.agents[&id].btw_tabs[0].unread);
+    answer_btw(&mut app, second, "second answer");
+    assert!(app.agents[&id].btw_tabs[1].unread);
+    let _ = app.handle_input(&btw_key(KeyCode::Right));
+    assert_eq!(app.agents[&id].active_btw_tab, 1);
+    assert!(!app.agents[&id].btw_tabs[1].unread);
+}
+
+#[test]
+fn fullscreen_btw_resume_reopens_five_done_tabs_once_for_the_loaded_session() {
+    let mut app = test_app();
+    let id = AgentId(0);
+    let session_id = acp::SessionId::new("btw-resume");
     dispatch(
-        Action::TaskComplete(TaskResult::BtwResponse {
+        Action::LoadSession(session_id.to_string(), None, false),
+        &mut app,
+    );
+    let effects = dispatch(
+        Action::TaskComplete(TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
+            attempt: 0,
             agent_id: id,
-            result: Ok("second answer".into()),
-            request_id: Some(second),
+            session_id: session_id.clone(),
+            models: None,
+            code_restored: false,
+            restore_summary: None,
+            restore_degree: None,
+            running_prompt_id: None,
+            scheduler_background_loops: None,
         }),
         &mut app,
     );
-    assert!(
-        matches!(
-            &app.agents[&id].btw_state,
-            Some(BtwOverlayState::Done { question, .. }) if question == "second question"
-        ),
-        "the second panel takes its own answer"
-    );
+    let binding_epoch = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::FetchBtwHistory {
+                agent_id,
+                session_id: sid,
+                binding_epoch,
+            } if *agent_id == id && *sid == session_id => Some(*binding_epoch),
+            _ => None,
+        })
+        .expect("resume must request the loaded session's side answers");
+    let restored = || {
+        Action::TaskComplete(TaskResult::BtwHistoryLoaded {
+            agent_id: id,
+            binding_epoch,
+            result: Ok(BtwSavedHistory {
+                truncated: Some(true),
+                answers: (2..=6)
+                    .rev()
+                    .map(|i| BtwSavedAnswer {
+                        question: format!("question {i}"),
+                        answer: format!("answer {i}"),
+                    })
+                    .collect(),
+            }),
+        })
+    };
+    dispatch(restored(), &mut app);
+    dispatch(restored(), &mut app);
+
+    let agent = &app.agents[&id];
+    assert!(agent.btw_history_truncated);
+    assert_eq!(agent.btw_tabs.len(), 5);
+    assert_eq!(agent.active_btw_tab, 4);
+    for (tab, i) in agent.btw_tabs.iter().zip(2..=6) {
+        assert!(
+            matches!(&tab.state, BtwOverlayState::Done {question, content, ..}
+            if *question == format!("question {i}") && content.text() == format!("answer {i}"))
+        );
+        assert!(!tab.unread);
+    }
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent.active_pane = crate::app::agent_view::AgentPane::Btw;
+    agent.bind_session_id(acp::SessionId::new("replacement"));
+    dispatch(restored(), &mut app);
+    assert!(app.agents[&id].btw_tabs.is_empty());
+    assert!(app.agents[&id].active_pane != crate::app::agent_view::AgentPane::Btw);
 }
 
 #[test]
@@ -409,7 +593,7 @@ fn minimal_btw_response_after_esc_is_ignored() {
     app.screen_mode = crate::app::ScreenMode::Minimal;
     let id = AgentId(0);
     app.agents.get_mut(&id).unwrap().active_pane = crate::app::agent_view::AgentPane::Prompt;
-    let request_id = send_minimal_btw(&mut app, "side question");
+    let request_id = send_btw(&mut app, "side question");
 
     let _ = app.handle_input(&esc());
     assert!(app.agents[&id].btw_state.is_none());
@@ -432,7 +616,7 @@ fn minimal_done_dismisses_to_exactly_one_btw_block() {
     app.screen_mode = crate::app::ScreenMode::Minimal;
     let id = AgentId(0);
     app.agents.get_mut(&id).unwrap().active_pane = ActivePane::Prompt;
-    let request_id = send_minimal_btw(&mut app, "original question");
+    let request_id = send_btw(&mut app, "original question");
     dispatch(
         Action::TaskComplete(TaskResult::BtwResponse {
             agent_id: id,
@@ -465,11 +649,11 @@ fn minimal_btw_requests_stay_independent_across_two_agents() {
     let second = AgentId(1);
     insert_placeholder_agent(&mut app, second);
 
-    let first_old = send_minimal_btw(&mut app, "first old");
-    let first_current = send_minimal_btw(&mut app, "first new");
+    let first_old = send_btw(&mut app, "first old");
+    let first_current = send_btw(&mut app, "first new");
 
     switch_to_agent(&mut app, second, SwitchCause::Picker);
-    let second_request = send_minimal_btw(&mut app, "second");
+    let second_request = send_btw(&mut app, "second");
 
     // Deliver the background first-agent responses while the second agent is active.
     dispatch(
@@ -525,9 +709,9 @@ fn minimal_btw_requests_stay_independent_across_two_agents() {
 
     // Reverse delivery order on fresh requests: active second completes first, then the background first response still resolves only the first panel
     switch_to_agent(&mut app, first, SwitchCause::Picker);
-    let first_request = send_minimal_btw(&mut app, "first reverse");
+    let first_request = send_btw(&mut app, "first reverse");
     switch_to_agent(&mut app, second, SwitchCause::Picker);
-    let second_request = send_minimal_btw(&mut app, "second reverse");
+    let second_request = send_btw(&mut app, "second reverse");
     dispatch(
         Action::TaskComplete(TaskResult::BtwResponse {
             agent_id: second,
@@ -557,39 +741,32 @@ fn minimal_btw_requests_stay_independent_across_two_agents() {
 }
 
 #[test]
-fn fullscreen_btw_response_after_dismiss_is_dropped() {
+fn fullscreen_btw_closing_one_tab_cancels_only_its_request_and_drops_its_late_reply() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let effects = dispatch(
-        Action::SendBtw {
-            question: "side question".into(),
-            images: Vec::new(),
-        },
-        &mut app,
-    );
+    app.agents.get_mut(&id).unwrap().active_pane = ActivePane::Prompt;
+    let keep = send_btw(&mut app, "keep");
+    let close = send_btw(&mut app, "close");
+    let _ = app.handle_input(&btw_key(KeyCode::F(4)));
+    let _ = app.handle_input(&btw_key(KeyCode::Left));
+    let _ = app.handle_input(&btw_key(KeyCode::Right));
+
+    let _ = app.handle_input(&btw_key(KeyCode::Char('x')));
     assert!(matches!(
-        effects.as_slice(),
-        [Effect::SendBtw {
-            request_id: Some(_),
-            ..
-        }]
+        app.pending_effects.as_slice(),
+        [Effect::CancelBtw { request_id, .. }] if *request_id == close
     ));
-    let sent_id = app.agents[&id].btw_request_id;
-    app.agents.get_mut(&id).unwrap().btw_state = None;
-
-    dispatch(
-        Action::TaskComplete(TaskResult::BtwResponse {
-            agent_id: id,
-            result: Ok("late".into()),
-            request_id: sent_id,
-        }),
-        &mut app,
-    );
-
-    assert!(
-        app.agents[&id].btw_state.is_none(),
-        "a late answer must not reopen a dismissed /btw panel"
-    );
+    answer_btw(&mut app, close, "too late");
+    let agent = &app.agents[&id];
+    assert_eq!(agent.btw_tabs.len(), 1);
+    assert_eq!(agent.btw_tabs[0].request_id, Some(keep));
+    assert!(matches!(
+        agent.active_btw_state(),
+        Some(BtwOverlayState::Loading { .. })
+    ));
+    answer_btw(&mut app, keep, "still listening");
+    assert!(matches!(app.agents[&id].active_btw_state(),
+        Some(BtwOverlayState::Done {content, ..}) if content.text() == "still listening"));
 }
 
 #[test]
@@ -2644,4 +2821,209 @@ fn ctrl_y_on_question_card_does_not_close_and_yanks_in_input_mode() {
         "cut me",
         "Ctrl+Y pastes the cut text back"
     );
+}
+
+fn history_done(
+    id: AgentId,
+    binding_epoch: u32,
+    result: Result<BtwSavedHistory, String>,
+) -> Action {
+    Action::TaskComplete(TaskResult::BtwHistoryLoaded {
+        agent_id: id,
+        binding_epoch,
+        result,
+    })
+}
+
+fn held_question_app() -> (AppView, AgentId, u32) {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let agent = app.agents.get_mut(&id).unwrap();
+    if agent.session.session_id.is_none() {
+        agent.bind_session_id(acp::SessionId::new("held-sid"));
+    }
+    agent.btw_history_pending = true;
+    agent
+        .session
+        .enqueue_side_question("held question", Vec::new(), Vec::new(), false);
+    let epoch = agent.session_binding_epoch;
+    (app, id, epoch)
+}
+
+fn sends_btw(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| matches!(e, Effect::SendBtw { .. }))
+}
+
+/// R-415: the bridge fails lost requests BEFORE the status change, so the failure arrives with `reconnect_pending` still false.
+#[test]
+fn r415_history_lost_with_the_connection_keeps_the_question_held_for_the_next_connection() {
+    let (mut app, id, epoch) = held_question_app();
+    let lost = crate::acp::leader_bridge::LOST_REQUEST_ERROR_MESSAGE.to_string();
+    assert!(!app.reconnect_pending);
+    let effects = dispatch(history_done(id, epoch, Err(lost)), &mut app);
+    assert!(
+        !sends_btw(&effects),
+        "no send into a dead connection: {effects:?}"
+    );
+    assert_eq!(app.agents[&id].session.pending_prompts.len(), 1);
+    assert!(!app.agents[&id].btw_history_loaded);
+
+    // The status change arrives second, then the connection comes back: nothing releases the row until history is asked again.
+    app.reconnect_pending = true;
+    app.reconnect_pending = false;
+    assert!(super::super::notes::release_held_btw_after_load(&mut app, id).is_empty());
+    assert_eq!(app.agents[&id].session.pending_prompts.len(), 1);
+
+    let agent = app.agents.get_mut(&id).unwrap();
+    let fetch = super::super::notes::fetch_btw_history_after_load(agent);
+    let Some(Effect::FetchBtwHistory { binding_epoch, .. }) = fetch else {
+        panic!("the next connection must ask for history again, got {fetch:?}");
+    };
+    let effects = dispatch(
+        history_done(id, binding_epoch, Ok(Default::default())),
+        &mut app,
+    );
+    assert!(
+        sends_btw(&effects),
+        "the answer releases the held question: {effects:?}"
+    );
+    assert!(app.agents[&id].session.pending_prompts.is_empty());
+}
+
+#[test]
+fn r415_history_failure_on_a_healthy_connection_is_final_and_releases_the_question() {
+    let (mut app, id, epoch) = held_question_app();
+    let effects = dispatch(history_done(id, epoch, Err("bad payload".into())), &mut app);
+    assert!(
+        sends_btw(&effects),
+        "nothing may stay held forever: {effects:?}"
+    );
+    assert!(app.agents[&id].btw_history_loaded);
+}
+
+#[test]
+fn r415_first_history_does_not_duplicate_answers_already_shown_live() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let first = send_btw(&mut app, "first");
+    answer_btw(&mut app, first, "live answer");
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent.btw_history_pending = true;
+    let epoch = agent.session_binding_epoch;
+    let saved = |question: &str, answer: &str| BtwSavedAnswer {
+        question: question.into(),
+        answer: answer.into(),
+    };
+    dispatch(
+        history_done(
+            id,
+            epoch,
+            Ok(BtwSavedHistory {
+                truncated: None,
+                answers: vec![
+                    saved("older", "older answer"),
+                    saved("first", "live answer"),
+                ],
+            }),
+        ),
+        &mut app,
+    );
+    let texts: Vec<_> = app.agents[&id]
+        .btw_tabs
+        .iter()
+        .map(|tab| match &tab.state {
+            BtwOverlayState::Done {
+                question, content, ..
+            } => (question.clone(), content.text()),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            ("older".to_string(), "older answer".to_string()),
+            ("first".to_string(), "live answer".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn r420_saved_answers_match_whole_questions_only() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let live = send_btw(&mut app, "status");
+    answer_btw(&mut app, live, "same answer");
+    let notice = "2 attached image(s) were not included (over the 50MB side-question limit).";
+    let saved = |question: &str| BtwSavedAnswer {
+        question: question.into(),
+        answer: "same answer".into(),
+    };
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent.btw_history_pending = true;
+    let epoch = agent.session_binding_epoch;
+    dispatch(
+        history_done(
+            id,
+            epoch,
+            Ok(BtwSavedHistory {
+                truncated: None,
+                // "status?" is another question; "status" plus the exact image notice is the live one.
+                answers: vec![saved("status?"), saved(&format!("status\n\n{notice}"))],
+            }),
+        ),
+        &mut app,
+    );
+    let questions: Vec<_> = app.agents[&id]
+        .btw_tabs
+        .iter()
+        .map(|tab| match &tab.state {
+            BtwOverlayState::Done { question, .. } => question.clone(),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(questions, vec!["status?".to_string(), "status".to_string()]);
+}
+
+/// Saved questions match their live tab whatever sits before the image notice (extra blank lines, an older doubled notice),
+/// and another question never does.
+#[test]
+fn saved_answers_with_odd_notice_spacing_still_match_the_live_tab() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    for _ in 0..2 {
+        let live = send_btw(&mut app, "status");
+        answer_btw(&mut app, live, "same answer");
+    }
+    let one = "1 attached image(s) were not included (over the 50MB side-question limit).";
+    let saved = |question: String| BtwSavedAnswer {
+        question,
+        answer: "same answer".into(),
+    };
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent.btw_history_pending = true;
+    let epoch = agent.session_binding_epoch;
+    dispatch(
+        history_done(
+            id,
+            epoch,
+            Ok(BtwSavedHistory {
+                truncated: None,
+                answers: vec![
+                    saved(format!("status\n\n\n\n{one}")),
+                    saved(format!("status\n\n{one}\n\n{one}")),
+                    saved("status?".into()),
+                ],
+            }),
+        ),
+        &mut app,
+    );
+    let questions: Vec<_> = app.agents[&id]
+        .btw_tabs
+        .iter()
+        .map(|tab| match &tab.state {
+            BtwOverlayState::Done { question, .. } => question.clone(),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(questions, ["status?", "status", "status"]);
 }

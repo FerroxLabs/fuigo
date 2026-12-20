@@ -284,6 +284,50 @@ fn worktree_from_welcome_abandons_home() {
 }
 
 // `dispatch_open_dashboard` reads `FUIGO_AGENT_DASHBOARD`, which a sibling test sets to `0`; serialize on that key like the other dashboard-opening tests.
+/// W-TUI-81: `/cd` on the dashboard, then send from Welcome: the session runs in the new folder. The home session made at
+/// startup belongs to the old folder, so the change drops it. `/cd` to the same folder keeps it.
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn cd_on_the_dashboard_moves_the_session_sent_from_welcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app();
+    maybe_create_home_session(&mut app);
+    bind_home_session(&mut app);
+    let old_home = app.home_session_agent.expect("home session");
+
+    let _ = crate::app::dispatch::dashboard::dispatch_open_dashboard(&mut app);
+    let path = dunce::canonicalize(dir.path()).unwrap();
+    let cd = |app: &mut AppView| {
+        crate::app::dispatch::dashboard::dispatch_dashboard_change_location(
+            app,
+            path.display().to_string(),
+        )
+    };
+    let effects = cd(&mut app);
+    assert!(
+        matches!(effects.first(), Some(Effect::SetWorkingDir { path: p }) if *p == path),
+        "got {effects:?}"
+    );
+    assert!(!app.agents.contains_key(&old_home));
+
+    let _ = crate::app::dispatch::dashboard::dispatch_exit_dashboard(&mut app);
+    assert!(matches!(app.active_view, ActiveView::Welcome));
+    app.welcome_prompt_focused = true;
+    let _ = leave_home_with(&mut app, &key_event(KeyCode::Char('h'), KeyModifiers::NONE));
+    let ActiveView::Agent(id) = app.active_view else {
+        panic!("expected the new session, got {:?}", app.active_view);
+    };
+    assert_eq!(app.agents[&id].session.cwd, path);
+
+    let mut app = test_app();
+    app.cwd = path.clone();
+    maybe_create_home_session(&mut app);
+    let home = app.home_session_agent.expect("home session");
+    let _ = crate::app::dispatch::dashboard::dispatch_open_dashboard(&mut app);
+    let _ = cd(&mut app);
+    assert_eq!(app.home_session_agent, Some(home), "same folder: kept");
+}
+
 #[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
 #[test]
 fn dashboard_from_welcome_exits_back_to_welcome() {
@@ -303,6 +347,58 @@ fn dashboard_from_welcome_exits_back_to_welcome() {
     );
     assert_eq!(app.home_session_agent, Some(home));
     assert!(app.agents.contains_key(&home));
+}
+
+/// R-415: a Welcome session whose only content is a side answer is not an unused husk, on every way out of Welcome.
+#[test]
+fn r415_side_tabs_keep_the_welcome_session_on_resume_and_worktree() {
+    for worktree in [false, true] {
+        let mut app = test_app_git();
+        maybe_create_home_session(&mut app);
+        bind_home_session(&mut app);
+        let home = app.home_session_agent.expect("home session");
+        app.agents
+            .get_mut(&home)
+            .unwrap()
+            .btw_tabs
+            .push(crate::views::btw_overlay::BtwTab {
+                request_id: None,
+                state: crate::views::btw_overlay::BtwOverlayState::done("q".into(), "a".into()),
+                unread: false,
+            });
+        // Dismissing the tab folds the answer into scrollback; it is still session content.
+        if worktree {
+            let agent = app.agents.get_mut(&home).unwrap();
+            agent.btw_tabs.clear();
+            agent
+                .scrollback
+                .push_block(crate::scrollback::block::RenderBlock::Btw(
+                    crate::scrollback::blocks::BtwBlock::new("q", "a"),
+                ));
+        }
+        let effects = if worktree {
+            dispatch(
+                Action::NewWorktreeSession {
+                    load_session_id: None,
+                    label: None,
+                    git_ref: None,
+                },
+                &mut app,
+            )
+        } else {
+            dispatch(
+                Action::LoadSession("resume-me".into(), None, false),
+                &mut app,
+            )
+        };
+        assert!(app.agents.contains_key(&home), "worktree={worktree}");
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::DeleteSession { session_id, .. } if session_id == "home-sid")),
+            "worktree={worktree}: saved answers must not be deleted, got {effects:?}"
+        );
+    }
 }
 
 #[test]
@@ -357,4 +453,28 @@ fn session_failed_for_home_clears_the_husk_and_stays_on_welcome() {
     // A later keystroke opens a fresh session instead of dereferencing the failed husk.
     let effects = leave_home_with(&mut app, &key_event(KeyCode::Char('x'), KeyModifiers::NONE));
     assert!(creates_session(&effects), "got {effects:?}");
+}
+
+#[test]
+fn r420_a_queued_side_question_keeps_the_welcome_session() {
+    let mut app = test_app_git();
+    maybe_create_home_session(&mut app);
+    bind_home_session(&mut app);
+    let home = app.home_session_agent.expect("home session");
+    app.agents
+        .get_mut(&home)
+        .unwrap()
+        .session
+        .enqueue_side_question("status?", Vec::new(), Vec::new(), false);
+    let effects = dispatch(
+        Action::LoadSession("resume-me".into(), None, false),
+        &mut app,
+    );
+    assert!(app.agents.contains_key(&home));
+    assert!(
+        !effects.iter().any(
+            |e| matches!(e, Effect::DeleteSession { session_id, .. } if session_id == "home-sid")
+        ),
+        "a held side question is content, got {effects:?}"
+    );
 }

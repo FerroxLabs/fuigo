@@ -155,8 +155,19 @@ fn trust_boundary_sources_are_not_discovery() {
     let dir = tmp.path().join("fuigo");
     std::fs::create_dir_all(&dir).unwrap();
     ensure_fuigo_trust_boundary_slots(&dir).unwrap();
+    // R-396(1): a missing or linked Remote slot is no source and no error.
     let sources = resolve_trust_boundary_sources(&dir).unwrap();
     assert_eq!(sources.len(), TRUST_BOUNDARY_FILENAMES.len());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(tmp.path(), dir.join(REMOTE_PAIRING_DIR)).unwrap();
+        let sources = resolve_trust_boundary_sources(&dir).unwrap();
+        assert_eq!(sources.len(), TRUST_BOUNDARY_FILENAMES.len());
+        std::fs::remove_file(dir.join(REMOTE_PAIRING_DIR)).unwrap();
+    }
+    std::fs::create_dir(dir.join(REMOTE_PAIRING_DIR)).unwrap();
+    let sources = resolve_trust_boundary_sources(&dir).unwrap();
+    assert_eq!(sources.len(), TRUST_BOUNDARY_FILENAMES.len() + 1);
     for name in TRUST_BOUNDARY_FILENAMES {
         let path = dir.join(name);
         let source = sources
@@ -167,6 +178,13 @@ fn trust_boundary_sources_are_not_discovery() {
         assert!(!source.is_dir());
         assert!(!source.is_discovery_source());
     }
+    let remote = sources
+        .iter()
+        .find(|source| source.path == dir.join(REMOTE_PAIRING_DIR))
+        .unwrap();
+    assert_eq!(remote.kind, GlobalHookSourceKind::TrustBoundaryDir);
+    assert!(remote.is_dir());
+    assert!(!remote.is_discovery_source());
 }
 
 #[test]
@@ -333,6 +351,49 @@ fn ancestors_to_pin_skips_mountpoints_but_continues_above() {
         assert!(
             w[0].components().count() <= w[1].components().count(),
             "rootward order broken: {rootward:?}"
+        );
+    }
+}
+
+#[test]
+fn hook_run_dir_is_a_private_real_directory_and_never_a_link_or_file() {
+    let tmp = TempDir::new().unwrap();
+    let hooks = tmp.path().join("hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    assert!(!is_direct_hook_json_name(HOOK_RUN_DIR));
+    let run = ensure_hook_run_dir(&hooks).unwrap();
+    assert_eq!(run, hooks.join(HOOK_RUN_DIR));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&run), 0o700);
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(ensure_hook_run_dir(&hooks).unwrap(), run);
+        assert_eq!(
+            mode(&run),
+            0o700,
+            "a wrong mode on our own folder is set back"
+        );
+    }
+    // A file in its place is an error and is left alone.
+    std::fs::remove_dir(&run).unwrap();
+    std::fs::write(&run, "x").unwrap();
+    assert!(ensure_hook_run_dir(&hooks).is_err());
+    assert!(std::fs::symlink_metadata(&run).unwrap().is_file());
+    // A link in its place is an error (to a directory too) and is not followed.
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&run).unwrap();
+        let target = tmp.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &run).unwrap();
+        assert!(ensure_hook_run_dir(&hooks).is_err());
+        assert!(
+            std::fs::symlink_metadata(&run)
+                .unwrap()
+                .file_type()
+                .is_symlink()
         );
     }
 }

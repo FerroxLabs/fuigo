@@ -153,6 +153,88 @@ fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The files under `dirs`, verbatim stores aside, that hold the canary. SQLite deletes its sidecars when the last
+/// connection closes, and one deleted since the listing holds nothing at rest. Any other file gone since then may have
+/// been renamed, so the folders are listed and read again. Any other failed read fails the test.
+fn canaries_at_rest(
+    dirs: &[&Path],
+    read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
+) -> std::collections::BTreeSet<PathBuf> {
+    let mut leaks = std::collections::BTreeSet::new();
+    for _ in 0..20 {
+        let mut files = Vec::new();
+        for dir in dirs {
+            files_under(dir, &mut files);
+        }
+        let mut moved = false;
+        for file in files.into_iter().filter(|f| !is_verbatim_store(f)) {
+            match read(&file) {
+                Ok(bytes) if bytes.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()) => {
+                    leaks.insert(file);
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let name = file.to_string_lossy();
+                    moved |= !["-shm", "-wal", "-journal"]
+                        .iter()
+                        .any(|sidecar| name.ends_with(sidecar));
+                }
+                Err(e) => panic!("read {}: {e}", file.display()),
+            }
+        }
+        if !moved {
+            return leaks;
+        }
+    }
+    panic!("files kept moving during 20 sweeps");
+}
+
+/// The sweep reads a renamed file under its new name, accepts a deleted SQLite sidecar, and fails on any other error.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures create, corrupt and remove files in test-owned temp dirs or a test FUIGO_HOME; no product session writer runs there"
+)]
+fn check_the_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    std::fs::write(at("log.tmp"), TOKEN).unwrap();
+    std::fs::write(at("db.sqlite-shm"), "x").unwrap();
+    let reads = std::cell::Cell::new(0);
+    let leaks = canaries_at_rest(&[dir.path()], |file| {
+        reads.set(reads.get() + 1);
+        if file.ends_with("log.tmp") {
+            std::fs::rename(file, at("log")).unwrap();
+        }
+        if file.ends_with("db.sqlite-shm") {
+            std::fs::remove_file(file).unwrap();
+        }
+        std::fs::read(file)
+    });
+    assert_eq!(leaks.into_iter().collect::<Vec<_>>(), [at("log")]);
+    assert_eq!(reads.get(), 3, "two files, then the renamed one");
+
+    std::fs::write(at("db.sqlite-wal"), "x").unwrap();
+    reads.set(0);
+    canaries_at_rest(&[dir.path()], |file| {
+        reads.set(reads.get() + 1);
+        if file.ends_with("db.sqlite-wal") {
+            std::fs::remove_file(file).unwrap();
+        }
+        std::fs::read(file)
+    });
+    assert_eq!(reads.get(), 2, "a deleted sidecar needs no second sweep");
+
+    let refused = std::panic::catch_unwind(|| {
+        canaries_at_rest(&[dir.path()], |_| {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        })
+    });
+    assert!(
+        refused.is_err(),
+        "a file that cannot be read fails the sweep"
+    );
+}
+
 /// The verbatim stores (design §2.4): `/rewind` copies and permission grants keep their exact bytes.
 fn is_verbatim_store(path: &Path) -> bool {
     let name = path
@@ -353,16 +435,12 @@ fn a_recorded_secret_is_never_written_at_rest_through_the_agent() {
                 && stderr_text.contains("tools/call, DEPLOY_TOKEN=<redacted>"),
             "{stderr_text}"
         );
-        let leaks: Vec<String> = files
-            .iter()
-            .filter(|f| !is_verbatim_store(f))
-            .filter(|f| {
-                let bytes =
-                    std::fs::read(f).unwrap_or_else(|e| panic!("read {}: {e}", f.display()));
-                bytes.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes())
-            })
-            .map(|f| f.display().to_string())
-            .collect();
+        check_the_sweep();
+        let leaks: Vec<String> =
+            canaries_at_rest(&[&fuigo_home, &home], |file| std::fs::read(file))
+                .iter()
+                .map(|f| f.display().to_string())
+                .collect();
         assert!(
             leaks.is_empty(),
             "the canary was written at rest in:\n{}",

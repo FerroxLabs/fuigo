@@ -43,6 +43,19 @@ fn validate_structured_output(
         Err(e) => Err(format!("output does not match the required schema: {e}")),
     }
 }
+/// Closes a prompt's hook mark on every way out of it (R-55 (c)).
+struct HookTurn<'a>(&'a SessionActor);
+
+impl Drop for HookTurn<'_> {
+    fn drop(&mut self) {
+        // The actor's tasks share one thread, so the lock is free here; if not, the next prompt's start clears it.
+        if let Ok(mut s) = self.0.file_state_tracker.shell_snapshots().try_lock() {
+            s.turn_open = false;
+            s.hook_ran_in_turn = false;
+        }
+    }
+}
+
 /// Result of the turn-end usage drain (and cancel's no-drain snapshot).
 ///
 /// Only [`Self::fail_closed`] marks the ledgers.
@@ -567,8 +580,39 @@ impl SessionActor {
                 crate::session::storage::SessionUpdate::Acp(Box::new(notification)),
             ));
     }
+    /// Whether `id` is a task of this session's scheduler. A scheduler that cannot answer counts as yes, so the
+    /// control runs and reports the error instead of the text going to the model.
+    pub(crate) async fn names_a_scheduled_task(&self, id: Option<&str>) -> bool {
+        use fuigo_tools::implementations::fuigo_build::scheduler::types::SchedulerCommand;
+        let Some(handle) = self.scheduler_handle_live.get() else {
+            return true;
+        };
+        let (reply, snapshot) = oneshot::channel();
+        if handle.0.send(SchedulerCommand::List { reply }).is_err() {
+            return true;
+        }
+        snapshot.await.map_or(true, |snapshot| {
+            snapshot
+                .tasks
+                .iter()
+                .any(|task| Some(task.id.as_str()) == id)
+        })
+    }
+    /// `/loop pause|resume|run <word>`: the control when `<word>` is a task of this session (a subagent keeps the
+    /// control, which reports that the owning session manages tasks), else the prompt that schedules the text.
+    pub(in crate::session) async fn decide_loop_task_word(
+        &self,
+        control: crate::extensions::task::SchedulerControl,
+        prompt: Box<SlashCommandOutcome>,
+    ) -> SlashCommandOutcome {
+        if self.startup_hints.is_subagent || self.names_a_scheduled_task(control.task_id()).await {
+            SlashCommandOutcome::Scheduler(Ok(control))
+        } else {
+            *prompt
+        }
+    }
     #[cfg(test)]
-    pub(super) async fn handle_prompt(
+    pub(crate) async fn handle_prompt(
         self: &Arc<Self>,
         prompt_id: &str,
         prompt_blocks: Vec<acp::ContentBlock>,
@@ -619,6 +663,14 @@ impl SessionActor {
                 &serde_json::json!({ "traceparent": tp }),
             );
         }
+        // R-55 (c): a command hook's mark is bound to this prompt, and dropped on every exit that does not reach the
+        // prompt's end (a cancel drops this future, so the guard does it).
+        {
+            let mut s = self.file_state_tracker.shell_snapshots().lock().await;
+            s.turn_open = true;
+            s.hook_ran_in_turn = false;
+        }
+        let _hook_turn = HookTurn(self.as_ref());
         let result = self.handle_turn_input_inner(request).instrument(span).await;
         if result.is_err() {
             // An error returned before the common outcome handling (image persistence, prompt parsing, the
@@ -656,15 +708,24 @@ impl SessionActor {
         if starts_prompt {
             self.clear_terminal_prompt()?;
         }
+        *self.tool_context.turn_limit.lock() = None;
         *self.refusal_prompt.lock().unwrap() = fuigo_sampling_types::refusal::PromptSM::new(false);
         super::sampler_turn::bind_refusal_prompt(
             &self.session_info.id.to_string(),
             &self.refusal_prompt,
         );
+        if terminal
+            && matches!(
+                request.input_origin.as_prompt_origin(),
+                super::super::PromptOrigin::User
+            )
+        {
+            super::sampler_turn::user_turn_cleared_hold();
+        }
         let _active = fuigo_telemetry::activity::TURNS_ACTIVE.enter();
         let TurnInputRequest {
             prompt_id,
-            input_origin,
+            mut input_origin,
             prompt_blocks,
             prompt_mode,
             trace_gcs_config,
@@ -760,16 +821,18 @@ impl SessionActor {
                 self.signals_handle().record_edit_and_retry();
             }
         }
+        let send_as_text = crate::extensions::prompt_meta::send_as_text(&prompt_blocks);
         // S2.3: `!cmd` runs a shell, and only a typed prompt (human authority) may start one. Runtime-control, model-authored
         // and peer prompts ignore the meta and are handled as their text (bang-controls, decision 40 part 1).
         if policy.authority.is_human_intent()
+            && !send_as_text
             && let Some(bash_command) = Self::extract_bash_command(&prompt_blocks)
         {
             return self
                 .handle_direct_bash_command(prompt_id, bash_command, &prompt_blocks)
                 .await;
         }
-        let mut pending_skill_information: Option<String> = None;
+        let mut pending_skills = None;
         let original_prompt_text = prompt_blocks.iter().fold(String::new(), |mut acc, b| {
             if let acp::ContentBlock::Text(t) = b {
                 acc.push_str(&t.text);
@@ -782,6 +845,7 @@ impl SessionActor {
             LoopFireMode::InSession
         };
         let (resolved, slash_skills, workflow_registry) = match policy.authority {
+            InputAuthority::HumanIntent if send_as_text => (Ok(prompt_blocks), Vec::new(), None),
             InputAuthority::HumanIntent => {
                 let slash_skills = self.slash_skills_for_resolve().await;
                 let skill_rewrite = if crate::session::is_cursor_user_template(
@@ -860,8 +924,33 @@ impl SessionActor {
                 }
             }
         };
+        let resolved = match resolved {
+            Err(SlashCommandOutcome::SchedulerTaskOrPrompt { control, prompt }) => {
+                Err(self.decide_loop_task_word(control, prompt).await)
+            }
+            other => other,
+        };
         let prompt_blocks = match resolved {
             Ok(blocks) => blocks,
+            Err(SlashCommandOutcome::SchedulerTaskOrPrompt { .. }) => {
+                unreachable!("a task control or prompt is decided above")
+            }
+            Err(SlashCommandOutcome::Scheduler(action)) => {
+                self.persist_host_turn_user_echo(&original_prompt_text, &input_origin);
+                self.mark_front_message_committed().await;
+                let message = match action {
+                    _ if self.startup_hints.is_subagent => {
+                        "Scheduler controls require the owning session.".into()
+                    }
+                    Ok(action) => action
+                        .execute(self.scheduler_handle_live.clone())
+                        .await
+                        .unwrap_or_else(|error| error),
+                    Err(usage) => usage.to_owned(),
+                };
+                self.send_host_turn_slash_command_output(&message).await;
+                return ok_end_turn(0, None);
+            }
             Err(SlashCommandOutcome::Builtin(action)) => {
                 // Defence in depth: a subagent shares its parent's permission handle and configuration, so no origin
                 // may change them from inside a subagent session.
@@ -928,7 +1017,9 @@ impl SessionActor {
                         if policy.authority.is_human_intent() {
                             self.persist_host_turn_user_echo(&original_prompt_text, &input_origin);
                         }
-                        return self.execute_builtin_slash_command(action).await;
+                        return self
+                            .execute_builtin_slash_command(action, input_origin.peer_terminal())
+                            .await;
                     }
                 }
             }
@@ -999,7 +1090,7 @@ impl SessionActor {
                         .in_scope(|| {});
                     }
                 }
-                pending_skill_information = slash_commands::build_skill_information_for_refs(
+                pending_skills = slash_commands::build_skill_information_for_refs(
                     &parsed_skills,
                     &slash_skills,
                     &self.session_id_string(),
@@ -1264,11 +1355,18 @@ impl SessionActor {
         } else {
             None
         };
+        let mut skill_outcome = None;
+        // Lives to the end of this turn (or its cancellation), then ends the foreground file runs it delivered.
+        let mut _file_runs_end = None;
         if prompt_block.is_some() {
             if let Some(ack) = persist_ack.take() {
                 let _ = ack.send(());
             }
         } else {
+            _file_runs_end = Some(super::reminders::FileRunsEnd {
+                scheduler: self.scheduler_handle_live.clone(),
+                task_ids: self.deliver_changed_files_reminders().await,
+            });
             // SessionStart context opens the conversation ahead of the first accepted prompt, as in Claude Code. The wait
             // ends at the parked deadline; a hook still running then stays parked and its context lands on a later turn.
             // Polled in place (no borrow held across the await) so a turn cancelled while waiting leaves it for the next.
@@ -1312,6 +1410,8 @@ impl SessionActor {
             self.file_state_tracker
                 .begin_prompt(current_prompt_index)
                 .await;
+            // F3 §3.3: the start snapshot runs alongside prompt assembly and the first model call.
+            self.shell_snapshot_begin().await;
             let trimmed = text.trim().to_string();
             if !trimmed.is_empty() {
                 self.chat_state_handle.cache_prompt_text(trimmed);
@@ -1345,7 +1445,7 @@ impl SessionActor {
             let crate::session::prompt_parser::ParsedPrompt {
                 mut context,
                 query,
-                skill_information: skill_info,
+                skill_information: _,
                 images: mut raw_images,
                 is_cursor,
                 mut read_notices,
@@ -1357,7 +1457,7 @@ impl SessionActor {
                 policy.authority,
                 verbatim,
                 self.is_cursor_harness(),
-                pending_skill_information.take().unwrap_or_default(),
+                String::new(),
                 Some(self.read_gate().await),
             )
             .await
@@ -1368,9 +1468,19 @@ impl SessionActor {
                     return Err(err);
                 }
             };
+            let skill_info = self
+                .dispatch_skill_forks(
+                    pending_skills,
+                    &mut input_origin.dispatches,
+                    &mut skill_outcome,
+                )
+                .await
+                .unwrap_or_default();
             // Only text a human typed may name image files for disk recovery: a scheduled, task, subagent or notification
             // text can be model- or tool-influenced.
-            let recovered = if !policy.authority.is_human_intent() {
+            let recovered = if crate::extensions::prompt_meta::dictated(&prompt_blocks)
+                || !policy.authority.is_human_intent()
+            {
                 0
             } else {
                 crate::session::placeholder_images::recover_orphan_placeholders(
@@ -1641,7 +1751,17 @@ impl SessionActor {
         let turn_model_id = self.current_model_id().await;
         let doom_event_model = turn_model_id.clone();
         let turn_timer = std::time::Instant::now();
-        let mut result = if let Some((hook_name, reason)) = prompt_block {
+        let mut result = if let Some(outcome) = skill_outcome
+            && let Some(stop) = self.tool_turn_outcome(outcome).await
+        {
+            Ok(stop)
+        } else if let Some((hook_name, reason)) = prompt_block {
+            // R-55 (c): a blocked prompt never begins (its index is the next prompt's), so its hook marks no prompt.
+            self.file_state_tracker
+                .shell_snapshots()
+                .lock()
+                .await
+                .hook_ran_in_turn = false;
             self.state.lock().await.arm_hook_block_hold();
             if let Some(kind) = redirect_kind {
                 self.events.set_prior_redirect_kind(kind);
@@ -1813,6 +1933,8 @@ impl SessionActor {
         self.file_state_tracker
             .end_prompt(&self.tool_context.fs, current_prompt_index)
             .await;
+        // F3 §3.3: the end snapshot lands on the point before its row is sent, so one row carries the whole window.
+        self.shell_snapshot_end(current_prompt_index).await;
         if let Some(mut rewind_point) = self
             .file_state_tracker
             .get_rewind_point(current_prompt_index)
@@ -2910,6 +3032,63 @@ impl SessionActor {
             }
         }
     }
+    async fn tool_turn_outcome(&self, outcome: ToolLoop) -> Option<TurnOutcome> {
+        use crate::session::commands::CancellationContext;
+        use crate::session::events::CancellationCategory;
+        match outcome {
+            ToolLoop::PermissionReject { tool_name, reason } => Some(TurnOutcome::Cancelled {
+                category: Some(CancellationCategory::PermissionRejected),
+                context: Some(CancellationContext {
+                    tool_name: Some(tool_name),
+                    reason: Some(reason),
+                    ..Default::default()
+                }),
+            }),
+            ToolLoop::HookStop { hook_name, reason } => {
+                let reason = reason.unwrap_or_else(|| "continue: false".to_owned());
+                self.send_hook_annotation(&format!(
+                    "\u{26a0} Hook `{hook_name}` stopped the agent: {reason}"
+                ))
+                .await;
+                Some(TurnOutcome::Cancelled {
+                    category: Some(CancellationCategory::HookDenied),
+                    context: Some(CancellationContext {
+                        hook_name: Some(hook_name),
+                        reason: Some(reason),
+                        ..Default::default()
+                    }),
+                })
+            }
+            ToolLoop::Cancelled => Some(TurnOutcome::Cancelled {
+                category: Some(CancellationCategory::PermissionCancelled),
+                context: None,
+            }),
+            ToolLoop::FollowupMessage(message) => {
+                self.add_followup_message_as_user_turn(&message).await;
+                None
+            }
+            ToolLoop::Continue
+            | ToolLoop::HookDenied { .. }
+            | ToolLoop::NonExistingTool
+            | ToolLoop::ToolParsingError => None,
+        }
+    }
+
+    async fn drain_turn_interjections(&self, promote: bool) -> Result<bool, TurnOutcome> {
+        let drained = if promote {
+            self.drain_interjections_at_safe_point().await
+        } else {
+            self.drain_pending_interjections().await
+        };
+        match drained {
+            Ok(delivered) => Ok(delivered),
+            Err(outcome) => match self.tool_turn_outcome(outcome).await {
+                Some(stop) => Err(stop),
+                None => Ok(true),
+            },
+        }
+    }
+
     /// Shared turn-completion bookkeeping (plan cleanup, signals snapshot +
     /// persistence, BigQuery turn delta, feedback prompt). Runs identically for
     /// the native and StructuredOutput-tool completion paths. Returns the
@@ -3013,10 +3192,10 @@ impl SessionActor {
         let conv_turn_start = std::time::Instant::now();
         let conv_turn_clock = DualClock::now();
         self.maybe_refresh_model_metadata_on_resume().await;
+        self.apply_supported_context_window_selection().await;
         self.maybe_compact_on_model_switch().await?;
         self.chat_state_handle
             .record_turn_start(chrono::Utc::now().timestamp_millis());
-        self.apply_supported_context_window_selection().await;
         {
             let span = tracing::Span::current();
             if self.browser_mode_on() {
@@ -3107,9 +3286,12 @@ impl SessionActor {
         let mut model_fingerprint: Option<String> = None;
         let mut structured_output_retries: u32 = 0;
         let mut media_gen_resamples: u32 = 0;
-        let structured_output_validator = json_schema.as_ref().map(|schema| {
-            jsonschema::validator_for(schema).map_err(|e| format!("invalid output schema: {e}"))
-        });
+        let structured_output_validator = match json_schema.as_ref() {
+            Some(schema) => {
+                Some(crate::session::output_schema::compile_output_schema(schema).await)
+            }
+            None => None,
+        };
         let schema_ok = matches!(structured_output_validator, Some(Ok(_)));
         let native_backend = if json_schema.is_some() {
             match self.chat_state_handle.get_sampling_config().await {
@@ -3220,7 +3402,9 @@ impl SessionActor {
                 self.push_system_reminder(&reminder);
             }
             if !salvage.awaiting_continuation() {
-                self.drain_interjections_at_safe_point().await;
+                if let Err(stop) = self.drain_turn_interjections(true).await {
+                    return Ok(stop);
+                }
                 self.flush_pending_skill_reminders().await;
                 self.inject_pending_monitor_events().await;
             }
@@ -3246,27 +3430,36 @@ impl SessionActor {
             } else {
                 TurnParkState::Fresh
             };
-            if self.tool_context.task_output_token_budget.is_none()
+            let pressure = if self.tool_context.task_output_token_budget.is_none()
                 && !turn_parked.is_parked()
-                && self.two_pass_active()
-                && !self.compaction.prefire.has_cache()
-                && self.should_prefire_two_pass().await
-                && self.compaction.prefire.try_begin()
             {
-                let actor = std::sync::Arc::clone(self);
-                let handle = tokio::task::spawn_local(async move {
-                    actor.run_prefire_pass1().await;
-                });
-                self.compaction.prefire.set_handle(handle);
-            }
-            if self.tool_context.task_output_token_budget.is_none() && !turn_parked.is_parked() {
                 self.refresh_token_if_expired().await;
-            }
-            if self.tool_context.task_output_token_budget.is_none()
-                && !turn_parked.is_parked()
-                && !salvage.awaiting_continuation()
-                && let Some(trigger_info) = self.check_auto_compact_needed().await
-                && let Err(e) = self.run_compact_only(trigger_info, false).await
+                self.compaction_pressure().await
+            } else {
+                None
+            };
+            let trigger = pressure.and_then(|(settings, estimated)| {
+                if self.two_pass_active()
+                    && !self.compaction.prefire.has_cache()
+                    && self.should_prefire(&settings, estimated)
+                    && self.compaction.prefire.try_begin()
+                {
+                    let actor = Arc::clone(self);
+                    let settings = settings.clone();
+                    let handle = tokio::task::spawn_local(async move {
+                        actor
+                            .run_prefire_pass1(&settings, actor.compaction.tool_choice, false)
+                            .await;
+                    });
+                    self.compaction.prefire.set_handle(handle);
+                }
+                if salvage.awaiting_continuation() {
+                    return None;
+                }
+                self.check_compaction_pressure(settings, estimated)
+            });
+            if let Some(attempt) = trigger
+                && let Err(e) = self.run_auto_compaction(attempt, false).await
             {
                 tracing::error!(error = %crate::sampling::error::acp_error_text(&e), "Pre-sampling auto-compaction failed");
                 if self.is_terminal_prompt_refusal(&e) {
@@ -3276,6 +3469,7 @@ impl SessionActor {
                     return Err(self.surface_compact_auth_failure(e).await);
                 }
             }
+            self.hook_agent_context_fits().await?;
             let backend_search_active = self.backend_search_active();
             tracing::debug!(
                 backend_search_active,
@@ -3538,6 +3732,15 @@ impl SessionActor {
             );
             let mut request = request;
             self.apply_effective_head(&mut request.items);
+            let sent_model = request.model.clone();
+            let sent_estimate =
+                fuigo_chat_state::estimate_request_tokens(&request.items, &request.tools);
+            request.input_estimate_and_window = sampling_cfg.as_ref().and_then(|cfg| {
+                let window = cfg.context_window.get();
+                self.models_manager
+                    .flux_trims(&cfg.base_url, sent_model.as_deref()?, window)
+                    .map(|_| (sent_estimate, window))
+            });
             // This submission takes over every attempt the sampler abandoned on this turn:
             // a shell-level resubmit (transient retry, auth refresh, rate-limit wait) continues
             // the same logical call, so those attempts are finished work, not unresolved work.
@@ -3646,6 +3849,11 @@ impl SessionActor {
                     );
                 }
             }
+            if self.is_hook_agent() {
+                let cap = super::hook_dispatch::MODEL_HOOK_MAX_OUTPUT_TOKENS;
+                request.max_output_tokens =
+                    Some(request.max_output_tokens.map_or(cap, |own| own.min(cap)));
+            }
             if salvage.enabled() {
                 request.length_policy = fuigo_sampling_types::LengthPolicy::CompletePartial;
             }
@@ -3685,7 +3893,20 @@ impl SessionActor {
                 )
                 .await
             {
-                Ok(SamplerTurnOutcome::Response(r, latency)) => {
+                Ok(SamplerTurnOutcome::Response(mut r, latency)) => {
+                    if self.is_hook_agent() {
+                        if let Some(assistant) = r.assistant_mut()
+                            && let std::borrow::Cow::Owned(text) =
+                                fuigo_telemetry::sent_credentials::scrub(&assistant.content)
+                        {
+                            assistant.content = text.into();
+                            // Responses replay slots also hold the original message text.
+                            assistant.output_order = None;
+                        }
+                        if let Some(message) = &mut r.stop_message {
+                            fuigo_telemetry::sent_credentials::scrub_in_place(message);
+                        }
+                    }
                     self.compaction.overflow_compactions_since_response.set(0);
                     salvage.response_arrived();
                     (r, latency)
@@ -3711,12 +3932,16 @@ impl SessionActor {
                                     .unwrap_or(crate::sampling::error::SALVAGE_CAUSE_EMPTY),
                             })),
                         );
-                        if self.drain_interjections_at_safe_point().await {
-                            salvage.round_boundary();
-                            tracing::info!(
-                                "Drained interjection(s) after an empty continuation; continuing"
-                            );
-                            continue;
+                        match self.drain_turn_interjections(true).await {
+                            Err(stop) => return Ok(stop),
+                            Ok(false) => {}
+                            Ok(true) => {
+                                salvage.round_boundary();
+                                tracing::info!(
+                                    "Drained interjection(s) after an empty continuation; continuing"
+                                );
+                                continue;
+                            }
                         }
                         self.chat_state_handle.pop_stranded_continue_reminder();
                         let structured_output = match structured_output_validator.as_ref() {
@@ -4000,8 +4225,6 @@ impl SessionActor {
                     "tokens_per_sec": tokens_per_sec,
                 })),
             );
-            self.observe_compaction_validation(latency.last_attempt_total_tokens)
-                .await;
             if let Some(usage) = response.usage.as_ref() {
                 self.chat_state_handle.record_token_usage(
                     latency
@@ -4051,6 +4274,14 @@ impl SessionActor {
             );
             self.chat_state_handle
                 .record_last_attempt_usage(latency.last_attempt_usage.clone());
+            // A resend may have lost its images or gained a nudge, so the estimate is not of what was counted
+            if let (Some(model), Some(usage), 1) =
+                (sent_model, &latency.last_attempt_usage, latency.attempts)
+            {
+                let counted = u64::from(usage.prompt_tokens.min(usage.total_tokens));
+                let density = &self.compaction.density;
+                density.replace(Some((model, sent_estimate, counted)));
+            }
             let response_completed = self.response_completed_update(&response);
             if let Some(mut pt) = prompt_timing.take() {
                 pt.record_stream_latency(
@@ -4394,10 +4625,16 @@ impl SessionActor {
                         ));
                     }
                 }
-                if self.drain_interjections_at_safe_point().await {
-                    salvage.round_boundary();
-                    tracing::info!("Drained interjection(s) before turn completion; continuing");
-                    continue;
+                match self.drain_turn_interjections(true).await {
+                    Err(stop) => return Ok(stop),
+                    Ok(false) => {}
+                    Ok(true) => {
+                        salvage.round_boundary();
+                        tracing::info!(
+                            "Drained interjection(s) before turn completion; continuing"
+                        );
+                        continue;
+                    }
                 }
                 let snapshot = self
                     .finalize_turn_bookkeeping(
@@ -4407,12 +4644,16 @@ impl SessionActor {
                         model_fingerprint.clone(),
                     )
                     .await;
-                if self.drain_pending_interjections().await {
-                    salvage.round_boundary();
-                    tracing::info!(
-                        "Drained late interjection(s) during turn-end bookkeeping; continuing"
-                    );
-                    continue;
+                match self.drain_turn_interjections(false).await {
+                    Err(stop) => return Ok(stop),
+                    Ok(false) => {}
+                    Ok(true) => {
+                        salvage.round_boundary();
+                        tracing::info!(
+                            "Drained late interjection(s) during turn-end bookkeeping; continuing"
+                        );
+                        continue;
+                    }
                 }
                 let structured_output = match (
                     structured_output_validator.as_ref(),
@@ -4574,49 +4815,14 @@ impl SessionActor {
                         crate::acp_error::session_storage("Tool execution settlement not durable")
                     })?;
             }
-            match execute_tool_calls_result {
-                Ok(ToolLoop::PermissionReject { tool_name, reason }) => {
-                    return Ok(TurnOutcome::Cancelled {
-                        category: Some(
-                            crate::session::events::CancellationCategory::PermissionRejected,
-                        ),
-                        context: Some(crate::session::commands::CancellationContext {
-                            tool_name: Some(tool_name),
-                            reason: Some(reason),
-                            ..Default::default()
-                        }),
-                    });
+            if let Ok(outcome) = execute_tool_calls_result {
+                let followup = matches!(outcome, ToolLoop::FollowupMessage(_));
+                if let Some(stop) = self.tool_turn_outcome(outcome).await {
+                    return Ok(stop);
                 }
-                Ok(ToolLoop::HookDenied { .. }) => {}
-                Ok(ToolLoop::HookStop { hook_name, reason }) => {
-                    let reason = reason.unwrap_or_else(|| "continue: false".to_owned());
-                    self.send_hook_annotation(&format!(
-                        "\u{26a0} Hook `{hook_name}` stopped the agent: {reason}"
-                    ))
-                    .await;
-                    return Ok(TurnOutcome::Cancelled {
-                        category: Some(crate::session::events::CancellationCategory::HookDenied),
-                        context: Some(crate::session::commands::CancellationContext {
-                            hook_name: Some(hook_name),
-                            reason: Some(reason),
-                            ..Default::default()
-                        }),
-                    });
-                }
-                Ok(ToolLoop::Cancelled) => {
-                    return Ok(TurnOutcome::Cancelled {
-                        category: Some(
-                            crate::session::events::CancellationCategory::PermissionCancelled,
-                        ),
-                        context: None,
-                    });
-                }
-                Ok(ToolLoop::FollowupMessage(followup_message)) => {
-                    self.add_followup_message_as_user_turn(&followup_message)
-                        .await;
+                if followup {
                     continue;
                 }
-                _ => {}
             }
             memory_recall_rounds = if memory_only_batch {
                 memory_recall_rounds + 1
@@ -4639,7 +4845,7 @@ impl SessionActor {
             if self.tool_context.task_output_token_budget.is_none()
                 && let Some(trigger_info) = self.check_preflight_overflow().await
             {
-                if let Err(e) = self.run_compact_only(trigger_info, false).await {
+                if let Err(e) = self.run_auto_compaction(trigger_info, false).await {
                     tracing::error!(error = %crate::sampling::error::acp_error_text(&e), "Preflight overflow compaction failed");
                     if self.is_terminal_prompt_refusal(&e) {
                         return Err(e);
@@ -5384,6 +5590,11 @@ mod u50_rm2_read_gate_tests {
                     extra_env: std::collections::HashMap::new(),
                     layer: fuigo_hooks::config::HookProvenance::File,
                     mcp_tool: None,
+                    prompt: None,
+                    model: None,
+                    continue_on_block: false,
+                    source_file: None,
+                    folder: None,
                 };
                 let mut stop_only = fuigo_hooks::discovery::HookRegistry::default();
                 stop_only.append_specs(vec![spec(HookEventName::Stop)]);

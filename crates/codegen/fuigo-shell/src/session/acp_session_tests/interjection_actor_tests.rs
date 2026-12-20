@@ -100,7 +100,7 @@ async fn goal_send_now_routes_text_and_image_as_planner_steering_and_interjectio
             assert_eq!(run.steering, ["steer"]);
             let interjections = actor.pending_interjections.drain_all();
             assert_eq!(interjections.len(), 1);
-            assert_eq!(interjections[0].text, "steer");
+            assert_eq!(interjections[0].text.text, "steer");
             assert_eq!(interjections[0].attachments.len(), 1);
         })
         .await;
@@ -115,12 +115,12 @@ async fn drain_interjection_with_images_attaches_image_parts() {
         .run_until(async {
             let (actor, _gateway_rx) = build_actor().await;
             actor.pending_interjections.push(PendingInterjection {
-                text: "look at [Image #1]".to_string(),
+                text: "look at [Image #1]".into(),
                 attachments: vec![test_image_content()],
                 ..Default::default()
             });
 
-            assert!(actor.drain_pending_interjections().await);
+            assert!(actor.drain_pending_interjections().await.unwrap());
 
             let conversation = actor.chat_state_handle.get_conversation().await;
             let user_item = match conversation.last() {
@@ -163,12 +163,12 @@ async fn drain_interjection_strips_placeholder_paths_from_text() {
         .run_until(async {
             let (actor, _gateway_rx) = build_actor().await;
             actor.pending_interjections.push(PendingInterjection {
-                text: "look at [Image #1: /tmp/secret/x.png] please".to_string(),
+                text: "look at [Image #1: /tmp/secret/x.png] please".into(),
                 attachments: vec![test_image_content()],
                 ..Default::default()
             });
 
-            assert!(actor.drain_pending_interjections().await);
+            assert!(actor.drain_pending_interjections().await.unwrap());
 
             let conversation = actor.chat_state_handle.get_conversation().await;
             let text = conversation.last().expect("user item").text_content();
@@ -216,11 +216,11 @@ async fn drain_interjection_expands_skill_slash_reference() {
                 .await;
 
             actor.pending_interjections.push(PendingInterjection {
-                text: "/find-session foo".to_string(),
+                text: "/find-session foo".into(),
                 attachments: vec![],
                 ..Default::default()
             });
-            assert!(actor.drain_pending_interjections().await);
+            assert!(actor.drain_pending_interjections().await.unwrap());
 
             let conversation = actor.chat_state_handle.get_conversation().await;
             let text = conversation.last().expect("user item").text_content();
@@ -244,11 +244,11 @@ async fn drain_interjection_expands_skill_slash_reference() {
             // A steering interjection that only mentions the skill mid-text (no leading slash) stays untouched
             // The same gating applies at turn start, where "don't run /commit yet" is not an invocation
             actor.pending_interjections.push(PendingInterjection {
-                text: "don't run /find-session yet".to_string(),
+                text: "don't run /find-session yet".into(),
                 attachments: vec![],
                 ..Default::default()
             });
-            assert!(actor.drain_pending_interjections().await);
+            assert!(actor.drain_pending_interjections().await.unwrap());
             let conversation = actor.chat_state_handle.get_conversation().await;
             let text = conversation.last().expect("user item").text_content();
             assert!(
@@ -271,12 +271,12 @@ async fn drain_interjection_truncation_never_touches_image_data() {
             // Way over LARGE_PROMPT_THRESHOLD so the text path truncates.
             let huge_text = "x".repeat(3_000_000);
             actor.pending_interjections.push(PendingInterjection {
-                text: huge_text,
+                text: huge_text.into(),
                 attachments: vec![original_image.clone()],
                 ..Default::default()
             });
 
-            assert!(actor.drain_pending_interjections().await);
+            assert!(actor.drain_pending_interjections().await.unwrap());
 
             let conversation = actor.chat_state_handle.get_conversation().await;
             let user_item = match conversation.last() {
@@ -312,12 +312,12 @@ async fn cancelled_drain_restores_entries_for_stranded_flush() {
         .run_until(async {
             let (actor, _rx) = build_actor().await;
             actor.pending_interjections.push(PendingInterjection {
-                text: "first steer".to_string(),
+                text: "first steer".into(),
                 attachments: vec![],
                 ..Default::default()
             });
             actor.pending_interjections.push(PendingInterjection {
-                text: "second steer".to_string(),
+                text: "second steer".into(),
                 attachments: vec![],
                 ..Default::default()
             });
@@ -338,7 +338,7 @@ async fn cancelled_drain_restores_entries_for_stranded_flush() {
                 .pending_interjections
                 .snapshot()
                 .into_iter()
-                .map(|e| e.text)
+                .map(|e| e.text.text)
                 .collect();
             assert_eq!(
                 restored,
@@ -376,10 +376,14 @@ async fn interjection_fallback_prompt_queues_front_with_prefix() {
 
             actor
                 .queue_interjection_fallback_prompt(
-                    "steer now".to_string(),
-                    vec![test_image_content()],
+                    PendingInterjection {
+                        text: crate::extensions::prompt_meta::PromptText::literal(
+                            "steer now".into(),
+                        ),
+                        attachments: vec![test_image_content()],
+                        ..Default::default()
+                    },
                     true,
-                    InterjectionAuthority::User,
                 )
                 .await;
 
@@ -405,6 +409,9 @@ async fn interjection_fallback_prompt_queues_front_with_prefix() {
                 ),
                 "image blocks ride along"
             );
+            assert!(crate::extensions::prompt_meta::send_as_text(
+                &front.prompt_blocks
+            ));
             assert!(front.queue_meta.is_none(), "not a shared-queue row");
             assert_eq!(
                 state.pending_inputs[1].prompt_id, "queued-later",
@@ -429,12 +436,12 @@ async fn flush_stranded_interjections_converts_to_front_prompts_in_order() {
                     .push_back(user_item("queued-later", "A"));
             }
             actor.pending_interjections.push(PendingInterjection {
-                text: "first steer".to_string(),
+                text: "first steer".into(),
                 attachments: vec![],
                 ..Default::default()
             });
             actor.pending_interjections.push(PendingInterjection {
-                text: "second steer".to_string(),
+                text: "second steer".into(),
                 attachments: vec![],
                 ..Default::default()
             });
@@ -499,10 +506,12 @@ async fn fallback_prompt_lands_behind_running_front() {
 
             actor
                 .queue_interjection_fallback_prompt(
-                    "urgent".to_string(),
-                    vec![],
+                    PendingInterjection {
+                        text: "urgent".into(),
+                        attachments: vec![],
+                        ..Default::default()
+                    },
                     true,
-                    InterjectionAuthority::User,
                 )
                 .await;
 
@@ -537,10 +546,12 @@ async fn fallback_prompt_respects_active_plan_mode() {
 
             actor
                 .queue_interjection_fallback_prompt(
-                    "plan steer".to_string(),
-                    vec![],
+                    PendingInterjection {
+                        text: "plan steer".into(),
+                        attachments: vec![],
+                        ..Default::default()
+                    },
                     true,
-                    InterjectionAuthority::User,
                 )
                 .await;
 
@@ -578,7 +589,7 @@ async fn promoted_parent_message_is_attributed_to_the_agent_not_the_user() {
                 state.running_task = Some(running_task_stub("running"));
             }
 
-            assert!(actor.drain_interjections_at_safe_point().await);
+            assert!(actor.drain_interjections_at_safe_point().await.unwrap());
 
             let conversation = actor.chat_state_handle.get_conversation().await;
             let user_item = match conversation.last() {
@@ -599,6 +610,38 @@ async fn promoted_parent_message_is_attributed_to_the_agent_not_the_user() {
             assert!(
                 text.contains("stop and do X instead"),
                 "the message body must still reach the model, got: {text}"
+            );
+        })
+        .await;
+}
+
+/// A message that joined the running turn never runs as its own turn, so nobody else takes its recorded origin: the
+/// drain does, or the entry would stay until the registry's cap wipes it along with queued rows' entries.
+#[tokio::test]
+async fn a_parent_message_that_joined_the_turn_leaves_no_recorded_origin() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (actor, _rx) = build_actor().await;
+            let (item, _receipt) = parent_agent_message_item("m1", "stop and do X instead");
+            let row_id = item.prompt_id.clone();
+            let scopes = &actor.tool_context.prompt_scope;
+            scopes.set_internal_origin(&row_id, Some("p2".to_string()));
+            scopes.set_internal_origin("still-queued", Some("p3".to_string()));
+            {
+                let mut state = actor.state.lock().await;
+                state.pending_inputs.push_back(user_item("running", "A"));
+                state.pending_inputs.push_back(item);
+                state.running_task = Some(running_task_stub("running"));
+            }
+
+            assert!(actor.drain_interjections_at_safe_point().await.unwrap());
+
+            assert_eq!(scopes.take_internal_origin(&row_id), None);
+            assert_eq!(
+                scopes.take_internal_origin("still-queued"),
+                Some(Some("p3".to_string())),
+                "a row that is still queued keeps its origin"
             );
         })
         .await;
@@ -651,7 +694,7 @@ async fn promoted_parent_message_resolves_slashes_through_the_model_authored_pat
                 state.running_task = Some(running_task_stub("running"));
             }
 
-            assert!(actor.drain_interjections_at_safe_point().await);
+            assert!(actor.drain_interjections_at_safe_point().await.unwrap());
 
             let conversation = actor.chat_state_handle.get_conversation().await;
             let text = conversation.last().expect("user item").text_content();
@@ -684,12 +727,13 @@ async fn stranded_parent_message_flushes_as_a_parent_prompt_not_a_user_prompt() 
         .run_until(async {
             let (actor, _rx) = build_actor().await;
             actor.pending_interjections.push(PendingInterjection {
-                text: "/compact and then stop".to_string(),
+                text: "/compact and then stop".into(),
                 attachments: vec![],
                 authority: InterjectionAuthority::ParentAgent {
                     message_id: "m1".to_string(),
                     sender_session_id: "root-session".to_string(),
                 },
+                ..Default::default()
             });
 
             assert_eq!(actor.flush_stranded_interjections().await, 1);
@@ -726,6 +770,10 @@ async fn aborted_drain_of_a_parent_message_keeps_its_authority_through_the_flush
         .run_until(async {
             let (actor, _rx) = build_actor().await;
             let (item, _receipt) = parent_agent_message_item("m1", "stop and do X instead");
+            actor
+                .tool_context
+                .prompt_scope
+                .set_internal_origin(&item.prompt_id, Some("p2".to_string()));
             {
                 let mut state = actor.state.lock().await;
                 state.pending_inputs.push_back(user_item("running", "A"));
@@ -768,6 +816,14 @@ async fn aborted_drain_of_a_parent_message_keeps_its_authority_through_the_flush
                 ),
                 "an aborted drain must not launder a parent message into a user prompt, got {:?}",
                 row.input_origin.as_prompt_origin()
+            );
+            assert_eq!(
+                actor
+                    .prompt_scope_for_turn(&row.prompt_id, &row.input_origin)
+                    .origin_prompt_id
+                    .as_deref(),
+                Some("p2"),
+                "the fallback turn must name the prompt that sent the message"
             );
         })
         .await;
@@ -824,7 +880,7 @@ async fn stranded_human_interjection_still_flushes_as_a_user_prompt() {
         .run_until(async {
             let (actor, _rx) = build_actor().await;
             actor.pending_interjections.push(PendingInterjection {
-                text: "actually, stop".to_string(),
+                text: "actually, stop".into(),
                 attachments: vec![],
                 ..Default::default()
             });
@@ -853,12 +909,13 @@ async fn a_flushed_parent_fallback_row_is_not_promoted_again() {
         .run_until(async {
             let (actor, _rx) = build_actor().await;
             actor.pending_interjections.push(PendingInterjection {
-                text: "stop and do X instead".to_string(),
+                text: "stop and do X instead".into(),
                 attachments: vec![],
                 authority: InterjectionAuthority::ParentAgent {
                     message_id: "m1".to_string(),
                     sender_session_id: "root-session".to_string(),
                 },
+                ..Default::default()
             });
             assert_eq!(actor.flush_stranded_interjections().await, 1);
             {
@@ -923,12 +980,12 @@ async fn drain_interjection_drops_image_from_read_denied_file() {
                 ))
             };
             actor.pending_interjections.push(PendingInterjection {
-                text: "look at [Image #1] and [Image #2]".to_string(),
+                text: "look at [Image #1] and [Image #2]".into(),
                 attachments: vec![with_source("shot.png"), with_source("fine.png")],
                 ..Default::default()
             });
 
-            assert!(actor.drain_pending_interjections().await);
+            assert!(actor.drain_pending_interjections().await.unwrap());
 
             let conversation = actor.chat_state_handle.get_conversation().await;
             let Some(ConversationItem::User(user_item)) = conversation.last() else {
@@ -945,4 +1002,147 @@ async fn drain_interjection_drops_image_from_read_denied_file() {
             );
         })
         .await;
+}
+
+#[tokio::test]
+async fn forked_skill_interjections_return_only_the_task_result() {
+    use fuigo_tools::implementations::fuigo_build::task::types::*;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (actor, gateway) = build_actor().await;
+            spawn_gateway_loop(gateway);
+            let mut rx = install_fork_skill(&actor).await;
+            let bridge = actor.tool_bridge_handle();
+            bridge.update_resource(TaskBackgroundDefault(true)).await;
+            for authority in [
+                InterjectionAuthority::User,
+                InterjectionAuthority::ParentAgent {
+                    message_id: "m1".into(),
+                    sender_session_id: "root".into(),
+                },
+            ] {
+                actor.pending_interjections.push(PendingInterjection {
+                    text: "/check-files src".into(),
+                    authority,
+                    ..Default::default()
+                });
+                let backend = async {
+                    let spawn = next_skill_spawn(&mut rx).await;
+                    assert_eq!(spawn.prompt, "Inspect src");
+                    assert_eq!(spawn.subagent_type, "general-purpose");
+                    assert!(!spawn.run_in_background);
+                    spawn
+                        .result_tx
+                        .send(SubagentResult {
+                            success: true,
+                            output: "Finished checking".into(),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    let (drained, ()) = tokio::join!(actor.drain_pending_interjections(), backend);
+                    assert!(drained.unwrap());
+                })
+                .await
+                .unwrap();
+                let conversation = actor.chat_state_handle.get_conversation().await;
+                let text = conversation.last().unwrap().text_content();
+                assert!(text.contains("Finished checking"));
+                assert!(!text.contains("Inspect"));
+                assert!(!text.contains("SKILL.md"));
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn slash_skill_obeys_depth_and_forwards_cancellation() {
+    use fuigo_tools::implementations::fuigo_build::task::types::*;
+    use fuigo_tools::implementations::skills::types::SkillInfo;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (actor, gateway) = build_actor().await;
+            spawn_gateway_loop(gateway);
+            let mut rx = install_fork_skill(&actor).await;
+            let bridge = actor.tool_bridge_handle();
+            let skill = SkillInfo {
+                context: Some("fork".into()),
+                name: "check".into(),
+                ..Default::default()
+            };
+            bridge.update_resource(MaxSubagentDepth(1)).await;
+            bridge.update_resource(SubagentDepthCounter(1)).await;
+            let error = actor
+                .run_skill_task(
+                    skill.fork_task("Inspect".into()),
+                    &mut Vec::new(),
+                    &mut None,
+                )
+                .await
+                .unwrap_err();
+            assert!(error.contains("depth limit exceeded"));
+            assert!(rx.try_recv().is_err());
+
+            bridge.update_resource(SubagentDepthCounter(0)).await;
+            let mut outcome = None;
+            let mut followups = Vec::new();
+            let mut call = Box::pin(actor.run_skill_task(
+                skill.fork_task("Inspect".into()),
+                &mut followups,
+                &mut outcome,
+            ));
+            let spawned = next_skill_spawn(&mut rx);
+            let request = tokio::select! {
+                request = spawned => request,
+                _ = &mut call => panic!("foreground task returned before completion"),
+            };
+            assert!(!request.cancel_token.is_cancelled());
+            drop(call);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                request.cancel_token.cancelled(),
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn skill_fork_cancel_and_replay_launches_each_once() {
+    use fuigo_tools::implementations::fuigo_build::task::types::SubagentResult;
+    tokio::task::LocalSet::new().run_until(async {
+        let (actor, rx) = build_actor().await;
+        spawn_gateway_loop(rx);
+        let mut backend = install_fork_skill(&actor).await;
+        for arg in ["first", "second"] {
+            actor.pending_interjections.push(PendingInterjection {
+                text: format!("/check-files {arg}").into(), ..Default::default()
+            });
+        }
+        let mut drain = Box::pin(actor.drain_pending_interjections());
+        let second = tokio::select! {
+            _ = &mut drain => panic!("drain finished before second fork"),
+            request = async {
+                let first = next_skill_spawn(&mut backend).await;
+                assert_eq!(first.prompt, "Inspect first");
+                first.result_tx.send(SubagentResult {
+                    success: true, output: "first finished".into(), ..Default::default()
+                }).unwrap();
+                next_skill_spawn(&mut backend).await
+            } => request,
+        };
+        assert_eq!(second.prompt, "Inspect second");
+        drop(drain);
+        tokio::select! {
+            _ = next_skill_spawn(&mut backend) => panic!("restored batch launched a duplicate fork"),
+            drained = actor.drain_pending_interjections() => assert!(drained.unwrap()),
+        }
+        assert!(backend.try_recv().is_err());
+        let chat = actor.chat_state_handle.get_conversation().await;
+        assert_eq!(chat.len(), 2);
+        assert!(chat[0].text_content().contains("first finished"));
+        assert!(chat[1].text_content().contains("cancelled"));
+    }).await;
 }

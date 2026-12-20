@@ -43,11 +43,13 @@ impl Prompt {
     }
 
     pub(super) async fn code(&self) -> Result<String> {
+        // The terminal has been silent (and its earlier input discarded) since `on`: a paste made after the prompt
+        // appeared is the answer, so reading must not silence and flush a second time.
         #[cfg(unix)]
         if let Some((file, _)) = &self.terminal
             && let Ok(file) = file.try_clone()
         {
-            return read_from(file).await;
+            return read_line(register(file)?).await;
         }
         // Without a local terminal, retain the bounded browser callback path.
         std::future::pending().await
@@ -77,8 +79,9 @@ impl SilentTty {
         let original = unsafe { original.assume_init() };
         let mut hidden = original;
         hidden.c_lflag &= !(libc::ECHO | libc::ECHONL);
+        // TCSAFLUSH: input queued before the prompt appears is discarded, never accepted as the answer.
         // SAFETY: valid terminal fd and initialized termios.
-        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &hidden) } != 0 {
+        if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &hidden) } != 0 {
             return Err(SubscriptionError::Terminal);
         }
         Ok(Self { file, original })
@@ -136,16 +139,35 @@ pub(super) fn open_terminal() -> std::io::Result<std::fs::File> {
 
 #[cfg(unix)]
 pub(super) async fn read_from(file: std::fs::File) -> Result<String> {
-    use std::io::Read;
+    read_after_hiding(file, || {}).await
+}
+
+#[cfg(unix)]
+pub(super) async fn read_after_hiding(
+    file: std::fs::File,
+    show_prompt: impl FnOnce(),
+) -> Result<String> {
     let silent = SilentTty::new(&file)?;
+    let file = register(file)?;
+    show_prompt();
+    let code = read_line(file).await;
+    drop(silent);
+    code
+}
+
+#[cfg(unix)]
+fn register(file: std::fs::File) -> Result<tokio::io::unix::AsyncFd<std::fs::File>> {
     // SAFETY: `File` owns the open terminal descriptor and keeps returning it from `as_raw_fd` until dropped.
-    let file = unsafe { tokio::io::unix::AsyncFd::register(file) }
-        .map_err(|_| SubscriptionError::Terminal)?;
-    let tty = (file, silent);
+    unsafe { tokio::io::unix::AsyncFd::register(file) }.map_err(|_| SubscriptionError::Terminal)
+}
+
+/// Read one line from a terminal the caller has already silenced.
+#[cfg(unix)]
+async fn read_line(file: tokio::io::unix::AsyncFd<std::fs::File>) -> Result<String> {
+    use std::io::Read;
     let mut input = Vec::new();
     loop {
-        let mut ready = tty
-            .0
+        let mut ready = file
             .readable()
             .await
             .map_err(|_| SubscriptionError::Terminal)?;
@@ -158,20 +180,94 @@ pub(super) async fn read_from(file: std::fs::File) -> Result<String> {
                     return Err(SubscriptionError::Callback);
                 }
                 if input.contains(&b'\n') || input.contains(&b'\r') {
-                    let code = std::str::from_utf8(&input)
-                        .map_err(|_| SubscriptionError::Callback)?
-                        .trim();
-                    if code.is_empty()
-                        || code.chars().any(char::is_whitespace)
-                        || code.contains("://")
-                    {
-                        return Err(SubscriptionError::Callback);
-                    }
-                    return Ok(code.to_owned());
+                    return checked_code(
+                        std::str::from_utf8(&input).map_err(|_| SubscriptionError::Callback)?,
+                    );
                 }
             }
             Ok(Err(_)) => return Err(SubscriptionError::Terminal),
             Err(_) => continue,
         }
+    }
+}
+
+/// One entered line as a single token: trimmed, not empty, no inner whitespace, not a URL.
+#[cfg(any(unix, windows))]
+fn checked_code(input: &str) -> Result<String> {
+    let code = input.trim();
+    if code.is_empty()
+        || code.len() > 4096
+        || code.chars().any(char::is_whitespace)
+        || code.contains("://")
+    {
+        return Err(SubscriptionError::Callback);
+    }
+    Ok(code.to_owned())
+}
+
+/// Echo off on the console input handle for the lifetime of the value. Input queued before it is discarded, and again on
+/// the way out, so nothing typed ahead can answer the prompt or reach the shell. The mode is restored on every exit.
+#[cfg(windows)]
+struct SilentConsole {
+    handle: usize,
+    original: windows::Win32::System::Console::CONSOLE_MODE,
+}
+
+#[cfg(windows)]
+fn console_handle(raw: usize) -> windows::Win32::Foundation::HANDLE {
+    windows::Win32::Foundation::HANDLE(raw as *mut core::ffi::c_void)
+}
+
+#[cfg(windows)]
+impl SilentConsole {
+    fn new() -> Result<Self> {
+        use windows::Win32::System::Console::{
+            CONSOLE_MODE, ENABLE_ECHO_INPUT, FlushConsoleInputBuffer, GetConsoleMode, GetStdHandle,
+            STD_INPUT_HANDLE, SetConsoleMode,
+        };
+        // SAFETY: console calls on this process's own standard input handle; each result is checked.
+        unsafe {
+            let handle = GetStdHandle(STD_INPUT_HANDLE).map_err(|_| SubscriptionError::Terminal)?;
+            let mut original = CONSOLE_MODE(0);
+            GetConsoleMode(handle, &mut original).map_err(|_| SubscriptionError::Terminal)?;
+            SetConsoleMode(handle, CONSOLE_MODE(original.0 & !ENABLE_ECHO_INPUT.0))
+                .map_err(|_| SubscriptionError::Terminal)?;
+            let silent = Self {
+                handle: handle.0 as usize,
+                original,
+            };
+            FlushConsoleInputBuffer(handle).map_err(|_| SubscriptionError::Terminal)?;
+            Ok(silent)
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SilentConsole {
+    fn drop(&mut self) {
+        let handle = console_handle(self.handle);
+        // SAFETY: the standard input handle stays valid for the process; `original` came from GetConsoleMode.
+        unsafe {
+            let _ = windows::Win32::System::Console::FlushConsoleInputBuffer(handle);
+            let _ = windows::Win32::System::Console::SetConsoleMode(handle, self.original);
+        }
+    }
+}
+
+/// Read one line from the console with echo off. Line input stays on, so the console itself handles Enter, Backspace,
+/// paste and Ctrl+C (which the caller's signal handling sees).
+#[cfg(windows)]
+pub(super) async fn read_hidden_line(show_prompt: impl FnOnce()) -> Result<String> {
+    let _silent = SilentConsole::new()?;
+    show_prompt();
+    let line = tokio::task::spawn_blocking(|| {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).map(|n| (n, line))
+    })
+    .await
+    .map_err(|_| SubscriptionError::Terminal)?;
+    match line {
+        Ok((0, _)) | Err(_) => Err(SubscriptionError::Cancelled),
+        Ok((_, line)) => checked_code(&line),
     }
 }

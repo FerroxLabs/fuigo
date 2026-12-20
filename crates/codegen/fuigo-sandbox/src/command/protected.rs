@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::canonical::{
     PathGlob, ServedRoot, canonical_path, dedup_paths, fold_dots, is_same_path, is_within,
+    is_within_store,
 };
 use crate::command::git_config::{self, GitConfigEnv, GitMetadataUnread};
 
@@ -63,7 +64,7 @@ impl Protected {
     /// is not covered by `/ws/.git/hooks`, and as the host's volumes compare ([`is_within`]).
     pub fn covers(&self, path: &Path) -> bool {
         match self {
-            Protected::Path { path: root } => is_within(path, root),
+            Protected::Path { path: root } => is_within_store(path, root),
             Protected::Node { path: node } => is_same_path(path, node),
             Protected::Glob { glob } => glob_matcher(glob)
                 .is_some_and(|matcher| path.ancestors().any(|ancestor| matcher.is_match(ancestor))),
@@ -223,6 +224,8 @@ pub const FUIGO_HOME_PROTECTED_NAMES: &[&str] = &[
     "lsp.json",
     "extensions",
     "pager.toml",
+    fuigo_config::REMOTE_PAIRING_DIR,
+    fuigo_config::REMOTE_AUTH_DIR,
 ];
 
 /// Home-relative files that run or reconfigure code on the next login, build, install or editor
@@ -1022,6 +1025,20 @@ pub struct ProtectedInputs<'a> {
 pub struct Floor {
     pub protected: Vec<Protected>,
     pub unread_git_metadata: Vec<GitMetadataUnread>,
+}
+
+/// The floor's git entries for a repository at `repo_root` other than the workspace's own (a profile write root above
+/// it), derived as [`floor_with_unread`] derives the workspace's.
+pub(crate) fn git_floor_at(
+    inputs: &ProtectedInputs<'_>,
+    repo_root: &Path,
+) -> git_config::GitEntries {
+    let tmp_dirs: Vec<PathBuf> = default_tmp_dirs(None, inputs.user_home)
+        .iter()
+        .map(|dir| canonical_path(dir))
+        .collect();
+    let write_roots = default_write_roots(inputs, &tmp_dirs);
+    git_config::git_entries_in(repo_root, inputs.user_home, &write_roots, inputs.git_env)
 }
 
 /// The full floor for one workspace, canonical, sorted and deduplicated.

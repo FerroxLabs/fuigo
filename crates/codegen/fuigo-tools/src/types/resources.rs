@@ -648,6 +648,27 @@ impl GitignoreFilter {
         [lexical.as_path(), path]
             .into_iter()
             .any(|spelling| self.any_prefix_resolution_ignored(spelling))
+            || (cfg!(target_os = "macos") && self.any_named_prefix_ignored(path))
+    }
+    /// macOS: each folder on the way to `path` by its system names, the rest as written, so a link keeps its own name.
+    fn any_named_prefix_ignored(&self, path: &std::path::Path) -> bool {
+        use crate::util::path_match::{path_has_parent_dir, system_names};
+        let roots = system_names(&self.git_root);
+        path.ancestors().skip(1).any(|folder| {
+            let rest = path.strip_prefix(folder).unwrap_or(path);
+            let mut folders = system_names(folder);
+            folders.push(folder.to_path_buf());
+            !path_has_parent_dir(rest)
+                && (folders.iter()).any(|folder| self.ignored_under(&folder.join(rest), &roots))
+        })
+    }
+    /// Whether `path` is ignored as spelled, or below one of the `roots`, the other names of the repository root.
+    fn ignored_under(&self, path: &std::path::Path, roots: &[PathBuf]) -> bool {
+        let ignored = |p: &std::path::Path| {
+            crate::gitignore::is_ignored(&self.gitignore, p, Some(&self.git_root))
+        };
+        let mut below = roots.iter().filter_map(|root| path.strip_prefix(root).ok());
+        ignored(path) || below.any(|rest| ignored(&self.git_root.join(rest)))
     }
     fn any_prefix_resolution_ignored(&self, path: &std::path::Path) -> bool {
         use std::path::Component;
@@ -695,7 +716,14 @@ impl GitignoreFilter {
                 })
                 .unwrap_or_else(|| path.to_path_buf())
         });
-        crate::gitignore::is_ignored(&self.gitignore, &normalized, Some(&self.git_root))
+        if self.ignored_under(&normalized, &[]) {
+            return true;
+        }
+        let names = crate::util::path_match::system_names(path);
+        let roots = crate::util::path_match::system_names(&self.git_root);
+        std::iter::once(&normalized)
+            .chain(&names)
+            .any(|p| self.ignored_under(p, &roots))
     }
 }
 /// Resolve `.` and `..` without touching the filesystem (`..` never climbs above the root).
@@ -896,6 +924,11 @@ pub struct SessionFolder(pub PathBuf);
 /// daemon's own tree, tests), they write by path as before; that folder is then not a session folder.
 #[derive(Debug, Clone)]
 pub struct SessionFolderWriter(pub fuigo_session_writer::SessionWriter);
+/// R-449: the attached client draws MCP image thumbnails (a Fuigo pager on a Kitty-protocol terminal,
+/// `fuigo/inlineImagePreviews`). The session owns the flag and updates it when a client attaches; absent or false,
+/// MCP image previews are not saved.
+#[derive(Debug, Clone, Default)]
+pub struct InlineImagePreviews(pub std::sync::Arc<std::sync::atomic::AtomicBool>);
 /// Per-turn registry mapping each attached image's `[Image #N]` display
 /// number to a reference `image_edit` can resolve.
 ///
@@ -945,6 +978,10 @@ pub struct Terminal(pub Arc<dyn TerminalBackend>);
 /// the subagent's own tasks on a shared terminal backend.
 #[derive(Debug, Clone)]
 pub struct OwnerSessionId(pub String);
+/// Present when the session can run Code Mode batches: shell commands then carry their owner even outside a batch,
+/// so Stop and Send Now can settle them after a batch ended. Absent otherwise, so nothing changes.
+#[derive(Debug, Clone, Copy)]
+pub struct CodeModeOn;
 /// Shared citation counter for `[web:N]` numbering across web tools.
 ///
 /// Stored as `State<WebCitationCounter>` in Resources so web tools that emit
@@ -1689,5 +1726,45 @@ mod tests {
             result,
             std::path::PathBuf::from("/worktree/abc/path/with\"quote/file.rs"),
         );
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    clippy::print_stdout,
+    reason = "test code: fixtures in a test-owned temp dir; a skipped volume is reported"
+)]
+#[cfg(all(test, target_os = "macos"))]
+mod macos_ignore_tests {
+    use super::*;
+
+    #[test]
+    fn an_ignored_file_is_ignored_when_either_side_is_spelled_otherwise() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        std::fs::write(root.join("a.secret"), "x").unwrap();
+        std::fs::write(root.join("a.txt"), "x").unwrap();
+        std::os::unix::fs::symlink("a.txt", root.join("link.secret")).unwrap();
+        let data = PathBuf::from(format!("/System/Volumes/Data{}", root.display()));
+        if !data.exists() {
+            println!("skipped, this volume does not accept it: {data:?}");
+            return;
+        }
+        for (git_root, asked) in [(&root, &data), (&data, &root)] {
+            let mut rules = ignore::gitignore::GitignoreBuilder::new(git_root);
+            rules.add_line(None, "*.secret").unwrap();
+            let filter = GitignoreFilter::new(rules.build().unwrap(), git_root.clone());
+            assert!(filter.is_ignored(&asked.join("a.secret")), "{git_root:?}");
+            assert!(!filter.is_ignored(&asked.join("a.txt")), "{git_root:?}");
+            // An ignored name that links to a file no rule ignores.
+            assert!(
+                filter.is_logical_path_ignored(&asked.join("link.secret")),
+                "{git_root:?}"
+            );
+            assert!(
+                !filter.is_logical_path_ignored(&asked.join("a.txt")),
+                "{git_root:?}"
+            );
+        }
     }
 }

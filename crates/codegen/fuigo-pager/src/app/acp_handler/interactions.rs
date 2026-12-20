@@ -10,6 +10,23 @@ fn cancel_elicitation_request(
     }
 }
 
+/// Tell the user an MCP-input, question or plan-approval card is waiting, like a permission card does.
+/// Same event kind as `ApprovalRequired` (the user's `events` filter already gates it); unlike permissions it is not coalesced,
+/// because these cards replace or queue one another and each is a distinct ask.
+fn notify_card_waiting(
+    service: &crate::notifications::NotificationService,
+    agent: &AgentView,
+    session_id: &str,
+) {
+    let sid = acp::SessionId::new(session_id.to_owned());
+    service.notify(NotificationEvent {
+        kind: NotificationEventKind::ApprovalRequired,
+        title: "Fuigo".into(),
+        body: super::permissions::permission_notification_body(agent, &sid),
+        session_id: Some(session_id.to_owned()),
+    });
+}
+
 pub(crate) fn handle_mcp_elicit(
     ext: fuigo_acp_lib::AcpArgs<acp::ExtRequest>,
     app: &mut AppView,
@@ -41,6 +58,8 @@ pub(crate) fn handle_mcp_elicit(
         drop(ext.response_tx);
         return false;
     };
+    notify_card_waiting(&app.notification_service, agent, &ext_req.session_id);
+    app.phone.push_due();
 
     // A card is already on screen (or waiting on a URL): this request takes its place in line, and none is cancelled
     let card_open = agent.elicitation_view.is_some();
@@ -120,6 +139,8 @@ pub(crate) fn handle_ask_user_question(
         drop(ext.response_tx);
         return false;
     };
+    notify_card_waiting(&app.notification_service, agent, &ext_req.session_id);
+    app.phone.push_due();
 
     // If a question is already active, cancel it before replacing.
     if let Some(mut old_qv) = agent.question_view.take() {
@@ -190,7 +211,8 @@ pub(crate) fn handle_ask_user_question(
                         LocalQuestionKind::NewSession => "/new",
                         LocalQuestionKind::CreditLimitUpsell { .. } => "credit-limit upsell",
                         LocalQuestionKind::FreeUsageUpsell => "usage-limit notice",
-                        LocalQuestionKind::AgentTypeMismatch { .. } => "model switch",
+                        LocalQuestionKind::AgentTypeMismatch { .. }
+                        | LocalQuestionKind::ModelSwitchConfirm { .. } => "model switch",
                         LocalQuestionKind::DeleteCurrentSession => "/delete",
                         LocalQuestionKind::McpHeld { .. } => {
                             "MCP server approval (turn it on in /mcp)"
@@ -282,6 +304,11 @@ pub(super) fn handle_exit_plan_mode(
         drop(ext.response_tx);
         return false;
     };
+    notify_card_waiting(&app.notification_service, agent, &params.session_id);
+    app.phone.push_due();
+    // The review the load held queued prompts for has arrived; from here it holds them itself.
+    agent.plan_review_restoring = false;
+    agent.plan_review_settled = true;
 
     // A dialog the user is answering stays open: park this review and show it when the last such dialog closes.
     if agent.plan_review_must_wait() {

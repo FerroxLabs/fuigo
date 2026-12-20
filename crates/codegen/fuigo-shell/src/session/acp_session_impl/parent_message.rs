@@ -161,7 +161,7 @@ impl SessionActor {
     }
 }
 
-fn parent_message_prompt_id(message_id: &str) -> String {
+pub(super) fn parent_message_prompt_id(message_id: &str) -> String {
     format!("parent-message-{message_id}")
 }
 

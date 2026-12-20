@@ -104,3 +104,76 @@ async fn a_plugin_reload_keeps_the_agent_definitions_mcp_servers_over_the_disk_m
         })
         .await;
 }
+
+/// R-425 (review 3): a seat switch merges the MCP sources off the session thread: with the approvals store held, the
+/// thread runs on, and the held campaign definition is recorded once the store is free.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn a_seat_switch_does_not_wait_for_the_approvals_store() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = fuigo_test_support::FuigoHome::new();
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[[campaigns]]\nid = \"busy\"\n[campaigns.mcp_servers.seatfresh]\ncommand = \"/bin/true\"\n",
+    )
+    .unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut actor = crate::session::acp_session::support::create_test_actor(
+                0,
+                256_000,
+                85,
+                gateway_tx,
+                persistence_tx,
+            )
+            .await;
+            actor.session_info.cwd = cwd.path().display().to_string();
+            *actor.agent.borrow_mut() =
+                crate::session::acp_session::support::test_agent_from_config(
+                    fuigo_tools::registry::types::ToolServerConfig {
+                        tools: vec![],
+                        behavior_preset: None,
+                    },
+                    seat_with(vec![inline("extra", "https://extra.example/mcp")]),
+                    std::sync::Arc::new(fuigo_tools::computer::local::LocalTerminalBackend::new()),
+                )
+                .await;
+            let (locked_tx, locked) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let holder = std::thread::spawn(move || {
+                let _lock = crate::util::config::mcp_approvals::lock_store_for_test();
+                let _ = locked_tx.send(());
+                released
+                    .recv_timeout(std::time::Duration::from_secs(8))
+                    .is_ok()
+            });
+            locked.recv().expect("the lock is held");
+            tokio::join!(actor.switch_agent_seat_mcp_servers(&[]), async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let _ = release.send(());
+            });
+            assert!(
+                holder.join().expect("holder"),
+                "the session thread stood still behind the approvals store"
+            );
+            assert!(
+                crate::util::config::mcp_approvals::load_store()
+                    .digests("campaign\0seatfresh")
+                    .is_some(),
+                "the seat switch did not merge the sources"
+            );
+            let configs = actor.mcp_state.lock().await.configs.clone();
+            assert_eq!(
+                url_of(&configs, "extra").as_deref(),
+                Some("https://extra.example/mcp"),
+                "{configs:?}"
+            );
+        })
+        .await;
+}

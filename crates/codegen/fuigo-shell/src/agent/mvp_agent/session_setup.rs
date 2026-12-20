@@ -7,6 +7,7 @@ use super::reasoning_effort::{
 };
 use super::sampler_prewarm::spawn_sampler_transport_prewarm;
 use super::*;
+use crate::agent::models::Fallback;
 use crate::agent::session_metrics::SessionStartKind;
 use fuigo_workspace::permission::launch_policy;
 /// Refusals resume must give verbatim, so a test cannot mistake some other `invalid_params` for the guard it is pinning.
@@ -199,9 +200,11 @@ struct SessionWorkspace {
     initial_client_mcp_servers: crate::session::managed_mcp::ClientMcpSeed,
     mcp_servers: Vec<acp::McpServer>,
     mcp_meta_config_map: McpMetaConfigMap,
+    /// The set the merge used, for the spawn; `None` when a resident session's own set was used.
+    plugins: Option<SessionPlugins>,
 }
 /// The leader-minted connection id stamped into a session request's `_meta`; `None` outside the leader.
-pub(super) fn leader_connection_id(meta: Option<&acp::Meta>) -> Option<u64> {
+pub(crate) fn leader_connection_id(meta: Option<&acp::Meta>) -> Option<u64> {
     meta.and_then(|m| m.get(crate::leader::protocol::LEADER_CONNECTION_ID_KEY))
         .and_then(|v| v.as_u64())
 }
@@ -292,7 +295,56 @@ pub(super) fn advertised_available_modes() -> Vec<acp::SessionMode> {
         acp::SessionMode::new(BROWSER_USE_MODE_ID, "Browser"),
     ]
 }
+/// F3-SNAP-14 (R-93): request `_meta` `true` asks the load to restore the session's stored approval mode; the response
+/// `_meta` names the mode the session then runs in (`ask`, `auto` or `always-approve`).
+const RESTORE_PERMISSION_MODE_META: &str = "fuigo/restorePermissionMode";
+/// Response `_meta` `true`: this load re-parks a plan review after the response, so the client holds its queued prompts
+/// until the review arrives or `PlanReviewEnded` says none will.
+const PLAN_REVIEW_RESTORING_META: &str = "fuigo/planReviewRestoring";
+/// F3-SNAP-14 (R-106): request `_meta` `true`: the request's mode is a command-line flag, so the session stores it.
+pub(super) const PERMISSION_MODE_FROM_CLI_META: &str = "fuigo/permissionModeFromCli";
+/// F3-SNAP-14 (R-93, R-99): a resident session's effective approval mode, asked through its actor behind every mode change
+/// queued before it. `None`: the actor did not answer (closed, or not within 5 s).
+async fn permission_mode_barrier(handle: &crate::session::SessionHandle) -> Option<&'static str> {
+    let (respond_to, rx) = tokio::sync::oneshot::channel();
+    handle.cmd_tx.send(SessionCommand::GetPermissionMode { respond_to }).ok()?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), rx).await.ok()?.ok()
+}
 impl MvpAgent {
+    /// F3-SNAP-14 (R-99): a fork's copy runs the mode its source runs at fork time. `source` is the session actually
+    /// copied (after any restored-child remap). A resident source is asked through its actor and the child's copied
+    /// summary gets the answer; when the actor does not answer, the child gets `ask`, never the source's disk marker. A
+    /// source that is not resident keeps the copied marker, which its last actor wrote.
+    pub(crate) async fn stamp_fork_permission_mode(
+        &self,
+        source: &str,
+        child: &crate::session::info::Info,
+    ) -> std::io::Result<()> {
+        let Some(handle) = self.resident_handle(&acp::SessionId::new(source)) else {
+            return Ok(());
+        };
+        let mode = permission_mode_barrier(&handle).await.unwrap_or("ask");
+        crate::session::persistence::write_permission_mode_marker(child, mode).await
+    }
+    /// F3-SNAP-14 (R-112 (2)): a fork child whose mode [`Self::stamp_fork_permission_mode`] could not store is removed,
+    /// never left with the marker it copied from its source. The caller releases its own claim on the child first. Returns
+    /// the error the caller reports to the client (R-124 (4)): `stamp_error`, and why the child could not be removed.
+    pub(crate) async fn remove_unstamped_fork(
+        &self,
+        child: &crate::session::info::Info,
+        stamp_error: &std::io::Error,
+    ) -> acp::Error {
+        let removal = crate::session::persistence::delete_unstamped_fork(child).await;
+        let mut message = format!("could not store the fork's approval mode: {stamp_error}");
+        if let Err(e) = removal {
+            tracing::warn!(session = %child.id.0, "could not remove a fork whose approval mode was not stored: {e}");
+            message.push_str(&format!(
+                "; the copy {} could not be removed ({e}): delete it before resuming it",
+                child.id.0
+            ));
+        }
+        crate::acp_error::internal_error(message)
+    }
     /// `modes` for a session response: the four supported ids plus the mode the session is in now.
     ///
     /// A resident session answers from its live plan tracker and prompt mode (shared Arcs on the handle, so a session
@@ -347,20 +399,27 @@ impl MvpAgent {
         cwd: &std::path::Path,
         client_mcp_servers: Vec<acp::McpServer>,
         meta: Option<&acp::Meta>,
+        resident: Option<crate::session::LivePluginRegistry>,
     ) -> Result<SessionWorkspace, acp::Error> {
         let cwd = AbsPathBuf::new(cwd.to_path_buf())
             .map_err(|e| crate::acp_error::invalid_params(e.to_string()))?;
         let remote_settings = self.cfg.borrow().remote_settings.clone();
         folder_trust::resolve_and_record(cwd.as_path(), remote_settings.as_ref(), false);
-        let (initial_client_mcp_servers, mcp_servers) = self
-            .resolve_mcp_servers(client_mcp_servers, cwd.as_path())
-            .await;
+        let (initial_client_mcp_servers, mcp_servers, plugins) = self
+            .resolve_mcp_servers(
+                client_mcp_servers,
+                cwd.as_path(),
+                parse_session_plugin_dirs(meta),
+                resident,
+            )
+            .await?;
         Ok(SessionWorkspace {
             cwd,
             remote_settings,
             initial_client_mcp_servers,
             mcp_servers,
             mcp_meta_config_map: parse_mcp_meta_config(meta),
+            plugins,
         })
     }
     /// Start the relay mirror for a session and forward its connection state to the client.
@@ -491,13 +550,16 @@ impl MvpAgent {
             initial_client_mcp_servers,
             mcp_servers,
             mcp_meta_config_map,
+            plugins,
         } = self
             .resolve_workspace(
                 &arguments.cwd,
                 arguments.mcp_servers,
                 arguments.meta.as_ref(),
+                None,
             )
             .await?;
+        let display_connection = leader_connection_id(arguments.meta.as_ref());
         let client_session_id = arguments
             .meta
             .as_ref()
@@ -569,6 +631,8 @@ impl MvpAgent {
         let mut model_agent_type_inferred = false;
         let mut session_sampling_override: Option<SamplingConfig> = None;
         let mut disallowed_custom: Option<String> = None;
+        // `_meta.modelId` or the user's own default, when the catalog does not name it (yet).
+        let mut unlisted_model: Option<String> = None;
         let session_initial_model = chat_initial_model(is_chat_kind, custom_model_id);
         let build_custom_model_id = if is_chat_kind { None } else { custom_model_id };
         let campaign_nudge = if is_chat_kind {
@@ -594,7 +658,7 @@ impl MvpAgent {
         let resolved_custom_model = build_custom_model_id
             .as_deref()
             .and_then(|custom_model| match self
-                .resolve_model_id(&acp::ModelId::new(custom_model))
+                .resolve_asked_model(&acp::ModelId::new(custom_model))
             {
                 Ok(model) if model.info.user_selectable => {
                     model_agent_type = Some(model.info().agent_type.clone());
@@ -622,9 +686,15 @@ impl MvpAgent {
                         fallback_model = %self.models_manager.current_model_id().0,
                         "Requested model not found, falling back to current default model"
                     );
+                    if !campaign_nudged {
+                        unlisted_model = Some(custom_model.to_string());
+                    }
                     None
                 }
             });
+        if custom_model_id.is_none() && !is_chat_kind {
+            unlisted_model = self.models_manager.unlisted_default_model();
+        }
         if model_agent_type.is_none()
             && custom_model_id.is_none()
             && let Ok(default_model) =
@@ -670,7 +740,10 @@ impl MvpAgent {
         let model_id = match &session_initial_model {
             Some(chat_model) => acp::ModelId::new(chat_model.clone()),
             None => resolved_custom_model
-                .map(acp::ModelId::new)
+                .map(|id| {
+                    let variant = self.models_manager.effort_variant(id);
+                    variant.map_or_else(|| acp::ModelId::new(id), |(parent, _)| parent)
+                })
                 .unwrap_or_else(|| self.models_manager.current_model_id()),
         };
         let session_model_id = model_id.clone();
@@ -682,6 +755,10 @@ impl MvpAgent {
             crate::session::persistence::session_dir(&session_info),
         )
         .await?;
+        // Reject before init_session writes a pending policy for a retryable session ID.
+        if self.auth_method_id.load().is_none() {
+            return Err(crate::acp_error::auth_required("no auth method id provided"));
+        }
         let persistence = if is_chat_kind {
             crate::session::persistence::PersistenceHandle::noop()
         } else {
@@ -701,7 +778,10 @@ impl MvpAgent {
                 );
             crate::session::persistence::new(
                 &session_info,
-                model_id,
+                // The model asked for, not the one that stands in: a copy made and the next load ask for it again.
+                unlisted_model
+                    .as_ref()
+                    .map_or(model_id, |model| acp::ModelId::new(model.clone())),
                 crate::session::persistence::SessionDeps {
                     sampling_client: summary_client,
                     storage_mode: self.storage_mode.get(),
@@ -732,6 +812,17 @@ impl MvpAgent {
             fs_read: client_fs_read,
             fs_write: client_fs_write,
         } = self.resolve_client_caps(arguments.meta.as_ref(), init);
+        // Before the spawn, which saves the session's model unless it stands in.
+        self.set_stands_in(&session_id, unlisted_model.is_some());
+        let start_pick = unlisted_model.map(|model| {
+            self.register_model_pick(
+                &session_id,
+                &acp::ModelId::new(model),
+                // The session outlives the client that started it, and so does its model.
+                None,
+                custom_model_id.is_some(),
+            )
+        });
         let spawn_res = {
             let mut timer = crate::instrumentation_timer!("session.spawn_session_actor");
             timer.with_field("session_id", session_id.0.as_ref());
@@ -755,6 +846,7 @@ impl MvpAgent {
                     mcp_servers,
                     initial_client_mcp_servers,
                     mcp_meta_config_map,
+                    plugins,
                     persistence,
                     chat_history,
                     rewind_points_file_path: None,
@@ -789,7 +881,7 @@ impl MvpAgent {
             spawn_timer.with_subphase(fuigo_telemetry::startup::Subphase::SessionSpawn);
             self.spawn_and_register_session(init, spawn_opts).await
         };
-        spawn_res?;
+        spawn_res.inspect_err(|_| self.close_model_pick(&session_id))?;
         tracing::debug!(session_id = %session_id.0, "new_session: spawn_session_actor");
         let bridge_attach = BridgeAttach::NotAttached;
         let product_analytics = self.product_analytics_enabled();
@@ -831,11 +923,16 @@ impl MvpAgent {
                     crate::agent::handlers::model_switch::SwitchEffort::Set(switch_effort),
                     crate::agent::handlers::model_switch::SwitchContextWindow::Preserve,
                     crate::agent::handlers::model_switch::ConfigNotice::Skip,
+                    None,
                 )
                 .await
             });
             match switched {
                 Ok(_) => {
+                    // R-101 (1): the client named this model (a campaign default is not the user's pick).
+                    if !campaign_nudged {
+                        self.pin_session_model(&session_id).await;
+                    }
                     tracing::debug!(session_id = %session_id.0, "new_session: set_session_model")
                 }
                 Err(err) => {
@@ -853,6 +950,7 @@ impl MvpAgent {
             &session_sampling.base_url,
             origin_client.clone(),
         );
+        self.ensure_catalog_drop_watcher();
         if let Some(requested) = disallowed_custom {
             let current = self.models_manager.current_model_id();
             let by = if crate::agent::models::effective_allowlist(&self.cfg.borrow()).is_fleet() {
@@ -915,12 +1013,11 @@ impl MvpAgent {
                 session_initial_model.filter(|_| matches!(bridge_attach, BridgeAttach::Spawned)),
             )
         } else {
-            self.model_state(Some(&session_id))
+            self.session_model_state(&session_id).await
         };
+        let handle = self.session_handle_waiting_for_load(&session_id).await;
         let applied_tool_overrides = new_session_tool_overrides_echo(
-            self.session_handle_waiting_for_load(&session_id)
-                .await
-                .as_ref(),
+            handle.as_ref(),
             &session_id,
             resolved_custom_model.is_none(),
         )
@@ -941,6 +1038,10 @@ impl MvpAgent {
                 None,
                 &models,
             );
+            if let Some(handle) = handle {
+                obj.insert("fuigo/agentProfile".into(), serde_json::json!(handle.agent_name));
+                obj.insert("fuigo/tools".into(), serde_json::json!(&*handle.agent_tools));
+            }
             insert_applied_tool_overrides(obj, applied_tool_overrides.as_ref());
             if let Some(ack) =
                 launch_policy::session_ack(session_policy.as_ref().map(|p| p.sha256.as_str()))
@@ -968,6 +1069,17 @@ impl MvpAgent {
         );
         let config_options = self.acp_config_options(Some(&session_id), &models);
         let modes = self.advertised_session_modes(&session_id, None);
+        self.display_clients
+            .borrow_mut()
+            .attached(display_connection, &session_id.0);
+        // Last, so its answer (a model change or a notice) comes after this one.
+        if let Some(pick) = start_pick {
+            let effort = resolve_new_session_effort_hint(
+                parse_reasoning_effort_meta(arguments.meta.as_ref()),
+                self.models_manager.current_reasoning_effort(),
+            );
+            self.run_start_pick(session_id.clone(), pick, StartPick::New(effort));
+        }
         Ok(acp::NewSessionResponse::new(session_id)
             .modes(Some(modes))
             .models(Some(models))
@@ -984,10 +1096,12 @@ impl MvpAgent {
     /// its lease, a departed owner's grace window, or a load of it still in flight). The leader's flag is trusted as it
     /// stands, whether or not the session is resident here (it may be evicted, or owned through the relay).
     pub(super) fn is_foreign_attach(&self, arguments: &acp::LoadSessionRequest) -> bool {
+        self.is_foreign_driver_meta(arguments.meta.as_ref())
+    }
+    /// [`Self::is_foreign_attach`] on a request's `_meta`.
+    pub(super) fn is_foreign_driver_meta(&self, meta: Option<&acp::Meta>) -> bool {
         self.leader_mode
-            && arguments
-                .meta
-                .as_ref()
+            && meta
                 .and_then(|m| m.get(crate::leader::protocol::LEADER_FOREIGN_DRIVER_KEY))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
@@ -1136,6 +1250,7 @@ impl MvpAgent {
         foreign_attach: bool,
     ) -> Result<acp::LoadSessionResponse, acp::Error> {
         let attach_started_at = std::time::Instant::now();
+        let display_connection = leader_connection_id(arguments.meta.as_ref());
         let _load_guard = self.begin_session_load(&arguments.session_id);
         reject_chat_kind_without_feature(arguments.meta.as_ref())?;
         let policy_claim = launch_policy::SessionPolicyClaim::from_meta(arguments.meta.as_ref())
@@ -1178,8 +1293,15 @@ impl MvpAgent {
             initial_client_mcp_servers,
             mcp_servers,
             mcp_meta_config_map,
+            plugins,
         } = self
-            .resolve_workspace(&cwd, client_mcp_servers, request_meta.as_ref())
+            .resolve_workspace(
+                &cwd,
+                client_mcp_servers,
+                request_meta.as_ref(),
+                self.resident_handle(&session_id)
+                    .map(|handle| handle.plugin_registry.clone()),
+            )
             .await?;
         let mut load_timer = crate::instrumentation_timer!("session.load_session");
         load_timer.with_field("session_id", session_id.0.as_ref());
@@ -1191,6 +1313,11 @@ impl MvpAgent {
             });
         }
         let session_info = session_info_for(&session_id, &cwd);
+        let pinned_local = crate::session::persistence::is_pinned_local_resume(request_meta.as_ref());
+        if pinned_local {
+            crate::session::persistence::check_pinned_local_resume(&session_info.id.0, &session_info.cwd)
+                .map_err(|e| crate::acp_error::invalid_params(e.to_string()))?;
+        }
         // P30-DIRECT: a session another process has open is refused here, before this open writes into its folder.
         let _writer_lock = acquire_session_writer_lock(&session_info).await?;
         let _live_mark = spawn_session_sweep(&session_info).await?;
@@ -1242,7 +1369,7 @@ impl MvpAgent {
         let mut persistence_timer = crate::instrumentation_timer!("session.load");
         persistence_timer.with_field("session_id", session_id.0.as_ref());
         persistence_timer.with_subphase(fuigo_telemetry::startup::Subphase::SessionLoad);
-        let backend = if self.build_registry_config().is_some() {
+        let backend = if !pinned_local && self.build_registry_config().is_some() {
             Some(crate::remote::BackendClient::new().with_auth_manager(self.auth_manager.clone()))
         } else {
             None
@@ -1299,7 +1426,7 @@ impl MvpAgent {
         .map_err(|e| crate::session::persistence::io_error_to_acp(&e))?;
         drop(persistence_timer);
         let crate::session::persistence::PersistedInfo {
-            summary,
+            mut summary,
             chat_history,
             plan_state: _,
             plan_mode_state: persisted_plan_mode,
@@ -1348,10 +1475,26 @@ impl MvpAgent {
             .and_then(|m| m.get("cursor"))
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
+        // F3-SNAP-14 (R-93): the owner's cold load restores the session's stored mode over the request's, when the client
+        // asks for it (it shows the notice; it sends no restore with a command-line mode flag or for chat).
+        let wants_mode_restore = !foreign_attach
+            && request_meta
+                .as_ref()
+                .and_then(|m| m.get(RESTORE_PERMISSION_MODE_META))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let stored_mode =
+            crate::session::persistence::restorable_permission_mode(summary.permission_mode.as_deref());
+        let restored_mode = if wants_mode_restore && load_writer.is_some() { stored_mode } else { None };
+        // F3-SNAP-14 (R-99): a resident load keeps the session's own mode only when it has one stored; otherwise the
+        // window's mode raises it, as a cold load would.
+        let keeps_stored_mode = wants_mode_restore && stored_mode.is_some();
         // A foreign cold load (another connection's load of this session was in flight and it failed) is not the
         // session's driver: its `_meta` cannot raise the mode, so the configured defaults apply.
         let session_yolo_mode = if foreign_attach {
             self.default_yolo_mode
+        } else if let Some(mode) = restored_mode {
+            mode == "always-approve"
         } else {
             request_meta
                 .as_ref()
@@ -1361,6 +1504,8 @@ impl MvpAgent {
         };
         let session_auto_mode = if foreign_attach {
             self.default_auto_mode && !session_yolo_mode
+        } else if let Some(mode) = restored_mode {
+            mode == "auto"
         } else {
             resolve_session_auto_mode(request_meta.as_ref(), self.default_auto_mode, session_yolo_mode)
         };
@@ -1467,6 +1612,7 @@ impl MvpAgent {
             replayed_through,
             target_client_id.as_ref(),
         );
+        let mut saved_pick = None;
         let restored_from_disk = if !self.is_resident(&session_id) {
             tracing::info!(
                 session_id = %session_id.0,
@@ -1480,12 +1626,17 @@ impl MvpAgent {
             let mut spawn_timer = crate::instrumentation_timer!("session.spawn");
             spawn_timer.with_field("session_id", session_id.0.as_ref());
             spawn_timer.with_subphase(fuigo_telemetry::startup::Subphase::SessionSpawn);
-            let persisted_agent_name: Option<String> = summary.agent_name.clone().or_else(|| {
-                self.resolve_model_id(&summary.current_model_id)
-                    .ok()
-                    .map(|m| m.info().agent_type.clone())
-            });
-            self.spawn_and_register_session(
+            let model_agent_type = self
+                .resolve_model_id(&summary.current_model_id)
+                .ok()
+                .map(|m| m.info().agent_type.clone());
+            if self.models_manager.current_model_id() != summary.current_model_id
+                && self.saved_model_is_pending(&summary)
+            {
+                saved_pick = Some(self.register_saved_pick(&session_id, &summary));
+            }
+            self.set_stands_in(&session_id, saved_pick.is_some());
+            let profile_model = self.spawn_and_register_session(
                 init,
                 SessionSpawnOptions {
                     session_info,
@@ -1493,6 +1644,7 @@ impl MvpAgent {
                     mcp_servers,
                     initial_client_mcp_servers,
                     mcp_meta_config_map,
+                    plugins,
                     persistence,
                     chat_history,
                     rewind_points_file_path,
@@ -1509,9 +1661,14 @@ impl MvpAgent {
                     persisted_workflow_runs,
                     persisted_announcement_state,
                     session_meta: request_meta.as_ref(),
-                    model_agent_type: persisted_agent_name.as_deref(),
+                    model_agent_type: model_agent_type.as_deref(),
                     model_agent_type_inferred: false,
-                    session_model_id: summary.current_model_id.clone(),
+                    // A saved model no list names yet is not the one this actor would sample.
+                    session_model_id: if saved_pick.is_some() {
+                        self.models_manager.current_model_id()
+                    } else {
+                        summary.current_model_id.clone()
+                    },
                     initial_reasoning_effort: None,
                     session_yolo_mode,
                     session_auto_mode: session_auto_mode && !session_yolo_mode,
@@ -1522,7 +1679,13 @@ impl MvpAgent {
                     session_writer,
                 },
             )
-            .await?;
+            .await
+            .inspect_err(|_| self.close_model_pick(&session_id))?;
+            // Restore effort and window against the profile's model unless the session has its own pick.
+            if let Some(model) = profile_model && !summary.model_pinned && saved_pick.is_none() {
+                summary.current_model_id = model;
+            }
+            self.ensure_catalog_drop_watcher();
             self.prewarm_final_model_base_url(
                 &session_id,
                 &persisted_base_url,
@@ -1590,13 +1753,36 @@ impl MvpAgent {
                 .as_ref()
                 .and_then(|p| std::fs::metadata(p).ok())
                 .is_some_and(|m| m.len() > 0);
+        // F3-SNAP-14 (R-93, R-99): a load that asked for the session's own stored mode keeps the live one (a cold load
+        // already applied it at spawn); the window's `_meta` mode raises nothing.
         self.refresh_reconnect_session_state(
             &session_id,
             client_code_nav_enabled,
             session_yolo_mode,
             session_auto_mode,
-            foreign_attach,
+            foreign_attach || keeps_stored_mode,
         );
+        // F3-SNAP-14 (R-106): a resident actor a foreign load started runs its default, not the stored mode; the owner's
+        // load applies the stored one (the actor ignores this when the owner started it).
+        if keeps_stored_mode && let Some(handle) = self.resident_handle(&session_id) {
+            let _ = handle.cmd_tx.send(SessionCommand::ApplyStoredPermissionMode);
+        }
+        // R-106 (2), R-124 (3): the owner's flagged load applies the flag's mode to a running session too (lowering
+        // included), through the one setter, which stores it; the live mode, the stored mode and the tab then agree.
+        if !foreign_attach
+            && request_meta
+                .as_ref()
+                .and_then(|m| m.get(PERMISSION_MODE_FROM_CLI_META))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            && let Some(handle) = self.resident_handle(&session_id)
+        {
+            let _ = handle.cmd_tx.send(SessionCommand::StorePermissionModeFromCli {
+                yolo: session_yolo_mode,
+                auto: session_auto_mode && !session_yolo_mode,
+            });
+            self.with_resident_mut(&session_id, |h| h.yolo_mode = session_yolo_mode);
+        }
         self.maybe_spawn_interactive_trust_prompt(
             &session_id,
             cwd.as_path(),
@@ -1604,8 +1790,32 @@ impl MvpAgent {
         );
         self.heal_orphaned_subagents(&session_id, &unfinished_subagents)
             .await;
-        self.restore_persisted_model(&session_id, &summary, initial_reasoning_effort)
-            .await;
+        if saved_pick.is_none() {
+            saved_pick = self
+                .restore_persisted_model(&session_id, &summary, initial_reasoning_effort)
+                .await;
+        }
+        // A restore that waits for its list has not set the saved window or switch origin: the stand-in keeps the cap (R-138).
+        if saved_pick.is_some()
+            && let Some(handle) = self.resident_handle(&session_id)
+        {
+            handle.context_window_selection.store(
+                summary.context_window.map_or(0, std::num::NonZeroU64::get),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            let _ = handle
+                .cmd_tx
+                .send(crate::session::SessionCommand::SetSwitchAuto { auto: summary.auto_window });
+            // The effort given with the load is the saved model's: saved now, not only once the model lands (R-478 (2)).
+            if let Some(effort) = initial_reasoning_effort {
+                let _ = handle.persistence_tx.send(crate::session::persistence::PersistenceMsg::CurrentModel {
+                    model_id: None,
+                    agent_name: None,
+                    reasoning_effort: Some(Some(effort)),
+                    context_window: None,
+                });
+            }
+        }
         // After the persisted-model restore, not before: a restore that changes the model rewrites the system head to the new
         // model's default prompt, which would silently discard the override the owner just loaded with. Commands reach the
         // actor in order, so enqueued last the override is the head the next model request is built from.
@@ -1637,7 +1847,28 @@ impl MvpAgent {
         {
             obj.insert(super::FOLDER_TRUST_RELOAD_OWED_META.to_owned(), owed);
         }
+        // F3-SNAP-14 (R-93, R-99): the mode the session runs in, for the owner to show; a foreign attach is told nothing.
+        // An actor slower than the barrier still gets its mode reported, so the notice is shown late, never hidden: the
+        // stored mode when the apply of it is queued (R-112 (2): the live state has not taken it yet), else the live state.
+        if wants_mode_restore
+            && let Some(handle) = self.resident_handle(&session_id)
+            && let Some(obj) = response_meta.as_object_mut()
+        {
+            let mode = match (permission_mode_barrier(&handle).await, stored_mode) {
+                (Some(mode), _) => mode,
+                (None, Some(stored)) if keeps_stored_mode => stored,
+                (None, _) => crate::session::persistence::effective_permission_mode(&handle.permission_handle),
+            };
+            obj.insert(RESTORE_PERMISSION_MODE_META.to_owned(), mode.into());
+            // R-106 (1): the handle's mirror (subagents inherit it) follows the mode the session now runs in.
+            self.with_resident_mut(&session_id, |h| h.yolo_mode = mode == "always-approve");
+        }
         fuigo_telemetry::unified_log::info("session loaded", Some(session_id.0.as_ref()), None);
+        let restores_plan_review =
+            restored.awaiting_plan_approval && self.resident_handle(&session_id).is_some();
+        if restores_plan_review && let Some(obj) = response_meta.as_object_mut() {
+            obj.insert(PLAN_REVIEW_RESTORING_META.to_owned(), true.into());
+        }
         let config_options = self.acp_config_options(Some(&session_id), &model_state);
         let modes = self.advertised_session_modes(&session_id, persisted_plan_state);
         let response = acp::LoadSessionResponse::new()
@@ -1647,7 +1878,7 @@ impl MvpAgent {
             .meta(response_meta.as_object().cloned());
         if let Some(handle) = self.resident_handle(&session_id) {
             let _ = handle.cmd_tx.send(SessionCommand::AdvertiseCommands);
-            if restored.awaiting_plan_approval {
+            if restores_plan_review {
                 let _ = handle.cmd_tx.send(SessionCommand::RestorePlanApproval);
             }
         }
@@ -1677,6 +1908,13 @@ impl MvpAgent {
             attach_started_at.elapsed(),
             restored_from_disk,
         );
+        self.display_clients
+            .borrow_mut()
+            .attached(display_connection, &session_id.0);
+        if let Some(pick) = saved_pick {
+            let saved = StartPick::Saved(Box::new(summary), initial_reasoning_effort);
+            self.run_start_pick(session_id, pick, saved);
+        }
         Ok(response)
     }
     /// Records a turn the previous process never finished (see `recover_interrupted_turn` for the liveness,
@@ -2149,16 +2387,54 @@ impl MvpAgent {
         session_id: &acp::SessionId,
         summary: &crate::session::persistence::Summary,
         initial_reasoning_effort: Option<ReasoningEffort>,
-    ) {
+    ) -> Option<Rc<ModelPick>> {
+        let saved = &summary.current_model_id;
+        let on_another = self
+            .resident_handle(session_id)
+            .is_some_and(|handle| handle.model_id != *saved);
+        if on_another && self.saved_model_is_pending(summary) {
+            return (self.pending_model(session_id).as_ref() != Some(saved))
+                .then(|| self.register_saved_pick(session_id, summary));
+        }
+        let _ = self
+            .restore_saved_model(session_id, summary, initial_reasoning_effort, None)
+            .await;
+        None
+    }
+    /// No connection: the session asks for its own model, and goes on asking when a client leaves.
+    fn register_saved_pick(
+        &self,
+        session_id: &acp::SessionId,
+        summary: &crate::session::persistence::Summary,
+    ) -> Rc<ModelPick> {
+        self.register_model_pick(session_id, &summary.current_model_id, None, false)
+    }
+    /// Whether a saved session's model is not in the catalog while a list that may name it is missing, or while no list
+    /// is coming at all (R-234; a pinned model then blocks the prompts, R-109).
+    fn saved_model_is_pending(&self, summary: &crate::session::persistence::Summary) -> bool {
+        let saved = &summary.current_model_id;
+        // A model at an effort that has its own id is saved as that id and the effort: it is all there.
+        let variant = self.models_manager.effort_variant(&saved.0);
+        let complete = variant.is_some_and(|(_, effort)| summary.reasoning_effort == Some(effort));
+        // R-282: without a credential no list can come, so the fallback is final and saved.
+        !complete
+            // A model the bundled list hides (e.g. `flux-fast`) would be restored as another entry: a fallback too (R-478 (1)).
+            && !self.resolve_asked_model(saved).is_ok_and(|model| !model.info.hidden)
+            && (self.models_manager.model_lists_incomplete(&saved.0)
+                || (!summary.model_pinned
+                    && !self.models_manager.has_fetched_real_catalog()
+                    && self.models_manager.catalog_fetch_has_credential()))
+    }
+    /// `pick`: the restore comes from the session's pending pick, so the lists had their time.
+    pub(super) async fn restore_saved_model(
+        &self,
+        session_id: &acp::SessionId,
+        summary: &crate::session::persistence::Summary,
+        initial_reasoning_effort: Option<ReasoningEffort>,
+        pick: Option<&ModelPick>,
+    ) -> Result<acp::SetSessionModelResponse, acp::Error> {
         let session_id = session_id.clone();
         let persisted_model = summary.current_model_id.clone();
-        // The choice below is made before a list that can still come: not without a credential to ask for it, and a custom
-        // address takes a key only. Read before the catalog, so a list that lands in between does not save a stale choice.
-        let list_missing = !self.models_manager.has_fetched_real_catalog()
-            && crate::util::config::resolve_remote_fetch_enabled()
-            && self.models_manager.catalog_fetch_has_credential()
-            && (!self.models_manager.endpoints().has_custom_endpoint()
-                || crate::agent::auth_method::has_fuigo_api_key_env());
         let models = self.models_manager.models();
         let available = self.models_manager.available();
         self.session_registry.take_unavailable_model(&session_id);
@@ -2172,112 +2448,156 @@ impl MvpAgent {
             available_keys = ?available.keys().take(10).collect::<Vec<_>>(),
             "load_session: restoring persisted model (debug)"
         );
-        let is_fuigo_build = persisted_model.0.starts_with("fuigo-build");
-        let same_family_fallback = if is_fuigo_build {
-            available
-                .keys()
-                .find(|id| id.0.starts_with("fuigo-build"))
-                .cloned()
+        // R-109 (2): a pinned model that left the catalog is kept and blocks prompts; never a fallback, never an unpin.
+        let mut left_pinned = false;
+        // R-138 (2): an unpinned session moved off its saved model at load had an automatic switch.
+        let mut fell_back = false;
+        // A list that could not be loaded removed nothing: the saved model stays saved, for the next load.
+        // Also a load of a session already on it (no pick): it is not moved off (R-478 (1)).
+        let fallback = if self.saved_model_is_pending(summary) {
+            Fallback::Unverified
         } else {
-            available
-                .keys()
-                .find(|id| !id.0.starts_with("fuigo-build"))
-                .cloned()
+            crate::agent::models::fallback_for_unavailable(&persisted_model, &models, &available)
         };
-        let selectable_catalog_key =
-            selectable_catalog_key_for_persisted(&models, &available, &persisted_model);
-        let model_id = if let Some(catalog_key) = selectable_catalog_key {
-            if catalog_key != persisted_model {
-                tracing::info!(
+        if let Some(pick) = pick {
+            pick.announced
+                .set(!matches!(fallback, Fallback::Keep(_) | Fallback::Unverified));
+        }
+        let model_id = match fallback {
+            Fallback::SameFamily(_) | Fallback::Blocked(_) if summary.model_pinned => {
+                tracing::warn!(
                     session_id = %session_id.0,
                     persisted = %persisted_model.0,
-                    catalog_key = %catalog_key.0,
-                    "load_session: mapped persisted routing slug to catalog key"
+                    "Pinned model no longer available — keeping the pin and blocking prompts for this session"
                 );
-                fuigo_telemetry::unified_log::info(
-                    "load_session: mapped persisted routing slug to catalog key",
+                self.session_registry
+                    .set_unavailable_model(&session_id, persisted_model.clone());
+                left_pinned = true;
+                persisted_model.clone()
+            }
+            // Only an effort of another model sends this name: the switch needs the name for the effort.
+            Fallback::Keep(_) if self.models_manager.effort_variant(&persisted_model.0).is_some() => {
+                persisted_model
+            }
+            Fallback::Keep(catalog_key) => {
+                if catalog_key != persisted_model {
+                    tracing::info!(
+                        session_id = %session_id.0,
+                        persisted = %persisted_model.0,
+                        catalog_key = %catalog_key.0,
+                        "load_session: mapped persisted routing slug to catalog key"
+                    );
+                    fuigo_telemetry::unified_log::info(
+                        "load_session: mapped persisted routing slug to catalog key",
+                        Some(session_id.0.as_ref()),
+                        Some(serde_json::json!({
+                            "persisted_model": persisted_model.0.as_ref(),
+                            "catalog_key": catalog_key.0.as_ref(),
+                        })),
+                    );
+                }
+                catalog_key
+            }
+            Fallback::Unverified => {
+                tracing::warn!(
+                    session_id = %session_id.0,
+                    persisted = %persisted_model.0,
+                    "load_session: model catalog empty at load; keeping persisted model unverified (catalog fetch may still be in flight)"
+                );
+                fuigo_telemetry::unified_log::warn(
+                    "load_session: model catalog empty, keeping persisted model unverified",
                     Some(session_id.0.as_ref()),
                     Some(serde_json::json!({
                         "persisted_model": persisted_model.0.as_ref(),
-                        "catalog_key": catalog_key.0.as_ref(),
                     })),
                 );
+                persisted_model
             }
-            catalog_key
-        } else if available.is_empty() {
-            tracing::warn!(
-                session_id = %session_id.0,
-                persisted = %persisted_model.0,
-                "load_session: model catalog empty at load; keeping persisted model unverified (catalog fetch may still be in flight)"
-            );
-            fuigo_telemetry::unified_log::warn(
-                "load_session: model catalog empty, keeping persisted model unverified",
-                Some(session_id.0.as_ref()),
-                Some(serde_json::json!({
-                    "persisted_model": persisted_model.0.as_ref(),
-                })),
-            );
-            persisted_model
-        } else if let Some(fallback) = same_family_fallback {
-            tracing::warn!(
-                session_id = %session_id.0,
-                previous = %persisted_model.0,
-                new = %fallback.0,
-                "Persisted model no longer available, auto-switching within family"
-            );
-            let reason = format!(
-                "Model \"{}\" is no longer available for your account.",
-                persisted_model.0,
-            );
-            self.send_model_auto_switched(&session_id, &persisted_model, &fallback, &reason)
-                .await;
-            fallback
-        } else {
-            let fallback = available
-                .keys()
-                .next()
-                .cloned()
-                .unwrap_or_else(|| persisted_model.clone());
-            tracing::warn!(
-                session_id = %session_id.0,
-                previous = %persisted_model.0,
-                fallback = %fallback.0,
-                available_count = available.len(),
-                available_keys = ?available.keys().take(10).collect::<Vec<_>>(),
-                "Persisted model no longer available, no same-family fallback — blocking prompts for this session"
-            );
-            fuigo_telemetry::unified_log::warn(
-                "load_session: persisted model unavailable, no same-family fallback",
-                Some(session_id.0.as_ref()),
-                Some(serde_json::json!({
-                    "persisted_model": persisted_model.0.as_ref(),
-                    "fallback_model": fallback.0.as_ref(),
-                    "available_count": available.len(),
-                })),
-            );
-            let reason = format!(
-                "Model \"{}\" is no longer available. Please start a new session.",
-                persisted_model.0,
-            );
-            let empty_id = acp::ModelId::new(String::new());
-            self.send_model_auto_switched(&session_id, &persisted_model, &empty_id, &reason)
-                .await;
-            self.session_registry
-                .set_unavailable_model(&session_id, persisted_model.clone());
-            fallback
+            Fallback::SameFamily(fallback) => {
+                tracing::warn!(
+                    session_id = %session_id.0,
+                    previous = %persisted_model.0,
+                    new = %fallback.0,
+                    "Persisted model no longer available, auto-switching within family"
+                );
+                let reason = format!(
+                    "Model \"{}\" is no longer available for your account.",
+                    persisted_model.0,
+                );
+                self.send_model_auto_switched(&session_id, &persisted_model, &fallback, &reason)
+                    .await;
+                fell_back = true;
+                fallback
+            }
+            Fallback::Blocked(fallback) => {
+                tracing::warn!(
+                    session_id = %session_id.0,
+                    previous = %persisted_model.0,
+                    fallback = %fallback.0,
+                    available_count = available.len(),
+                    available_keys = ?available.keys().take(10).collect::<Vec<_>>(),
+                    "Persisted model no longer available, no same-family fallback — blocking prompts for this session"
+                );
+                fuigo_telemetry::unified_log::warn(
+                    "load_session: persisted model unavailable, no same-family fallback",
+                    Some(session_id.0.as_ref()),
+                    Some(serde_json::json!({
+                        "persisted_model": persisted_model.0.as_ref(),
+                        "fallback_model": fallback.0.as_ref(),
+                        "available_count": available.len(),
+                    })),
+                );
+                let reason = format!(
+                    "Model \"{}\" is no longer available. Please start a new session.",
+                    persisted_model.0,
+                );
+                let empty_id = acp::ModelId::new(String::new());
+                self.send_model_auto_switched(&session_id, &persisted_model, &empty_id, &reason)
+                    .await;
+                self.session_registry
+                    .set_unavailable_model(&session_id, persisted_model.clone());
+                // R-143 (M1): the restore onto the fallback row is an automatic switch too, saved for the next resume.
+                fell_back = true;
+                fallback
+            }
         };
         tracing::debug!(
             session_id = %session_id.0,
             final_model_id = %model_id.0,
             "load_session: resolved final model_id for set_session_model"
         );
-        let temporary = list_missing && model_id != summary.current_model_id;
+        // R-104 (6): the user's pin survives resume, unless the load had to leave the pinned model.
+        let pin_kept = summary.model_pinned
+            && (model_id == summary.current_model_id || resolved_catalog_key.as_ref() == Some(&model_id));
+        self.pinned_model_sessions.borrow_mut().remove(&session_id);
+        if pin_kept {
+            self.pinned_model_sessions
+                .borrow_mut()
+                .insert(session_id.clone());
+        } else if summary.model_pinned {
+            self.persist_model_pin(&session_id, false).await;
+        }
+        if left_pinned {
+            // R-114 (6, Fable M3): keep the saved window selection, so the restore when the model returns has it.
+            if let Some(handle) = self.resident_handle(&session_id) {
+                handle.context_window_selection.store(
+                    summary.context_window.map_or(0, std::num::NonZeroU64::get),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            return Ok(acp::SetSessionModelResponse::new());
+        }
+        let auto_window = summary.auto_window || fell_back;
         {
             let _timer = crate::instrumentation_timer!("session.restore_model");
             let restore_effort = initial_reasoning_effort.or(summary.reasoning_effort);
             // A saved window is applied once the catalog is known; without one the selection is kept and applied at the next turn
             let catalog_ready = summary.context_window.is_none()
-                || self.models_manager.wait_for_first_catalog().await;
+                || if pick.is_some() {
+                    self.models_manager.has_fetched_real_catalog()
+                } else {
+                    self.models_manager.wait_for_first_catalog().await
+                };
             let restore_window = if catalog_ready {
                 crate::agent::handlers::model_switch::SwitchContextWindow::Set(
                     summary.context_window,
@@ -2291,33 +2611,49 @@ impl MvpAgent {
                 }
                 crate::agent::handlers::model_switch::SwitchContextWindow::Preserve
             };
-            if let Err(err) = crate::agent::handlers::model_switch::apply(
+            // R-138 (1): loaded before the switch, so a restore that fails (no catalog yet) still caps the next turn.
+            // R-143 (M3): the same handle `apply` uses, which also waits for a load that is not resident yet.
+            if let Some(handle) = self.session_handle_waiting_for_load(&session_id).await {
+                let _ = handle
+                    .cmd_tx
+                    .send(crate::session::SessionCommand::SetSwitchAuto { auto: auto_window });
+            }
+            match crate::agent::handlers::model_switch::apply_pick(
                 self,
                 acp::SetSessionModelRequest::new(session_id.to_owned(), model_id),
                 crate::agent::handlers::model_switch::SwitchEffort::Set(restore_effort),
                 restore_window,
                 crate::agent::handlers::model_switch::ConfigNotice::Skip,
+                Some(crate::session::ModelSwitchOrigin::Restore {
+                    auto: Some(auto_window),
+                }),
+                pick,
             )
             .await
             {
-                tracing::warn!(
-                    session_id = %session_id.0,
-                    error = ?err,
-                    "load_session: restoring persisted model/effort failed; session keeps spawn defaults"
-                );
-            }
-            // For this process only: with the list, the next load finds the saved model again.
-            if temporary
-                && let Some(handle) = self.resident_handle(&session_id)
-            {
-                let _ = handle.persistence_tx.send(
-                    crate::session::persistence::PersistenceMsg::CurrentModel {
-                        model_id: summary.current_model_id.clone(),
-                        agent_name: summary.agent_name.clone(),
-                        reasoning_effort: Some(restore_effort),
-                        context_window: Some(summary.context_window),
-                    },
-                );
+                // R-138 (2): the fallback is saved as automatic, so the next resume keeps the cap.
+                Ok(response) => {
+                    if fell_back && !summary.auto_window {
+                        self.persist_switch_auto(&session_id, true).await;
+                    }
+                    Ok(response)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = %session_id.0,
+                        error = ?err,
+                        "load_session: restoring persisted model/effort failed; session keeps spawn defaults"
+                    );
+                    // R-138: the saved window is not for the model that stands in.
+                    if pick.is_some()
+                        && let Some(handle) = self.resident_handle(&session_id)
+                    {
+                        let _ = handle
+                            .cmd_tx
+                            .send(crate::session::SessionCommand::SetSwitchAuto { auto: true });
+                    }
+                    Err(err)
+                }
             }
         }
     }
@@ -2384,7 +2720,15 @@ impl MvpAgent {
                 serde_json::json!(running_prompt_id),
             );
         }
-        let model_state = self.model_state(Some(&session_id));
+        let mut model_state = self.session_model_state(&session_id).await;
+        // A saved pick the lists cannot change (a hidden row) lands before any prompt runs: report its model (R-234).
+        if let Some(pending) = self.pending_model(&session_id)
+            && pending == summary.current_model_id
+            && self.saved_model_is_pending(summary)
+            && self.resolve_asked_model(&pending).is_ok()
+        {
+            model_state.current_model_id = pending;
+        }
         self.insert_session_config_meta(
             &mut response_meta_map,
             &session_id,
@@ -2439,7 +2783,9 @@ impl MvpAgent {
         &self,
         args: acp::CloseSessionRequest,
     ) -> Result<acp::CloseSessionResponse, acp::Error> {
-        let outcome = self.close_active_session(&args.session_id).await;
+        let outcome = self
+            .close_session_for(&args.session_id, args.meta.as_ref())
+            .await;
         tracing::info!(
             session_id = %args.session_id.0,
             ?outcome,
@@ -2451,6 +2797,207 @@ impl MvpAgent {
             serde_json::json!(outcome.wire_str_for(self.close_timeout_client())),
         );
         Ok(acp::CloseSessionResponse::new().meta(meta))
+    }
+}
+impl MvpAgent {
+    /// W-CLI-07. Start (once per agent) the task that moves live sessions off a model a catalog update removed.
+    /// Started when a session actor is spawned (new or loaded), on the agent's `LocalSet`; bound to the agent, so it
+    /// ends with it.
+    pub(super) fn ensure_catalog_drop_watcher(&self) {
+        if self.catalog_drop_watcher_started.replace(true) {
+            return;
+        }
+        let mut reloads = self.models_manager.subscribe_catalog_reload();
+        self.spawn_bound(move |agent_ref| {
+            Box::pin(async move {
+                // The last real catalog. A model is removed when that one listed it and the new one does not.
+                let mut previous = agent_ref.get().real_catalog();
+                while reloads.changed().await.is_ok() {
+                    let agent = agent_ref.get();
+                    // A reset to the bundled catalog (sign-out) is not a removal: the model comes back with the next
+                    // real one.
+                    let Some(catalog) = agent.real_catalog() else {
+                        continue;
+                    };
+                    if let Some(previous) = previous.as_ref() {
+                        for session_id in agent.session_registry.resident_ids() {
+                            agent
+                                .switch_if_model_removed(&session_id, previous, &catalog)
+                                .await;
+                        }
+                    }
+                    previous = Some(catalog);
+                }
+            })
+        });
+    }
+
+    /// R-101 (1): the user picked this session's model (`session/set_model`, or a model named at `session/new`), so a
+    /// catalog drop blocks it instead of switching it. A default model is not pinned; a resumed one is if it was (R-104 (6)).
+    pub(crate) async fn pin_session_model(&self, session_id: &acp::SessionId) {
+        self.pinned_model_sessions
+            .borrow_mut()
+            .insert(session_id.clone());
+        // R-114 (2): written on every user pick (the patch is idempotent), so a failed write is retried by the next one.
+        self.persist_model_pin(session_id, true).await;
+    }
+
+    /// R-132: the session's `last_switch_auto` is kept in the session summary, so a resume keeps the cap.
+    pub(crate) async fn persist_switch_auto(&self, session_id: &acp::SessionId, auto: bool) {
+        let Some(handle) = self.resident_handle(session_id) else {
+            return;
+        };
+        if let Err(error) = crate::session::persistence::write_auto_window(&handle.info, auto).await {
+            tracing::warn!(
+                session_id = %session_id.0,
+                ?error,
+                "could not record the switch origin in the session summary; it is queued for the next summary write"
+            );
+        }
+    }
+
+    /// R-104 (6): the pin is kept in the session summary, so it survives resume.
+    async fn persist_model_pin(&self, session_id: &acp::SessionId, pinned: bool) {
+        let Some(handle) = self.resident_handle(session_id) else {
+            return;
+        };
+        if let Err(error) =
+            crate::session::persistence::write_model_pinned(&handle.info, pinned).await
+        {
+            tracing::warn!(
+                session_id = %session_id.0,
+                ?error,
+                "could not record the model pin in the session summary"
+            );
+        }
+    }
+
+    pub(crate) fn session_model_pinned(&self, session_id: &acp::SessionId) -> bool {
+        self.pinned_model_sessions.borrow().contains(session_id)
+    }
+
+    fn real_catalog(&self) -> Option<indexmap::IndexMap<String, crate::agent::config::ModelEntry>> {
+        self.models_manager
+            .has_fetched_real_catalog()
+            .then(|| self.models_manager.models())
+    }
+
+    /// The live half of [`fallback_for_unavailable`](crate::agent::models::fallback_for_unavailable): the same
+    /// decision as at load, applied from the next turn. The switch is an automatic one, so the PreModelSwitch hooks
+    /// fire and `ask` counts as a refusal; a refusal, a pinned model (R-101 (1), refused by `apply`), or no same-family
+    /// model takes today's blocked path.
+    async fn switch_if_model_removed(
+        &self,
+        session_id: &acp::SessionId,
+        previous: &indexmap::IndexMap<String, crate::agent::config::ModelEntry>,
+        catalog: &indexmap::IndexMap<String, crate::agent::config::ModelEntry>,
+    ) {
+        // Already blocked: the prompt path restores the model when it returns.
+        if self.session_registry.unavailable_model(session_id).is_some() {
+            return;
+        }
+        // A load in flight decides the model itself (`restore_persisted_model`); judge what it settles on.
+        self.wait_for_in_flight_session_load(session_id).await;
+        let Some(handle) = self.resident_handle(session_id) else {
+            return;
+        };
+        let current = handle.model_id;
+        // Only a removal counts. A model outside the catalog (a custom id) or still listed (hidden, or not offered to
+        // this sign-in) is left alone.
+        if crate::agent::models::resolve_catalog_key(catalog, &current).is_some()
+            || crate::agent::models::resolve_catalog_key(previous, &current).is_none()
+        {
+            return;
+        }
+        let fallback = crate::agent::models::fallback_for_unavailable(
+            &current,
+            catalog,
+            &self.models_manager.available(),
+        );
+        let blocked = match fallback {
+            Fallback::Keep(_) | Fallback::Unverified => return,
+            Fallback::Blocked(_) => true,
+            Fallback::SameFamily(fallback) => {
+                let switched = crate::agent::handlers::model_switch::apply(
+                    self,
+                    acp::SetSessionModelRequest::new(session_id.clone(), fallback.clone()),
+                    crate::agent::handlers::model_switch::SwitchEffort::Preserve,
+                    crate::agent::handlers::model_switch::SwitchContextWindow::Preserve,
+                    crate::agent::handlers::model_switch::ConfigNotice::Skip,
+                    Some(crate::session::ModelSwitchOrigin::Auto),
+                )
+                .await;
+                match switched {
+                    Ok(_) => {
+                        tracing::warn!(
+                            session_id = %session_id.0,
+                            previous = %current.0,
+                            new = %fallback.0,
+                            "session model left the catalog, auto-switched within family"
+                        );
+                        let reason = format!(
+                            "Model \"{}\" is no longer available for your account.",
+                            current.0,
+                        );
+                        self.send_model_auto_switched(session_id, &current, &fallback, &reason)
+                            .await;
+                        false
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            session_id = %session_id.0,
+                            previous = %current.0,
+                            new = %fallback.0,
+                            ?error,
+                            "session model left the catalog and the automatic switch was refused"
+                        );
+                        true
+                    }
+                }
+            }
+        };
+        if blocked {
+            // R-101 (4): judged again under the switch lock. A user who already moved the session off the removed model
+            // keeps it: neither blocked nor told.
+            {
+                let _switch = self.config_mutation_lock(session_id).lock_owned().await;
+                // R-104 (3): nor is a session whose model came back to the catalog meanwhile.
+                if self
+                    .resident_handle(session_id)
+                    .is_none_or(|now| now.model_id != current)
+                    || crate::agent::models::resolve_catalog_key(
+                        &self.models_manager.models(),
+                        &current,
+                    )
+                    .is_some()
+                {
+                    return;
+                }
+                self.session_registry
+                    .set_unavailable_model(session_id, current.clone());
+            }
+            fuigo_telemetry::unified_log::warn(
+                "session model left the catalog, no switch: blocking prompts for this session",
+                Some(session_id.0.as_ref()),
+                Some(serde_json::json!({ "model": current.0.as_ref() })),
+            );
+            // R-114 (4): a pinned session gets the R-101 (1) wording, as at its next prompt.
+            let reason = if self.session_model_pinned(session_id) {
+                format!("Model \"{}\" is no longer available; choose a model.", current.0)
+            } else {
+                format!(
+                    "Model \"{}\" is no longer available. Please start a new session.",
+                    current.0,
+                )
+            };
+            self.send_model_auto_switched(
+                session_id,
+                &current,
+                &acp::ModelId::new(String::new()),
+                &reason,
+            )
+            .await;
+        }
     }
 }
 /// Reshape a resume into the load request that backs it.
@@ -2468,6 +3015,8 @@ pub(super) fn load_request_for_resume(args: acp::ResumeSessionRequest) -> acp::L
         .mcp_servers(mcp_servers)
         .meta(meta.unwrap_or_default())
 }
+/// `_meta` of a session's open answer: the model asked for and not confirmed yet. The current model is the one in effect.
+pub(super) const PENDING_MODEL_META_KEY: &str = "fuigo/pendingModel";
 /// Marks a session as still announcing its startup config notices while alive (see `MvpAgent::sessions_announcing`).
 struct SessionAnnouncing {
     set: Rc<RefCell<std::collections::HashMap<acp::SessionId, fuigo_config::key_naming::NoticeScope>>>,

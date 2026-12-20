@@ -8,6 +8,7 @@ description = "Fuigo tools library"
 [dependencies]
 anyhow = { workspace = true }
 arc-swap = { workspace = true }
+blake3 = { workspace = true }
 fuigo-dirs = { workspace = true }
 derive_more = { workspace = true, features = ["from", "try_into"] }
 dunce = { workspace = true }
@@ -97,7 +98,7 @@ shellexpand = "3.1"
 tempfile = { workspace = true }
 which = { workspace = true }
 
-chrono = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
 futures-util = { workspace = true }
 fuigo-sandbox = { path = "../fuigo-sandbox", default-features = false }
 fuigo-file-utils = { path = "../fuigo-file-utils" }

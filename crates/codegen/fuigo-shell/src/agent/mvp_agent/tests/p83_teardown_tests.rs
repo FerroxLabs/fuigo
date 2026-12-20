@@ -290,7 +290,7 @@ fn an_agent_dropped_from_inside_its_own_bound_future_aborts() {
     const CHILD: &str = "FUIGO_P83_REENTRANT_CHILD";
     let Some(mode) = std::env::var(CHILD).ok() else {
         for mode in ["completed", "cancelled"] {
-            let out = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            let out = fuigo_test_support::env::child_command()
                 .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
                 .env(CHILD, mode)
                 .stdin(std::process::Stdio::null())

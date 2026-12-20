@@ -352,7 +352,7 @@ impl SessionActor {
     /// The exact tool specs a turn sends before its structured-output append.
     /// Shared with `SnapshotToolDefinitions` so verbatim mirrors preserve the parent schema.
     pub(crate) fn turn_base_tool_specs(&self, defs: &[ToolDefinition]) -> Vec<ToolSpec> {
-        let backend_search_active = self.backend_search_active();
+        let backend_search_active = self.hosted_web_search_active();
         let tools = defs
             .iter()
             .filter(|td| !backend_search_active || td.function.name != "web_search")
@@ -389,6 +389,7 @@ impl SessionActor {
                 |name| bridge.tool_kind(name),
             );
             if self.startup_hints.is_subagent {
+                tools.retain(|spec| defs.iter().any(|d| d.function.name == spec.name));
                 crate::agent::subagent::strip_ask_user_question_tool(&mut tools);
                 crate::agent::subagent::strip_workflow_tool(&mut tools);
             }
@@ -501,8 +502,15 @@ impl SessionActor {
     /// Agent turns only: compaction, recap and side calls carry no client tools for a program to call.
     pub(crate) fn hosted_tools_for_agent_turn(&self) -> Vec<fuigo_sampling_types::HostedTool> {
         let mut tools = self.hosted_tools_for_turn();
-        if self.programmatic_tool_calling.get() {
-            tools.push(fuigo_sampling_types::HostedTool::ProgrammaticToolCalling);
+        let ptc = fuigo_sampling_types::HostedTool::ProgrammaticToolCalling;
+        if self.programmatic_tool_calling.get()
+            && self
+                .agent
+                .borrow()
+                .definition()
+                .permits_hosted(ptc.wire_name())
+        {
+            tools.push(ptc);
         }
         tools
     }
@@ -514,6 +522,16 @@ impl SessionActor {
         }
         let applied = self.resolve_hosted().1;
         (!applied.is_empty()).then_some(applied)
+    }
+
+    pub(super) fn hosted_web_search_active(&self) -> bool {
+        self.backend_search_active()
+            && self
+                .agent
+                .borrow()
+                .hosted_tools()
+                .iter()
+                .any(|tool| matches!(tool, fuigo_sampling_types::HostedTool::WebSearch { .. }))
     }
 
     pub(crate) fn backend_search_active(&self) -> bool {
@@ -558,7 +576,16 @@ impl SessionActor {
         let defs = bridge.tool_definitions_builtins_only().await;
 
         let plan_active = self.plan_mode.lock().is_active();
-        filter_cursor_tools_by_plan_mode(defs, plan_active)
+        let mut defs = filter_cursor_tools_by_plan_mode(defs, plan_active);
+        if self.code_mode.wants_schema() && !self.code_mode.registry_has_name(&bridge) {
+            let batch = fuigo_tools::batch::definition_for(&defs);
+            defs.push(batch);
+        }
+        let gate = self.peer_admission.gate();
+        if gate.turn_tools_sealed() {
+            defs.retain(|def| gate.turn_tool_approved(def));
+        }
+        defs
     }
 
     pub(super) fn model_auth_facts(&self, model_id: &str) -> crate::agent::config::ModelAuthFacts {
@@ -612,10 +639,12 @@ impl SessionActor {
     }
 
     /// The single writer of a provider mint/rotation into chat-state credentials.
-    async fn set_chat_api_key(&self, new_key: String) {
+    async fn set_chat_api_key(&self, new_key: String, revision: u64) {
         let mut creds = self.chat_state_handle.get_credentials().await;
-        creds.api_key = Some(new_key);
-        self.chat_state_handle.update_credentials(creds);
+        if self.chat_state_handle.sampling_config_revision() == revision {
+            creds.api_key = Some(new_key);
+            self.chat_state_handle.update_credentials(creds);
+        }
     }
 
     /// Pre-turn arm for a provider-backed model: mint on a cold cache, re-mint near expiry, and adopt a rotation that chat state missed.
@@ -625,6 +654,7 @@ impl SessionActor {
         provider: &crate::auth::AuthProviderRef,
         current_key: Option<&str>,
         model_id: &str,
+        revision: u64,
     ) {
         match provider.ensure_fresh_token(current_key).await {
             crate::auth::ProviderRefreshOutcome::Rotated(new_key) => {
@@ -634,7 +664,7 @@ impl SessionActor {
                     cold = current_key.is_none(),
                     "auth provider token rotated pre-turn"
                 );
-                self.set_chat_api_key(new_key).await;
+                self.set_chat_api_key(new_key, revision).await;
             }
             crate::auth::ProviderRefreshOutcome::Unchanged => {}
             // A genuine mint failure; the 401 arm handles the rejection.
@@ -664,6 +694,7 @@ impl SessionActor {
     /// A missing key means the cold mint failed and the request went out unauthenticated, so mint instead.
     /// Returns `false` when the fresh-mint guard blocked the re-run or the helper failed; the 401 then becomes a terminal error.
     async fn try_provider_401_recovery(&self, provider: &crate::auth::AuthProviderRef) -> bool {
+        let revision = self.chat_state_handle.sampling_config_revision();
         let rejected_key = self.chat_state_handle.get_credentials().await.api_key;
         let recovered = match rejected_key {
             Some(ref rejected_key) => provider.recover_rejected_token(rejected_key).await,
@@ -692,7 +723,7 @@ impl SessionActor {
             Some(self.session_info.id.0.as_ref()),
             None,
         );
-        self.set_chat_api_key(new_key).await;
+        self.set_chat_api_key(new_key, revision).await;
         true
     }
 
@@ -746,19 +777,6 @@ impl SessionActor {
     /// Reconstruct a full `SamplerConfig` (with credentials) by combining the actor's `SamplingConfig` and `Credentials`.
     /// Folds in the URL-derived headers (cli-chat-proxy auth, the staging auth header) so the sampler crate stays URL-agnostic.
     pub(super) async fn reconstruct_full_config(&self, role: CallRole) -> SamplingConfig {
-        #[allow(clippy::items_after_statements)]
-        #[derive(Debug)]
-        struct TraceContextInjector;
-        impl fuigo_sampler::HeaderInjector for TraceContextInjector {
-            fn inject(&self, headers: &mut reqwest::header::HeaderMap) {
-                if let Some(tp) = fuigo_file_utils::trace_context::current_traceparent()
-                    && let Ok(v) = reqwest::header::HeaderValue::from_str(&tp)
-                {
-                    headers.insert("traceparent", v);
-                }
-            }
-        }
-
         let cfg = self
             .chat_state_handle
             .get_sampling_config()
@@ -779,10 +797,35 @@ impl SessionActor {
                 reasoning_effort: None,
                 stream_tool_calls: None,
                 mtls_cert_dir: None,
+                prompt_cache_ttl: None,
                 rate_limit_retry_threshold: None,
                 reasoning_summary: None,
             });
         let creds = self.chat_state_handle.get_credentials().await;
+        self.reconstruct_full_config_from(cfg, creds, role, self.compaction.threshold())
+            .await
+    }
+
+    pub(in crate::session) async fn reconstruct_full_config_from(
+        &self,
+        cfg: fuigo_sampling_types::SamplingConfig,
+        creds: fuigo_chat_state::Credentials,
+        role: CallRole,
+        threshold: u8,
+    ) -> SamplingConfig {
+        #[allow(clippy::items_after_statements)]
+        #[derive(Debug)]
+        struct TraceContextInjector;
+        impl fuigo_sampler::HeaderInjector for TraceContextInjector {
+            fn inject(&self, headers: &mut reqwest::header::HeaderMap) {
+                if let Some(tp) = fuigo_file_utils::trace_context::current_traceparent()
+                    && let Ok(v) = reqwest::header::HeaderValue::from_str(&tp)
+                {
+                    headers.insert("traceparent", v);
+                }
+            }
+        }
+
         let (mut model_facts, mut selected_provider) = self.model_auth_state(cfg.model.as_str());
         let by_endpoint =
             crate::auth::subscription::inference::selected_for_endpoint(&cfg.model, &cfg.base_url);
@@ -845,12 +888,8 @@ impl SessionActor {
             }
             // Send on the uncompacted prefix; drop the header once the session compacts.
             if !has_compaction_summary
-                && let Some(value) = compaction_at_tokens.and_then(|c| {
-                    c.resolve(
-                        cfg.context_window.get(),
-                        self.compaction.threshold_percent.get(),
-                    )
-                })
+                && let Some(value) = compaction_at_tokens
+                    .and_then(|c| c.resolve(cfg.context_window.get(), threshold))
             {
                 extra_headers.insert("x-compaction-at".to_string(), value.to_string());
             }
@@ -914,15 +953,20 @@ impl SessionActor {
             // The sampler sends the opt-in header itself when this is set.
             doom_loop_recovery: self.doom_loop_recovery,
             header_injector: Some(std::sync::Arc::new(TraceContextInjector)),
-            dispatch_gate: Some(std::sync::Arc::new(ParkGate::new(
-                self.session_info.id.0.to_string(),
-                role,
-                self.rebuild_spec
-                    .session_writer
-                    .clone()
-                    .map(|writer| (self.held_wakes.clone(), writer)),
-            ))),
+            dispatch_gate: Some(std::sync::Arc::new(
+                ParkGate::new(
+                    self.session_info.id.0.to_string(),
+                    role,
+                    self.rebuild_spec
+                        .session_writer
+                        .clone()
+                        .map(|writer| (self.held_wakes.clone(), writer)),
+                )
+                .for_subagent(self.startup_hints.is_subagent)
+                .with_launch_token(self.auth_manager.as_ref(), model_facts.byok),
+            )),
             mtls_cert_dir: cfg.mtls_cert_dir,
+            prompt_cache_ttl: cfg.prompt_cache_ttl,
             rate_limit_retry_threshold: cfg.rate_limit_retry_threshold,
             reasoning_summary: cfg.reasoning_summary,
         };
@@ -1234,7 +1278,7 @@ impl SessionActor {
         }
     }
 
-    async fn resolve_auto_classifier_sampler(
+    pub(super) async fn resolve_auto_classifier_sampler(
         &self,
         slug: &str,
         choice: crate::agent::config::HelperModelChoice,
@@ -1523,6 +1567,30 @@ impl SessionActor {
         ))
     }
 
+    async fn notify_sampling_stop(
+        &self,
+        state: crate::extensions::notification::RetryState,
+        limit: Option<&crate::sampling::LimitHit>,
+    ) {
+        let meta = limit.map(|hit| {
+            let mut meta = serde_json::Map::new();
+            meta.insert("limit".into(), serde_json::json!(hit));
+            if let Some(model) = self
+                .models_manager
+                .failover_model(&hit.model_id, &hit.provider_id)
+            {
+                meta.insert("failoverModel".into(), model.into());
+            }
+            meta
+        });
+        self.send_fuigo_notification_with_extra_meta(
+            FuigoSessionUpdate::RetryState(state),
+            meta,
+            crate::session::storage::jsonl::AppendDurability::Buffered,
+        )
+        .await;
+    }
+
     /// Classify a terminal sampler failure and decide recovery.
     /// `attempts_made`: model calls this turn request took, reported when a rate limit ends it.
     /// `transient`: turn-loop retry state (the loop owns the counters).
@@ -1565,13 +1633,50 @@ impl SessionActor {
 
         // A2.1: STOP and PAUSE terminate before compaction, 4c, and 4d. The sole
         // exception is one bare-401 session-token refresh in this user prompt.
-        let classification = error.upstream().classification();
+        let upstream = error.upstream();
+        let classification = upstream.classification();
         let (failed_model_id, failed_base_url) = self
             .chat_state_handle
             .get_sampling_config()
             .await
             .map(|c| (c.model, c.base_url))
             .unwrap_or_default();
+        if let Some(launch) = crate::auth::launch_credential()
+            && (matches!(error.kind, SamplingErrorKind::Auth) || upstream.http_status == Some(401))
+            && self.model_auth_state(&failed_model_id).0.byok
+                != crate::agent::auth_method::ModelByok::Byok
+            && crate::auth::subscription::inference::selected_for_endpoint(
+                &failed_model_id,
+                &failed_base_url,
+            )
+            .is_none()
+        {
+            if launch.api_key.is_none()
+                && let Some(manager) = &self.auth_manager
+                && let Err(error) = manager.check_launch_token()
+            {
+                return Err(crate::acp_error::internal_error(error.to_string()));
+            }
+            if upstream.http_status == Some(401) {
+                let message = if launch.api_key.is_some() {
+                    "Request failed. Restart with a valid key."
+                } else {
+                    "Request failed. Restart with a new token."
+                };
+                return Err(crate::acp_error::internal_error(message));
+            }
+        }
+        let limit = fuigo_sampler::retry::limit_hit(
+            &error,
+            &self
+                .models_manager
+                .limit_provider(&failed_model_id, &failed_base_url),
+            &failed_model_id,
+        );
+        let with_limit = |error: acp::Error| {
+            *self.tool_context.turn_limit.lock() = limit.clone();
+            error
+        };
         let session_withheld =
             self.session_withheld_401(&error, &failed_model_id, &failed_base_url);
         let refreshable = classification
@@ -1653,7 +1758,7 @@ impl SessionActor {
             );
             self.log_terminal_failure("output_budget_usage_unknown", error.status_code, &message);
             // Arms that used to send a bare string gain the typed object but no `http_status`: a status (401) changes what clients do
-            return Err(prompt_terminal_error(&error, message, None));
+            return Err(with_limit(prompt_terminal_error(&error, message, None)));
         }
         if self.tool_context.sampler_retry_only_before_output {
             self.mark_turn_usage_unaccounted();
@@ -1666,51 +1771,25 @@ impl SessionActor {
                 error.status_code,
                 &message,
             );
-            return Err(prompt_terminal_error(&error, message, None));
+            return Err(with_limit(prompt_terminal_error(&error, message, None)));
         }
 
         // Never compact mid-salvage: the rewrite would drop the continue reminder and split the joined report
         // Genuine overflows already completed truncated in the quiet arm above
         // The remaining mid-salvage kinds (rate limit) take their terminal arms below
-        let overflow_window = if terminal || mid_salvage_continuation {
-            None
-        } else {
-            self.overflow_compaction_window(&error).await
-        };
-        if let Some(cw) = overflow_window {
-            {
-                self.compaction
-                    .overflow_compactions_since_response
-                    .set(self.compaction.overflow_compactions_since_response.get() + 1);
-                let total_tokens = self.chat_state_handle.get_estimated_total_tokens().await;
-                let percentage = fuigo_token_estimation::usage_percentage_u8(total_tokens, cw);
-
-                // Update the in-memory sampling config's `context_window` if the model reported a different value (mirror the legacy path's bookkeeping)
-                if let Some(mut cfg) = self.chat_state_handle.get_sampling_config().await
-                    && let Some(new_cw) = std::num::NonZeroU64::new(cw)
-                    && self.compaction.context_window_override.is_none()
-                {
-                    cfg.context_window = self.context_window_after_overflow(&cfg, new_cw);
-                    self.chat_state_handle.update_sampling_config(cfg);
+        if !terminal
+            && !mid_salvage_continuation
+            && let Some(attempt) = self.overflow_compaction_attempt(&error).await
+        {
+            let counter = &self.compaction.overflow_compactions_since_response;
+            counter.set(counter.get() + 1);
+            if let Err(e) = self.run_auto_compaction(attempt, false).await {
+                if Self::is_auth_compact_error(&e) && !self.is_terminal_prompt_refusal(&e) {
+                    return Err(self.surface_compact_auth_failure(e).await);
                 }
-
-                let trigger_info = compaction::AutoCompactTriggerInfo {
-                    tokens_used: total_tokens,
-                    context_window: cw,
-                    percentage,
-                };
-                if let Err(e) = self.run_compact_only(trigger_info, false).await {
-                    // A Flux STOP/PAUSE on the compaction call already ended the prompt: that classified error stands.
-                    if self.is_terminal_prompt_refusal(&e) {
-                        return Err(e);
-                    }
-                    if Self::is_auth_compact_error(&e) {
-                        return Err(self.surface_compact_auth_failure(e).await);
-                    }
-                    return Err(e);
-                }
-                return Ok(SamplerFailureRecovery::CompactAndResubmit);
+                return Err(e);
             }
+            return Ok(SamplerFailureRecovery::CompactAndResubmit);
         }
 
         // Telemetry and notification for terminal failures
@@ -1743,7 +1822,7 @@ impl SessionActor {
 
         if matches!(error.kind, SamplingErrorKind::RateLimited) {
             self.log_terminal_failure("rate_limited", error.status_code, &detailed_message);
-            self.send_fuigo_notification(FuigoSessionUpdate::RetryState(
+            self.notify_sampling_stop(
                 crate::extensions::notification::RetryState::Exhausted {
                     attempts: attempts_made,
                     reason: detailed_message.clone(),
@@ -1752,7 +1831,8 @@ impl SessionActor {
                     upstream: error.upstream(),
                     verdicts: None,
                 },
-            ))
+                limit.as_ref(),
+            )
             .await;
             let acp_err = acp::Error::new(
                 crate::sampling::error::RATE_LIMITED_ERROR_CODE,
@@ -1763,7 +1843,7 @@ impl SessionActor {
                 None,
                 &error,
             ));
-            return Err(acp_err);
+            return Err(with_limit(acp_err));
         }
 
         // 4. Auth-401 recovery only applies to refreshable session-token auth (the stable gate, not `creds.auth_type`).
@@ -1993,16 +2073,17 @@ impl SessionActor {
                  Version: {client_version}"
             );
             self.log_terminal_failure("legacy_auth", error.status_code, &msg);
-            self.send_fuigo_notification(FuigoSessionUpdate::RetryState(
+            self.notify_sampling_stop(
                 crate::extensions::notification::RetryState::Failed {
                     error_type: "legacy_auth".to_string(),
                     message: msg.clone(),
                     upstream: error.upstream(),
                     verdicts: None,
                 },
-            ))
+                limit.as_ref(),
+            )
             .await;
-            return Err(prompt_terminal_error(&error, msg, None));
+            return Err(with_limit(prompt_terminal_error(&error, msg, None)));
         }
 
         // 5d. Enriched error for 404 model-not-found and 401 auth errors.
@@ -2120,7 +2201,7 @@ impl SessionActor {
                 verdicts: None,
             },
         };
-        self.send_fuigo_notification(FuigoSessionUpdate::RetryState(terminal_state))
+        self.notify_sampling_stop(terminal_state, limit.as_ref())
             .await;
         if session_withheld {
             // P42: a refused destination carries no `http_status` (a client keys its re-auth prompt, and the prompt
@@ -2137,11 +2218,11 @@ impl SessionActor {
                 )),
             );
         }
-        Err(prompt_terminal_error(
+        Err(with_limit(prompt_terminal_error(
             &error,
             detailed_message,
             error.status_code,
-        ))
+        )))
     }
 
     async fn wait_for_stream_drain(
@@ -2510,6 +2591,20 @@ impl SessionActor {
     /// Falling through after a failed session refresh left hard-expired opaque tokens (External/OIDC) on the wire and guaranteed a 401.
     /// Soft failures with a still-usable access token still return here (grace / optimistic send); 401 recovery remains the safety net.
     pub(crate) async fn refresh_token_if_expired(&self) {
+        let revision = self.chat_state_handle.sampling_config_revision();
+        let Some(config) = self.chat_state_handle.get_sampling_config().await else {
+            return;
+        };
+        self.refresh_token_for_model(&config.model, &config.base_url, revision)
+            .await;
+    }
+
+    pub(in crate::session) async fn refresh_token_for_model(
+        &self,
+        model_id: &str,
+        base_url: &str,
+        revision: u64,
+    ) {
         // Every preflight caller, including helper/compaction clients, observes the
         // same prompt boundary; a terminal refusal cannot start another refresh.
         {
@@ -2524,17 +2619,18 @@ impl SessionActor {
             let creds = self.chat_state_handle.get_credentials().await;
             // Gate on the stable classifier, not `creds.auth_type`; this also heals a transient `ApiKey` flip by writing the refreshed token into `creds.api_key` below
             // See `crate::agent::auth_method::session_token_auth_gate`
-            let (model_id, base_url) = self
-                .chat_state_handle
-                .get_sampling_config()
-                .await
-                .map(|c| (c.model, c.base_url))
-                .unwrap_or_default();
+            if self.chat_state_handle.sampling_config_revision() != revision {
+                return;
+            }
             // Same condition as the seed guard above, so without this the re-seed puts the key back.
-            if self.auth_gate(&model_id, &base_url).active()
+            if self.auth_gate(model_id, base_url).active()
                 && ActiveAuthBackend::default().is_fuigo_authority()
             {
-                match am.get_valid_token().await {
+                let refreshed = am.get_valid_token().await;
+                if self.chat_state_handle.sampling_config_revision() != revision {
+                    return;
+                }
+                match refreshed {
                     Ok(key) => {
                         if creds.api_key.as_deref() != Some(&key) {
                             let mut creds = creds;
@@ -2589,19 +2685,16 @@ impl SessionActor {
 
         let creds = self.chat_state_handle.get_credentials().await;
         let current_key = creds.api_key;
-        let current_model_id = self
-            .chat_state_handle
-            .get_sampling_config()
-            .await
-            .map(|c| c.model)
-            .unwrap_or_default();
-
+        if self.chat_state_handle.sampling_config_revision() != revision {
+            return;
+        }
         // Provider-backed models mint and refresh here so `resolve_credentials` stays cache-only
-        if let Some(provider) = self.model_auth_provider(&current_model_id) {
+        if let Some(provider) = self.model_auth_provider(model_id) {
             self.refresh_provider_token_pre_turn(
                 &provider,
                 current_key.as_deref(),
-                &current_model_id,
+                model_id,
+                revision,
             )
             .await;
             // Provider models carry no session JWT, so skip the JWT refresh below.
@@ -2610,17 +2703,21 @@ impl SessionActor {
 
         let Some(ref key) = current_key else { return };
 
+        if crate::auth::launch_credential().is_some_and(|launch| launch.contains(key)) {
+            return;
+        }
+
         if !is_jwt_expired_or_near(key, REFRESH_THRESHOLD) {
             if let Some(exp) = parse_jwt_expiration(key) {
                 let remaining_secs = (exp - chrono::Utc::now()).num_seconds();
                 tracing::debug!(
-                    model = %current_model_id,
+                    model = %model_id,
                     remaining_secs,
                     "JWT token valid, no refresh needed"
                 );
             } else {
                 tracing::debug!(
-                    model = %current_model_id,
+                    model = %model_id,
                     key_len = key.len(),
                     "Token is not a JWT, expiry-based refresh not applicable"
                 );
@@ -2632,18 +2729,18 @@ impl SessionActor {
         let remaining_secs =
             parse_jwt_expiration(key).map_or(0, |exp| (exp - chrono::Utc::now()).num_seconds());
         tracing::info!(
-            model = %current_model_id,
+            model = %model_id,
             remaining_secs,
             "JWT near expiry, refreshing from config.toml"
         );
 
-        let Some(new_key) = self.reload_api_key_from_config(&current_model_id) else {
+        let Some(new_key) = self.reload_api_key_from_config(model_id) else {
             return; // specific failure already logged
         };
 
         if key == &new_key {
             tracing::warn!(
-                model = %current_model_id,
+                model = %model_id,
                 "Config.toml returned same token (not yet rotated by external process?)"
             );
             return;
@@ -2652,15 +2749,13 @@ impl SessionActor {
         let new_remaining_secs = parse_jwt_expiration(&new_key)
             .map_or(0, |exp| (exp - chrono::Utc::now()).num_seconds());
         tracing::info!(
-            model = %current_model_id,
+            model = %model_id,
             new_remaining_secs,
             key_len = new_key.len(),
             "Refreshed API token from config.toml"
         );
 
-        let mut creds = self.chat_state_handle.get_credentials().await;
-        creds.api_key = Some(new_key);
-        self.chat_state_handle.update_credentials(creds);
+        self.set_chat_api_key(new_key, revision).await;
     }
 
     fn reload_api_key_from_config(&self, current_model_id: &str) -> Option<String> {
@@ -2865,6 +2960,8 @@ pub(crate) enum CallRole {
 pub(crate) struct ParkGate {
     session_id: String,
     role: CallRole,
+    subagent: bool,
+    launch_token: Option<Arc<crate::auth::AuthManager>>,
     durable: Option<(
         Arc<std::sync::Mutex<super::held_wakes::HeldWakes>>,
         fuigo_session_writer::SessionWriter,
@@ -2882,12 +2979,33 @@ impl ParkGate {
         ParkGate {
             session_id,
             role,
+            subagent: false,
+            launch_token: None,
             durable,
         }
+    }
+    pub(crate) fn for_subagent(mut self, subagent: bool) -> Self {
+        self.subagent = subagent;
+        self
+    }
+    pub(crate) fn with_launch_token(
+        mut self,
+        manager: Option<&Arc<crate::auth::AuthManager>>,
+        byok: crate::agent::auth_method::ModelByok,
+    ) -> Self {
+        if byok != crate::agent::auth_method::ModelByok::Byok
+            && crate::auth::launch_credential().is_some_and(|launch| launch.api_key.is_none())
+        {
+            self.launch_token = manager.cloned();
+        }
+        self
     }
 }
 
 impl fuigo_sampling_types::DispatchGate for ParkGate {
+    fn is_subagent(&self) -> bool {
+        self.subagent
+    }
     fn on_refusal(&self, error: &fuigo_sampling_types::SamplingError) -> bool {
         if self.role == CallRole::Side {
             return false;
@@ -2924,6 +3042,11 @@ impl fuigo_sampling_types::DispatchGate for ParkGate {
         false
     }
     fn check_open(&self) -> fuigo_sampling_types::Result<()> {
+        if let Some(manager) = &self.launch_token {
+            manager.check_launch_token().map_err(|error| {
+                fuigo_sampling_types::SamplingError::auth_unknown(error.to_string())
+            })?;
+        }
         check_refusal_dispatch(&self.session_id)
     }
     fn wait_open(&self) -> fuigo_sampling_types::DispatchGateFuture<'_> {
@@ -3000,12 +3123,70 @@ impl SessionActor {
         }
     }
 
+    /// Update the in-memory sampling config's `context_window` after an overflow recovery (mirrors the legacy path's bookkeeping).
+    pub(in crate::session) async fn lower_compaction_window(
+        &self,
+        error: &fuigo_sampler::SamplingErrorInfo,
+        cw: u64,
+        mut cfg: fuigo_sampling_types::SamplingConfig,
+    ) -> fuigo_sampling_types::SamplingConfig {
+        if let Some(new_cw) = std::num::NonZeroU64::new(cw)
+            && self.compaction.context_window_override.is_none()
+            // R-67: only a context-length error can lower a user-selected window.
+            && (self.user_window(&cfg).is_none() || compaction::error_names_context_overflow(error))
+        {
+            let lowered = self.overflow_window(&cfg, new_cw).await;
+            if lowered != cfg.context_window {
+                cfg.context_window = lowered;
+                self.chat_state_handle.update_sampling_config(cfg.clone());
+            }
+        }
+        cfg
+    }
+
+    /// [`Self::context_window_after_overflow`], and one warning when it lowers a window the user set (R-64).
+    pub(in crate::session) async fn overflow_window(
+        &self,
+        cfg: &fuigo_sampling_types::SamplingConfig,
+        server_window: std::num::NonZeroU64,
+    ) -> std::num::NonZeroU64 {
+        let lowered = self.context_window_after_overflow(cfg, server_window);
+        if let Some(text) = self.overflow_warning(cfg, lowered) {
+            tracing::warn!("{text}");
+            self.send_slash_command_output(&text).await;
+        }
+        lowered
+    }
+
+    /// The one warning for an overflow that lowers a user's window; `None` when nothing was lowered, so a repeat
+    /// overflow at the same number stays silent.
+    pub(in crate::session) fn overflow_warning(
+        &self,
+        cfg: &fuigo_sampling_types::SamplingConfig,
+        lowered: std::num::NonZeroU64,
+    ) -> Option<String> {
+        (lowered < cfg.context_window && self.user_window(cfg).is_some()).then(|| {
+            format!(
+                "context_window {} is above what {} accepted; using {} for this session.",
+                cfg.context_window, cfg.model, lowered
+            )
+        })
+    }
+
     /// The window after a server overflow at `server_window`: a selection that fits stays, a larger one is cleared.
     pub(in crate::session) fn context_window_after_overflow(
         &self,
         cfg: &fuigo_sampling_types::SamplingConfig,
         server_window: std::num::NonZeroU64,
     ) -> std::num::NonZeroU64 {
+        // R-54(a): the server's window is a report for the session's pair; the one setter bounds it.
+        // R-64: it only lowers. An overflow is a hard fact, so it also lowers a user's window, for this session.
+        let server_window = if self.user_window(cfg).is_some() {
+            server_window
+        } else {
+            self.runtime_window(cfg, server_window)
+        }
+        .min(cfg.context_window);
         let selection = crate::session::handle::load_context_window_selection(
             &self.compaction.context_window_selection,
         );
@@ -3023,7 +3204,7 @@ impl SessionActor {
             .notifications
             .persistence_tx
             .send(PersistenceMsg::CurrentModel {
-                model_id: acp::ModelId::new(cfg.model.clone()),
+                model_id: None,
                 agent_name: Some(agent_name),
                 reasoning_effort: None,
                 context_window: Some(None),
@@ -3043,7 +3224,7 @@ static REFUSAL_PROMPTS: std::sync::LazyLock<
 static TERMINAL_REFUSALS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, fuigo_sampler::SamplingErrorInfo>>,
 > = std::sync::LazyLock::new(Default::default);
-pub(super) fn bind_refusal_prompt(id: &str, prompt: &std::sync::Arc<RefusalPrompt>) {
+pub(crate) fn bind_refusal_prompt(id: &str, prompt: &std::sync::Arc<RefusalPrompt>) {
     TERMINAL_REFUSALS.lock().unwrap().remove(id);
     let mut entries = REFUSAL_PROMPTS.lock().unwrap();
     entries.retain(|_, v| v.strong_count() > 0);
@@ -3053,7 +3234,22 @@ pub(super) fn bind_refusal_prompt(id: &str, prompt: &std::sync::Arc<RefusalPromp
     clippy::result_large_err,
     reason = "SamplingError carries the inline upstream classification; boxing it is a separate refactor"
 )]
-fn check_refusal_dispatch(id: &str) -> fuigo_sampling_types::Result<()> {
+pub(super) fn check_refusal_dispatch(id: &str) -> fuigo_sampling_types::Result<()> {
+    if terminal_refusal(id) {
+        return Err(fuigo_sampling_types::SamplingError::InvalidConfiguration(
+            "prompt ended with a terminal upstream refusal",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) static USER_TURNS: std::sync::LazyLock<tokio::sync::watch::Sender<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(()).0);
+pub(crate) fn user_turn_cleared_hold() {
+    USER_TURNS.send_replace(());
+}
+
+pub(crate) fn terminal_refusal(id: &str) -> bool {
     // Rebuilt child samplers keep the dispatch veto of every parent prompt.
     // Their own refusal is still recorded only against their own session.
     for id in crate::session::quiesce::ancestors_including_self(id) {
@@ -3065,12 +3261,10 @@ fn check_refusal_dispatch(id: &str) -> fuigo_sampling_types::Result<()> {
         if let Some(prompt) = prompt
             && prompt.lock().unwrap().state == fuigo_sampling_types::refusal::PromptState::Terminal
         {
-            return Err(fuigo_sampling_types::SamplingError::InvalidConfiguration(
-                "prompt ended with a terminal upstream refusal",
-            ));
+            return true;
         }
     }
-    Ok(())
+    false
 }
 
 #[cfg(test)]

@@ -168,9 +168,30 @@ pub struct PluginManifest {
     pub mcp_servers: Option<PathOrInline>,
     #[serde(default)]
     pub lsp_servers: Option<PathOrInline>,
+    /// Host version ranges the plugin supports, e.g. `{"fuigo": ">=1.0.50"}`.
+    #[serde(default)]
+    pub engines: Option<Engines>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Engines {
+    /// A semver range the running Fuigo should satisfy.
+    #[serde(default)]
+    pub fuigo: Option<String>,
 }
 
 impl PluginManifest {
+    /// Why this plugin does not suit the running Fuigo (`running` is a semver string), or `None` when it does.
+    /// A missing, unparsable or unsatisfied-by-nothing range never counts as a mismatch: only a clear "outside the range" does.
+    pub fn engine_mismatch(&self, running: &str) -> Option<String> {
+        let range = self.engines.as_ref()?.fuigo.as_deref()?;
+        let req = semver::VersionReq::parse(range).ok()?;
+        let version = semver::Version::parse(running).ok()?;
+        // Pre-release builds (1.0.51-dev) are matched on their release number.
+        let release = semver::Version::new(version.major, version.minor, version.patch);
+        (!req.matches(&release)).then(|| format!("requires fuigo {range}, running {running}"))
+    }
+
     pub fn validate(&self) -> Result<(), ManifestError> {
         if !is_valid_plugin_name(&self.name) {
             return Err(ManifestError::InvalidName {
@@ -420,6 +441,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn engine_mismatch_only_outside_the_range() {
+        let m = |r: &str| -> PluginManifest {
+            serde_json::from_str(&format!(r#"{{"name":"p","engines":{{"fuigo":"{r}"}}}}"#)).unwrap()
+        };
+        assert!(m(">=1.0.50").engine_mismatch("1.0.50").is_none());
+        assert!(m(">=1.0.50").engine_mismatch("1.0.51-dev").is_none());
+        assert!(
+            m(">=2.0.0")
+                .engine_mismatch("1.0.50")
+                .unwrap()
+                .contains(">=2.0.0")
+        );
+        assert!(m("not a range").engine_mismatch("1.0.50").is_none());
+        let none: PluginManifest = serde_json::from_str(r#"{"name":"p"}"#).unwrap();
+        assert!(none.engine_mismatch("1.0.50").is_none());
+    }
+
+    #[test]
     fn valid_plugin_names() {
         assert!(is_valid_plugin_name("my-plugin"));
         assert!(is_valid_plugin_name("a"));
@@ -662,6 +701,7 @@ mod tests {
             hooks: None,
             mcp_servers: None,
             lsp_servers: None,
+            engines: None,
         };
         let dirs = manifest.skill_dirs(&root);
         assert_eq!(dirs.len(), 1);
@@ -689,6 +729,7 @@ mod tests {
             hooks: None,
             mcp_servers: None,
             lsp_servers: None,
+            engines: None,
         };
         let dirs = manifest.skill_dirs(&root);
         assert!(dirs.is_empty());
@@ -718,6 +759,7 @@ mod tests {
             hooks: None,
             mcp_servers: None,
             lsp_servers: None,
+            engines: None,
         };
         let dirs = manifest.skill_dirs(&root);
         assert!(
@@ -747,6 +789,7 @@ mod tests {
             hooks: None,
             mcp_servers: None,
             lsp_servers: None,
+            engines: None,
         };
         let dirs = manifest.skill_dirs(&root);
         assert_eq!(dirs.len(), 1, "path within plugin root should be accepted");
@@ -776,6 +819,7 @@ mod tests {
             hooks: Some(PathOrInline::Path("../outside-hooks.json".to_string())),
             mcp_servers: None,
             lsp_servers: None,
+            engines: None,
         };
         assert!(
             manifest.hooks_path(&root).is_none(),
@@ -806,6 +850,7 @@ mod tests {
             hooks: None,
             mcp_servers: Some(PathOrInline::Path("../outside-mcp.json".to_string())),
             lsp_servers: None,
+            engines: None,
         };
         assert!(
             manifest.mcp_config_path(&root).is_none(),
@@ -829,6 +874,7 @@ mod tests {
             hooks: None,
             mcp_servers: Some(PathOrInline::Inline(servers)),
             lsp_servers: None,
+            engines: None,
         }
     }
 

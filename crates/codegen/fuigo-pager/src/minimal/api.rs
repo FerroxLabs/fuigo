@@ -28,7 +28,7 @@ use crate::acp::tracker::TurnActivity;
 // Only the test-only setters below reference `AgentSession`.
 #[cfg(any(test, feature = "test-support"))]
 use crate::app::agent::AgentSession;
-use crate::app::agent_view::{AgentView, McpInitProgress};
+use crate::app::agent_view::{AgentPane, AgentView, McpInitProgress};
 use crate::app::app_view::{ActiveView, AppView, SessionPickerEntry};
 use crate::appearance::LayoutConfig;
 use crate::scrollback::entry::{EntryId, ScrollbackEntry};
@@ -331,6 +331,23 @@ pub fn set_last_activity(v: &mut AgentView, val: Option<TurnActivity>) {
     v.last_activity = val;
 }
 
+/// A workflow preview takes input ahead of the extensions modal in both modes.
+pub fn draw_workflow_preview(
+    buf: &mut Buffer,
+    area: Rect,
+    agent: &mut AgentView,
+    theme: &Theme,
+) -> bool {
+    use crate::views::file_search::line_viewer::{LineViewerKind, render_line_viewer};
+    if let Some(viewer) = agent.line_viewer.as_mut()
+        && viewer.kind == LineViewerKind::WorkflowPreview
+    {
+        render_line_viewer(buf, area, viewer, &agent.session.cwd, theme, 0);
+        return true;
+    }
+    false
+}
+
 /// `AgentView::extensions_modal`.
 pub fn extensions_modal(v: &AgentView) -> Option<&ExtensionsModalState> {
     v.extensions_modal.as_ref()
@@ -370,6 +387,16 @@ pub fn is_awaiting_user_answer(v: &AgentView) -> bool {
 /// `AgentView::hovered_question_item`.
 pub fn hovered_question_item(v: &AgentView) -> Option<usize> {
     v.hovered_question_item
+}
+
+/// Forget the previous frame's permission rows before drawing the next one.
+pub fn clear_painted_rows(v: &mut AgentView) {
+    v.clear_painted_rows();
+}
+
+/// Record the front card and its geometry after drawing.
+pub fn note_painted_card(v: &mut AgentView) {
+    v.note_painted_card();
 }
 
 /// `AgentView::hovered_permission_item`.
@@ -428,7 +455,7 @@ pub fn start_minimal_btw(v: &mut AgentView, question: String) -> uuid::Uuid {
     // Same overlay identity as the previous Done panel; drop its highlight before replace.
     v.clear_btw_owned_selection();
     v.btw_state = Some(crate::views::btw_overlay::BtwOverlayState::Loading { question });
-    v.btw_focused = false;
+    v.return_btw_focus_to_prompt();
     request_id
 }
 
@@ -461,12 +488,16 @@ pub fn finish_minimal_btw(
             v.btw_state = Some(crate::views::btw_overlay::BtwOverlayState::done(
                 question, response,
             ));
-            v.btw_focused = true;
+            if v.active_pane == AgentPane::Prompt
+                && matches!(v.prompt_mode, crate::app::agent_view::PromptMode::Normal)
+            {
+                v.set_active_pane(AgentPane::Btw, false);
+            }
         }
         Err(error) => {
             v.btw_state =
                 Some(crate::views::btw_overlay::BtwOverlayState::Error { question, error });
-            v.btw_focused = false;
+            v.return_btw_focus_to_prompt();
         }
     }
     true
@@ -479,7 +510,7 @@ pub fn clear_minimal_btw(v: &mut AgentView) {
     }
     v.minimal_btw_lifecycle = None;
     v.btw_state = None;
-    v.btw_focused = false;
+    v.return_btw_focus_to_prompt();
     v.last_btw_area = Rect::default();
     v.last_btw_selection_model = Default::default();
     v.hit_btw_close.clear();
@@ -517,7 +548,8 @@ pub(crate) fn suspend_minimal_btw(v: &mut AgentView) -> Option<SuspendedMinimalB
     };
     let state = v.btw_state.take()?;
     v.minimal_btw_lifecycle = Some(MinimalBtwLifecycle::Suspended { revision });
-    let focused = std::mem::replace(&mut v.btw_focused, false);
+    let focused = btw_focused(v);
+    v.return_btw_focus_to_prompt();
     Some(SuspendedMinimalBtwLifecycle {
         state,
         request_id,
@@ -536,18 +568,23 @@ pub(crate) fn restore_minimal_btw(v: &mut AgentView, suspended: SuspendedMinimal
         return;
     }
     v.btw_state = Some(suspended.state);
-    v.btw_focused = suspended.focused;
+    if suspended.focused
+        && v.active_pane == AgentPane::Prompt
+        && matches!(v.prompt_mode, crate::app::agent_view::PromptMode::Normal)
+    {
+        v.set_active_pane(AgentPane::Btw, false);
+    }
     v.minimal_btw_lifecycle = Some(MinimalBtwLifecycle::Active {
         request_id: suspended.request_id,
         revision: suspended.revision,
     });
 }
 
-/// `AgentView::btw_focused`: whether Up/Down/PgUp/PgDn scroll the `/btw` panel.
+/// Whether Up/Down/PgUp/PgDn scroll the `/btw` panel.
 /// Set when a Done answer arrives; cleared when the user returns to the prompt.
-/// Minimal paints the focus ring and the "↑↓" hint from this flag.
+/// Minimal paints the focus ring and the "↑↓" hint from pane focus.
 pub fn btw_focused(v: &AgentView) -> bool {
-    v.btw_focused
+    v.active_pane == AgentPane::Btw
 }
 
 /// `AgentView::cancel_turn_view`.
@@ -741,6 +778,10 @@ pub fn repo_name_from_cwd(cwd: &str) -> String {
     crate::views::session_picker::repo_name_from_cwd(cwd)
 }
 
+pub fn effective_filter_query<'a>(query: &'a str, entries_query: Option<&str>) -> &'a str {
+    crate::views::session_picker::effective_filter_query(query, entries_query)
+}
+
 /// [`crate::views::session_picker::filter_session_entries`].
 pub fn filter_session_entries(
     entries: Option<&[SessionPickerEntry]>,
@@ -756,12 +797,14 @@ pub fn build_session_entry_data(
     filtered_indices: &[usize],
     state: &PickerState,
     content_width: u16,
+    lanes: &crate::views::session_picker::SessionPickerLanes,
 ) -> Vec<SessionEntryData> {
     crate::views::session_picker::build_session_entry_data(
         entries_data,
         filtered_indices,
         state,
         content_width,
+        lanes,
     )
 }
 
@@ -894,9 +937,32 @@ pub fn open_test_elicitation(v: &mut AgentView, server_name: &str, message: &str
     ));
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_test_input_arrival(v: &mut AgentView, at: std::time::Instant) {
+    v.input_arrived = Some(at);
+}
+
 /// Test-only: queue a bare permission request (no options) on `v`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn open_test_permission(v: &mut AgentView) {
+    open_test_permission_with_options(v, 0);
+}
+
+/// Test-only: queue a permission request with options `opt1`, `opt2` … (`label 1` …) on `v`; the last one rejects.
+#[cfg(any(test, feature = "test-support"))]
+pub fn open_test_permission_with_options(v: &mut AgentView, count: usize) {
+    use agent_client_protocol::PermissionOptionKind::{AllowOnce, RejectOnce};
+    let options = (1..=count)
+        .map(|n| {
+            agent_client_protocol::PermissionOption::new(
+                agent_client_protocol::PermissionOptionId::new(std::sync::Arc::from(
+                    format!("opt{n}").as_str(),
+                )),
+                format!("label {n}"),
+                if n == count { RejectOnce } else { AllowOnce },
+            )
+        })
+        .collect();
     let (response_tx, _rx) = tokio::sync::oneshot::channel();
     let request = agent_client_protocol::RequestPermissionRequest::new(
         agent_client_protocol::SessionId::new(std::sync::Arc::from("test")),
@@ -914,7 +980,7 @@ pub fn open_test_permission(v: &mut AgentView) {
             },
             id: 0,
             focus: crate::views::permission_view::PermissionFocus::Options,
-            options: vec![],
+            options,
             active_idx: 0,
             bash_highlights: None,
             bash_selection_count: 0,
@@ -926,7 +992,9 @@ pub fn open_test_permission(v: &mut AgentView) {
             args_expanded: false,
             desc_scroll: 0,
             subagent_label: None,
-            options_area_height: 0,
+            auto_review: None,
+            painted_rows: vec![],
+            pattern: String::new(),
             options_scroll_offset: 0,
         });
 }

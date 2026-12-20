@@ -144,6 +144,9 @@ hook_events! {
             "StopCancelled",
             "stop_cancelled",
             "stopCancelled",
+            // Claude Code's `Interrupt` has the same meaning and documents no payload of its own (F4 B1).
+            "Interrupt",
+            "interrupt",
         ],
         traits: (Observe, Tested, true),
     },
@@ -183,6 +186,55 @@ hook_events! {
         aliases: ["SessionEnd", "session_end", "sessionEnd"],
         traits: (Observe, Tested, true),
     },
+    /// After every tool call of one model response has finished; a block keeps its reason in the conversation.
+    PostToolBatch {
+        display: "post_tool_batch",
+        aliases: ["PostToolBatch", "post_tool_batch", "postToolBatch"],
+        traits: (Prompt, Ignored, true),
+    },
+    CwdChanged {
+        display: "cwd_changed",
+        aliases: ["CwdChanged", "cwd_changed", "cwdChanged"],
+        traits: (Observe, Ignored, true),
+    },
+    /// A watched file changed; the matcher tests the file's basename.
+    FileChanged {
+        display: "file_changed",
+        aliases: ["FileChanged", "file_changed", "fileChanged"],
+        traits: (Observe, Tested, true),
+    },
+    /// The hook provides the worktree directory instead of git.
+    WorktreeCreate {
+        display: "worktree_create",
+        aliases: ["WorktreeCreate", "worktree_create", "worktreeCreate"],
+        traits: (Provide, Ignored, false),
+    },
+    WorktreeRemove {
+        display: "worktree_remove",
+        aliases: ["WorktreeRemove", "worktree_remove", "worktreeRemove"],
+        traits: (Observe, Ignored, false),
+    },
+    /// Before a model switch; the matcher tests the target model.
+    PreModelSwitch {
+        display: "pre_model_switch",
+        aliases: ["PreModelSwitch", "pre_model_switch", "preModelSwitch"],
+        traits: (Tool, Tested, false),
+    },
+    PostModelSwitch {
+        display: "post_model_switch",
+        aliases: ["PostModelSwitch", "post_model_switch", "postModelSwitch"],
+        traits: (Observe, Tested, true),
+    },
+    /// Accepted so imported files load, but it never fires: Fuigo skills run no injected shell lines.
+    PreSkillShellCommand {
+        display: "pre_skill_shell_command",
+        aliases: [
+            "PreSkillShellCommand",
+            "pre_skill_shell_command",
+            "preSkillShellCommand",
+        ],
+        traits: (Observe, Tested, false),
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,8 +251,22 @@ pub enum GateKind {
     /// Exit 2 is not a decision here, and every failure fails open to the normal prompt.
     Permission,
     /// Compaction control (upstream PreCompact): exit 2 or `decision: "block"` blocks the compaction; other stdout on
-    /// exit 0 is extra instructions for the summary. Every failure fails open (the compaction runs as before).
+    /// exit 0 is extra instructions for the summary. A failure fails open unless the hook sets `onFailure: "block"`.
     Compact,
+    /// The hook provides a path (`WorktreeCreate`): a command's last non-empty stdout line, or an HTTP or `mcp_tool`
+    /// answer's `hookSpecificOutput.worktreePath`. Any failure, or no path, is a failure.
+    Provide,
+}
+
+impl GateKind {
+    /// Whether `onFailure: "block"` (`failClosed`) turns a failure of a hook at this gate into the gate's own block.
+    /// Never on Stop gates (a hook that cannot run is not repaired by continuing) or observers; Provide fails anyway.
+    pub fn honours_on_failure(self) -> bool {
+        matches!(
+            self,
+            Self::Tool | Self::Prompt | Self::Permission | Self::Compact
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,6 +437,15 @@ pub struct HookEventEnvelope {
     pub prompt_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// The kind of run this hook fired inside (`"workflow"`, `"scheduled"`, `"subagent"`, ...); filled by F1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_kind: Option<String>,
+    /// The workflow run or scheduled-task id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// The session that owns the run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
     #[serde(flatten)]
     pub payload: HookPayload,
 }
@@ -388,6 +463,29 @@ const SNAKE_CASE_ALIASES: &[(&str, &str)] = &[
     ("durationMs", "duration_ms"),
     ("isInterrupt", "is_interrupt"),
     ("customInstructions", "custom_instructions"),
+    ("stopHookActive", "stop_hook_active"),
+    ("lastAssistantMessage", "last_assistant_message"),
+    ("subagentId", "agent_id"),
+    ("subagentType", "agent_type"),
+    ("notificationType", "notification_type"),
+    ("modelId", "model"),
+    ("agentType", "agent_type"),
+    ("backgroundTasks", "background_tasks"),
+    ("sessionCrons", "session_crons"),
+    ("errorDetails", "error_details"),
+    ("cancelledBy", "cancelled_by"),
+    ("worktreePath", "worktree_path"),
+    ("agentTranscriptPath", "agent_transcript_path"),
+    ("oldCwd", "old_cwd"),
+    ("newCwd", "new_cwd"),
+    ("filePath", "file_path"),
+    ("fromModel", "from_model"),
+    ("toModel", "to_model"),
+    ("requestedModel", "requested_model"),
+    ("contextTokens", "context_tokens"),
+    ("runKind", "run_kind"),
+    ("runId", "run_id"),
+    ("parentSessionId", "parent_session_id"),
 ];
 
 impl HookEventEnvelope {
@@ -404,6 +502,26 @@ impl HookEventEnvelope {
                 "hook_event_name".to_string(),
                 self.hook_event_name.pascal_case().into(),
             );
+        }
+        if matches!(self.payload, HookPayload::PostToolBatch { .. }) {
+            // Budget both aliases together so even a clipped batch has identical spellings.
+            let mut calls = value["toolCalls"].take();
+            value["tool_calls"] = serde_json::Value::Null;
+            value["toolCallsTruncated"] = true.into();
+            value["tool_calls_truncated"] = true.into();
+            let room = MAX_PAYLOAD_SIZE.saturating_sub(value.to_string().len()) / 2;
+            let cut = shrink(&mut calls, room.max(64)).was_cut() || room < 64;
+            // Keep the flag even if the envelope itself needs clipping.
+            if room < 64 {
+                shrink(&mut value, MAX_PAYLOAD_SIZE - 128);
+                if !value.is_object() {
+                    return value;
+                }
+            }
+            value["toolCallsTruncated"] = cut.into();
+            value["tool_calls_truncated"] = cut.into();
+            value["toolCalls"] = calls.clone();
+            value["tool_calls"] = calls;
         }
         value
     }
@@ -481,7 +599,7 @@ pub enum HookPayload {
         #[serde(rename = "toolInput")]
         tool_input: serde_json::Value,
         #[serde(rename = "toolInputTruncated")]
-        tool_input_truncated: bool,
+        tool_input_truncated: PayloadCut,
         #[serde(rename = "subagentType", skip_serializing_if = "Option::is_none")]
         subagent_type: Option<String>,
         /// `"peer_message"` when the turn started from a message of another session (S6.7); absent otherwise.
@@ -505,9 +623,9 @@ pub enum HookPayload {
         #[serde(rename = "toolResult")]
         tool_result: serde_json::Value,
         #[serde(rename = "toolInputTruncated")]
-        tool_input_truncated: bool,
+        tool_input_truncated: PayloadCut,
         #[serde(rename = "toolResultTruncated")]
-        tool_result_truncated: bool,
+        tool_result_truncated: PayloadCut,
         #[serde(rename = "durationMs", skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
         #[serde(rename = "isBackgrounded")]
@@ -523,7 +641,7 @@ pub enum HookPayload {
         #[serde(rename = "toolInput")]
         tool_input: serde_json::Value,
         #[serde(rename = "toolInputTruncated")]
-        tool_input_truncated: bool,
+        tool_input_truncated: PayloadCut,
         error: String,
         #[serde(rename = "durationMs", skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
@@ -540,7 +658,7 @@ pub enum HookPayload {
         #[serde(rename = "toolInput")]
         tool_input: serde_json::Value,
         #[serde(rename = "toolInputTruncated")]
-        tool_input_truncated: bool,
+        tool_input_truncated: PayloadCut,
     },
     /// Like `PreToolUse` but without a tool-use id, as upstream sends it.
     PermissionRequest {
@@ -549,7 +667,7 @@ pub enum HookPayload {
         #[serde(rename = "toolInput")]
         tool_input: serde_json::Value,
         #[serde(rename = "toolInputTruncated")]
-        tool_input_truncated: bool,
+        tool_input_truncated: PayloadCut,
     },
 
     UserPromptSubmit {
@@ -599,6 +717,9 @@ pub enum HookPayload {
         subagent_type: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         description: Option<String>,
+        background: bool,
+        #[serde(rename = "worktreePath", skip_serializing_if = "Option::is_none")]
+        worktree_path: Option<String>,
     },
     SubagentStop {
         phase: SubagentStopPhase,
@@ -613,6 +734,14 @@ pub enum HookPayload {
             skip_serializing_if = "Option::is_none"
         )]
         last_assistant_message: Option<String>,
+        background: bool,
+        #[serde(rename = "worktreePath", skip_serializing_if = "Option::is_none")]
+        worktree_path: Option<String>,
+        #[serde(
+            rename = "agentTranscriptPath",
+            skip_serializing_if = "Option::is_none"
+        )]
+        agent_transcript_path: Option<String>,
     },
 
     PreCompact {
@@ -626,9 +755,89 @@ pub enum HookPayload {
     PostCompact {
         source: String,
     },
+
+    PostToolBatch {
+        #[serde(rename = "toolCalls")]
+        tool_calls: Vec<PostToolBatchCall>,
+    },
+    CwdChanged {
+        #[serde(rename = "oldCwd")]
+        old_cwd: String,
+        #[serde(rename = "newCwd")]
+        new_cwd: String,
+    },
+    FileChanged {
+        #[serde(rename = "filePath")]
+        file_path: String,
+        /// `"change"`, `"add"` or `"unlink"`.
+        event: String,
+    },
+    WorktreeCreate {
+        /// The label slug.
+        name: String,
+    },
+    WorktreeRemove {
+        #[serde(rename = "worktreePath")]
+        worktree_path: String,
+    },
+    /// `PreModelSwitch` and `PostModelSwitch`.
+    ModelSwitch {
+        #[serde(rename = "fromModel")]
+        from_model: String,
+        #[serde(rename = "toModel")]
+        to_model: String,
+        #[serde(rename = "requestedModel")]
+        requested_model: String,
+        /// `"command"`, `"picker"` or `"sdk"`, plus `"auto"` on PostModelSwitch.
+        source: String,
+        #[serde(rename = "contextTokens")]
+        context_tokens: u64,
+    },
+}
+
+/// One call of a `PostToolBatch` payload. Snake_case only: it has no Fuigo-native reader.
+#[derive(Debug, Clone, Serialize)]
+pub struct PostToolBatchCall {
+    pub tool_name: String,
+    pub tool_input: serde_json::Value,
+    pub tool_use_id: String,
+    /// The serialized content the model sees.
+    pub tool_response: serde_json::Value,
 }
 
 impl HookPayload {
+    pub(crate) fn was_cut(&self) -> bool {
+        let (input, output) = self.cuts();
+        input.was_cut() || output.was_cut()
+    }
+
+    pub(crate) fn cuts(&self) -> (&PayloadCut, &PayloadCut) {
+        match self {
+            Self::PreToolUse {
+                tool_input_truncated: cut,
+                ..
+            }
+            | Self::PostToolUseFailure {
+                tool_input_truncated: cut,
+                ..
+            }
+            | Self::PermissionDenied {
+                tool_input_truncated: cut,
+                ..
+            }
+            | Self::PermissionRequest {
+                tool_input_truncated: cut,
+                ..
+            } => (cut, &PayloadCut::Whole),
+            Self::PostToolUse {
+                tool_input_truncated,
+                tool_result_truncated,
+                ..
+            } => (tool_input_truncated, tool_result_truncated),
+            _ => (&PayloadCut::Whole, &PayloadCut::Whole),
+        }
+    }
+
     pub fn match_value(&self) -> Option<&str> {
         let value = match self {
             Self::PreToolUse { tool_name, .. }
@@ -647,26 +856,135 @@ impl HookPayload {
             Self::SessionEnd { reason, .. } => reason,
             Self::StopFailure { error, .. } => return Some(error.as_str()),
             Self::StopCancelled { reason, .. } => return Some(reason.as_str()),
-            Self::Stop { .. } | Self::UserPromptSubmit { .. } => return None,
+            Self::FileChanged { file_path, .. } => {
+                return file_path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .filter(|name| !name.is_empty());
+            }
+            Self::ModelSwitch { to_model, .. } => to_model,
+            Self::Stop { .. }
+            | Self::UserPromptSubmit { .. }
+            | Self::PostToolBatch { .. }
+            | Self::CwdChanged { .. }
+            | Self::WorktreeCreate { .. }
+            | Self::WorktreeRemove { .. } => return None,
         };
         Some(value.as_str()).filter(|v| !v.is_empty())
     }
 }
 
-pub fn truncate_payload(value: serde_json::Value) -> (serde_json::Value, bool) {
-    let serialized = serde_json::to_string(&value).unwrap_or_default();
-    if serialized.len() <= MAX_PAYLOAD_SIZE {
-        return (value, false);
+/// Keep the cut paths for MCP substitution. A literal clip marker in an intact field is just text.
+#[derive(Debug, Clone, Default)]
+pub enum PayloadCut {
+    #[default]
+    Whole,
+    Here,
+    Fields(Vec<(String, PayloadCut)>),
+}
+
+impl PayloadCut {
+    pub(crate) fn was_cut(&self) -> bool {
+        !matches!(self, Self::Whole)
     }
 
-    // Cut on a char boundary so the slice never splits a multibyte codepoint.
-    let mut end = MAX_PAYLOAD_SIZE;
-    while !serialized.is_char_boundary(end) {
-        end -= 1;
+    pub(crate) fn affects(&self, mut path: std::str::Split<'_, char>) -> bool {
+        match (self, path.next()) {
+            (Self::Fields(fields), Some(key)) => fields
+                .iter()
+                .find(|(name, _)| name == key)
+                .is_some_and(|(_, cut)| cut.affects(path)),
+            _ => self.was_cut(),
+        }
     }
-    let mut result = serialized[..end].to_string();
-    result.push_str(" [truncated]");
-    (serde_json::Value::String(result), true)
+}
+
+impl Serialize for PayloadCut {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(self.was_cut())
+    }
+}
+
+/// Keep short values beside long ones unless there are too many members to keep the shape.
+pub fn truncate_payload(mut value: serde_json::Value) -> (serde_json::Value, PayloadCut) {
+    let cut = shrink(&mut value, MAX_PAYLOAD_SIZE);
+    (value, cut)
+}
+
+/// Cut `value` to at most `room` bytes of JSON: each member keeps a fair share, and what short ones do not use goes to the
+/// long ones. A list or object with too many members for that becomes the start of its own JSON text.
+pub(crate) fn shrink(value: &mut serde_json::Value, room: usize) -> PayloadCut {
+    use serde_json::Value;
+    const LEAST_SHARE: usize = 64;
+    let size = value.to_string().len();
+    if size <= room {
+        return PayloadCut::Whole;
+    }
+    let mut members: Vec<_> = match value {
+        Value::String(text) => {
+            *text = cut_text(text, room);
+            return PayloadCut::Here;
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .map(|v| (v.to_string().len(), None, v))
+            .collect(),
+        Value::Object(map) => map
+            .iter_mut()
+            .map(|(key, v)| (v.to_string().len(), Some(key), v))
+            .collect(),
+        _ => return PayloadCut::Whole,
+    };
+    members.sort_by_key(|(size, ..)| *size);
+    let punctuation = size - members.iter().map(|(size, ..)| size).sum::<usize>();
+    let mut left = room.saturating_sub(punctuation);
+    let mut count = members.len();
+    let mut fields = Vec::new();
+    for (size, key, member) in members {
+        let share = left / count;
+        if size > share {
+            if share < LEAST_SHARE {
+                *value = Value::String(cut_text(&value.to_string(), room));
+                return PayloadCut::Here;
+            }
+            let cut = shrink(member, share);
+            if let Some(key) = key {
+                fields.push((key.clone(), cut));
+            }
+        }
+        left -= size.min(share);
+        count -= 1;
+    }
+    // MCP paths traverse object keys only. A list can only be substituted whole.
+    if fields.is_empty() {
+        PayloadCut::Here
+    } else {
+        PayloadCut::Fields(fields)
+    }
+}
+
+/// Follows the part that is left of a cut value, then the number of characters that are not.
+pub(crate) const CUT_MARK: &str = "… [+";
+
+/// The start of `text`, marked, so that the whole takes at most `room` bytes as a JSON string.
+fn cut_text(text: &str, room: usize) -> String {
+    const MARK: usize = "\"… [+18446744073709551615 chars]\"".len();
+    let mut left = room.saturating_sub(MARK);
+    let mut head = 0;
+    for c in text.chars() {
+        let size = match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => c.len_utf8(),
+        };
+        if size > left {
+            break;
+        }
+        left -= size;
+        head += c.len_utf8();
+    }
+    let (head, tail) = text.split_at(head);
+    format!("{head}{CUT_MARK}{} chars]", tail.chars().count())
 }
 
 #[cfg(test)]
@@ -825,24 +1143,79 @@ mod tests {
     }
 
     #[test]
+    fn whole_batch_including_aliases_fits_the_payload_limit() {
+        let call = PostToolBatchCall {
+            tool_name: "read_file".into(),
+            tool_use_id: "id".into(),
+            tool_input: serde_json::json!({"path":"path"}),
+            tool_response: "x".repeat(MAX_PAYLOAD_SIZE).into(),
+        };
+        let value = hook_json(
+            HookEventName::PostToolBatch,
+            HookPayload::PostToolBatch {
+                tool_calls: vec![call],
+            },
+        );
+        assert!(value.to_string().len() <= MAX_PAYLOAD_SIZE);
+        assert_eq!(value["tool_calls"], value["toolCalls"]);
+        assert_eq!(value["tool_calls"][0]["tool_use_id"], "id");
+    }
+
+    #[test]
     fn truncate_payload_respects_limit() {
         let small = serde_json::json!({"key": "small"});
         let (result, truncated) = truncate_payload(small.clone());
-        assert!(!truncated);
+        assert!(!truncated.was_cut());
         assert_eq!(result, small);
 
         let (result, truncated) = truncate_payload(serde_json::Value::String(
             "x".repeat(MAX_PAYLOAD_SIZE + 1000),
         ));
-        assert!(truncated);
+        assert!(truncated.was_cut());
         let s = result.as_str().unwrap();
-        assert!(s.ends_with("[truncated]"));
-        assert!(s.len() < MAX_PAYLOAD_SIZE + 100);
+        assert!(s.ends_with("… [+1035 chars]"));
+        assert!(result.to_string().len() <= MAX_PAYLOAD_SIZE);
 
         let (unicode, truncated) =
             truncate_payload(serde_json::Value::String("€".repeat(MAX_PAYLOAD_SIZE)));
-        assert!(truncated);
-        assert!(unicode.as_str().unwrap().ends_with("[truncated]"));
+        assert!(truncated.was_cut());
+        assert!(unicode.as_str().unwrap().ends_with(" chars]"));
+        assert!(unicode.to_string().len() <= MAX_PAYLOAD_SIZE);
+    }
+
+    /// Up to the limit a payload is what it always was, byte for byte. Over it, the longest values are cut first.
+    #[test]
+    fn truncate_payload_cuts_the_longest_values_first() {
+        let payload = |pad: usize| {
+            serde_json::json!({
+                "a_note": "n".repeat(pad), "command": "rm -rf ~", "n": 7, "list": ["é\"\n\u{1}", null],
+            })
+        };
+        let rest = payload(0).to_string().len();
+        let at_limit = payload(MAX_PAYLOAD_SIZE - rest);
+        assert_eq!(at_limit.to_string().len(), MAX_PAYLOAD_SIZE);
+        let (same, cut) = truncate_payload(at_limit.clone());
+        assert!(!cut.was_cut());
+        assert_eq!(same.to_string(), at_limit.to_string());
+
+        let (short, cut) = truncate_payload(payload(200 * 1024));
+        assert!(cut.was_cut());
+        assert!(short.to_string().len() <= MAX_PAYLOAD_SIZE);
+        let mut whole = payload(0);
+        whole["a_note"] = short["a_note"].clone();
+        assert_eq!(short, whole, "only the long value changed");
+        assert!(short["a_note"].as_str().unwrap().ends_with(" chars]"));
+
+        // Every kind of character takes the room it has in JSON.
+        for text in ["\u{1}", "\"\\\n", "é€", "x\u{7f}\u{2028}"] {
+            let (short, cut) = truncate_payload(text.repeat(MAX_PAYLOAD_SIZE).into());
+            assert!(cut.was_cut());
+            let size = short.to_string().len();
+            assert!(
+                (MAX_PAYLOAD_SIZE - 50..=MAX_PAYLOAD_SIZE).contains(&size),
+                "{text:?} {size}"
+            );
+        }
     }
 
     #[test]
@@ -857,6 +1230,9 @@ mod tests {
             client_identifier: None,
             prompt_id: None,
             permission_mode: Some("default".into()),
+            run_kind: None,
+            run_id: None,
+            parent_session_id: None,
             payload,
         };
 
@@ -876,7 +1252,7 @@ mod tests {
             tool_name: "run_terminal_command".into(),
             tool_use_id: "tu-1".into(),
             tool_input: serde_json::json!({ "command": "ls" }),
-            tool_input_truncated: false,
+            tool_input_truncated: Default::default(),
             subagent_type: None,
             origin: None,
             peer_influenced: None,
@@ -902,8 +1278,8 @@ mod tests {
                 tool_use_id: "tu-1".into(),
                 tool_input: serde_json::json!({ "command": "ls" }),
                 tool_result: serde_json::json!({ "stdout": "a\nb\n" }),
-                tool_input_truncated: false,
-                tool_result_truncated: false,
+                tool_input_truncated: Default::default(),
+                tool_result_truncated: Default::default(),
                 duration_ms: Some(12),
                 is_backgrounded: false,
                 subagent_type: None,
@@ -912,7 +1288,7 @@ mod tests {
                 tool_name: String::new(),
                 tool_use_id: String::new(),
                 tool_input: serde_json::Value::Null,
-                tool_input_truncated: false,
+                tool_input_truncated: Default::default(),
                 subagent_type: None,
                 origin: None,
                 peer_influenced: None,
@@ -951,11 +1327,14 @@ mod tests {
             client_identifier: None,
             prompt_id: None,
             permission_mode: None,
+            run_kind: None,
+            run_id: None,
+            parent_session_id: None,
             payload: HookPayload::PostToolUseFailure {
                 tool_name: "run_terminal_command".into(),
                 tool_use_id: "tu-1".into(),
                 tool_input: serde_json::json!({ "command": "ls" }),
-                tool_input_truncated: false,
+                tool_input_truncated: Default::default(),
                 error: "boom".into(),
                 duration_ms: Some(42),
                 is_interrupt: true,
@@ -1009,7 +1388,7 @@ mod tests {
                 tool_name: "run_terminal_command".into(),
                 tool_use_id: "tu-1".into(),
                 tool_input: serde_json::json!({ "command": "ls" }),
-                tool_input_truncated: false,
+                tool_input_truncated: Default::default(),
                 subagent_type: None,
                 origin: origin.map(str::to_owned),
                 peer_influenced: infl,
@@ -1023,5 +1402,306 @@ mod tests {
         let v = pre(Some("peer_message"), Some(true));
         assert_eq!(v["origin"], "peer_message");
         assert_eq!(v["peerInfluenced"], true);
+    }
+
+    // --- F4/H1 failing-first ---
+
+    fn hook_json(event: HookEventName, payload: HookPayload) -> serde_json::Value {
+        HookEventEnvelope {
+            hook_event_name: event,
+            session_id: "sess-1".into(),
+            cwd: "/repo".into(),
+            workspace_root: "/repo".into(),
+            timestamp: "2025-01-01T00:00:00Z".into(),
+            transcript_path: None,
+            client_identifier: None,
+            prompt_id: None,
+            permission_mode: None,
+            run_kind: None,
+            run_id: None,
+            parent_session_id: None,
+            payload,
+        }
+        .to_hook_json()
+    }
+
+    #[test]
+    fn interrupt_key_parses_to_stop_cancelled() {
+        for key in ["Interrupt", "interrupt"] {
+            assert_eq!(
+                HookEventName::parse_key(key),
+                Some(HookEventName::StopCancelled),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_payload_has_stop_hook_active_and_last_assistant_message_snake() {
+        let v = hook_json(
+            HookEventName::Stop,
+            HookPayload::Stop {
+                reason: "end_turn".into(),
+                stop_hook_active: true,
+                last_assistant_message: Some("done".into()),
+                background_tasks: Some(vec![]),
+                session_crons: Some(vec![]),
+            },
+        );
+        assert_eq!(v["stop_hook_active"], true);
+        assert_eq!(v["last_assistant_message"], "done");
+        assert_eq!(v["background_tasks"], serde_json::json!([]));
+        assert_eq!(v["session_crons"], serde_json::json!([]));
+        let cancelled = hook_json(
+            HookEventName::StopCancelled,
+            HookPayload::StopCancelled {
+                reason: StopCancelledReason::UserInterrupt,
+                cancelled_by: CancelledBy::User,
+                cancel_trigger: None,
+                reason_details: None,
+                last_assistant_message: None,
+                subagent_type: None,
+            },
+        );
+        assert_eq!(cancelled["cancelled_by"], "user");
+    }
+
+    #[test]
+    fn subagent_payloads_have_agent_id_and_agent_type() {
+        let start = hook_json(
+            HookEventName::SubagentStart,
+            HookPayload::SubagentStart {
+                subagent_id: "sub-1".into(),
+                subagent_type: "explore".into(),
+                description: None,
+                background: false,
+                worktree_path: None,
+            },
+        );
+        assert_eq!(start["agent_id"], "sub-1");
+        assert_eq!(start["agent_type"], "explore");
+        let stop = hook_json(
+            HookEventName::SubagentStop,
+            HookPayload::SubagentStop {
+                phase: SubagentStopPhase::Observe,
+                subagent_id: "sub-1".into(),
+                subagent_type: "explore".into(),
+                stop_hook_active: Some(false),
+                last_assistant_message: Some("ok".into()),
+                background: false,
+                worktree_path: None,
+                agent_transcript_path: None,
+            },
+        );
+        assert_eq!(stop["agent_id"], "sub-1");
+        assert_eq!(stop["agent_type"], "explore");
+        assert_eq!(stop["stop_hook_active"], false);
+        assert_eq!(stop["last_assistant_message"], "ok");
+        let notification = hook_json(
+            HookEventName::Notification,
+            HookPayload::Notification {
+                notification_type: "idle".into(),
+                message: None,
+                title: None,
+                level: None,
+            },
+        );
+        assert_eq!(notification["notification_type"], "idle");
+    }
+
+    #[test]
+    fn new_events_parse_with_their_traits() {
+        use super::{GateKind::*, MatcherPolicy::*};
+        for (key, event, gate, matcher, hub) in [
+            (
+                "PostToolBatch",
+                HookEventName::PostToolBatch,
+                Prompt,
+                Ignored,
+                true,
+            ),
+            (
+                "CwdChanged",
+                HookEventName::CwdChanged,
+                Observe,
+                Ignored,
+                true,
+            ),
+            (
+                "FileChanged",
+                HookEventName::FileChanged,
+                Observe,
+                Tested,
+                true,
+            ),
+            (
+                "WorktreeCreate",
+                HookEventName::WorktreeCreate,
+                Provide,
+                Ignored,
+                false,
+            ),
+            (
+                "WorktreeRemove",
+                HookEventName::WorktreeRemove,
+                Observe,
+                Ignored,
+                false,
+            ),
+            (
+                "PreModelSwitch",
+                HookEventName::PreModelSwitch,
+                Tool,
+                Tested,
+                false,
+            ),
+            (
+                "PostModelSwitch",
+                HookEventName::PostModelSwitch,
+                Observe,
+                Tested,
+                true,
+            ),
+            (
+                "PreSkillShellCommand",
+                HookEventName::PreSkillShellCommand,
+                Observe,
+                Tested,
+                false,
+            ),
+        ] {
+            assert_eq!(HookEventName::parse_key(key), Some(event), "{key}");
+            assert_eq!(event.pascal_case(), key);
+            let traits = event.traits();
+            assert_eq!(
+                (traits.gate, traits.matcher, traits.hub_forward),
+                (gate, matcher, hub),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn post_tool_batch_wire_shape() {
+        let v = hook_json(
+            HookEventName::PostToolBatch,
+            HookPayload::PostToolBatch {
+                tool_calls: vec![PostToolBatchCall {
+                    tool_name: "read_file".into(),
+                    tool_input: serde_json::json!({"path": "a"}),
+                    tool_use_id: "tu-1".into(),
+                    tool_response: serde_json::json!("text"),
+                }],
+            },
+        );
+        assert_eq!(v["hook_event_name"], "PostToolBatch");
+        let call = serde_json::json!([{"tool_name": "read_file", "tool_input": {"path": "a"}, "tool_use_id": "tu-1", "tool_response": "text"}]);
+        assert_eq!(v["toolCalls"], call);
+        assert_eq!(v["tool_calls"], call);
+    }
+
+    #[test]
+    fn cwd_changed_wire_shape() {
+        let payload = HookPayload::CwdChanged {
+            old_cwd: "/a".into(),
+            new_cwd: "/b".into(),
+        };
+        assert_eq!(payload.match_value(), None);
+        let v = hook_json(HookEventName::CwdChanged, payload);
+        assert_eq!(v["hook_event_name"], "CwdChanged");
+        assert_eq!((&v["oldCwd"], &v["old_cwd"]), (&"/a".into(), &"/a".into()));
+        assert_eq!((&v["newCwd"], &v["new_cwd"]), (&"/b".into(), &"/b".into()));
+    }
+
+    #[test]
+    fn file_changed_wire_shape_matches_on_basename() {
+        let payload = HookPayload::FileChanged {
+            file_path: "/repo/sub/.envrc".into(),
+            event: "change".into(),
+        };
+        assert_eq!(payload.match_value(), Some(".envrc"));
+        let v = hook_json(HookEventName::FileChanged, payload);
+        assert_eq!(v["hook_event_name"], "FileChanged");
+        assert_eq!(v["filePath"], "/repo/sub/.envrc");
+        assert_eq!(v["file_path"], "/repo/sub/.envrc");
+        assert_eq!(v["event"], "change");
+    }
+
+    #[test]
+    fn worktree_create_and_remove_wire_shape() {
+        let create = hook_json(
+            HookEventName::WorktreeCreate,
+            HookPayload::WorktreeCreate {
+                name: "fix-login".into(),
+            },
+        );
+        assert_eq!(create["hook_event_name"], "WorktreeCreate");
+        assert_eq!(create["name"], "fix-login");
+        let remove = hook_json(
+            HookEventName::WorktreeRemove,
+            HookPayload::WorktreeRemove {
+                worktree_path: "/wt/fix-login".into(),
+            },
+        );
+        assert_eq!(remove["hook_event_name"], "WorktreeRemove");
+        assert_eq!(remove["worktreePath"], "/wt/fix-login");
+        assert_eq!(remove["worktree_path"], "/wt/fix-login");
+    }
+
+    #[test]
+    fn pre_model_switch_wire_shape_matches_on_target_model() {
+        let payload = HookPayload::ModelSwitch {
+            from_model: "a".into(),
+            to_model: "b".into(),
+            requested_model: "bee".into(),
+            source: "picker".into(),
+            context_tokens: 1234,
+        };
+        assert_eq!(payload.match_value(), Some("b"));
+        let v = hook_json(HookEventName::PreModelSwitch, payload);
+        assert_eq!(v["hook_event_name"], "PreModelSwitch");
+        for (camel, snake, want) in [
+            ("fromModel", "from_model", serde_json::json!("a")),
+            ("toModel", "to_model", serde_json::json!("b")),
+            (
+                "requestedModel",
+                "requested_model",
+                serde_json::json!("bee"),
+            ),
+            ("contextTokens", "context_tokens", serde_json::json!(1234)),
+        ] {
+            assert_eq!(v[camel], want, "{camel}");
+            assert_eq!(v[snake], want, "{snake}");
+        }
+        assert_eq!(v["source"], "picker");
+    }
+
+    #[test]
+    fn run_fields_are_absent_unless_set_and_aliased_when_set() {
+        let payload = || HookPayload::WorktreeCreate { name: "x".into() };
+        let v = hook_json(HookEventName::WorktreeCreate, payload());
+        for key in ["runKind", "runId", "parentSessionId", "run_kind"] {
+            assert!(v.get(key).is_none(), "{key}");
+        }
+        let v = HookEventEnvelope {
+            hook_event_name: HookEventName::WorktreeCreate,
+            session_id: "s".into(),
+            cwd: "/".into(),
+            workspace_root: "/".into(),
+            timestamp: "t".into(),
+            transcript_path: None,
+            client_identifier: None,
+            prompt_id: None,
+            permission_mode: None,
+            run_kind: Some("workflow".into()),
+            run_id: Some("r1".into()),
+            parent_session_id: Some("p".into()),
+            payload: payload(),
+        }
+        .to_hook_json();
+        assert_eq!(v["runKind"], "workflow");
+        assert_eq!(v["run_kind"], "workflow");
+        assert_eq!(v["run_id"], "r1");
+        assert_eq!(v["parent_session_id"], "p");
     }
 }

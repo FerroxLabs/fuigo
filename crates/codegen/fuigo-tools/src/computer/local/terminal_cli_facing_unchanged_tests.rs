@@ -17,10 +17,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    ActorSettings, LocalTerminalActor, SpawnSandbox, apply_child_env, capture_login_env,
-    shell_state, spawn_shell_command,
-};
+use super::{ActorSettings, LocalTerminalActor, apply_child_env, capture_login_env, shell_state};
 use crate::computer::local::SearchShadowConfig;
 use crate::computer::local::static_shell::StaticShellSnapshot;
 use crate::util::{EnvironmentVariablePattern, ShellEnvironmentPolicy};
@@ -159,22 +156,13 @@ async fn cli_facing_spawn_shell_command_unchanged_without_hook() {
         (HashMap::new(), None, None),
         (request_env(), Some(login_env()), Some(filtering_policy())),
     ] {
-        let (mut live, _group) = spawn_shell_command(
-            PROBE,
-            &cwd,
-            &env,
-            login.as_ref(),
-            SearchShadowConfig::default(),
-            policy.as_ref(),
-            None,
-            SpawnSandbox {
-                hook: None,
-                tool_call_id: "pin-call",
-                env_check: None,
-            },
-        )
-        .unwrap();
-        let live = read_to_end(&mut live).await;
+        let mut actor = actor(false, false, policy.clone());
+        actor.login_env = Some(login.clone().unwrap_or_default());
+        let mut live = actor
+            .spawn_command(PROBE, &cwd, &env, "pin-call", None)
+            .await
+            .unwrap();
+        let live = read_to_end(&mut live.child).await;
         let mut golden = main_spawn_shell_command(
             PROBE,
             &cwd,
@@ -335,10 +323,16 @@ async fn cli_facing_static_shell_sites_unchanged_without_hook() {
         "the actor's own login-env capture"
     );
     let env = request_env();
-    let mut live = actor
-        .spawn_static_command(PROBE, &cwd, &env, "pin-call", None)
-        .await
-        .unwrap();
+    let mut live = if super::login_env_capture_enabled() {
+        actor
+            .spawn_command(PROBE, &cwd, &env, "pin-call", None)
+            .await
+    } else {
+        actor
+            .spawn_static_command(PROBE, &cwd, &env, "pin-call", None)
+            .await
+    }
+    .unwrap();
     let live = read_to_end(&mut live.child).await;
     let golden = main_spawn_static_command(
         &golden_snapshot,

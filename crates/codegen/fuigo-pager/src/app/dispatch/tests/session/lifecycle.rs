@@ -37,6 +37,7 @@ fn voice_final_routes_to_recording_session_not_active_view() {
         .insert(other, AgentView::new(session, ScrollbackState::new()));
     app.active_view = ActiveView::Agent(other);
     app.voice_state = VoiceState::Stopping {
+        submit_snapshot: None,
         session: 1,
         target: VoiceTarget::Agent(rec),
         interim: None,
@@ -72,6 +73,7 @@ fn voice_auto_stops_when_leaving_recording_session() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     app.voice_cmd_tx = Some(tx);
     app.voice_state = VoiceState::Recording {
+        submit_snapshot: None,
         session: 1,
         hold: false,
         target: VoiceTarget::Agent(id),
@@ -124,7 +126,10 @@ fn send_prompt_without_session_queues_but_no_effect() {
     let effects = dispatch(Action::SendPrompt("hello".into()), &mut app);
     assert!(effects.is_empty());
     assert_eq!(app.agents[&id].session.queue_len(), 1);
-    assert_eq!(app.agents[&id].session.pending_prompts[0].text, "hello");
+    assert_eq!(
+        app.agents[&id].session.pending_prompts[0].text.text,
+        "hello"
+    );
 }
 #[test]
 fn session_created_sets_session_id() {
@@ -575,7 +580,7 @@ fn worktree_session_created_drains_queued_prompts() {
     assert!(
         effects
             .iter()
-            .any(|e| matches!(e, Effect::SendPrompt { text, .. } if text == "hello"))
+            .any(|e| matches!(e, Effect::SendPrompt { text, .. } if text.text == "hello"))
     );
     assert!(
         effects
@@ -609,7 +614,7 @@ fn session_created_drains_queued_prompts() {
     assert!(
         effects
             .iter()
-            .any(|e| matches!(e, Effect::SendPrompt { text, .. } if text == "queued msg"))
+            .any(|e| matches!(e, Effect::SendPrompt { text, .. } if text.text == "queued msg"))
     );
     assert!(
         effects
@@ -1023,6 +1028,7 @@ fn switch_model_deferred_when_no_session_id() {
             model_id,
             effort: None,
             prev_model_id: None,
+            source: "command",
         })
     );
     assert!(!app.agents[&id].session.model_switch_pending);
@@ -1070,6 +1076,7 @@ fn deferred_switch_prefers_authoritative_current_as_prev() {
         model_id: model_b.clone(),
         effort: None,
         prev_model_id: None,
+        source: "picker",
     });
     agent.session.models.current = Some(server_model.clone());
     let effects = dispatch(
@@ -1102,6 +1109,7 @@ fn deferred_model_switch_applied_on_session_created() {
         model_id: model_id.clone(),
         effort: None,
         prev_model_id: None,
+        source: "picker",
     });
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionCreated {
@@ -1144,6 +1152,7 @@ fn deferred_model_switch_applied_on_worktree_session_created() {
         model_id: model_id.clone(),
         effort: None,
         prev_model_id: None,
+        source: "picker",
     });
     let session_id: acp::SessionId = "wt-session".into();
     let effects = dispatch(
@@ -2009,7 +2018,7 @@ fn auth_complete_retries_stashed_prompt_after_mid_session_login() {
     assert!(
         effects.iter().any(|e| matches!(
             e,
-            Effect::SendPrompt { text, .. } if text == "retry me"
+            Effect::SendPrompt { text, .. } if text.text == "retry me"
         )),
         "the stashed prompt must be auto-resubmitted, got: {effects:?}"
     );
@@ -2834,7 +2843,7 @@ fn bg_task_killed_no_op_for_unknown_session() {
 fn set_yolo_on_clears_session_auto_mode() {
     use crate::app::actions::PermissionModeKind;
     let mut app = test_app_with_agent();
-    dispatch(
+    dispatch_confirmed(
         Action::SetPermissionMode(PermissionModeKind::Auto),
         &mut app,
     );
@@ -2842,7 +2851,7 @@ fn set_yolo_on_clears_session_auto_mode() {
         app.agents[&AgentId(0)].session.is_auto(),
         "precondition: active agent is in auto"
     );
-    dispatch(Action::SetYoloMode(true), &mut app);
+    dispatch_confirmed(Action::SetYoloMode(true), &mut app);
     assert!(app.agents[&AgentId(0)].session.is_yolo());
     assert!(
         !app.agents[&AgentId(0)].session.is_auto(),

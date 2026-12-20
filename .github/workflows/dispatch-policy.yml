@@ -62,6 +62,12 @@ jobs:
           python3 scripts/ci/at-rest-roots.py 2>&1 | tee dispatch-receipts/at-rest-roots.log
           # The generated schema-word list (value floor, Astra r2 A#10) matches the tree.
           python3 scripts/ci/at-rest-schema-words.py --check 2>&1 | tee dispatch-receipts/at-rest-schema-words.log
+      - name: Check the opt-in proxy gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Every production reqwest builder calls proxy_gate!, and the OS proxy feature stays off in the shipped graph.
+          python3 scripts/ci/proxy-gate.py --graph 2>&1 | tee dispatch-receipts/proxy-gate.log
       - name: Check shipping libraries and binaries
         shell: bash
         run: |

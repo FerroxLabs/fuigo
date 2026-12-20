@@ -6,8 +6,8 @@ use agent_client_protocol as acp;
 use serde_json::{Value, json};
 
 use super::{
-    Lifecycle, Reducer, SessionContext, StreamEvent, ToolCallEvent, ToolCallUpdateEvent, TurnEnd,
-    to_line,
+    IDLE_SUBAGENTS_KEPT, Lifecycle, Reducer, SessionContext, StreamEvent, ToolCallEvent,
+    ToolCallUpdateEvent, TurnEnd, to_line, tool_name_from,
 };
 use crate::headless::HeadlessDenial;
 
@@ -78,7 +78,26 @@ pub(crate) struct MessagesReducer {
     tool_uses: std::collections::HashMap<String, (String, Value)>,
     /// The `result.permission_denials` entries; `None` until a denial is reported.
     permission_denials: Option<Vec<PermissionDenial>>,
+    /// The tool call that started this subagent, on every frame it prints; `None` for the main agent, and for a
+    /// subagent the shell named no call for (its frames are not printed).
+    parent_tool_use_id: Option<String>,
+    /// `<session>_<n>`, with an `n` no other reducer of this run has; `None` for the main agent.
+    subagent_id: Option<String>,
+    /// Whether this subagent's spawn notice came. Frames complete before it wait in `held` for their label.
+    spawned: bool,
+    held: Vec<Value>,
+    /// Whether stderr already says that some of this subagent's messages are left out.
+    loss_reported: bool,
+    /// How many subagent reducers this one made.
+    subagents_made: u64,
+    /// One reducer per subagent session, so parallel subagents never share a frame. Ordered by id, which is by start time.
+    subagents: std::collections::BTreeMap<String, MessagesReducer>,
+    /// The sessions in `subagents` that finished, or whose spawn notice has not come, oldest first.
+    idle_subagents: std::collections::VecDeque<String>,
 }
+
+/// The most frames a subagent's `held` takes.
+const HELD_FRAMES_MAX: usize = 64;
 
 impl MessagesReducer {
     pub(crate) fn new() -> Self {
@@ -108,7 +127,110 @@ impl MessagesReducer {
             tool_uses: std::collections::HashMap::new(),
             permission_denials: None,
             discarded_tool_ids: std::collections::HashSet::new(),
+            parent_tool_use_id: None,
+            subagent_id: None,
+            spawned: false,
+            held: Vec::new(),
+            loss_reported: false,
+            subagents_made: 0,
+            subagents: std::collections::BTreeMap::new(),
+            idle_subagents: std::collections::VecDeque::new(),
         }
+    }
+
+    /// The reducer of subagent session `child`: the run's session facts, no `init` line and no partial events.
+    fn subagent(&mut self, child: &str) -> &mut MessagesReducer {
+        let session = &self.session;
+        let made = &mut self.subagents_made;
+        self.subagents.entry(child.to_owned()).or_insert_with(|| {
+            *made += 1;
+            let mut r = MessagesReducer::new();
+            r.session = session.clone();
+            if let Some(session) = r.session.as_mut() {
+                session.include_partials = false;
+            }
+            r.init_emitted = true;
+            r.subagent_id = Some(format!("{child}_{made}"));
+            r
+        })
+    }
+
+    /// Keep `child` for a late event, and forget the oldest idle subagents over the limit.
+    fn keep_idle(&mut self, child: &str) -> Vec<Value> {
+        let mut out = Vec::new();
+        if !self.idle_subagents.iter().any(|c| c == child) {
+            self.idle_subagents.push_back(child.to_owned());
+        }
+        while self.idle_subagents.len() > IDLE_SUBAGENTS_KEPT {
+            if let Some(mut oldest) = self
+                .idle_subagents
+                .pop_front()
+                .and_then(|c| self.subagents.remove(&c))
+            {
+                out.extend(oldest.close_subagent(None));
+                oldest.report_held_loss();
+                self.web_search_requests += oldest.web_search_requests;
+            }
+        }
+        out
+    }
+
+    /// The frames still held are never printed: say so on stderr, once per subagent.
+    fn report_held_loss(&mut self) {
+        if !self.held.is_empty() && !std::mem::replace(&mut self.loss_reported, true) {
+            crate::best_effort_stderr::eprint_line(&format!(
+                "fuigo: some messages of subagent {} are left out of the output: its start notice came too late or not at all",
+                self.subagent_id.as_deref().unwrap_or_default()
+            ));
+        }
+    }
+
+    /// Whether `call` was made by a subagent that is not printed; then what it started is not printed either.
+    /// shortcut: a call the stream has not seen yet counts as printed; use the spawn event's spawner once it names one.
+    fn made_by_hidden_subagent(&self, call: &str) -> bool {
+        !self.tool_uses.contains_key(call)
+            && self.subagents.values().any(|s| {
+                s.spawned && s.parent_tool_use_id.is_none() && s.tool_uses.contains_key(call)
+            })
+    }
+
+    /// `lines`, after the run's `init` line when that is still due.
+    fn after_init(&mut self, mut lines: Vec<Value>) -> Vec<Value> {
+        if !lines.is_empty()
+            && let Some(init) = self.ensure_init()
+        {
+            lines.insert(0, init);
+        }
+        lines
+    }
+
+    /// Whether the open frame holds the `tool_use` block `id`.
+    fn holds_tool_use(&self, id: &str) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolUse { id: held, .. } if held == id))
+    }
+
+    /// Print what a subagent still holds; a call or message cut short says so (`stop_reason` null, an error result).
+    fn close_subagent(&mut self, default_stop_reason: Option<&str>) -> Vec<Value> {
+        let mut out = Vec::new();
+        self.flush_terminal_preamble(&mut out, default_stop_reason);
+        self.labelled(out)
+    }
+
+    /// A subagent's lines, or none when they cannot name the call that started it (yet).
+    fn labelled(&mut self, lines: Vec<Value>) -> Vec<Value> {
+        if self.parent_tool_use_id.is_some() {
+            return lines;
+        }
+        if !self.spawned {
+            self.held.extend(lines);
+            if self.held.len() > HELD_FRAMES_MAX {
+                self.held.truncate(HELD_FRAMES_MAX);
+                self.report_held_loss();
+            }
+        }
+        Vec::new()
     }
 
     /// The session id, or `""` before `begin` (the last resort for errors during startup).
@@ -306,7 +428,11 @@ impl MessagesReducer {
             .clone()
             .or_else(|| identity.message_id.clone())
             .unwrap_or_else(|| {
-                let id = format!("msg_{}", self.msg_seq);
+                // A subagent's stand-in id never equals the main agent's
+                let id = match &self.subagent_id {
+                    Some(subagent) => format!("msg_{subagent}_{}", self.msg_seq),
+                    None => format!("msg_{}", self.msg_seq),
+                };
                 self.msg_seq += 1;
                 id
             });
@@ -321,7 +447,7 @@ impl MessagesReducer {
                 stop_sequence,
                 usage,
             },
-            parent_tool_use_id: None,
+            parent_tool_use_id: self.parent_tool_use_id.clone(),
             session_id: self.session_id().to_string(),
             uuid: new_uuid(),
         };
@@ -386,6 +512,10 @@ impl MessagesReducer {
     fn flush_terminal_preamble(&mut self, out: &mut Vec<Value>, default_stop_reason: Option<&str>) {
         if let Some(init) = self.ensure_init() {
             out.push(init);
+        }
+        for subagent in self.subagents.values_mut() {
+            out.extend(subagent.close_subagent(None));
+            subagent.report_held_loss();
         }
         self.flush_unresolved_web_searches(out);
         self.close_and_flush(out, default_stop_reason);
@@ -456,6 +586,15 @@ impl MessagesReducer {
 
     /// Buffer one terminal tool result for the next grouped `user` message, tagged with its `tool_use`'s emission order.
     fn buffer_tool_result(&mut self, u: ToolCallUpdateEvent) {
+        // A subagent's finished call needs no input any more; the id of a hidden one's still tells what it started
+        if self.subagent_id.is_some()
+            && let Some((name, _)) = self.tool_uses.remove(&u.tool_call_id)
+            && self.spawned
+            && self.parent_tool_use_id.is_none()
+        {
+            self.tool_uses
+                .insert(u.tool_call_id.clone(), (name, Value::Null));
+        }
         let is_error = u.status == Some(acp::ToolCallStatus::Failed);
         let order = self
             .pending_client_tool_uses
@@ -504,7 +643,7 @@ impl MessagesReducer {
                 role: "user",
                 content,
             },
-            parent_tool_use_id: None,
+            parent_tool_use_id: self.parent_tool_use_id.clone(),
             session_id: self.session_id().to_string(),
             uuid: new_uuid(),
         })));
@@ -635,6 +774,11 @@ impl Reducer for MessagesReducer {
             }
             StreamEvent::ToolCallUpdate(u) if self.discarded_tool_ids.contains(&u.tool_call_id) => {
             }
+            // A subagent's call that is not open was discarded, or answered when the subagent was closed
+            StreamEvent::ToolCallUpdate(u)
+                if self.subagent_id.is_some()
+                    && !self.pending_client_tool_uses.contains_key(&u.tool_call_id)
+                    && !self.backend_web_search_calls.contains_key(&u.tool_call_id) => {}
             StreamEvent::ToolCallUpdate(u) => {
                 let terminal = matches!(
                     u.status,
@@ -764,6 +908,97 @@ impl Reducer for MessagesReducer {
             StreamEvent::Lifecycle(_) | StreamEvent::Plan(_) => {}
         }
         out
+    }
+
+    fn subagent_spawned(
+        &mut self,
+        child: &str,
+        call: Option<&str>,
+        model: Option<&str>,
+    ) -> Vec<Value> {
+        let mut out = Vec::new();
+        // The frame with the call that started the subagent goes out before any frame that names that call
+        if let Some(call) = call {
+            if self.holds_tool_use(call) {
+                self.close_and_flush(&mut out, Some("tool_use"));
+            } else if let Some(spawner) =
+                self.subagents.values_mut().find(|s| s.holds_tool_use(call))
+            {
+                spawner.close_and_flush(&mut out, Some("tool_use"));
+                out = spawner.labelled(out);
+            }
+        }
+        let call = call.filter(|c| !self.made_by_hidden_subagent(c));
+        self.idle_subagents.retain(|c| c != child);
+        let subagent = self.subagent(child);
+        subagent.spawned = true;
+        subagent.parent_tool_use_id = call.map(str::to_owned);
+        if let (Some(model), Some(session)) = (model, subagent.session.as_mut()) {
+            session.model = Some(model.to_owned());
+        }
+        let held = std::mem::take(&mut subagent.held);
+        if let Some(call) = call {
+            out.extend(held.into_iter().map(|mut line| {
+                line["parent_tool_use_id"] = call.into();
+                line
+            }));
+        }
+        self.after_init(out)
+    }
+
+    fn subagent_event(&mut self, child: &str, event: StreamEvent) -> Vec<Value> {
+        // A subagent's compaction is not the main conversation's, and the line has no field that names the subagent
+        if matches!(event, StreamEvent::Lifecycle(_)) {
+            return Vec::new();
+        }
+        let mut out = if self.subagents.contains_key(child) {
+            Vec::new()
+        } else {
+            self.keep_idle(child)
+        };
+        let subagent = self.subagent(child);
+        let lines = subagent.reduce(event);
+        out.extend(subagent.labelled(lines));
+        self.after_init(out)
+    }
+
+    /// The subagent's state goes; an empty reducer with its label stays for a late event.
+    fn subagent_finished(&mut self, child: &str, completed: bool) -> Vec<Value> {
+        let Some(mut done) = self.subagents.remove(child) else {
+            return Vec::new();
+        };
+        let mut out = done.close_subagent(completed.then_some("end_turn"));
+        self.web_search_requests += done.web_search_requests;
+        let kept = self.subagent(child);
+        kept.parent_tool_use_id = done.parent_tool_use_id;
+        kept.spawned = done.spawned;
+        kept.held = done.held;
+        kept.loss_reported = done.loss_reported;
+        kept.session = done.session;
+        out.extend(self.keep_idle(child));
+        self.after_init(out)
+    }
+
+    /// The call is copied here, so it outlives the subagent; one whose input is gone takes it from the request.
+    fn denied_call(&mut self, call: &acp::ToolCallUpdate) {
+        let id = call.tool_call_id.0.as_ref();
+        if self.tool_uses.contains_key(id) {
+            return;
+        }
+        let streamed = self
+            .subagents
+            .values()
+            .find_map(|s| s.tool_uses.get(id).filter(|(_, input)| !input.is_null()))
+            .cloned();
+        let tool_use = streamed.or_else(|| {
+            let input = call.fields.raw_input.clone()?;
+            let title = call.fields.title.as_deref().unwrap_or("");
+            let name = tool_name_from(call.meta.as_ref(), title, None);
+            Some((name, normalized_tool_input(input)))
+        });
+        if let Some(tool_use) = tool_use {
+            self.tool_uses.insert(id.to_owned(), tool_use);
+        }
     }
 
     fn max_turns(&mut self) -> Vec<Value> {
@@ -939,7 +1174,18 @@ fn normalized_tool_input(raw: Value) -> Value {
 }
 
 /// Reduce a tool result to a `tool_result.content` string (verbatim, else compact JSON).
+/// When the result carries images (an MCP tool's), it becomes a block list: the text, then each image.
 fn tool_result_content(output: Value, content: Value) -> Value {
+    let images = image_blocks(&content);
+    if !images.is_empty() {
+        let text = match output {
+            Value::String(s) => s,
+            Value::Null => String::new(),
+            other => other.to_string(),
+        };
+        let text_block = (!text.is_empty()).then(|| json!({"type": "text", "text": text}));
+        return Value::Array(text_block.into_iter().chain(images).collect());
+    }
     match output {
         Value::String(s) => Value::String(s),
         Value::Null => match &content {
@@ -948,4 +1194,27 @@ fn tool_result_content(output: Value, content: Value) -> Value {
         },
         other => Value::String(other.to_string()),
     }
+}
+
+/// ACP image content items (`{"type":"content","content":{"type":"image",..}}`) as Messages API image blocks.
+fn image_blocks(content: &Value) -> Vec<Value> {
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let block = item.get("content")?;
+            if block.get("type")? != "image" {
+                return None;
+            }
+            Some(json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": block.get("mimeType")?,
+                    "data": block.get("data")?,
+                },
+            }))
+        })
+        .collect()
 }

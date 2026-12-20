@@ -83,6 +83,9 @@ pub struct StartedChild<C> {
     pub child_cwd: String,
     pub worktree_path: Option<String>,
     pub effective_model_id: String,
+    pub child_guard: Option<super::types::ChildGuard>,
+    /// The limit the child runs under, which a resume keeps.
+    pub capability_mode: Option<fuigo_tool_types::SubagentCapabilityMode>,
     /// The resolved agent definition declares `background: true`. Folded into
     /// `Outstanding` accounting (background, never turn-blocking) while the
     /// foreground await budget stays gated on the tool's own
@@ -390,6 +393,7 @@ pub(super) struct ActiveChild<C> {
     pub(super) child_cwd: String,
     pub(super) worktree_path: Option<String>,
     pub(super) effective_model_id: String,
+    pub(super) capability_mode: Option<fuigo_tool_types::SubagentCapabilityMode>,
     pub(super) generation: ActiveChildGeneration,
     pub(super) active_messages: ActiveMessageLifecycle,
     pub(super) control: C,
@@ -406,6 +410,7 @@ pub(super) struct CompletedChild {
     pub(super) snapshot_ref: Option<String>,
     pub(super) persisted_output_ref: Option<String>,
     pub(super) effective_model_id: String,
+    pub(super) capability_mode: Option<fuigo_tool_types::SubagentCapabilityMode>,
     pub(super) result: SubagentResult,
 }
 

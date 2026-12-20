@@ -26,13 +26,25 @@ pub(crate) const SUPPRESS_UNTIL_SUCCESS: u8 = 3;
 /// Auth-expired auto-compact: suppress until login/token refresh, not until 200.
 /// Waiting for a sample deadlocks when context is already over the window.
 pub(crate) const SUPPRESS_AUTH: u8 = 4;
-/// Wait for one provider usage observation before automatic rearming.
-pub(crate) const SUPPRESS_VALIDATING: u8 = 5;
+/// An `agent` hook's child never compacts (R-232): each compaction is a model call the hook's owner did not ask for.
+/// Nothing clears it: the child has one turn on one model.
+pub(crate) const SUPPRESS_ALWAYS: u8 = 6;
 
 #[derive(Clone, Debug)]
 pub(crate) struct PreviousModelInfo {
     pub model_slug: String,
     pub context_window: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CompactionKey {
+    pub(super) catalog_key: agent_client_protocol::ModelId,
+    pub(super) model: String,
+    pub(super) base_url: String,
+    pub(super) effort: Option<fuigo_sampling_types::ReasoningEffort>,
+    pub(super) window: u64,
+    pub(super) threshold: u8,
+    pub(super) source: crate::session::AutoCompactThreshold,
 }
 
 /// Cached result of an **async** (background / prefire) pass-1 sample for two-pass compaction.
@@ -47,8 +59,8 @@ pub(crate) struct AsyncCompactionCache {
     /// Fingerprint of `conversation[..prefix_len]` at pass-1 time.
     /// Pass-2 only applies NOTE₁ when the current conversation still has this exact prefix.
     pub fingerprint: u64,
-    /// Model slug pass-1 ran under; invalidated on model switch.
-    pub model_slug: String,
+    /// Use NOTE₁ only under the settings that produced it.
+    pub(super) settings: CompactionKey,
     /// Wall time pass-1 took (ms): latency that ran off the critical path when prefire finished before compact.
     /// Not counted in telemetry TTFT unless the user waited on an in-flight pass-1.
     pub pass1_latency_ms: u64,
@@ -61,14 +73,21 @@ pub(crate) struct AsyncCompactionCache {
 pub(crate) struct CompactCancelGate {
     token: RefCell<tokio_util::sync::CancellationToken>,
     holders: AtomicUsize,
+    /// Bumped by [`Self::abandon`]: scopes of an older generation no longer count as holders.
+    generation: Cell<u64>,
 }
 
 /// Decrements the holder count when a compact/prefire scope ends.
-pub(crate) struct CompactCancelScope<'a>(&'a CompactCancelGate);
+pub(crate) struct CompactCancelScope<'a> {
+    gate: &'a CompactCancelGate,
+    generation: u64,
+}
 
 impl Drop for CompactCancelScope<'_> {
     fn drop(&mut self) {
-        self.0.end();
+        if self.generation == self.gate.generation.get() {
+            self.gate.end();
+        }
     }
 }
 
@@ -85,7 +104,11 @@ impl CompactCancelGate {
         } else {
             self.token.borrow().clone()
         };
-        (token, CompactCancelScope(self))
+        let scope = CompactCancelScope {
+            gate: self,
+            generation: self.generation.get(),
+        };
+        (token, scope)
     }
 
     fn end(&self) {
@@ -100,6 +123,19 @@ impl CompactCancelGate {
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.holders.load(Ordering::Acquire) > 0 && self.token.borrow().is_cancelled()
+    }
+
+    /// A compaction or a pass-1 holds a scope.
+    pub(crate) fn is_held(&self) -> bool {
+        self.holders.load(Ordering::Acquire) > 0
+    }
+
+    /// Leaves the current scopes behind, cancelled, when their holder does not unwind in time: the next `enter` starts
+    /// a fresh scope with a fresh token, and the old scopes no longer count when they drop.
+    pub(crate) fn abandon(&self) {
+        self.token.borrow().cancel();
+        self.generation.set(self.generation.get().wrapping_add(1));
+        self.holders.store(0, Ordering::Release);
     }
 }
 
@@ -164,6 +200,8 @@ pub(crate) struct CompactionConfig {
     /// Context window usage percentage (0-100) at which auto-compact triggers.
     /// `Cell` so the value can be re-resolved at model-switch time without holding `&mut self` on the actor.
     pub threshold_percent: Cell<u8>,
+    /// Resolve the effective threshold again when the sampling window changes.
+    pub threshold_source: RefCell<crate::session::AutoCompactThreshold>,
     /// Debug: when set, next auto-compact check triggers unconditionally.
     pub force_compact: Arc<AtomicBool>,
     /// Auto-compaction suppression state (`SUPPRESS_*`) after a deterministic failure; the gates early-return unless `SUPPRESS_NONE`.
@@ -172,6 +210,10 @@ pub(crate) struct CompactionConfig {
     /// Compact-and-resubmit recoveries run for context-overflow errors since the last response that succeeded (or the turn start).
     /// Bounded by [`MAX_CONSECUTIVE_OVERFLOW_COMPACTIONS`] so a request that still overflows after compaction cannot refill forever.
     pub overflow_compactions_since_response: Cell<u32>,
+    /// An ineffective result suppresses retries at this size and under these settings.
+    pub(super) ineffective: RefCell<Option<(CompactionKey, u64)>>,
+    /// The size refusal's settings and the unread message text it could not fit: it holds until either changes.
+    pub(super) size_refused: RefCell<Option<(CompactionKey, u64)>>,
     /// Locks the context window when `FUIGO_DEBUG_CONTEXT_WINDOW` is set.
     pub context_window_override: Option<std::num::NonZeroU64>,
     /// Shared with `SessionHandle::context_window_selection`.
@@ -188,12 +230,82 @@ pub(crate) struct CompactionConfig {
     pub prefire: PrefireState,
     /// Sticky once a forked session releases its inherited prefix under compaction pressure (see `run_compact_inner`), so it stops re-pinning it.
     pub prefix_released: AtomicBool,
-    pub validation_tokens_before: AtomicU64,
+    /// The last answered turn request: its model, the estimate of what was sent and the provider's count of it.
+    /// `None` until the first answer in this process, and again after a model or effort change, a rewind or a restore.
+    pub density: RefCell<Option<(String, u64, u64)>>,
+    /// Flux cuts this session's requests and the user set no threshold; kept by `SessionActor::flux_trims`.
+    pub flux_cap: Cell<bool>,
+    /// The user was told that a summary leaves out the oldest part of this session.
+    pub cut_notice: Cell<bool>,
     /// User/stop cancel for the current compact generation.
     pub cancel: CompactCancelGate,
+    /// Idle compaction's per-session state (`compaction_idle.rs`).
+    pub(crate) idle: IdleCompactState,
+}
+
+/// Per-session state of idle compaction.
+#[derive(Default)]
+pub(crate) struct IdleCompactState {
+    /// A failed idle attempt turns idle compaction off until the session ends, so a broken route never respends.
+    pub(crate) disabled_for_session: Cell<bool>,
+    /// The idle apply (pass-2) is running: a turn start cancels it through [`CompactionConfig::cancel`].
+    pub(crate) applying: Cell<bool>,
+    /// Woken when a running apply has ended, so a turn start can wait for its cancelled scope to drop.
+    pub(crate) unwound: tokio::sync::Notify,
+    /// The running attempt's own token, cancelled by a turn start, a manual `/compact` or the session's close. It
+    /// guards the apply's model call and commit even after the shared scope was abandoned.
+    pub(crate) token: RefCell<Option<tokio_util::sync::CancellationToken>>,
+    /// Bumped by every turn start and manual `/compact`: an attempt that sees it move between its steps stops.
+    pub(crate) interruptions: Cell<u64>,
+    /// The session is closing: no attempt starts any more.
+    pub(crate) closed: Cell<bool>,
+    /// The running attempt's [`Self::interruptions`] when it began.
+    pub(crate) attempt_interruptions: Cell<u64>,
+    /// User actions that rewrite the history outside a turn (a model, mode or agent change) and are running now: no
+    /// idle step runs while one does.
+    pub(crate) user_holds: Cell<usize>,
+    /// Why the running attempt stopped without failing: the history moved on under it (a stale commit, or a cached
+    /// NOTE₁ that no longer matches), or a step check refused its next model call or its commit.
+    pub(crate) skip: Cell<Option<&'static str>>,
+    /// Tests hold the apply here, after its last check and before its commit, to stand for an await that ignores the
+    /// token: it reports reaching the point, then waits for the release.
+    /// The same, at the entry of the idle attempt's sampler setup (before its park and token waits).
+    #[cfg(test)]
+    pub(crate) hold_before_sampler: RefCell<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    /// Tests hold a rewind here, between the snapshot it planned from and its write.
+    #[cfg(test)]
+    pub(crate) hold_rewind_before_write: RefCell<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    #[cfg(test)]
+    pub(crate) hold_before_commit: RefCell<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
 
 impl CompactionConfig {
+    /// The threshold in force: the resolved one, at most 75% where Flux cuts. Read this, not `threshold_percent`.
+    pub(crate) fn threshold(&self) -> u8 {
+        let resolved = self.threshold_percent.get();
+        let latest = crate::util::config::FLUX_AUTO_COMPACT_THRESHOLD_PERCENT;
+        if self.flux_cap.get() {
+            resolved.min(latest)
+        } else {
+            resolved
+        }
+    }
+
     /// Whether AUTO compaction is suppressed. The single gate shared by every
     /// automatic trigger so a doomed compact request can't re-fire on a
     /// sibling path; manual `/compact` stays exempt.
@@ -211,7 +323,15 @@ mod prefire_state_tests {
             note1: "NOTE1".to_string(),
             prefix_len: 3,
             fingerprint: 42,
-            model_slug: "fuigo".to_string(),
+            settings: CompactionKey {
+                catalog_key: agent_client_protocol::ModelId::new("fuigo"),
+                model: "fuigo".into(),
+                base_url: String::new(),
+                effort: None,
+                window: 100_000,
+                threshold: 85,
+                source: 85.into(),
+            },
             pass1_latency_ms: 5,
         }
     }

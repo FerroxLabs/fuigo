@@ -39,7 +39,8 @@ use tokio::task::JoinHandle;
 pub use crate::credential::{PROXY_USERNAME, ProxyCredential, ProxyToken};
 pub use crate::decider::{
     BLOCKED_REQUEST_CAPACITY, BlockedRequest, DEFAULT_HOLD_TIMEOUT, DEFAULT_MAX_HELD,
-    DEFAULT_MAX_HELD_PER_CALL, Decider, DeciderOutcome, Decision, DenySource, PolicyOnly, WouldBe,
+    DEFAULT_MAX_HELD_PER_CALL, Decider, DeciderOutcome, Decision, DecisionObserver, DenySource,
+    PolicyOnly, WouldBe,
 };
 pub use crate::error::ProxyError;
 pub use crate::metrics::{ProxyMetricsSnapshot, ProxyOutcome};

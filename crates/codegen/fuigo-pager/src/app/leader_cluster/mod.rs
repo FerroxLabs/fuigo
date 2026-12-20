@@ -116,19 +116,8 @@ impl ClusterClient {
         }
     }
 
-    /// The event loop's `process_effects`, minus terminal/auth-handle wiring (that fn is event_loop-private; this mirrors its body).
     fn process_effects(&mut self, effs: Vec<super::actions::Effect>) {
-        let flags = super::event_loop::session_flags_for_effects(&mut self.app, &effs);
-        for eff in effs {
-            let (_quit, _meta) = effects::execute(
-                eff,
-                &mut self.tasks,
-                &self.app.acp_tx,
-                &self.app.cwd,
-                &flags,
-                &self.progress_tx,
-            );
-        }
+        super::event_loop::process_effects(effs, &mut self.tasks, &mut self.app, &self.progress_tx);
         self.drain_pending_effects();
     }
 

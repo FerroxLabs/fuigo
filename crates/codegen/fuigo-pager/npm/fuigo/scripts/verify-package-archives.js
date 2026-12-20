@@ -5,6 +5,7 @@ const assert = require('assert/strict');
 const {execFileSync} = require('child_process');
 const {packageNotices} = require('./package-notices');
 const {repositoryProblems} = require('./release-metadata');
+const {packedRecord} = require('./pinned-npm');
 const npmRoot = path.resolve(__dirname, '../..');
 const output = path.resolve(process.argv[2] || path.join(npmRoot, 'release-packages'));
 fs.mkdirSync(output, {recursive: true});
@@ -18,7 +19,7 @@ const version = JSON.parse(fs.readFileSync(path.join(npmRoot, 'fuigo/package.jso
 const manifest = [];
 for (const platform of [...platforms, null]) {
     const directory = path.join(npmRoot, platform ? `fuigo-${platform}` : 'fuigo');
-    const [packed] = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json',
+    const packed = packedRecord(execFileSync('npm', ['pack', '--ignore-scripts', '--json',
         '--pack-destination', output], {cwd: directory, encoding: 'utf8'}));
     assert.equal(packed.name, platform ? `@fuigo/${platform}` : 'fuigo');
     assert.equal(packed.version, version);

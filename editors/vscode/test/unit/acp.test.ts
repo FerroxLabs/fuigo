@@ -310,8 +310,8 @@ describe('permission mapping', () => {
 
   it('maps plan approval picks to exit_plan_mode outcomes', () => {
     assert.deepStrictEqual(planOutcome(PLAN_APPROVE), { outcome: 'approved' });
-    assert.deepStrictEqual(planOutcome(PLAN_REVISE, 'smaller'), { outcome: 'cancelled', feedback: 'smaller' });
-    assert.deepStrictEqual(planOutcome(PLAN_REVISE), { outcome: 'cancelled' });
+    assert.deepStrictEqual(planOutcome(PLAN_REVISE, 'smaller'), { outcome: 'cancelled', feedback: 'smaller', revise: true });
+    assert.deepStrictEqual(planOutcome(PLAN_REVISE), { outcome: 'cancelled', revise: true });
     assert.deepStrictEqual(planOutcome(undefined), { outcome: 'abandoned' });
   });
 });

@@ -30,6 +30,10 @@ pub struct UseToolCallBlock {
     pub started_at: Option<std::time::Instant>,
     /// Elapsed time in ms after completion.
     pub elapsed_ms: Option<i64>,
+    /// Thumbnail of the result's first image (an MCP screenshot), shown inline like a generated image.
+    pub image_ref: Option<crate::prompt_images::ScrollbackImageRef>,
+    /// Images in the result beyond the thumbnail, shown as a `+N more` line.
+    pub more_images: usize,
 }
 
 impl UseToolCallBlock {
@@ -41,7 +45,27 @@ impl UseToolCallBlock {
             error: None,
             started_at: None,
             elapsed_ms: None,
+            image_ref: None,
+            more_images: 0,
         }
+    }
+
+    /// `+N more images` under the thumbnail; only while a thumbnail is painted, so the text fallback is unchanged.
+    fn more_images_line(&self, theme: &Theme) -> Option<BlockLine> {
+        (self.more_images > 0
+            && self.image_ref.is_some()
+            && crate::terminal::image::scrollback_inline_overlay_active())
+        .then(|| {
+            let noun = if self.more_images == 1 {
+                "image"
+            } else {
+                "images"
+            };
+            BlockLine::from(Line::from(Span::styled(
+                format!("  +{} more {noun}", self.more_images),
+                theme.dim(),
+            )))
+        })
     }
 
     pub fn with_error(mut self, error: impl Into<String>) -> Self {
@@ -173,10 +197,12 @@ impl BlockContent for UseToolCallBlock {
 
         match ctx.mode {
             DisplayMode::Collapsed => BlockOutput {
-                lines: vec![
+                lines: std::iter::once(
                     self.header_line(&theme, muted_collapsed, Some(ctx.content_width()))
                         .into(),
-                ],
+                )
+                .chain(self.more_images_line(&theme))
+                .collect(),
             },
             DisplayMode::Truncated | DisplayMode::Expanded => {
                 let header = self.header_line(&theme, false, None);
@@ -246,6 +272,7 @@ impl BlockContent for UseToolCallBlock {
                         theme.fg(theme.accent_error),
                     ));
                 }
+                lines.extend(self.more_images_line(&theme));
 
                 BlockOutput { lines }
             }
@@ -302,6 +329,27 @@ impl BlockContent for UseToolCallBlock {
             DisplayMode::Collapsed => DisplayMode::Expanded,
             _ => DisplayMode::Collapsed,
         }
+    }
+
+    /// `None` without the inline overlay, so a terminal without graphics keeps today's text-only block.
+    fn inline_media(&self) -> Option<crate::prompt_images::InlineMediaInfo> {
+        if !crate::terminal::image::scrollback_inline_overlay_active() {
+            return None;
+        }
+        let img = self.image_ref.as_ref()?;
+        let (width, height) = img.dimensions?;
+        Some(crate::prompt_images::InlineMediaInfo {
+            path: img.path.clone(),
+            width,
+            height,
+            is_video: false,
+            alt_text: img.alt_text.clone(),
+        })
+    }
+
+    /// The `+N more images` row is invisible to the source-text height estimate.
+    fn estimate_extra_rows(&self) -> u16 {
+        u16::from(self.more_images_line(&Theme::current()).is_some())
     }
 
     fn preamble(&self, _ctx: &BlockContext) -> Option<Text<'static>> {

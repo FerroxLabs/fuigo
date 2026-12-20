@@ -26,7 +26,7 @@ pub(crate) fn session_may_reach(url: &str) -> bool {
 }
 
 /// Whether `auth` is a session credential (OIDC / external / legacy web login) rather than a static API key
-/// held by the `AuthManager` (`AuthMode::ApiKey`, e.g. `fuigo login --api-key` or inline `FUIGO_AUTH`).
+/// held by the `AuthManager` (`AuthMode::ApiKey`, e.g. `fuigo login --provider flux` or inline `FUIGO_AUTH`).
 /// Only session credentials are subject to [`session_may_reach`]; a static key keeps its own rules.
 pub(crate) fn is_session_credential(auth: &crate::auth::FuigoAuth) -> bool {
     !matches!(auth.auth_mode, crate::auth::AuthMode::ApiKey)

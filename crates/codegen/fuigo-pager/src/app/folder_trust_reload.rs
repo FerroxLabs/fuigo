@@ -241,6 +241,7 @@ pub(crate) fn handle_closed(
     }
     // §8: the untrusted session's command and skill list goes now; the trusted session sends its own on load.
     let untrusted_commands = std::mem::take(&mut agent.session.available_commands);
+    agent.prompt.disarm_unknown_slash();
     agent.session.available_commands_generation += 1;
     agent.begin_session_reload_labeled(generation, RELOADING);
     agent.folder_trust_reload = Some(Phase::Loading {
@@ -262,7 +263,7 @@ pub(crate) fn handle_loaded(
     agent_id: AgentId,
     session_id: &acp::SessionId,
     generation: u64,
-    result: Result<(), String>,
+    result: Result<bool, String>,
 ) -> Vec<Effect> {
     let Some(agent) = app.agents.get_mut(&agent_id) else {
         return Vec::new();
@@ -288,10 +289,15 @@ pub(crate) fn handle_loaded(
         return Vec::new();
     }
     match result {
-        Ok(()) => agent.scrollback.push_block(RenderBlock::system(RELOADED)),
+        Ok(restoring) => {
+            // As on a first load: drains wait for the review the shell re-parks after this reload.
+            agent.hold_for_restoring_plan_review(restoring);
+            agent.scrollback.push_block(RenderBlock::system(RELOADED))
+        }
         Err(error) => {
             if agent.session.available_commands.is_empty() {
                 agent.session.available_commands = untrusted_commands;
+                agent.prompt.disarm_unknown_slash();
                 agent.session.available_commands_generation += 1;
             }
             agent.scrollback.push_block(RenderBlock::system(format!(
@@ -299,5 +305,5 @@ pub(crate) fn handle_loaded(
             )))
         }
     };
-    Vec::new()
+    std::mem::take(&mut agent.pending_effects)
 }

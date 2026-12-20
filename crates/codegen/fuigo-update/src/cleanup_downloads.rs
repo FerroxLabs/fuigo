@@ -65,8 +65,16 @@ pub(crate) async fn cleanup_old_downloads_with(
                     .unwrap_or(false),
                 Err(_) => false,
             };
-            if stale && let Err(e) = tokio::fs::remove_file(entry.path()).await {
-                tracing::warn!("failed to remove stale temp file {name}: {e}");
+            if stale {
+                // A directory is a staging dir a killed updater left (see `staging_path` in auto_update.rs).
+                let removed = if entry.file_type().await.is_ok_and(|t| t.is_dir()) {
+                    tokio::fs::remove_dir_all(entry.path()).await
+                } else {
+                    tokio::fs::remove_file(entry.path()).await
+                };
+                if let Err(e) = removed {
+                    tracing::warn!("failed to remove stale temp file {name}: {e}");
+                }
             }
             continue;
         }

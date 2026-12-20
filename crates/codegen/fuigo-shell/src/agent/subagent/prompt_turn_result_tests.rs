@@ -471,3 +471,24 @@ fn a_child_session_error_has_sent_credentials_replaced_at_its_source() {
     assert!(shown.starts_with("Session error: "), "{shown}");
     assert!(shown.contains("bad key <redacted>"), "{shown}");
 }
+
+#[test]
+fn limit_stays_typed_on_a_child_error() {
+    let error = agent_client_protocol::Error::internal_error().data(serde_json::json!({
+        "message":"quota spent"
+    }));
+    let limit = parking_lot::Mutex::new(Some(crate::sampling::LimitHit {
+        model_id: "m".into(),
+        provider_id: "p".into(),
+        kind: crate::sampling::LimitKind::Usage,
+        reset_at: None,
+    }));
+    let mut child = reduce(Ok(Err(error)), schema_free_initial(), "", false).result;
+    take_turn_limit(&mut child, &limit);
+    assert!(limit.lock().is_none());
+    assert_eq!(
+        child.error.as_deref(),
+        Some("Session error: Internal error: quota spent")
+    );
+    assert_eq!(child.limit.unwrap().model_id, "m");
+}

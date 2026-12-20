@@ -82,7 +82,7 @@ impl SessionActor {
             .await
             .map(|item| item.text_content())
             .unwrap_or_default();
-        let backend_search_active = self.backend_search_active();
+        let backend_search_active = self.hosted_web_search_active();
         let tool_defs: Vec<_> = self
             .prepare_tool_definitions_inner()
             .await

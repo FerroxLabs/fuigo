@@ -127,6 +127,8 @@ pub async fn execute(
     request: reqwest::Request,
 ) -> Result<reqwest::Response, DispatchError> {
     check_url(request.url())?;
+    #[cfg(feature = "test-net-guard")]
+    crate::test_net_guard::check_url(request.url());
     client
         .execute(request)
         .await
@@ -146,5 +148,7 @@ pub fn execute_blocking(
     request: reqwest::blocking::Request,
 ) -> Result<reqwest::blocking::Response, DispatchError> {
     check_url(request.url())?;
+    #[cfg(feature = "test-net-guard")]
+    crate::test_net_guard::check_url(request.url());
     client.execute(request).map_err(DispatchError::Transport)
 }

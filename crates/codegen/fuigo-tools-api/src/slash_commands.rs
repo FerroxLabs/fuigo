@@ -7,11 +7,16 @@
 /// keys `/loop` availability on this name.
 pub const SCHEDULER_CREATE_TOOL_NAME: &str = "scheduler_create";
 
+/// Lifetime stamped on new recurring tasks.
+pub const RECURRING_TASK_TTL_DAYS: i64 = 30;
+
 /// Usage hint shown when `/loop` is invoked with no arguments.
 pub fn loop_usage_message() -> &'static str {
     "Usage: /loop [interval] <prompt>\n\
      Example: /loop 30m check deploy status\n\
      Example: /loop check deploy status every hour\n\n\
+     /loop cron \"0 9 * * 1-5\" <prompt> schedules by local time.\n\
+     /loop list shows tasks. Use /loop pause|resume|run <id> to manage them.\n\n\
      Tell me how often it should run (e.g. 30m, 1 hour, every 2 days)."
 }
 
@@ -79,7 +84,7 @@ pub fn loop_schedule_instruction(args: &str, mode: LoopFireMode) -> String {
          1. Call scheduler_create with the interval, the prompt, and fire_immediately: true.\n\
             If the interval is rejected, fix the string rather than guessing.\n\
          2. Confirm what's scheduled, the cadence, its stop condition, that it auto-expires\n\
-            after 7 days, and the task_id to cancel with scheduler_delete.\n\
+            after {RECURRING_TASK_TTL_DAYS} days, and the task_id to cancel with scheduler_delete.\n\
          3. Do NOT execute the prompt inline. The scheduler fires it immediately.\n\n\
          ## Wrong tool for the job\n\
          - \"Tell me when X finishes\" -> a background command or watch tool that wakes you on\n\
@@ -228,6 +233,15 @@ pub fn goal_instruction(objective: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loop_help_advertises_scheduler_controls_and_thirty_day_ttl() {
+        assert!(loop_usage_message().contains("/loop pause|resume|run <id>"));
+        assert!(loop_usage_message().contains("/loop cron"));
+        assert!(
+            loop_schedule_instruction("5m check", LoopFireMode::Detached).contains("after 30 days")
+        );
+    }
 
     #[test]
     fn imagine_instruction_carries_prompt_verbatim() {

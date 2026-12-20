@@ -83,6 +83,8 @@ use tokio::time::{Duration, sleep};
 const SESSION_LOG: &str = "fuigo_session";
 #[path = "compaction.rs"]
 mod compaction;
+#[path = "compaction_idle.rs"]
+mod compaction_idle;
 #[path = "compaction_segments.rs"]
 mod compaction_segments;
 #[path = "acp_session_impl/types.rs"]
@@ -114,6 +116,8 @@ pub(crate) use rate_limit_waits::{
 #[path = "acp_session_impl/active_agent_message_presentation.rs"]
 mod active_agent_message_presentation;
 use active_agent_message_presentation::*;
+#[path = "acp_session_impl/code_mode.rs"]
+mod code_mode;
 #[path = "acp_session_impl/post_tool_use_delivery.rs"]
 mod post_tool_use_delivery;
 #[path = "acp_session_impl/tool_calls.rs"]
@@ -145,11 +149,13 @@ use tool_calls::BridgeToolSuccess;
 #[path = "acp_session_impl/hooks_plugins.rs"]
 mod hooks_plugins;
 #[path = "acp_session_impl/mcp.rs"]
-mod mcp;
+pub(crate) mod mcp;
 #[path = "acp_session_impl/mcp_argument_coercion.rs"]
 mod mcp_argument_coercion;
 #[path = "acp_session_impl/mcp_failed_reminder.rs"]
 mod mcp_failed_reminder;
+#[path = "acp_session_impl/mcp_share.rs"]
+mod mcp_share;
 #[path = "acp_session_impl/model_switch.rs"]
 mod model_switch;
 #[path = "acp_session_impl/parent_message.rs"]
@@ -180,7 +186,7 @@ mod child_tool_projection;
 #[path = "acp_session_impl/length_salvage.rs"]
 mod length_salvage;
 #[path = "acp_session_impl/sampler_turn.rs"]
-mod sampler_turn;
+pub(crate) mod sampler_turn;
 use sampler_turn::*;
 pub(crate) use sampler_turn::{CallRole, ParkGate, side_model_gate};
 #[path = "acp_session_impl/tool_dispatch.rs"]
@@ -221,6 +227,7 @@ mod goal_support;
 pub(crate) use goal_support::*;
 #[path = "acp_session_impl/hook_dispatch.rs"]
 mod hook_dispatch;
+pub(crate) use hook_dispatch::ShellMcpCaller;
 use hook_dispatch::*;
 #[path = "acp_session_impl/turn_report_slot.rs"]
 mod turn_report_slot;
@@ -372,14 +379,25 @@ fn backdate_edit_hold(
 /// All chat state has been fully migrated to `ChatStateActor` via `chat_state_handle`.
 /// That covers conversation, tokens, timing, prompt_index, prompt_texts, agent_edited_paths, last_compaction_prompt_index, and sampling_config.
 /// Credentials (api_key, optional extra access key, client_version) live in the `credentials` sync mutex on `SessionActor`.
+/// Foreground file fires waiting for the next turn: their changed-files reminders, and the tasks whose runs end with
+/// that turn (`FileRunsEnd`).
+#[derive(Default)]
+pub(crate) struct ScheduledFileReminders {
+    pub(crate) reminders: VecDeque<ConversationItem>,
+    pub(crate) task_ids: Vec<String>,
+}
+
 pub(crate) struct State {
     pub(crate) running_task: Option<AgentTask>,
     finalization_gate: FinalizationGate,
     pub(crate) pending_inputs: VecDeque<InputItem>,
     pub(crate) pending_notifications: Vec<PendingNotification>,
+    pub(crate) scheduled_file_reminders: ScheduledFileReminders,
     /// Prompt ids under composer edit, stamped (and re-stamped) by `hold_edit`.
     /// Held followers are skipped by combine; a live held front blocks promote.
     pub(crate) edit_holds: HashMap<String, std::time::Instant>,
+    /// Queued prompts a client removed before they ran (`QueueChanged::withdrawn_ids`).
+    pub(crate) withdrawn_ids: Vec<String>,
     /// When true, notifications are buffered but not drained until genuine user re-engagement.
     /// Set by an interactive stop, cleared by a user prompt.
     pub(crate) notifications_suppressed: bool,
@@ -734,6 +752,8 @@ pub(crate) struct PendingImageStrip {
     pub(crate) urls: Vec<std::sync::Arc<str>>,
     pub(crate) timed_out: bool,
     pub(crate) applying: bool,
+    /// The prompt the request ran under, kept with it: a `Completed` that arrives in a later turn still names this one.
+    pub(crate) scope: Option<crate::session::prompt_scope::PromptScope>,
 }
 pub(crate) struct ImageStripRewriteBarrier {
     gate: std::sync::Arc<tokio::sync::RwLock<()>>,
@@ -762,6 +782,21 @@ impl ImageStripRewriteBarrier {
         std::sync::Arc::clone(&self.gate).write_owned().await
     }
 }
+/// What the MCP merges of one session share.
+#[derive(Default)]
+pub(crate) struct McpMergeState {
+    /// Held from the read of a merge's inputs to the swap of the server list, never over a handshake: a reload runs
+    /// beside the command loop, and a swap computed from an older list must not land on a newer one.
+    pub(crate) turn: tokio::sync::Mutex<()>,
+    /// The config notices this session was sent, so a later merge does not repeat one (P148).
+    pub(crate) told: std::cell::RefCell<std::collections::HashSet<String>>,
+    /// The folder-trust verdict the session's stored plugin set was built on; `None` when unknown. The set is rebuilt
+    /// when the verdict differs, and only then (R-440).
+    pub(crate) plugins_trusted: std::cell::Cell<Option<bool>>,
+    /// The verdict the session's hooks were loaded on.
+    pub(crate) hooks_trusted: std::cell::Cell<Option<bool>>,
+}
+
 pub(crate) struct SessionActor {
     /// Cross-process liveness for this session's turns, held for the actor's lifetime so a load in another
     /// process does not declare this actor's open turn lost (see `session::turn_owner_lock`). The first field, so it
@@ -879,9 +914,15 @@ pub(crate) struct SessionActor {
     /// Startup hints for the session: they customize the user message prefix and the git status mode.
     /// (Non-interactive mode gets the fast no-untracked git status.)
     pub(crate) startup_hints: StartupHints,
+    /// F3-SNAP-14 (R-99, R-112 (2)): this session's mode changes and their marker writes happen under this lock, so
+    /// the writes land in the order the changes were applied (actor loop or `/always-approve` turn). Per session: a
+    /// slow session folder never stalls another session.
+    pub(crate) permission_mode_order: tokio::sync::Mutex<()>,
     /// Wakes the status-line emitter task, and on drop ends it.
     /// See [`status_line::run_status_emitter`] and the `Drop` beside it.
     pub(crate) status_wake: status_line::StatusWake,
+    /// F2-SHARE: this actor, weakly, for background work that may start a shared server privately.
+    pub(crate) me: std::sync::Weak<SessionActor>,
     /// Delivery-tool names for the CURRENT attachment, seeded from the spawn `startupHints.deliveryTools`.
     /// Re-applied when a resident `session/load` carries explicit hints (`UpdateAttachPolicy`).
     /// Kept separate from the frozen `startup_hints`.
@@ -890,6 +931,8 @@ pub(crate) struct SessionActor {
     /// `nonInteractive` for the CURRENT attachment (same lifecycle as `delivery_tools`).
     /// `startup_hints.non_interactive` keeps governing spawn-time structure (system prompt variant, user-message prefix, git-status mode).
     pub(crate) attach_non_interactive: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Commands run in the ACP client's terminal, not in this process's filesystem, so shell snapshots are off (R-30(a)).
+    pub(crate) commands_on_client: bool,
     /// Verbatim mirror-fork override: when `Some`, every turn sends this exact parent tool schema instead of the locally-built toolset.
     /// That keeps the child's request prefix byte-identical to the parent for radix cache reuse.
     /// `None` for all non-fork (and summarized-fork) sessions.
@@ -913,7 +956,7 @@ pub(crate) struct SessionActor {
     /// Pending mid-turn interjections from the user (Ctrl+Enter).
     /// Pushed by `SessionCommand::Interject` handler, drained at safe points in `process_conversation_turn`.
     /// Internally synchronized.
-    pub(crate) pending_interjections: InterjectionBuffer<acp::ImageContent>,
+    pub(crate) pending_interjections: InterjectionBuffer,
     /// Skill-announcement reminders that arrived while a turn was running.
     /// Flushed at the same safe points as `pending_interjections`, plus on cancel/idle.
     /// The flush also delivers the plan tracker's buffered mid-turn activation reminder (see `activate_plan_mode_mid_turn`).
@@ -1113,6 +1156,9 @@ pub(crate) struct SessionActor {
     pub(crate) trust_reply_wait_armed: std::cell::Cell<bool>,
     /// `maybe_start_running_task` is inside its await gap. See [`StartReservation`].
     pub(crate) start_reserved: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Restores of a plan review in flight (`RestorePlanApproval` until `resume_plan_approval` is done). While any is,
+    /// `maybe_start_running_task` starts no queued turn. See `PlanRestoreHold`.
+    pub(crate) plan_restore_holds: std::cell::Cell<usize>,
     /// Whether this session owns its permission manager (a child inherits its parent's).
     pub(crate) owns_permission_manager: bool,
     /// Extensions to notify at turn and session lifecycle edges. Built once by `session_extension_registry` at actor construction and frozen after.
@@ -1131,6 +1177,7 @@ pub(crate) struct SessionActor {
     /// Timestamp (millis since epoch) of the last successful API request.
     /// Used to detect session resume after idle and proactively refresh model metadata.
     pub(crate) last_api_request_at: std::sync::atomic::AtomicI64,
+    pub(crate) hook_watch: std::cell::RefCell<crate::session::fs_watch::HookWatch>,
     /// Hook registry for session lifecycle and tool event hooks.
     /// Loaded at session startup; can be updated mid-session via `/plugins reload`.
     /// `None` when no plugin registry was supplied at spawn time.
@@ -1173,6 +1220,8 @@ pub(crate) struct SessionActor {
     /// The same registry, published for the session's handle after every write to `plugin_registry` (see
     /// `LivePluginRegistry`).
     pub(crate) plugin_registry_live: crate::session::LivePluginRegistry,
+    /// What the MCP merges of this session share (see [`McpMergeState`]).
+    pub(crate) mcp_merge: McpMergeState,
     /// The handle-visible scheduler handle; re-pointed after a zero-turn model switch (see `LiveSchedulerHandle`).
     pub(crate) scheduler_handle_live: crate::session::LiveSchedulerHandle,
     /// Shared handle to the agent-level plugin registry.
@@ -1201,14 +1250,18 @@ pub(crate) struct SessionActor {
     /// Bumped on each spawn so a finishing older task cannot clear a newer slot.
     pub(crate) turn_summary_generation: std::cell::Cell<u64>,
     /// Turn-summary gate, resolved once at spawn (env / config / remote settings, from the `turn_summary` feature).
-    pub(crate) turn_summary_enabled: bool,
+    pub(crate) turn_summary_enabled: crate::session::post_turn_display::PostTurnGate,
     /// Early-session title-refresh gate, resolved once at spawn (defaults to `turn_summary_enabled`; see `Config::resolve_title_refresh`).
-    pub(crate) title_refresh_enabled: bool,
+    pub(crate) title_refresh_enabled: crate::session::post_turn_display::PostTurnGate,
+    pub(crate) code_mode: code_mode::CodeMode,
     /// Function tool specs the last main-turn request actually sent, after fork mirroring, child projection, per-step restrictions and presentation.
     /// Cache-aligned side calls replay this list so their tool prefix is byte-identical; see `side_call_tool_specs`.
     /// `None` until this actor sends its first main-turn request, and again after a model or agent switch.
     pub(crate) last_sent_tool_specs:
         std::cell::RefCell<Option<Vec<fuigo_sampling_types::ToolSpec>>>,
+    /// R-127: whether the last model switch was automatic. In memory only: set by an automatic switch, cleared by a
+    /// user switch; while set, `effective_window` caps the window by `window_for_pair`.
+    pub(crate) last_switch_auto: std::cell::Cell<bool>,
     /// The in-flight title-refresh side-call, if any.
     /// Only one runs at a time (a newer completion skips rather than aborts); aborted on rename, rewind, and shutdown.
     /// See `maybe_refresh_title`.
@@ -2024,6 +2077,13 @@ mod rewind_cross_compaction_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/rewind_synthetic_turn_tests.rs"]
 mod rewind_synthetic_turn_tests;
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures write a test FUIGO_HOME, a fixture directory and the process cwd in their own process"
+)]
+#[cfg(all(test, target_os = "linux"))]
+#[path = "acp_session_tests/share_session_tests.rs"]
+mod share_session_tests;
 /// `/ship` and `/steward` never-merge rule at the tool gate.
 #[cfg(test)]
 #[path = "acp_session_tests/ship_guard_gate_tests.rs"]
@@ -2515,6 +2575,13 @@ mod memory_config_tests;
     reason = "test code: fixtures create, corrupt and remove files in test-owned temp dirs or a test FUIGO_HOME; no product session writer runs there"
 )]
 #[cfg(test)]
+#[path = "acp_session_tests/turn/output_schema_ref_tests.rs"]
+mod output_schema_ref_tests;
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures create, corrupt and remove files in test-owned temp dirs or a test FUIGO_HOME; no product session writer runs there"
+)]
+#[cfg(test)]
 #[path = "acp_session_tests/p42_memory_embed_spawn_tests.rs"]
 mod p42_memory_embed_spawn_tests;
 #[allow(
@@ -2534,6 +2601,13 @@ mod parallel_dispatch_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/park_tests.rs"]
 mod park_tests;
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures create files in test-owned temp dirs; no product session writer runs there"
+)]
+#[cfg(test)]
+#[path = "acp_session_tests/turn/peer_turn_tools_tests.rs"]
+mod peer_turn_tools_tests;
 #[allow(
     clippy::disallowed_methods,
     reason = "test code: fixtures create, corrupt and remove files in test-owned temp dirs or a test FUIGO_HOME; no product session writer runs there"

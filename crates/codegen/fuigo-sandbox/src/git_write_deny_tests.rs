@@ -97,6 +97,44 @@ fn p158_workspace_git_hooks_and_config_are_denied() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// R-115 (1): an extra write root that is its own git repo gets the workspace's hooks and config floor.
+#[test]
+fn r115_extra_root_git_repo_gets_the_hooks_and_config_floor() {
+    let root = scratch("extra-root");
+    let ws = root.join("ws");
+    let extra = root.join("extra");
+    for repo in [&ws, &extra] {
+        std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+        std::fs::write(repo.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+    }
+    let got = git_entries(&ws, None, &[ws.clone(), extra.clone()]);
+    assert!(tree(&got, extra.join(".git/hooks")), "{got:?}");
+    assert!(file(&got, extra.join(".git/config")), "{got:?}");
+    assert!(denies(&got, &extra.join(".git/hooks/pre-commit")));
+    assert!(!denies(&got, &extra.join("src/lib.rs")), "{got:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// R-115 (b): under the switch an extra root whose git files cannot be read loses its floor with a warning and startup
+/// continues; the same root under an explicit profile still fails closed.
+#[test]
+fn r115_unreadable_extra_root_git_is_skipped_only_under_the_switch() {
+    let root = scratch("extra-unread");
+    let ws = root.join("ws");
+    let extra = root.join("extra");
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::write(ws.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+    std::fs::create_dir_all(extra.join(".git")).unwrap();
+    // a self-including config is never fully read
+    std::fs::write(extra.join(".git/config"), "[include]\n\tpath = config\n").unwrap();
+    let roots = [ws.clone(), extra.clone()];
+    let explicit = super::resolve_git_write_deny_with(&ws, &roots, &[]);
+    assert!(explicit.is_err(), "an explicit profile still fails closed");
+    let switched = super::resolve_git_write_deny_with(&ws, &roots, std::slice::from_ref(&extra));
+    assert!(switched.is_ok(), "{switched:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Fuigo accepted limit: a workspace with no repository at start gets no workspace entries, so
 /// an agent can still `git init` a new project; the global config is still protected.
 #[test]
@@ -1670,4 +1708,51 @@ fn p158_g3_template_names_track_the_hook_names() {
         .collect();
     let got: Vec<&str> = super::TEMPLATE_READ_BENEATH.split_whitespace().collect();
     assert_eq!(want, got);
+}
+
+/// R-130 (3), Fable R3 M3: an unreadable file the workspace shares with a switched extra root (a linked worktree's
+/// common `config`) is skipped for the extra root only; the workspace's own record still fails closed.
+#[test]
+fn r130_a_shared_unread_file_still_fails_closed_for_the_workspace() {
+    let root = dunce::canonicalize(scratch("shared-unread")).unwrap();
+    let ws = root.join("ws");
+    let extra = root.join("extra");
+    let common = ws.join(".git");
+    std::fs::create_dir_all(common.join("hooks")).unwrap();
+    // a self-including config is never fully read
+    std::fs::write(common.join("config"), "[include]\n\tpath = config\n").unwrap();
+    let wt = common.join("worktrees/wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::write(wt.join("commondir"), "../..\n").unwrap();
+    std::fs::write(
+        wt.join("gitdir"),
+        format!("{}\n", extra.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::create_dir_all(&extra).unwrap();
+    std::fs::write(extra.join(".git"), format!("gitdir: {}\n", wt.display())).unwrap();
+    let roots = [ws.clone(), extra.clone()];
+    let switched = super::resolve_git_write_deny_with(&ws, &roots, std::slice::from_ref(&extra));
+    assert!(switched.is_err(), "{switched:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// R-130 (4), Fable R3 M2: the switch root is matched to the scanned root by canonical path, so a spelling through a
+/// symlink still skips the unreadable extra root instead of stopping startup.
+#[cfg(unix)]
+#[test]
+fn r130_switch_roots_are_compared_on_canonical_paths() {
+    let root = dunce::canonicalize(scratch("switch-canonical")).unwrap();
+    let ws = root.join("ws");
+    let extra = root.join("extra");
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::write(ws.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+    std::fs::create_dir_all(extra.join(".git")).unwrap();
+    std::fs::write(extra.join(".git/config"), "[include]\n\tpath = config\n").unwrap();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&extra, &alias).unwrap();
+    let roots = [ws.clone(), extra.clone()];
+    let switched = super::resolve_git_write_deny_with(&ws, &roots, std::slice::from_ref(&alias));
+    assert!(switched.is_ok(), "{switched:?}");
+    let _ = std::fs::remove_dir_all(&root);
 }

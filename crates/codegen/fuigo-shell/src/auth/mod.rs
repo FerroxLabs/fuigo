@@ -15,6 +15,11 @@ mod external_auth;
 mod flow;
 mod jwt;
 pub mod key_models;
+pub(crate) mod launch;
+pub use launch::{
+    LAUNCH_TOKEN_HEADER_MAX, LaunchCredential, is_launch_run, launch_auth_refusal,
+    launch_credential, redacted_argv, set_launch_credential,
+};
 pub(crate) mod manager;
 mod model;
 pub mod oidc;
@@ -68,6 +73,7 @@ pub use meta::{AuthMeta, GateInfo};
 pub use model::{AuthMode, FuigoAuth, LoginSnapshot, lookup_auth};
 pub(crate) use model::{TOKEN_TTL, UserInfo, default_coding_data_retention_opt_out, is_expired};
 pub(crate) use refresh::DiagnosticUploader;
+pub(crate) use storage::read_auth_json_strict;
 pub use storage::{auth_json_path, clear_api_key, read_api_key, read_auth_json, store_api_key};
 pub(crate) use storage::{clear_api_key_async, store_api_key_async};
 

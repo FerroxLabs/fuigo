@@ -1968,4 +1968,47 @@ mod tests {
         assert!(none.contains("key_material.txt"), "{none}");
         assert_eq!(none, list(Some(Vec::new())).await);
     }
+
+    /// A denied folder's files stay out of the output in every spelling macOS accepts, of the folder and of its parent.
+    #[cfg(target_os = "macos")]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test code: fixtures in a test-owned temp dir"
+    )]
+    #[tokio::test]
+    async fn macos_spellings_hide_a_denied_folder() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        for dir in ["ws", "Top", "Top/Secret", "Top/Open"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("Top/Secret/hidden.env"), "FAKE").unwrap();
+        std::fs::write(root.join("Top/Open/shown.env"), "FAKE").unwrap();
+        let deny = vec![format!("{}/Top/Secret/**", root.display())];
+        let mut dirs = crate::util::path_match::macos_spellings(&root.join("Top"));
+        let ordinary = dirs[0].clone();
+        dirs.extend(crate::util::path_match::macos_spellings(
+            &root.join("Top/Secret"),
+        ));
+        for dir in dirs {
+            let out = {
+                let mut resources = Resources::new();
+                resources.insert(Cwd(root.join("ws")));
+                resources.insert(crate::types::resources::DenyReadGlobs(deny.clone()));
+                let input = ListDirInput {
+                    target_directory: dir.to_str().unwrap().to_owned(),
+                };
+                let ctx = test_ctx(resources.into_shared());
+                match fuigo_tool_runtime::Tool::run(&ListDirTool, ctx, input).await {
+                    Ok(ListDirOutput::Content(c)) => c.content,
+                    other => format!("{other:?}"),
+                }
+            };
+            assert!(!out.contains("hidden.env"), "{dir:?}: {out}");
+            assert!(
+                out.contains("shown.env") || dir != ordinary,
+                "{dir:?}: {out}"
+            );
+        }
+    }
 }

@@ -29,6 +29,9 @@ pub(crate) struct RefreshSummary {
 /// Trust granted at install time re-applies at every spawn: the refresh keeps copying whatever the source now contains.
 /// Failures are non-fatal.
 pub(crate) fn refresh_local_installs_from_disk(trust: &TrustStore, force: bool) -> RefreshSummary {
+    // Session creates run on the blocking pool; the work folders are named by process id only, so two refreshes at once would share them.
+    static ONE_REFRESH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
     let mut registry = InstallRegistry::load();
     let summary = refresh_local_installs(&mut registry, trust, force);
     if summary.refreshed > 0
@@ -437,6 +440,56 @@ mod tests {
         let summary = refresh_local_installs(&mut registry, &trust, false);
         assert_eq!(summary.refreshed, 1, "{summary:?}");
         assert!(installed.repo_path.join("agents/new.md").exists());
+    }
+
+    #[test]
+    #[serial(home_env)]
+    fn two_refreshes_of_one_changed_plugin_at_once_both_get_the_whole_plugin() {
+        let (_home_tmp, home, _home_guard) = home_tempdir();
+        let source = home.join(".claude").join("demo-plugin");
+        write_plugin_json(&source, "demo-plugin");
+        write_agent_md(&source, "old");
+        for i in 0..400 {
+            std::fs::write(source.join(format!("file-{i}.txt")), vec![b'x'; 4096]).unwrap();
+        }
+        let mut registry = InstallRegistry::empty(home.join(".fuigo").join("installed-plugins"));
+        let installed = register_local_install(&mut registry, &source, None);
+        registry.save().unwrap();
+        write_agent_md(&source, "new");
+        let trust = TrustStore::load_from(home.join(".fuigo").join("trusted-plugins"));
+
+        let barrier = std::sync::Barrier::new(4);
+        let sums: Vec<RefreshSummary> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        refresh_local_installs_from_disk(&trust, false)
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        assert_eq!(sums.iter().map(|s| s.errors).sum::<usize>(), 0, "{sums:?}");
+        assert_eq!(
+            sums.iter().map(|s| s.refreshed).sum::<usize>(),
+            1,
+            "{sums:?}"
+        );
+        assert!(installed.repo_path.join("agents/new.md").exists());
+        for i in 0..400 {
+            let len = std::fs::metadata(installed.repo_path.join(format!("file-{i}.txt")))
+                .unwrap_or_else(|e| panic!("file-{i}.txt missing: {e}"))
+                .len();
+            assert_eq!(len, 4096, "file-{i}.txt is incomplete");
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(installed.repo_path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]

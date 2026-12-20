@@ -118,7 +118,7 @@ impl SandboxPolicy {
 
     /// Whether this policy already permits what was blocked; used by observe-mode classification
     /// and by the decoder to drop noise. A connection is "allowed" by the policy only under
-    /// `Full`; under `Proxy` the decider, not the policy, knows. A coarse denial quotes the
+    /// `Unrestricted`; under `Proxy` the decider, not the policy, knows. A coarse denial quotes the
     /// command's own spelling (`/var/folders/…`, a `..`, a symlinked prefix) while roots and the
     /// floor are stored canonically, so the path is canonicalised before it is compared; the
     /// floor is consulted first and in both spellings, so no spelling makes a protected path
@@ -145,8 +145,10 @@ impl SandboxPolicy {
                     }
                 }
             }
-            // A connection is never the kernel policy's to allow: the proxy's decider answers it
-            Blocked::Net { .. } | Blocked::Capability { .. } | Blocked::Unknown { .. } => false,
+            // Writes-only leaves the network open, so a refused connection is not the sandbox's (no ask)
+            Blocked::Net { .. } => self.network == NetworkPolicy::Unrestricted,
+            // Otherwise a connection is never the kernel policy's to allow: the proxy's decider answers it
+            Blocked::Capability { .. } | Blocked::Unknown { .. } => false,
         }
     }
 

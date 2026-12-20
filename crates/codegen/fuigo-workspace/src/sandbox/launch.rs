@@ -4,13 +4,13 @@
 //! reads it for [`bases_from_env`] and never clears, removes or sets a variable.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::sandbox::events::SandboxCommandOutcome;
 use fuigo_sandbox::command::backend::{CommandTag, OriginalArgv, WrapReceipt, wrap_for_mode};
 use fuigo_sandbox::command::grants::Grant;
-use fuigo_sandbox::command::policy::{EnvPolicy, PolicyInputs};
+use fuigo_sandbox::command::policy::{EnvPolicy, NetworkPolicy, PolicyInputs};
 use fuigo_sandbox::command::violation::bases_from_env;
 use fuigo_sandbox::command::{CallId, CallKind, SandboxMode, SandboxPolicy};
 use fuigo_sandbox::{ProfileName, SandboxProfile, load_sandbox_config};
@@ -45,10 +45,36 @@ pub(super) fn resolve_profile(workspace_root: &Path) -> SandboxProfile {
     }
 }
 
+/// `profile` plus the block-outside switch's writable roots for the folder at `root`: its git root, whose hooks and
+/// config the policy's floor keeps protected, and the extra roots and `additionalDirectories` (`extra`; existing
+/// directories only, as the main process takes them).
+pub(super) fn with_switch_roots(
+    profile: &SandboxProfile,
+    root: &Path,
+    extra: &[PathBuf],
+) -> SandboxProfile {
+    let mut profile = profile.clone();
+    profile.read_write.extend(
+        crate::session::git::find_git_root_from_path(root)
+            .ok()
+            .filter(|git_root| {
+                dunce::canonicalize(git_root).unwrap_or_else(|_| git_root.clone())
+                    != dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+            }),
+    );
+    profile.read_write.extend(
+        extra
+            .iter()
+            .filter(|dir| dir.is_absolute() && dir.is_dir())
+            .cloned(),
+    );
+    profile
+}
+
 impl WorkspaceSandbox {
     /// The spawn's policy under `grants`. The kernel network policy points at `side`, the
     /// folder's running proxy as this spawn snapshotted it (none: the network is off under
-    /// `enforce`, direct under `observe`); the pointers the build writes for that listener are
+    /// `enforce`, direct under `observe` and under the block-outside switch's writes-only policy); the pointers the build writes for that listener are
     /// cleared here, so the policy leaves with none: [`Self::point_at_proxy`] is the one writer
     /// of the pointers, and it writes them together with the credential minted for the spawn on
     /// the same side or not at all.
@@ -58,9 +84,26 @@ impl WorkspaceSandbox {
         grants: &[Grant],
         side: Option<&Arc<NetworkSide>>,
     ) -> Result<SandboxPolicy, WorkspaceSandboxError> {
-        let mut policy = SandboxPolicy::build(PolicyInputs {
+        // R-100 (3): a mode the block-outside switch produced also writes the folder's git root (R-70(a)), decided
+        // per spawn: the profile is built once, and the mode may change under it
+        let switched =
+            crate::sandbox_mode::is_block_outside_switch(&self.resolved_mode()).then(|| {
+                // Said only where a backend wraps: with none (Linux today) the mode runs off, and its own warning says so
+                if engaged.backend.is_some() {
+                    fuigo_sandbox::warn_once(
+                        "hub-block-outside-switch".into(),
+                        crate::sandbox_mode::HUB_BLOCK_OUTSIDE_SWITCH_ON.into(),
+                    );
+                }
+                with_switch_roots(
+                    &engaged.profile,
+                    engaged.root.real(),
+                    &crate::permission::resolution::block_outside_extra_roots(engaged.root.real()),
+                )
+            });
+        let inputs = PolicyInputs {
             workspace_root: &engaged.root,
-            profile: &engaged.profile,
+            profile: switched.as_ref().unwrap_or(&engaged.profile),
             grants,
             proxy: side.map(|side| side.policy_endpoint()),
             tmp_dirs: engaged.tmp_dirs,
@@ -68,7 +111,13 @@ impl WorkspaceSandbox {
             fuigo_home: &self.fuigo_home,
             user_home: self.user_home.as_deref(),
             git_env: &self.git_env,
-        })?;
+        };
+        // R-108 (1): the switch fences writes only; an explicit `enforce` keeps the full policy
+        let mut policy = if switched.is_some() {
+            SandboxPolicy::build_switched(inputs)?
+        } else {
+            SandboxPolicy::build(inputs)?
+        };
         policy.env.set.clear();
         assert_control_socket_protected(&policy, &self.control_socket_dir)?;
         Ok(policy)
@@ -94,7 +143,8 @@ impl WorkspaceSandbox {
         let CallKind::Tool = call.kind() else {
             return Ok(None);
         };
-        if !mode.is_wrapped() {
+        // Writes-only (R-108 (1)) leaves the network as it is: no proxy, so no pointer and no credential
+        if !mode.is_wrapped() || policy.network == NetworkPolicy::Unrestricted {
             return Ok(None);
         }
         #[cfg(test)]

@@ -224,20 +224,30 @@ pub(crate) enum PinnedResumeTarget {
         id: String,
         sandbox_profile: Option<String>,
     },
+    Local {
+        id: String,
+        cwd: String,
+        sandbox_profile: Option<String>,
+    },
 }
 
 impl PinnedResumeTarget {
     pub(crate) fn id(self) -> Option<String> {
         match self {
             Self::Unresolved => None,
-            Self::Id(id) | Self::Title { id, .. } => Some(id),
+            Self::Id(id) | Self::Title { id, .. } | Self::Local { id, .. } => Some(id),
         }
     }
 }
 
+pub(crate) fn negative_resume_rank(arg: &str) -> Option<&str> {
+    let digits = arg.strip_prefix('-')?;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
+}
+
 /// Resolve an explicit resume arg to a pinned local session id before the (irreversible) OS sandbox.
 /// The saved-profile peek and materialization must consume one immutable target, not re-run title selection against mutable summaries.
-/// Id lookups stay authoritative (same order as `resolve_existing_session`).
+/// After a negative rank, id lookups take precedence over titles (same order as `resolve_existing_session`).
 /// That preserves the restored-child id so the peek cannot drift to a same-id session in another cwd.
 /// Errs on a listing failure (fail closed instead of guessing) and on ambiguity, which must be reported before the sandbox rather than after it.
 pub(crate) fn presandbox_resume_target(
@@ -245,6 +255,20 @@ pub(crate) fn presandbox_resume_target(
     cwd: Option<&str>,
     selection: RecentSessionSelection,
 ) -> anyhow::Result<PinnedResumeTarget> {
+    if let Some(rank) = negative_resume_rank(arg) {
+        let cwd = cwd.ok_or_else(|| {
+            anyhow::anyhow!("Cannot resolve --resume={arg} without a current directory")
+        })?;
+        let summary = super::session_startup::select_local_resume(cwd, selection, Some(rank))?;
+        return Ok(PinnedResumeTarget::Local {
+            id: summary.info.id.to_string(),
+            cwd: cwd.to_owned(),
+            sandbox_profile: fuigo_shell::session::persistence::resume_sandbox_pin(
+                &summary,
+                Some(cwd),
+            ),
+        });
+    }
     if is_uuid_shaped(arg) {
         return Ok(PinnedResumeTarget::Unresolved);
     }
@@ -264,7 +288,7 @@ pub(crate) fn presandbox_resume_target(
     Ok(select_by_title(arg, &summaries)?
         .map(|s| PinnedResumeTarget::Title {
             id: s.info.id.to_string(),
-            sandbox_profile: s.sandbox_profile.clone(),
+            sandbox_profile: fuigo_shell::session::persistence::resume_sandbox_pin(s, Some(cwd)),
         })
         .unwrap_or(PinnedResumeTarget::Unresolved))
 }

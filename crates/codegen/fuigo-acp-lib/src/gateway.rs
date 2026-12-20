@@ -104,12 +104,40 @@ pub type AcpAgentGatewaySender = AcpGatewaySender<acp::AgentSide>;
 pub type AcpClientGatewayReceiver = AcpGatewayReceiver<acp::ClientSide, acp::ClientSideConnection>;
 pub type AcpClientGatewaySender = AcpGatewaySender<acp::ClientSide>;
 
+/// The message as JSON for the debug log: without the model-switch confirm token in its `_meta` (a single-use secret),
+/// and with every sign-in URL (it carries the OAuth state) replaced.
+fn loggable<T: Serialize>(message: &T) -> serde_json::Value {
+    let mut value = serde_json::to_value(message).unwrap_or_default();
+    if let Some(meta) = value.get_mut("_meta").and_then(|m| m.as_object_mut()) {
+        meta.remove("fuigo/modelSwitchConfirm");
+    }
+    redact_auth_urls(&mut value);
+    value
+}
+
+fn redact_auth_urls(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for (key, field) in fields {
+                // `authUrl`: the MCP server status push; `auth_url`: the reply of Fuigo's own sign-in.
+                if matches!(key.as_str(), "authUrl" | "auth_url") {
+                    *field = "[redacted]".into();
+                } else {
+                    redact_auth_urls(field);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_auth_urls),
+        _ => {}
+    }
+}
+
 fn before_request<T: AcpRequest>(args: &AcpArgs<T>, tracing: bool) -> Option<String> {
     tracing.then(|| {
         let method = crate::common::compact_json(&args.method_name());
         tracing::debug!(
             "sending {method} request: {}",
-            crate::common::compact_json(&args.request)
+            crate::common::compact_json(&loggable(&args.request))
         );
         method
     })
@@ -125,12 +153,13 @@ fn after_request<T: Serialize>(
             Ok(ref response) => {
                 tracing::debug!(
                     "received {method} response: {}",
-                    crate::common::compact_json(&response)
+                    crate::common::compact_json(&loggable(response))
                 );
             }
             Err(ref err) => {
                 // Log at debug level - errors are handled visually in the TUI status bar
-                tracing::debug!("received {method} error: {err}");
+                // The message only: `{err}` would print `data`, which carries a minted confirm token.
+                tracing::debug!("received {method} error: {}", err.message);
             }
         }
     }
@@ -387,7 +416,7 @@ impl<S: AcpSide> AcpGatewaySender<S> {
             let method = crate::common::compact_json(&request.method_name());
             tracing::debug!(
                 "received {method} request: {}",
-                crate::common::compact_json(&request)
+                crate::common::compact_json(&loggable(&request))
             );
         }
         acp_send(request, &self.tx).await
@@ -706,5 +735,23 @@ mod tests {
                 }
             })
             .await;
+    }
+}
+
+#[cfg(test)]
+#[path = "gateway_log_tests.rs"]
+mod log_tests;
+
+#[cfg(test)]
+mod confirm_token_log_tests {
+    #[test]
+    fn the_logged_request_drops_the_confirm_token_and_keeps_the_rest() {
+        let request = serde_json::json!({
+            "sessionId": "s",
+            "_meta": { "fuigo/modelSwitchConfirm": "secret", "fuigo/modelSwitchSource": "picker" }
+        });
+        let logged = super::loggable(&request).to_string();
+        assert!(!logged.contains("secret") && !logged.contains("modelSwitchConfirm"));
+        assert!(logged.contains("modelSwitchSource"));
     }
 }

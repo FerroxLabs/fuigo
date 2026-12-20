@@ -641,11 +641,32 @@ impl SessionActor {
             );
             marks = fuigo_agent::prompt::user_message::fragment_marks(&out, &spans);
         }
+        // After the rules block, so its spans and marks do not move.
+        if let Some(block) = self.requestable_rules_block().await {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push('\n');
+            out.push_str(&block);
+            out.push('\n');
+        }
         self.last_announced_local_date
             .set(chrono::Local::now().date_naive());
         self.prefix_carries_fallback_date
             .set(prefix_carries_fallback_date);
         RenderedPrefix { text: out, marks }
+    }
+    /// The `<agent_requestable_workspace_rules>` block for the first message: one line per agent-fetched rule found at
+    /// start-up (R-61). In concise mode, which sends no touch reminders, it also lists by path the start-up files the
+    /// session-start check left out (R-88(1)). `None` when there are none.
+    pub(super) async fn requestable_rules_block(&self) -> Option<String> {
+        let bridge = self.agent.borrow().tool_bridge().clone();
+        requestable_rules_listing(
+            &bridge,
+            &self.session_info.cwd,
+            self.display_cwd.get().map(String::as_str),
+        )
+        .await
     }
     pub(super) fn gather_partitioned_rules(
         &self,
@@ -805,10 +826,8 @@ impl SessionActor {
                 config_count = state.configs.len(),
                 "gather_mcp_servers: snapshotting MCP state for user preamble render"
             );
-            state
-                .all_clients()
-                .map(|(n, c)| (n.clone(), std::sync::Arc::clone(c)))
-                .collect()
+            // Pooled servers too (R-442 (1)): their instructions are read, nothing is sent.
+            state.session_clients()
         };
         let mut entries: Vec<McpServerEntry> = Vec::with_capacity(clients.len());
         for (name, client) in &clients {
@@ -1089,5 +1108,59 @@ impl SessionActor {
             &image_paths,
             &original_user_message,
         ))
+    }
+}
+
+/// The `<agent_requestable_workspace_rules>` block for a session whose agent has `bridge`: see
+/// [`SessionActor::requestable_rules_block`]. Paths under `on_disk_cwd` are shown under `display_cwd`.
+pub(super) async fn requestable_rules_listing(
+    bridge: &fuigo_tools::bridge::ToolBridge,
+    on_disk_cwd: &str,
+    display_cwd: Option<&str>,
+) -> Option<String> {
+    let shown = |path: &std::path::Path| {
+        let path = path.display().to_string();
+        match display_cwd {
+            Some(display) => path.replace(on_disk_cwd, display),
+            None => path,
+        }
+    };
+    let rules: Vec<_> = bridge
+        .agent_requestable_rules()
+        .await
+        .into_iter()
+        .map(|rule| fuigo_agent::prompt::agents_md::RequestableRule {
+            file_path: shown(&rule.full_path),
+            description: rule.description.unwrap_or_default(),
+        })
+        .collect();
+    let late: Vec<String> = if fuigo_agent::builder::reminders_enabled(bridge).await {
+        Vec::new()
+    } else {
+        bridge
+            .dropped_instruction_paths()
+            .await
+            .iter()
+            .map(|path| shown(path.as_path()))
+            .collect()
+    };
+    fuigo_agent::prompt::user_message::format_agent_requestable_rules(&rules, &late)
+}
+
+/// A child's project-instructions message: its rules reminder and, in concise mode (no touch reminders to list them
+/// later), the requestable block a session's first message carries (R-103(4)).
+pub(super) async fn subagent_first_instructions(
+    agent: &fuigo_agent::Agent,
+    on_disk_cwd: &str,
+    display_cwd: Option<&str>,
+) -> Option<String> {
+    let reminder = agent.agents_md_user_reminder();
+    if fuigo_agent::builder::reminders_enabled(agent.tool_bridge()).await {
+        return reminder;
+    }
+    let listing = requestable_rules_listing(agent.tool_bridge(), on_disk_cwd, display_cwd).await;
+    match (reminder, listing) {
+        (Some(reminder), Some(listing)) => Some(format!("{reminder}\n\n{listing}")),
+        (reminder, listing) => reminder.or(listing),
     }
 }

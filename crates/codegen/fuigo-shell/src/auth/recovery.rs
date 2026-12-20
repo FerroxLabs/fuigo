@@ -39,6 +39,7 @@ pub(crate) fn manual_auth_reason(err: &AuthError) -> Option<ManualAuthReason> {
         AuthError::PinnedTeamMismatch { .. } => R::WrongTeam,
         // API-key lockouts are out of scope: this KPI tracks OIDC refresh failures forcing a re-login, not an admin disabling API-key auth
         AuthError::ApiKeyAuthDisabled
+        | AuthError::LaunchTokenExpired
         | AuthError::Refresh(RefreshTokenError::Transient(_))
         | AuthError::NotLoggedIn => {
             return None;
@@ -266,6 +267,10 @@ impl UnauthorizedRecovery {
 
     /// Walk the recovery steps and apply the team-pin policy gate.
     async fn resolve_next(&mut self) -> Result<FuigoAuth, AuthError> {
+        if super::is_launch_run() {
+            self.auth_manager.check_launch_token()?;
+            return Err(AuthError::ServerRejectedNoRecovery);
+        }
         // Team-pin gate: 401 recovery must not resurrect a wrong-team session (disk adoption, refresh, devbox mint) for the relay to reconnect with
         // Clear and reject on mismatch
         let auth = self.next_step_loop().await?;

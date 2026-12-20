@@ -26,7 +26,10 @@ pub(crate) fn fx() -> Fx {
 }
 
 fn stream(f: &Fx, mode: RgJsonMode) -> RgJsonStream {
-    RgJsonStream::new(mode, ResultFilter::new(&f.cwd, &["secrets/**".to_string()]))
+    RgJsonStream::new(
+        mode,
+        ResultFilter::new(&f.cwd, &f.cwd, &["secrets/**".to_string()]),
+    )
 }
 
 fn p(path: &str) -> String {

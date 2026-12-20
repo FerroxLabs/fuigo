@@ -1,0 +1,27 @@
+{
+  "type": "object",
+  "required": ["findings", "summary", "not_checked"],
+  "additionalProperties": false,
+  "properties": {
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["grade", "confidence", "path", "line", "title", "body"],
+        "additionalProperties": false,
+        "properties": {
+          "grade": { "enum": ["important", "pre-existing", "nit"] },
+          "confidence": { "enum": ["verified", "likely"] },
+          "path": { "type": "string" },
+          "line": { "type": "integer", "minimum": 1 },
+          "start_line": { "type": "integer", "minimum": 1 },
+          "title": { "type": "string" },
+          "body": { "type": "string" },
+          "suggestion": { "type": "string" }
+        }
+      }
+    },
+    "summary": { "type": "string" },
+    "not_checked": { "type": "string" }
+  }
+}

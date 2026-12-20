@@ -492,6 +492,7 @@ pub const PAGER_COMMAND_KEYS: &[&str] = &[
     "always-approve",
     "announcements",
     "auto",
+    "auto-mode-setup",
     "btw",
     "cd",
     "changelog",
@@ -507,6 +508,7 @@ pub const PAGER_COMMAND_KEYS: &[&str] = &[
     "copy",
     "cost",
     "dashboard",
+    "diff",
     "debug",
     "delete",
     "density",
@@ -548,6 +550,7 @@ pub const PAGER_COMMAND_KEYS: &[&str] = &[
     "minimal",
     "ml",
     "model",
+    "models",
     "multiline",
     "new",
     "onboarding",
@@ -559,6 +562,7 @@ pub const PAGER_COMMAND_KEYS: &[&str] = &[
     "plugins",
     "preferences",
     "prefs",
+    "presets",
     "privacy",
     "provider",
     "queue",
@@ -572,6 +576,7 @@ pub const PAGER_COMMAND_KEYS: &[&str] = &[
     "rewind",
     "scroll-debug",
     "session-info",
+    "status",
     "sessions",
     "settings",
     "share",
@@ -603,10 +608,25 @@ pub const PAGER_COMMAND_KEYS: &[&str] = &[
     "workflows",
     "yolo",
 ];
+/// The pager's `/remote` and its alias: a builtin (and reserved here) only in a build with a relay, so a skill of that
+/// name keeps its bare name in a build where remote control cannot run.
+pub const REMOTE_COMMAND_KEYS: &[&str] = &["rc", "remote"];
+
+/// [`PAGER_COMMAND_KEYS`] plus [`REMOTE_COMMAND_KEYS`] when `relay` (a relay is compiled in).
+pub fn pager_command_keys_with(relay: bool) -> impl Iterator<Item = &'static str> {
+    let remote: &[&str] = if relay { REMOTE_COMMAND_KEYS } else { &[] };
+    PAGER_COMMAND_KEYS.iter().chain(remote).copied()
+}
+
+/// The pager's trigger keys in this build.
+pub fn pager_command_keys() -> impl Iterator<Item = &'static str> {
+    pager_command_keys_with(crate::phone::RELAY_URL.is_some())
+}
+
 /// Unconditional reservations for `fuigo inspect`.
 /// Live advertising still includes currently gated-on shell builtins plus [`PAGER_COMMAND_KEYS`].
 static RESERVED_SLASH_NAMES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
-    let mut taken: HashSet<&'static str> = PAGER_COMMAND_KEYS.iter().copied().collect();
+    let mut taken: HashSet<&'static str> = pager_command_keys().collect();
     for builtin in BUILTIN_COMMANDS
         .iter()
         .chain(PROMPT_COMMANDS.iter())
@@ -671,7 +691,7 @@ impl<'a> EffectiveSkillCatalog<'a> {
             .flat_map(|builtin| {
                 std::iter::once(builtin.name).chain(builtin.aliases.iter().copied())
             })
-            .chain(PAGER_COMMAND_KEYS.iter().copied())
+            .chain(pager_command_keys())
             .map(slash_key)
             .collect();
         let candidates: Vec<_> = skills
@@ -1243,6 +1263,8 @@ pub(crate) async fn list_commands(
 /// Produced by `parse_skill_references()` when scanning user text for known `/{skill_name}` tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedSkillRef {
+    /// Stable within the same trimmed message even if other skills leave the catalog on retry.
+    offset: usize,
     /// The skill name (bare or qualified, as typed by the user).
     pub name: String,
     /// Arguments following this skill reference, up to the next skill or end-of-input.
@@ -1256,6 +1278,13 @@ pub(crate) struct ParsedSkillRef {
 }
 #[derive(Debug)]
 pub(super) enum SlashCommandOutcome {
+    Scheduler(Result<crate::extensions::task::SchedulerControl, &'static str>),
+    /// `/loop pause|resume|run <word>`: a control when `<word>` is a task of this session, else `prompt` schedules
+    /// the text as a prompt (`/loop run lint`). The turn decides, as it alone can list the session's tasks.
+    SchedulerTaskOrPrompt {
+        control: crate::extensions::task::SchedulerControl,
+        prompt: Box<SlashCommandOutcome>,
+    },
     /// Execute directly, no model round-trip.
     Builtin(BuiltinAction),
     /// One or more skills detected in user input.
@@ -1520,6 +1549,7 @@ fn parse_skill_references_with_catalog(
                     .map(|next| next.offset)
                     .unwrap_or(trimmed.len());
                 ParsedSkillRef {
+                    offset: hit.offset,
                     name: hit.typed_name.clone(),
                     args: trimmed[word_end..args_end].trim().to_string(),
                     skill_path: hit.skill.path.clone(),
@@ -1530,46 +1560,61 @@ fn parse_skill_references_with_catalog(
             .collect(),
     )
 }
-/// Load each parsed skill's SKILL.md, apply substitutions, and build the `<skill_information>` envelope.
-///
-/// Shared by turn start (prompt assembly in `process_conversation_turn`) and the mid-turn interjection drain.
-/// So a skill delivers identically whether it starts a turn or is force-sent into a running one.
-/// Returns `None` when no skill content loads (missing files are logged and skipped; the `<skills_referenced>` index still lists every parsed ref).
+pub(super) struct SkillFork {
+    pub offset: usize,
+    pub block: usize,
+    pub task: fuigo_tool_types::TaskToolInput,
+}
+
+/// The model sees inline bodies and completed Task results in slash order.
+pub(super) struct PreparedSkills {
+    pub blocks: Vec<String>,
+    pub forks: Vec<SkillFork>,
+    refs: Vec<(String, String)>,
+}
+
+impl PreparedSkills {
+    pub(super) fn render(&self) -> String {
+        use fuigo_tools::implementations::skills::skill::{SkillRef, build_skill_information};
+        let refs = self
+            .refs
+            .iter()
+            .map(|(name, path)| SkillRef { name, path })
+            .collect::<Vec<_>>();
+        build_skill_information(&self.blocks, &refs)
+    }
+}
+
+/// Expand inline bodies and record forks without executing anything during prompt preparation.
 pub(super) async fn build_skill_information_for_refs(
     parsed_skills: &[ParsedSkillRef],
     slash_skills: &[SkillInfo],
     session_id: &str,
-) -> Option<String> {
-    use fuigo_tools::implementations::skills::skill::{
-        SkillRef, SubstitutionContext, apply_substitutions, build_skill_block,
-        build_skill_information, load_skill_content,
-    };
-    let mut skill_blocks: Vec<String> = Vec::new();
+) -> Option<PreparedSkills> {
+    use fuigo_tools::implementations::skills::skill::{build_skill_block, load_skill_content};
+    let mut forks = Vec::new();
+    let mut skill_blocks = Vec::new();
+    let mut refs = Vec::new();
     for sk in parsed_skills {
-        let Some(info) = slash_skills.iter().find(|s| s.path == sk.skill_path) else {
-            continue;
-        };
+        let info = slash_skills.iter().find(|s| s.path == sk.skill_path);
+        let forked = info.is_some_and(|s| s.context.as_deref() == Some("fork"));
+        if !forked {
+            refs.push((sk.name.clone(), sk.skill_path.clone()));
+        }
+        let Some(info) = info else { continue };
         match load_skill_content(info).await {
             Ok(mut content) => {
-                let skill_dir = std::path::Path::new(&info.path)
-                    .parent()
-                    .and_then(|p| p.to_str());
-                let args = if sk.args.is_empty() {
-                    None
+                info.expand(&mut content, Some(&sk.args), Some(session_id));
+                if forked {
+                    forks.push(SkillFork {
+                        offset: sk.offset,
+                        block: skill_blocks.len(),
+                        task: info.fork_task(content),
+                    });
+                    skill_blocks.push(String::new());
                 } else {
-                    Some(sk.args.as_str())
-                };
-                apply_substitutions(
-                    &mut content,
-                    args,
-                    &SubstitutionContext {
-                        skill_dir,
-                        session_id: Some(session_id),
-                        plugin_root: info.plugin_root.as_deref(),
-                        plugin_data: info.plugin_data.as_deref(),
-                    },
-                );
-                skill_blocks.push(build_skill_block(&sk.name, &sk.args, &content));
+                    skill_blocks.push(build_skill_block(&sk.name, &sk.args, &content));
+                }
             }
             Err(e) => {
                 let body_less_product =
@@ -1593,14 +1638,11 @@ pub(super) async fn build_skill_information_for_refs(
     if skill_blocks.is_empty() {
         return None;
     }
-    let refs: Vec<SkillRef<'_>> = parsed_skills
-        .iter()
-        .map(|sk| SkillRef {
-            name: &sk.name,
-            path: &sk.skill_path,
-        })
-        .collect();
-    Some(build_skill_information(&skill_blocks, &refs))
+    Some(PreparedSkills {
+        blocks: skill_blocks,
+        forks,
+        refs,
+    })
 }
 /// Resolve one exact leading slash against only the child-visible skill catalog.
 ///
@@ -1623,12 +1665,13 @@ pub(super) fn resolve_model_authored_skill(
     let Some(skill) = catalog.skill_exact(command_name) else {
         return Ok(prompt_blocks);
     };
-    if !has_skill_loader {
+    if !has_skill_loader || skill.disable_model_invocation {
         return Ok(prompt_blocks);
     }
     Err(SlashCommandOutcome::InvokeSkill {
         blocks: prompt_blocks,
         skills: vec![ParsedSkillRef {
+            offset: 0,
             name: command_name.to_string(),
             args: args.to_string(),
             skill_path: skill.path.clone(),
@@ -1662,8 +1705,16 @@ pub(super) fn resolve_human_intent(
         .find(|c| slash_key(c.name) == command_key)
         && availability.allows(prompt_cmd.gate)
     {
+        let mut task_control = None;
         let mut blocks = match prompt_cmd.name {
-            "loop" => build_loop_prompt_blocks(args, loop_fire_mode),
+            "loop" => match crate::extensions::task::SchedulerControl::parse_loop(args) {
+                Some(Ok(control)) if control.prompt_word().is_some() => {
+                    task_control = Some(control);
+                    build_loop_prompt_blocks(args, loop_fire_mode)
+                }
+                Some(action) => return Err(SlashCommandOutcome::Scheduler(action)),
+                None => build_loop_prompt_blocks(args, loop_fire_mode),
+            },
             other => {
                 unreachable!("prompt-only command /{other} has no resolver wired in resolve()")
             }
@@ -1680,9 +1731,16 @@ pub(super) fn resolve_human_intent(
                 serde_json::Value::String(display_text),
             );
         }
-        return Err(SlashCommandOutcome::InvokeSkill {
+        let prompt = SlashCommandOutcome::InvokeSkill {
             blocks,
             skills: vec![],
+        };
+        return Err(match task_control {
+            Some(control) => SlashCommandOutcome::SchedulerTaskOrPrompt {
+                control,
+                prompt: Box::new(prompt),
+            },
+            None => prompt,
         });
     }
     let catalog = EffectiveCommandCatalog::build(skills, availability, workflows);

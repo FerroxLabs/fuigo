@@ -291,6 +291,9 @@ impl FuigoComConfig {
             || self.force_login_team_uuid.is_some()
             || env_lockdown_forced()
     }
+    pub fn allows_acp_terminal_login(&self) -> bool {
+        !self.api_key_auth_disabled() && self.preferred_method != Some(PreferredAuthMethod::Oidc)
+    }
     /// When `preferred_method = api_key`, automatic OIDC paths (devbox mint, interactive browser login, external auth provider) must not run.
     /// The pin is fail-closed; explicit `fuigo login --devbox` and `--api-key` bypass it.
     pub(crate) fn blocks_automatic_oidc(&self) -> bool {

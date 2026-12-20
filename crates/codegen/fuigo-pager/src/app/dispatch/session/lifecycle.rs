@@ -43,6 +43,7 @@ pub(crate) fn take_deferred_model_switch(
         model_id,
         mut effort,
         prev_model_id,
+        source,
     }) = stashed
     {
         let effort_error = match cli_effort_token {
@@ -62,6 +63,7 @@ pub(crate) fn take_deferred_model_switch(
                 model_id,
                 effort,
                 prev_model_id,
+                source,
             }),
             effort_error,
         };
@@ -88,6 +90,7 @@ pub(crate) fn take_deferred_model_switch(
                 model_id: current,
                 effort: Some(effort),
                 prev_model_id: None,
+                source: "picker",
             }),
             effort_error: None,
         },
@@ -251,6 +254,14 @@ fn abandon_agent_as_unused_husk(app: &mut AppView, id: AgentId) -> Vec<Effect> {
     if app.home_session_agent == Some(id) {
         app.home_session_agent = None;
     }
+    // Side tabs and saved answers are session content: keep the session, no longer a husk.
+    if app
+        .agents
+        .get(&id)
+        .is_some_and(crate::views::dashboard::row::has_btw_content)
+    {
+        return vec![];
+    }
     let (session_id, cwd) = app
         .agents
         .get(&id)
@@ -317,6 +328,20 @@ pub(crate) fn reveal_home_session_for_peer_delivery(app: &mut AppView, id: Agent
         return;
     }
     reveal_home_session(app);
+    if app.optimistic_home_husk == Some(id) {
+        app.optimistic_home_husk = None;
+    }
+}
+/// A phone acted on session `id` (a prompt, an answer, or `new` from it; R-441 (1)): it is no longer an unused husk,
+/// whatever view is open, so no Ctrl+N, resume or load deletes it; on Welcome it comes on screen as for a peer message.
+pub(crate) fn keep_session_a_phone_used(app: &mut AppView, id: AgentId) {
+    if app.home_session_agent == Some(id) {
+        if matches!(app.active_view, ActiveView::Welcome) {
+            reveal_home_session(app);
+        } else {
+            app.home_session_agent = None;
+        }
+    }
     if app.optimistic_home_husk == Some(id) {
         app.optimistic_home_husk = None;
     }
@@ -464,6 +489,60 @@ pub(in crate::app::dispatch) fn dispatch_new_session_inner_with_id(
     };
     let mut effects = unregister_session_effect(previous_session_id);
     reseed_tip_for_new_session(app);
+    let (yolo_mode, auto_mode) = (app.default_yolo, inherit_auto_mode(app));
+    let agent_id = register_new_agent(
+        app,
+        effective_cwd.clone(),
+        inherit_worktree,
+        yolo_mode,
+        auto_mode,
+    );
+    if hidden {
+        app.home_session_agent = Some(agent_id);
+        app.optimistic_home_husk = Some(agent_id);
+    } else {
+        switch_to_agent(app, agent_id, SwitchCause::New);
+        if app.screen_mode.is_minimal() {
+            app.minimal_state.welcome_pending = true;
+        }
+    }
+    // The hidden home must not steal a leftover `/chat` intent; the reveal path re-reads it.
+    let chat_kind = if hidden {
+        false
+    } else {
+        consume_chat_kind(app)
+    };
+    if let Some(agent) = app.agents.get_mut(&agent_id) {
+        agent.chat_kind = chat_kind;
+        agent.conversation_entry = chat_kind;
+        agent.apply_credit_balance(app.credit_balance.clone(), app.auto_topup.clone());
+        agent.mcp_init_progress = Some(McpInitProgress {
+            total: 0,
+            connected: 0,
+            started_at: Instant::now(),
+        });
+        agent.session.prompt_history_loading = true;
+    }
+    let preferred_session_id = app.deferred_startup.preferred_session_id.take();
+    effects.push(Effect::CreateSession {
+        agent_id,
+        cwd: effective_cwd,
+        model_id,
+        permission_mode_override: None,
+        preferred_session_id,
+        chat_kind,
+    });
+    (agent_id, effects)
+}
+/// Register a fresh top-level agent for `cwd` with the given permission flags and return its id: the core shared by
+/// [`dispatch_new_session_inner_with_id`] and [`create_session_from`]. It switches no view and creates no session.
+fn register_new_agent(
+    app: &mut AppView,
+    cwd: std::path::PathBuf,
+    is_worktree: bool,
+    yolo_mode: bool,
+    auto_mode: bool,
+) -> AgentId {
     let agent_id = AgentId(app.next_agent_id);
     app.next_agent_id += 1;
     let mut scrollback = app.new_scrollback();
@@ -475,13 +554,13 @@ pub(in crate::app::dispatch) fn dispatch_new_session_inner_with_id(
             models: app.models.clone(),
             state: AgentState::Idle,
             tracker: AcpUpdateTracker::new(),
-            cwd: effective_cwd.clone(),
-            is_worktree: inherit_worktree,
+            cwd,
+            is_worktree,
             forked_from: None,
             pending_prompts: std::collections::VecDeque::new(),
             next_queue_id: 0,
-            yolo_mode: app.default_yolo,
-            auto_mode: inherit_auto_mode(app),
+            yolo_mode,
+            auto_mode,
             prompt_history: Vec::new(),
             prompt_history_loading: false,
             loading_replay: false,
@@ -537,42 +616,47 @@ pub(in crate::app::dispatch) fn dispatch_new_session_inner_with_id(
             .set_plugins_visible(!app.appearance.disable_plugins);
         agent.active_pane = ActivePane::Prompt;
     }
-    if hidden {
-        app.home_session_agent = Some(agent_id);
-        app.optimistic_home_husk = Some(agent_id);
+    agent_id
+}
+
+/// The `new` verb of the phone (W-REMOTE 3.4): a new top-level session in the cwd and worktree of `source`, a session
+/// already open in this pager (so its folder already passed folder trust), with its current model and permission mode.
+/// It never reads the dashboard's staged model or mode, never opens the worktree dialog, and leaves `active_view` and
+/// the dashboard focus as they are: the terminal sees a new row. `None` when `source` is not open here.
+pub(crate) fn create_session_from(
+    app: &mut AppView,
+    source: AgentId,
+) -> Option<(AgentId, Vec<Effect>)> {
+    use crate::app::actions::PermissionModeKind;
+    let source = app.agents.get(&source)?;
+    let cwd = source.session.cwd.clone();
+    let is_worktree = source.session.is_worktree;
+    let model_id = source.session.models.current.clone();
+    // A policy that blocks always-approve wins over the source's mode, as it does at every launch.
+    let yolo_mode = source.session.yolo_mode && app.yolo_policy_block.is_none();
+    let auto_mode = !yolo_mode && source.session.auto_mode && app.auto_mode_gate;
+    let mode = if yolo_mode {
+        PermissionModeKind::AlwaysApprove
+    } else if auto_mode {
+        PermissionModeKind::Auto
     } else {
-        switch_to_agent(app, agent_id, SwitchCause::New);
-        if app.screen_mode.is_minimal() {
-            app.minimal_state.welcome_pending = true;
-        }
-    }
-    // The hidden home must not steal a leftover `/chat` intent; the reveal path re-reads it.
-    let chat_kind = if hidden {
-        false
-    } else {
-        consume_chat_kind(app)
+        PermissionModeKind::Ask
     };
+    let agent_id = register_new_agent(app, cwd.clone(), is_worktree, yolo_mode, auto_mode);
     if let Some(agent) = app.agents.get_mut(&agent_id) {
-        agent.chat_kind = chat_kind;
-        agent.conversation_entry = chat_kind;
-        agent.apply_credit_balance(app.credit_balance.clone(), app.auto_topup.clone());
-        agent.mcp_init_progress = Some(McpInitProgress {
-            total: 0,
-            connected: 0,
-            started_at: Instant::now(),
-        });
         agent.session.prompt_history_loading = true;
     }
-    let preferred_session_id = app.deferred_startup.preferred_session_id.take();
-    effects.push(Effect::CreateSession {
+    Some((
         agent_id,
-        cwd: effective_cwd,
-        model_id,
-        permission_mode_override: None,
-        preferred_session_id,
-        chat_kind,
-    });
-    (agent_id, effects)
+        vec![Effect::CreateSession {
+            agent_id,
+            cwd,
+            model_id,
+            permission_mode_override: Some(mode),
+            preferred_session_id: None,
+            chat_kind: false,
+        }],
+    ))
 }
 /// Exit the current session and return to the welcome screen.
 pub(in crate::app::dispatch) fn dispatch_exit_session(app: &mut AppView) -> Vec<Effect> {
@@ -1122,6 +1206,7 @@ pub(in crate::app::dispatch) fn dispatch_new_worktree_session(
         git_ref,
         model_id,
         permission_mode_override: None,
+        at_turn: None,
         preferred_session_id,
         chat_kind,
     });
@@ -1264,6 +1349,8 @@ pub(in crate::app::dispatch) fn handle_session_created(
                 model_id: switch.model_id,
                 effort: switch.effort,
                 prev_model_id: switch.prev_model_id,
+                source: switch.source,
+                confirm_token: None,
             });
         }
         if let Some(mode) = deferred_mode {
@@ -1386,6 +1473,8 @@ pub(in crate::app::dispatch) fn handle_worktree_session_created(
                 model_id: switch.model_id,
                 effort: switch.effort,
                 prev_model_id: switch.prev_model_id,
+                source: switch.source,
+                confirm_token: None,
             });
         }
         if let Some(mode) = deferred_mode {
@@ -1450,42 +1539,13 @@ fn take_orphan_input(
 ) -> Option<crate::views::prompt_widget::StashedPrompt> {
     let agent = app.agents.get_mut(&agent_id)?;
     let queued: Vec<_> = agent.session.pending_prompts.drain(..).collect();
-    let composer = agent.prompt.stash();
-    let mut text = String::new();
-    let mut images = Vec::new();
-    let mut chips: Vec<crate::app::agent::ChipElement> = Vec::new();
-    let mut append = |part: &str,
-                      part_images: Vec<crate::prompt_images::PastedImage>,
-                      part_chips: Vec<crate::app::agent::ChipElement>| {
-        if part.trim().is_empty() && part_images.is_empty() {
-            return;
-        }
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        let offset = text.len();
-        text.push_str(part);
-        images.extend(part_images);
-        chips.extend(
-            part_chips
-                .into_iter()
-                .map(|chip| crate::app::agent::ChipElement {
-                    range: chip.range.start + offset..chip.range.end + offset,
-                    ..chip
-                }),
-        );
-    };
-    for queued in queued {
-        append(&queued.text, queued.images, queued.chip_elements);
-    }
-    let (composer_text, composer_images, composer_chips) = composer.into_submission();
-    append(&composer_text, composer_images, composer_chips);
-    if text.trim().is_empty() && images.is_empty() {
-        return None;
-    }
-    Some(crate::views::prompt_widget::StashedPrompt::from_submission(
-        text, images, chips,
-    ))
+    let composer = agent.prompt.stash().into_submission();
+    super::super::modes::join_submissions(
+        queued
+            .into_iter()
+            .map(|row| (row.text.text, row.images, row.chip_elements))
+            .chain(std::iter::once(composer)),
+    )
 }
 /// Put salvaged input back into whichever prompt the user is now looking at.
 /// Text already in that prompt is kept after the salvaged text.
@@ -1510,22 +1570,10 @@ fn return_orphan_input(
         prompt.restore(salvaged);
         return;
     }
-    let (existing_text, existing_images, existing_chips) = existing.into_submission();
-    let (text, mut images, mut chips) = salvaged.into_submission();
-    let offset = text.len() + 1;
-    let merged = format!("{text}\n{existing_text}");
-    images.extend(existing_images);
-    chips.extend(
-        existing_chips
-            .into_iter()
-            .map(|chip| crate::app::agent::ChipElement {
-                range: chip.range.start + offset..chip.range.end + offset,
-                ..chip
-            }),
-    );
-    prompt.restore(crate::views::prompt_widget::StashedPrompt::from_submission(
-        merged, images, chips,
-    ));
+    let parts = [salvaged.into_submission(), existing.into_submission()];
+    if let Some(joined) = super::super::modes::join_submissions(parts) {
+        prompt.restore(joined);
+    }
 }
 /// Failed plain `CreateSession`: drop orphan placeholders, clear the starting-session spinner, and report the error.
 /// The report is a toast when an agent remains; on the welcome screen, which has no toast, it is a startup warning.
@@ -1546,7 +1594,22 @@ pub(in crate::app::dispatch) fn handle_session_failed(
         .agents
         .get(&agent_id)
         .is_some_and(|a| a.session.session_id.is_none() && a.session.forked_from.is_none());
-    if is_orphan {
+    // W-TUI-115 (R-193): a tab opened to implement an approved plan stays, with the plan in its own prompt box.
+    let keeps_plan = is_orphan
+        && app
+            .agents
+            .get(&agent_id)
+            .is_some_and(|a| a.holds_approved_plan);
+    if keeps_plan {
+        let plan = take_orphan_input(app, agent_id);
+        if let Some(agent) = app.agents.get_mut(&agent_id) {
+            agent.load_failed = true;
+            if let Some(plan) = plan {
+                agent.prompt.restore(plan);
+            }
+        }
+    }
+    if is_orphan && !keeps_plan {
         let failed_was_active = matches!(app.active_view, ActiveView::Agent(id) if id == agent_id);
         let fallback = app.agents.keys().copied().find(|id| *id != agent_id);
         let salvaged = take_orphan_input(app, agent_id);
@@ -1693,8 +1756,22 @@ pub(in crate::app::dispatch) fn handle_switch_model_complete(
     result: Result<(), SwitchModelError>,
     prev_model_id: Option<acp::ModelId>,
 ) -> Vec<Effect> {
+    // F4 B4: a hook's `ask` refuses this attempt like any other refusal (same rollback), then asks the user.
+    let (result, hook_ask) = match result {
+        Err(SwitchModelError::HookAsk {
+            reason,
+            confirm_token,
+            source,
+        }) => (
+            Err(SwitchModelError::Other(format!(
+                "a PreModelSwitch hook asks to confirm: {reason}"
+            ))),
+            Some((reason, confirm_token, source)),
+        ),
+        other => (other, None),
+    };
     let mut app_model_rollback: Option<acp::ModelId> = None;
-    let effects = if let Some(agent) = app.agents.get_mut(&agent_id) {
+    let mut effects = if let Some(agent) = app.agents.get_mut(&agent_id) {
         agent.session.model_switch_pending = false;
         let mut effects = match result {
             Ok(()) => {
@@ -1741,6 +1818,7 @@ pub(in crate::app::dispatch) fn handle_switch_model_complete(
                 let display_name = agent.session.models.display_name_for(&model_id);
                 return open_agent_type_mismatch_question(app, model_id, effort, &display_name);
             }
+            Err(SwitchModelError::HookAsk { .. }) => unreachable!("mapped to Other above"),
             Err(SwitchModelError::Other(msg)) => {
                 agent
                     .scrollback
@@ -1780,7 +1858,119 @@ pub(in crate::app::dispatch) fn handle_switch_model_complete(
     {
         app.models.set_current(prev, None);
     }
+    if let Some((reason, confirm_token, source)) = hook_ask {
+        effects.extend(open_model_switch_confirm_question(
+            app,
+            agent_id,
+            model_id,
+            effort,
+            &reason,
+            confirm_token,
+            source,
+        ));
+    }
     effects
+}
+/// F4 B4: the yes/no dialog for a `PreModelSwitch` hook's `ask`, on the agent that asked for the switch.
+fn open_model_switch_confirm_question(
+    app: &mut AppView,
+    agent_id: AgentId,
+    model_id: acp::ModelId,
+    effort: Option<ReasoningEffort>,
+    reason: &str,
+    confirm_token: crate::app::actions::SecretKey,
+    source: &'static str,
+) -> Vec<Effect> {
+    use crate::views::question_view::{LocalQuestionKind, QuestionViewState};
+    use fuigo_tools::implementations::fuigo_build::ask_user_question::{Question, QuestionOption};
+    let Some(agent) = app.agents.get_mut(&agent_id) else {
+        return vec![];
+    };
+    if agent.question_view.is_some() {
+        app.show_toast("Finish answering the current question first");
+        return vec![];
+    }
+    // The settings modal that started the switch must not keep the keyboard over the dialog.
+    agent.active_modal = None;
+    let model_name = agent.session.models.display_name_for(&model_id);
+    let question = Question {
+        question: format!("A hook asks you to confirm switching to {model_name}: {reason}"),
+        id: None,
+        options: vec![
+            QuestionOption {
+                label: "Yes".into(),
+                description: format!("Switch to {model_name}"),
+                preview: None,
+                id: None,
+            },
+            QuestionOption {
+                label: "No".into(),
+                description: "Keep the current model".into(),
+                preview: None,
+                id: None,
+            },
+        ],
+        multi_select: Some(false),
+    };
+    let stashed = agent.prompt.stash();
+    let state = QuestionViewState::new(
+        format!("model-switch-confirm-{}", uuid::Uuid::new_v4()),
+        vec![question],
+        stashed,
+    )
+    .with_local_kind(LocalQuestionKind::ModelSwitchConfirm {
+        model_id,
+        effort,
+        confirm_token,
+        source,
+    })
+    .with_no_freeform();
+    agent.question_view = Some(state);
+    agent.prompt.set_text("");
+    vec![]
+}
+/// F4 B4: a yes resends the switch once with the hook's confirm token; the hooks run again, so a deny still wins.
+pub(in crate::app::dispatch) fn dispatch_model_switch_confirm_answered(
+    app: &mut AppView,
+    confirmed: bool,
+    model_id: acp::ModelId,
+    effort: Option<ReasoningEffort>,
+    confirm_token: crate::app::actions::SecretKey,
+    source: &'static str,
+) -> Vec<Effect> {
+    let ActiveView::Agent(agent_id) = app.active_view else {
+        return vec![];
+    };
+    let Some(agent) = app.agents.get_mut(&agent_id) else {
+        return vec![];
+    };
+    let (true, Some(session_id)) = (confirmed, agent.session.session_id.clone()) else {
+        return vec![];
+    };
+    if source == "limit" {
+        if agent
+            .limit_prompt
+            .as_ref()
+            .and_then(|limit| limit.failover.as_deref())
+            != Some(model_id.0.as_ref())
+        {
+            return vec![];
+        }
+        return agent
+            .choose_limit(true, Some(confirm_token))
+            .into_iter()
+            .collect();
+    }
+    agent.session.model_switch_pending = true;
+    vec![Effect::SwitchModel {
+        agent_id,
+        session_id,
+        model_id,
+        effort,
+        prev_model_id: None,
+        source,
+        confirm_token: Some(confirm_token),
+    }]
 }
 pub(in crate::app::dispatch) fn dispatch_agent_type_mismatch_answered(
     app: &mut AppView,
@@ -1799,6 +1989,7 @@ pub(in crate::app::dispatch) fn dispatch_agent_type_mismatch_answered(
                     model_id,
                     effort,
                     prev_model_id: None,
+                    source: "picker",
                 });
             }
         }

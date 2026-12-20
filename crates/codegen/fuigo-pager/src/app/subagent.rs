@@ -44,6 +44,8 @@ pub struct SubagentInfo {
     /// Whether the context was normalized into `<background_context>`.
     pub context_normalized: bool,
     pub parent_prompt_id: Option<Arc<str>>,
+    /// Session id of the subagent that spawned this one; `None` when the main session did.
+    pub parent_subagent_id: Option<Arc<str>>,
     pub started_at: Instant,
     /// Latest progress/finish update, else `started_at`; the dashboard's "last activity" sort key.
     pub last_progress_at: Instant,
@@ -380,6 +382,7 @@ pub(crate) mod test_support {
             workflow_run_id: None,
             context_normalized: false,
             parent_prompt_id: None,
+            parent_subagent_id: None,
             started_at: std::time::Instant::now(),
             last_progress_at: std::time::Instant::now(),
             finished: false,
@@ -553,11 +556,15 @@ fn restore_or_finalize_after_replay(
     }
     let parent_turn_running =
         parent.session.state.is_turn_running() || parent.session.state.is_cancelling();
+    let tokens = parent
+        .subagent_sessions
+        .get(child_sid)
+        .and_then(|info| info.tokens_used);
     if let Some(child_view) = parent.subagent_views.get_mut(child_sid) {
         match finished_elapsed {
             // No footer on a failed rebuild (retry re-applies it) or restored content (already stamped; appending doubles it)
             Some(elapsed) if outcome.is_ok() && !restored => {
-                finalize_finished_child_view(child_view, elapsed)
+                finalize_finished_child_view(child_view, elapsed, tokens)
             }
             Some(_) => {}
             None if !parent_turn_running => {
@@ -722,13 +729,14 @@ pub(crate) fn evict_finished_child_view(
     EvictOutcome::Evicted
 }
 
-/// Finalize a finished child view: end the turn and append the `TurnCompleted` footer.
+/// Finalize a finished child view: end the turn and append the `TurnCompleted` footer, with the child's token count.
 ///
 /// Idempotent on the *trailing* footer: a re-finalized child must not get a second completed line.
 /// An earlier turn's `TurnCompleted` deeper in the transcript must not suppress a later turn's footer.
 pub(crate) fn finalize_finished_child_view(
     child_view: &mut crate::app::agent_view::AgentView,
     elapsed: std::time::Duration,
+    tokens: Option<u64>,
 ) {
     child_view
         .session
@@ -754,6 +762,7 @@ pub(crate) fn finalize_finished_child_view(
         .push_block(crate::scrollback::block::RenderBlock::session_event(
             crate::scrollback::blocks::SessionEvent::TurnCompleted {
                 elapsed: Some(elapsed),
+                tokens,
             },
         ));
 }

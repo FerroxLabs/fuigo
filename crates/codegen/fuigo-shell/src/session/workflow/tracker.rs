@@ -147,7 +147,20 @@ pub struct WorkflowAgentRow {
     pub duration_ms: u64,
 }
 
+pub(crate) const MAX_AUTO_RESUMES: u8 = 3;
 pub(crate) const WORKFLOW_AGENT_ROWS_MAX: usize = 256;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct LimitPause {
+    pub seq: u64,
+    pub hit: crate::sampling::LimitHit,
+    pub paused_at_ms: i64,
+    pub tried_failover: bool,
+    #[serde(default)]
+    pub auto_resumes: u8,
+    #[serde(default)]
+    pub switch_refused: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowRunState {
@@ -173,6 +186,10 @@ pub struct WorkflowRunState {
     pub elapsed_ms_floor: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) limit_pause: Option<LimitPause>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<WorkflowHistoryEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -181,6 +198,26 @@ pub struct WorkflowRunState {
     pub result_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<WorkflowAgentRow>,
+    /// Restart evidence (design F1 §3.2): engine seq -> the child agent id, acked before the child is
+    /// dispatched and never evicted (bounded by the run's agent budget). A new run starts at `Some(empty)`,
+    /// which is always written. `None` (absent, or dropped by a 1.0.50 rewrite) is a legacy run: it stays
+    /// `None` for life and its unmatched intents stay unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatched: Option<std::collections::BTreeMap<u64, String>>,
+    /// R-40: the seqs of the host call whose error failed the run (empty when none did). Kept through resume and
+    /// restart, so every resume recomputes its recovery from it. `None`: a failure recorded before R-40, which
+    /// falls back to trailing-only recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escaped: Option<std::ops::Range<u64>>,
+    /// The trusted built-in resolved at launch. Inline script text and display names confer no privileges on resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin: Option<String>,
+    /// The copies of the repository its agents made, by their ids in the worktree database.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<(String, String)>,
+    /// The winner's id, or its absolute path when no recorded copy matches it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_copy: Option<String>,
 }
 
 impl WorkflowRunState {
@@ -188,7 +225,7 @@ impl WorkflowRunState {
         self.revision = self.revision.saturating_add(1);
     }
 
-    fn record_event(&mut self, event: &str, detail: Option<String>) {
+    pub(crate) fn record_event(&mut self, event: &str, detail: Option<String>) {
         self.advance_revision();
         self.history.push(WorkflowHistoryEntry {
             event: event.to_string(),
@@ -260,10 +297,17 @@ impl WorkflowTracker {
             agent_usage_incomplete: false,
             elapsed_ms_floor: 0,
             pause_message: None,
+            resume_at_ms: None,
+            limit_pause: None,
             history: Vec::new(),
             journal_path,
             result_summary: None,
             agents: Vec::new(),
+            dispatched: Some(std::collections::BTreeMap::new()),
+            escaped: None,
+            builtin: None,
+            copies: Vec::new(),
+            best_copy: None,
         };
         state.record_event("workflow_started", None);
         self.runs.push(TrackedRun {
@@ -272,6 +316,41 @@ impl WorkflowTracker {
             execution_epoch: 0,
         });
         state
+    }
+
+    /// See [`WorkflowRunState::builtin`].
+    pub(crate) fn set_builtin(&mut self, run_id: &str, name: String) -> Option<WorkflowRunState> {
+        let run = self.run_mut(run_id)?;
+        run.state.builtin = Some(name);
+        run.state.advance_revision();
+        Some(run.state.clone())
+    }
+
+    /// Records what [`super::copies::find`] found. A run stopped by the model's own tool counts as reported; one that left
+    /// copies is reported once more, so the user hears of them.
+    pub(crate) fn set_copies(
+        &mut self,
+        run_id: &str,
+        copies: Vec<(String, String)>,
+        winner: Option<&str>,
+    ) {
+        let Some(run) = self.run_mut(run_id) else {
+            return;
+        };
+        run.state.best_copy = winner.map(|winner| {
+            copies
+                .iter()
+                .find(|(_, path)| path == winner)
+                .map_or_else(|| winner.to_owned(), |(id, _)| id.clone())
+        });
+        let left = !copies.is_empty();
+        if run.state.copies != copies {
+            run.state.copies = copies;
+            run.state.advance_revision();
+        }
+        if left {
+            self.reported_terminal_run_ids.remove(run_id);
+        }
     }
 
     pub(crate) fn resume_run(
@@ -297,6 +376,10 @@ impl WorkflowTracker {
             run.state.agent_budget = Some(budget);
         }
         run.state.status = WorkflowRunStatus::Active;
+        run.state.resume_at_ms = None;
+        run.state.limit_pause = None;
+        // The watcher refreshes these after the resumed run's children have drained.
+        run.state.copies.clear();
         run.state.pause_message = None;
         run.state.result_summary = None;
         for agent in &mut run.state.agents {
@@ -433,6 +516,41 @@ impl WorkflowTracker {
         label
     }
 
+    /// Upserts the acked `seq -> child` evidence and returns the state to persist with an ack plus the seq's
+    /// previous record, or `None` when there is nothing to ack (a legacy `None` run, which stays `None`, or an
+    /// untracked run). The revision advances under the same lock, so every later persist is a newer clone.
+    pub(crate) fn record_dispatched(
+        &mut self,
+        run_id: &str,
+        seq: u64,
+        agent_id: &str,
+    ) -> Option<(WorkflowRunState, Option<String>)> {
+        let run = self.run_mut(run_id)?;
+        let previous = run
+            .state
+            .dispatched
+            .as_mut()?
+            .insert(seq, agent_id.to_string());
+        run.state.advance_revision();
+        Some((run.state.clone(), previous))
+    }
+
+    /// Puts a seq's record back after its ack failed or was stopped before dispatch (R-12(a)), so no later state
+    /// names a child that never started. The new revision outranks the abandoned write.
+    pub(crate) fn restore_dispatched(&mut self, run_id: &str, seq: u64, previous: Option<String>) {
+        let Some(run) = self.run_mut(run_id) else {
+            return;
+        };
+        let Some(dispatched) = run.state.dispatched.as_mut() else {
+            return;
+        };
+        match previous {
+            Some(child) => dispatched.insert(seq, child),
+            None => dispatched.remove(&seq),
+        };
+        run.state.advance_revision();
+    }
+
     /// Contract retries spawn a new child session per attempt.
     /// The row must follow so live progress lookups and transcript clicks resolve to the current child.
     pub(crate) fn rebind_agent_id(&mut self, run_id: &str, agent_id: &str, new_agent_id: &str) {
@@ -467,6 +585,23 @@ impl WorkflowTracker {
     pub(crate) fn log_message(&mut self, run_id: &str, message: &str) -> Option<WorkflowRunState> {
         let run = self.run_mut(run_id)?;
         run.state.record_event("log", Some(message.to_string()));
+        Some(run.state.clone())
+    }
+
+    pub(crate) fn pause_limit(
+        &mut self,
+        run_id: &str,
+        pause: LimitPause,
+        message: String,
+    ) -> Option<WorkflowRunState> {
+        let run = self.run_mut(run_id)?;
+        run.fold_elapsed();
+        run.state.status = WorkflowRunStatus::BackOffPaused;
+        run.state.resume_at_ms = pause.hit.reset_at.map(|reset| reset.timestamp_millis());
+        run.state.limit_pause = Some(pause);
+        run.state.pause_message = Some(message);
+        run.state
+            .record_event("workflow_paused", Some("limit".into()));
         Some(run.state.clone())
     }
 
@@ -507,6 +642,16 @@ impl WorkflowTracker {
         &mut self,
         run_id: &str,
         outcome: &WorkflowOutcome,
+    ) -> Option<WorkflowRunState> {
+        self.apply_outcome_escaped(run_id, outcome, None)
+    }
+
+    /// [`Self::apply_outcome`]; a `Failed` outcome also records `escaped`, the call that ended the run (R-40).
+    pub(crate) fn apply_outcome_escaped(
+        &mut self,
+        run_id: &str,
+        outcome: &WorkflowOutcome,
+        escaped: Option<std::ops::Range<u64>>,
     ) -> Option<WorkflowRunState> {
         let run = self.run_mut(run_id)?;
         run.fold_elapsed();
@@ -552,10 +697,15 @@ impl WorkflowTracker {
             }
             WorkflowOutcome::Cancelled => {
                 run.state.status = WorkflowRunStatus::Cancelled;
+                if run.state.limit_pause.take().is_some() {
+                    run.state.resume_at_ms = None;
+                    run.state.pause_message = None;
+                }
                 run.state.record_event("workflow_cancelled", None);
             }
             WorkflowOutcome::Failed { error } => {
                 run.state.status = WorkflowRunStatus::Failed;
+                run.state.escaped = escaped;
                 let error = capped_pause_message(error.clone());
                 run.state.pause_message = Some(error.clone());
                 run.state.record_event("workflow_failed", Some(error));
@@ -615,16 +765,20 @@ impl WorkflowTracker {
                         Some("unresolved reservations charged on restore".into()),
                     );
                 }
+                if state.builtin.as_deref() == Some("best-of-n") && state.status != WorkflowRunStatus::Complete
+                    && let Some(copies) = super::copies::find(&state.run_id)
+                {
+                    state.copies = copies;
+                }
                 if state.status == WorkflowRunStatus::Active {
-                    state.status = WorkflowRunStatus::Interrupted;
-                    state.pause_message = Some(
-                        "the session ended while this workflow was active; start a new run"
-                            .to_string(),
-                    );
-                    state.record_event(
-                        "workflow_interrupted",
-                        Some("restored_without_stable_operation_identity".into()),
-                    );
+                    // Resumable: completed calls replay from the journal and in-flight agents reconcile on the
+                    // acked `dispatched` evidence. A legacy journal still refuses at its boundary on resume.
+                    state.status = WorkflowRunStatus::InfraPaused;
+                    state.pause_message = Some(format!(
+                        "Fuigo restarted while this workflow ran; /workflow resume {} continues from its journal",
+                        state.name
+                    ));
+                    state.record_event("workflow_paused", Some("restart".into()));
                 }
                 let mut cancelled_ghost = false;
                 for agent in &mut state.agents {
@@ -863,17 +1017,66 @@ mod tests {
         assert_eq!(t.get(&id).unwrap().agents[0].state, "done");
     }
 
+    /// F1 §3.2: a restart pauses an active run instead of ending it, so `/workflow resume` continues it.
     #[test]
-    fn snapshot_restore_marks_active_non_resumable_interrupted() {
+    fn snapshot_restore_turns_active_into_resumable_infra_paused() {
         let (t, _) = tracker_with_run();
-        let restored = WorkflowTracker::from_snapshot(t.snapshot());
+        let mut restored = WorkflowTracker::from_snapshot(t.snapshot());
         let run = restored.get("wf_1").unwrap();
-        assert_eq!(run.status, WorkflowRunStatus::Interrupted);
-        assert!(!run.status.is_paused());
+        assert_eq!(run.status, WorkflowRunStatus::InfraPaused);
+        assert!(run.status.is_resumable());
+        assert!(
+            run.pause_message
+                .as_deref()
+                .is_some_and(|m| m.contains("/workflow resume")),
+            "{:?}",
+            run.pause_message
+        );
+        assert_eq!(
+            restored.resume_run("wf_1", None).unwrap().status,
+            WorkflowRunStatus::Active
+        );
+    }
+
+    /// F1 §3.2: a new run writes `dispatched: {}`; a 1.0.50 state (no field) loads as `None` and a spawn into it
+    /// records nothing, so it stays `None` for life.
+    #[test]
+    fn dispatched_is_some_for_new_runs_and_stays_none_for_legacy() {
+        let (mut t, id) = tracker_with_run();
+        let json = serde_json::to_value(t.get(&id).unwrap()).unwrap();
+        assert_eq!(json["dispatched"], serde_json::json!({}));
+        let (state, previous) = t.record_dispatched(&id, 3, "child-3").unwrap();
+        assert_eq!(previous, None);
+        assert_eq!(
+            serde_json::to_value(&state).unwrap()["dispatched"],
+            serde_json::json!({"3": "child-3"})
+        );
+        let (rebound, previous) = t.record_dispatched(&id, 3, "child-3b").unwrap();
+        assert!(rebound.revision > state.revision);
+        assert_eq!(previous.as_deref(), Some("child-3"));
+        assert_eq!(
+            t.get(&id).unwrap().dispatched.unwrap().len(),
+            1,
+            "upsert by seq"
+        );
+
+        let mut legacy = serde_json::to_value(t.get(&id).unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("dispatched");
+        let legacy: WorkflowRunState = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.dispatched.is_none());
+        let mut t = WorkflowTracker::from_snapshot(vec![legacy]);
+        assert!(t.record_dispatched(&id, 4, "child-4").is_none());
+        assert!(t.get(&id).unwrap().dispatched.is_none());
+        assert!(
+            serde_json::to_value(t.get(&id).unwrap())
+                .unwrap()
+                .get("dispatched")
+                .is_none()
+        );
     }
 
     #[test]
-    fn snapshot_restore_interrupts_run_and_cancels_ghost_agent_rows() {
+    fn snapshot_restore_pauses_run_and_cancels_ghost_agent_rows() {
         let (mut t, id) = tracker_with_run();
         t.agent_started(
             &id,
@@ -889,8 +1092,8 @@ mod tests {
         );
         let restored = WorkflowTracker::from_snapshot(t.snapshot());
         let run = restored.get(&id).unwrap();
-        assert_eq!(run.status, WorkflowRunStatus::Interrupted);
-        assert!(!run.status.is_paused());
+        assert_eq!(run.status, WorkflowRunStatus::InfraPaused);
+        assert!(run.status.is_paused());
         assert_eq!(run.agents[0].state, "cancelled");
     }
 
@@ -1042,6 +1245,26 @@ mod tests {
         assert_eq!(state.agents_used, 0);
         assert_eq!(t.remaining_agents(&id), Some(Some(1000)));
         assert!(t.release_agents("missing", 1).is_none());
+    }
+
+    /// R-40: the escaped range is persisted with the manifest; a record from before R-40 loads without one.
+    #[test]
+    fn escaped_range_round_trips_and_is_absent_on_older_records() {
+        let (mut t, id) = tracker_with_run();
+        t.apply_outcome_escaped(
+            &id,
+            &WorkflowOutcome::Failed {
+                error: "boom".into(),
+            },
+            Some(0..3),
+        );
+        let json = serde_json::to_value(t.get(&id).unwrap()).unwrap();
+        let restored: WorkflowRunState = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(restored.escaped, Some(0..3));
+        let mut older = json;
+        older.as_object_mut().unwrap().remove("escaped").unwrap();
+        let older: WorkflowRunState = serde_json::from_value(older).unwrap();
+        assert_eq!(older.escaped, None);
     }
 
     #[test]
@@ -1294,7 +1517,7 @@ mod tests {
         assert_eq!(run.agents_used, 400);
         assert!(run.token_leases.is_empty());
         assert!(run.agent_usage_incomplete);
-        assert_eq!(run.status, WorkflowRunStatus::Interrupted);
+        assert_eq!(run.status, WorkflowRunStatus::InfraPaused);
     }
 
     #[test]

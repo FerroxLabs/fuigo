@@ -19,7 +19,7 @@ fn assert_fullscreen_side_question(effects: &[Effect], question: &str) {
 
 fn assert_plain_prompt(effects: &[Effect], text: &str) {
     assert!(
-        matches!(effects, [Effect::SendPrompt { text: sent, .. }] if sent == text),
+        matches!(effects, [Effect::SendPrompt { text: sent, .. }] if sent.text == text),
         "expected the message to go to the main conversation as typed ({text:?}), got {effects:?}"
     );
 }
@@ -32,7 +32,7 @@ fn mid_text_btw_is_plain_text() {
     let effects = dispatch(Action::SendPrompt(TYPED.to_owned()), &mut app);
 
     assert_plain_prompt(&effects, TYPED);
-    assert!(app.agents[&id].btw_state.is_none());
+    assert!(app.agents[&id].active_btw_state().is_none());
 }
 
 #[test]
@@ -45,11 +45,11 @@ fn leading_btw_is_still_a_side_question() {
     assert_fullscreen_side_question(&effects, QUESTION);
     assert!(
         matches!(
-            &app.agents[&id].btw_state,
+            app.agents[&id].active_btw_state(),
             Some(BtwOverlayState::Loading { question }) if question == QUESTION
         ),
         "{:?}",
-        app.agents[&id].btw_state
+        app.agents[&id].active_btw_state()
     );
 }
 

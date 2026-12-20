@@ -125,6 +125,8 @@ pub(crate) struct VimState {
     last_find: Option<(FindKind, char)>,
     reg_text: String,
     reg_linewise: bool,
+    /// The text area's mark on the text the register came from; a put brings it back (R-419).
+    reg_mark: u8,
     /// Column kept across consecutive `j`/`k`.
     want_col: Option<usize>,
     /// An undo group is open (an Insert session, or a command that enters Insert).
@@ -940,6 +942,7 @@ impl VimState {
     ) {
         self.reg_text = format!("{}\n", &t[a..b]);
         self.reg_linewise = true;
+        self.reg_mark = ta.mark();
         match op {
             Op::Yank => {
                 if a < line_start(t, cur) {
@@ -985,6 +988,7 @@ impl VimState {
         }
         self.reg_text = t[s..e].to_string();
         self.reg_linewise = false;
+        self.reg_mark = ta.mark();
         match op {
             Op::Yank => ta.set_cursor(clamp_normal(t, s)),
             Op::Delete => {
@@ -1036,6 +1040,9 @@ impl VimState {
                 prev_pos(&nt, at + rep.len())
             };
             ta.set_cursor(clamp_normal(&nt, pos));
+        }
+        if self.reg_mark != 0 {
+            ta.set_mark(self.reg_mark);
         }
         self.finish_edit(ta);
     }

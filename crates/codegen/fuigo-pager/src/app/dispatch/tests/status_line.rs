@@ -519,3 +519,24 @@ fn only_a_row_that_can_change_mid_turn_holds_the_loop_awake_for_one() {
         assert_eq!(app.status_line_tick_demand_at(now), demand, "{kind:?}");
     }
 }
+
+/// An admin status line with no user line: the client says a row is drawn and the refresh timer starts.
+#[test]
+fn admin_status_line_alone_reserves_a_row_and_arms_the_timer() {
+    use crate::app::status_line_policy::{TEST_ADMIN_LINE, reserves_a_row_with_admin};
+    let admin = command_row(StatusLineType::Command)
+        .with_refresh_interval(Some(300))
+        .into_config();
+    TEST_ADMIN_LINE.with(|t| *t.borrow_mut() = Some(admin));
+    let mut app = test_app_with_agent();
+    app.current_ui.status_line = StatusLineConfig::default();
+    assert!(
+        reserves_a_row_with_admin(&app.current_ui.status_line),
+        "the connect capability must count the admin's row"
+    );
+    assert!(
+        crate::app::event_loop::status_line_refresh_arming(&app).is_some(),
+        "the refresh timer must start for the admin's row"
+    );
+    TEST_ADMIN_LINE.with(|t| *t.borrow_mut() = None);
+}

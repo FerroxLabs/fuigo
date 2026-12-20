@@ -483,11 +483,9 @@ impl ContextInfoBlock {
             muted,
         )));
 
-        // The tip about approaching auto-compact only shows in the gap between the "getting close" mark (80%) and the actual auto-compact threshold
-        // Above the threshold the "Auto-compact triggers next turn" line already renders in warning style
-        // A second warning-styled tip suggesting a manual `/compact` would just stack visually and contradict itself
-        // Auto-compact is about to fire on its own
-        if (80..snapshot.auto_compact_threshold_percent).contains(&usage_pct) {
+        // Leave room for the tip below low thresholds, then let the imminent auto-compact warning take over.
+        let threshold = snapshot.auto_compact_threshold_percent;
+        if (threshold.saturating_sub(5).min(80)..threshold).contains(&usage_pct) {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 "Tip: run /compact to free up context space.".to_string(),
@@ -715,6 +713,18 @@ mod tests {
         let lines = block.build_lines(&theme, BarLayout::WIDE);
         let last = line_text(&lines, lines.len() - 1);
         assert!(last.contains("/compact"), "expected tip line, got {last:?}");
+    }
+
+    #[test]
+    fn compact_tip_shows_below_a_40_percent_threshold() {
+        for (usage_pct, show) in [(34, false), (35, true), (39, true), (40, false)] {
+            let mut snap = snapshot();
+            snap.auto_compact_threshold_percent = 40;
+            snap.usage_pct = usage_pct;
+            let block = ContextInfoBlock::new(snap, "grok-4");
+            let lines = block.build_lines(&test_theme(), BarLayout::WIDE);
+            assert_eq!(all_text(&lines).contains("/compact"), show);
+        }
     }
 
     #[test]

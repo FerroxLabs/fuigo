@@ -28,7 +28,7 @@ const CLIENT_VERIFICATION_GATE_TIMEOUT: Duration =
 fn default_client_gate_timeout(gate: fuigo_hooks::event::GateKind) -> Duration {
     use fuigo_hooks::event::GateKind;
     match gate {
-        GateKind::Stop | GateKind::PostTool => CLIENT_VERIFICATION_GATE_TIMEOUT,
+        GateKind::Stop | GateKind::PostTool | GateKind::Provide => CLIENT_VERIFICATION_GATE_TIMEOUT,
         GateKind::Observe
         | GateKind::Tool
         | GateKind::Prompt
@@ -116,7 +116,25 @@ fn matching_callback_ids<'a>(
 }
 
 fn dispatch_params(dispatch: &ClientHookDispatch<'_>) -> Option<Arc<RawValue>> {
-    serde_json::value::to_raw_value(dispatch)
+    let params = if dispatch.envelope.hook_event_name == HookEventName::PostToolBatch {
+        let mut event = dispatch.envelope.to_hook_json();
+        let event = event.as_object_mut()?;
+        // ACP clients receive the camelCase batch. The second spelling is for hook runners.
+        event.remove("tool_calls");
+        event.remove("tool_calls_truncated");
+        event.insert("hookCallbackId".into(), dispatch.hook_callback_id.into());
+        let serialized = serde_json::value::to_raw_value(event);
+        if serialized
+            .as_ref()
+            .is_ok_and(|raw| raw.get().len() > fuigo_hooks::event::MAX_PAYLOAD_SIZE)
+        {
+            return None;
+        }
+        serialized
+    } else {
+        serde_json::value::to_raw_value(dispatch)
+    };
+    params
         .inspect_err(|err| tracing::warn!(%err, "failed to serialize client hook dispatch"))
         .ok()
         .map(Into::into)
@@ -147,6 +165,7 @@ impl SessionActor {
         prompt_id: Option<String>,
         payload: HookPayload,
     ) -> HookEventEnvelope {
+        let run = self.startup_hints.run.as_ref();
         HookEventEnvelope {
             hook_event_name: hook_event_name.canonical(),
             session_id: self.session_id_string(),
@@ -157,6 +176,11 @@ impl SessionActor {
             client_identifier: None,
             prompt_id,
             permission_mode: Some(self.permission_mode_label().to_string()),
+            run_kind: run.map(|run| run.kind.to_string()),
+            run_id: run.map(|run| run.id.clone()),
+            parent_session_id: run
+                .and(self.startup_hints.parent_session_id.as_ref())
+                .cloned(),
             payload,
         }
     }
@@ -643,6 +667,153 @@ impl SessionActor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn hook_run_fields_follow_the_child_and_stay_absent_at_top_level() {
+        use fuigo_tools::implementations::fuigo_build::task::types::{RunKind, RunRef};
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (mut actor, _) = crate::session::acp_session::support::build_actor().await;
+                let actor = Arc::get_mut(&mut actor).unwrap();
+                let start = |actor: &SessionActor| {
+                    actor
+                        .make_hook_envelope(
+                            HookEventName::SessionStart,
+                            None,
+                            HookPayload::SessionStart {
+                                source: "new".into(),
+                                model_id: None,
+                                agent_type: None,
+                            },
+                        )
+                        .to_hook_json()
+                };
+                actor.startup_hints = serde_json::from_value(serde_json::json!({
+                    "parentSessionId": "untrusted",
+                    "run": {"kind":"workflow", "id":"forged", "changed_paths":[]}
+                }))
+                .unwrap();
+                let top = start(actor);
+                for name in [
+                    "runKind",
+                    "runId",
+                    "parentSessionId",
+                    "run_kind",
+                    "run_id",
+                    "parent_session_id",
+                ] {
+                    assert!(top.get(name).is_none(), "{name}");
+                }
+                actor.startup_hints.is_subagent = true;
+                actor.startup_hints.parent_session_id = Some("parent".into());
+                for (kind, label, id) in [
+                    (RunKind::Workflow, "workflow", "wf-1"),
+                    (RunKind::Automation, "automation", "file-2"),
+                    (RunKind::Scheduled, "scheduled", "timer-3"),
+                    (RunKind::Subagent, "subagent", "child-4"),
+                ] {
+                    let mut run = RunRef::new(kind, id);
+                    if kind == RunKind::Automation {
+                        run.changed_paths.push("src/file.rs".into());
+                    }
+                    actor.startup_hints.run = Some(run);
+                    let child = start(actor);
+                    assert_eq!(child["run_kind"], label);
+                    assert_eq!(child["run_id"], id);
+                    assert_eq!(child["parent_session_id"], "parent");
+                    assert!(!child.to_string().contains("src/file.rs"));
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn subagent_start_uses_the_local_spawn_details_only() {
+        use crate::extensions::notification::{SessionNotification, SessionUpdate};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, mut rx) = crate::session::acp_session::support::build_actor().await;
+                actor.client_hooks.borrow_mut().insert(
+                    HookEventName::SubagentStart,
+                    vec![ClientHookGroup {
+                        matcher: None,
+                        callback_ids: vec!["start".into()],
+                        timeout: None,
+                    }],
+                );
+                let update = SessionUpdate::SubagentSpawned {
+                    subagent_id: "child".into(),
+                    parent_session_id: "parent".into(),
+                    spawned_by: None,
+                    parent_prompt_id: None,
+                    child_session_id: "child".into(),
+                    subagent_type: "explore".into(),
+                    description: "scan".into(),
+                    effective_context_source: None,
+                    context_normalized: false,
+                    capability_mode: None,
+                    persona: None,
+                    role: None,
+                    model: None,
+                    resumed_from: None,
+                    workflow_run_id: None,
+                    tool_call_id: None,
+                    background: true,
+                    worktree_path: Some("/work/child".into()),
+                };
+                let wire = serde_json::to_value(&update).unwrap();
+                assert!(wire.get("background").is_none());
+                assert!(wire.get("worktree_path").is_none());
+                actor
+                    .handle_fuigo_session_notification(SessionNotification {
+                        session_id: actor.session_info.id.clone(),
+                        update,
+                        meta: None,
+                    })
+                    .await;
+                let fuigo_acp_lib::AcpClientMessage::ExtNotification(args) = rx.try_recv().unwrap()
+                else {
+                    panic!("expected a client hook");
+                };
+                let payload: serde_json::Value =
+                    serde_json::from_str(args.request.params.get()).unwrap();
+                assert_eq!(payload["background"], true);
+                assert_eq!(payload["worktreePath"], "/work/child");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn subagent_stop_names_its_own_worktree_and_transcript() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (mut actor, _) = crate::session::acp_session::support::build_actor().await;
+                let actor = Arc::get_mut(&mut actor).unwrap();
+                actor.startup_hints.is_subagent = true;
+                actor.startup_hints.background = true;
+                actor.startup_hints.worktree = Some("/work/child".into());
+                let path = actor.transcript_path();
+                let writer = fuigo_session_writer::SessionWriter::try_claim(
+                    actor.session_id_string(),
+                    path.parent().unwrap(),
+                )
+                .unwrap();
+                writer.append_sync("updates.jsonl", b"{}\n").unwrap();
+                let payload = serde_json::to_value(actor.stop_payload_for_test().await).unwrap();
+                assert_eq!(payload["background"], true);
+                assert_eq!(payload["worktreePath"], "/work/child");
+                assert_eq!(
+                    payload["agentTranscriptPath"],
+                    path.to_string_lossy().as_ref()
+                );
+            })
+            .await;
+    }
 
     fn raw(value: serde_json::Value) -> Arc<RawValue> {
         serde_json::value::to_raw_value(&value).unwrap().into()

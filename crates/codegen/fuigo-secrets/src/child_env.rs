@@ -47,6 +47,16 @@ pub mod provider_key_env_vars {
     ];
 }
 
+/// The variables whose values stay readable in a process's start environment: other programs recognise a running Fuigo
+/// by its home (and the release gate its own processes by the run id). Paths and an id, no secrets.
+pub const READABLE_START_ENV: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "FUIGO_HOME",
+    "GROK_HOME",
+    "FUIGO_GATE_RUN",
+];
+
 /// The variables Fuigo itself reads a secret of its OWN from (P113, CIE-02 / E1): never inherited by a child, like the
 /// provider keys. A child that needs one gets it only through an explicit entry (a server's or hook's `env`,
 /// `[shell_environment_policy] set`), which is applied after the policy base.

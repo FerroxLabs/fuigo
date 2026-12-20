@@ -531,6 +531,10 @@ const PINNED_READERS: &[(&str, &str)] = &[
         "views/welcome/mod.rs",
         "no_cell_has_a_fill_background_different_from_the_theme",
     ),
+    (
+        "app/event_loop.rs",
+        "w_tui_36_the_rewrite_flag_rewrites_one_accepted_draw",
+    ),
 ];
 
 /// If `stmt` (whitespace-stripped code) is `let _name = [path::]pin_theme();`, the name of the guard it binds.

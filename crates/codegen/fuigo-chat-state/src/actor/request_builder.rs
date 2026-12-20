@@ -1,7 +1,7 @@
 //! ConversationRequest assembly — image compaction, pruning, repair, memory injection.
 
 use fuigo_sampling_types::{
-    ContentPart, ConversationItem, ConversationRequest, SyntheticReason, ToolSpec, TraceContext,
+    ContentPart, ConversationItem, ConversationRequest, ToolSpec, TraceContext,
 };
 
 use super::ChatStateActor;
@@ -24,7 +24,7 @@ impl ChatStateActor {
     /// Build a `ConversationRequest` from the current actor state.
     ///
     /// 1. Evict oldest inline images when the inline-image bytes near 50 MB
-    /// 2. Prune old tool results if over 50% context utilization
+    /// 2. Prune old tool results if the untrimmed request fills over 50% of the context window
     /// 3. Optionally persist the memory reminder into actor state
     /// 4. Inject memory reminder into the request clone (if needed)
     /// 5. Assemble and return the `ConversationRequest`
@@ -46,10 +46,6 @@ impl ChatStateActor {
         conv_id: String,
         req_id: String,
     ) -> ConversationRequest {
-        let needs_prune = should_prune(
-            self.state.total_tokens,
-            self.state.sampling_config.context_window,
-        );
         let mut memory_reminder = memory_reminder;
         if let Some(reminder) = memory_reminder.as_deref()
             && persist_memory_reminder
@@ -90,8 +86,15 @@ impl ChatStateActor {
                 body_bytes_after,
             });
         }
-        if needs_prune {
-            prune_conversation(&mut items, &self.pruning_config);
+        // Decided from the untrimmed request alone: the size a reply reports is that of the trimmed one, which fits again,
+        // so going by it switched trimming off and on between requests. Nothing is stored, so a session resumed in a new
+        // process decides the same, and compaction, a rewind or a larger window end it by themselves.
+        if should_prune(
+            super::state::estimate_request_tokens(&self.state.conversation, &tool_definitions),
+            self.state.sampling_config.context_window,
+        ) {
+            let limits = stepped_limits(&self.pruning_config, &items);
+            prune_conversation(&mut items, &limits);
         }
         if let Some(reminder) = memory_reminder {
             inject_memory_reminder(&mut items, &reminder);
@@ -102,6 +105,7 @@ impl ChatStateActor {
 
         // Step 4: Assemble request
         ConversationRequest {
+            input_estimate_and_window: None,
             purpose: Default::default(),
             execution_admission: Default::default(),
             items,
@@ -129,55 +133,80 @@ impl ChatStateActor {
             length_policy: fuigo_sampling_types::LengthPolicy::CompleteToolCalls,
             // Decided by the shell per request (model family, session interactivity)
             text_verbosity: None,
+            prompt_cache_ttl: None,
             suppress_reasoning_summary: false,
         }
     }
 }
 
 // ============================================================================
-// Pruning (standalone functions, no actor state needed)
+// Pruning
 // ============================================================================
+
+/// How many turns apart the trimming edge moves. Every move rewrites the prefix the provider has cached.
+const PRUNE_STEP_TURNS: usize = 5;
+
+/// `config` with the turns since the trimming edge last moved added to every age limit. The only edge there is: requests,
+/// the retained history and a restored session all clear at it, so none of them moves the prefix of another.
+pub(super) fn stepped_limits(
+    config: &PruningConfig,
+    conversation: &[ConversationItem],
+) -> PruningConfig {
+    let shift = conversation
+        .iter()
+        .filter(|item| starts_prune_turn(item))
+        .count()
+        % PRUNE_STEP_TURNS;
+    PruningConfig {
+        keep_last_n_turns: config.keep_last_n_turns.saturating_add(shift),
+        hard_clear_age_turns: config.hard_clear_age_turns.saturating_add(shift),
+        ..config.clone()
+    }
+}
 
 /// Check whether pruning should run based on context utilization.
 ///
-/// Returns `true` when `total_tokens` exceeds 50% of `context_window`.
+/// Returns `true` when `total_tokens` (of the untrimmed request) exceeds 50% of `context_window`.
 pub(crate) fn should_prune(total_tokens: u64, context_window: std::num::NonZeroU64) -> bool {
     total_tokens > context_window.get() / 2
 }
 
-/// Whether a `User` item starts a turn for pruning purposes.
+/// Whether an item starts a prompt turn.
 ///
-/// Runtime `<system-reminder>` injections are pushed as `User` items too (one per tool batch, task completion,
-/// hook note, ...). Counting them would age a turn's tool results by several "turns" within a single prompt,
-/// soft-trimming or hard-clearing them early; that rewrites the cached prefix and forces the model to re-read.
-/// Only items that are not system reminders count.
+/// The runtime pushes `User` items in the middle of a turn too (a reminder per tool batch, hook feedback, a recovery or
+/// length continuation, a message from a parent or a peer, held wake-ups, ...). Counting them would age a turn's own tool
+/// results within a single prompt; that rewrites the cached prefix and takes away what the model still needs. The reason
+/// alone cannot tell: a parent's message or a finished task may open a turn or land in one. Only the turn pipeline sets
+/// [`UserItem::prompt_index`], so a runtime item counts when it carries that. One from before the field existed does not.
+///
+/// [`UserItem::prompt_index`]: fuigo_sampling_types::UserItem::prompt_index
 fn starts_prune_turn(item: &ConversationItem) -> bool {
-    match item {
-        ConversationItem::User(u) => {
-            u.synthetic_reason != Some(SyntheticReason::SystemReminder)
-                // Reminders persisted before `synthetic_reason` existed carry only the tag
-                && !u.content.iter().any(|part| match part {
-                    ContentPart::Text { text } => {
-                        text.trim_start().starts_with(&format!("<{REMINDER_TAG}>"))
-                    }
-                    ContentPart::Image { .. } => false,
-                })
-        }
-        _ => false,
-    }
+    let ConversationItem::User(user) = item else {
+        return false;
+    };
+    // Reminders persisted before `synthetic_reason` existed carry only the tag
+    let tagged = || {
+        user.content.iter().any(|part| {
+            matches!(part, ContentPart::Text { text } if text.trim_start().starts_with("<system-reminder>"))
+        })
+    };
+    user.prompt_index.is_some() || (user.synthetic_reason.is_none() && !tagged())
 }
-
-const REMINDER_TAG: &str = "system-reminder";
 
 /// Prune old, large tool results from the conversation in place.
 ///
 /// Turn age is estimated by walking backward through the conversation and
 /// counting real `User` turns (see [`starts_prune_turn`]) to determine which "turn" each tool result belongs to.
-pub(crate) fn prune_conversation(conversation: &mut [ConversationItem], config: &PruningConfig) {
+/// Returns how many results this call hard-cleared.
+pub(crate) fn prune_conversation(
+    conversation: &mut [ConversationItem],
+    config: &PruningConfig,
+) -> usize {
     if !config.enabled {
-        return;
+        return 0;
     }
 
+    let mut cleared = 0;
     let mut turn_from_end: usize = 0;
     let mut seen_first_user = false;
 
@@ -205,19 +234,23 @@ pub(crate) fn prune_conversation(conversation: &mut [ConversationItem], config: 
         if turn_from_end >= config.hard_clear_age_turns {
             if tool_result.content.as_ref() != HARD_CLEAR_PLACEHOLDER {
                 tool_result.content = std::sync::Arc::<str>::from(HARD_CLEAR_PLACEHOLDER);
+                cleared += 1;
             }
             continue;
         }
 
         // Soft trim: large tool results → keep head + tail.
-        let content_len = tool_result.content.chars().count();
-        if content_len > config.soft_trim_threshold {
+        // The byte length first: it is at least the character count and costs nothing
+        if tool_result.content.len() > config.soft_trim_threshold
+            && tool_result.content.chars().count() > config.soft_trim_threshold
+        {
             let head = safe_char_slice(&tool_result.content, 0, config.soft_trim_head);
             let tail = safe_char_slice_tail(&tool_result.content, config.soft_trim_tail);
             tool_result.content =
                 std::sync::Arc::<str>::from(format!("{head}{SOFT_TRIM_SEPARATOR}{tail}"));
         }
     }
+    cleared
 }
 
 // ============================================================================

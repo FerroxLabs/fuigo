@@ -132,8 +132,9 @@ async fn flag_off_leaves_no_peers_dir_and_spawns_no_task() {
         before,
         "no task"
     );
-    // `start` follows the process flag (off by default, forced here).
+    // `start` follows the process flags: with peer messaging and the session registry both off (forced here) it does nothing.
     let _off = force_peer_messaging_for_test(false);
+    let _reg_off = super::host::force_dashboard_registry_for_test(false);
     assert_eq!(
         PeerInbox::start(&home).await.err(),
         Some(Disabled::FeatureOff)
@@ -783,6 +784,8 @@ async fn a_stale_socket_file_with_no_listener_is_reaped_with_its_row_after_two_t
     let sock = home.join("peers").join(format!("{dead}.sock"));
     drop(std::os::unix::net::UnixListener::bind(&sock).unwrap()); // file stays, nobody listens
     assert!(sock.exists());
+    // A stray fork's copy of the dropped listener would make both tries `Other` (no evidence): wait until it is gone.
+    wait_out_a_stray_copy(a.locations(), a.host_id(), &dead).await;
     add_row(&home, row(&dead, HostDir::Home));
     let started = std::time::Instant::now();
     let rep = a.reap(GAP).await.unwrap();
@@ -945,6 +948,170 @@ async fn a_timeout_does_not_reap() {
     hold.abort();
 }
 
+/// A child parked between `fork` and `exec`, holding a copy of every close-on-exec descriptor this process has open: what any
+/// concurrent `Command::spawn` in another test is for a short while. `pre_exec` runs in exactly that window. No timing is
+/// involved: the child announces itself over one pipe and stays parked until told to go over another.
+struct ParkedFork {
+    release: libc::c_int,
+    spawned: std::thread::JoinHandle<std::process::Child>,
+}
+
+impl ParkedFork {
+    /// Returns once the child is parked.
+    fn park() -> Self {
+        use std::os::unix::process::CommandExt;
+        fn pipe() -> (libc::c_int, libc::c_int) {
+            let mut fds = [0 as libc::c_int; 2];
+            // SAFETY: `fds` is a valid two-element buffer.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            (fds[0], fds[1])
+        }
+        let (ready_rx, ready_tx) = pipe();
+        let (go_rx, go_tx) = pipe();
+        let spawned = std::thread::spawn(move || {
+            let mut command = std::process::Command::new("true");
+            // SAFETY: the closure only calls `write` and `read`, which are async-signal-safe.
+            unsafe {
+                command.pre_exec(move || {
+                    let byte = 1u8;
+                    libc::write(ready_tx, (&raw const byte).cast(), 1);
+                    let mut go = 0u8;
+                    libc::read(go_rx, (&raw mut go).cast(), 1);
+                    Ok(())
+                });
+            }
+            #[allow(clippy::disallowed_methods)] // test fixture; reaped by `let_go_and_reap`
+            let child = command.spawn().unwrap();
+            // SAFETY: these are this thread's own pipe ends, closed exactly once.
+            unsafe {
+                libc::close(ready_tx);
+                libc::close(go_rx);
+            }
+            child
+        });
+        let mut byte = 0u8;
+        // SAFETY: valid one-byte buffer; blocks until the child is parked.
+        assert_eq!(
+            unsafe { libc::read(ready_rx, (&raw mut byte).cast(), 1) },
+            1
+        );
+        // SAFETY: closed exactly once.
+        unsafe { libc::close(ready_rx) };
+        Self {
+            release: go_tx,
+            spawned,
+        }
+    }
+
+    /// Let the child exec (closing its descriptor copies) and reap it.
+    fn let_go_and_reap(self) {
+        let byte = 1u8;
+        // SAFETY: a valid one-byte buffer, then the pipe end is closed exactly once.
+        unsafe {
+            libc::write(self.release, (&raw const byte).cast(), 1);
+            libc::close(self.release);
+        }
+        let mut child = self.spawned.join().unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+/// The dropped listener of a test can live on in a child that another test forked meanwhile, until that child execs: a dial then
+/// connects, and is reset when the copy goes. Product-wise that is `Other`, "no evidence", and nothing is reaped. Proved here with a
+/// parked child: while it holds the copy the socket still accepts; once it has exec'd the connect is refused.
+#[tokio::test]
+async fn a_dropped_listener_still_accepts_while_a_forked_child_holds_a_copy() {
+    let t = tmp();
+    let sock = home_in(&t, "home").join("held.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let parked = ParkedFork::park();
+    drop(listener);
+    let held = UnixStream::connect(&sock).await;
+    assert!(held.is_ok(), "the copy keeps the socket alive: {held:?}");
+    drop(held);
+    parked.let_go_and_reap();
+    // Another test's fork may hold a copy too, so wait (at most 5 s) for the connect to be refused.
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    let after = loop {
+        match UnixStream::connect(&sock).await {
+            Err(e) => break e,
+            Ok(_) if std::time::Instant::now() < until => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(s) => panic!("still accepting after the child's exec: {s:?}"),
+        }
+    };
+    assert_eq!(after.kind(), std::io::ErrorKind::ConnectionRefused);
+}
+
+/// Dial until the answer is not `Other`, for at most 5 s: a stray fork's copy of a just-dropped listener (see above) resets the
+/// connection and maps to `Other`; the dial that follows its exec is the one this test is about.
+async fn dial_past_a_stray_copy(
+    loc: &Locations,
+    our: &HostId,
+    host: &HostId,
+) -> Result<Reply, DialError> {
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let r = dial(loc, our, host, HostDir::Home, Op::List { page: 0 }).await;
+        if r.as_ref().err() != Some(&DialError::Other) || std::time::Instant::now() >= until {
+            return r;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Wait until a stray fork's copy of a just-dropped listener is gone (the dial is refused), asserting that it ends refused.
+async fn wait_out_a_stray_copy(loc: &Locations, our: &HostId, host: &HostId) {
+    let r = dial_past_a_stray_copy(loc, our, host).await;
+    assert_eq!(r.unwrap_err(), DialError::Refused);
+}
+
+/// A stale socket whose dropped listener a stray copy still holds is reaped, with its row, once the copy is gone.
+#[tokio::test]
+async fn a_stale_socket_is_reaped_once_a_stray_copy_of_its_listener_is_gone() {
+    let t = tmp();
+    let home = home_in(&t, "home");
+    let a = PeerInbox::start_with(&home, on()).await.unwrap();
+    let dead = hid("dead1111dead1111dead1111dead1111");
+    let sock = home.join("peers").join(format!("{dead}.sock"));
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let parked = ParkedFork::park();
+    drop(listener);
+    add_row(&home, row(&dead, HostDir::Home));
+    // No reap while parked: its dial would hold the parked child (and its copies of other tests' sockets) for seconds.
+    let waiting = wait_out_a_stray_copy(a.locations(), a.host_id(), &dead);
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        parked.let_go_and_reap();
+    };
+    tokio::join!(waiting, release);
+    let rep = a.reap(Duration::from_millis(50)).await.unwrap();
+    assert_eq!(rep.reaped, vec![dead.clone()]);
+    assert!(!sock.exists());
+}
+
+/// The dial the reaper makes while a stray copy holds the dropped listener: reset (`Other`, no evidence, nothing is reaped) until the
+/// copy is gone, then `Refused`. Waiting for the copy to go is what `dial_past_a_stray_copy` does; the release comes 300 ms in.
+#[tokio::test]
+async fn a_dial_over_a_stray_copy_of_a_dropped_listener_ends_refused_once_the_copy_is_gone() {
+    let t = tmp();
+    let home = home_in(&t, "home");
+    let a = PeerInbox::start_with(&home, on()).await.unwrap();
+    let nope = hid("99000000990000009900000099000000");
+    let sock = home.join("peers").join(format!("{nope}.sock"));
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let parked = ParkedFork::park();
+    drop(listener);
+    let dialing = dial_past_a_stray_copy(a.locations(), a.host_id(), &nope);
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        parked.let_go_and_reap();
+    };
+    let (r, ()) = tokio::join!(dialing, release);
+    assert_eq!(r.unwrap_err(), DialError::Refused);
+}
+
 #[tokio::test]
 async fn dial_errors_map_onto_the_reap_inputs() {
     let t = tmp();
@@ -963,15 +1130,9 @@ async fn dial_errors_map_onto_the_reap_inputs() {
     assert_eq!(r.unwrap_err().try_result(), TryResult::NoSuchFile);
     let sock = home.join("peers").join(format!("{nope}.sock"));
     drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
-    let r = dial(
-        a.locations(),
-        a.host_id(),
-        &nope,
-        HostDir::Home,
-        Op::List { page: 0 },
-    )
-    .await
-    .unwrap_err();
+    let r = dial_past_a_stray_copy(a.locations(), a.host_id(), &nope)
+        .await
+        .unwrap_err();
     assert_eq!(
         (r, r.try_result()),
         (DialError::Refused, TryResult::Refused)

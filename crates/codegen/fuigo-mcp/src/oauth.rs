@@ -469,13 +469,41 @@ async fn build_authorization_url(
         .map_err(|e| format!("Failed to get authorization URL: {e}"))
 }
 
-fn open_consent_browser(server_name: &str, auth_url: &str) -> Result<(), String> {
+/// Receives the consent URL of a sign-in, for a caller that can show it (L-260).
+pub type AuthUrlSink = Box<dyn Fn(&str) + Send + Sync>;
+
+tokio::task_local! {
+    static AUTH_URL_SINK: AuthUrlSink;
+}
+
+/// Run `sign_in` and hand `sink` the consent URL it opens, whether or not a browser starts: the user may be on
+/// another machine. The URL is server-supplied text, checked by `http_policy::check_url` first; never log it.
+pub async fn with_auth_url_sink<F: std::future::Future>(
+    sink: AuthUrlSink,
+    sign_in: F,
+) -> F::Output {
+    AUTH_URL_SINK.scope(sink, sign_in).await
+}
+
+/// Check the consent URL, then hand it to the caller's sink, if any.
+fn announce_consent_url(auth_url: &str) -> Result<(), String> {
     crate::http_policy::check_url(auth_url)?;
+    let _ = AUTH_URL_SINK.try_with(|sink| sink(auth_url));
+    Ok(())
+}
+
+fn open_consent_browser(server_name: &str, auth_url: &str) -> Result<(), String> {
+    announce_consent_url(auth_url)?;
     tracing::info!(server = server_name, "Opening browser for OAuth consent");
     if let Err(e) = webbrowser::open(auth_url) {
-        // eprintln! corrupts the TUI alternate screen (in-process, fd 2).
-        // TODO: show the auth URL via ACP notification instead
-        tracing::warn!(%e, url = %auth_url, "Failed to open browser for MCP OAuth; user must visit URL manually");
+        // eprintln! corrupts the TUI alternate screen (in-process, fd 2); the URL sink shows it instead.
+        // The URL itself is never logged (R-175), and an automatic re-sign-in has no sink: say where to get one.
+        tracing::warn!(
+            server = server_name,
+            %e,
+            "Failed to open browser for MCP OAuth; run `fuigo mcp login {}` or sign in from /mcps",
+            server_name.escape_debug()
+        );
     }
     Ok(())
 }
@@ -727,6 +755,28 @@ mod tests {
         let err = parse_oauth_callback_params(&p).unwrap_err();
         assert!(err.contains("access_denied"));
         assert!(err.contains("user said no"));
+    }
+
+    /// L-260: the consent URL reaches the sink only when the URL policy allows it. (`fuigo mcp login`'s own test runs
+    /// the whole sign-in with a browser that fails.)
+    #[tokio::test]
+    async fn the_consent_url_reaches_the_sink_after_the_url_policy() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_seen = Arc::clone(&seen);
+        let sink: AuthUrlSink = Box::new(move |url| sink_seen.lock().unwrap().push(url.to_owned()));
+        let (ok, refused) = with_auth_url_sink(sink, async {
+            (
+                announce_consent_url("https://as.example.com/authorize?state=x"),
+                announce_consent_url("file:///authorize?state=y"),
+            )
+        })
+        .await;
+        ok.unwrap();
+        assert!(refused.is_err(), "not a web URL");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["https://as.example.com/authorize?state=x"]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

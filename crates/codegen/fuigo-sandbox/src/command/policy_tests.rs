@@ -2130,7 +2130,7 @@ fn a_pinned_policy_never_resolves_the_spelling_again() {
     }];
     let root = ServedRoot::pin(&l.spelled);
     l.point_link_at(&l.elsewhere);
-    let policy = SandboxPolicy::build_at_pin(&l.inputs(&root, &under_root)).unwrap();
+    let policy = SandboxPolicy::build_at_pin(&l.inputs(&root, &under_root), false).unwrap();
     for write_root in [
         real.clone(),
         real.join("build"),
@@ -2168,7 +2168,7 @@ fn a_pinned_policy_never_resolves_the_spelling_again() {
     profile.deny = vec![PathBuf::from(".env")];
     let root = ServedRoot::pin(&l.spelled);
     l.replace_real_with_link();
-    let policy = SandboxPolicy::build_at_pin(&l.inputs(&root, &profile)).unwrap();
+    let policy = SandboxPolicy::build_at_pin(&l.inputs(&root, &profile), false).unwrap();
     assert!(
         policy.write_roots.contains(&l.f.ws),
         "{:?}",
@@ -2394,4 +2394,417 @@ fn a_root_opened_through_a_link_builds_at_its_real_path() {
     };
     assert_eq!(under_workspace(&direct), under_workspace(&through));
     assert!(!under_workspace(&through).is_empty());
+}
+
+/// R-108 (1): the writes-only policy reads, reaches the network and passes the environment as an unsandboxed command
+/// does, lets the fuigo home be written, and still fences writes outside the roots and keeps the floor.
+#[test]
+fn r108_writes_only_policy_fences_writes_and_nothing_else() {
+    let fx = Fixture::new("writes-only");
+    let enforce = fx.build(&[], Some(ProxyEndpoint { port: 4242 }));
+    let policy = enforce.clone().writes_only(&fx.fuigo_home);
+    assert_eq!(ReadPolicy::AllExcept { deny: vec![] }, policy.read);
+    assert_eq!(NetworkPolicy::Unrestricted, policy.network);
+    assert_eq!(EnvPolicy::default(), policy.env);
+    let write = |path: PathBuf| Blocked::FsWrite { path };
+    let read = |path: PathBuf| Blocked::FsRead { path };
+    let net = Blocked::Net {
+        host: Some("example.com".to_owned()),
+        port: Some(443),
+    };
+    assert!(policy.would_allow(&read(fx.home.join(".ssh/id_rsa"))));
+    assert!(policy.would_allow(&read(fx.fuigo_home.join("auth.json"))));
+    assert!(policy.would_allow(&net));
+    assert!(policy.would_allow(&write(fx.fuigo_home.join("logs/run.log"))));
+    // R-123 (1): another folder's session data is not (the sessions tree stays fenced)
+    assert!(!policy.would_allow(&write(fx.fuigo_home.join("sessions/other/s.jsonl"))));
+    assert!(!policy.would_allow(&write(fx.home.join("outside.txt"))));
+    assert!(!policy.would_allow(&write(fx.home.join(".ssh/id_rsa"))));
+    assert!(!policy.would_allow(&write(fx.fuigo_home.join("config.toml"))));
+    assert!(!policy.would_allow(&write(fx.ws.join(".fuigo/config.toml"))));
+    assert!(policy.is_protected(&fx.fuigo_home.join("workspaced")));
+    // An explicit `enforce` is the policy as built
+    assert!(!enforce.would_allow(&read(fx.home.join(".ssh/id_rsa"))));
+    assert!(!enforce.would_allow(&net));
+    assert!(!enforce.would_allow(&write(fx.fuigo_home.join("logs/run.log"))));
+    assert_eq!(NetworkPolicy::Proxy { port: 4242 }, enforce.network);
+}
+
+/// R-115 (d): a sibling write root that is its own git repo gets the hooks and config floor, in the enforce and the
+/// writes-only (switch) policy alike.
+#[test]
+fn r115_sibling_write_root_repo_is_floored() {
+    let f = Fixture::new("sibling-repo");
+    let sibling = f.ws.with_file_name("sibling");
+    std::fs::create_dir_all(sibling.join(".git/hooks")).unwrap();
+    std::fs::write(sibling.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+    let mut profile = profile(&f.ws, &f.fuigo_home);
+    profile.read_write.push(sibling.clone());
+    let enforce = build_with_profile(&f, &profile, Some(&f.home)).unwrap();
+    let write = |path: PathBuf| Blocked::FsWrite { path };
+    for policy in [enforce.clone(), enforce.writes_only(&f.fuigo_home)] {
+        assert!(!policy.would_allow(&write(sibling.join(".git/hooks/pre-commit"))));
+        assert!(!policy.would_allow(&write(sibling.join(".git/config"))));
+        assert!(policy.would_allow(&write(sibling.join("src/lib.rs"))));
+    }
+}
+
+/// R-115 (e), R-123 (1): the writes-only policy keeps another workspace's grant and permission files write-protected,
+/// present or not yet created, and its ordinary session data too.
+#[test]
+fn r115_writes_only_denies_another_workspaces_authorization_files() {
+    let f = Fixture::new("writes-only-auth");
+    let policy = f.build(&[], None).writes_only(&f.fuigo_home);
+    let write = |path: PathBuf| Blocked::FsWrite { path };
+    let other = fuigo_config::sessions_root_in(&f.fuigo_home).join("other-ws");
+    for name in [
+        "sandbox_grants.toml",
+        "sandbox_grants.toml.lock",
+        "permission.toml",
+        "permission.local.toml",
+    ] {
+        assert!(!policy.would_allow(&write(other.join(name))), "{name}");
+    }
+    assert!(!policy.would_allow(&write(other.join("s.jsonl"))));
+}
+
+/// R-123 (1): writes-only fences `<fuigo home>/sessions` as a tree whose one exception is the own session directory, so
+/// the two-`mv` swap (`mv <other> <sessions>/aside; mv <fuigo home>/stage <other>`) is refused at both renames, as is
+/// a staged directory moved in as a folder never served; in the own session directory ordinary data is writable and
+/// the authorization files are not. The entry is enforce's own, its exception widened from the command directory.
+#[test]
+fn r123_writes_only_fences_the_sessions_tree_but_the_own_session_dir() {
+    let f = Fixture::new("writes-only-sessions");
+    let enforce = f.build(&[], None);
+    let policy = enforce.clone().writes_only(&f.fuigo_home);
+    let write = |path: PathBuf| Blocked::FsWrite { path };
+    let sessions = fuigo_config::sessions_root_in(&f.fuigo_home);
+    let own = fuigo_config::sessions_cwd_dir_in(&f.fuigo_home, &f.ws.to_string_lossy());
+    let other = sessions.join("other-ws");
+    std::fs::create_dir_all(&other).unwrap();
+    // the staged directory itself is ordinary fuigo-home data
+    assert!(policy.would_allow(&write(f.fuigo_home.join("stage/sandbox_grants.toml"))));
+    for node in [
+        other.clone(),
+        sessions.join("aside"),
+        sessions.join("never-served"),
+        sessions.clone(),
+    ] {
+        assert!(
+            !policy.would_allow(&write(node.clone())),
+            "{}",
+            node.display()
+        );
+    }
+    assert!(policy.would_allow(&write(own.join("s.jsonl"))));
+    assert!(policy.would_allow(&write(own.join("commands/out.txt"))));
+    for name in [
+        "sandbox_grants.toml",
+        "sandbox_grants.toml.lock",
+        "permission.toml",
+        "permission_client.toml",
+    ] {
+        assert!(!policy.would_allow(&write(own.join(name))), "{name}");
+    }
+    let sessions_entry = |policy: &SandboxPolicy| -> Vec<PathBuf> {
+        policy
+            .protected
+            .iter()
+            .filter_map(|entry| match entry {
+                Protected::TreeExcept { tree, except } if *tree == sessions => Some(except.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(vec![own.join("commands")], sessions_entry(&enforce));
+    assert_eq!(vec![own], sessions_entry(&policy));
+}
+
+/// R-123 (1): the Seatbelt text of the writes-only policy holds the sessions directory and the own session directory
+/// against rename (the tree rule excepts the own directory's subpath, so its node is pinned as an ancestor).
+#[cfg(any(target_os = "macos", all(test, feature = "enforce", unix)))]
+#[test]
+fn r123_writes_only_seatbelt_pins_the_sessions_and_own_session_dirs() {
+    use crate::command::backend::seatbelt_profile::render_enforce;
+    use crate::command::backend::{CallId, CommandTag};
+    let f = Fixture::new("writes-only-sessions-sbpl");
+    let policy = f.build(&[], None).writes_only(&f.fuigo_home);
+    let sbpl = render_enforce(&policy, &CommandTag::for_call(&CallId::tool("r123"))).unwrap();
+    let pinned: Vec<PathBuf> = sbpl
+        .params
+        .iter()
+        .filter(|(name, _)| name.starts_with("PROTECTED_ANCESTOR_"))
+        .map(|(_, value)| PathBuf::from(value))
+        .collect();
+    let sessions = fuigo_config::sessions_root_in(&f.fuigo_home);
+    let own = fuigo_config::sessions_cwd_dir_in(&f.fuigo_home, &f.ws.to_string_lossy());
+    for dir in [&sessions, &own] {
+        assert!(pinned.contains(dir), "{dir:?} in {pinned:?}");
+    }
+}
+
+/// R-123 (2): under the switch an extra write root whose git files cannot be read (a `.git/config` past the read limit)
+/// is warned about and keeps its floor, so the hub still wraps commands (an empty `unread_git_metadata`); the
+/// workspace's own unread file and an explicit `enforce` still refuse.
+#[test]
+fn r123_switch_hub_skips_an_unreadable_extra_root_git_and_an_explicit_enforce_refuses() {
+    let f = Fixture::new("switch-unread");
+    let sibling = f.ws.with_file_name("sibling");
+    std::fs::create_dir_all(sibling.join(".git/hooks")).unwrap();
+    let config = sibling.join(".git/config");
+    std::fs::write(&config, vec![b'#'; 1024 * 1024 + 1]).unwrap();
+    let mut profile = profile(&f.ws, &f.fuigo_home);
+    profile.read_write.push(sibling.clone());
+    let (root, socket, git_env) = (
+        ServedRoot::pin(&f.ws),
+        f.fuigo_home.join("workspaced"),
+        GitConfigEnv::default(),
+    );
+    let inputs = || PolicyInputs {
+        workspace_root: &root,
+        profile: &profile,
+        grants: &[],
+        proxy: None,
+        tmp_dirs: &[],
+        control_socket_dir: &socket,
+        fuigo_home: &f.fuigo_home,
+        user_home: Some(&f.home),
+        git_env: &git_env,
+    };
+    let enforce = SandboxPolicy::build(inputs()).unwrap();
+    assert!(!enforce.unread_git_metadata.is_empty());
+    let switched = SandboxPolicy::build_switched(inputs()).unwrap();
+    assert!(
+        switched.unread_git_metadata.is_empty(),
+        "{:?}",
+        switched.unread_git_metadata
+    );
+    let write = |path: PathBuf| Blocked::FsWrite { path };
+    assert!(!switched.would_allow(&write(sibling.join(".git/hooks/pre-commit"))));
+    assert!(!switched.would_allow(&write(config.clone())));
+    // the workspace's own unread file is not the switch's to skip
+    std::fs::create_dir_all(f.ws.join(".git")).unwrap();
+    std::fs::write(f.ws.join(".git/config"), vec![b'#'; 1024 * 1024 + 1]).unwrap();
+    let switched = SandboxPolicy::build_switched(inputs()).unwrap();
+    assert_eq!(
+        1,
+        switched.unread_git_metadata.len(),
+        "{:?}",
+        switched.unread_git_metadata
+    );
+}
+
+/// R-108 (1): the Seatbelt text of the writes-only policy opens the network (upstream's full-network rules) and denies
+/// no read; the explicit `enforce` profile keeps only the proxy port and its read denies. Rendered on Linux; the macOS
+/// gate runs it under `sandbox-exec`.
+#[cfg(any(target_os = "macos", all(test, feature = "enforce", unix)))]
+#[test]
+fn r108_writes_only_seatbelt_profile_opens_reads_and_network() {
+    use crate::command::backend::seatbelt_profile::render_enforce;
+    use crate::command::backend::{CallId, CommandTag};
+    let fx = Fixture::new("writes-only-sbpl");
+    let enforce = fx.build(&[], Some(ProxyEndpoint { port: 4242 }));
+    let tag = CommandTag::for_call(&CallId::tool("r108"));
+    let full = render_enforce(&enforce, &tag).unwrap().profile;
+    let writes_only = render_enforce(&enforce.clone().writes_only(&fx.fuigo_home), &tag)
+        .unwrap()
+        .profile;
+    assert!(full.contains("(allow network-outbound (remote ip \"localhost:4242\")"));
+    assert!(!full.contains("(allow network-outbound (with message"));
+    assert!(!full.contains("com.apple.SystemConfiguration.DNSConfiguration"));
+    assert!(full.contains("(deny file-read* "));
+    assert!(writes_only.contains("(allow network-outbound (with message"));
+    assert!(writes_only.contains("(allow network-inbound (with message"));
+    assert!(writes_only.contains("com.apple.SystemConfiguration.DNSConfiguration"));
+    assert!(writes_only.contains("(allow file-read* (with message"));
+    assert!(!writes_only.contains("(deny file-read* "));
+    assert!(writes_only.contains("(deny file-write* file-link "));
+}
+
+/// R-130 (1): on a volume that compares names without case, the writes-only Seatbelt text denies a not-yet-existing
+/// per-client permission file in the own session directory in any letter case, not only as the glob spells it.
+#[cfg(any(target_os = "macos", all(test, feature = "enforce", unix)))]
+#[test]
+fn r130_writes_only_seatbelt_denies_the_permission_glob_in_any_letter_case() {
+    use crate::command::backend::seatbelt_profile::render_enforce;
+    use crate::command::backend::{CallId, CommandTag};
+    use crate::command::canonical::{VolumeRule, with_volume_rule};
+    let f = Fixture::new("r130-any-case");
+    let policy = f.build(&[], None).writes_only(&f.fuigo_home);
+    let sbpl = with_volume_rule(VolumeRule::Apfs, || {
+        render_enforce(&policy, &CommandTag::for_call(&CallId::tool("r130")))
+    })
+    .unwrap();
+    let write_denies: Vec<regex::Regex> = sbpl
+        .profile
+        .lines()
+        .filter(|line| line.contains("deny file-write*"))
+        .flat_map(|line| line.split("(regex #\"").skip(1))
+        .map(|rest| {
+            let end = rest.find("\")").unwrap();
+            regex::Regex::new(&rest[..end].replace("\\\"", "\"")).unwrap()
+        })
+        .collect();
+    let denied = |path: &Path| {
+        let text = path.to_str().unwrap();
+        write_denies.iter().any(|regex| regex.is_match(text))
+    };
+    let own = fuigo_config::sessions_cwd_dir_in(&f.fuigo_home, &f.ws.to_string_lossy());
+    for name in [
+        "Permission_x.toml",
+        "PERMISSION_X.TOML",
+        "Sandbox_Grants.toml.tmp",
+    ] {
+        assert!(denied(&own.join(name)), "{name}\n{}", sbpl.profile);
+    }
+    let upper_sessions = PathBuf::from(own.to_str().unwrap().replace("/sessions/", "/SESSIONS/"))
+        .join("permission_x.toml");
+    assert!(denied(&upper_sessions), "{}", upper_sessions.display());
+    assert!(!denied(&own.join("s.jsonl")), "{}", sbpl.profile);
+}
+
+/// R-130 (2): the fuigo home's credential stores stay write-denied when writes-only clears the read denies; reading
+/// them is unchanged (R-108) and the rest of the fuigo home stays writable.
+#[test]
+fn r130_writes_only_keeps_the_fuigo_credentials_write_denied() {
+    let f = Fixture::new("r130-credentials");
+    let policy = f.build(&[], None).writes_only(&f.fuigo_home);
+    for rel in [
+        "auth.json",
+        "auth.json.lock",
+        "credentials.json",
+        "mcp_credentials.json",
+        "subscriptions/credentials.json",
+    ] {
+        let path = f.fuigo_home.join(rel);
+        assert!(
+            !policy.would_allow(&Blocked::FsWrite { path: path.clone() }),
+            "write {rel}"
+        );
+        assert!(policy.would_allow(&Blocked::FsRead { path }), "read {rel}");
+    }
+    for rel in ["notes.txt", "logs/fuigo.log", "subscriptions/models-x.json"] {
+        let path = f.fuigo_home.join(rel);
+        assert!(
+            policy.would_allow(&Blocked::FsWrite { path }),
+            "write {rel}"
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn remote_store_reads_and_writes_are_denied_for_both_directory_spellings() {
+    let f = Fixture::new("remote-stores");
+    for (name, leaf) in [
+        (fuigo_config::REMOTE_PAIRING_DIR, "host_key"),
+        (fuigo_config::REMOTE_AUTH_DIR, "credentials.json"),
+    ] {
+        let target = f.ws.join(format!("{name}-target"));
+        std::fs::create_dir(&target).unwrap();
+        let store = f.fuigo_home.join(name);
+        std::os::unix::fs::symlink(&target, &store).unwrap();
+        let policy = f.build(&[], None);
+        for path in [store, target] {
+            for file in [leaf, "devices.json", "future-file"] {
+                assert!(!policy.would_allow(&Blocked::FsRead {
+                    path: path.join(file)
+                }));
+                assert!(!policy.would_allow(&Blocked::FsWrite {
+                    path: path.join(file)
+                }));
+            }
+        }
+    }
+}
+
+/// R-396: where the volume compares names without case (macOS; the rule is injected here), a command may neither read
+/// nor write either Remote store in any letter case, also before the store exists and also under writes-only.
+#[test]
+fn remote_store_case_variants_are_denied_on_a_case_insensitive_volume() {
+    use crate::command::canonical::{VolumeRule, with_volume_rule};
+    let f = Fixture::new("remote-store-case");
+    let policy = f.build(&[], None);
+    let writes_only = f.build(&[], None).writes_only(&f.fuigo_home);
+    with_volume_rule(VolumeRule::Apfs, || {
+        for rel in [
+            "AUTH-REMOTE/credentials.json",
+            "REMOTE/host_key",
+            "Remote/devices.json",
+            "Auth-Remote",
+        ] {
+            let store = rel.split('/').next().unwrap();
+            assert!(!f.fuigo_home.join(store).exists(), "{store}");
+            let path = f.fuigo_home.join(rel);
+            assert!(
+                !policy.would_allow(&Blocked::FsRead { path: path.clone() }),
+                "read {rel}"
+            );
+            assert!(
+                !policy.would_allow(&Blocked::FsWrite { path: path.clone() }),
+                "write {rel}"
+            );
+            assert!(
+                !writes_only.would_allow(&Blocked::FsWrite { path }),
+                "writes-only write {rel}"
+            );
+        }
+    });
+}
+
+/// R-396: on Windows (forced here) the volume ignores letter case while the host rule stays exact: a command may
+/// neither read nor write either Remote store in any letter case, also before the store exists and under
+/// writes-only, while a look-alike name keeps its own access.
+#[test]
+fn remote_store_case_variants_are_denied_on_windows() {
+    use crate::command::canonical::{VolumeRule, with_store_case_fold, with_volume_rule};
+    let f = Fixture::new("remote-store-case-windows");
+    let policy = f.build(&[], None);
+    let writes_only = f.build(&[], None).writes_only(&f.fuigo_home);
+    with_volume_rule(VolumeRule::Exact, || {
+        with_store_case_fold(|| {
+            for rel in [
+                "AUTH-REMOTE/credentials.json",
+                "REMOTE/host_key",
+                "Remote/devices.json",
+                "Auth-Remote",
+            ] {
+                let store = rel.split('/').next().unwrap();
+                assert!(!f.fuigo_home.join(store).exists(), "{store}");
+                let path = f.fuigo_home.join(rel);
+                assert!(
+                    !policy.would_allow(&Blocked::FsRead { path: path.clone() }),
+                    "read {rel}"
+                );
+                assert!(
+                    !policy.would_allow(&Blocked::FsWrite { path: path.clone() }),
+                    "write {rel}"
+                );
+                assert!(
+                    !writes_only.would_allow(&Blocked::FsWrite { path }),
+                    "writes-only write {rel}"
+                );
+            }
+            for path in [
+                f.fuigo_home.join("remotes/x"),
+                f.fuigo_home.join("Auth-Remote-notes"),
+            ] {
+                assert!(
+                    policy.would_allow(&Blocked::FsRead { path: path.clone() }),
+                    "read {}",
+                    path.display()
+                );
+                assert!(
+                    writes_only.would_allow(&Blocked::FsWrite { path: path.clone() }),
+                    "writes-only write {}",
+                    path.display()
+                );
+            }
+            let look_alike = f.ws.join("Remote/host_key");
+            assert!(policy.would_allow(&Blocked::FsRead {
+                path: look_alike.clone()
+            }));
+            assert!(policy.would_allow(&Blocked::FsWrite { path: look_alike }));
+        });
+    });
 }

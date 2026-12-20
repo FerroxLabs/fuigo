@@ -70,6 +70,16 @@ pub fn free_tokens(total: u64, used: u64) -> u64 {
     total.saturating_sub(used)
 }
 
+/// Round an absolute cap down to whole percentage points, keeping a nonzero threshold at least 1%.
+pub fn effective_threshold_percent(percent: u8, cap: Option<u64>, window: u64) -> u8 {
+    let Some(cap) = cap.filter(|_| window != 0) else {
+        return percent;
+    };
+    (u128::from(cap) * 100 / u128::from(window))
+        .max(1)
+        .min(u128::from(percent)) as u8
+}
+
 /// True when `used >= context_window * threshold_percent / 100`. Returns
 /// `false` for `context_window == 0` so callers do not have to special-case
 /// missing windows. Computed in integer arithmetic to match the existing
@@ -249,5 +259,21 @@ mod tests {
         // 100K * 85% = 85_000 (8_500_000 scaled). Headroom 1M tokens scales to
         // 100_000_000 — saturating sub yields 0, so any used fires.
         assert!(exceeds_threshold_with_headroom(0, 100_000, 85, 1_000_000));
+    }
+
+    #[test]
+    fn effective_threshold_percent_caps_and_floors_at_one() {
+        for (pct, cap, window, expected) in [
+            (85, None, 2_000_000, 85),
+            (85, Some(400_000), 2_000_000, 20),
+            (40, Some(400_000), 1_048_576, 38),
+            (40, Some(400_000), 922_000, 40),
+            (85, Some(1), 2_000_000, 1),
+            (0, Some(1), 2_000_000, 0),
+            (85, Some(u64::MAX), u64::MAX, 85),
+            (85, Some(1), 0, 85),
+        ] {
+            assert_eq!(effective_threshold_percent(pct, cap, window), expected);
+        }
     }
 }

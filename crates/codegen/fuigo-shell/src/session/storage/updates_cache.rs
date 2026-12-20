@@ -5,6 +5,7 @@
 //! file's length, mtime and identity, so an append or a replaced file in between is read afresh; the copy is freed
 //! when the last scope ends. Outside a scope [`read`] is a plain read.
 
+use std::cell::Cell;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -40,7 +41,9 @@ struct Entry {
 
 static SCOPES: AtomicUsize = AtomicUsize::new(0);
 static CACHE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-static DISK_READS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static DISK_READS: Cell<usize> = const { Cell::new(0) };
+}
 
 /// Shares `updates.jsonl` reads between the readers of one session load while it is alive.
 #[must_use]
@@ -62,7 +65,7 @@ impl Drop for LoadScope {
 }
 
 fn read_disk(path: &Path) -> io::Result<Arc<[u8]>> {
-    DISK_READS.fetch_add(1, Ordering::SeqCst);
+    DISK_READS.set(DISK_READS.get().wrapping_add(1));
     std::fs::read(path).map(Arc::from)
 }
 
@@ -100,10 +103,10 @@ pub(crate) fn utf8(bytes: &[u8]) -> io::Result<&str> {
     std::str::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-/// Reads of `updates.jsonl` that went to disk, for tests.
+/// Reads of `updates.jsonl` that went to disk on this thread, for tests.
 #[doc(hidden)]
 pub fn disk_reads() -> usize {
-    DISK_READS.load(Ordering::SeqCst)
+    DISK_READS.get()
 }
 
 #[cfg(test)]
@@ -114,7 +117,7 @@ pub fn disk_reads() -> usize {
 mod tests {
     use super::*;
 
-    // One test: the scope count and the read counter are process-global.
+    // Keep the scope checks together because the scope count is process-global.
     #[test]
     fn a_scope_shares_one_read_and_rereads_a_changed_file() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -124,6 +127,9 @@ mod tests {
         let start = disk_reads();
         let _ = read(&path).expect("read");
         let _ = read(&path).expect("read");
+        std::thread::scope(|s| {
+            s.spawn(|| read_disk(&path).expect("another thread's read"));
+        });
         assert_eq!(
             disk_reads() - start,
             2,

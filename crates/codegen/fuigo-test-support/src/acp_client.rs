@@ -527,6 +527,8 @@ pub struct RawStdioClient {
     sandbox: TestSandbox,
     /// Every stdout line the agent wrote, verbatim (trailing newline stripped), in arrival order.
     transcript: Vec<String>,
+    /// When each line of `transcript` was read.
+    arrivals: Vec<std::time::SystemTime>,
     /// Bytes of a line not yet terminated. Kept across a timed-out read (`read_until` appends what it
     /// read before being cancelled), so a deadline never drops or splits a message.
     pending: Vec<u8>,
@@ -555,6 +557,7 @@ impl RawStdioClient {
             process,
             sandbox,
             transcript: Vec::new(),
+            arrivals: Vec::new(),
             pending: Vec::new(),
         }
     }
@@ -572,6 +575,11 @@ impl RawStdioClient {
     /// Every stdout line received so far, verbatim, in arrival order.
     pub fn transcript(&self) -> &[String] {
         &self.transcript
+    }
+
+    /// When line `index` of the transcript was read, on the clock of [`crate::mock_server::LogEntry::at`].
+    pub fn arrived_at(&self, index: usize) -> std::time::SystemTime {
+        self.arrivals[index]
     }
 
     /// Send one JSON-RPC request with a string `id` and wait for its response.
@@ -673,6 +681,7 @@ impl RawStdioClient {
             .unwrap_or_else(|e| panic!("{what}: the agent wrote invalid UTF-8 on stdout: {e}"));
         let line = line.trim_end_matches(['\n', '\r']).to_owned();
         self.transcript.push(line.clone());
+        self.arrivals.push(std::time::SystemTime::now());
         Some(Some(line))
     }
 

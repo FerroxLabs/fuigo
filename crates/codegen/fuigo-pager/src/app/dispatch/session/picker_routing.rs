@@ -198,6 +198,12 @@ impl PickerTarget<'_> {
         )
     }
 
+    fn keep_search_open(&mut self) {
+        if self.entries.is_none() && (self.state.search_active || !self.state.query().is_empty()) {
+            *self.entries = Some(Vec::new());
+        }
+    }
+
     fn restore_selection(&mut self, anchor: PickerSelectionAnchor) {
         let filter_query =
             effective_filter_query(self.state.query(), self.entries_query.as_deref()).to_owned();
@@ -213,6 +219,7 @@ impl PickerTarget<'_> {
             Some(&self.current_repo),
         );
         self.state.expanded.clear();
+        self.state.hit_areas = None;
     }
 
     pub(in crate::app::dispatch) fn native_loaded(
@@ -254,6 +261,7 @@ impl PickerTarget<'_> {
                 None
             }
         };
+        self.keep_search_open();
         self.restore_selection(anchor);
         notice
     }
@@ -297,6 +305,7 @@ impl PickerTarget<'_> {
         crate::app::foreign_sessions::replace_foreign_entries(self.entries, scanned);
         self.lanes.foreign_loading = false;
         let notice = self.lanes.take_ready_notice(self.entries.is_some());
+        self.keep_search_open();
         self.restore_selection(anchor);
         notice
     }

@@ -74,6 +74,11 @@ fn managed_registry() -> fuigo_hooks::discovery::HookRegistry {
         extra_env: std::collections::HashMap::new(),
         layer: fuigo_hooks::config::HookProvenance::Requirements,
         mcp_tool: None,
+        prompt: None,
+        model: None,
+        continue_on_block: false,
+        source_file: None,
+        folder: None,
     }])
 }
 

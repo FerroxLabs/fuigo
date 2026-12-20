@@ -1,0 +1,11 @@
+<system-reminder>
+The following skills are available for use:
+
+- commit: Does commit things.
+  Absolute path: /skills/commit/SKILL.md
+
+The following workflows are available:
+
+- deep-research: Research a query with bounded parallelism, cross-check the evidence, and write a cited report
+  Use when: Compare, investigate, or research a question that needs sourced claims. /deep-research, research this, write a cited report.
+</system-reminder>

@@ -14,6 +14,372 @@ use crate::session::worktree::{
     rehydrate_session_in_worktree, resolve_session_repo_wide, resume_session_in_worktree,
 };
 
+use crate::session::worktree::{
+    CreateWorktreeFromWorktreeResponse, RemoveWorktreeResponse, hook_removal_notice, open_db,
+};
+use anyhow::{Context, ensure};
+use fuigo_dirs::contained::{PinnedRoot, is_contained};
+use fuigo_fast_worktree::db::RemovalOwner;
+use fuigo_hooks::discovery::HookRegistry;
+use fuigo_hooks::event::{HookEventEnvelope, HookEventName, HookPayload};
+use fuigo_hooks::runner::{RunContext, mcp};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+struct ParentMcp(tokio::sync::mpsc::UnboundedSender<crate::session::SessionCommand>);
+
+impl mcp::McpToolCaller for ParentMcp {
+    fn call<'a>(
+        &'a self,
+        server: &'a str,
+        tool: &'a str,
+        arguments: serde_json::Value,
+    ) -> mcp::McpCallFuture<'a> {
+        Box::pin(async move {
+            let (respond_to, reply) = tokio::sync::oneshot::channel();
+            let closed = || mcp::McpCallError::Failed("parent session closed".into());
+            self.0
+                .send(crate::session::SessionCommand::CallMcpTool {
+                    server_name: server.into(),
+                    server_url: None,
+                    tool_name: tool.into(),
+                    arguments,
+                    respond_to,
+                })
+                .map_err(|_| closed())?;
+            let response = reply
+                .await
+                .map_err(|_| closed())?
+                .map_err(mcp::McpCallError::Failed)?;
+            Ok(mcp::McpToolReply {
+                text: response
+                    .content
+                    .iter()
+                    .filter(|b| b.kind == "text")
+                    .map(|b| b.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                is_error: response.is_error == Some(true),
+            })
+        })
+    }
+}
+
+struct AgentMcp(crate::session::acp_session::ShellMcpCaller);
+
+impl mcp::McpToolCaller for AgentMcp {
+    fn call<'a>(
+        &'a self,
+        server: &'a str,
+        tool: &'a str,
+        arguments: serde_json::Value,
+    ) -> mcp::McpCallFuture<'a> {
+        Box::pin(async move {
+            let Self(caller) = self;
+            super::mcp::ensure_agent_pool_initialized(&caller.0).await;
+            caller.call(server, tool, arguments).await
+        })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WorktreeHooks {
+    registry: Arc<HookRegistry>,
+    cwd: String,
+    session_id: String,
+    mcp: Option<Arc<dyn mcp::McpToolCaller>>,
+    process_scope: Option<fuigo_tools::util::ProcessScope>,
+}
+
+impl WorktreeHooks {
+    fn load(agent: &MvpAgent, cwd: &str, session_id: &str) -> Self {
+        use crate::session::SessionActor;
+        let path = Path::new(cwd);
+        let cfg = agent.cfg.borrow();
+        let trusted = SessionActor::session_hook_trust(path, cfg.remote_settings.as_ref());
+        let plugins = trusted
+            .then(|| {
+                agent.plugin_registry_handle.build_for_cwd(
+                    path,
+                    &crate::config::resolve_effective_plugins_config(path).to_discovery_config(),
+                    &[],
+                    trusted,
+                )
+            })
+            .flatten();
+        let (registry, errors) = SessionActor::build_session_hook_registry(
+            path,
+            &cfg.compat_resolved,
+            plugins.as_deref(),
+            trusted,
+        );
+        for error in errors {
+            tracing::warn!(?error, "worktree hook loading error");
+        }
+        Self {
+            registry: Arc::new(registry),
+            cwd: cwd.into(),
+            session_id: session_id.into(),
+            mcp: Some(Arc::new(AgentMcp(
+                crate::session::acp_session::ShellMcpCaller(agent.agent_mcp_state()),
+            ))),
+            process_scope: None,
+        }
+    }
+
+    pub(crate) fn for_parent(
+        ctx: &crate::agent::subagent::SubagentSpawnContext,
+        cwd: &Path,
+    ) -> Option<Self> {
+        Some(Self {
+            registry: ctx.hook_registry.clone()?,
+            cwd: cwd.to_string_lossy().into_owned(),
+            session_id: ctx.parent_session_id.clone(),
+            mcp: ctx
+                .parent_cmd_tx
+                .clone()
+                .map(|tx| Arc::new(ParentMcp(tx)) as _),
+            process_scope: ctx.process_scope.clone(),
+        })
+    }
+
+    fn context(&self) -> RunContext<'_> {
+        RunContext {
+            session_id: &self.session_id,
+            workspace_root: &self.cwd,
+            process_scope: self.process_scope.clone(),
+            mcp: self.mcp.clone(),
+            model: None,
+        }
+    }
+
+    fn envelope(&self, event: HookEventName, payload: HookPayload) -> HookEventEnvelope {
+        HookEventEnvelope {
+            hook_event_name: event,
+            session_id: self.session_id.clone(),
+            cwd: self.cwd.clone(),
+            workspace_root: self.cwd.clone(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            transcript_path: None,
+            client_identifier: None,
+            prompt_id: None,
+            permission_mode: None,
+            run_kind: None,
+            run_id: None,
+            parent_session_id: None,
+            payload,
+        }
+    }
+
+    pub(crate) async fn create(
+        &self,
+        label: Option<&str>,
+        git_ref: Option<&str>,
+    ) -> anyhow::Result<Option<CreateWorktreeFromWorktreeResponse>> {
+        use crate::session::worktree::{derive_worktree_label, validate_request_operands};
+        let event = HookEventName::WorktreeCreate;
+        if !self.registry.has_enabled_hooks_for_canonical(event) {
+            return Ok(None);
+        }
+        validate_request_operands(git_ref, label)?;
+        let cwd = dunce::canonicalize(&self.cwd)?;
+        let repo = fuigo_workspace::session::git::find_git_root_from_path(&cwd).ok();
+        let root = PinnedRoot::pin(repo.as_deref().unwrap_or(&cwd))?;
+        let envelope = self.envelope(
+            event,
+            HookPayload::WorktreeCreate {
+                name: derive_worktree_label(label),
+            },
+        );
+        let (path, command) = fuigo_hooks::dispatcher::dispatch_worktree_create(
+            &self.registry,
+            &envelope,
+            &self.context(),
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        let path = validate_hook_path(&cwd, &root, &path, command)?;
+        open_db()?.register_hook_path_from(&path, root.path(), &cwd, Some(&self.session_id))?;
+        Ok(Some(CreateWorktreeFromWorktreeResponse {
+            hook_owned: true,
+            status: "created".into(),
+            new_session_id: self.session_id.clone(),
+            worktree_path: path.to_string_lossy().into_owned(),
+            commit: None,
+            copied_changes: None,
+            source_git_root: repo.map(|p| p.to_string_lossy().into_owned()),
+        }))
+    }
+
+    async fn remove(
+        &self,
+        owner: &fuigo_fast_worktree::db::HookWorktree,
+        dry_run: bool,
+    ) -> anyhow::Result<RemoveWorktreeResponse> {
+        let path = &owner.path;
+        let event = HookEventName::WorktreeRemove;
+        let worktree_path = path.to_string_lossy().into_owned();
+        let mut response = RemoveWorktreeResponse {
+            removed: false,
+            resolved_path: Some(worktree_path.clone()),
+        };
+        let _lock = if dry_run {
+            None
+        } else {
+            // Keep a stable lock even if a hook removes or renames the checkout while running.
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "worktree-hooks.remove.lock is a registry lock under FUIGO_HOME, outside session folders"
+            )]
+            let lock = fuigo_config::owner_only_file_options(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false),
+            )
+            .open(fuigo_fast_worktree::resolve_fuigo_home()?.join("worktree-hooks.remove.lock"))?;
+            fs2::FileExt::try_lock_exclusive(&lock).context("could not lock WorktreeRemove")?;
+            let db = open_db()?;
+            ensure!(
+                db.hook_path(path)?.as_ref() == Some(owner),
+                "WorktreeCreate owner has changed"
+            );
+            match std::fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    db.drop_hook_path(owner)?;
+                    response.removed = true;
+                    return Ok(response);
+                }
+                Err(e) => return Err(e.into()),
+                Ok(_) => {}
+            }
+            ensure!(
+                owner.is_original_folder(),
+                "{worktree_path}: WorktreeCreate path has changed; refusing to remove it"
+            );
+            let cwd = owner
+                .creation_cwd
+                .as_deref()
+                .context("WorktreeCreate creation cwd is unknown")?;
+            ensure!(
+                Path::new(&self.cwd) == cwd
+                    && dunce::canonicalize(cwd).is_ok_and(|now| now == cwd)
+                    && cwd.is_dir()
+                    && !cwd.starts_with(path),
+                "WorktreeCreate source has changed"
+            );
+            Some(lock)
+        };
+        ensure!(
+            self.registry.has_enabled_hooks_for_canonical(event),
+            "{}",
+            hook_removal_notice(path)
+        );
+        if dry_run {
+            return Ok(response);
+        }
+        let envelope = self.envelope(event, HookPayload::WorktreeRemove { worktree_path });
+        let results = fuigo_hooks::dispatcher::dispatch_non_blocking(
+            &self.registry,
+            event,
+            &envelope,
+            &self.context(),
+        )
+        .await;
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                open_db()?.drop_hook_path(owner)?;
+                response.removed = true;
+            }
+            Err(e) => return Err(e.into()),
+            Ok(_) => {
+                for result in results {
+                    if let fuigo_hooks::result::HookRunResult::Failed { error, .. } = result {
+                        anyhow::bail!("WorktreeRemove failed: {error}");
+                    }
+                }
+            }
+        }
+        Ok(response)
+    }
+}
+
+fn validate_hook_path(
+    cwd: &Path,
+    root: &PinnedRoot,
+    path: &Path,
+    command: bool,
+) -> anyhow::Result<PathBuf> {
+    if command && path.is_absolute() {
+        ensure!(
+            !path
+                .to_string_lossy()
+                .split(std::path::is_separator)
+                .any(|s| matches!(s, "." | "..")),
+            "WorktreeCreate absolute path contains . or .."
+        );
+    }
+    let path = dunce::canonicalize(cwd.join(path)).context("WorktreeCreate path does not exist")?;
+    ensure!(path.is_dir(), "WorktreeCreate path is not a directory");
+    ensure!(
+        command || (path.starts_with(root.path()) && is_contained(&path, root)),
+        "WorktreeCreate path is outside {}",
+        root.path().display()
+    );
+    ensure!(
+        !cwd.starts_with(&path) && !root.path().starts_with(&path),
+        "WorktreeCreate path contains the source workspace"
+    );
+    ensure!(
+        !fuigo_fast_worktree::path_under_managed_worktree_roots(
+            &path,
+            &fuigo_fast_worktree::resolve_fuigo_home()?
+        ),
+        "WorktreeCreate path is under a managed worktree root"
+    );
+    Ok(path)
+}
+
+async fn remove_hook_worktree(
+    agent: &MvpAgent,
+    req: &RemoveWorktreeRequest,
+) -> Option<anyhow::Result<RemoveWorktreeResponse>> {
+    let (_, Some(RemovalOwner::Hook(owner))) =
+        fuigo_workspace::worktree::resolve_remove_worktree(req).ok()?
+    else {
+        return None;
+    };
+    let id = owner.session_id.clone().unwrap_or_default();
+    let Some(cwd) = owner.creation_cwd.as_deref() else {
+        return Some(WorktreeHooks::default().remove(&owner, req.dry_run).await);
+    };
+    let live = agent
+        .get_session_handle(&acp::SessionId::new(id.clone()))
+        .filter(|handle| dunce::canonicalize(&handle.info.cwd).is_ok_and(|now| now == cwd));
+    let hooks = match live {
+        Some(handle) => WorktreeHooks {
+            registry: handle.hook_registry.get().unwrap_or_default(),
+            cwd: cwd.to_str()?.into(),
+            session_id: id,
+            mcp: Some(Arc::new(ParentMcp(handle.cmd_tx))),
+            process_scope: None,
+        },
+        None => WorktreeHooks::load(agent, cwd.to_str()?, &id),
+    };
+    Some(hooks.remove(&owner, req.dry_run).await)
+}
+
+fn ready_worktree(created: CreateWorktreeFromWorktreeResponse) -> CreateWorktreeResponse {
+    CreateWorktreeResponse::Exists {
+        hook_owned: created.hook_owned,
+        session_id: created.new_session_id,
+        worktree_path: created.worktree_path,
+        commit: created.commit.unwrap_or_default(),
+        source_git_root: created.source_git_root,
+    }
+}
+
 type ExtResult = Result<acp::ExtResponse, acp::Error>;
 
 const WORKTREE_EXT_LOG: &str = "fuigo_worktree";
@@ -161,6 +527,14 @@ pub async fn handle(
     match args.method.as_ref() {
         "fuigo/git/worktree/create" => {
             let mut req = super::parse_params_str::<CreateWorktreeRequest>(args.params.get())?;
+            match WorktreeHooks::load(agent, &req.source_path, &req.session_id)
+                .create(req.label.as_deref(), req.git_ref.as_deref())
+                .await
+            {
+                Ok(None) => {}
+                Ok(Some(created)) => return to_response(Ok(ready_worktree(created))),
+                Err(error) => return to_response::<CreateWorktreeResponse>(Err(error)),
+            }
             // Pre-dispatch: apply worktree_type default
             let request_worktree_type = req.worktree_type;
             if req.worktree_type.is_none() {
@@ -194,6 +568,9 @@ pub async fn handle(
         }
         "fuigo/git/worktree/remove" => {
             let req = super::parse_params_str::<RemoveWorktreeRequest>(args.params.get())?;
+            if let Some(result) = remove_hook_worktree(agent, &req).await {
+                return to_response(result);
+            }
             let result = ops
                 .dispatch(&req, None)
                 .await
@@ -212,6 +589,14 @@ pub async fn handle(
         "fuigo/git/worktree/create_from_worktree" => {
             let mut req =
                 super::parse_params_str::<CreateWorktreeFromWorktreeRequest>(args.params.get())?;
+            match WorktreeHooks::load(agent, &req.source_worktree_path, &req.new_session_id)
+                .create(req.label.as_deref(), req.git_ref.as_deref())
+                .await
+            {
+                Ok(None) => {}
+                Ok(Some(created)) => return to_response(Ok(ready_worktree(created))),
+                Err(error) => return to_response::<CreateWorktreeResponse>(Err(error)),
+            }
             let request_worktree_type = req.worktree_type;
             if req.worktree_type.is_none() {
                 req.worktree_type = Some(worktree_type_default.into());
@@ -260,6 +645,14 @@ pub async fn handle(
         "fuigo/git/worktree/create_from_worktree_sync" => {
             let mut req =
                 super::parse_params_str::<CreateWorktreeFromWorktreeRequest>(args.params.get())?;
+            match WorktreeHooks::load(agent, &req.source_worktree_path, &req.new_session_id)
+                .create(req.label.as_deref(), req.git_ref.as_deref())
+                .await
+            {
+                Ok(None) => {}
+                Ok(Some(created)) => return to_response(Ok(created)),
+                Err(error) => return to_response::<CreateWorktreeResponse>(Err(error)),
+            }
 
             // For jj repos, use jj workspace add instead of git worktree
             let source_path = std::path::Path::new(&req.source_worktree_path);
@@ -337,20 +730,56 @@ pub async fn handle(
             let grove_worktree = grove_worktree.unwrap_or(false);
             let registry_client = agent.session_registry_client();
             let agent_id = fuigo_telemetry::id::agent_id();
-
-            to_response(
-                resume_session_in_worktree(
-                    &req,
-                    ops,
-                    worktree_type_default,
-                    restore_code_default,
-                    registry_client.as_ref(),
-                    Some(agent.auth_manager.clone()),
-                    &agent_id,
-                    grove_worktree,
-                )
-                .await,
+            let resumed = resume_session_in_worktree(
+                &req,
+                &WorktreeHooks::load(agent, &req.source_cwd, &req.session_id),
+                ops,
+                worktree_type_default,
+                restore_code_default,
+                registry_client.as_ref(),
+                Some(agent.auth_manager.clone()),
+                &agent_id,
+                grove_worktree,
             )
+            .await;
+            // F3-SNAP-14 (R-99): the copy runs the mode its source runs now. `parent_session_id` is the session actually
+            // copied (a restored child when the request named its remote parent); a remote restore copies no live source.
+            if let Ok(resp) = &resumed
+                && !resp.remote_restored
+            {
+                let child = crate::session::info::Info {
+                    id: acp::SessionId::new(resp.session_id.clone()),
+                    cwd: resp.effective_cwd.clone(),
+                };
+                // R-124 (4): the stamp runs under this request's claim on the child, as the session fork's does.
+                let stamped = match fuigo_session_writer::SessionWriter::try_claim(
+                    child.id.0.to_string(),
+                    crate::session::persistence::session_dir(&child),
+                ) {
+                    Ok(writer) => {
+                        let stamped = agent
+                            .stamp_fork_permission_mode(&resp.parent_session_id, &child)
+                            .await;
+                        drop(writer);
+                        stamped
+                    }
+                    Err(_busy) => Err(std::io::Error::other(
+                        crate::session::session_writer_lock::OPEN_HERE,
+                    )),
+                };
+                if let Err(e) = stamped {
+                    // R-112 (2): the child session is removed; its new worktree goes with it, as on any failed resume.
+                    let error = agent.remove_unstamped_fork(&child, &e).await;
+                    crate::session::worktree_cleanup::cleanup_worktree_on_failure(
+                        &req.source_cwd,
+                        &resp.worktree_path,
+                        resp.hook_owned,
+                    )
+                    .await;
+                    return Err(error);
+                }
+            }
+            to_response(resumed)
         }
         // ── Repo-wide session resolution ─────────────────────────────────
         "fuigo/session/resolve_local_for_worktree_resume" => {
@@ -730,5 +1159,811 @@ mod tests {
         assert!(!json.contains("resolvedSessionId"));
         assert!(!json.contains("resolvedCwd"));
         assert!(!json.contains("resolutionKind"));
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "temporary worktree and hook fixtures"
+)]
+#[cfg(all(test, unix))]
+mod hook_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        let repo = base.join("repo");
+        git2::Repository::init(&repo).unwrap();
+        let tree = base.join("checkout");
+        std::fs::create_dir(&tree).unwrap();
+        (temp, repo, tree)
+    }
+
+    async fn call(agent: &MvpAgent, method: &'static str, params: Value) -> Value {
+        let req = acp::ExtRequest::new(
+            method,
+            Arc::from(serde_json::value::to_raw_value(&params).unwrap()),
+        );
+        let resp = handle(agent, &fuigo_workspace::WorkspaceOps::for_test(), &req)
+            .await
+            .unwrap();
+        serde_json::from_str(resp.0.get()).unwrap()
+    }
+
+    fn agent() -> crate::agent::mvp_agent::MvpAgentHandle {
+        let ctx = crate::test_support::lsp_runtime::ctx_with_toggle(Default::default());
+        MvpAgent::new(
+            crate::test_support::lsp_runtime::test_gateway(),
+            &Default::default(),
+            ctx.auth_manager,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn install(repo: &Path, event: &str, command: &str) {
+        let dir = repo.join(".fuigo/hooks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hooks =
+            json!({"hooks": { (event): [{"hooks":[{"type":"command","command":command}]}] }});
+        std::fs::write(dir.join("worktree.json"), hooks.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn worktree_create_hook_path_replaces_git_and_registers_a_hook_record() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let (_temp, repo, tree) = fixture();
+        install(
+            &repo,
+            "WorktreeCreate",
+            "cat > input.json; echo ../checkout",
+        );
+        let agent = agent();
+        for method in [
+            "fuigo/git/worktree/create",
+            "fuigo/git/worktree/create_from_worktree",
+            "fuigo/git/worktree/create_from_worktree_sync",
+        ] {
+            let req = json!({"sourcePath":repo, "sourceWorktreePath":repo,"sessionId":"sid","newSessionId":"sid","label":"branch"});
+            let response = call(&agent, method, req).await;
+            assert_eq!(response["result"]["hookOwned"], true, "{response}");
+            assert_eq!(response["result"]["worktreePath"], json!(tree));
+            let input: Value =
+                serde_json::from_slice(&std::fs::read(repo.join("input.json")).unwrap()).unwrap();
+            assert_eq!(input["name"], "branch");
+            assert_eq!(input["session_id"], "sid");
+            let db = open_db().unwrap();
+            let owner = db.hook_path(&tree).unwrap().unwrap();
+            assert_eq!(owner.source_repo, repo);
+            assert_eq!(owner.session_id.as_deref(), Some("sid"));
+            assert!(db.get(tree.to_str().unwrap()).unwrap().is_none());
+            db.drop_hook_path(&owner).unwrap();
+        }
+    }
+
+    #[test]
+    fn command_hook_relative_path_resolved_and_dotdot_refused() {
+        let (_temp, repo, tree) = fixture();
+        let root = PinnedRoot::pin(&repo).unwrap();
+        assert_eq!(
+            validate_hook_path(&repo, &root, Path::new("../checkout"), true).unwrap(),
+            tree
+        );
+        for bad in [
+            repo.join("../checkout"),
+            tree.join("."),
+            repo.join("absent"),
+        ] {
+            assert!(validate_hook_path(&repo, &root, &bad, true).is_err());
+        }
+    }
+
+    #[test]
+    fn http_hook_path_outside_repo_and_worktree_base_is_refused() {
+        let (_temp, repo, tree) = fixture();
+        let root = PinnedRoot::pin(&repo).unwrap();
+        let child = repo.join("child");
+        std::fs::create_dir(&child).unwrap();
+        assert!(validate_hook_path(&repo, &root, &child, false).is_ok());
+        std::fs::remove_dir(&child).unwrap();
+        std::os::unix::fs::symlink(&tree, &child).unwrap();
+        for outside in [&tree, &child] {
+            let error = validate_hook_path(&repo, &root, outside, false).unwrap_err();
+            assert!(error.to_string().contains(repo.to_str().unwrap()));
+        }
+    }
+
+    #[tokio::test]
+    async fn parent_mcp_hook_path_is_checked_on_each_reply() {
+        use crate::extensions::mcp::{McpCallResponse, McpContentBlock};
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let (_temp, repo, outside) = fixture();
+        let child = repo.join("inside");
+        std::fs::create_dir(&child).unwrap();
+        let mut ctx = crate::test_support::lsp_runtime::ctx_with_toggle(Default::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ctx.parent_cmd_tx = Some(tx);
+        let (specs, errors) = fuigo_hooks::config::parse_hooks_from_value(
+            &json!({"WorktreeCreate":[{"hooks":[{"type":"mcp_tool","server":"trees","tool":"create"}]}]}),
+            "test",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut registry = HookRegistry::default();
+        registry.append_specs(specs);
+        ctx.hook_registry = Some(Arc::new(registry));
+        let hooks = WorktreeHooks::for_parent(&ctx, &repo).unwrap();
+        for path in [&child, &outside] {
+            let answer = async {
+                let Some(crate::session::SessionCommand::CallMcpTool {
+                    arguments,
+                    respond_to,
+                    ..
+                }) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                    .await
+                    .unwrap()
+                else {
+                    panic!("no parent MCP call")
+                };
+                assert_eq!(arguments["session_id"], ctx.parent_session_id);
+                let text = json!({"hookSpecificOutput":{"worktreePath":path}}).to_string();
+                respond_to
+                    .send(Ok(McpCallResponse {
+                        content: vec![McpContentBlock {
+                            kind: "text".into(),
+                            text,
+                        }],
+                        is_error: None,
+                    }))
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(hooks.create(Some("branch"), None), answer);
+            if path == &child {
+                assert!(result.unwrap().unwrap().hook_owned);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("outside"));
+                assert!(open_db().unwrap().hook_path(path).unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn hook_path_equal_to_or_containing_the_source_workspace_is_refused() {
+        let (_temp, repo, _) = fixture();
+        let root = PinnedRoot::pin(&repo).unwrap();
+        for path in [&repo, repo.parent().unwrap()] {
+            for command in [true, false] {
+                assert!(validate_hook_path(&repo, &root, path, command).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn hook_path_under_managed_worktree_roots_is_refused_for_every_handler_type() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = fuigo_test_support::FuigoHome::new();
+        let root = PinnedRoot::pin(home.path()).unwrap();
+        for dir in fuigo_fast_worktree::managed_worktree_roots(home.path()) {
+            std::fs::create_dir_all(&dir).unwrap();
+            for command in [true, false] {
+                assert!(
+                    validate_hook_path(home.path(), &root, &dir, command)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("managed")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hook_path_overlapping_a_grove_worktree_is_refused() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = fuigo_test_support::FuigoHome::new();
+        let data = home.path().join("grove");
+        std::fs::create_dir_all(&data).unwrap();
+        let (_temp, repo, tree) = fixture();
+        let child = tree.join("child");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(
+            data.join("mounts.toml"),
+            format!("[[mounts]]\nkind = \"worktree\"\nmountpoint = \"{}\"\nbacking = \"/backing/worktree-test\"\n", tree.display()),
+        )
+        .unwrap();
+        let db = open_db().unwrap();
+        for path in [tree.parent().unwrap(), &tree, &child] {
+            let error = db.register_hook_path(path, &repo, None).unwrap_err();
+            assert!(
+                error.to_string().contains("overlaps a Grove worktree"),
+                "{error}"
+            );
+            assert!(db.hook_path(path).unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_without_a_worktree_remove_hook_keeps_folder_and_row_even_with_force() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let (_temp, repo, tree) = fixture();
+        let agent = agent();
+        let db = open_db().unwrap();
+        db.register_hook_path(&tree, &repo, None).unwrap();
+        for force in [false, true] {
+            let resp = call(
+                &agent,
+                "fuigo/git/worktree/remove",
+                json!({"idOrPath":tree, "force":force}),
+            )
+            .await;
+            assert_eq!(resp["error"], hook_removal_notice(&tree));
+            assert!(tree.is_dir() && db.hook_path(&tree).unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_runs_worktree_remove_hook_not_git() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let (_temp, repo, tree) = fixture();
+        let agent = agent();
+        let db = open_db().unwrap();
+        db.register_hook_path(&tree, &repo, Some("sid")).unwrap();
+        let method = "fuigo/git/worktree/remove";
+        let req = json!({"worktreePath":tree, "force":true});
+        install(&repo, "WorktreeRemove", "cat > input.json; exit 1");
+        call(&agent, method, json!({"worktreePath":tree,"dryRun":true})).await;
+        assert!(!repo.join("input.json").exists());
+        assert!(call(&agent, method, req.clone()).await["error"].is_string());
+        assert!(tree.is_dir() && db.hook_path(&tree).unwrap().is_some());
+        let input: Value =
+            serde_json::from_slice(&std::fs::read(repo.join("input.json")).unwrap()).unwrap();
+        assert_eq!(input["worktreePath"], json!(tree));
+        install(&repo, "WorktreeRemove", "rmdir ../checkout; exit 1");
+        assert_eq!(call(&agent, method, req).await["result"]["removed"], true);
+        assert!(!tree.exists() && db.hook_path(&tree).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn force_remove_does_not_dispatch_on_a_changed_path_or_owner() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let (_temp, repo, tree) = fixture();
+        let agent = agent();
+        install(&repo, "WorktreeRemove", "touch ran");
+        let db = open_db().unwrap();
+        db.register_hook_path(&tree, &repo, Some("first")).unwrap();
+        let first = db.hook_path(&tree).unwrap().unwrap();
+        db.register_hook_path(&tree, &repo, Some("next")).unwrap();
+        let hooks = WorktreeHooks::load(&agent, repo.to_str().unwrap(), "first");
+        assert!(
+            hooks
+                .remove(&first, false)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("owner has changed")
+        );
+        std::fs::remove_dir(&tree).unwrap();
+        std::os::unix::fs::symlink(&repo, &tree).unwrap();
+        let response = call(
+            &agent,
+            "fuigo/git/worktree/remove",
+            json!({"worktreePath":tree, "force":true}),
+        )
+        .await;
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("path has changed")
+        );
+        assert!(!repo.join("ran").exists());
+        assert!(db.hook_path(&tree).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn rehydrate_refuses_a_hook_path() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let (_temp, repo, tree) = fixture();
+        open_db()
+            .unwrap()
+            .register_hook_path(&tree, &repo, None)
+            .unwrap();
+        std::fs::remove_dir(&tree).unwrap();
+        let resp = call(
+            &agent(),
+            "fuigo/session/rehydrate",
+            json!({"sessionId":"sid","sourceCwd":tree,"worktreePath":tree,"repoRoot":repo}),
+        )
+        .await;
+        assert!(resp["error"].as_str().unwrap().contains("WorktreeCreate"));
+        assert!(!tree.exists());
+    }
+
+    #[tokio::test]
+    async fn r365_rehydrate_refuses_a_missing_hook_path_with_a_trailing_slash() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let (_temp, repo, tree) = fixture();
+        fuigo_test_utils::git::init_git_repo(&repo);
+        fuigo_test_utils::git::run_git(&repo, &["commit", "--allow-empty", "-m", "seed"]);
+        let db = open_db().unwrap();
+        db.register_hook_path(&tree, &repo, None).unwrap();
+        std::fs::remove_dir(&tree).unwrap();
+        let requested = format!("{}/", tree.display());
+        assert!(
+            db.hook_path(Path::new(&requested)).unwrap().is_some(),
+            "the trailing slash hid the ownership row"
+        );
+        let response = call(
+            &agent(),
+            "fuigo/session/rehydrate",
+            json!({
+                "sessionId":"sid", "sourceCwd":tree, "repoRoot":repo,
+                "worktreePath":requested
+            }),
+        )
+        .await;
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("WorktreeCreate"),
+            "{response}"
+        );
+        assert!(!tree.exists());
+        assert!(db.get(tree.to_str().unwrap()).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn r365_sessionless_mcp_creator_initializes_admitted_pool() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = fuigo_test_support::FuigoHome::new();
+        let (_temp, repo, _) = fixture();
+        let child = repo.join("inside");
+        std::fs::create_dir(&child).unwrap();
+        let program = r#"import json, sys
+for line in sys.stdin:
+    call = json.loads(line)
+    if "id" not in call:
+        continue
+    if call["method"] == "initialize":
+        result = {"protocolVersion":call["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"trees","version":"1"}}
+    elif call["method"] == "tools/list":
+        result = {"tools":[{"name":"create","inputSchema":{"type":"object"}}]}
+    else:
+        result = {"content":[{"type":"text","text":json.dumps({"hookSpecificOutput":{"worktreePath":sys.argv[1]}})}]}
+    print(json.dumps({"jsonrpc":"2.0","id":call["id"],"result":result}),flush=True)
+"#;
+        let script = repo.join("creator.py");
+        std::fs::write(&script, program).unwrap();
+        let config = json!({"mcp_servers":{"trees":{"command":"python3","args":[script,child]}}});
+        std::fs::write(
+            home.path().join("config.toml"),
+            toml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        let agent = agent();
+        let state = agent.agent_mcp_state();
+        let configured = crate::util::config::load_mcp_servers(&repo, &Default::default());
+        let admission = crate::session::mcp_admission::admit_mcp_launch(configured);
+        let admitted = admission.servers();
+        assert_eq!(admitted.len(), 1);
+        state.lock().await.update_configs(admitted);
+        let dir = repo.join(".fuigo/hooks");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("worktree.json"),
+            json!({"hooks":{"WorktreeCreate":[{"hooks":[
+                {"type":"mcp_tool","server":"trees","tool":"create"}
+            ]}]}})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!state.lock().await.is_initialized());
+        let response = call(
+            &agent,
+            "fuigo/git/worktree/create",
+            json!({
+                "sourcePath":repo, "sessionId":"sid"
+            }),
+        )
+        .await;
+        assert_eq!(
+            response["result"]["worktreePath"],
+            json!(child),
+            "{response}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r365_hook_grove_overlap_honors_tmp_alias_in_both_directions() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = fuigo_test_support::FuigoHome::new();
+        // at-rest: outside-roots test fixture for the macOS /tmp alias.
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let repo = dunce::canonicalize(temp.path()).unwrap();
+        let tree = repo.join("checkout");
+        let child = tree.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let data = home.path().join("grove");
+        std::fs::create_dir_all(&data).unwrap();
+        for (grove, hook) in [(&child, &tree), (&tree, &child)] {
+            let mount = grove.strip_prefix("/private").unwrap();
+            std::fs::write(data.join("mounts.toml"), format!(
+                "[[mounts]]\nkind = \"worktree\"\nmountpoint = \"/{}\"\nbacking = \"/backing/worktree-test\"\n",
+                mount.display()
+            )).unwrap();
+            let error = open_db()
+                .unwrap()
+                .register_hook_path(hook, &repo, None)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("overlaps a Grove worktree"),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r365_competing_removal_dispatches_only_once() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let (_temp, repo, tree) = fixture();
+        install(
+            &repo,
+            "WorktreeRemove",
+            "if mkdir started; then while [ ! -f release ]; do sleep 0.02; done; rmdir ../checkout; else touch ran-again; fi",
+        );
+        let agent = agent();
+        let db = open_db().unwrap();
+        db.register_hook_path(&tree, &repo, None).unwrap();
+        let req = json!({"worktreePath":tree});
+        let first = call(&agent, "fuigo/git/worktree/remove", req.clone());
+        let second = async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !repo.join("started").exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let response = call(&agent, "fuigo/git/worktree/remove", req).await;
+            std::fs::write(repo.join("release"), "").unwrap();
+            response
+        };
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(first["result"]["removed"], true, "{first}");
+        assert!(
+            !repo.join("ran-again").exists(),
+            "removal hook ran twice: {second}"
+        );
+        assert!(
+            second["error"]
+                .as_str()
+                .unwrap()
+                .contains("lock WorktreeRemove")
+        );
+        assert!(db.hook_path(&tree).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn r365_remove_refuses_same_path_replacement() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let (_temp, repo, tree) = fixture();
+        install(&repo, "WorktreeRemove", "rm -rf ../checkout");
+        let db = open_db().unwrap();
+        db.register_hook_path(&tree, &repo, None).unwrap();
+        let original = tree.with_file_name("original");
+        std::fs::rename(&tree, &original).unwrap();
+        git2::Repository::init(&tree).unwrap();
+        let response = call(
+            &agent(),
+            "fuigo/git/worktree/remove",
+            json!({"worktreePath":tree, "force":true}),
+        )
+        .await;
+        assert!(
+            tree.join(".git").exists(),
+            "replacement was removed: {response}"
+        );
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("path has changed")
+        );
+        assert!(original.is_dir() && db.hook_path(&tree).unwrap().is_some());
+        assert!(db.register_hook_path(&tree, &repo, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn r365_remove_drops_hand_deleted_owner() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let (_temp, repo, tree) = fixture();
+        install(&repo, "WorktreeRemove", "touch ran");
+        let db = open_db().unwrap();
+        db.register_hook_path(&tree, &repo, None).unwrap();
+        std::fs::remove_dir(&tree).unwrap();
+        let response = call(
+            &agent(),
+            "fuigo/git/worktree/remove",
+            json!({"worktreePath":tree}),
+        )
+        .await;
+        assert_eq!(response["result"]["removed"], true, "{response}");
+        assert!(db.hook_path(&tree).unwrap().is_none());
+        assert!(!repo.join("ran").exists());
+    }
+
+    #[tokio::test]
+    async fn r365_remove_prefers_registered_id_to_same_named_hook_directory() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let (_temp, repo, tree) = fixture();
+        install(&repo, "WorktreeRemove", "rm -rf ../checkout");
+        let ordinary = tree.with_file_name("ordinary");
+        std::fs::create_dir(&ordinary).unwrap();
+        std::env::set_current_dir(tree.parent().unwrap()).unwrap();
+        let db = open_db().unwrap();
+        db.register_hook_path(&tree, &repo, None).unwrap();
+        db.register(&fuigo_fast_worktree::db::WorktreeRecord {
+            id: "checkout".into(),
+            path: ordinary.clone(),
+            source_repo: repo,
+            repo_name: "repo".into(),
+            kind: fuigo_fast_worktree::WorktreeKind::Manual,
+            creation_mode: "linked".into(),
+            git_ref: None,
+            head_commit: None,
+            session_id: None,
+            creator_pid: None,
+            created_at: 0,
+            last_accessed_at: None,
+            status: fuigo_fast_worktree::db::WorktreeStatus::Alive,
+            metadata: None,
+        })
+        .unwrap();
+        let response = call(
+            &agent(),
+            "fuigo/git/worktree/remove",
+            json!({"idOrPath":"checkout", "dryRun":true, "force":true}),
+        )
+        .await;
+        assert_eq!(
+            response["result"]["resolvedPath"],
+            json!(ordinary),
+            "{response}"
+        );
+        assert!(tree.is_dir());
+    }
+
+    #[tokio::test]
+    async fn r365_create_registers_repo_root_from_a_subdirectory() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let (_temp, repo, tree) = fixture();
+        let sub = repo.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        install(&repo, "WorktreeCreate", "echo ../../checkout");
+        let response = call(
+            &agent(),
+            "fuigo/git/worktree/create",
+            json!({"sourcePath":sub, "sessionId":"sid"}),
+        )
+        .await;
+        assert_eq!(response["result"]["hookOwned"], true, "{response}");
+        let owner = open_db().unwrap().hook_path(&tree).unwrap().unwrap();
+        assert_eq!(owner.source_repo, repo);
+    }
+
+    #[tokio::test]
+    async fn r366_remove_uses_creation_cwd_after_restart() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let (_temp, repo, _) = fixture();
+        let sub = repo.join("sub");
+        let tree = repo.join("relative-checkout");
+        std::fs::create_dir(&sub).unwrap();
+        install(
+            &repo,
+            "WorktreeCreate",
+            "mkdir ../relative-checkout && echo ../relative-checkout",
+        );
+        let response = call(
+            &agent(),
+            "fuigo/git/worktree/create",
+            json!({"sourcePath":sub, "sessionId":"sid"}),
+        )
+        .await;
+        assert_eq!(
+            response["result"]["worktreePath"],
+            json!(tree),
+            "{response}"
+        );
+        assert_eq!(
+            open_db()
+                .unwrap()
+                .hook_path(&tree)
+                .unwrap()
+                .unwrap()
+                .source_repo,
+            repo
+        );
+        install(&repo, "WorktreeRemove", "rmdir ../relative-checkout");
+        let response = call(
+            &agent(),
+            "fuigo/git/worktree/remove",
+            json!({"worktreePath":tree}),
+        )
+        .await;
+        assert_eq!(response["result"]["removed"], true, "{response}");
+        assert!(!tree.exists());
+    }
+
+    #[tokio::test]
+    async fn r366_rehydrate_returns_existing_session_before_hook_overlap() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let (_temp, repo, _) = fixture();
+        let tree = repo.join("checkout");
+        std::fs::create_dir(&tree).unwrap();
+        open_db()
+            .unwrap()
+            .register_hook_path(&tree, &repo, None)
+            .unwrap();
+        let summary = crate::util::fuigo_home::sessions_cwd_dir(repo.to_str().unwrap()).join("sid");
+        std::fs::create_dir_all(&summary).unwrap();
+        std::fs::write(summary.join("summary.json"), "{}").unwrap();
+        let request =
+            json!({"sessionId":"sid","sourceCwd":repo,"worktreePath":repo,"repoRoot":repo});
+        let agent = agent();
+        let response = call(&agent, "fuigo/session/rehydrate", request.clone()).await;
+        assert_eq!(
+            response["result"],
+            json!({"sessionId":"sid","worktreePath":repo,"effectiveCwd":repo,
+                "codebaseRestored":false,"sessionStateRestored":false,"memoryRestored":false,"warnings":[]}),
+            "{response}"
+        );
+        let mut missing = request;
+        missing["sessionId"] = json!("missing");
+        let response = call(&agent, "fuigo/session/rehydrate", missing).await;
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("WorktreeCreate"),
+            "{response}"
+        );
+    }
+
+    #[tokio::test]
+    async fn r366_remove_checks_the_selected_folders_identity() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let (_temp, repo, hook) = fixture();
+        install(&repo, "WorktreeRemove", "touch removal-ran");
+        let db = open_db().unwrap();
+        db.register_hook_path(&hook, &repo, None).unwrap();
+        let candidate = hook.with_file_name("candidate");
+        let ordinary = hook.with_file_name("ordinary");
+        let replaced_hook = hook.with_file_name("replaced-hook");
+        std::fs::create_dir(&replaced_hook).unwrap();
+        db.register_hook_path(&replaced_hook, &repo, None).unwrap();
+        let id = "candidate-00000000-0000-0000-0000-000000000001";
+        for (id, path) in [(id, &candidate), ("ordinary", &ordinary)] {
+            std::fs::create_dir(path).unwrap();
+            db.register(&fuigo_fast_worktree::db::WorktreeRecord {
+                id: id.into(),
+                path: path.clone(),
+                source_repo: repo.clone(),
+                repo_name: "repo".into(),
+                kind: fuigo_fast_worktree::WorktreeKind::Manual,
+                creation_mode: "linked".into(),
+                git_ref: None,
+                head_commit: None,
+                session_id: None,
+                creator_pid: None,
+                created_at: 0,
+                last_accessed_at: None,
+                status: fuigo_fast_worktree::db::WorktreeStatus::Alive,
+                metadata: Some(json!({
+                    "label": if path == &candidate { "worktree-label" } else { "ordinary-label" },
+                    "workflow_run_id": "test",
+                    "folder_identity": fuigo_fast_worktree::WorktreeRecord::folder_identity(path)
+                })),
+            })
+            .unwrap();
+        }
+        std::fs::remove_dir(&candidate).unwrap();
+        std::os::unix::fs::symlink(&hook, &candidate).unwrap();
+        std::fs::remove_dir(&replaced_hook).unwrap();
+        std::os::unix::fs::symlink(&ordinary, &replaced_hook).unwrap();
+        let alias = repo.join("alias");
+        std::os::unix::fs::symlink(hook.parent().unwrap(), &alias).unwrap();
+        let agent = agent();
+        for (path, params) in [
+            (&candidate, json!({"idOrPath":id,"force":true})),
+            (
+                &candidate,
+                json!({"idOrPath":"worktree-label","force":true}),
+            ),
+            (&candidate, json!({"worktreePath":candidate,"force":true})),
+            (
+                &candidate,
+                json!({"idOrPath":alias.join("candidate"),"force":true}),
+            ),
+            (
+                &replaced_hook,
+                json!({"idOrPath":replaced_hook,"force":true}),
+            ),
+            (
+                &replaced_hook,
+                json!({"idOrPath":alias.join("replaced-hook"),"force":true}),
+            ),
+        ] {
+            let req = acp::ExtRequest::new(
+                "fuigo/git/worktree/remove",
+                Arc::from(serde_json::value::to_raw_value(&params).unwrap()),
+            );
+            let response =
+                match handle(&agent, &fuigo_workspace::WorkspaceOps::for_test(), &req).await {
+                    Ok(response) => response.0.get().to_owned(),
+                    Err(error) => format!("{error:?}"),
+                };
+            assert!(
+                response.contains(path.to_str().unwrap())
+                    && response.contains("refusing to remove"),
+                "{params}: {response}"
+            );
+        }
+        assert!(!repo.join("removal-ran").exists());
+        assert!(ordinary.is_dir() && hook.is_dir());
     }
 }

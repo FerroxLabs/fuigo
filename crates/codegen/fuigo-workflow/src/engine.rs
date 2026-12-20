@@ -9,7 +9,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::host::{AgentOpts, HostError, WorkflowHostRequest};
-use crate::journal::{HOST_ERROR_KEY, Journal, JournalError, request_hash};
+use crate::journal::{
+    HOST_ERROR_KEY, HOST_TERMINAL_KEY, Journal, JournalError, NOT_DISPATCHED_KEY, PENDING_AGENT,
+    Reconcile, pending_agent, request_hash,
+};
 use crate::run::{PauseKind, WorkflowOutcome};
 use crate::{MAX_HOST_CALLS, MAX_PARALLEL};
 
@@ -41,6 +44,9 @@ struct Ctx {
     seq: u64,
     /// The run's stop signal (the manager fires it on pause, stop and session shutdown).
     cancel: CancellationToken,
+    /// R-43: the seqs of each host call (a `parallel()` batch: all of its jobs) whose host error reached the script.
+    /// The error value carries its index + 1 as its tag, so the run's failure names the call whose error escaped.
+    escapes: Vec<std::ops::Range<u64>>,
 }
 
 impl Ctx {
@@ -87,7 +93,7 @@ impl Ctx {
     }
 }
 
-type ScriptResult<T> = Result<T, Box<EvalAltResult>>;
+pub(crate) type ScriptResult<T> = Result<T, Box<EvalAltResult>>;
 
 enum PendingAgent {
     Replayed(serde_json::Value),
@@ -121,22 +127,30 @@ fn await_host_reply<T>(
     ctx: &Rc<RefCell<Ctx>>,
     mut reply_rx: oneshot::Receiver<T>,
 ) -> Result<T, oneshot::error::RecvError> {
-    let replied = {
-        let ctx = ctx.borrow();
-        let mut closed = std::pin::pin!(ctx.host_tx.closed());
-        block_on(std::future::poll_fn(|cx| {
-            if let Poll::Ready(reply) = Pin::new(&mut reply_rx).poll(cx) {
-                return Poll::Ready(Some(reply));
-            }
-            closed.as_mut().poll(cx).map(|()| None)
-        }))
-    };
+    let replied = block_on(reply_or_host_closed(
+        &mut reply_rx,
+        ctx.borrow().host_tx.closed(),
+    ));
     if let Some(reply) = replied {
         return reply;
     }
     let (detached, _) = mpsc::unbounded_channel();
     drop(std::mem::replace(&mut ctx.borrow_mut().host_tx, detached));
     block_on(reply_rx)
+}
+
+pub(crate) async fn reply_or_host_closed<T>(
+    reply_rx: &mut oneshot::Receiver<T>,
+    closed: impl Future<Output = ()>,
+) -> Option<Result<T, oneshot::error::RecvError>> {
+    let mut closed = std::pin::pin!(closed);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(reply) = Pin::new(&mut *reply_rx).poll(cx) {
+            return Poll::Ready(Some(reply));
+        }
+        closed.as_mut().poll(cx).map(|()| None)
+    })
+    .await
 }
 
 /// What a host call ends with when the host is gone: its channel refused the request (`failure` is
@@ -160,7 +174,7 @@ fn host_gone(ctx: &Rc<RefCell<Ctx>>, failure: &str) -> Box<EvalAltResult> {
 
 /// Drives `future` to completion on this thread. The engine runs on a plain blocking thread, and the
 /// futures it waits on (tokio `sync` primitives) need only a waker, not a runtime.
-fn block_on<F: Future>(future: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     struct Unpark(std::thread::Thread);
     impl std::task::Wake for Unpark {
         fn wake(self: std::sync::Arc<Self>) {
@@ -181,7 +195,40 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
+pub(crate) fn limited_engine(max_ops: u64) -> rhai::Engine {
+    let mut engine = rhai::Engine::new();
+    crate::route_script_output(&mut engine);
+    engine.set_max_operations(max_ops);
+    engine.set_max_call_levels(64);
+    engine.set_max_expr_depths(128, 64);
+    engine.set_max_string_size(16 * 1024 * 1024);
+    engine.set_max_array_size(65_536);
+    engine.set_max_map_size(65_536);
+    engine.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
+    engine.disable_symbol("eval");
+    engine.register_fn("sleep", |_seconds: i64| -> ScriptResult<()> {
+        Err(runtime_error(
+            "sleep() is unavailable in scripts — host calls already block until \
+             their work finishes.",
+        ))
+    });
+    engine.register_fn("sleep", |_seconds: f64| -> ScriptResult<()> {
+        Err(runtime_error(
+            "sleep() is unavailable in scripts — host calls already block until \
+             their work finishes.",
+        ))
+    });
+    engine
+}
+
 pub fn run_workflow(params: WorkflowRunParams) -> WorkflowOutcome {
+    run_workflow_escaped(params).0
+}
+
+/// [`run_workflow`], plus the seq range of the host call whose error ended the run (R-40), read from the escaping
+/// error itself (R-43). Empty when no host error escaped; the manager persists it with a `Failed` outcome so a
+/// resume recovers only that call.
+pub fn run_workflow_escaped(params: WorkflowRunParams) -> (WorkflowOutcome, std::ops::Range<u64>) {
     let WorkflowRunParams {
         script,
         args,
@@ -196,34 +243,18 @@ pub fn run_workflow(params: WorkflowRunParams) -> WorkflowOutcome {
         journal,
         seq: 0,
         cancel: cancel.clone(),
+        escapes: Vec::new(),
     }));
 
-    let mut engine = rhai::Engine::new();
-    crate::route_script_output(&mut engine);
-    engine.set_max_operations(max_ops);
-    engine.set_max_call_levels(64);
-    engine.set_max_expr_depths(128, 64);
-    engine.set_max_string_size(16 * 1024 * 1024);
-    engine.set_max_array_size(65_536);
-    engine.set_max_map_size(65_536);
-    engine.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
-    engine.disable_symbol("eval");
+    let mut engine = limited_engine(max_ops);
+    // R-44(c): a value's tag is the host's provenance for the error that escaped (`escape`). Scripts may read it;
+    // lang_core's two writers are shadowed (the engine's own namespace is searched first) and ignore the write.
+    engine.register_fn("set_tag", |_: &mut Dynamic, _: rhai::INT| {});
+    engine.register_set("tag", |_: &mut Dynamic, _: rhai::INT| {});
     engine.register_fn("timestamp", || -> ScriptResult<()> {
         Err(runtime_error(
             "timestamp() is unavailable: workflow scripts must be deterministic (wall-clock \
              time breaks resume). Pass timestamps in via `args` instead.",
-        ))
-    });
-    engine.register_fn("sleep", |_seconds: i64| -> ScriptResult<()> {
-        Err(runtime_error(
-            "sleep() is unavailable in workflow scripts — host calls already block until \
-             their work finishes.",
-        ))
-    });
-    engine.register_fn("sleep", |_seconds: f64| -> ScriptResult<()> {
-        Err(runtime_error(
-            "sleep() is unavailable in workflow scripts — host calls already block until \
-             their work finishes.",
         ))
     });
     engine.register_fn("exit", || -> ScriptResult<()> {
@@ -245,9 +276,12 @@ pub fn run_workflow(params: WorkflowRunParams) -> WorkflowOutcome {
     let ast = match engine.compile(&script) {
         Ok(ast) => ast,
         Err(e) => {
-            return WorkflowOutcome::Failed {
-                error: format!("script failed to compile: {e}"),
-            };
+            return (
+                WorkflowOutcome::Failed {
+                    error: format!("script failed to compile: {e}"),
+                },
+                0..0,
+            );
         }
     };
 
@@ -255,18 +289,27 @@ pub fn run_workflow(params: WorkflowRunParams) -> WorkflowOutcome {
     let args_dyn = match rhai::serde::to_dynamic(&args) {
         Ok(d) => d,
         Err(e) => {
-            return WorkflowOutcome::Failed {
-                error: format!("invalid workflow args: {e}"),
-            };
+            return (
+                WorkflowOutcome::Failed {
+                    error: format!("invalid workflow args: {e}"),
+                },
+                0..0,
+            );
         }
     };
     scope.push_dynamic("args", args_dyn);
 
     match engine.eval_ast_with_scope::<Dynamic>(&mut scope, &ast) {
-        Ok(value) => WorkflowOutcome::Completed {
-            result: dynamic_to_value(value),
-        },
-        Err(err) => outcome_from_error(*err),
+        Ok(value) => (
+            WorkflowOutcome::Completed {
+                result: dynamic_to_value(value),
+            },
+            0..0,
+        ),
+        Err(err) => {
+            let escaped = escaped_range(&ctx.borrow().escapes, &err);
+            (outcome_from_error(*err), escaped)
+        }
     }
 }
 
@@ -286,10 +329,14 @@ fn outcome_from_error(err: EvalAltResult) -> WorkflowOutcome {
 }
 
 fn find_control_token(err: &EvalAltResult) -> Option<ControlToken> {
+    termination_value(err)?.clone().try_cast()
+}
+
+pub(crate) fn termination_value(err: &EvalAltResult) -> Option<&Dynamic> {
     match err {
-        EvalAltResult::ErrorTerminated(token, _) => token.clone().try_cast::<ControlToken>(),
-        EvalAltResult::ErrorInFunctionCall(_, _, inner, _) => find_control_token(inner),
-        EvalAltResult::ErrorInModule(_, inner, _) => find_control_token(inner),
+        EvalAltResult::ErrorTerminated(token, _) => Some(token),
+        EvalAltResult::ErrorInFunctionCall(_, _, inner, _)
+        | EvalAltResult::ErrorInModule(_, inner, _) => termination_value(inner),
         _ => None,
     }
 }
@@ -301,7 +348,7 @@ fn terminated(token: ControlToken) -> Box<EvalAltResult> {
     ))
 }
 
-fn runtime_error(message: impl Into<String>) -> Box<EvalAltResult> {
+pub(crate) fn runtime_error(message: impl Into<String>) -> Box<EvalAltResult> {
     Box::new(EvalAltResult::ErrorRuntime(
         Dynamic::from(message.into()),
         Position::NONE,
@@ -316,11 +363,11 @@ fn dynamic_to_value(d: Dynamic) -> serde_json::Value {
     rhai::serde::from_dynamic::<serde_json::Value>(&d).unwrap_or(serde_json::Value::Null)
 }
 
-fn value_to_dynamic(v: &serde_json::Value) -> ScriptResult<Dynamic> {
+pub(crate) fn value_to_dynamic(v: &serde_json::Value) -> ScriptResult<Dynamic> {
     rhai::serde::to_dynamic(v).map_err(|e| runtime_error(format!("host result conversion: {e}")))
 }
 
-fn map_to_value(map: rhai::Map) -> ScriptResult<serde_json::Value> {
+pub(crate) fn map_to_value(map: rhai::Map) -> ScriptResult<serde_json::Value> {
     rhai::serde::from_dynamic::<serde_json::Value>(&Dynamic::from_map(map))
         .map_err(|e| runtime_error(format!("invalid options map: {e}")))
 }
@@ -332,10 +379,9 @@ fn replay_spawn_agent(
     hash: &str,
 ) -> Result<Option<serde_json::Value>, JournalError> {
     let normal = journal.replay(seq, "spawn_agent", hash);
-    match &normal {
-        Ok(Some(_)) => return normal,
-        Ok(None) | Err(JournalError::Divergence { .. }) => {}
-        Err(_) => return normal,
+    // Only a recorded entry under the pre-effort hash diverges; an unmatched or reconciled call stands as is.
+    if !matches!(normal, Err(JournalError::Divergence { .. })) {
+        return normal;
     }
 
     let Some(mut legacy_payload) = payload.as_object().cloned() else {
@@ -346,6 +392,21 @@ fn replay_spawn_agent(
     }
     let legacy_hash = request_hash("spawn_agent", &serde_json::Value::Object(legacy_payload));
     journal.replay(seq, "spawn_agent", &legacy_hash)
+}
+
+/// The fixed prompt that continues an interrupted child in its own session (design F1 §3.2).
+pub const RESUME_INTERRUPTED_PROMPT: &str =
+    "Your previous run was interrupted. Continue the task and give your final report.";
+
+/// A reconciled resume continues the acked child in its own session; the journal keeps the script's
+/// original request hash, so the call replays as recorded afterwards.
+fn reconciled_opts(journal: &Journal, seq: u64, mut opts: AgentOpts) -> AgentOpts {
+    if let Reconcile::Resume(child) = journal.reconcile(seq) {
+        opts.resume_from = Some(child);
+        opts.prompt = RESUME_INTERRUPTED_PROMPT.to_string();
+        opts.fork_context = false;
+    }
+    opts
 }
 
 fn host_call<T>(
@@ -369,7 +430,7 @@ fn host_call<T>(
     match replayed {
         Ok(Some(recorded)) => {
             if let Some(err) = replay_host_error(&recorded) {
-                return Err(err);
+                return Err(escape(ctx, seq..seq + 1, err));
             }
             return Ok(recorded);
         }
@@ -391,25 +452,37 @@ fn host_call<T>(
     let value = match reply {
         Ok(v) => to_result(v),
         Err(HostError::AgentCallQuotaExceeded { requested, maximum }) => {
-            return Err(runtime_error(format!(
-                "workflow agent-call quota exceeded: requested {requested}, maximum {maximum}"
-            )));
+            return Err(escape(
+                ctx,
+                seq..seq + 1,
+                runtime_error(format!(
+                    "workflow agent-call quota exceeded: requested {requested}, maximum {maximum}"
+                )),
+            ));
         }
         Err(HostError::BudgetExceeded) => {
             return Err(terminated(ControlToken::Budget(
                 "workflow agent budget exceeded".into(),
             )));
         }
-        Err(HostError::Cancelled) => return Err(terminated(ControlToken::Cancelled)),
+        Err(HostError::Cancelled | HostError::Limited) => {
+            return Err(terminated(ControlToken::Cancelled));
+        }
         Err(HostError::Unsupported(msg)) => {
             let sentinel = host_error_sentinel(&msg);
             ctx.borrow_mut().record(seq, kind, hash, sentinel)?;
-            return Err(runtime_error(msg));
+            return Err(escape(ctx, seq..seq + 1, runtime_error(msg)));
         }
         Err(HostError::Failed(msg)) => {
             let sentinel = host_error_sentinel(&msg);
             ctx.borrow_mut().record(seq, kind, hash, sentinel)?;
-            return Err(runtime_error(msg));
+            return Err(escape(ctx, seq..seq + 1, runtime_error(msg)));
+        }
+        Err(HostError::NotDispatched(msg)) => {
+            let mut sentinel = host_error_sentinel(&msg);
+            sentinel[NOT_DISPATCHED_KEY] = serde_json::Value::Bool(true);
+            ctx.borrow_mut().record(seq, kind, hash, sentinel)?;
+            return Err(escape(ctx, seq..seq + 1, runtime_error(msg)));
         }
     };
 
@@ -417,10 +490,38 @@ fn host_call<T>(
     Ok(value)
 }
 
-const HOST_TERMINAL_KEY: &str = "__fuigo_workflow_parallel_terminal";
 const TERMINAL_BUDGET: &str = "budget_exceeded";
 const TERMINAL_CANCELLED: &str = "cancelled";
 const TERMINAL_DROPPED_REPLY: &str = "dropped_reply";
+
+/// Tags the error value that reaches the script with `seqs`, the host call it came from (R-43). The tag survives
+/// `catch (e)`, `throw e` and a bare `throw;`; a value the script builds itself has none.
+fn escape(
+    ctx: &Rc<RefCell<Ctx>>,
+    seqs: std::ops::Range<u64>,
+    mut error: Box<EvalAltResult>,
+) -> Box<EvalAltResult> {
+    if let EvalAltResult::ErrorRuntime(value, _) = &mut *error {
+        let mut ctx = ctx.borrow_mut();
+        ctx.escapes.push(seqs);
+        // At most MAX_HOST_CALLS escapes, so the key fits the tag; an overflow would only leave the error untagged.
+        value.set_tag(ctx.escapes.len().try_into().unwrap_or_default());
+    }
+    error
+}
+
+/// The seqs of the host call whose error ended the run: empty for a failure the script raised itself (R-43).
+fn escaped_range(escapes: &[std::ops::Range<u64>], err: &EvalAltResult) -> std::ops::Range<u64> {
+    match err.unwrap_inner() {
+        EvalAltResult::ErrorRuntime(value, _) => usize::try_from(value.tag())
+            .ok()
+            .and_then(|key| key.checked_sub(1))
+            .and_then(|index| escapes.get(index))
+            .cloned()
+            .unwrap_or(0..0),
+        _ => 0..0,
+    }
+}
 
 fn host_error_sentinel(message: &str) -> serde_json::Value {
     serde_json::json!({ HOST_ERROR_KEY: message })
@@ -486,13 +587,15 @@ fn reserve_agent_calls(ctx: &Rc<RefCell<Ctx>>, count: usize) -> ScriptResult<()>
                 "workflow agent budget exceeded: requested {requested}, maximum {maximum}"
             ))))
         }
-        Err(HostError::Cancelled) => Err(terminated(ControlToken::Cancelled)),
+        Err(HostError::Cancelled | HostError::Limited) => Err(terminated(ControlToken::Cancelled)),
         Err(HostError::BudgetExceeded) => Err(terminated(ControlToken::Budget(
             "workflow agent budget exceeded".into(),
         ))),
-        Err(HostError::Unsupported(message) | HostError::Failed(message)) => {
-            Err(runtime_error(message))
-        }
+        Err(
+            HostError::Unsupported(message)
+            | HostError::Failed(message)
+            | HostError::NotDispatched(message),
+        ) => Err(runtime_error(message)),
     }
 }
 
@@ -529,14 +632,16 @@ fn spawn_agent_call(ctx: &Rc<RefCell<Ctx>>, opts: AgentOpts) -> ScriptResult<Dyn
     let payload = serde_json::to_value(&opts)
         .map_err(|e| runtime_error(format!("invalid agent options: {e}")))?;
     let hash = request_hash("spawn_agent", &payload);
-    let is_live = {
+    let (is_live, seq) = {
         let ctx = ctx.borrow();
         match replay_spawn_agent(&ctx.journal, ctx.seq, &payload, &hash) {
-            Ok(Some(_)) => false,
-            Ok(None) => true,
+            Ok(Some(_)) => (false, ctx.seq),
+            Ok(None) => (true, ctx.seq),
             Err(error) => return Err(journal_fatal(error)),
         }
     };
+    // `host_call` takes this same seq: nothing between here and its `next_seq` advances it.
+    let opts = reconciled_opts(&ctx.borrow().journal, seq, opts);
     if is_live {
         reserve_agent_calls(ctx, 1)?;
     }
@@ -544,7 +649,7 @@ fn spawn_agent_call(ctx: &Rc<RefCell<Ctx>>, opts: AgentOpts) -> ScriptResult<Dyn
         ctx,
         "spawn_agent",
         payload,
-        |reply| WorkflowHostRequest::SpawnAgent { opts, reply },
+        |reply| WorkflowHostRequest::SpawnAgent { seq, opts, reply },
         |result| serde_json::to_value(result).unwrap_or(serde_json::Value::Null),
     ) {
         Ok(value) => value,
@@ -637,6 +742,7 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                 live
             };
             reserve_agent_calls(&c, live_count)?;
+            let batch_start = c.borrow().seq;
             let mut pending = Vec::with_capacity(requests.len());
             for (opts, payload, hash) in requests {
                 // Bind first: draining waits on the host and borrows `c`, so no borrow may be held.
@@ -653,10 +759,12 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                             drain_parallel_replies(&c, pending);
                             return Err(journal_fatal(error));
                         }
+                        let opts = reconciled_opts(&c.borrow().journal, seq, opts);
                         let (reply_tx, reply_rx) = oneshot::channel();
                         if c.borrow()
                             .host_tx
                             .send(WorkflowHostRequest::SpawnAgent {
+                                seq,
                                 opts,
                                 reply: reply_tx,
                             })
@@ -683,6 +791,7 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
             let mut terminal_kind: Option<String> = None;
             let mut terminal_error = None;
             let mut resumable_terminal = false;
+            let mut limited = 0;
             for entry in pending {
                 match entry {
                     PendingAgent::Replayed(value) => {
@@ -720,6 +829,11 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                                 resumable_terminal = true;
                                 host_terminal_sentinel(TERMINAL_BUDGET)
                             }
+                            Ok(Err(HostError::Limited)) => {
+                                limited += 1;
+                                terminal_kind.get_or_insert_with(|| TERMINAL_CANCELLED.to_string());
+                                host_terminal_sentinel(PENDING_AGENT)
+                            }
                             Ok(Err(HostError::Cancelled)) => {
                                 terminal_kind.get_or_insert_with(|| TERMINAL_CANCELLED.to_string());
                                 resumable_terminal = true;
@@ -736,6 +850,13 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                                     .get_or_insert_with(|| TERMINAL_DROPPED_REPLY.to_string());
                                 host_terminal_sentinel(TERMINAL_DROPPED_REPLY)
                             }
+                            // Keep the evidence: a resume prunes this entry and spawns the job fresh (R-12(f), R-24).
+                            Ok(Err(HostError::NotDispatched(message))) => {
+                                let mut sentinel = host_error_sentinel(&message);
+                                sentinel[NOT_DISPATCHED_KEY] = serde_json::Value::Bool(true);
+                                terminal_error.get_or_insert_with(|| runtime_error(message));
+                                sentinel
+                            }
                             Ok(Err(
                                 HostError::AgentCallQuotaExceeded { .. }
                                 | HostError::Unsupported(_)
@@ -750,6 +871,13 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
             if resumable_terminal {
                 release_agent_calls(&c, live_count);
             } else {
+                // Keep drained siblings. Only interior holes need a placeholder in the dense journal.
+                if limited > 0 {
+                    release_agent_calls(&c, limited);
+                    while resolved.last().is_some_and(|(_, v)| pending_agent(v)) {
+                        resolved.pop();
+                    }
+                }
                 for (live, value) in &resolved {
                     let Some((seq, hash)) = live else {
                         continue;
@@ -758,6 +886,9 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                         c.borrow_mut()
                             .record(*seq, "spawn_agent", hash.clone(), value.clone())
                     {
+                        if limited > 0 {
+                            return Err(error);
+                        }
                         terminal_error.get_or_insert(error);
                         break;
                     }
@@ -768,7 +899,8 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                 return Err(host_terminal_error(&kind));
             }
             if let Some(error) = terminal_error {
-                return Err(error);
+                let batch_end = c.borrow().seq;
+                return Err(escape(&c, batch_start..batch_end, error));
             }
 
             let mut results = rhai::Array::with_capacity(resolved.len());
@@ -1018,6 +1150,8 @@ mod tests {
             cancelled: false,
             tokens_used: 10,
             duration_ms: 5,
+            worktree: None,
+            diff_stat: None,
         }
     }
 
@@ -2072,7 +2206,7 @@ mod tests {
     fn parallel_preserves_order_and_nulls_failures() {
         let (tx, rx) = mpsc::unbounded_channel();
         let host = spawn_mock_host(rx, |req| {
-            if let WorkflowHostRequest::SpawnAgent { opts, reply } = req {
+            if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
                 if opts.prompt.contains("fail") {
                     let _ = reply.send(Err(HostError::Failed("boom".into())));
                 } else {
@@ -2100,6 +2234,448 @@ mod tests {
                 assert_eq!(result, serde_json::json!(["ok:a", "null", "ok:c"]));
             }
             other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    /// R-12(c): a reconciled agent call that names an `effort` resumes its acked child, alone and in
+    /// `parallel`. The legacy (effort-less) hash is tried only on a divergent entry, never on an intent the
+    /// reconcile released.
+    #[test]
+    fn reconciled_agent_with_explicit_effort_resumes_its_child() {
+        let scripts = [
+            r#"
+            let meta = #{ name: "t", description: "d" };
+            let r = agent("work", #{ effort: "high" });
+            complete(r.output);
+            "#,
+            r#"
+            let meta = #{ name: "t", description: "d" };
+            let r = parallel([#{ prompt: "work", effort: "high" }]);
+            complete(r[0].output);
+            "#,
+        ];
+        for script in scripts {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("journal.jsonl");
+            let opts = AgentOpts {
+                prompt: "work".into(),
+                effort: Some("high".into()),
+                ..Default::default()
+            };
+            let hash = request_hash("spawn_agent", &serde_json::to_value(&opts).unwrap());
+            let mut journal = Journal::create(path.clone()).unwrap();
+            journal.dispatch(0, "spawn_agent", &hash).unwrap();
+            drop(journal);
+            let mut journal = Journal::load(path).unwrap();
+            journal.enable_reconcile(Some(std::collections::BTreeMap::from([(
+                0,
+                Some("child-0".to_string()),
+            )])));
+
+            let (tx, rx) = mpsc::unbounded_channel();
+            let resumed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = resumed.clone();
+            let host = spawn_mock_host(rx, move |req| {
+                if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
+                    seen.lock().unwrap().push(opts.resume_from.clone());
+                    let _ = reply.send(Ok(agent_result("continued")));
+                }
+            });
+            let outcome = run_workflow(params(script, journal, tx));
+            host.join().unwrap();
+            match outcome {
+                WorkflowOutcome::Completed { result } => {
+                    assert_eq!(result, serde_json::json!("continued"), "{script}");
+                }
+                other => panic!("expected Completed for {script}, got {other:?}"),
+            }
+            assert_eq!(
+                *resumed.lock().unwrap(),
+                vec![Some("child-0".to_string())],
+                "{script}"
+            );
+        }
+    }
+
+    /// R-12(f): an agent whose dispatch record could not be written is journaled as not dispatched. A resume of
+    /// the failed run prunes it and spawns the agent fresh; any other agent host failure stays recorded.
+    #[test]
+    fn failed_dispatch_ack_is_journaled_as_not_dispatched_and_resume_spawns_fresh() {
+        let script = r#"
+            let meta = #{ name: "t", description: "d" };
+            let r = agent("work");
+            complete(r.output);
+            "#;
+        for not_dispatched in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("journal.jsonl");
+            let (tx, rx) = mpsc::unbounded_channel();
+            let host = spawn_mock_host(rx, move |req| {
+                if let WorkflowHostRequest::SpawnAgent { reply, .. } = req {
+                    let message =
+                        "workflow agent dispatch record could not be persisted: disk full";
+                    let _ = reply.send(Err(if not_dispatched {
+                        HostError::NotDispatched(message.into())
+                    } else {
+                        HostError::Failed(message.into())
+                    }));
+                }
+            });
+            let outcome = run_workflow(params(script, Journal::create(path.clone()).unwrap(), tx));
+            host.join().unwrap();
+            let WorkflowOutcome::Failed { error } = outcome else {
+                panic!("expected Failed, got {outcome:?}");
+            };
+            let mut journal = Journal::load(path).unwrap();
+            assert_eq!(
+                journal.prune_trailing_host_error(&error).unwrap(),
+                not_dispatched,
+                "{error}"
+            );
+            if !not_dispatched {
+                continue;
+            }
+            journal.enable_reconcile(Some(std::collections::BTreeMap::new()));
+            let (tx, rx) = mpsc::unbounded_channel();
+            let resumed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = resumed.clone();
+            let host = spawn_mock_host(rx, move |req| {
+                if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
+                    seen.lock()
+                        .unwrap()
+                        .push((opts.prompt.clone(), opts.resume_from.clone()));
+                    let _ = reply.send(Ok(agent_result("fresh")));
+                }
+            });
+            let outcome = run_workflow(params(script, journal, tx));
+            host.join().unwrap();
+            assert!(
+                matches!(&outcome, WorkflowOutcome::Completed { result } if *result == serde_json::json!("fresh")),
+                "{outcome:?}"
+            );
+            assert_eq!(*resumed.lock().unwrap(), vec![("work".to_string(), None)]);
+        }
+    }
+
+    /// R-24: a `parallel()` job whose dispatch record could not be written keeps recoverable evidence. The run
+    /// fails, a resume prunes that entry, replays the finished job and spawns only the failed one fresh.
+    #[test]
+    fn parallel_not_dispatched_job_is_recoverable_on_resume() {
+        let script = r#"
+            let meta = #{ name: "t", description: "d" };
+            let results = parallel([#{ prompt: "first" }, #{ prompt: "second" }]);
+            complete(results[1].output);
+            "#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let host = spawn_mock_host(rx, move |req| {
+            if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
+                let _ = reply.send(if opts.prompt == "second" {
+                    Err(HostError::NotDispatched(
+                        "workflow agent dispatch record could not be persisted: disk full".into(),
+                    ))
+                } else {
+                    Ok(agent_result("one"))
+                });
+            }
+        });
+        let (outcome, escaped) =
+            run_workflow_escaped(params(script, Journal::create(path.clone()).unwrap(), tx));
+        host.join().unwrap();
+        assert!(
+            matches!(outcome, WorkflowOutcome::Failed { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(escaped, 0..2, "the whole batch escaped");
+        let mut journal = Journal::load(path).unwrap();
+        assert!(
+            journal
+                .recover_escaped(escaped, &Default::default())
+                .unwrap()
+        );
+        journal.enable_reconcile(Some(std::collections::BTreeMap::new()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let spawned = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = spawned.clone();
+        let host = spawn_mock_host(rx, move |req| {
+            if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
+                seen.lock().unwrap().push(opts.prompt.clone());
+                let _ = reply.send(Ok(agent_result("fresh")));
+            }
+        });
+        let outcome = run_workflow(params(script, journal, tx));
+        host.join().unwrap();
+        assert!(
+            matches!(&outcome, WorkflowOutcome::Completed { result } if *result == serde_json::json!("fresh")),
+            "{outcome:?}"
+        );
+        assert_eq!(*spawned.lock().unwrap(), vec!["second".to_string()]);
+    }
+
+    /// Runs a three-job `parallel()` where the jobs named in `failing` come back `NotDispatched`, prunes the failed
+    /// run's journal, resumes, and returns the resumed prompts, the resumed result and the reloaded journal.
+    fn run_parallel_recovery(failing: &[&str]) -> (Vec<String>, serde_json::Value, Journal) {
+        let script = r#"
+            let meta = #{ name: "t", description: "d" };
+            let results = parallel([#{ prompt: "p0" }, #{ prompt: "p1" }, #{ prompt: "p2" }]);
+            complete(results[0].output + "," + results[1].output + "," + results[2].output);
+            "#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let failing: Vec<String> = failing.iter().map(|p| p.to_string()).collect();
+        let host = spawn_mock_host(rx, move |req| {
+            if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
+                let _ = reply.send(if failing.contains(&opts.prompt) {
+                    Err(HostError::NotDispatched(format!(
+                        "dispatch record for {} could not be persisted",
+                        opts.prompt
+                    )))
+                } else {
+                    Ok(agent_result(&format!("ok-{}", opts.prompt)))
+                });
+            }
+        });
+        let (outcome, escaped) =
+            run_workflow_escaped(params(script, Journal::create(path.clone()).unwrap(), tx));
+        host.join().unwrap();
+        assert!(
+            matches!(outcome, WorkflowOutcome::Failed { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(escaped, 0..3, "the whole batch escaped");
+        let mut journal = Journal::load(path.clone()).unwrap();
+        assert!(
+            journal
+                .recover_escaped(escaped, &Default::default())
+                .unwrap()
+        );
+        journal.enable_reconcile(Some(std::collections::BTreeMap::new()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let spawned = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = spawned.clone();
+        let host = spawn_mock_host(rx, move |req| {
+            if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
+                seen.lock().unwrap().push(opts.prompt.clone());
+                let _ = reply.send(Ok(agent_result(&format!("fresh-{}", opts.prompt))));
+            }
+        });
+        let outcome = run_workflow(params(script, journal, tx));
+        host.join().unwrap();
+        let WorkflowOutcome::Completed { result } = outcome else {
+            panic!("expected Completed, got {outcome:?}");
+        };
+        let spawned = spawned.lock().unwrap().clone();
+        (spawned, result, Journal::load(path).unwrap())
+    }
+
+    /// R-24 (Astra R3): the failed job is not always the last one. Job 0 fails, job 1 succeeds: resume keeps job 1's
+    /// result and spawns only job 0.
+    #[test]
+    fn parallel_not_dispatched_first_job_recovers_and_keeps_later_results() {
+        let (spawned, result, journal) = run_parallel_recovery(&["p0"]);
+        assert_eq!(spawned, vec!["p0".to_string()]);
+        assert_eq!(result, serde_json::json!("fresh-p0,ok-p1,ok-p2"));
+        assert_eq!(journal.len(), 3);
+    }
+
+    /// R-24 (Astra R3): several jobs fail around a finished one; resume spawns exactly the failed jobs.
+    #[test]
+    fn parallel_several_not_dispatched_jobs_recover_on_resume() {
+        let (spawned, result, journal) = run_parallel_recovery(&["p0", "p2"]);
+        assert_eq!(spawned, vec!["p0".to_string(), "p2".to_string()]);
+        assert_eq!(result, serde_json::json!("fresh-p0,ok-p1,fresh-p2"));
+        assert_eq!(journal.len(), 3);
+    }
+
+    /// Runs `script` where `agent("x")` (and `agent("y")`) comes back `NotDispatched`, recovers the journal from the escaped range the
+    /// failed run reports, resumes against a host where every agent succeeds, and returns the escaped range, whether
+    /// anything was recovered, the resumed prompts and the resumed outcome.
+    fn not_dispatched_then_resume(
+        script: &str,
+    ) -> (std::ops::Range<u64>, bool, Vec<String>, WorkflowOutcome) {
+        fn answer(req: WorkflowHostRequest, fail_x: bool, seen: &std::sync::Mutex<Vec<String>>) {
+            match req {
+                WorkflowHostRequest::SpawnAgent { opts, reply, .. } => {
+                    seen.lock().unwrap().push(opts.prompt.clone());
+                    let _ = reply.send(if fail_x && (opts.prompt == "x" || opts.prompt == "y") {
+                        Err(HostError::NotDispatched("x was never dispatched".into()))
+                    } else {
+                        Ok(agent_result(&format!("ok-{}", opts.prompt)))
+                    });
+                }
+                WorkflowHostRequest::BudgetQuery { reply } => {
+                    let _ = reply.send(Ok(BudgetState {
+                        total: None,
+                        spent: 0,
+                        reserved: 0,
+                        remaining: None,
+                    }));
+                }
+                _ => {}
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let first = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = first.clone();
+        let host = spawn_mock_host(rx, move |req| answer(req, true, &seen));
+        let (outcome, escaped) =
+            run_workflow_escaped(params(script, Journal::create(path.clone()).unwrap(), tx));
+        host.join().unwrap();
+        assert!(
+            matches!(outcome, WorkflowOutcome::Failed { .. }),
+            "{outcome:?}"
+        );
+        let mut journal = Journal::load(path).unwrap();
+        let recovered = journal
+            .recover_escaped(escaped.clone(), &Default::default())
+            .unwrap();
+        journal.enable_reconcile(Some(std::collections::BTreeMap::new()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let spawned = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = spawned.clone();
+        let host = spawn_mock_host(rx, move |req| answer(req, false, &seen));
+        let outcome = run_workflow(params(script, journal, tx));
+        host.join().unwrap();
+        let spawned = spawned.lock().unwrap().clone();
+        (escaped, recovered, spawned, outcome)
+    }
+
+    /// R-43 (Astra R5 High): a catch handler that makes a read-only host call and rethrows keeps the recovery. The
+    /// escaped range travels with the rethrown error, `budget()` past it does not block recovery, and the resumed
+    /// run's next host call does not diverge from the dropped handler entry.
+    #[test]
+    fn rethrown_not_dispatched_after_read_only_call_redispatches_once() {
+        let script = r#"
+            let meta = #{ name: "t", description: "d" };
+            try { agent("x"); } catch (e) { budget(); throw e; }
+            complete(agent("y").output);
+            "#;
+        let (escaped, recovered, spawned, outcome) = not_dispatched_then_resume(script);
+        assert_eq!(escaped, 0..1, "the rethrown error carries agent x's seq");
+        assert!(recovered);
+        assert_eq!(spawned, vec!["x".to_string(), "y".to_string()]);
+        let WorkflowOutcome::Completed { result } = outcome else {
+            panic!("expected Completed, got {outcome:?}");
+        };
+        assert_eq!(result, serde_json::json!("ok-y"));
+    }
+
+    /// R-43 (Astra R5 Medium): a caught NotDispatched followed by an unrelated script throw recovers nothing.
+    #[test]
+    fn caught_not_dispatched_then_script_throw_recovers_nothing() {
+        // Fable R5 M1: a non-host runtime error after the caught one recovers nothing either (the 1.0.50 rule).
+        for failure in [r#"throw "unrelated";"#, "let a = []; a[3];"] {
+            let script = format!(
+                "let meta = #{{ name: \"t\", description: \"d\" }};\ntry {{ agent(\"x\"); }} catch (e) {{ }}\n{failure}"
+            );
+            let (escaped, recovered, spawned, outcome) = not_dispatched_then_resume(&script);
+            assert!(escaped.is_empty(), "{failure}: {escaped:?}");
+            assert!(!recovered, "{failure}");
+            assert!(spawned.is_empty(), "{failure}: {spawned:?}");
+            assert!(
+                matches!(outcome, WorkflowOutcome::Failed { .. }),
+                "{failure}: {outcome:?}"
+            );
+        }
+    }
+
+    /// R-43: the provenance survives every way a host error reaches the end of the run: uncaught, through a script
+    /// function, a bare `throw;`, a `throw e` inside a function, and a rethrow after another host call.
+    #[test]
+    fn escaped_range_travels_with_the_error_value() {
+        for script in [
+            r#"agent("x");"#,
+            r#"fn f() { agent("x") } f();"#,
+            r#"try { agent("x"); } catch (e) { throw; }"#,
+            r#"fn rethrow(e) { throw e; } try { agent("x"); } catch (e) { rethrow(e); }"#,
+            r#"let saved = (); try { agent("x"); } catch (e) { saved = e; } budget(); if type_of(saved) != "()" { throw saved; }"#,
+        ] {
+            let script = format!(
+                "let meta = #{{ name: \"t\", description: \"d\" }};\n{script}\ncomplete(agent(\"y\").output);"
+            );
+            let (escaped, recovered, spawned, outcome) = not_dispatched_then_resume(&script);
+            assert_eq!(escaped, 0..1, "{script}");
+            assert!(recovered, "{script}");
+            assert_eq!(spawned, vec!["x".to_string(), "y".to_string()], "{script}");
+            assert!(
+                matches!(outcome, WorkflowOutcome::Completed { .. }),
+                "{script}: {outcome:?}"
+            );
+        }
+    }
+
+    /// R-44(b) (Grok R6 High): a NotDispatched agent in the catch handler never ran, so it does not block recovery of
+    /// the error that escaped. Resume re-dispatches x exactly once and never y.
+    #[test]
+    fn not_dispatched_agent_in_the_handler_does_not_block_recovery() {
+        let script = r#"
+            let meta = #{ name: "t", description: "d" };
+            try { agent("x"); } catch (e) { try { agent("y"); } catch (e2) { } throw e; }
+            complete(agent("z").output);
+            "#;
+        let (escaped, recovered, spawned, outcome) = not_dispatched_then_resume(script);
+        assert_eq!(escaped, 0..1, "the rethrown error carries agent x's seq");
+        assert!(recovered);
+        assert_eq!(spawned, vec!["x".to_string(), "z".to_string()]);
+        let WorkflowOutcome::Completed { result } = outcome else {
+            panic!("expected Completed, got {outcome:?}");
+        };
+        assert_eq!(result, serde_json::json!("ok-z"));
+    }
+
+    /// R-44(d) (Fable R6 M1, by design): a wrapped rethrow builds a new value with no provenance, so nothing is
+    /// recovered and nothing runs twice (resume stays failed).
+    #[test]
+    fn wrapped_rethrow_recovers_nothing() {
+        let script = r#"
+            let meta = #{ name: "t", description: "d" };
+            try { agent("x"); } catch (e) { throw "step failed: " + e; }
+            complete(agent("y").output);
+            "#;
+        let (escaped, recovered, spawned, outcome) = not_dispatched_then_resume(script);
+        assert!(escaped.is_empty(), "{escaped:?}");
+        assert!(!recovered);
+        assert!(spawned.is_empty(), "{spawned:?}");
+        assert!(
+            matches!(outcome, WorkflowOutcome::Failed { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    /// R-44(c) (Astra R6 Medium, Fable R6 L1): provenance is host-owned. A script that clears the caught error's tag
+    /// still recovers it, and one that copies a tag onto its own value recovers nothing, in both the property and
+    /// the function form.
+    #[test]
+    fn script_tag_writes_do_not_change_recovery() {
+        for clear in ["e.tag = 0;", "set_tag(e, 0);"] {
+            let script = format!(
+                "let meta = #{{ name: \"t\", description: \"d\" }};\ntry {{ agent(\"x\"); }} catch (e) {{ {clear} throw e; }}\ncomplete(agent(\"y\").output);"
+            );
+            let (escaped, recovered, spawned, outcome) = not_dispatched_then_resume(&script);
+            assert_eq!(escaped, 0..1, "{clear}");
+            assert!(recovered, "{clear}");
+            assert_eq!(spawned, vec!["x".to_string(), "y".to_string()], "{clear}");
+            assert!(
+                matches!(outcome, WorkflowOutcome::Completed { .. }),
+                "{clear}: {outcome:?}"
+            );
+        }
+        for forge in ["f.tag = 1;", "set_tag(f, 1);"] {
+            let script = format!(
+                "let meta = #{{ name: \"t\", description: \"d\" }};\ntry {{ agent(\"x\"); }} catch (e) {{ }}\nlet f = \"boom\"; {forge} throw f;"
+            );
+            let (escaped, recovered, spawned, outcome) = not_dispatched_then_resume(&script);
+            assert!(escaped.is_empty(), "{forge}: {escaped:?}");
+            assert!(!recovered, "{forge}");
+            assert!(spawned.is_empty(), "{forge}: {spawned:?}");
+            assert!(
+                matches!(outcome, WorkflowOutcome::Failed { .. }),
+                "{forge}: {outcome:?}"
+            );
         }
     }
 

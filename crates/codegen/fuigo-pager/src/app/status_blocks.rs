@@ -25,7 +25,7 @@ pub(crate) fn queue_block_text(agent: &AgentView) -> String {
         pos += 1;
     }
     for prompt in &agent.session.pending_prompts {
-        rows.push(format_queue_row(pos, &prompt.text));
+        rows.push(format_queue_row(pos, &prompt.text.text));
         pos += 1;
     }
 
@@ -136,6 +136,7 @@ pub(crate) fn tasks_block_text(agent: &AgentView) -> String {
                 BgTaskStatus::Running => "running",
                 BgTaskStatus::Done => "done",
                 BgTaskStatus::Failed => "failed",
+                BgTaskStatus::Cancelled => "cancelled",
             }
         };
         rows.push(format!(

@@ -10,17 +10,13 @@
 
 use serde::Deserialize;
 
-/// Coarse activity state for a roster entry. Wire format is snake_case.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RosterActivity {
-    Working,
-    Idle,
-    NeedsInput,
-    Dormant,
-    Completed,
-    Dead,
-}
+pub use fuigo_peer::RosterActivity;
+
+pub use fuigo_shell::session::persistence::{SessionOwner, session_owner};
+
+#[cfg(test)]
+#[path = "session_owner_tests.rs"]
+mod session_owner_tests;
 
 /// Origin of a roster entry (local leader vs. a remote host). We don't render origin yet, but must parse it without failing.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -191,4 +187,156 @@ mod tests {
         assert_eq!(parsed.upserted[0].activity, RosterActivity::Working);
         assert_eq!(parsed.removed, vec!["sess-gone".to_string()]);
     }
+}
+
+pub(crate) type Registry = Vec<(fuigo_peer::HostId, fuigo_shell::agent::HostRoster)>;
+
+#[derive(Debug)]
+pub(crate) struct Remote {
+    pub address: fuigo_peer::Address,
+    pub entry: RosterEntry,
+    pub pid: Option<u32>,
+    pub pending: Option<String>,
+    pub repo: Option<(String, String)>,
+}
+
+pub(crate) fn remote_rows(hosts: Registry) -> std::collections::HashMap<String, Remote> {
+    use fuigo_peer::roster_text;
+    use fuigo_shell::agent::HostRoster;
+    let mut live = std::collections::HashMap::new();
+    for (host, answer) in hosts {
+        let mut add = |address: fuigo_peer::Address,
+                       session_id: String,
+                       title: String,
+                       row: Option<fuigo_peer::RosterRow>| {
+            if address.host_id() != host.as_str() || address.session_id() != session_id {
+                return;
+            }
+            let title = if title.trim().is_empty() {
+                &session_id
+            } else {
+                &title
+            };
+            let entry = RosterEntry {
+                session_id: session_id.clone(),
+                title: Some(roster_text(title, 200)),
+                cwd: row
+                    .as_ref()
+                    .map(|r| roster_text(&r.cwd, 1024))
+                    .unwrap_or_default(),
+                is_worktree: row.as_ref().is_some_and(|r| r.is_worktree),
+                model_id: row.as_ref().and_then(|r| r.model_id.clone()),
+                yolo: false,
+                activity: row.as_ref().map_or(RosterActivity::Idle, |r| r.activity),
+                last_turn_summary: row
+                    .as_ref()
+                    .and_then(|r| r.last_turn_summary.as_ref().map(|s| roster_text(s, 200))),
+                resident: true,
+                last_change_unix_ms: row.as_ref().map_or(0, |r| r.last_change_unix_ms),
+                origin: RosterOrigin {
+                    kind: "registry".into(),
+                    host: None,
+                },
+            };
+            live.entry(session_id).or_insert(Remote {
+                address,
+                entry,
+                pid: row.as_ref().map(|r| r.pid),
+                pending: row
+                    .as_ref()
+                    .and_then(|r| r.pending.as_ref().map(|s| roster_text(s, 200))),
+                repo: row.and_then(|r| {
+                    r.repo_key
+                        .map(|key| (key, roster_text(&r.repo_name.unwrap_or_default(), 128)))
+                }),
+            });
+        };
+        match answer {
+            HostRoster::Rows(rows) => {
+                for mut row in rows {
+                    add(
+                        row.address.clone(),
+                        std::mem::take(&mut row.session_ref),
+                        std::mem::take(&mut row.title),
+                        Some(row),
+                    );
+                }
+            }
+            HostRoster::Legacy(rows) => {
+                for row in rows {
+                    add(row.address, row.session_ref, row.name, None);
+                }
+            }
+        }
+    }
+    live
+}
+
+pub(crate) fn remote_tail(home: &std::path::Path, id: &str, cwd: &str) -> Vec<String> {
+    use agent_client_protocol::{ContentBlock, SessionUpdate};
+    use fuigo_shell::session::storage::{
+        ReplayPathHint, ReplayedUpdate, stream_replay_updates_at_hinted,
+    };
+    let mut tail = std::collections::VecDeque::with_capacity(40);
+    let hint = ReplayPathHint {
+        child_cwd: Some(std::path::Path::new(cwd)),
+        ..Default::default()
+    };
+    let result = stream_replay_updates_at_hinted(id, home, hint, |update| {
+        let ReplayedUpdate::Acp(update, _) = update else {
+            return;
+        };
+        let (role, text) = match update {
+            SessionUpdate::UserMessageChunk(c) | SessionUpdate::AgentMessageChunk(c) => {
+                let ContentBlock::Text(t) = c.content else {
+                    return;
+                };
+                ("", t.text)
+            }
+            SessionUpdate::ToolCall(t) => ("Tool · ", t.title),
+            _ => return,
+        };
+        if tail.len() == 40 {
+            tail.pop_front();
+        }
+        tail.push_back(format!("{role}{}", fuigo_peer::roster_text(&text, 2048)));
+    });
+    if result.is_err() {
+        return vec!["Transcript unavailable".into()];
+    }
+    tail.into()
+}
+
+pub(crate) fn sync_seen(
+    store: &mut Option<fuigo_dashboard_store::WorkspaceStore>,
+    marks: std::collections::HashMap<String, i64>,
+    grouping: Option<crate::views::dashboard::Grouping>,
+) -> Result<std::collections::HashMap<String, i64>, fuigo_dashboard_store::StoreError> {
+    use crate::views::dashboard::Grouping;
+    use fuigo_dashboard_store::{Grouping as Stored, SessionId, WorkspaceStore, default_db_path};
+    let store = match store {
+        Some(s) => s,
+        None => store.insert(WorkspaceStore::open(&default_db_path(
+            &fuigo_config::fuigo_home(),
+        ))?),
+    };
+    if let Some(grouping) = grouping {
+        store.set_grouping(&match grouping {
+            Grouping::State => Stored::State,
+            Grouping::Directory => Stored::Directory,
+            Grouping::Repo => Stored::Repo,
+        })?;
+    }
+    if !marks.is_empty() {
+        let marks: Vec<_> = marks
+            .into_iter()
+            .filter_map(|(id, change)| Some((SessionId::new(id).ok()?, change)))
+            .collect();
+        store.mark_seen(&marks)?;
+    }
+    Ok(store
+        .seen()?
+        .into_iter()
+        .map(|(id, change)| (id.as_ref().to_owned(), change))
+        .collect())
 }

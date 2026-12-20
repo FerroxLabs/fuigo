@@ -417,3 +417,82 @@ fn cancelled_turn_flush_enospc_still_reports_cancellation() {
         });
     });
 }
+
+#[test]
+fn r402_one_prompt_compacts_three_tool_refills() {
+    use fuigo_test_support::{InferenceEndpoint, InferenceRequestMatcher};
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    block_on_session(|| {
+        current_thread_local(async {
+            let server = MockInferenceServer::start().await.unwrap();
+            let endpoint = InferenceEndpoint::Responses;
+            let work = InferenceRequestMatcher::foreground(endpoint);
+            let side = InferenceRequestMatcher::auxiliary(endpoint);
+            let summary =
+                "The user requested a review. The previous tool round is complete. ".repeat(10);
+            let mut summaries = Vec::new();
+            for index in 0..3 {
+                let arguments = serde_json::json!({"merge": false, "todos": [{
+                    "id": index.to_string(), "content": "large task ".repeat(500), "status": "completed"
+                }]});
+                let name = format!("refill-{index}");
+                let events = responses_api_reasoning_then_tool_call_events(
+                    "Track progress",
+                    &name,
+                    "todo_write",
+                    &arguments.to_string(),
+                    "test",
+                );
+                let _refill = server.expect_response(name, work, ScriptedResponse::sse(events));
+                let overflow = serde_json::json!({"error": {
+                    "message": "This model's maximum context length was exceeded",
+                    "type": "invalid_request_error",
+                    "code": "context_length_exceeded"
+                }});
+                let _overflow = server.expect_response(
+                    format!("provider overflow {index}"),
+                    work,
+                    ScriptedResponse::json(400, overflow),
+                );
+                let response = ScriptedResponse::sse(responses_api_script_exact(&summary, "test"));
+                summaries.push(server.expect_response(
+                    format!("compaction {index}"),
+                    side,
+                    response,
+                ));
+            }
+            let last = server.expect_response(
+                "completed prompt",
+                work,
+                ScriptedResponse::sse(responses_api_script_exact("done", "test")),
+            );
+            let (gateway, gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            drain_gateway(gateway_rx);
+            let (persistence, persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+            let commits = std::rc::Rc::new(std::cell::Cell::new(0));
+            let observed = commits.clone();
+            let observe = move |message: &PersistenceMsg| {
+                if matches!(message, PersistenceMsg::CommitCompactionAndAck { .. }) {
+                    observed.set(observed.get() + 1);
+                }
+            };
+            spawn_persistence_stub_observing(persistence_rx, || Ok(()), observe);
+            let actor =
+                actor_with_mock_sampler(&server, "refills", persistence, gateway, None, None).await;
+            actor
+                .chat_state_handle
+                .replace_conversation(vec![ConversationItem::system(
+                    "Help the user review their files.",
+                )]);
+            run_prompt(&actor, "three-refills").await.unwrap();
+            assert_eq!(commits.get(), 3, "{}", server.request_log_summary());
+            last.assert_satisfied();
+            for summary in &summaries {
+                summary.assert_satisfied();
+            }
+        });
+    });
+}

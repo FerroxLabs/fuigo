@@ -266,9 +266,19 @@ impl AgentView {
         self.mode_switch_banner = Some((msg, MODE_BANNER_TOTAL_TICKS));
     }
 
+    /// R-140: show that a change to more approval waits for its result.
+    pub fn show_mode_pending_banner(&mut self, mode_name: &str) {
+        let msg = format!("Switching to mode: {mode_name}\u{2026}");
+        self.mode_switch_banner = Some((msg, MODE_BANNER_TOTAL_TICKS));
+    }
+
     /// Tick the mode-switch banner timer.
     /// Returns true if a redraw is needed (active or just expired).
     pub fn tick_mode_banner(&mut self) -> bool {
+        // R-140: "Switching to mode" stays up until the change settles.
+        if !self.pending_permission_modes.is_empty() {
+            return false;
+        }
         if let Some((_, ref mut remaining)) = self.mode_switch_banner {
             if *remaining == 0 {
                 self.mode_switch_banner = None;

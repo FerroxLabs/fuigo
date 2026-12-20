@@ -68,3 +68,26 @@ async fn cleanup_keeps_an_older_binary_marked_in_use() {
     assert!(live.exists(), "in-use");
     assert!(!d.join("fuigo-0.1.143-macos-aarch64").exists(), "idle");
 }
+
+/// A killed updater leaves a `.tmp` staging dir (see `staging_path`); it is swept once stale and kept while fresh.
+#[tokio::test]
+async fn cleanup_sweeps_a_stale_tmp_staging_dir_and_keeps_a_fresh_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let stale = d.join("fuigo-0.1.145-macos-aarch64.tmp-stale");
+    let fresh = d.join("fuigo-0.1.145-macos-aarch64.tmp-fresh");
+    for s in [&stale, &fresh] {
+        std::fs::create_dir(s).unwrap();
+        std::fs::write(s.join("fuigo-0.1.145-macos-aarch64"), "partial").unwrap();
+    }
+    let old = std::time::SystemTime::now() - (STALE_TMP_AGE + Duration::from_secs(60));
+    std::fs::File::open(&stale)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(old))
+        .unwrap();
+
+    cleanup_old_downloads_with(d, "fuigo", "0.1.145", |_| false).await;
+
+    assert!(!stale.exists(), "stale staging dir is removed");
+    assert!(fresh.exists(), "in-progress staging dir is kept");
+}

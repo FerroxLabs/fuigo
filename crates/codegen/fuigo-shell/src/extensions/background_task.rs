@@ -43,6 +43,14 @@ pub struct BackgroundTaskRow {
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<String>,
+    /// Killed on purpose (quit teardown, kill tool or UI). `status` stays `failed` so clients that predate this
+    /// field, which ignore it, decode the row and show failed as before.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cancelled: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 const SESSION_NOTIFICATION_METHOD: &str = "fuigo/session_notification";
@@ -50,6 +58,7 @@ const SESSION_NOTIFICATION_METHOD: &str = "fuigo/session_notification";
 impl BackgroundTaskRow {
     pub(crate) fn from_snapshot(snapshot: TaskSnapshot) -> Self {
         let status = background_task_status(&snapshot);
+        let cancelled = snapshot.completed && snapshot.explicitly_killed;
         let output_file = {
             let path = snapshot.output_file;
             if path.as_os_str().is_empty() {
@@ -71,6 +80,7 @@ impl BackgroundTaskRow {
             output_file,
             exit_code: snapshot.exit_code,
             signal: snapshot.signal,
+            cancelled,
         }
     }
 }
@@ -270,7 +280,10 @@ fn background_task_status(snapshot: &TaskSnapshot) -> BackgroundTaskStatus {
     if !snapshot.completed {
         return BackgroundTaskStatus::Running;
     }
-    if snapshot.exit_code == Some(0) || (snapshot.exit_code.is_none() && snapshot.signal.is_none())
+    if snapshot.explicitly_killed {
+        BackgroundTaskStatus::Failed
+    } else if snapshot.exit_code == Some(0)
+        || (snapshot.exit_code.is_none() && snapshot.signal.is_none())
     {
         BackgroundTaskStatus::Completed
     } else {

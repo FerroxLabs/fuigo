@@ -528,6 +528,174 @@ mod tests {
         );
     }
 
+    use crate::agent::config::Config;
+    use fuigo_agent::{AgentBuilder, AgentDefinition, prompt::context::PromptAudience};
+
+    async fn request_tools(
+        mut definition: AgentDefinition,
+        config: Option<&Config>,
+        audience: PromptAudience,
+        workflows: bool,
+    ) -> Vec<ToolSpec> {
+        use fuigo_tools::implementations::fuigo_build::{
+            image_gen::ImageGenConfig, video_gen::VideoGenConfig,
+        };
+        if let Some(cfg) = config {
+            assert!(cfg.apply_disabled_tools(&mut definition).is_empty());
+        }
+        let cwd = tempfile::tempdir().unwrap();
+        let agent = AgentBuilder::new(
+            cwd.path().to_owned(),
+            std::sync::Arc::new(fuigo_tools::computer::local::LocalTerminalBackend::new()),
+            fuigo_tools::notification::ToolNotificationHandle::noop(),
+        )
+        .from_definition(definition)
+        .with_prompt_audience(audience)
+        .with_bash_params(
+            crate::tools::config::BashToolConfig::default().to_bash_params_json(None, None),
+        )
+        .with_subagents_enabled(true)
+        .with_background_workflows_enabled(workflows)
+        .with_image_gen_config(ImageGenConfig::Enabled {
+            api_key: "test".into(),
+            base_url: "http://127.0.0.1:1".into(),
+            extra_headers: Default::default(),
+            image_gen_enabled: true,
+            image_edit_enabled: true,
+            model_override: None,
+            edit_model_override: None,
+            tier_restricted: false,
+        })
+        .with_video_gen_config(VideoGenConfig::Enabled {
+            api_key: "test".into(),
+            base_url: "http://127.0.0.1:1".into(),
+            extra_headers: Default::default(),
+            zdr_video_output_s3: None,
+            tier_restricted: false,
+            zdr_restricted: false,
+        })
+        .build()
+        .await
+        .unwrap();
+        agent
+            .tool_definitions_builtins_only()
+            .await
+            .into_iter()
+            .map(ToolSpec::from)
+            .collect()
+    }
+
+    // Linux primary request captured with request_tools at c42cfeadc, before TOOLSW2.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stock_request_preserves_every_tool_byte() {
+        let mut current = request_tools(
+            AgentDefinition::fuigo_build_plan(),
+            Some(&Config::default()),
+            PromptAudience::Primary,
+            false,
+        )
+        .await;
+        assert_eq!(NativePresentation::default().mode(), "full");
+        present(&mut current, false);
+        assert_eq!(
+            include_str!("stock_request_linux.json"),
+            serde_json::to_string(&current).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduler_create_catalog_matches_live_schema_and_description() {
+        let current = request_tools(
+            AgentDefinition::fuigo_build_plan(),
+            Some(&Config::default()),
+            PromptAudience::Primary,
+            false,
+        )
+        .await;
+        let tool = current
+            .iter()
+            .find(|tool| tool.name == "scheduler_create")
+            .unwrap();
+        let full = serde_json::to_value(tool).unwrap();
+        let catalog: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("compact_tool_descriptions.json")).unwrap();
+        let entry = catalog
+            .iter()
+            .find(|entry| entry["name"] == "scheduler_create")
+            .unwrap();
+        assert_eq!(full["description"], entry["original"]);
+        assert_eq!(full["parameters"], entry["parameters"]);
+        assert!(entry["compact"].as_str().unwrap().contains("30 days"));
+        assert!(full["parameters"]["properties"].get("cron").is_some());
+        assert!(full["parameters"]["properties"].get("on_files").is_some());
+    }
+
+    #[tokio::test]
+    async fn config_opt_out_removes_only_selected_tools_for_both_audiences() {
+        for audience in [PromptAudience::Primary, PromptAudience::Subagent] {
+            let stock =
+                request_tools(AgentDefinition::fuigo_build_plan(), None, audience, false).await;
+            for (setting, name) in [
+                ("[features]\nimage_edit = false", "image_edit"),
+                ("[goal]\nenabled = false", "update_goal"),
+            ] {
+                assert!(stock.iter().any(|t| t.name == name), "{name} {audience:?}");
+                let cfg = Config::new_from_toml_cfg(&toml::from_str(setting).unwrap()).unwrap();
+                let actual = request_tools(
+                    AgentDefinition::fuigo_build_plan(),
+                    Some(&cfg),
+                    audience,
+                    false,
+                )
+                .await;
+                assert_eq!(
+                    actual.iter().map(|t| &t.name).collect::<Vec<_>>(),
+                    stock
+                        .iter()
+                        .filter(|t| t.name != name)
+                        .map(|t| &t.name)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn compact_catalog_matches_live_builtins() {
+        let mut tools = Vec::new();
+        for definition in [
+            AgentDefinition::codex(),
+            AgentDefinition::fuigo_build_plan(),
+        ] {
+            tools.extend(request_tools(definition, None, PromptAudience::Primary, true).await);
+        }
+        let originals = tools.clone();
+        present(&mut tools, true);
+        let stale: Vec<_> = catalog()
+            .iter()
+            .filter(|entry| {
+                !originals.iter().zip(&tools).any(|(before, after)| {
+                    before.name == entry.name
+                        && before.description.as_deref() == Some(&entry.original)
+                        && before.parameters == entry.parameters
+                        && after.description.as_deref() == Some(&entry.compact)
+                })
+            })
+            .map(|entry| entry.name.as_str())
+            .collect();
+        let changed: Vec<_> = originals
+            .iter()
+            .filter(|t| stale.contains(&t.name.as_str()))
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "Stale compact entries {stale:?}. Live definitions {}",
+            serde_json::to_string(&changed).unwrap()
+        );
+    }
+
     fn fixture(entry: &Entry) -> ToolSpec {
         ToolSpec {
             name: entry.name.clone(),
@@ -586,15 +754,19 @@ mod tests {
                 .as_str()
         };
         for text in [
-            "SIGTERM",
-            "SIGKILL",
-            "setsid/nohup",
-            "timeout 0",
+            "block_until_ms=0",
+            "120000",
+            "300000",
+            "kill_command_or_subagent",
             "40000",
             "full-log",
-            "do not poll",
+            "Do not poll",
         ] {
             assert!(get("run_terminal_command").contains(text), "{text}");
+        }
+        assert!(get("monitor").contains("kill_command_or_subagent"));
+        for tool in ["image_to_video", "reference_to_video"] {
+            assert!(get(tool).contains("when the user wants"));
         }
         for text in ["exact", "indentation", "uniquely", "replace_all"] {
             assert!(get("search_replace").contains(text), "{text}");

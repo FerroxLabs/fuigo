@@ -24,6 +24,14 @@ fn redirect_unified_log_for_tests() {
     fuigo_telemetry::unified_log::redirect_to_temp_for_tests();
 }
 
+/// A unit test must never reach a real service: from here on a name other than `localhost`, a URL naming another IP address and a
+/// proxy variable naming one fail the test and name the address (`fuigo_extra_ca::test_net_guard`). Pre-main, before any test thread
+/// exists. Not covered: WebSocket and raw TCP connects, the MCP anonymous probe, `tests/*.rs`, and the tests of other crates.
+#[ctor::ctor]
+fn refuse_non_loopback_in_unit_tests() {
+    fuigo_extra_ca::test_net_guard::arm();
+}
+
 /// Prepend the hermetic git binary (via `GIT_BIN_PATH`) to `PATH`.
 /// `Command::new("git")` in test helpers then resolves to the Bazel-provided static binary instead of system-installed git.
 ///

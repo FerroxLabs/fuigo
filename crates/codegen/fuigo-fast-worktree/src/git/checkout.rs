@@ -771,6 +771,9 @@ fn rehydrate_worktree_from_ref_inner(
     snapshot_commit: &str,
     session_id: Option<&str>,
 ) -> Result<WorktreeReport> {
+    #[cfg(feature = "metadata")]
+    crate::db::WorktreeDb::open_default()?.ensure_no_hook_overlap(dest)?;
+
     // The snapshot's first parent is the original base. Resolve it, then confirm
     // the object is actually present — a parent-repo `git reset --hard` + gc can
     // leave the parent pointer dangling, which `rev-parse` alone would not catch.
@@ -855,7 +858,7 @@ fn rehydrate_worktree_from_ref_inner(
         session_id.map(str::to_owned),
         None,
         None,
-    );
+    )?;
 
     tracing::debug!(
         dest = %dest.display(),

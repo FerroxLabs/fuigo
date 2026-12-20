@@ -9,11 +9,13 @@ use super::prompt_turn_receipt::{
     reduce_prompt_turn_settlement,
 };
 use super::*;
+use crate::agent::models::catalog_names_model;
 use crate::upload::trace::PromptMetadataParams;
 use fuigo_sampling_types::ReasoningEffort;
 use fuigo_telemetry::region::Parent;
 use fuigo_telemetry::subagent_spawn::{SubagentSpawnPhase, phase_region};
 use fuigo_telemetry::{instrument_task, region};
+use fuigo_tools::implementations::fuigo_build::task::types::ChildGuard;
 use fuigo_tools::implementations::{fuigo_build, opencode};
 /// Bounds each parent-side await in the child completion path. The parent's
 /// biased select polls its event channels ahead of `cmd_rx`, so a busy turn
@@ -289,6 +291,185 @@ pub(super) fn task_model_override_error(
     let requested = requested?;
     crate::agent::models::task_model_error_for_catalog(requested, available, is_session_auth)
 }
+/// F1/E: a fork runs on the parent's model unless the caller named one; a role or persona model does not count.
+pub(super) fn fork_pins_parent_model(request: &fuigo_build::task::types::SubagentRequest) -> bool {
+    request.fork_context && request.runtime_overrides.model.is_none()
+}
+/// F1/E: a fork onto another backend drops the parent's reasoning blocks; the immutable prefix shrinks by those it held.
+pub(super) fn strip_fork_reasoning(
+    items: Vec<fuigo_sampling_types::conversation::ConversationItem>,
+    prefix_len: usize,
+) -> (
+    Vec<fuigo_sampling_types::conversation::ConversationItem>,
+    usize,
+) {
+    let in_prefix = items
+        .iter()
+        .take(prefix_len)
+        .filter(|i| {
+            matches!(
+                i,
+                fuigo_sampling_types::conversation::ConversationItem::Reasoning(_)
+            )
+        })
+        .count();
+    (
+        fuigo_chat_state::compaction_utils::strip_reasoning_blocks(items),
+        prefix_len - in_prefix,
+    )
+}
+/// F1/E: only task-tool children nest; a workflow-owned child has its run's agent budget instead.
+pub(super) fn child_may_nest(
+    child_depth: u32,
+    max_depth: u32,
+    owner: &fuigo_build::task::types::SubagentOwner,
+) -> bool {
+    child_depth < max_depth && !owner.is_internal()
+}
+/// F1/E (R-3): spawns charged to each nested spawner. Keyed on `spawned_by`, since the coordinator reparents a nested
+/// spawn to the root. shortcut: entries live until the process exits (one short id per nested spawner, and only under
+/// `max_depth >= 2`); move the count onto the spawner's session state if long-lived nested sessions ever matter.
+static NESTED_SPAWNS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, u32>>,
+> = std::sync::LazyLock::new(Default::default);
+/// F1/E (R-18 c): one charged spawn. Dropping it refunds the charge; [`SpawnCharge::keep`] makes it final.
+#[must_use]
+pub(super) struct SpawnCharge(Option<String>);
+impl SpawnCharge {
+    pub(super) fn keep(mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for SpawnCharge {
+    fn drop(&mut self) {
+        if let Some(spawner) = self.0.take()
+            && let Some(used) = NESTED_SPAWNS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&spawner)
+        {
+            *used = used.saturating_sub(1);
+        }
+    }
+}
+/// F1/E: charge one spawn to a spawner at depth >= 1 and refuse it past `limit` (read only when charged). Depth-0
+/// sessions (top level and loop children) are not capped.
+pub(super) fn charge_spawn_budget(
+    spawned_by: Option<&str>,
+    child_depth: u32,
+    limit: impl FnOnce() -> u32,
+) -> Result<SpawnCharge, String> {
+    let Some(spawner) = spawned_by.filter(|_| child_depth >= 2) else {
+        return Ok(SpawnCharge(None));
+    };
+    let limit = limit();
+    let mut counts = NESTED_SPAWNS.lock().unwrap_or_else(|e| e.into_inner());
+    let used = counts.entry(spawner.to_owned()).or_default();
+    if *used >= limit {
+        return Err(format!(
+            "spawn budget exhausted after {limit} spawns (subagents.max_spawns_per_agent); do the remaining work directly"
+        ));
+    }
+    *used += 1;
+    Ok(SpawnCharge(Some(spawner.to_owned())))
+}
+/// F1/E: a workflow child whose request asks for isolation fails instead of sharing the source tree; task children
+/// and requests without isolation fall back (R-18 a).
+pub(super) fn workflow_isolation_unavailable(
+    request: &fuigo_build::task::types::SubagentRequest,
+    isolation: fuigo_tool_types::SubagentIsolationMode,
+    why: &str,
+) -> Option<String> {
+    (request.owner.is_workflow() && isolation != fuigo_tool_types::SubagentIsolationMode::None)
+        .then(|| format!("isolated worktree unavailable: {why}"))
+}
+/// F1/E (R-18 b): a fork drops the parent's reasoning when the backend differs or the model family changes. The family
+/// test is the one the model switch uses (`agent/handlers/model_switch.rs`, `is_family_switch`).
+pub(super) fn fork_drops_reasoning(
+    ctx: &SubagentSpawnContext,
+    parent: (&fuigo_sampler::SamplerConfig, &acp::ModelId),
+    child: (&fuigo_sampler::SamplerConfig, &acp::ModelId),
+) -> bool {
+    let models = ctx.models_manager.models();
+    let family = |id: &acp::ModelId| {
+        crate::agent::config::find_model_by_id(&models, &id.0)
+            .and_then(|e| e.info.model_family.clone())
+    };
+    parent.0.api_backend != child.0.api_backend
+        || matches!((family(parent.1), family(child.1)), (Some(a), Some(b)) if a != b)
+}
+/// F1/E: a workflow child's root must not equal, lie inside or contain the source workspace. Path rule only, no git probe.
+pub(super) fn isolation_root_overlap(root: &Path, sources: &[&Path]) -> Option<String> {
+    let canon = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let root = canon(root);
+    sources
+        .iter()
+        .map(|s| canon(s))
+        .find(|s| root.starts_with(s) || s.starts_with(&root))
+        .map(|s| {
+            format!(
+                "isolated worktree unavailable: {} overlaps the source workspace {}",
+                root.display(),
+                s.display()
+            )
+        })
+}
+/// The subagent type of an `agent` hook's child. The type gives nothing: only a request owned by `SubagentOwner::Hook`,
+/// which no task call or client can make, gets the hook child's treatment.
+pub(crate) const HOOK_AGENT_TYPE: &str = "fuigo-hook-agent";
+/// The most turns an `agent` hook's child may take (F4 B6).
+const HOOK_AGENT_MAX_TURNS: u32 = 50;
+
+/// The built-in read-only explorer, never a user's, project's or plugin's agent of that name.
+fn hook_agent_definition() -> fuigo_agent::config::AgentDefinition {
+    let mut definition = fuigo_agent::config::AgentDefinition::explore();
+    definition.max_turns = Some(HOOK_AGENT_MAX_TURNS);
+    // System text, as for a `prompt` hook, so the event in the user message stays apart from it.
+    definition.prompt_body = Some(format!(
+        "{}\n\n{}",
+        definition.prompt_body.unwrap_or_default(),
+        fuigo_hooks::runner::prompt::MODEL_HOOK_INSTRUCTIONS
+    ));
+    definition
+}
+
+/// An `agent` hook's child reads, searches and lists, and nothing else: no shell, writes, web, MCP, skills or memory. It
+/// runs no hooks, so a hook cannot set off another. Runs after the harness flavour is applied, which can swap file tools.
+fn lock_down_hook_agent(
+    definition: &mut fuigo_agent::config::AgentDefinition,
+    ctx: &mut SubagentSpawnContext,
+) {
+    limit_to_reading_files(definition, ctx);
+    // An empty registry, not `None`: a child without one would load the hooks from disk.
+    ctx.hook_registry = Some(std::sync::Arc::default());
+    ctx.client_hooks = Default::default();
+    // Roles, personas and model pins are keyed by type name, and a project may define some: none may set this child's
+    // model, instructions or isolation.
+    ctx.subagent_roles.clear();
+    ctx.subagent_personas.clear();
+    ctx.subagent_model_overrides.clear();
+}
+
+/// Leaves a child that reads, searches and lists files, and nothing else: no writes, shell, web, MCP, skills, memory,
+/// images or child agents. Runs after the harness flavour is applied, which can swap file tools; the builder applies
+/// `only_reads_files` again after its own additions and on every rebuild.
+fn limit_to_reading_files(
+    definition: &mut fuigo_agent::config::AgentDefinition,
+    ctx: &mut SubagentSpawnContext,
+) {
+    definition.only_reads_files = true;
+    definition.skills.clear();
+    definition.discover_skills = false;
+    definition.inherit_skills = false;
+    definition.mcp_servers.clear();
+    definition.mcp_inheritance = fuigo_agent::config::McpInheritance::None;
+    definition.memory = None;
+    ctx.parent_mcp_configs = Vec::new();
+    ctx.memory_config = None;
+    ctx.disable_web_search = true;
+    ctx.backend_tools_enabled = false;
+}
+
 #[tracing::instrument(
     name = "subagent.handle_request",
     skip_all,
@@ -319,6 +500,13 @@ pub(crate) async fn run_shell_child(
     let spawn_prepare_span = phase_region(SubagentSpawnPhase::SpawnPrepare);
     crate::waterfall::mark(&request.id, crate::waterfall::stage::CHILD_ENTER);
     let mut completion_data = ShellCompletionData::from_context(&ctx);
+    // Before the first notice or early return: a woken child still has the scope of the prompt that spawned it.
+    let prompt_scope = crate::session::prompt_scope::bind_subagent(
+        &ctx.parent_session_id,
+        request.parent_prompt_id.as_deref(),
+        request.runtime_overrides.origin_prompt_id.as_deref(),
+        &request.id,
+    );
     if request.owner.is_workflow() && cancel_token.is_cancelled() {
         return child_run_output(
             cancelled_result(&request, "Subagent was cancelled"),
@@ -326,11 +514,19 @@ pub(crate) async fn run_shell_child(
             None,
         );
     }
-    let Some(mut definition) = resolve_agent_definition(&request.subagent_type, &ctx) else {
+    let hook_agent = request.owner == fuigo_build::task::types::SubagentOwner::Hook;
+    let definition = if hook_agent {
+        Some(hook_agent_definition())
+    } else {
+        resolve_agent_definition(&request.subagent_type, &ctx)
+    };
+    let Some(mut definition) = definition else {
         let msg = format!("Unknown subagent type: {}", request.subagent_type);
         return child_run_output(failure_result(&request, &msg), completion_data, None);
     };
     match gate_subagent_type(&request.subagent_type, &ctx) {
+        // The gates bound what a model may spawn; the user's hook is not a model's spawn.
+        _ if hook_agent => {}
         SubagentValidateTypeOutcome::Disabled => {
             let msg = format!(
                 "Subagent '{}' is disabled via [subagents.toggle] in config.toml",
@@ -358,6 +554,16 @@ pub(crate) async fn run_shell_child(
         &ctx,
         &mut definition,
     );
+    if hook_agent {
+        lock_down_hook_agent(&mut definition, &mut ctx);
+        // The model the session chose for the hook, or a failure: the resolver below would use the session's own.
+        if let Some(model) = request.runtime_overrides.model.as_deref()
+            && resolve_model_override_to_config(model, &ctx).is_none()
+        {
+            let msg = format!("model '{model}' cannot run a hook's agent in this session");
+            return child_run_output(failure_result(&request, &msg), completion_data, None);
+        }
+    }
     let cwd = ctx
         .parent_session_info
         .as_ref()
@@ -386,12 +592,14 @@ pub(crate) async fn run_shell_child(
             "Role prompt_file degraded, continuing without role prompt"
         );
     }
+    let mut hook_owned = false;
     let resume_source = if let Some(resume_id) = request
         .resume_from
         .as_deref()
         .filter(|s| is_valid_resume_id(s))
     {
-        match reporter
+        let durable = durable_resume_source_for(resume_id, &ctx.parent_session_id, &ctx.parent_cwd);
+        let info = match reporter
             .resume_source(resume_id, &ctx.parent_session_id)
             .await
         {
@@ -402,39 +610,69 @@ pub(crate) async fn run_shell_child(
                 );
                 return child_run_output(failure_result(&request, &error), completion_data, None);
             }
-            SubagentResumeLookup::Completed(info) => Some(ResumeSourceData {
-                subagent_id: info.subagent_id,
-                child_session_id: info.child_session_id,
-                child_cwd: info.child_cwd,
-                worktree_path: info.worktree_path.map(PathBuf::from),
-                snapshot_ref: info.snapshot_ref,
-                subagent_type: info.subagent_type,
-                persona: info.persona,
-                model_id: info.model_id,
-            }),
-            SubagentResumeLookup::Missing => {
-                match durable_resume_source_for(resume_id, &ctx.parent_session_id, &ctx.parent_cwd)
-                {
-                    Some(info) => Some(info),
-                    None => {
-                        let error = format!(
-                            "Cannot resume from subagent '{resume_id}': not found. \
-                             The subagent may have been evicted or the ID is invalid."
-                        );
-                        return child_run_output(
-                            failure_result(&request, &error),
-                            completion_data,
-                            None,
-                        );
-                    }
+            SubagentResumeLookup::Completed(mut info) => {
+                if let Some((saved, true)) = durable {
+                    hook_owned = true;
+                    info.worktree_path = saved.worktree_path;
                 }
+                *info
             }
+            SubagentResumeLookup::Missing => {
+                let Some((info, owned)) = durable else {
+                    let error = format!(
+                        "Cannot resume from subagent '{resume_id}': not found. \
+                         The subagent may have been evicted or the ID is invalid."
+                    );
+                    return child_run_output(
+                        failure_result(&request, &error),
+                        completion_data,
+                        None,
+                    );
+                };
+                hook_owned = owned;
+                info
+            }
+        };
+        let guard = &mut request.runtime_overrides.child_guard;
+        if *guard != Some(ChildGuard::ReadFiles) {
+            *guard = info.child_guard.or(*guard);
         }
+        let stored = match info.owner {
+            Some(SubagentOwner::Task | SubagentOwner::Hook) => None,
+            Some(SubagentOwner::Workflow { run_id }) => Some(run_id),
+            None => Some(String::new()), // A legacy workflow marker without a provable run.
+        }
+        .map(|run_id| WorkflowChild {
+            run_id,
+            child_guard: info.child_guard,
+        });
+        let caller = WorkflowChild::from_request(&request);
+        if let Err(reason) = check_activation(stored.as_ref(), Activation::Open(caller.as_ref())) {
+            let error = format!("Cannot resume from subagent '{resume_id}': {reason}");
+            return child_run_output(failure_result(&request, &error), completion_data, None);
+        }
+        Some(ResumeSourceData {
+            subagent_id: info.subagent_id,
+            child_session_id: info.child_session_id,
+            child_cwd: info.child_cwd,
+            worktree_path: info.worktree_path.map(PathBuf::from),
+            snapshot_ref: info.snapshot_ref,
+            subagent_type: info.subagent_type,
+            persona: info.persona,
+            model_id: info.model_id,
+            capability_mode: info.capability_mode,
+        })
     } else {
         None
     };
+    let failover = request.owner.is_workflow()
+        && request.runtime_overrides.model_override_provenance
+            == ModelOverrideProvenance::LimitFailover;
+    if request.runtime_overrides.child_guard == Some(ChildGuard::ReadFiles) {
+        limit_to_reading_files(&mut definition, &mut ctx);
+    }
     if let Some(ref source) = resume_source {
-        if request.runtime_overrides.model.is_some() {
+        if !failover && request.runtime_overrides.model.is_some() {
             tracing::debug!(
                 subagent_id = %request.id,
                 "Ignoring caller model override on resume; source model will be pinned"
@@ -464,6 +702,25 @@ pub(crate) async fn run_shell_child(
     ) {
         return child_run_output(failure_result(&request, &error), completion_data, None);
     }
+    // Charged before admission, so a refused spawn leaves nothing behind. A wake or in-place resume (`resume_from` is
+    // its own id) is not a new spawn. The charge is refunded if admission or the worktree step fails below.
+    let spawn_charge = match charge_spawn_budget(
+        request
+            .runtime_overrides
+            .spawned_by
+            .as_deref()
+            .filter(|_| request.resume_from.as_deref() != Some(request.id.as_str())),
+        request
+            .runtime_overrides
+            .spawn_depth
+            .unwrap_or(ctx.parent_depth + 1),
+        crate::config::SubagentsConfig::max_spawns_per_agent,
+    ) {
+        Ok(charge) => charge,
+        Err(msg) => {
+            return child_run_output(failure_result(&request, &msg), completion_data, None);
+        }
+    };
     // Admission precedes mutating worktree/bootstrap preparation, not merely
     // the child's first model request.
     let execution_parent_grant = if let Some(parent) = &ctx.execution_parent {
@@ -490,10 +747,22 @@ pub(crate) async fn run_shell_child(
     } else {
         None
     };
+    // R-18 (d): set only when this request's builder ran against a destination that did not exist yet.
+    let mut created_into_absent_dest = false;
+    // R-92(A): when a worktree is copied for this child below, the copy time its project files are judged from.
+    let mut worktree_copied_at: Option<std::time::SystemTime> = None;
+    let isolated = effective_runtime.isolation != fuigo_tool_types::SubagentIsolationMode::None;
     let worktree_path = if let Some(ref source) = resume_source {
         if effective_runtime.isolation != fuigo_tool_types::SubagentIsolationMode::None
             && source.worktree_path.is_none()
         {
+            if let Some(msg) = workflow_isolation_unavailable(
+                &request,
+                effective_runtime.isolation,
+                "the resumed source had no worktree",
+            ) {
+                return child_run_output(failure_result(&request, &msg), completion_data, None);
+            }
             tracing::info!(
                 subagent_id = %request.id,
                 "Ignoring isolation=worktree override: resumed source had no worktree"
@@ -502,8 +771,40 @@ pub(crate) async fn run_shell_child(
         match source.worktree_path.as_deref() {
             None => None,
             Some(dest) => {
-                match resume_worktree_action(dest.is_dir(), source.snapshot_ref.as_deref()) {
-                    ResumeWorktreeAction::Reuse => Some(dest.to_path_buf()),
+                let owner =
+                    match crate::session::worktree::open_db().and_then(|db| db.hook_path(dest)) {
+                        Ok(owner) => owner,
+                        Err(e) => {
+                            return child_run_output(
+                                failure_result(&request, &e.to_string()),
+                                completion_data,
+                                None,
+                            );
+                        }
+                    };
+                hook_owned |= owner.is_some();
+                let action = if hook_owned {
+                    if !owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.is_original_folder())
+                    {
+                        return child_run_output(
+                            failure_result(
+                                &request,
+                                "WorktreeCreate folder missing or changed; recreate it with the hook",
+                            ),
+                            completion_data,
+                            None,
+                        );
+                    }
+                    ResumeWorktreeAction::Reuse
+                } else {
+                    resume_worktree_action(dest.is_dir(), source.snapshot_ref.as_deref())
+                };
+                match action {
+                    ResumeWorktreeAction::Reuse => {
+                        Some(owner.map_or_else(|| dest.to_path_buf(), |owner| owner.path))
+                    }
                     ResumeWorktreeAction::Rehydrate => {
                         let snapshot_ref = source.snapshot_ref.clone().unwrap_or_default();
                         let source_repo = resolve_subagent_source_repo(&ctx);
@@ -525,6 +826,17 @@ pub(crate) async fn run_shell_child(
                                 Some(path)
                             }
                             Err(e) => {
+                                if let Some(msg) = workflow_isolation_unavailable(
+                                    &request,
+                                    effective_runtime.isolation,
+                                    &format!("rehydrate failed: {e}"),
+                                ) {
+                                    return child_run_output(
+                                        failure_result(&request, &msg),
+                                        completion_data,
+                                        None,
+                                    );
+                                }
                                 tracing::warn!(
                                     subagent_id = %request.id,
                                     error = %e,
@@ -535,6 +847,17 @@ pub(crate) async fn run_shell_child(
                         }
                     }
                     ResumeWorktreeAction::Shared => {
+                        if let Some(msg) = workflow_isolation_unavailable(
+                            &request,
+                            effective_runtime.isolation,
+                            "the resumed worktree is gone and has no snapshot",
+                        ) {
+                            return child_run_output(
+                                failure_result(&request, &msg),
+                                completion_data,
+                                None,
+                            );
+                        }
                         tracing::warn!(
                             subagent_id = %request.id,
                             worktree = %dest.display(),
@@ -545,7 +868,26 @@ pub(crate) async fn run_shell_child(
                 }
             }
         }
-    } else if effective_runtime.isolation != fuigo_tool_types::SubagentIsolationMode::None {
+    } else if isolated
+        && let Some(hooks) =
+            crate::extensions::worktree::WorktreeHooks::for_parent(&ctx, &parent_source_cwd(&ctx))
+        && let Some(created) = match hooks
+            .create(Some(&format!("subagent-{}", request.id)), None)
+            .await
+        {
+            Ok(created) => created,
+            Err(e) => {
+                return child_run_output(
+                    failure_result(&request, &format!("WorktreeCreate failed: {e}")),
+                    completion_data,
+                    None,
+                );
+            }
+        }
+    {
+        hook_owned = created.hook_owned;
+        Some(PathBuf::from(created.worktree_path))
+    } else if isolated {
         let source_cwd = parent_source_cwd(&ctx);
         let dest = match crate::session::worktree::worktree_base_dir_for_source(&source_cwd) {
             Ok(base) => base.join(format!("subagent-{}", request.id)),
@@ -560,8 +902,21 @@ pub(crate) async fn run_shell_child(
                     .join(&request.id)
             }
         };
+        // Refuse before the builder runs, so a refused workflow candidate leaves nothing on disk.
+        if request.owner.is_workflow()
+            && let Some(msg) =
+                isolation_root_overlap(&dest, &[&source_cwd, &resolve_subagent_source_repo(&ctx)])
+        {
+            return child_run_output(failure_result(&request, &msg), completion_data, None);
+        }
+        created_into_absent_dest = matches!(dest.try_exists(), Ok(false));
         let source_clone = source_cwd;
         let subagent_id = request.id.clone();
+        let candidate_run = request
+            .owner
+            .workflow_run_id()
+            .filter(|_| request.runtime_overrides.child_guard == Some(ChildGuard::StayInWorktree))
+            .map(str::to_owned);
         let creation_mode: fuigo_fast_worktree::CreationMode = ctx.worktree_type.into();
         let btrfs_delegate = crate::session::worktree::btrfs_delegate_from_env();
         let worktree_create_span = region!(
@@ -573,7 +928,12 @@ pub(crate) async fn run_shell_child(
                 .working_tree_mode(fuigo_fast_worktree::WorkingTreeMode::PreserveWorkingTree)
                 .creation_mode(creation_mode)
                 .worktree_kind(fuigo_fast_worktree::WorktreeKind::Subagent)
-                .session_id(subagent_id);
+                .session_id(subagent_id.clone());
+            if let Some(run) = candidate_run {
+                builder = builder
+                    .worktree_id(format!("candidate-{subagent_id}"))
+                    .metadata(serde_json::json!({"workflow_run_id": run}));
+            }
             if let Some(delegate) = btrfs_delegate {
                 builder = builder.btrfs_delegate(delegate);
             }
@@ -588,7 +948,16 @@ pub(crate) async fn run_shell_child(
                     commit = %report.commit,
                     "Created isolated worktree for subagent"
                 );
-                Some(report.worktree_path)
+                worktree_copied_at = Some(std::time::SystemTime::now());
+                // Match the registry's canonical path when selecting the copy to keep.
+                let path = report.worktree_path;
+                Some(
+                    if request.runtime_overrides.child_guard == Some(ChildGuard::StayInWorktree) {
+                        dunce::canonicalize(&path).unwrap_or(path)
+                    } else {
+                        path
+                    },
+                )
             }
             Ok(Err(e)) => {
                 if let Some(msg) = isolated_worktree_abort_message(&e) {
@@ -600,6 +969,14 @@ pub(crate) async fn run_shell_child(
                     worktree_create_span.close();
                     return child_run_output(failure_result(&request, &msg), completion_data, None);
                 }
+                if let Some(msg) = workflow_isolation_unavailable(
+                    &request,
+                    effective_runtime.isolation,
+                    &e.to_string(),
+                ) {
+                    worktree_create_span.close();
+                    return child_run_output(failure_result(&request, &msg), completion_data, None);
+                }
                 tracing::warn!(
                     subagent_id = %request.id,
                     error = %e,
@@ -608,6 +985,14 @@ pub(crate) async fn run_shell_child(
                 None
             }
             Err(e) => {
+                if let Some(msg) = workflow_isolation_unavailable(
+                    &request,
+                    effective_runtime.isolation,
+                    "worktree creation panicked",
+                ) {
+                    worktree_create_span.close();
+                    return child_run_output(failure_result(&request, &msg), completion_data, None);
+                }
                 tracing::warn!(
                     subagent_id = %request.id,
                     error = %e,
@@ -621,7 +1006,24 @@ pub(crate) async fn run_shell_child(
     } else {
         None
     };
-    let worktree_freshly_created = resume_source.is_none() && worktree_path.is_some();
+    let sources = [parent_source_cwd(&ctx), resolve_subagent_source_repo(&ctx)];
+    if request.owner.is_workflow()
+        && let Some(root) = worktree_path.as_deref()
+        && let Some(msg) = isolation_root_overlap(root, &[&sources[0], &sources[1]])
+    {
+        // R-18 (d): remove only a worktree this request just made, and never one that holds a source tree.
+        let canon = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if created_into_absent_dest
+            && !hook_owned
+            && !sources.iter().any(|s| canon(s).starts_with(canon(root)))
+            && let Err(e) = crate::session::worktree::remove_subagent_worktree(root).await
+        {
+            tracing::warn!(subagent_id = %request.id, error = %e, "could not remove the refused worktree");
+        }
+        return child_run_output(failure_result(&request, &msg), completion_data, None);
+    }
+    let worktree_freshly_created =
+        !hook_owned && resume_source.is_none() && worktree_path.is_some();
     if let Some(raw_cwd) = request.cwd.as_deref() {
         match sanitize_cwd_value(raw_cwd) {
             Some(cwd_path) => {
@@ -659,12 +1061,20 @@ pub(crate) async fn run_shell_child(
         effective_runtime.capability_mode,
         definition.capability_mode,
     );
+    // A nested child is re-parented to the root, so only its own record still knows its spawner's limit.
+    effective_runtime.capability_mode = fuigo_subagent_resolution::intersect_capability_modes(
+        effective_runtime.capability_mode,
+        resume_source.as_ref().and_then(|s| s.capability_mode),
+    );
+    // The builder enforces the mode on the finished tool list and passes it on to nested children.
+    definition.capability_mode = effective_runtime.capability_mode;
     let child_depth = request
         .runtime_overrides
         .spawn_depth
         .unwrap_or(ctx.parent_depth + 1);
     let tools_before_policy = definition.tool_config.tools.len();
-    let allow_nested_subagents = child_depth < ctx.subagents_max_depth;
+    let allow_nested_subagents =
+        child_may_nest(child_depth, ctx.subagents_max_depth, &request.owner);
     fuigo_subagent_resolution::apply_child_tool_policy(
         &mut definition,
         effective_runtime.capability_mode,
@@ -682,7 +1092,7 @@ pub(crate) async fn run_shell_child(
         tracing::info!(
             subagent_id = %request.id,
             child_depth,
-            "Stripped task tool from child at max depth"
+            "Stripped task tool from child at max depth or owned by a workflow"
         );
     }
     if request.owner.is_workflow() {
@@ -693,8 +1103,41 @@ pub(crate) async fn run_shell_child(
             )
         });
     }
-    if request.fork_context {
+    if fork_pins_parent_model(&request)
+        || (request.runtime_overrides.child_guard.is_some()
+            && request.runtime_overrides.model.is_none())
+    {
         effective_runtime.model = Some(ctx.model_id.0.to_string());
+    }
+    // R-259: the model the user set for this child. A copy of the parent and a resumed child keep the one they have.
+    let asked_model = (resume_source.is_none() && !fork_pins_parent_model(&request))
+        .then(|| {
+            let pinned = ctx.subagent_model_overrides.get(&request.subagent_type);
+            effective_runtime
+                .model
+                .as_ref()
+                .or(pinned)
+                .or(match &definition.model {
+                    ModelOverride::Override(model) => Some(model),
+                    ModelOverride::Inherit => None,
+                })
+                .cloned()
+        })
+        .flatten();
+    let mut asked_is_effort = false;
+    if let Some(asked) = &asked_model
+        && !catalog_names_model(&ctx.available_models, asked)
+    {
+        // An old cached list that names it will do, as for a session of its own: the wait then ends at once.
+        if ctx.models_manager.model_lists_incomplete(asked) {
+            ctx.models_manager.adopt_cached_list(asked);
+        }
+        ctx.models_manager.wait_for_model(asked).await;
+        ctx.available_models = ctx.models_manager.models();
+        if let Some((_, effort)) = ctx.models_manager.effort_variant(asked) {
+            effective_runtime.reasoning_effort = Some(effort.to_string());
+            asked_is_effort = true;
+        }
     }
     let (mut effective_sampling_config, mut effective_model_id) = resolve_effective_model_config(
         effective_runtime.model.as_deref(),
@@ -726,8 +1169,19 @@ pub(crate) async fn run_shell_child(
             effective_model_id = parent_mid;
         }
     }
+    // Set when the child runs another model than it was given: said before its first request.
+    let not_used = asked_model.filter(|asked| {
+        let models = &ctx.available_models;
+        let runs = crate::agent::config::find_model_by_id(models, asked)
+            .is_some_and(|entry| entry.info.model == effective_sampling_config.model);
+        !(runs && (asked_is_effort || catalog_names_model(models, asked)))
+    });
     if let Some(ref source) = resume_source
-        && let Some(ref source_model) = source.model_id
+        && let Some(source_model) = (if failover {
+            request.runtime_overrides.model.as_ref()
+        } else {
+            source.model_id.as_ref()
+        })
         && effective_model_id.0.as_ref() != source_model.as_str()
     {
         if let Some(refusal) = subagent_model_policy_refusal(source_model, &ctx) {
@@ -777,8 +1231,7 @@ pub(crate) async fn run_shell_child(
         }
     }
     let subagent_model_id = effective_sampling_config.model.clone();
-    let auto_compact_threshold_percent =
-        ctx.resolve_auto_compact_threshold_percent(&subagent_model_id);
+    let auto_compact_threshold = ctx.resolve_auto_compact_threshold(&effective_model_id.0);
     let subagent_id = request.id.clone();
     let child_session_id = acp::SessionId::new(subagent_id.clone());
     let override_cwd = select_override_cwd(resume_source.as_ref(), request.cwd.as_deref());
@@ -789,6 +1242,16 @@ pub(crate) async fn run_shell_child(
         id: child_session_id.clone(),
         cwd: effective_cwd,
     };
+    // R-92(A): the child's cutoffs, decided once here from its live parent's and recorded on its summary. A child resumed
+    // from a stored copy keeps what that copy recorded.
+    let child_cutoffs = (resume_source.is_none()).then(|| {
+        child_rule_cutoffs(
+            &ctx.parent_session_id,
+            worktree_copied_at,
+            &child_session_info.cwd,
+            &ctx.parent_cwd,
+        )
+    });
     let child_session_dir = session::persistence::session_dir(&child_session_info);
     // F12: with session persistence off the child writes nothing, so its cwd bucket is not made either.
     if !fuigo_session_writer::persistence_disabled()
@@ -827,6 +1290,17 @@ pub(crate) async fn run_shell_child(
             );
         }
     };
+    let strip_reasoning =
+        if request.fork_context && resume_source.is_none() && !fork_pins_parent_model(&request) {
+            let (parent_config, parent_model_id) = read_parent_sampling_config(&ctx).await;
+            fork_drops_reasoning(
+                &ctx,
+                (&parent_config, &parent_model_id),
+                (&effective_sampling_config, &effective_model_id),
+            )
+        } else {
+            false
+        };
     let InitialContext {
         source: context_source,
         copy_error: fork_copy_error,
@@ -842,10 +1316,12 @@ pub(crate) async fn run_shell_child(
         &child_session_dir,
         Some(&child_writer),
         effective_model_id.0.as_ref(),
-        super::resume_window::ResumeWindowPolicy {
-            context_window: effective_sampling_config.context_window,
-            auto_compact_threshold_percent,
-        },
+        strip_reasoning,
+        super::resume_window::ResumeWindowPolicy::new(
+            effective_sampling_config.context_window,
+            &auto_compact_threshold,
+            ctx.parent_non_interactive,
+        ),
     )
     .await
     {
@@ -864,6 +1340,10 @@ pub(crate) async fn run_shell_child(
     let task_prompt_text = prompt.clone();
     let (mut forked_conversation, mut inherited_prefix_len) =
         (forked_conversation, inherited_prefix_len.unwrap_or(0));
+    if context_source == InitialContextSource::Forked && strip_reasoning {
+        (forked_conversation, inherited_prefix_len) =
+            strip_fork_reasoning(forked_conversation, inherited_prefix_len);
+    }
     if context_source != InitialContextSource::Resumed
         && !verbatim_mirror_fork
         && let Some(ref pi) = effective_runtime.persona_instructions
@@ -880,7 +1360,13 @@ pub(crate) async fn run_shell_child(
         InitialContextSource::Forked => "forked",
         InitialContextSource::Resumed => "resumed",
     };
-    let subagent_meta = SubagentMeta {
+    let worktree_name = worktree_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let mut subagent_meta = SubagentMeta {
+        workflow_owned: request.owner.is_workflow(),
+        workflow_run_id: request.owner.workflow_run_id().map(str::to_owned),
+        child_guard: request.runtime_overrides.child_guard,
         subagent_id: subagent_id.clone(),
         parent_session_id: ctx.parent_session_id.clone(),
         child_session_id: child_session_id.0.to_string(),
@@ -900,13 +1386,33 @@ pub(crate) async fn run_shell_child(
         persona: effective_runtime.persona.clone(),
         resumed_from: request.resume_from.clone(),
         child_cwd: Some(child_session_info.cwd.clone()),
-        worktree_path: worktree_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string()),
+        worktree_path: worktree_name.clone().filter(|_| !hook_owned),
+        hook_worktree_path: worktree_name.clone().filter(|_| hook_owned),
         snapshot_ref: None,
-        effective_model_id: Some(effective_model_id.0.to_string()),
+        // A crash during the child hook must not pin an unapproved target on the next resume.
+        effective_model_id: if failover {
+            resume_source
+                .as_ref()
+                .and_then(|source| source.model_id.clone())
+        } else {
+            Some(effective_model_id.0.to_string())
+        },
+        capability_mode: effective_runtime.capability_mode,
     };
-    write_subagent_meta(&subagent_records, &subagent_meta);
+    let saved = write_subagent_meta(&subagent_records, &subagent_meta);
+    if let Some(path) = subagent_meta.hook_worktree_path.as_deref()
+        && (!saved || !hook_path_saved(&subagent_records, path).await)
+    {
+        return child_run_output(
+            failure_result(
+                &request,
+                "Could not save WorktreeCreate path before dispatch",
+            ),
+            completion_data,
+            None,
+        );
+    }
+    spawn_charge.keep();
     if let (Some(bucket_url), Some(upload_method)) = (&ctx.gcs_bucket_url, &ctx.gcs_upload_method) {
         let gcs_meta = SubagentSessionMetadata::from_meta(
             &subagent_meta,
@@ -948,31 +1454,69 @@ pub(crate) async fn run_shell_child(
             .map(|m| format!("{m:?}")),
         depth: child_depth,
     };
-    emit_subagent_notification(
-        &gateway,
-        &ctx.parent_session_id,
-        SessionUpdate::SubagentSpawned {
-            subagent_id: subagent_id.clone(),
-            child_session_id: child_session_id.0.to_string(),
-            parent_session_id: ctx.parent_session_id.clone(),
-            parent_prompt_id: request.parent_prompt_id.clone(),
-            subagent_type: request.subagent_type.clone(),
-            description: request.description.clone(),
-            effective_context_source: Some(effective_source_str.to_string()),
-            context_normalized: fork_context_normalized(&context_source, context_verbatim_fork),
-            capability_mode: effective_runtime
-                .capability_mode
-                .and_then(|m| serde_json::to_value(m).ok())
-                .and_then(|v| v.as_str().map(String::from)),
-            persona: effective_runtime.persona.clone(),
-            role: effective_runtime.role_name.clone(),
-            model: Some(effective_model_id.0.to_string()),
-            resumed_from: request.resume_from.clone(),
-            workflow_run_id: request.owner.workflow_run_id().map(str::to_string),
-        },
-        ctx.parent_cmd_tx.as_ref(),
-    );
-    completion_data.spawned_notification_emitted = true;
+    // An `agent` hook's child is announced to no one: the parent fires SubagentStart on this notice, and without it the
+    // finish notice is not sent either.
+    completion_data.spawned_notification_emitted = !hook_agent;
+    if !hook_agent {
+        emit_subagent_notification(
+            &gateway,
+            &ctx.parent_session_id,
+            SessionUpdate::SubagentSpawned {
+                background: request.run_in_background,
+                worktree_path: worktree_name.clone(),
+                subagent_id: subagent_id.clone(),
+                child_session_id: child_session_id.0.to_string(),
+                parent_session_id: ctx.parent_session_id.clone(),
+                spawned_by: request
+                    .runtime_overrides
+                    .spawned_by
+                    .clone()
+                    .filter(|spawner| *spawner != ctx.parent_session_id),
+                parent_prompt_id: request.parent_prompt_id.clone(),
+                subagent_type: request.subagent_type.clone(),
+                description: request.description.clone(),
+                effective_context_source: Some(effective_source_str.to_string()),
+                context_normalized: fork_context_normalized(&context_source, context_verbatim_fork),
+                capability_mode: effective_runtime
+                    .capability_mode
+                    .and_then(|m| serde_json::to_value(m).ok())
+                    .and_then(|v| v.as_str().map(String::from)),
+                persona: effective_runtime.persona.clone(),
+                role: effective_runtime.role_name.clone(),
+                model: Some(effective_model_id.0.to_string()),
+                resumed_from: request.resume_from.clone(),
+                workflow_run_id: request.owner.workflow_run_id().map(str::to_string),
+                tool_call_id: request.tool_call_id.clone(),
+            },
+            ctx.parent_cmd_tx.as_ref(),
+        );
+    }
+    // Once per parent and model: a workflow with many children would fill the view with it.
+    static SAID: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    > = std::sync::LazyLock::new(Default::default);
+    if let Some(asked) = not_used
+        && SAID
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((ctx.parent_session_id.clone(), asked.clone()))
+    {
+        // On the child's session: on the parent's a client would take it for a switch of the parent.
+        let reason = format!(
+            "Model \"{asked}\" is not available for the subagent \"{}\". It uses \"{}\".",
+            request.subagent_type, effective_model_id.0
+        );
+        emit_subagent_notification(
+            &gateway,
+            &child_session_id.0,
+            SessionUpdate::ModelAutoSwitched {
+                previous_model_id: asked,
+                new_model_id: effective_model_id.0.to_string(),
+                reason,
+            },
+            None,
+        );
+    }
     let early_gcs_ctx = GcsUploadContext {
         bucket_url: ctx.gcs_bucket_url.clone(),
         upload_method: ctx.gcs_upload_method.clone(),
@@ -1003,11 +1547,15 @@ pub(crate) async fn run_shell_child(
     };
     let persistence = match session::persistence::new_with_explicit_dir(
         &child_session_info,
-        child_session_dir.clone(),
+        WorkflowChild::from_request(&request),
         effective_model_id.clone(),
         sampling_client,
         effective_sampling_config.model.clone(),
         child_writer.clone(),
+        child_cutoffs
+            .clone()
+            .map(|cutoffs| (ctx.parent_session_id.as_str(), cutoffs)),
+        crate::auth::is_launch_run().then(|| ctx.auth_manager.clone()),
     )
     .await
     {
@@ -1025,6 +1573,26 @@ pub(crate) async fn run_shell_child(
             return child_run_output(result, completion_data, None);
         }
     };
+    let notice_scope = fuigo_config::key_naming::NoticeScope::new();
+    let _notice_scope_closer = notice_scope.close_on_drop();
+    use crate::session::tool_policy::ToolPolicy;
+    if matches!(persistence.tool_policy, ToolPolicy::Pending) {
+        definition = notice_scope.run(ToolPolicy::interrupted);
+    } else if let Some(grant) = persistence.tool_policy.grant() {
+        grant.constrain(&mut definition);
+    }
+    if let Err(e) = persistence.bind_tools(&mut definition, &child_writer).await {
+        let msg = format!("Cannot persist child tool policy: {e}");
+        let result = fail_subagent(
+            &msg,
+            &subagent_id,
+            &child_session_id,
+            &subagent_records,
+            0,
+            &early_gcs_ctx,
+        );
+        return child_run_output(result, completion_data, None);
+    }
     let child_cwd = resolve_child_cwd(worktree_path.as_deref(), override_cwd, &ctx.parent_cwd);
     // Item 4: the child's plugins come from its own folder on its own verdict, built off the session actors.
     let child_plugin_registry = {
@@ -1068,6 +1636,15 @@ pub(crate) async fn run_shell_child(
     tool_ctx.monitor_event_buffer = Some(MonitorEventBuffer::default());
     tool_ctx.subagent_depth = child_depth;
     // S6.1: a subagent spawned by a peer-influenced session inherits the state.
+    if request.runtime_overrides.child_guard == Some(ChildGuard::StayInWorktree) {
+        let (Some(handle), Some(root)) = (&ctx.permission_handle, &worktree_path) else {
+            let msg = "isolated worktree or parent permissions unavailable";
+            return child_run_output(failure_result(&request, msg), completion_data, None);
+        };
+        let confined = handle.confined_to(root);
+        ctx.parent_peer_influence = confined.peer_influence();
+        ctx.permission_handle = Some(confined);
+    }
     tool_ctx.peer_influence = ctx.parent_peer_influence.clone();
     // A subagent of an unattended turn of an armed /ship or /steward session may not merge either.
     tool_ctx.ship_guard = ctx
@@ -1118,6 +1695,19 @@ pub(crate) async fn run_shell_child(
         .memory
         .filter(|_| ctx.memory_config.is_some())
         .filter(|scope| scope.memory_dir_contained(&definition.name, &ctx.parent_cwd));
+    if definition.memory.is_some()
+        && ctx.memory_config.is_some()
+        && !fuigo_agent::discovery::is_valid_agent_name(&definition.name)
+        && let Some(parent_cmd_tx) = ctx.parent_cmd_tx.as_ref()
+    {
+        let notice = format!(
+            "Agent {:?} runs without its `memory:` notes, because `name: {:?}` cannot be used as a folder name. \
+             Change it to a plain name without `/`, `\\` or `:`.",
+            request.subagent_type, definition.name
+        );
+        let _ = parent_cmd_tx.send(SessionCommand::NotifyConfigNoticeIfNew { notice });
+    }
+    definition.memory = agent_memory_scope;
     let agent_name_for_memory = definition.name.clone();
     let is_plugin_agent = definition.plugin_name.is_some();
     let yolo_policy_block = fuigo_workspace::permission::resolution::yolo_disabled_by_policy();
@@ -1186,8 +1776,6 @@ pub(crate) async fn run_shell_child(
     let is_plugin_agent = definition.plugin_name.is_some();
     // P148 (S16): the refusals of `FUIGO_API_KEY` references this definition's inline hooks and MCP servers record are
     // this spawn's, and the session that spawned it is told (C1: they reached neither that session nor a note).
-    let notice_scope = fuigo_config::key_naming::NoticeScope::new();
-    let _notice_scope_closer = notice_scope.close_on_drop();
     if let Some(ref hooks_config) = definition.hooks {
         if is_plugin_agent {
             tracing::warn!(
@@ -1204,7 +1792,7 @@ pub(crate) async fn run_shell_child(
             );
         } else {
             let hooks_val = hooks_config.as_value();
-            let (specs, errors) = notice_scope.run(|| {
+            let (mut specs, errors) = notice_scope.run(|| {
                 fuigo_hooks::config::parse_hooks_from_value_with_dir(
                     &hooks_val,
                     &format!(
@@ -1218,6 +1806,11 @@ pub(crate) async fn run_shell_child(
             for e in &errors {
                 tracing::warn!(agent = %definition.name, error = ?e, "agent hook parse error");
             }
+            crate::session::SessionActor::mark_project_agent_hooks(
+                &definition,
+                &ctx.parent_cwd,
+                &mut specs,
+            );
             if !specs.is_empty() {
                 let specs: Vec<_> = specs
                     .into_iter()
@@ -1247,19 +1840,6 @@ pub(crate) async fn run_shell_child(
         &ctx.parent_cwd,
         notice_scope,
     );
-    let notices = notice_scope.notes();
-    if !notices.is_empty() {
-        fuigo_telemetry::unified_log::warn(
-            "agent definition named FUIGO_API_KEY; the reference was removed",
-            None,
-            Some(serde_json::json!({ "agent": definition.name, "notes": notices.clone() })),
-        );
-        if let Some(parent_cmd_tx) = ctx.parent_cmd_tx.as_ref() {
-            for notice in notices {
-                let _ = parent_cmd_tx.send(SessionCommand::NotifyConfigNotice { notice });
-            }
-        }
-    }
     let parent_mcp_pool =
         resolve_inherited_mcp_pool(ctx.parent_mcp_pool.take(), &definition.mcp_inheritance);
     let mcp_inherited_count = parent_mcp_pool
@@ -1324,10 +1904,17 @@ pub(crate) async fn run_shell_child(
         skills_inherited_count,
     });
     let subagent_session_default_agent_profile = Some(definition.name.clone());
+    if hook_agent {
+        // Titled before its first prompt, and no title is asked for with the hook's input (R-217).
+        use crate::session::persistence::PersistenceMsg;
+        let _ = persistence.tx.send(PersistenceMsg::SkipTitleRequest);
+        let title = PersistenceMsg::GeneratedTitle(request.description.clone());
+        let _ = persistence.tx.send(title);
+    }
     let _ = persistence
         .tx
         .send(crate::session::persistence::PersistenceMsg::CurrentModel {
-            model_id: effective_model_id.clone(),
+            model_id: Some(effective_model_id.clone()),
             agent_name: Some(definition.name.clone()),
             reasoning_effort: Some(effective_sampling_config.reasoning_effort),
             context_window: None,
@@ -1339,7 +1926,7 @@ pub(crate) async fn run_shell_child(
     let spawn_phase_parent = session_bootstrap_span.span().clone();
     let bootstrap_started_at = std::time::Instant::now();
     let pins = ctx.compaction_pins_for_child(&definition.user_message_template);
-    let spawn_result = session::spawn_session_on_thread(
+    let spawn = session::spawn_session_on_thread(
         child_session_info,
         gateway.clone(),
         effective_sampling_config,
@@ -1366,15 +1953,20 @@ pub(crate) async fn run_shell_child(
             fresh_child: context_source == InitialContextSource::New,
             inherited_prefix_len: Some(inherited_prefix_len),
             is_subagent: true,
+            hook_agent,
+            run: request.runtime_overrides.run.clone(),
+            background: request.run_in_background,
+            worktree: worktree_name,
             non_interactive: ctx.parent_non_interactive,
             parent_session_id: Some(ctx.parent_session_id.clone()),
+            rule_cutoffs: child_cutoffs,
             subagent_type: Some(request.subagent_type.clone()),
             preserve_inherited_system: verbatim_mirror_fork,
             parent_cwd: Some(ctx.parent_cwd.clone()),
             ..Default::default()
         },
         fuigo_workspace::permission::ClientType::Generic,
-        auto_compact_threshold_percent,
+        auto_compact_threshold,
         fuigo_agent::DEFAULT_SYSTEM_PROMPT_LABEL.to_string(),
         pins.mode,
         ctx.resolve_compaction_verbatim_input(),
@@ -1387,7 +1979,7 @@ pub(crate) async fn run_shell_child(
         )),
         false,
         subagent_fs_watch,
-        crate::session::notifications::SessionClientCaps::new(false, true),
+        ctx.child_caps.clone(),
         None,
         None,
         None,
@@ -1478,7 +2070,7 @@ pub(crate) async fn run_shell_child(
         ctx.permission_handle.clone(),
         ctx.api_key_provider.clone(),
         ctx.image_description_model.clone(),
-        ctx.hook_registry.clone(),
+        ctx.hook_registry.clone().map(|r| (r, Vec::new())),
         ctx.workspace_ops.clone(),
         vec![],
         // 1.0.36 item a: a child that builds its own actor keeps the parent's launch policy.
@@ -1507,8 +2099,13 @@ pub(crate) async fn run_shell_child(
         }),
         Some(ctx.subagent_sampling_semaphore.clone()),
         child_writer,
-    )
-    .await;
+    );
+    let spawn_result = notice_scope.scoped(spawn).await;
+    if let Some(parent_cmd_tx) = ctx.parent_cmd_tx.as_ref() {
+        for notice in notice_scope.notes() {
+            let _ = parent_cmd_tx.send(SessionCommand::NotifyConfigNotice { notice });
+        }
+    }
     crate::waterfall::mark(&request.id, crate::waterfall::stage::SESSION_UP);
     spawn_timer.record(
         SubagentSpawnPhase::SessionBootstrap,
@@ -1558,14 +2155,34 @@ pub(crate) async fn run_shell_child(
         child_run_started_at: start,
         prompt_admitted,
     }));
-    let readiness = wait_initial_child_prompt_readiness(
-        cancel_token.cancelled(),
-        prompt_admitted_rx,
-        &mut attempt,
-        INITIAL_PROMPT_ADMISSION_TIMEOUT,
-    )
-    .await;
-    let unpromoted_disposition = readiness.unpromoted_disposition();
+    let refused = failover
+        && !approve_workflow_failover(
+            &child_handle.cmd_tx,
+            &request,
+            &ctx.models_manager,
+            &ctx.parent_cwd,
+        )
+        .await;
+    if failover && !refused {
+        subagent_meta.effective_model_id = Some(tracker_model_id.clone());
+        write_subagent_meta(&subagent_records, &subagent_meta);
+    }
+    let readiness = if refused {
+        InitialChildPromptReadiness::Cancelled
+    } else {
+        wait_initial_child_prompt_readiness(
+            cancel_token.cancelled(),
+            prompt_admitted_rx,
+            &mut attempt,
+            INITIAL_PROMPT_ADMISSION_TIMEOUT,
+        )
+        .await
+    };
+    let unpromoted_disposition = if refused {
+        UnpromotedChildDisposition::FailoverRefused
+    } else {
+        readiness.unpromoted_disposition()
+    };
     let mut completed_before_ack = None;
     let promoted = match readiness {
         InitialChildPromptReadiness::Admitted => {
@@ -1579,6 +2196,8 @@ pub(crate) async fn run_shell_child(
                         .as_ref()
                         .map(|path| path.to_string_lossy().into_owned()),
                     effective_model_id: tracker_model_id.clone(),
+                    child_guard: request.runtime_overrides.child_guard,
+                    capability_mode: effective_runtime.capability_mode,
                     definition_background,
                     control: ShellChildRuntime {
                         child_cmd_tx: child_handle.cmd_tx.clone(),
@@ -1627,21 +2246,19 @@ pub(crate) async fn run_shell_child(
         return child_run_output(result, completion_data, None);
     }
     let _child_thread = child_thread;
-    let _progress_publisher = spawn_progress_publisher(
-        child_handle.signals_handle.clone(),
-        gateway.clone(),
-        ctx.parent_session_id.clone(),
-        request.id.clone(),
-        child_session_id.0.to_string(),
-        start,
-        cancel_token.clone(),
-        goal_tick_cmd_tx(ctx.goal_enabled, ctx.parent_cmd_tx.as_ref()),
-        crate::session::prompt_scope::bind_subagent(
-            &ctx.parent_session_id,
-            request.parent_prompt_id.as_deref(),
-            &request.id,
-        ),
-    );
+    let _progress_publisher = (!hook_agent).then(|| {
+        spawn_progress_publisher(
+            child_handle.signals_handle.clone(),
+            gateway.clone(),
+            ctx.parent_session_id.clone(),
+            request.id.clone(),
+            child_session_id.0.to_string(),
+            start,
+            cancel_token.clone(),
+            goal_tick_cmd_tx(ctx.goal_enabled, ctx.parent_cmd_tx.as_ref()),
+            prompt_scope,
+        )
+    });
     spawn_timer.record(
         SubagentSpawnPhase::ReadyToFirstTurn,
         session_ready_at.elapsed(),
@@ -1723,6 +2340,10 @@ pub(crate) async fn run_shell_child(
         was_cancelled: cancel_token.is_cancelled(),
     });
     result = folded_settlement.result;
+    if hook_agent && let Some(error) = &mut result.error {
+        fuigo_telemetry::sent_credentials::scrub_in_place(error);
+    }
+    super::prompt_turn_result::take_turn_limit(&mut result, &child_handle.tool_context.turn_limit);
     cancellation_may_hide_usage |= folded_settlement.cancellation_may_hide_usage;
     crate::session::telemetry::record_settlement(
         final_receipt_telemetry,
@@ -1912,7 +2533,8 @@ pub(crate) async fn run_shell_child(
     completion_data.set_persisted_output_dir(persist_subagent_output(&subagent_records, &result));
     persist_subagent_completion(&subagent_records, &result, &gcs_upload_ctx);
     let final_status = result.status().to_string();
-    let snapshot_dispose_enabled = ctx.resolve_subagent_worktree_snapshot_enabled();
+    let snapshot_dispose_enabled =
+        ctx.resolve_subagent_worktree_snapshot_enabled() && !request.owner.is_workflow();
     let telemetry_tokens = if result.tool_calls > 0 || result.success {
         child_actor_query(
             "total_tokens",
@@ -2045,7 +2667,7 @@ pub(crate) async fn run_shell_child(
     let mut disposed_snapshot_ref: Option<String> = None;
     let mut worktree_removed = false;
     if let Some(ref wt_path) = worktree_path {
-        if snapshot_dispose_enabled {
+        if snapshot_dispose_enabled && !hook_owned {
             let disposal = dispose_worktree_after_completion(
                 wt_path,
                 &resolve_subagent_source_repo(&ctx),
@@ -2131,6 +2753,9 @@ pub(crate) async fn dispose_worktree_after_completion(
     final_status: &str,
     subagent_id: &str,
 ) -> Disposal {
+    if keep_hook_worktree(worktree) {
+        return Disposal::Kept;
+    }
     let ref_name = format!("refs/fuigo/subagents/{subagent_id}");
     let snapshot_ref = match crate::session::worktree::snapshot_subagent_worktree(
         worktree,
@@ -2227,4 +2852,85 @@ pub(crate) async fn dispose_worktree_after_completion(
     }
 }
 
+/// A new child's recorded cutoffs (R-92(A)): its live parent's, with the copy time of a worktree made for it for project
+/// files (rooted at the child's own project, R-103(3)), and the parent's project cutoff when it works in the parent's
+/// own folder.
+fn child_rule_cutoffs(
+    parent_session_id: &str,
+    worktree_copied_at: Option<std::time::SystemTime>,
+    child_cwd: &str,
+    parent_cwd: &std::path::Path,
+) -> crate::session::agent_rebuild::SessionCutoffs {
+    let child_cwd = std::path::Path::new(child_cwd);
+    crate::session::agent_rebuild::SessionCutoffs::for_child(
+        crate::session::agent_rebuild::live_session_cutoffs(parent_session_id),
+        worktree_copied_at.map(|at| (at, fuigo_agent::prompt::agents_md::project_root(child_cwd))),
+        child_cwd == parent_cwd,
+    )
+}
+
 pub(crate) use crate::session::agent_mcp::inline_agent_mcp_server;
+#[cfg(test)]
+#[path = "handle_request_f1e_tests.rs"]
+mod f1e_tests;
+
+#[cfg(test)]
+mod r98_tests {
+    use crate::session::agent_rebuild::{SessionCutoffs, session_cutoffs};
+
+    /// R-98: the wiring `handle_request` uses for a child made in a harness worktree: home rules from its live parent's
+    /// cutoff, project files from the copy time; in the parent's own folder, the parent's project cutoff.
+    #[test]
+    fn a_worktree_child_gets_its_parents_rules_and_the_copy_time() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let hour = std::time::Duration::from_secs(3600);
+        let now = std::time::SystemTime::now();
+        let parent = SessionCutoffs {
+            rules: now - 3 * hour,
+            project: now - 2 * hour,
+            project_root: Some(tmp.path().to_path_buf()),
+        };
+        let info = crate::session::info::Info {
+            id: agent_client_protocol::SessionId::new("r98-wiring-parent"),
+            cwd: tmp.path().to_string_lossy().into_owned(),
+        };
+        let writer =
+            fuigo_session_writer::SessionWriter::try_claim("r98-wiring-parent", tmp.path())
+                .unwrap();
+        let hints = crate::session::acp_types::StartupHints {
+            rule_cutoffs: Some(parent.clone()),
+            ..Default::default()
+        };
+        // Registers the parent as live in this process, as its session start does.
+        session_cutoffs(&info, &hints, &writer);
+        let parent_cwd = tmp.path();
+        assert_eq!(
+            super::child_rule_cutoffs("r98-wiring-parent", Some(now), "/wt/child", parent_cwd),
+            SessionCutoffs {
+                rules: parent.rules,
+                project: now,
+                project_root: Some(std::path::PathBuf::from("/wt/child"))
+            }
+        );
+        assert_eq!(
+            super::child_rule_cutoffs(
+                "r98-wiring-parent",
+                None,
+                &parent_cwd.to_string_lossy(),
+                parent_cwd
+            ),
+            parent
+        );
+        assert_eq!(
+            super::child_rule_cutoffs("r98-wiring-parent", None, "/elsewhere", parent_cwd),
+            SessionCutoffs::at(parent.rules)
+        );
+    }
+}
+#[cfg(test)]
+#[path = "handle_request_hook_agent_tests.rs"]
+mod hook_agent_tests;

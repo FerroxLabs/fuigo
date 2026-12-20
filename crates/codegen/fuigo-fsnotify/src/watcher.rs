@@ -40,6 +40,8 @@ pub(crate) struct Watcher {
     pub custom_ignore: Arc<Option<GlobSet>>,
     pub custom_include: Arc<Option<GlobSet>>,
     pub budget: usize,
+    /// Arm only the root (non-recursively) and the VCS metadata, never the directory tree.
+    pub git_only: bool,
     pub events: mpsc::UnboundedSender<RawFsEvent>,
     pub commands: std::sync::mpsc::Sender<WatchCommand>,
     pub watch_count: Arc<AtomicUsize>,
@@ -128,6 +130,7 @@ impl Watcher {
         let root = self.root.clone();
         let strategy = self.strategy;
         let sapling = self.sapling;
+        let git_only = self.git_only;
         let custom_ignore = Arc::clone(&self.custom_ignore);
         let custom_include = Arc::clone(&self.custom_include);
         let events = self.events.clone();
@@ -177,6 +180,12 @@ impl Watcher {
                 let _ = events.send(event);
             }
 
+            if git_only {
+                // Nothing below the root is watched, so there is no watch set to reconcile
+                needs_reconcile = false;
+                pruned.clear();
+                added.clear();
+            }
             if needs_reconcile {
                 let _ = commands.send(WatchCommand::Reconcile);
             }
@@ -190,29 +199,33 @@ impl Watcher {
     /// root watch does not already cover. Only the root failing is fatal.
     fn arm(&self, debouncer: &mut Watches) -> Result<Armed, notify::Error> {
         let budget = self.budget;
-        let initial = match self.strategy {
-            WatchStrategy::PerDir => {
-                let mut dirs = select_per_dir_watch_dirs(
+        let initial = if self.git_only {
+            Some(Vec::new())
+        } else {
+            match self.strategy {
+                WatchStrategy::PerDir => {
+                    let mut dirs = select_per_dir_watch_dirs(
+                        &self.root,
+                        &self.custom_ignore,
+                        &self.custom_include,
+                    );
+                    if dirs.len() > budget {
+                        tracing::warn!(
+                            "fs_notify: {} non-ignored dirs exceed watch budget {budget}; shedding \
+                         the deepest (raise with FUIGO_FSNOTIFY_MAX_WATCHES)",
+                            dirs.len()
+                        );
+                        dirs.truncate(budget);
+                    }
+                    Some(dirs)
+                }
+                WatchStrategy::Fanout => select_top_level_watch_dirs_capped(
                     &self.root,
                     &self.custom_ignore,
                     &self.custom_include,
-                );
-                if dirs.len() > budget {
-                    tracing::warn!(
-                        "fs_notify: {} non-ignored dirs exceed watch budget {budget}; shedding \
-                         the deepest (raise with FUIGO_FSNOTIFY_MAX_WATCHES)",
-                        dirs.len()
-                    );
-                    dirs.truncate(budget);
-                }
-                Some(dirs)
+                    MAX_TOP_LEVEL_FANOUT,
+                ),
             }
-            WatchStrategy::Fanout => select_top_level_watch_dirs_capped(
-                &self.root,
-                &self.custom_ignore,
-                &self.custom_include,
-                MAX_TOP_LEVEL_FANOUT,
-            ),
         };
 
         let root_non_recursive = initial.is_some();

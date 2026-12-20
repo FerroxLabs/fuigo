@@ -72,12 +72,19 @@ pub enum DenySource {
     WebFetchDenylist,
 }
 
+pub type DecisionObserver = Box<dyn FnOnce(&BlockedRequest) + Send>;
+
 /// Implementations run on the connection task, so they must return promptly: a long decision
 /// is an `Ask` whose answer is awaited on the channel [`hold`](Decider::hold) returns. `call` is
 /// the credential the client presented, `None` for the session-wide token.
 #[async_trait]
 pub trait Decider: Send + Sync {
     async fn decide(&self, origin: &WebsiteOrigin, call: Option<&CommandTag>) -> Decision;
+
+    /// Capture attribution before any awaits; the observer runs before the decision enters the feed.
+    fn decision_observer(&self, _call: Option<&CommandTag>) -> Option<DecisionObserver> {
+        None
+    }
 
     /// Park the connection [`decide`](Decider::decide) answered [`Decision::Ask`] for — raise
     /// whatever asks the user — and return the channel the answer arrives on; a dropped sender
@@ -228,6 +235,7 @@ impl ProxyState {
         if self.policy.evaluate(origin) != fuigo_sandbox::WebsiteAction::Allow {
             return Err(ProxyError::PolicyDenied);
         }
+        let observer = self.decider.decision_observer(call);
         // A decision is prompt by contract; one that is not (a stalled read behind it) is refused
         // on the request timeout instead of pinning the connection
         let Ok(decision) = tokio::time::timeout(
@@ -241,11 +249,18 @@ impl ProxyState {
         match decision {
             Decision::Allow => Ok(()),
             Decision::AllowAndRecord { would } => {
-                self.publish(origin, call, DeciderOutcome::Observed { would }, 0, None);
+                self.publish(
+                    origin,
+                    call,
+                    DeciderOutcome::Observed { would },
+                    0,
+                    None,
+                    observer,
+                );
                 Ok(())
             }
             Decision::Deny => {
-                self.publish(origin, call, DeciderOutcome::Denied, 0, None);
+                self.publish(origin, call, DeciderOutcome::Denied, 0, None, observer);
                 Err(ProxyError::PolicyDenied)
             }
             Decision::Ask => {
@@ -294,7 +309,14 @@ impl ProxyState {
                     // The client sent too much while held and was refused (`400`), still connected
                     Err(error) => (DeciderOutcome::Denied, Err(error)),
                 };
-                self.publish(origin, call, outcome, hold_ms, Some(deadline_unix));
+                self.publish(
+                    origin,
+                    call,
+                    outcome,
+                    hold_ms,
+                    Some(deadline_unix),
+                    observer,
+                );
                 result
             }
         }
@@ -307,6 +329,7 @@ impl ProxyState {
         decided: DeciderOutcome,
         hold_ms: u64,
         deadline_unix: Option<i64>,
+        observer: Option<DecisionObserver>,
     ) {
         let record = BlockedRequest {
             host: origin.hostname().to_owned(),
@@ -316,6 +339,9 @@ impl ProxyState {
             hold_ms,
             deadline_unix,
         };
+        if let Some(observe) = observer {
+            observe(&record);
+        }
         // A send fails only when nobody subscribed, the normal case for a proxy nobody watches.
         let _ = self.blocked.send(record);
     }

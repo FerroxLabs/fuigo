@@ -264,7 +264,10 @@ mod tests {
 
         pending.lock().unwrap().insert(
             "tc-1".to_string(),
-            crate::session::pending_interaction::PendingKind::Permission,
+            (
+                crate::session::pending_interaction::PendingKind::Permission,
+                None,
+            ),
         );
         assert!(activity.is_busy());
 

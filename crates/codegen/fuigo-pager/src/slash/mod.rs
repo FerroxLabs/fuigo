@@ -105,6 +105,7 @@ impl MenuKey {
 pub struct SuggestionRow {
     /// Display text (e.g., "/model" or "Grok 4 Fast").
     pub display: String,
+    pub argument_hint: String,
     /// Description text (e.g., "Switch the active model").
     pub description: String,
     /// Text to insert into the prompt on acceptance.
@@ -121,15 +122,30 @@ pub struct SuggestionRow {
 impl SuggestionRow {
     fn from_command(
         trigger: &CommandTrigger,
-        takes_args: bool,
+        registry: &CommandRegistry,
+        ctx: &AppCtx,
         collides_with_builtin_or_skill: bool,
     ) -> Self {
         let mut insert_text = trigger.display.clone();
-        if takes_args {
+        let mut argument_hint = String::new();
+        if let Some(cmd) = registry
+            .commands_by_index(trigger.command_index)
+            .filter(|cmd| cmd.takes_args_now(ctx))
+        {
             insert_text.push(' ');
+            if let Some(hint) = cmd
+                .arg_placeholder()
+                .or_else(|| trigger.usage.split_once(' ').map(|(_, args)| args))
+            {
+                argument_hint = format!(
+                    " {}",
+                    fuigo_tty_utils::scrub_unsafe_display(hint, Some(' '))
+                );
+            }
         }
         Self {
             display: trigger.display.clone(),
+            argument_hint,
             description: trigger.description.clone(),
             insert_text,
             indices: Vec::new(),
@@ -141,6 +157,7 @@ impl SuggestionRow {
     fn from_arg(item: &ArgItem) -> Self {
         Self {
             display: item.display.clone(),
+            argument_hint: String::new(),
             description: item.description.clone(),
             insert_text: item.insert_text.clone(),
             indices: Vec::new(),
@@ -1013,14 +1030,10 @@ impl SlashController {
                     continue;
                 }
                 if seen.insert(trigger.command_index) {
-                    let takes = self
-                        .registry
-                        .commands_by_index(trigger.command_index)
-                        .map(|cmd| cmd.takes_args_now(&ctx))
-                        .unwrap_or(false);
                     rows.push(SuggestionRow::from_command(
                         trigger,
-                        takes,
+                        &self.registry,
+                        &ctx,
                         colliding_command_indices.contains(&trigger.command_index),
                     ));
                     canonicals.push(trigger.canonical.as_str());
@@ -1108,14 +1121,10 @@ impl SlashController {
             visible_triggers
                 .iter()
                 .map(|t| {
-                    let takes = self
-                        .registry
-                        .commands_by_index(t.command_index)
-                        .map(|cmd| cmd.takes_args_now(&ctx))
-                        .unwrap_or(false);
                     SuggestionRow::from_command(
                         t,
-                        takes,
+                        &self.registry,
+                        &ctx,
                         colliding_command_indices.contains(&t.command_index),
                     )
                 })
@@ -2515,6 +2524,7 @@ mod tests {
         assert!(!command_prefix_matches_smart("Privacy", "PR"));
 
         let row = SuggestionRow {
+            argument_hint: String::new(),
             display: "/Privacy".to_string(),
             description: String::new(),
             insert_text: "/Privacy ".to_string(),

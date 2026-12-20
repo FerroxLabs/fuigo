@@ -8,9 +8,9 @@ use fuigo_sampling_types::{
 };
 
 use super::ChatStateActor;
-use super::request_builder::HARD_CLEAR_PLACEHOLDER;
+use super::request_builder::{prune_conversation, stepped_limits};
 use crate::events::ChatStateEvent;
-use crate::types::ChatStateSnapshot;
+use crate::types::{ChatStateSnapshot, PruningConfig};
 
 /// Static string label for tracing on `ConversationItem` (avoids pulling
 /// the `Role` enum into the format string).
@@ -430,18 +430,12 @@ impl ChatStateActor {
     /// - `bytes_freed` — approximate bytes recovered (sum of content lengths)
     /// - `conversation_len` — total item count after the pass
     ///
-    /// # Synthetic User items and turn-age accuracy
+    /// # One edge with the requests
     ///
-    /// The shell can inject synthetic `User` items mid-turn (e.g. system
-    /// corrective warnings) without calling `increment_prompt_index`.  These
-    /// do not represent real user turns.  The backward scan here counts every
-    /// `User` item as a turn boundary, so synthetic items would normally cause
-    /// old tool results to appear older than they really are.
-    ///
-    /// This is compensated by raising the effective clearing threshold by the
-    /// number of synthetic User items (`total_user_items - prompt_index`).
-    /// The result: a tool result is never cleared before `hard_clear_age_turns`
-    /// REAL turns have elapsed, even in sessions with many synthetic messages.
+    /// Clears at the limits of [`stepped_limits`], also while requests are not
+    /// trimmed, so this pass never moves the prefix of a trimmed request. The
+    /// limits depend on the history alone: a session restored from a file that
+    /// still holds results this one has cleared clears the same ones.
     ///
     /// # Replay / rewind correctness
     ///
@@ -453,63 +447,14 @@ impl ChatStateActor {
         if !self.pruning_config.enabled {
             return 0;
         }
-        // Fast exit: not enough turns have elapsed for any hard-clear to apply.
-        if self.state.prompt_index < self.pruning_config.hard_clear_age_turns {
-            return 0;
-        }
-
-        // Compute how many synthetic User items exist (system reminders, etc.).
-        // Synthetic User items are NOT real user turns — they are injected by the
-        // shell mid-turn and do not increment `prompt_index`.  The naive backward
-        // scan counts every User item as a turn boundary, so synthetic items make
-        // old tool results appear older than they really are and can cause
-        // premature hard-clears.
-        //
-        // Fix: raise the effective clearing threshold by the number of synthetic
-        // User items.  This guarantees a tool result is never cleared before
-        // `hard_clear_age_turns` REAL turns have elapsed, regardless of how many
-        // synthetic messages the session contains.
-        let total_user_items = self
-            .state
-            .conversation
-            .iter()
-            .filter(|i| matches!(i, ConversationItem::User(_)))
-            .count();
-        let synthetic_count = total_user_items.saturating_sub(self.state.prompt_index);
-        let effective_threshold = self
-            .pruning_config
-            .hard_clear_age_turns
-            .saturating_add(synthetic_count);
-
+        let limits = PruningConfig {
+            // Hard clears only
+            soft_trim_threshold: usize::MAX,
+            ..stepped_limits(&self.pruning_config, &self.state.conversation)
+        };
         let before_bytes = self.conversation_content_bytes();
         let (cleared, _) = self.rewrite_history(HistoryRewrite::RetainedPrune, |conversation| {
-            let mut cleared = 0usize;
-            let mut turn_from_end: usize = 0;
-            let mut seen_first_user = false;
-
-            for i in (0..conversation.len()).rev() {
-                if matches!(&conversation[i], ConversationItem::User(_)) {
-                    if seen_first_user {
-                        turn_from_end += 1;
-                    }
-                    seen_first_user = true;
-                    continue;
-                }
-
-                let ConversationItem::ToolResult(tr) = &mut conversation[i] else {
-                    continue;
-                };
-
-                if turn_from_end < effective_threshold {
-                    continue;
-                }
-
-                if tr.content.as_ref() != HARD_CLEAR_PLACEHOLDER {
-                    tr.content = std::sync::Arc::<str>::from(HARD_CLEAR_PLACEHOLDER);
-                    cleared += 1;
-                }
-            }
-            cleared
+            prune_conversation(conversation, &limits)
         });
 
         if cleared > 0 {
@@ -554,7 +499,7 @@ impl ChatStateActor {
                 ConversationItem::ToolResult(tr) => tr.content.len(),
                 ConversationItem::BackendToolCall(b) => b.text_summary().len(),
                 ConversationItem::Reasoning(r) => {
-                    fuigo_sampling_types::reasoning_item_text(r).len()
+                    fuigo_sampling_types::reasoning_item_text_len(r)
                         + r.encrypted_content.as_deref().map(str::len).unwrap_or(0)
                 }
             })
@@ -730,6 +675,22 @@ impl ChatStateActor {
         debug_assert!(changed, "head mismatch must produce a change");
         self.replace_conversation(conversation, false);
         changed
+    }
+
+    /// A rewind's stored result applied in one step: the conversation, the prompt index and texts, and the marker. The
+    /// prompt's usage is dropped and cleared results stay cleared, as a restored snapshot does.
+    pub(super) fn apply_rewound_conversation(
+        &mut self,
+        rewound: crate::commands::RewoundConversation,
+    ) {
+        self.apply_replaced_conversation(rewound.items, false);
+        self.state.prompt_index = rewound.prompt_index;
+        self.state.prompt_texts.truncate(rewound.prompt_index);
+        if let Some(marker) = rewound.compaction_marker {
+            self.state.last_compaction_prompt_index = marker;
+        }
+        self.state.prompt_usage = None;
+        self.prune_retained_conversation();
     }
 
     /// Restore all state fields from a snapshot.

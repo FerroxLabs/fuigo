@@ -398,10 +398,9 @@ fn spawn_lock_holder_subprocess(
 ) -> std::process::Child {
     use std::io::BufRead;
 
-    let exe = std::env::current_exe().expect("current_exe");
     let spec = format!("{}|{mode}|{age_secs}", lock_path.to_str().unwrap());
     #[allow(clippy::disallowed_methods)] // test fixture; the test kills it
-    let mut child = std::process::Command::new(exe)
+    let mut child = fuigo_test_support::env::child_command()
         .env("FUIGO_TEST_LOCK_HOLDER", spec)
         .args([
             "--ignored",

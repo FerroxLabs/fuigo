@@ -182,6 +182,7 @@ mod tests {
             output_file: String::new(),
             total_bytes: output.len(),
             output_delta: None,
+            cwd_after: None,
             was_bare_echo: false,
         }
     }

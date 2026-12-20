@@ -28,6 +28,143 @@
     }
 
     #[test]
+    fn sign_in_url_belongs_only_to_the_live_session_and_server() {
+        use fuigo_shell::extensions::mcp::McpServerStatus;
+        let mut app = make_app_two_agents();
+        seed_owner_agent_with_open_modal(&mut app);
+        let id = AgentId(0);
+        let url = format!("https://example.test/{}", "a".repeat(2200));
+        let push = |session, name, request_id: uuid::Uuid| {
+            let notif = make_server_status_notif(session, name, McpServerStatus::NeedsAuth, None);
+            let mut raw: serde_json::Value = serde_json::from_str(notif.params.get()).unwrap();
+            raw["authUrl"] = url.clone().into();
+            raw["requestId"] = request_id.to_string().into();
+            acp::ExtNotification::new("fuigo/mcp/server_status", serde_json::value::to_raw_value(&raw).unwrap().into())
+        };
+        let modal = app.agents.get_mut(&id).unwrap().extensions_modal.as_mut().unwrap();
+        let request_id = modal.begin_mcp_sign_in("alpha");
+        for notif in [push("sess-active", "alpha", request_id), push("sess-owner", "other", request_id)] {
+            handle_mcp_server_status(&notif, &mut app);
+        }
+        let modal = app.agents[&id].extensions_modal.as_ref().unwrap();
+        assert!(modal.mcp_sign_in.as_ref().unwrap().url.is_none());
+        let notif = push("sess-owner", "alpha", request_id);
+        handle_mcp_server_status(&notif, &mut app);
+        let modal = app.agents.get_mut(&id).unwrap().extensions_modal.as_mut().unwrap();
+        let area = ratatui::layout::Rect::new(0, 0, 100, 24);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        crate::views::extensions_modal::render_extensions_modal(&mut buf, area, modal, None, false, 0);
+        let screen: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("https://example.test/") && screen.contains("c copy"));
+        let sign_in = modal.mcp_sign_in.as_ref().unwrap();
+        assert!(sign_in.copy_url(crossterm::event::KeyCode::Char('x')).is_none());
+        assert!(sign_in.copy_url(crossterm::event::KeyCode::Char('c')) == Some(url.as_str()));
+        crate::app::dispatch::dispatch(crate::app::actions::Action::TaskComplete(
+            crate::app::actions::TaskResult::McpAuthTriggerDone {
+                agent_id: id, server_name: "alpha".into(), request_id,
+                result: Ok(crate::app::actions::McpAuthTriggerOutcome::Authenticated),
+            }), &mut app);
+        handle_mcp_server_status(&notif, &mut app);
+        assert!(app.agents[&id].extensions_modal.as_ref().unwrap().mcp_sign_in.is_none());
+        let modal = app.agents.get_mut(&id).unwrap().extensions_modal.as_mut().unwrap();
+        let second_request_id = modal.begin_mcp_sign_in("alpha");
+        modal.mcps_data = crate::views::extensions_modal::TabDataState::Loading;
+        let notif = push("sess-owner", "alpha", second_request_id);
+        handle_mcp_server_status(&notif, &mut app);
+        let agent = app.agents.get_mut(&id).unwrap();
+        assert!(agent.extensions_modal.as_ref().unwrap().mcp_sign_in.as_ref().unwrap().url.is_some());
+        agent.handle_input(
+            &crossterm::event::Event::Key(crossterm::event::KeyCode::Esc.into()),
+            &crate::actions::ActionRegistry::defaults(),
+        );
+        assert!(agent.extensions_modal.is_none());
+        seed_owner_agent_with_open_modal(&mut app);
+        handle_mcp_server_status(&notif, &mut app);
+        assert!(app.agents[&id].extensions_modal.as_ref().unwrap().mcp_sign_in.is_none());
+    }
+
+    #[test]
+    fn r352_delayed_sign_in_url_cannot_land_in_a_second_attempt() {
+        use crossterm::event::{Event, KeyCode};
+        use fuigo_shell::extensions::mcp::McpServerStatus;
+
+        let mut app = make_app_two_agents();
+        let id = AgentId(0);
+        seed_owner_agent_with_open_modal(&mut app);
+        let agent = app.agents.get_mut(&id).unwrap();
+        let first = agent.extensions_modal.as_mut().unwrap().begin_mcp_sign_in("alpha");
+        agent.handle_input(&Event::Key(KeyCode::Esc.into()), &crate::actions::ActionRegistry::defaults());
+        assert!(agent.extensions_modal.is_none());
+
+        seed_owner_agent_with_open_modal(&mut app);
+        let second = app.agents.get_mut(&id).unwrap().extensions_modal.as_mut().unwrap().begin_mcp_sign_in("alpha");
+        let push = |request_id: Option<uuid::Uuid>, url: &str| {
+            let notif = make_server_status_notif("sess-owner", "alpha", McpServerStatus::NeedsAuth, None);
+            let mut raw: serde_json::Value = serde_json::from_str(notif.params.get()).unwrap();
+            raw["authUrl"] = url.into();
+            if let Some(request_id) = request_id {
+                raw["requestId"] = request_id.to_string().into();
+            }
+            acp::ExtNotification::new("fuigo/mcp/server_status", serde_json::value::to_raw_value(&raw).unwrap().into())
+        };
+        let old_url = "https://example.test/first-attempt";
+        let new_url = "https://example.test/second-attempt";
+        let copy = |app: &AppView| {
+            app.agents[&id].extensions_modal.as_ref().unwrap().mcp_sign_in.as_ref().unwrap()
+                .copy_url(KeyCode::Char('c')).map(str::to_owned)
+        };
+        handle_mcp_server_status(&push(Some(first), old_url), &mut app);
+        assert!(copy(&app).is_none());
+        assert!(!mcps_screen(&mut app).contains("first-attempt"));
+        handle_mcp_server_status(&push(None, old_url), &mut app);
+        assert!(copy(&app).is_none());
+        handle_mcp_server_status(&push(Some(second), new_url), &mut app);
+        handle_mcp_server_status(&push(Some(first), old_url), &mut app);
+        assert!(copy(&app).as_deref() == Some(new_url));
+        assert!(mcps_screen(&mut app).contains("second-attempt"));
+    }
+
+    fn mcps_screen(app: &mut AppView) -> String {
+        let modal = app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal.as_mut().unwrap();
+        let area = ratatui::layout::Rect::new(0, 0, 100, 24);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        crate::views::extensions_modal::render_extensions_modal(&mut buf, area, modal, None, false, 0);
+        buf.content.iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn deferred_server_push_shows_idle_until_first_start() {
+        use fuigo_shell::extensions::mcp::{McpServerStatus, McpServerStatusPayload};
+        let mut app = make_app_two_agents();
+        seed_owner_agent_with_open_modal(&mut app);
+        let ready = make_server_status_notif("sess-owner", "alpha", McpServerStatus::Ready, None);
+        let mut payload: McpServerStatusPayload = serde_json::from_str(ready.params.get()).unwrap();
+        payload.deferred = true;
+        let idle = acp::ExtNotification::new("fuigo/mcp/server_status", serde_json::value::to_raw_value(&payload).unwrap().into());
+        handle_mcp_server_status(&idle, &mut app);
+        assert!(mcps_screen(&mut app).contains("[idle (starts on first use)]"));
+        handle_mcp_server_status(&ready, &mut app);
+        assert!(mcps_screen(&mut app).contains("[ready]"));
+    }
+
+    #[test]
+    fn deferred_server_list_shows_idle_without_a_push() {
+        use crate::views::mcps_modal::convert_list_response;
+        let mut app = make_app_two_agents();
+        let list = serde_json::from_value(serde_json::json!({"servers": [
+            {"name": "alpha", "session": {"enabled": true, "status": "ready", "deferred": true,
+                                           "tools": [{"name": "lookup"}]}},
+            {"name": "beta", "session": {"enabled": true, "status": "ready"}}
+        ]})).unwrap();
+        let rows = convert_list_response(list);
+        assert_eq!(rows[0].tool_count, 1);
+        app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal = Some(make_mcps_modal_with_servers(rows));
+        let screen = mcps_screen(&mut app);
+        assert!(screen.contains("[idle (starts on first use)]"));
+        assert!(screen.contains("[ready]"));
+    }
+
+    #[test]
     fn server_status_routes_to_owning_agent() {
         use crate::views::extensions_modal::TabDataState;
         use crate::views::mcps_modal::McpServerDisplayStatus;
@@ -56,6 +193,7 @@
                     source: "local".into(),
                     wire_source: crate::views::mcps_modal::McpWireSource::Local,
                     plugin_name: None,
+                    share_note: None,
                     is_managed_gateway: false,
                     held_digest: None,
                 },
@@ -515,6 +653,9 @@
             reason: McpServerStatusReason::AuthExpired,
             detail: Some("token expired".into()),
             failure_kind: None,
+            auth_url: None,
+            request_id: None,
+            deferred: false,
             tools: None,
         };
         let json = serde_json::to_string(&payload).unwrap();
@@ -553,6 +694,7 @@
                     source: "local".into(),
                     wire_source: crate::views::mcps_modal::McpWireSource::Local,
                     plugin_name: None,
+                    share_note: None,
                     is_managed_gateway: false,
                     held_digest: None,
                 },

@@ -31,10 +31,11 @@ fuigo-secrets = { workspace = true }
 fuigo-sandbox = { path = "../fuigo-sandbox", default-features = false }
 fuigo-tools = { workspace = true }
 
+tempfile = { workspace = true }
+
 [dev-dependencies]
 # Fault seams for the P61 error-path tests of the disabled-hooks writer.
 fuigo-config = { workspace = true, features = ["test-seams"] }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 # P194: span-leak test needs an enabled subscriber so `Span::current().id()` is observable.
 tracing-subscriber = { workspace = true }

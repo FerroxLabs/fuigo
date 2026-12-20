@@ -71,6 +71,15 @@ pub enum McpServerTransportConfig {
         /// This holds a PATH, never the token.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bearer_token_file: Option<String>,
+        /// A shell command whose stdout (one JSON object of string to string) adds this server's headers, run at each
+        /// connection and once after an auth rejection (L-107). Honoured on stamped launches only; dropped on plugin,
+        /// managed and client-supplied ones. `headersHelper` is the spelling of imported `.mcp.json` files.
+        #[serde(
+            default,
+            alias = "headersHelper",
+            skip_serializing_if = "Option::is_none"
+        )]
+        headers_helper: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         headers: Option<HashMap<String, String>>,
         /// OAuth client ID for providers that don't support Dynamic Client Registration.
@@ -125,6 +134,7 @@ impl std::fmt::Debug for McpServerTransportConfig {
                 transport_type,
                 bearer_token_env_var,
                 bearer_token_file,
+                headers_helper,
                 headers,
                 oauth_client_id,
                 oauth_client_secret_env_var,
@@ -135,6 +145,8 @@ impl std::fmt::Debug for McpServerTransportConfig {
                 .field("transport_type", transport_type)
                 .field("bearer_token_env_var", bearer_token_env_var)
                 .field("bearer_token_file", bearer_token_file)
+                // The command line is never printed: a leading `NAME=value` word or an argument may carry a credential.
+                .field("headers_helper", &headers_helper.as_ref().map(|_| "<set>"))
                 .field(
                     "headers",
                     &headers
@@ -180,11 +192,14 @@ pub const KNOWN_MCP_SERVER_FIELDS: &[&str] = &[
     "env",
     "expose_image_base64",
     "headers",
+    "headers_helper",
+    "lazy",
     "oauth",
     "oauth_client_id",
     "oauth_client_secret_env_var",
     "oauth_scopes",
     "setup",
+    "share",
     "startup_timeout_sec",
     "tool_timeout_sec",
     "tool_timeouts",
@@ -193,6 +208,8 @@ pub const KNOWN_MCP_SERVER_FIELDS: &[&str] = &[
     // Deserialize-only aliases for `url`.
     "urlTemplate",
     "url_template",
+    // Deserialize-only alias for `headers_helper`.
+    "headersHelper",
 ];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -314,6 +331,13 @@ pub struct McpServerConfig {
     /// It roughly doubles the tokens per image. `_meta.mcpConfig.<server>.exposeImageBase64` overrides it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expose_image_base64: Option<bool>,
+    /// Start a stdio server on its first tool call instead of at session start, once its tool list is cached.
+    /// Unset follows `[mcp] lazy_start`. It changes timing only, so it is not part of the approved definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lazy: Option<bool>,
+    /// Opt in to sharing a local stdio process from the user's own config.toml.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<bool>,
     /// P118: this definition came from a source that may not name the saved API key (a project config, a plugin, a
     /// project `.mcp.json`). Set by the loader of such a source; it travels with the definition, and
     /// [`McpServerConfig::to_acp_mcp_server`] refuses every reference to the key in the final strings.
@@ -585,6 +609,7 @@ impl McpServerConfig {
     pub fn without_saved_key_references(&self, name: &str) -> Option<McpServerConfig> {
         let mut marked = self.clone();
         marked.untrusted_source = true;
+        marked.share = None;
         // P152: the notes name this source (`/mcps` Add or an editor) and give the remedy that fits it.
         let mut cleaned = marked.refused_for_untrusted_source_reported(
             name,
@@ -648,15 +673,41 @@ impl McpServerConfig {
                 transport_type,
                 bearer_token_env_var,
                 bearer_token_file,
+                headers_helper,
                 headers,
                 ..
             } => {
                 if url.is_empty() {
                     return None;
                 }
+                if self.lazy == Some(true) {
+                    fuigo_config::mcp_bearer_file::record_note(format!(
+                        "MCP server `{name}`: `lazy` applies only to a server started by a command; ignored"
+                    ));
+                }
+                // `headers_helper`: the folder-trust and held-definition gates apply to it like to a stdio command;
+                // uncovered launches drop it later (`mark_uncovered`). Only one setting may supply the credential.
+                if headers_helper.is_some() {
+                    let note = |text: String| fuigo_config::mcp_bearer_file::record_note(text);
+                    if bearer_token_file.is_some() {
+                        note(format!(
+                            "MCP server `{name}` skipped: headers_helper and bearer_token_file both supply the credential; set one"
+                        ));
+                        return None;
+                    }
+                    if bearer_token_env_var.is_some()
+                        || headers.as_ref().is_some_and(|h| {
+                            h.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
+                        })
+                    {
+                        note(format!(
+                            "MCP server `{name}`: headers_helper output replaces a configured header of the same name"
+                        ));
+                    }
+                }
                 // `bearer_token_file`: kept only for a definition in the user's own config, and only when nothing else
                 // supplies the Authorization header. A refusal skips THIS server; others start normally.
-                let bearer_file_meta = match self.checked_bearer_token_file(
+                let credential_meta = match self.checked_bearer_token_file(
                     &name,
                     bearer_token_file.as_deref(),
                     bearer_token_env_var.as_deref(),
@@ -664,7 +715,12 @@ impl McpServerConfig {
                 ) {
                     Ok(meta) => meta,
                     Err(()) => return None,
-                };
+                }
+                .or_else(|| {
+                    headers_helper
+                        .as_deref()
+                        .map(fuigo_mcp::headers_helper::headers_helper_meta)
+                });
                 let mut http_headers: Vec<acp::HttpHeader> = headers
                     .as_ref()
                     .map(|h| {
@@ -702,13 +758,13 @@ impl McpServerConfig {
                     acp::McpServer::Sse(
                         acp::McpServerSse::new(name, url.clone())
                             .headers(http_headers)
-                            .meta(bearer_file_meta),
+                            .meta(credential_meta),
                     )
                 } else {
                     acp::McpServer::Http(
                         acp::McpServerHttp::new(name, url.clone())
                             .headers(http_headers)
-                            .meta(bearer_file_meta),
+                            .meta(credential_meta),
                     )
                 })
             }
@@ -977,6 +1033,23 @@ mod tests {
         assert_eq!(ok.blank_transport_field(), None);
     }
 
+    #[test]
+    fn lazy_http_is_ignored_with_a_note() {
+        let config: McpServerConfig = serde_json::from_value(serde_json::json!({
+            "url": "https://example.invalid/mcp", "lazy": true
+        }))
+        .unwrap();
+        let notices = fuigo_config::key_naming::NoticeScope::new();
+        let server = notices.run(|| config.to_acp_mcp_server("remote"));
+        assert!(matches!(server, Some(acp::McpServer::Http(_))));
+        assert!(
+            notices
+                .notes()
+                .iter()
+                .any(|n| n.contains("`lazy`") && n.contains("ignored"))
+        );
+    }
+
     /// A newly added field cannot silently escape `KNOWN_MCP_SERVER_FIELDS`.
     #[test]
     fn known_mcp_server_fields_cover_serialized_keys() {
@@ -994,6 +1067,8 @@ mod tests {
             tool_timeout_sec: Some(20),
             tool_timeouts: Some(HashMap::from([("t".into(), 1)])),
             expose_image_base64: Some(true),
+            lazy: Some(true),
+            share: Some(true),
             untrusted_source: false,
             campaign_source: false,
         };
@@ -1003,6 +1078,7 @@ mod tests {
                 transport_type: Some("http".into()),
                 bearer_token_env_var: Some("TOK".into()),
                 bearer_token_file: None,
+                headers_helper: None,
                 headers: Some(HashMap::from([("H".into(), "v".into())])),
                 oauth_client_id: Some("id".into()),
                 oauth_client_secret_env_var: Some("SEC".into()),
@@ -1015,6 +1091,8 @@ mod tests {
             tool_timeout_sec: None,
             tool_timeouts: None,
             expose_image_base64: None,
+            lazy: None,
+            share: None,
             untrusted_source: false,
             campaign_source: false,
         };
@@ -1026,6 +1104,22 @@ mod tests {
                     "field `{key}` is serialized but missing from KNOWN_MCP_SERVER_FIELDS"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn stdio_share_round_trips_only_when_set() {
+        for (setting, expected) in [
+            ("", None),
+            ("share = false", Some(false)),
+            ("share = true", Some(true)),
+        ] {
+            let config: McpServerConfig =
+                toml::from_str(&format!("command = 'tool'\n{setting}")).unwrap();
+            let saved = toml::Value::try_from(config).unwrap();
+            assert_eq!(saved.get("share").and_then(toml::Value::as_bool), expected);
+            let rebuilt: McpServerConfig = saved.try_into().unwrap();
+            assert_eq!(rebuilt.share, expected);
         }
     }
 
@@ -1113,6 +1207,7 @@ mod tests {
                 transport_type: None,
                 bearer_token_env_var: None,
                 bearer_token_file: None,
+                headers_helper: None,
                 headers: None,
                 oauth_client_id: None,
                 oauth_client_secret_env_var: None,
@@ -1125,6 +1220,8 @@ mod tests {
             tool_timeout_sec: None,
             tool_timeouts: None,
             expose_image_base64: None,
+            lazy: None,
+            share: None,
             untrusted_source: false,
             campaign_source: false,
         };
@@ -1174,6 +1271,7 @@ mod tests {
                 transport_type: None,
                 bearer_token_env_var: None,
                 bearer_token_file: None,
+                headers_helper: None,
                 headers: None,
                 oauth_client_id: None,
                 oauth_client_secret_env_var: None,
@@ -1186,6 +1284,8 @@ mod tests {
             tool_timeout_sec: None,
             tool_timeouts: None,
             expose_image_base64: None,
+            lazy: None,
+            share: None,
             untrusted_source: false,
             campaign_source: false,
         };
@@ -1253,6 +1353,7 @@ mod p70_redacted_debug {
                 transport_type: None,
                 bearer_token_env_var: Some("P70A_MCP_BEARER_TEST_VAR".into()),
                 bearer_token_file: None,
+                headers_helper: None,
                 headers: None,
                 oauth_client_id: None,
                 oauth_client_secret_env_var: None,
@@ -1265,6 +1366,8 @@ mod p70_redacted_debug {
             tool_timeout_sec: None,
             tool_timeouts: None,
             expose_image_base64: None,
+            lazy: None,
+            share: None,
             untrusted_source: false,
             campaign_source: false,
         };
@@ -1290,6 +1393,7 @@ mod p70_redacted_debug {
                 transport_type: None,
                 bearer_token_env_var: None,
                 bearer_token_file: None,
+                headers_helper: None,
                 headers: None,
                 oauth_client_id: Some("p70a-client".into()),
                 oauth_client_secret_env_var: Some("P70A_MCP_BEARER_TEST_VAR".into()),
@@ -1336,6 +1440,7 @@ mod p70_redacted_debug {
             transport_type: None,
             bearer_token_env_var: Some("P70_ENV_NAME".into()),
             bearer_token_file: None,
+            headers_helper: None,
             headers: Some(
                 [(
                     "Authorization".to_owned(),
@@ -1374,6 +1479,9 @@ fn expand_home(word: &str) -> String {
     }
 }
 
+#[cfg(test)]
+#[path = "mcp_headers_helper_tests.rs"]
+mod headers_helper_tests;
 #[cfg(test)]
 #[path = "mcp_p136_tests.rs"]
 mod p136_tests;

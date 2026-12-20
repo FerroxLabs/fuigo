@@ -95,6 +95,8 @@ fuigo -p "Deploy the service" --always-approve --deny 'Bash(rm -rf *)'
 
 Deny always wins over allow and over always-approve’s normal pass-through. See [Configuring permissions](#configuring-permissions).
 
+Since 1.0.53 no mode changes a protected file without asking: always-approve, `acceptEdits`, an allow rule and the Auto mode fast path all ask first. Protected files are the hook folders and `.git/hooks`, `~/.ssh`, shell startup files, `/etc`, Fuigo's and Claude's settings and sandbox config, Cursor hooks, and MCP or LSP server config, whether an edit tool or a shell command (`echo … > .git/hooks/pre-commit`) writes them. Where no prompt can be shown (`dontAsk`, `alwaysAllow`, always-approve on a host that cannot prompt) the change is refused with a message naming the file. Ordinary edits, and git commands such as `git config user.name`, run as before.
+
 ### Auto mode
 
 Reduces interactive prompts by checking many tool calls before they run. Routine local work often proceeds. A call the classifier will not auto-allow surfaces a permission prompt so you can allow or reject it. In non-interactive sessions (`fuigo -p`, unidentified stdio), that same call fails and is reported to the model (for example `Auto mode blocked this action …`).
@@ -102,6 +104,15 @@ Reduces interactive prompts by checking many tool calls before they run. Routine
 In Auto mode the model decides the shell commands Fuigo's plain-text rule cannot read (an opaque or rich script, a routine build), unless Fuigo detects that content the repository controls will run: the repository's git configuration (`core.fsmonitor`, a driver, a pager, an alias, `log.showSignature`) or hooks, a git command in a repository Fuigo could not read (`GIT_DIR=…`, a `cd` that leaves the folder uncertain, a script it cannot split into words, any command that names `git` but is not a git command Fuigo scans, such as `env -C dir git status`, `time git status`, `taskset -c 0 git status`, `sudo` or `sh -c`; `gh` runs git, so Fuigo scans the repository for it as for git), a configuration file a command loads that can make it run a program (`grep --config` reading a repository `.ugrep`, `cargo --config`, `bazel --bazelrc`, `wget --config`, `ssh -F`, `rustc @file`, `kubectl`/`helm --kubeconfig`, `docker --config`, npm-family `--userconfig`/`--globalconfig`, `node --env-file`) or that a tool reads from the project by default in the folder it runs in (after `cd`, `cargo -C`/`--directory`, `npm --prefix`, `pnpm --dir`, `yarn --cwd`, and inside `sh -c`; a folder change Fuigo cannot pin, such as `cd "$X"` or `env -C`, counts): an `.npmrc` `onload-script` or other program key for npm, pnpm and yarn, a `.yarnrc.yml` `yarnPath` or `plugins` or a `.yarnrc` `yarn-path` for yarn, a `.cargo/config.toml` alias for the subcommand, a `[build]` `rustc`, `rustc-wrapper`, `rustc-workspace-wrapper` or `rustdoc` naming a file (a bare program name such as `sccache` is fine), an `[env]` entry, a credential provider or an `include` (a Cargo config line Fuigo cannot read counts), a `.bazelrc` `startup`, `import` or `try-import` line or option Fuigo would ask about on the command line, bazelisk's `tools/bazel`; a tool named behind a launcher Fuigo does not model, such as `taskset -c 0 npm ls`, counts too. That project configuration counts only for commands that do not already run the project's code (`npm ls`, `npm outdated`, `yarn info`, `cargo metadata`, `cargo tree`, `cargo fmt`, `bazel version`, `bazel query`, ...): a build, test, run or install (`yarn build`, `cargo build`, `bazel build`) runs the project's code by design, as below; or an environment that picks which program runs or what it loads (a `PATH` entry that is relative or in the project, a variable from the lists below). Fuigo tells the model about it. Since 1.0.35, in a trusted folder the repository's content is the folder's own, so the model's allow stands; only the environment (the last case) makes a command no grant covers ask you even when the model allows it. In a folder you have not trusted no command runs without your approval or grant anyway. Your grants, allow rules, "allow all commands", always-approve and your answers are unchanged. Fuigo's grep tool asks in Auto mode too when `RG_BIN_PATH` or `RUNFILES_DIR` picks its program from the project. In a trusted folder those project configuration files no longer take a command off the read-only lists.
 
 For automation that must run tools without interactive approval, use always-approve (and deny rules if you need hard blocks) rather than auto alone.
+
+To make Auto mode always ask about particular tools, list them under `[auto_mode] ask_tools`, as rule strings in the `ask` form. A matching call comes to you before the fast path and the classifier; where nobody can answer, it fails like any other Auto mode prompt. The user config, a trusted project config and managed config can each add entries; none can remove another's.
+
+```toml
+[auto_mode]
+ask_tools = ["mcp__github__create_issue", "Bash(git push *)"]
+```
+
+When Auto mode does ask, the prompt carries why (`_meta.autoReview`): the trigger (the classifier blocked the call, hit its denial limit, timed out or was unavailable) and the classifier's own reason, cleaned of control characters and cut to 500 characters.
 
 ### Disable always-approve (administrators)
 
@@ -339,6 +350,52 @@ A command Fuigo cannot parse asks. On a corpus of 155 real commands (CI steps, r
 this caused no false asks: the only commands that did not parse were GitHub Actions templates (`${{ … }}`), which are
 not shell.
 
+Since 1.0.53 a delete aimed at `/`, your home folder, a first-level folder (`/usr`) or a folder or file directly in
+your home folder (`~/Documents`) asks even when the workspace holds it (a session started in `~` or `/`). Deeper
+deletes and overwrites there are unchanged.
+
+#### Blocking writes outside the working directories
+
+Turn the safety net into a refusal with `permissions.blockWritesOutsideWorkingDirectories: true` in any Claude settings
+file, or in any Fuigo config (managed included):
+
+```toml
+[permission]
+block_writes_outside_working_directories = true
+```
+
+With it, a shell command or edit tool that creates, overwrites, appends to, deletes or hard-links a path outside the
+working directories is refused in every mode, with no prompt and no exemption: typed paths, earlier approvals and allow
+rules do not count. Any file can turn it on; none can turn it off for another. The working directories are the
+workspace above plus `permissions.additionalDirectories` from your own Claude settings files and the managed settings
+(a project's list is ignored, and so are `/`, first-level folders and your home folder).
+
+Outside them only `/dev/null`, `/dev/stdout`, `/dev/stderr`, `/dev/tty`, `/dev/fd/1`, `/dev/fd/2`,
+`/proc/self/fd/1` and `/proc/self/fd/2` stay writable, spelled exactly so; any other path through `/proc` or
+`/dev/fd` (another descriptor, or a link that leads there) is refused. A folder under `/dev/shm` counts only when it is
+a working directory (a `TMPDIR` there, or an additional directory). A target Fuigo cannot pin down is refused too: a
+variable it does not know (`> /home/$USER/x`, or `f=$(mktemp); echo x > "$f"`), a `$(…)`, `~name`, or a relative path
+after a `cd` it cannot follow, and so is a link `ln`, `cp -s` or `cp -l` makes with such a name or target. A quoted
+`'~cache'` is a file named `~cache` and is judged like any other name. Calls a hub routes to this workspace are judged the same way. A redirect that points standard output or error somewhere else (`1<file`, `1<&3`, `>&3`,
+`2>&3-`, `exec 1<&3`) is refused too, because those sinks are safe only while they still point where the shell
+started them. `2>&1`, `>&2` and reading another descriptor (`while read l <&3; do …; done 3< list`) are fine. A command
+Fuigo cannot parse keeps the ask above (a refusal where nobody can answer).
+
+This check reads the command text; it does not run it, so it cannot see everything a command writes. It does not
+follow:
+
+- the files a glob matches (`rm *.log` is judged at the glob's folder, not at each file it matches);
+- a copy into an existing folder when a source's name is unknown (`cp "$(ls | head -1)" dir/`);
+- a variable set differently in two branches (`if …; then d=a; else d=b; fi; echo x > "$d/f"`);
+- a link made earlier in the same script and then written into as a folder or renamed (`ln -s ~/.ssh l && mv
+  authorized_keys l`, `mv l d && echo x > d/f`), or made under a folder that did not exist yet when the line was
+  checked: the sandbox below covers these, not this check;
+- a write made by a program a command runs (`python -c`, `node`, a build script);
+- the files `tar` or `unzip` extract when the members are not named on the command line.
+
+A sandbox profile is the full boundary: the operating system then stops every write outside, whatever program makes
+it. Pair the setting with any profile other than `off` (see [Sandbox](18-sandbox.md)).
+
 ## Configuring Permissions
 
 Fuigo reads permission rules from three compatible sources. Rules from all sources are merged into one set; a rule's effect depends on its action (`deny` > `ask` > `allow`), not on which file it came from.
@@ -464,9 +521,11 @@ Supported `defaultMode` values include `default`, `auto`, `acceptEdits`, `bypass
 `permissions.allow`, `permissions.deny`, and `permissions.ask` entries are translated into native rules and then matched with the semantics in the [Rule Matching Reference](#rule-matching-reference). Translation notes:
 
 - Rules for MCP tools may use either the `mcp__server__tool` form found in `.claude/settings.json` files or the native `MCPTool(server__tool)` form (see [MCP Rules](#mcp-rules)).
-- Rules naming an unrecognized tool, and parameter rules such as `Agent(model:opus)`, are skipped with a warning rather than failing the load.
+- Rules of the form `Name(...)` whose `Name` is not a [recognized tool name](#tool-names), such as `Agent(model:opus)`, are skipped with a warning rather than failing the load.
 - When a settings file or a rule does not load, Fuigo says so when the session opens, in the same place as other startup warnings (the transcript note in the TUI, a `warning:` line in headless mode): one note per file, naming the file and the reason. A file that is not valid JSON loads none of its rules, `defaultMode` or `env`; a rule that does not parse is listed with its reason and the rest of the file still applies. The session opens either way, so a deny rule that did not load is a rule you need to fix, not a block. Project files are checked only in a trusted folder.
-- `permissions.additionalDirectories` is parsed but not supported.
+- `permissions.additionalDirectories` widens only the [outside-write block](#blocking-writes-outside-the-working-directories). It is read from your own files (`~/.claude/settings.json`, `~/.claude/settings.local.json`) and the managed settings, never from a project file. Entries are absolute paths or start with `~`; others are ignored with a warning.
+- `permissions.denyInsteadOfPrompting: true` in any loaded file, managed included, turns every prompt into a refusal whatever `defaultMode` says, as `dontAsk` does. The `alwaysAllow` startup hint cannot undo it.
+- `permissions.blockWritesOutsideWorkingDirectories: true` in any loaded file: see [Blocking writes outside the working directories](#blocking-writes-outside-the-working-directories).
 
 You can import existing Claude settings interactively with **Ctrl+I** ("Import Claude settings").
 
@@ -546,6 +605,7 @@ Path patterns are globs matched against the tool path after lexical normalizatio
 - `Read` rules also govern `grep` searches; `Grep(...)` rules match only grep.
 - Native Read/Edit/Grep checks follow in-path symlinks for deny and ask on the resolved target. An allow that matches only the resolved target does not grant allow for the tool argument.
 - An in-path symlink that cannot be resolved prompts when any deny or ask file rule applies to that tool.
+- A process's private files are never read, searched or edited by a tool, whatever the mode or rules, once symlinks are followed: `/proc/<pid>/environ`, `mem` and `cmdline` and the `root`, `cwd`, `fd` and `exe` links (for any pid, `self` and `thread-self` included, also under `task/<tid>/`), and `/dev/fd/**`. Other `/proc` files stay readable, such as `/proc/mounts`, `/etc/mtab`, `/proc/net/*` and `/proc/<pid>/status`. Each tool refuses with "reading a process's environment or open files under /proc is refused". On macOS the spellings `/DEV/fd/N` and `/.nofollow/dev/fd/N` count as `/dev/fd`. A path Fuigo cannot resolve to the file the system would open, or cannot resolve in time, is refused too.
 
 `Read` and `Edit` deny rules additionally apply to file paths that shell commands touch (for example `cat` or `sed` on a denied path), including literal inline scripts passed to `bash`, `sh`, `dash`, `zsh`, or `ksh` with `-c`. The shell-level check uses the same working-directory-aware normalization and symlink follow for deny/ask as the direct Read/Edit/Grep tools described above (an absolute operand under the working directory also matches rooted rules like `Read(src/**)`). For OS-level enforcement that covers every process, combine deny rules with the sandbox ([18-sandbox.md](18-sandbox.md)).
 
@@ -562,9 +622,9 @@ The `mcp__` rule spelling used in `.claude/settings.json` files is also accepted
 
 ### Tool Names
 
-Recognized tool names: `Bash`, `Read`, `Edit` (and `Write`), `Grep` (and `Glob`), `MCPTool`, `WebFetch`, `WebSearch`. A bare `*` rule matches every tool. Globs are not supported in the tool-name position.
+Recognized tool names: `Bash`, `Read`, `Edit` (and `Write`), `Grep` (and `Glob`), `MCPTool`, `WebFetch`, `WebSearch`. A bare `*` rule matches every tool. In the form `Name(...)`, `Name` must be one of these and cannot be a glob; a rule such as `Agent(model:opus)` is skipped with a warning rather than failing the load.
 
-Rules naming an unrecognized tool (for example `Agent(model:opus)`) are skipped with a warning rather than failing the load.
+Any other built-in tool is named by its bare id, without parentheses, and there a glob works: `image_gen` or `image_*` is a valid rule wherever permission rules are read, for example `deny = ["image_gen"]` in `config.toml`, `"deny": ["image_*"]` in `.claude/settings.json`, `--deny image_gen`, or `permission.deny` in a [`FUIGO_CONFIG` overlay](05-configuration.md#injecting-config-with-fuigo_config).
 
 ### Evaluation Order
 

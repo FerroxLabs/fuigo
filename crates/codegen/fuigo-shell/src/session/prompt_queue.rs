@@ -25,6 +25,7 @@ mod tests {
                 owner: Some("fuigo-tui".to_string()),
                 last_editor: None,
                 kind: "prompt".to_string(),
+                send_as_text: false,
                 text: "hello".to_string(),
                 position: 0,
                 combined_texts: None,
@@ -32,8 +33,10 @@ mod tests {
             running_prompt_id: None,
 
             running_text: None,
+            running_send_as_text: None,
             running_kind: None,
             running_combined_texts: None,
+            withdrawn_ids: None,
         };
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["sessionId"], "sess-1");
@@ -53,8 +56,10 @@ mod tests {
             running_prompt_id: Some("prompt-running".to_string()),
 
             running_text: None,
+            running_send_as_text: None,
             running_kind: None,
             running_combined_texts: None,
+            withdrawn_ids: None,
         };
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["runningPromptId"], "prompt-running");
@@ -70,6 +75,7 @@ mod tests {
             owner: Some("fuigo-tui".to_string()),
             last_editor: Some("fuigo-vscode".to_string()),
             kind: "prompt".to_string(),
+            send_as_text: false,
             text: "hello".to_string(),
             position: 0,
             combined_texts: None,

@@ -486,9 +486,27 @@ async fn run_task(
     session.recheck_peer_integrity().await;
     // A turn started by a peer message must not run once the recheck tripped the hold: the row goes back to held (reason
     // `integrity`). A human-started turn continues; the human got the warning.
+    let remote = matches!(origin, crate::session::PromptOrigin::PeerMessage { from, .. }
+        if fuigo_peer::host::parse_remote_target(from).is_ok_and(|value| value.is_some()));
     let blocked = completed_by_peer
-        && session.peer_admission.integrity_tripped()
+        && (remote || session.peer_admission.integrity_tripped())
         && !session.peer_turn_row_still_qualifies(&request);
+    // R-443: a turn started by a remote message delivered without asking keeps the tools its admission just approved.
+    if remote
+        && !blocked
+        && let crate::session::PromptOrigin::PeerMessage { message_id, from } = origin
+        && session
+            .peer_admission
+            .delivered_without_asking(&(from.clone(), message_id.clone()))
+    {
+        let defs = session
+            .agent
+            .borrow()
+            .tool_bridge()
+            .toolset()
+            .tool_definitions();
+        session.peer_admission.gate().seal_turn_tools(&defs);
+    }
     let peer_origin = request.input_origin.as_prompt_origin().clone();
     let result = if blocked {
         Ok(crate::session::commands::PromptTurnOk {
@@ -614,9 +632,9 @@ impl SessionActor {
                 .root_of(&ps::bash_work_id(task_id))
                 .or_else(|| registry.root_of(&ps::monitor_work_id(task_id)))
                 .flatten(),
-            PromptOrigin::SubagentCompleted { subagent_id } => registry
-                .root_of(&ps::subagent_work_id(subagent_id))
-                .flatten(),
+            PromptOrigin::SubagentCompleted {
+                origin_prompt_id, ..
+            } => origin_prompt_id.clone(),
             _ => recorded.flatten(),
         };
         PromptScope::internal(prompt_id, origin)

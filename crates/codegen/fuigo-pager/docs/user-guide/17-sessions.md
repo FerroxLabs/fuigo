@@ -137,7 +137,7 @@ Alias: `/title`. `/rename --auto` clears a manual title and re-enables auto-titl
 
 ## The /rewind Command
 
-`/rewind` (alias `/undo`) rewinds to an earlier turn, dropping later turns. The confirm step offers conversation and files (the default), conversation only, or files only. Files are restored from Fuigo's checkpoints, which cover edits made by its file tools; changes made by shell commands, or by you outside Fuigo, are not tracked. If you changed a file since Fuigo's edit, the file is listed and left alone unless you choose to overwrite it. The result lists the files that were restored.
+`/rewind` (alias `/undo`) rewinds to an earlier turn, dropping later turns. The confirm step offers conversation and files (the default), conversation only, or files only. Files are restored from Fuigo's checkpoints, which cover edits made by its file tools and, in a git folder, changes made by shell commands, MCP tools and subagents (see below). Changes you made outside Fuigo are not tracked. If you changed a file since Fuigo's last change to it, the file is listed and left alone unless you choose to overwrite it. The result lists the files that were restored.
 
 ```
 /rewind
@@ -150,9 +150,28 @@ When you run `/rewind` or `/undo` (or press **Esc Esc** within 800ms while idle 
 2. Lets you select which point to rewind to
 3. Truncates the conversation history to that point
 
-When **Confirm before rewind** is on (default in `/settings`), every pick asks for confirmation (Yes / Yes, and don't ask again / No). **Yes, and don't ask again** turns that setting off. With the setting off, picks run immediately.
+When **Confirm before rewind** is on (default in `/settings`), every pick asks for confirmation (Yes, conversation and files / conversation only / files only / Yes, and don't ask again / No). **Yes, and don't ask again** turns that setting off. With the setting off, picks run immediately. **Conversation only** truncates the history and leaves every file as it is.
 
-**Important:** `/rewind` does not restore files on disk. Only conversation history is truncated.
+### Shell changes
+
+In a trusted git folder, Fuigo takes a snapshot of the files in the current folder at the start of each turn, and another at its end when a command ran. `/rewind` with files puts back what commands changed, byte for byte (line endings, binary files, the executable bit and symbolic links included). Snapshots are kept inside the session folder; Fuigo never writes your `.git` folder, index, HEAD or refs.
+
+- The picker shows `+N shell changes` on a turn whose commands changed files, and **Shell changes unknown** on a turn that ran a command Fuigo could not snapshot.
+- When a turn you undo has unknown changes, the confirm step says so and why: those files stay as they are.
+- A file whose earlier state Fuigo could not read (for example one below a folder that is now a symbolic link, or inside a nested repository) is listed as a conflict before you confirm and is never deleted or overwritten. `/rewind` never deletes a file that already existed when the turn started.
+- `/rewind` never writes through a symbolic link a command made: a file a command replaced with a link (or that sits below one) stays as it is and is listed under **Not restored**. So does a file a command turned into a folder that holds files.
+- A command that rewrites a file in place after a file tool edited it (the same file, for example `echo text > file`) does not stop the restore: in a turn Fuigo has no snapshot of, `/rewind` writes the file tool's earlier content back over the command's change, as before. A command that replaces the file with a new one (for example `sed -i`) in such a turn leaves it under **Not restored**, unless the new file holds exactly what the file tool wrote (for example after `git stash && git stash pop`). In a turn Fuigo has a snapshot of, a file a command replaced (for example `git checkout` or `sed -i`), with other bytes or the same ones, is restored, unless it is now a symbolic link or below one, or the snapshot could not read it at the start or end of that turn (then it is left and listed under **Not restored**).
+- On Windows, and when your editor writes the files for Fuigo (an ACP client with file access), Fuigo cannot tell whether a file is still the one its tool left there: `/rewind` restores file-tool edits as earlier versions did, without that check, and lists them under **Identity not checked**. Edits recorded by an earlier version are listed there too, and so is a file whose disk now reports another device number (after a remount or a reboot) but is otherwise the same file.
+- When a file a file tool edited or deleted is missing at rewind time, `/rewind` creates it again with its earlier content, unless the file or a folder on its path inside the current folder is now a symbolic link; then it is listed under **Not restored**.
+- When a command renames a file, `/rewind` puts the old name back and leaves the file under its new name, listed under **Not restored**, because that file existed before the turn. (On Linux with musl, and on Android, Fuigo cannot read a file's creation time, so the copy under the new name is removed instead; its content is back under the old name.)
+- When a turn ends while a background task is still running, its changes are unknown. When a turn's snapshot cannot be read, the rewind does not start and nothing changes.
+- The result adds a **Not restored** list (with the reason for each file) and says when a command moved HEAD. Fuigo restores files only; it never moves HEAD or changes the index.
+
+Shell snapshots never cover: ignored files (for example `node_modules/`, build output, `.env*`), secret-looking files (`*.pem`, `*.key`, `id_rsa*`, `.netrc`, `credentials.json` and similar), files over 16 MiB, Git LFS or encrypted (`filter`) files, submodules and nested repositories, files outside the current folder, and side effects outside the files (network calls, databases, pushes). Edits made by Fuigo's file tools are restored as before, in ignored and secret-looking files too, while the file is still the one the tool left there. A folder that is not a git repository, a folder you have not trusted, and a session whose files are on another machine take no snapshots.
+
+Changes another program made in the same folder during the turn (an editor, another session) are undone with the turn. When a command moves a file Fuigo did not save (for example an ignored one) onto a name it did save, `/rewind` puts back the saved name's earlier content, but the moved file does not come back under its old name. When, in one turn, a command creates a file, a file tool edits it and a command deletes it, `/rewind` writes back the file as the command first wrote it; the confirm step lists it as deleted externally. If a snapshot takes longer than 3 seconds twice, snapshots turn off for the session.
+
+Shell snapshots are on in the TUI and for ACP clients, and off in headless `-p` mode unless you set them. To turn them off, set `features.rewind_shell_snapshots = false` in your config, or `FUIGO_REWIND_SHELL_SNAPSHOTS=0`.
 
 ---
 
@@ -366,7 +385,7 @@ The smaller state files -- `summary.json`, `plan.json`, and `signals.json` -- ar
 - `current_model_id` -- the model in use
 - `parent_session_id` -- the source session for a fork or restore
 - `agent_name` -- the agent definition active when the session was last saved
-- `last_turn_summary` -- an ultra-short summary of the most recent turn
+- `last_turn_summary` -- an ultra-short summary of the most recent turn. The summary and the early title refresh are made only for a client that displays them (the TUI does; see `fuigo/postTurnDisplay` in [Agent mode](15-agent-mode.md)), unless `turn_summary` or `title_refresh` is set explicitly
 - `last_recap` -- a bounded preview of the latest session recap
 
 ### Disk Usage
@@ -382,3 +401,12 @@ Session history (`updates.jsonl`, `chat_history.jsonl`) dominates disk usage in 
 - Use `/rewind` to undo mistakes; it rewinds to an earlier turn and, by default, restores the files Fuigo edited after it (you are asked first about files you changed yourself).
 - In headless mode, capture the `sessionId` from JSON output and pass it to `-r` to build multi-step automations that maintain context.
 - Check `/session-info` to see how much of your context window has been used.
+- `fuigo doctor --report --zip` saves the report and a redacted trace of one session: the most recently updated session in the current folder. To bundle a different session, run it from that session's folder. The ZIP goes under `~/.fuigo/diagnostics/`, is readable only by you, and nothing is uploaded.
+
+## Choosing a recent session or starting a fork
+
+Use `fuigo --resume=-1` to select the same local session as `fuigo --continue`. Use `fuigo -r -2` for the second most recent session in this folder, and so on. The count starts at 1 and skips hidden sessions and unused, untitled sessions. Interactive runs skip headless sessions. With `-p`, both kinds count. If the number is out of range, Fuigo reports how many sessions are available.
+
+If `--continue` skips unreadable session summaries, Fuigo warns once and opens the most recent usable session. If none is usable, the error tells you that some summaries were unreadable.
+
+Run `fuigo --resume=-2 --fork-session` to work on a copy of the second most recent session. On its own, `fuigo --fork-session` starts a fresh session with no copied history. Add `--session-id <uuid>` to choose the new session’s ID.

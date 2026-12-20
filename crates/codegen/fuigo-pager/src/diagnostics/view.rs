@@ -551,6 +551,9 @@ pub(crate) const fn id_for(category: WarningCategory) -> Option<DiagnosticId> {
         WarningCategory::SandboxProfileConflict => {
             return Some(crate::diagnostics::SANDBOX_PROFILE_CONFLICT_ID);
         }
+        WarningCategory::SandboxConfig => {
+            return Some(crate::diagnostics::SANDBOX_CONFIG_ID);
+        }
     };
     Some(DiagnosticId::new("terminal", item))
 }

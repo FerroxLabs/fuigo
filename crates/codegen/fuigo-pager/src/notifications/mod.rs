@@ -4,6 +4,7 @@ pub mod hooks;
 pub mod progress;
 pub mod protocol;
 pub mod sleep;
+pub mod status;
 pub mod title;
 pub mod tmux;
 
@@ -37,9 +38,13 @@ pub struct NotificationService {
     progress_active: bool,
     /// Last time the progress bar escape was emitted (keep-alive clock).
     progress_last_sent: Option<Instant>,
+    /// The last OSC 7501 state reported; `None` until the first turn.
+    status_sent: Option<status::ProgramStatus>,
     /// Whether we have already fired an `ApprovalRequired` terminal notification for the current batch of queued permissions.
     /// Set to `true` after the first notification; cleared via [`clear_permission_notification`] when the queue drains to empty.
     permission_notified: bool,
+    /// The last key pressed in this terminal, in unix seconds: phone pushes wait while it is under 60 s old (REM/R5).
+    last_key_unix: u64,
     /// Out-of-band escape queue for notification/title/progress escapes;
     /// see [`EscapeWriter`](crate::render::draw::EscapeWriter).
     escape_writer: crate::render::draw::EscapeWriter,
@@ -67,7 +72,9 @@ impl NotificationService {
             terminal_ctx,
             progress_active: false,
             progress_last_sent: None,
+            status_sent: None,
             permission_notified: false,
+            last_key_unix: 0,
             escape_writer,
         }
     }
@@ -134,6 +141,7 @@ impl NotificationService {
         if !state.is_busy {
             self.clear_progress_into(&mut buf);
         }
+        self.report_status_into(state, &mut buf);
 
         self.escape_writer.emit(buf);
     }
@@ -153,6 +161,7 @@ impl NotificationService {
         if !state.is_busy {
             self.clear_progress_into(&mut buf);
         }
+        self.report_status_into(state, &mut buf);
 
         if buf.is_empty() { None } else { Some(buf) }
     }
@@ -193,6 +202,7 @@ impl NotificationService {
                 self.clear_progress_into(&mut buf);
             }
         }
+        self.report_status_into(state, &mut buf);
 
         if buf.is_empty() { None } else { Some(buf) }
     }
@@ -201,7 +211,35 @@ impl NotificationService {
         // Reset the tab title back to "fuigo" so it doesn't linger on the last activity label after exit
         let mut buf = self.title_manager.reset();
         self.clear_progress_into(&mut buf);
+        if self.status_sent.take().is_some()
+            && let Some(esc) =
+                status::build_status_escape(status::ProgramStatus::Clear, self.terminal_ctx)
+        {
+            buf.push_str(&esc);
+        }
         self.escape_writer.emit(buf);
+    }
+
+    /// Report the OSC 7501 state when it changed. Nothing is sent before the first turn.
+    fn report_status_into(&mut self, state: &title::TitleState<'_>, buf: &mut String) {
+        if !self.config.progress_bar {
+            return;
+        }
+        let status = if state.has_pending_permissions {
+            status::ProgramStatus::Blocked
+        } else if state.is_busy {
+            status::ProgramStatus::Working
+        } else if self.status_sent.is_some() {
+            status::ProgramStatus::Done
+        } else {
+            return;
+        };
+        if self.status_sent.replace(status) == Some(status) {
+            return;
+        }
+        if let Some(esc) = status::build_status_escape(status, self.terminal_ctx) {
+            buf.push_str(&esc);
+        }
     }
 
     /// Returns `true` if a terminal notification for `ApprovalRequired` has already been emitted and should not be repeated.
@@ -212,6 +250,17 @@ impl NotificationService {
     /// Record that an `ApprovalRequired` notification has been emitted.
     pub fn mark_permission_notified(&mut self) {
         self.permission_notified = true;
+    }
+
+    /// A key was pressed in this terminal.
+    pub fn note_key(&mut self) {
+        self.last_key_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+    }
+
+    pub fn last_key_unix(&self) -> u64 {
+        self.last_key_unix
     }
 
     /// Reset the permission notification flag.
@@ -260,7 +309,9 @@ impl NotificationService {
             terminal_ctx,
             progress_active: false,
             progress_last_sent: None,
+            status_sent: None,
             permission_notified: false,
+            last_key_unix: 0,
             escape_writer: crate::render::draw::EscapeWriter::disconnected(),
         }
     }
@@ -740,5 +791,76 @@ mod tests {
             body: "Done".into(),
             session_id: None,
         });
+    }
+
+    // --- Program status (OSC 7501) tests ---
+
+    /// The OSC 7501 reports in `escapes`, in order.
+    fn reports(escapes: Option<String>) -> Vec<String> {
+        escapes
+            .unwrap_or_default()
+            .split("\x1b]7501;")
+            .skip(1)
+            .map(|rest| rest.split('\x07').next().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// W-TUI-107: a turn start, a card and a turn end each report once, and quitting clears the record.
+    #[test]
+    fn status_reports_each_state_change_once() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut svc = NotificationService::new_for_test(NotificationConfig {
+            progress_bar: true,
+            ..Default::default()
+        });
+        svc.escape_writer =
+            crate::render::draw::EscapeWriter::new(tx, crate::render::draw::WriterSync::new());
+        svc.terminal_ctx = Box::leak(Box::new(TerminalContext {
+            brand: TerminalName::Ghostty,
+            ..Default::default()
+        }));
+        let card = title::TitleState {
+            has_pending_permissions: true,
+            ..make_title_state(true)
+        };
+        assert!(reports(svc.on_tick(&make_title_state(false))).is_empty());
+        for (state, want) in [
+            (make_title_state(true), "state=working:app=fuigo"),
+            (card, "state=blocked:kind=permission:app=fuigo"),
+            (make_title_state(true), "state=working:app=fuigo"),
+        ] {
+            assert_eq!(reports(svc.on_tick(&state)), [want]);
+            assert!(reports(svc.on_tick(&state)).is_empty(), "only on change");
+        }
+        // The turn-end path builds its escapes before the next tick; the tick must not repeat them
+        let end = make_title_state(false);
+        assert_eq!(
+            reports(svc.build_idle_escapes(&end)),
+            ["state=done:app=fuigo"]
+        );
+        assert!(reports(svc.on_tick(&end)).is_empty());
+        svc.shutdown();
+        let payload = rx.try_recv().expect("shutdown escapes queued");
+        let text = String::from_utf8_lossy(payload.data()).into_owned();
+        assert_eq!(reports(Some(text)), ["state=clear"]);
+    }
+
+    /// W-TUI-107: the OSC 9;4 gate applies, and tmux gets the passthrough envelope.
+    #[test]
+    fn status_is_gated_and_wrapped_like_progress() {
+        use crate::terminal::MultiplexerKind;
+        let mut ctx = TerminalContext {
+            brand: TerminalName::AppleTerminal,
+            ..Default::default()
+        };
+        let build = |ctx: &_| status::build_status_escape(status::ProgramStatus::Working, ctx);
+        assert_eq!(build(&ctx), None);
+        ctx.brand = TerminalName::Ghostty;
+        ctx.multiplexer = MultiplexerKind::Tmux;
+        ctx.tmux_version = Some("tmux 3.4".into());
+        assert_eq!(
+            build(&ctx).as_deref(),
+            Some("\x1bPtmux;\x1b\x1b]7501;state=working:app=fuigo\x07\x1b\\")
+        );
     }
 }

@@ -44,3 +44,31 @@ fn prefire_lead_percent_defaults_to_10() {
     unsafe { std::env::remove_var("FUIGO_PREFIRE_LEAD_PERCENT") };
     assert_eq!(prefire_lead_percent(), 10);
 }
+
+#[tokio::test]
+async fn prefire_start_is_never_below_three_quarters_of_threshold() {
+    use crate::session::acp_session::support::create_test_actor;
+    use tokio::sync::mpsc;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for (threshold, start) in [(85, 75_000), (20, 15_000)] {
+                for used in [start - 1, start] {
+                    let actor = create_test_actor(
+                        used,
+                        100_000,
+                        threshold,
+                        mpsc::unbounded_channel().0,
+                        mpsc::unbounded_channel().0,
+                    )
+                    .await;
+                    assert_eq!(
+                        actor.should_prefire_two_pass().await,
+                        used == start,
+                        "{threshold}% at {used}"
+                    );
+                }
+            }
+        })
+        .await;
+}

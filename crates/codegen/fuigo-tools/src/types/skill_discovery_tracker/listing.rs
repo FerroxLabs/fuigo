@@ -56,12 +56,23 @@ fn is_listable(s: &SkillInfo) -> bool {
 /// A single skill entry to be rendered in a listing announcement.
 struct SkillEntry<'a> {
     name: &'a str,
+    plugin: Option<&'a str>,
     description: &'a str,
     when_to_use: Option<&'a str>,
     display_path: String,
 }
 
 impl<'a> SkillEntry<'a> {
+    fn record(&self, costs: &mut Option<&mut Vec<(String, u64)>>, row: &str) {
+        if let Some(costs) = costs {
+            let name = match self.plugin {
+                Some(plugin) => format!("{plugin}:{}", self.name),
+                None => self.name.to_owned(),
+            };
+            costs.push((name, fuigo_token_estimation::estimate_tokens(row)));
+        }
+    }
+
     /// Return the functional description (trigger suffix stripped when `when_to_use` is set).
     ///
     /// When `when_to_use` is present and the description contains a recognized trigger
@@ -212,61 +223,75 @@ impl<'a> SkillEntry<'a> {
 }
 
 /// A budget-aware collection of skill entries ready to render into a listing.
-struct SkillListing<'a>(Vec<SkillEntry<'a>>);
+pub(super) struct SkillListing<'a>(Vec<SkillEntry<'a>>);
 
 impl<'a> SkillListing<'a> {
+    pub(super) fn new(
+        skills: &'a [SkillInfo],
+        announced: &mut HashSet<String>,
+        real_prefix: Option<&str>,
+        display_prefix: Option<&str>,
+        verbatim: bool,
+    ) -> Self {
+        Self(
+            skills
+                .iter()
+                .filter(|s| {
+                    s.enabled
+                    && !s.disable_model_invocation
+                    // Compat mode renders all skills verbatim; only the fuigo
+                    // build path drops description-less plugin skills.
+                    && (verbatim || is_listable(s))
+                    && announced.insert(s.dedup_key())
+                })
+                .map(|s| build_skill_entry(s, real_prefix, display_prefix, !verbatim))
+                .collect(),
+        )
+    }
+
     /// Render the listing within `budget` bytes, returning `None` if empty.
     ///
     /// Three tiers:
     /// 1. Full descriptions (each capped at `MAX_LISTING_COMBINED_BYTES`) -- if within budget.
     /// 2. Proportionally shortened descriptions -- if descriptions are the bottleneck.
     /// 3. Names-only with overflow indicator -- when even short descriptions don't fit.
-    fn render(self, budget: usize, skill_tool_name: &str) -> Option<String> {
+    pub(super) fn render(
+        self,
+        budget: usize,
+        skill_tool_name: &str,
+        mut costs: Option<&mut Vec<(String, u64)>>,
+    ) -> Option<String> {
         if self.0.is_empty() {
             return None;
         }
         let header = listing_header(skill_tool_name);
-        let header_len = header.len();
-
-        // Tier 1: full descriptions.
-        let full_listing = self
-            .0
-            .iter()
-            .map(|e| {
-                let fd = e.func_desc();
-                let (db, wb) = e.proportional_budgets(fd.len().max(1), MAX_LISTING_COMBINED_BYTES);
-                e.format(fd, db, wb)
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if header_len + full_listing.len() <= budget {
-            return Some(format!("{header}{full_listing}"));
-        }
-
-        // Tier 2: shortened descriptions with proportional allocation.
-        let total_overhead: usize = self.0.iter().map(|e| e.overhead()).sum();
-        let available = budget.saturating_sub(header_len + total_overhead);
-        let budget_per_entry = available / self.0.len().max(1);
-
-        if budget_per_entry >= MIN_DESC_LENGTH {
-            let listing = self
-                .0
+        let available = budget.saturating_sub(header.len());
+        let render_rows = |limit| {
+            self.0
                 .iter()
                 .map(|e| {
                     let fd = e.func_desc();
-                    let (db, wb) = e.proportional_budgets(fd.len().max(1), budget_per_entry);
+                    let (db, wb) = e.proportional_budgets(fd.len().max(1), limit);
                     e.format(fd, db, wb)
                 })
                 .collect::<Vec<_>>()
-                .join("\n");
-            return Some(format!("{header}{listing}"));
-        }
+        };
 
-        // Tier 3: names-only, drop entries that exceed remaining budget.
-        Some(format!(
-            "{header}{}",
-            self.names_only(budget.saturating_sub(header_len))
-        ))
+        let mut rows = render_rows(MAX_LISTING_COMBINED_BYTES);
+        if rows.iter().map(String::len).sum::<usize>() + rows.len() - 1 > available {
+            let overhead: usize = self.0.iter().map(SkillEntry::overhead).sum();
+            let per_entry = available.saturating_sub(overhead) / self.0.len();
+            if per_entry < MIN_DESC_LENGTH {
+                return Some(format!("{header}{}", self.names_only(available, costs)));
+            }
+            rows = render_rows(per_entry);
+        }
+        if costs.is_some() {
+            for (entry, row) in self.0.iter().zip(&rows) {
+                entry.record(&mut costs, row);
+            }
+        }
+        Some(format!("{header}{}", rows.join("\n")))
     }
 
     // ── Budgeted XML rendering (fuigo build harness) ─────────────
@@ -356,7 +381,10 @@ impl<'a> SkillListing<'a> {
     ///
     /// All skills are rendered with full descriptions, no budget-based
     /// truncation, no XML entity escaping of body content.
-    fn render_xml_verbatim(self) -> Option<String> {
+    pub(super) fn render_xml_verbatim(
+        self,
+        mut costs: Option<&mut Vec<(String, u64)>>,
+    ) -> Option<String> {
         if self.0.is_empty() {
             return None;
         }
@@ -367,13 +395,15 @@ impl<'a> SkillListing<'a> {
             .enumerate()
             .map(|(i, e)| {
                 let sep = if i > 0 { "\n" } else { "" };
-                format!("{sep}{}", e.format_xml_verbatim())
+                let row = e.format_xml_verbatim();
+                e.record(&mut costs, &row);
+                format!("{sep}{row}")
             })
             .collect();
         Some(listing)
     }
 
-    fn names_only(&self, budget: usize) -> String {
+    fn names_only(&self, budget: usize, mut costs: Option<&mut Vec<(String, u64)>>) -> String {
         let mut listing = String::new();
         let mut included = 0usize;
         for e in &self.0 {
@@ -385,6 +415,7 @@ impl<'a> SkillListing<'a> {
             if !listing.is_empty() {
                 listing.push('\n');
             }
+            e.record(&mut costs, &line);
             listing.push_str(&line);
             included += 1;
         }
@@ -537,6 +568,7 @@ fn build_skill_entry<'a>(
     };
     SkillEntry {
         name: &s.name,
+        plugin: s.plugin_name.as_deref(),
         description: &s.description,
         when_to_use: wtu,
         display_path: match (real_prefix, display_prefix) {
@@ -580,22 +612,9 @@ pub fn format_announcement_xml(
     mode: XmlRenderMode,
 ) -> Option<String> {
     let verbatim = mode == XmlRenderMode::Verbatim;
-    let listing = SkillListing(
-        skills
-            .iter()
-            .filter(|s| {
-                s.enabled
-                    && !s.disable_model_invocation
-                    // Compat mode renders all skills verbatim; only the fuigo
-                    // build path drops description-less plugin skills.
-                    && (verbatim || is_listable(s))
-                    && announced.insert(s.dedup_key())
-            })
-            .map(|s| build_skill_entry(s, real_prefix, display_prefix, !verbatim))
-            .collect(),
-    );
+    let listing = SkillListing::new(skills, announced, real_prefix, display_prefix, verbatim);
     match mode {
-        XmlRenderMode::Verbatim => listing.render_xml_verbatim(),
+        XmlRenderMode::Verbatim => listing.render_xml_verbatim(None),
         XmlRenderMode::Budgeted {
             budget_chars,
             overflow_indicator,
@@ -619,19 +638,11 @@ pub(super) fn format_announcement(
     skill_tool_name: &str,
 ) -> Option<String> {
     let budget = listing_budget_chars.unwrap_or(DEFAULT_CHAR_BUDGET);
-    let listing = SkillListing(
-        skills
-            .iter()
-            .filter(|s| {
-                s.enabled
-                    && !s.disable_model_invocation
-                    && is_listable(s)
-                    && announced.insert(s.dedup_key())
-            })
-            .map(|s| build_skill_entry(s, real_prefix, display_prefix, true))
-            .collect(),
-    );
-    listing.render(budget, skill_tool_name)
+    SkillListing::new(skills, announced, real_prefix, display_prefix, false).render(
+        budget,
+        skill_tool_name,
+        None,
+    )
 }
 
 /// Render the standard skill listing for the post-compaction system-reminder.
@@ -794,6 +805,7 @@ mod tests {
         fn entry<'a>(desc: &'a str, wtu: Option<&'a str>) -> SkillEntry<'a> {
             SkillEntry {
                 name: "s",
+                plugin: None,
                 description: desc,
                 when_to_use: wtu,
                 display_path: "/p/SKILL.md".to_owned(),
@@ -1656,12 +1668,14 @@ mod tests {
     fn overhead_larger_with_when_to_use() {
         let without = SkillEntry {
             name: "s",
+            plugin: None,
             description: "desc",
             when_to_use: None,
             display_path: "/p/SKILL.md".to_owned(),
         };
         let with = SkillEntry {
             name: "s",
+            plugin: None,
             description: "desc",
             when_to_use: Some("trigger"),
             display_path: "/p/SKILL.md".to_owned(),
@@ -1821,12 +1835,14 @@ mod tests {
     fn xml_overhead_includes_em_dash_separator() {
         let without = SkillEntry {
             name: "s",
+            plugin: None,
             description: "desc",
             when_to_use: None,
             display_path: "/p/SKILL.md".to_owned(),
         };
         let with_wtu = SkillEntry {
             name: "s",
+            plugin: None,
             description: "desc",
             when_to_use: Some("trigger"),
             display_path: "/p/SKILL.md".to_owned(),

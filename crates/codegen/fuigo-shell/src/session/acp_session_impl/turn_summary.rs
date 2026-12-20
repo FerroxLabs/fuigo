@@ -15,7 +15,10 @@ impl SessionActor {
     pub(crate) fn restart_turn_summary(self: &Arc<Self>, prompt_id: String) {
         // Dashboard-only: a non-interactive attachment (`fuigo -p`, SDK) shows no dashboard and exits on the prompt response,
         // so a summary started here is paid for and then aborted at shutdown
-        if !self.turn_summary_enabled
+        // R-158: by default it also needs an attached client that declared it displays the result
+        if !self
+            .turn_summary_enabled
+            .open(self.session_info.id.0.as_ref())
             || self.startup_hints.is_subagent
             || self.attach_non_interactive.get()
         {
@@ -99,7 +102,8 @@ impl SessionActor {
                 format!("turn-summary-{}", uuid::Uuid::new_v4()),
                 format!("fuigo-turn-summary-{}", uuid::Uuid::new_v4()),
             )
-            .await;
+            .await
+            .with_purpose(fuigo_sampling_types::RequestPurpose::TurnSummary);
 
         let response = match setup.client.conversation_collect(request).await {
             Ok(r) => r,

@@ -72,24 +72,26 @@ struct CopiedUpdates {
 
 /// Anything past this cap is corruption (e.g. a tail that lost its newlines) and is discarded without being buffered.
 /// Discarded lines consume no index in either pass, unlike torn lines, which classify as [`RewindStep::Other`] and end a user run.
-const MAX_UPDATE_LINE_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_JSONL_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 /// [`for_each_jsonl_line_capped`] with the production cap.
 fn for_each_jsonl_line<R: BufRead>(
     reader: R,
     f: impl FnMut(usize, &[u8]) -> io::Result<ControlFlow<()>>,
 ) -> io::Result<()> {
-    for_each_jsonl_line_capped(reader, MAX_UPDATE_LINE_BYTES, f)
+    for_each_jsonl_line_capped(reader, MAX_JSONL_LINE_BYTES, false, f)
 }
 
 /// Invoke `f` with the index and bytes of each non-empty line, reusing one capped line buffer.
 /// Lines over `cap` content bytes are discarded without being buffered whole and consume no index.
+/// With `require_newline`, an unterminated final record is also discarded.
 /// `f` returns `Break` to stop early.
 /// `f` gets raw bytes rather than the typed `UpdatesIterator`.
 /// Classification must tolerate non-UTF-8 lines, and both copy passes need identical line indexes.
-fn for_each_jsonl_line_capped<R: BufRead>(
+pub(super) fn for_each_jsonl_line_capped<R: BufRead>(
     mut reader: R,
     cap: usize,
+    require_newline: bool,
     mut f: impl FnMut(usize, &[u8]) -> io::Result<ControlFlow<()>>,
 ) -> io::Result<()> {
     let mut buf = Vec::new();
@@ -107,23 +109,14 @@ fn for_each_jsonl_line_capped<R: BufRead>(
         if buf.len() > cap && buf.last() != Some(&b'\n') {
             discarded += 1;
             if discarded == 1 {
-                tracing::warn!(
-                    max_bytes = cap,
-                    "discarding over-long updates.jsonl line during fork copy"
-                );
+                tracing::warn!(max_bytes = cap, "discarding over-long JSONL line");
             }
             // Drain the remainder of the line without retaining it.
-            loop {
-                buf.clear();
-                let n = reader
-                    .by_ref()
-                    .take(cap as u64)
-                    .read_until(b'\n', &mut buf)?;
-                if n == 0 || buf.last() == Some(&b'\n') {
-                    break;
-                }
-            }
+            reader.skip_until(b'\n')?;
             continue;
+        }
+        if require_newline && buf.last() != Some(&b'\n') {
+            break Ok(());
         }
         let line = buf.trim_ascii();
         if line.is_empty() {
@@ -138,7 +131,7 @@ fn for_each_jsonl_line_capped<R: BufRead>(
         tracing::warn!(
             discarded,
             max_bytes = cap,
-            "discarded over-long updates.jsonl lines during fork copy"
+            "discarded over-long JSONL lines"
         );
     }
     result
@@ -340,7 +333,13 @@ impl JsonlStorageAdapter {
                 self.session_dir(target_info).display()
             )));
         }
+        use crate::session::persistence::{Activation, check_activation};
         let source_summary = self.read_summary_sync(source_info)?;
+        let activation = match &options.workflow {
+            Some(bootstrap) if bootstrap.resume => Activation::Open(Some(&bootstrap.child)),
+            _ => Activation::Fork,
+        };
+        check_activation(source_summary.workflow_child.as_ref(), activation)?;
         let chat_format_version = source_summary.chat_format_version;
         let source_permission_policy = source_summary.permission_policy.clone();
 
@@ -1397,6 +1396,7 @@ fn fork_summary(
         crate::session::worktree::worktree_identity_for_cwd(&target_info.cwd);
     let mut summary = Summary {
         info: target_info.clone(),
+        workflow_child: options.workflow.as_ref().map(|w| w.child.clone()),
         cwd_generation: source.cwd_generation,
         previous_cwd: source.previous_cwd,
         pending_cwd_switch_reminder: None,
@@ -1439,12 +1439,22 @@ fn fork_summary(
         generated_title: source.generated_title,
         // A fork keeps the parent's title, so whether that title was set manually carries over too
         title_is_manual: source.title_is_manual,
+        // A fork keeps the side line as it kept the title: the first real title replaces it
+        side_title: source.side_title,
         // Re-derived from the target path, never inherited: the source's label describes the parent's worktree, not this one
         worktree_label: target_worktree_identity
             .as_ref()
             .map(|identity| identity.label.clone()),
         agent_name: source.agent_name,
+        session_tool_policy: if options.session_kind.as_deref() == Some("subagent_fork") {
+            crate::session::tool_policy::ToolPolicy::Pending
+        } else {
+            source.session_tool_policy
+        },
         sandbox_profile: source.sandbox_profile,
+        sandbox_profile_explicit: source.sandbox_profile_explicit,
+        // F3-SNAP-14 (R-87): a fork keeps the approval mode it was forked under
+        permission_mode: source.permission_mode,
         reasoning_effort: source.reasoning_effort,
         context_window: source.context_window,
         // Full forks keep the parent's last turn
@@ -1467,6 +1477,28 @@ fn fork_summary(
         },
         // 1.0.36 item a: a fork of a governed session stays governed by the same launch policy.
         permission_policy: source.permission_policy,
+        // R-92(A), R-103(1): a fork records its source's cutoffs; a source written before the fields gives its
+        // `created_at`, what its own backfill would record. Only a fork that copied a new worktree judges that tree
+        // from the copy time, recorded with the tree's root (R-103(3)).
+        rules_cutoff: source.rules_cutoff.or(Some(source.created_at)),
+        project_rules_cutoff: options
+            .project_rules_cutoff
+            .or(source.project_rules_cutoff)
+            .or(Some(source.created_at)),
+        project_rules_root: match options.project_rules_cutoff {
+            Some(_) => Some(
+                fuigo_agent::prompt::agents_md::project_root(std::path::Path::new(
+                    &target_info.cwd,
+                ))
+                .to_string_lossy()
+                .into_owned(),
+            ),
+            None => source.project_rules_root,
+        },
+        // R-104 (6): a copy that keeps the parent's model keeps the user's pin on it.
+        model_pinned: source.model_pinned && options.new_model_id.is_none(),
+        // R-132: a fork or worktree copy keeps the parent's cap while it keeps the parent's model.
+        auto_window: source.auto_window && options.new_model_id.is_none(),
     };
     if options.session_kind.is_none()
         && let Some(identity) = &target_worktree_identity

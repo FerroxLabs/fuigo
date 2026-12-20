@@ -6,7 +6,7 @@ Hooks let you run a script or send an HTTP request at key moments in a Fuigo ses
 
 ## What Are Hooks?
 
-A hook is a shell command or HTTP endpoint that Fuigo calls when a specific lifecycle event occurs. Hooks can:
+A hook runs a command, sends an HTTP request, calls an MCP tool, or asks a model or read-only agent to evaluate an event. Hooks can:
 
 - **Block actions**: A `PreToolUse` hook can deny a dangerous command before it runs.
 - **Keep the agent working**: A `Stop` hook can block the agent from finishing its turn until a condition holds (e.g. the test suite passes) and feed the reason back to the model.
@@ -90,7 +90,7 @@ Because hooks are unified under folder-trust, a `--trust` / `/hooks-trust` grant
 
 ## Hook Events
 
-Events fire at three cadences: once per session (`SessionStart`, `SessionEnd`), once per turn (`UserPromptSubmit`, `Stop`, `StopFailure`), and on every tool call inside the turn (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`).
+Use `/hooks` to check which handlers loaded, their source files and timeouts, and any warnings about imported events or fields. Empty hook files are ignored.
 
 | Event | When it fires | Blocking? |
 |-------|---------------|-----------|
@@ -109,9 +109,37 @@ Events fire at three cadences: once per session (`SessionStart`, `SessionEnd`), 
 | `SubagentStop` | A subagent's turn ends (fires once, in the subagent, with stop decision control). | Yes: can block the stop |
 | `PreCompact` | Conversation compaction is about to run. | Yes: can block the compaction or add instructions for the summary |
 | `PostCompact` | Conversation compaction completes. | No |
+| `PostToolBatch` | A batch of tool calls finishes. | Can end the turn before the next model call |
+| `CwdChanged` | The main conversation’s shell changes directory. | No |
+| `FileChanged` | A watched path changes. The matcher tests the file name. | No |
+| `PreModelSwitch` | A model switch is requested. | Can deny or ask for confirmation. A timeout blocks the switch. |
+| `PostModelSwitch` | The model changes. | No |
+| `WorktreeCreate` | Fuigo needs a fresh worktree. | Supplies the directory or fails creation |
+| `WorktreeRemove` | You ask Fuigo to remove a hook-created worktree. | The hook handles removal |
 | `SessionEnd` | The session ends. Carries `subagentType` for a child session, so a host can tell a child's teardown from its own. | No |
 
-`SubagentEnd` is accepted as an alias for `SubagentStop`. `PreToolUse` can block a tool call, `PermissionRequest` can answer a permission prompt (see [PermissionRequest Decision Control](#permissionrequest-decision-control)), `UserPromptSubmit` can block a prompt or add context for the model (see below), `PreCompact` can block a compaction or steer its summary (see [PreCompact Decision Control](#precompact-decision-control)), and `Stop`/`SubagentStop` can block the agent from stopping (see [Stop Decision Control](#stop-decision-control)). `PostToolUse` runs too late to block anything, but its stdout is read: it can feed the model feedback and replace the tool output the model sees (see [PostToolUse Output](#posttooluse-output)). Every other event is passive.
+`SubagentEnd` is accepted as an alias for `SubagentStop`. `PreToolUse` can block a tool call, `PermissionRequest` can answer a permission prompt (see [PermissionRequest Decision Control](#permissionrequest-decision-control)), `UserPromptSubmit` can block a prompt or add context for the model (see below), `PreCompact` can block a compaction or steer its summary (see [PreCompact Decision Control](#precompact-decision-control)), and `Stop`/`SubagentStop` can block the agent from stopping (see [Stop Decision Control](#stop-decision-control)). `PostToolUse` runs too late to block anything, but its stdout is read: it can feed the model feedback and replace the tool output the model sees (see [PostToolUse Output](#posttooluse-output)).
+
+`Interrupt` is an alias for `StopCancelled`. Its `cancelled_by` field identifies the user, runtime, or an unknown source. Fuigo accepts `PreSkillShellCommand` for compatibility and warns that it never fires. Skill commands run through the regular tool hooks.
+
+### Worktree creation and removal
+
+Use `WorktreeCreate` to provide your own checkout for a new worktree, a worktree fork or resume, or an isolated subagent. For example, put this in a trusted project’s `.fuigo/hooks/worktree.json` and supply the two scripts.
+
+```json
+{
+  "hooks": {
+    "WorktreeCreate": [{"hooks": [{"type": "command", "command": "bin/create-checkout"}]}],
+    "WorktreeRemove": [{"hooks": [{"type": "command", "command": "bin/remove-checkout"}]}]
+  }
+}
+```
+
+The first enabled creator receives the worktree label in `name`. Its last nonempty line of standard output must name an existing directory. Relative paths start at the hook’s working directory. A command may return a sibling checkout. Absolute paths from commands cannot contain `.` or `..` segments. HTTP and MCP handlers return `{"hookSpecificOutput":{"worktreePath":"copies/demo"}}` and must stay inside the repository, including through symlinks.
+
+Choose a directory that neither equals nor contains the source workspace. Avoid Fuigo’s managed worktree directories and any overlap with a registered worktree or Grove destination. A failed hook or invalid path stops creation. An isolated child never falls back to the shared workspace after a hook failure.
+
+Fuigo keeps these folders after a failed fork, cancellation or subagent completion. Automatic cleanup skips them. An explicit removal sends the verified path in `worktreePath` to the source workspace’s `WorktreeRemove` hooks. Check that your script owns the directory before deleting it. A dry run skips the hooks. Even with `--force`, Fuigo leaves the directory alone if no removal hook is available. You can remove it yourself. If a folder is missing, recreate it with the hook before resuming. Both events default to a 600-second timeout.
 
 ### SessionStart Context
 
@@ -140,7 +168,7 @@ A `PermissionRequest` hook runs only when Fuigo is about to show you a permissio
 - `"behavior": "deny"` refuses the call without a prompt; `message` tells the model why. The turn goes on.
 - No `decision` (empty output, plain text, any other JSON) shows the normal prompt.
 
-With several hooks, the first `deny` wins; otherwise any `allow` grants, and the last `updatedInput` wins. Exit code 2 is not a decision on this event. Every failure (a timeout, a crash, a non-zero exit, an unknown `behavior`, an `updatedInput` that is not an object) shows the normal prompt and never allows; `failClosed` has no effect here. A hook allow is not a remembered grant: nothing is saved, and the next matching call asks again (the hook runs again). An ask required by a launch permission policy is still put to you even when a hook allows it. Upstream's `updatedPermissions` (which writes permission rules) and `interrupt` are not supported and are ignored. The default timeout is 5 seconds.
+With several hooks, the first `deny` wins; otherwise any `allow` grants, and the last `updatedInput` wins. Exit code 2 is not a decision on this event. Every failure (a timeout, a crash, a non-zero exit, an unknown `behavior`, an `updatedInput` that is not an object) shows the normal prompt by default. With `"onFailure": "block"`, a failure denies the request. A hook allow is not a remembered grant: nothing is saved, and the next matching call asks again (the hook runs again). An ask required by a launch permission policy is still put to you even when a hook allows it. Upstream's `updatedPermissions` (which writes permission rules) and `interrupt` are not supported and are ignored. The default timeout is 5 seconds.
 
 ### PreCompact Decision Control
 
@@ -148,7 +176,7 @@ A `PreCompact` hook runs before every compaction, manual (`/compact`) or automat
 
 - Exit code 2, or stdout `{"decision": "block", "reason": "..."}` on exit 0, blocks the compaction. The reason (stderr for exit 2) is shown. A blocked `/compact` reports the block; a blocked automatic compaction is skipped and the conversation goes on, and it is tried again on the next turn. When compaction was the recovery from a context-limit error, the turn stops with an error instead, as upstream does.
 - Any other stdout on exit 0 (plain text, not JSON) is added to the instructions for the summary, after your `/compact` text, capped at 10,000 characters. Several hooks' instructions are joined in order.
-- Any other exit code, a timeout or a crash is a failure: it is recorded and the compaction runs as if the hook were not there. `failClosed` has no effect here. The default timeout is 5 seconds.
+- Any other exit code, a timeout or a crash is recorded as a failure. Compaction proceeds unless you set `"onFailure": "block"`. The default timeout is 5 seconds.
 
 ### Cursor Hook Compatibility
 
@@ -197,22 +225,22 @@ Each `.json` file can define hooks for multiple events:
 
 ### Key Fields
 
-- **Event name** (top-level key): any event listed in [Hook Events](#hook-events). Fuigo skips unrecognized event names so a shared Claude or Cursor settings file still loads.
+- **Event name** (top-level key): any event listed in [Hook Events](#hook-events). Fuigo warns about unsupported events and loads the rest of the file.
 - **matcher** (optional): A regular expression that selects which invocations trigger the hook. What it tests depends on the event: the tool name on tool events (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionDenied`, `PermissionRequest`), the notification type on `Notification`, the subagent type on `SubagentStart`/`SubagentStop` (e.g. `explore`), the start source on `SessionStart` (`startup`, `resume`, …), the end reason on `SessionEnd`, the compaction trigger on `PreCompact`/`PostCompact` (`manual` or `auto`), the error type on `StopFailure` (`rate_limit`, `authentication_failed`, `invalid_request`, `server_error`, `max_output_tokens`, or `unknown`), and the reason on `StopCancelled` (`user_interrupt`, `permission_rejected`, `permission_cancelled`, `max_turns`, `no_progress`, or `unknown`). A matcher on `Stop` or `UserPromptSubmit` is ignored with a warning (those events always fire). An empty or omitted matcher matches everything. A finish-thinking chime should set `matcher` to `idle_prompt` on `Notification` (any turn end, then sustained idle); `permission_prompt` fires only when a permission UI is actually waiting. The matcher tests the real tool name; MCP calls routed through the internal `use_tool` dispatcher appear as the qualified `server__tool` name (e.g. `linear__save_issue`), so match on that, not the dispatcher name.
-- **type**: `"command"` (run a script or shell one-liner), `"http"` (POST the event to a URL), or `"mcp_tool"` (call a tool on a configured MCP server, see [MCP Tool Hooks](#mcp-tool-hooks)).
+- **type**: `"command"` (run a script or shell one-liner), `"http"` (POST the event to a URL), `"mcp_tool"` (see [MCP Tool Hooks](#mcp-tool-hooks)), or [`"prompt"` or `"agent"`](#prompt-and-agent-hooks).
 - **command**: Path to executable (relative to the JSON file) or inline shell command.
-- **timeout**: Seconds before killing the hook (default: 5, or 600 for `Stop`/`SubagentStop`/`PostToolUse` gates). All hook failures (timeouts, crashes, malformed output, missing required env vars) are fail-open: the failure is recorded for the UI scrollback but the tool call is not blocked. Only an explicit `deny` decision returned by the hook blocks a tool call. To make a `PreToolUse` or `UserPromptSubmit` hook fail closed instead, see [`failClosed`](#fail-closed-hooks).
-- **failClosed**: Optional, `false` by default (see [Fail-closed hooks](#fail-closed-hooks)).
+- **timeout** sets a deadline in seconds. Command hooks default to 5 seconds for most events, 30 for prompt submission and model switches, and 600 for stop, post-tool, batch and worktree hooks.
+- **onFailure** accepts `"block"` or `"continue"`. The older `failClosed` and `fail_closed` booleans also work.
 
 ### Fail-closed hooks
 
-By default every hook failure is fail-open: the failure is recorded, and the tool call or prompt goes ahead. A `PreToolUse` or `UserPromptSubmit` hook can opt in to the opposite with `"failClosed": true`:
+Use `"onFailure": "block"` when an action must wait for a working check.
 
 ```json
-{ "type": "command", "command": "bin/policy-check.sh", "timeout": 10, "failClosed": true }
+{ "type": "command", "command": "bin/policy-check.sh", "timeout": 10, "onFailure": "block" }
 ```
 
-With `failClosed` set, a `PreToolUse` hook that fails denies the tool call, and a `UserPromptSubmit` hook that fails blocks the prompt. The denial message says that the hook failed and that `failClosed` is set, followed by the cause. A failure becomes a block, so it follows the same rule as any block: a `UserPromptSubmit` block is enforced only for a prompt you typed (subagent sessions and auto-wake turns are observe-only), while `PreToolUse` still gates every tool call there. A hook that runs cleanly decides as usual: its own `allow`, `ask` or `deny` is unchanged. `failClosed` has no effect on other events. Absent or `false` keeps the fail-open behavior above.
+A failed check then denies a tool call, permission request or model switch, blocks a typed prompt or compaction, or stops the turn after a tool batch. Failures otherwise allow the action to proceed by default. A model-switch timeout always blocks the switch and a failed worktree creator always fails creation. Stop, subagent stop and passive hooks ignore this setting.
 
 What `failClosed` covers is a hook that is loaded and fails when it runs:
 
@@ -256,8 +284,8 @@ When an event fires, Fuigo resolves it in four steps:
 
 1. **Select matching groups.** For that event, each matcher group whose `matcher` matches the event's field runs. The matcher tests the tool name on tool events, the notification type on `Notification`, and so on (see [Key Fields](#key-fields)). An empty or omitted matcher matches everything.
 2. **Run the handlers in order.** Handlers in the selected groups run in config order, each receiving the event as JSON on stdin, until one returns `deny` (which stops the chain). Handlers from different sources (global, project, plugin, config) are merged, and identical handlers are deduplicated. Every handler sees the model's original tool input; a `PreToolUse` `updatedInput` is applied only after all handlers finish, so one handler cannot see another's rewrite (the last rewrite wins).
-3. **Apply the decision.** For a `PreToolUse` gate, the first `deny` blocks the call and its reason is shown to the model, an `updatedInput` rewrites the tool input, and otherwise the call proceeds. For `Stop` and `SubagentStop`, a `block` keeps the agent working. For `PostToolUse` the tool has already run, so nothing is blocked and every hook runs: a `block` reason and any `additionalContext` are delivered to the model with the tool result, and an output replacement rewrites the model's copy of that result. Every other event is passive: its output is recorded but does not change control flow.
-4. **Fail open.** A handler that times out, crashes, or emits malformed output is recorded in the scrollback but never blocks the action. The one exception is a `PreToolUse` `updatedInput` that fails the tool's schema: the rewrite cannot run safely, so the call is blocked and reported as an invalid-input error. Otherwise only an explicit `deny` blocks a tool call, unless the failing hook sets [`failClosed`](#fail-closed-hooks).
+3. **Apply the decision.** For a `PreToolUse` gate, the first `deny` blocks the call and its reason is shown to the model, an `updatedInput` rewrites the tool input, and otherwise the call proceeds. For `Stop` and `SubagentStop`, a `block` keeps the agent working. For `PostToolUse` the tool has already run, so nothing is blocked and every hook runs: a `block` reason and any `additionalContext` are delivered to the model with the tool result, and an output replacement rewrites the model's copy of that result.
+4. **Handle failure.** Follow the event’s [failure policy](#fail-closed-hooks). An invalid tool input rewrite blocks the call because the tool cannot safely use it.
 
 ---
 
@@ -324,6 +352,8 @@ The event is sent as JSON on **stdin** (for example, a `PreToolUse` event; the p
 
 Every event carries the same common fields: `hookEventName`, `sessionId`, `cwd`, `workspaceRoot`, `timestamp`, `permissionMode` (`default`, `auto`, `plan`, or `bypassPermissions`), and `promptId` (the turn the event belongs to; absent for session-scoped events), plus event-specific fields like `toolName` above. The `hook_event_name` (snake_case key) carries Claude's PascalCase value; `hookEventName` (camelCase key) carries fuigo's snake_case value.
 
+Fuigo limits each tool input and output to 128 KB. It cuts the longest values first, adds `… [+N chars]` to each cut value and sets `toolInputTruncated` or `toolResultTruncated` to `true`. If an object or list has too many members to keep its structure, Fuigo sends just the beginning of its JSON as text. If a check must see everything, make the hook refuse such an event. A rewrite (`updatedInput`, `updatedToolOutput`) that repeats a cut value is not used, and an `mcp_tool` hook whose `input` names a cut value fails without calling the tool.
+
 ### Output (Blocking Hooks)
 
 For `PreToolUse` hooks, write JSON to **stdout**:
@@ -377,7 +407,7 @@ A `defer` neither blocks the call nor approves it: the call takes the normal per
 | `updatedMCPToolOutput` | MCP-only alias for `updatedToolOutput`. Ignored on a built-in tool. |
 
 - **Delivery.** The block reason and `additionalContext` arrive after the tool result, wrapped in your harness's reminder tag and naming the hook that wrote them, so the model can act in the same turn. Every hook's block reason and `additionalContext` are delivered in the order the hooks ran, so one hook's finding cannot drop another's. Only replacements are last-writer-wins: when two hooks return one, the last survives and the drop is named in the log.
-- **Building `updatedToolOutput`.** On a built-in tool it must carry fuigo's own output shape for the tool that ran, a tagged object such as `{"type": "Bash", …}`. Take the `toolResult` the event handed you, edit it, and send it back — that is exactly the shape it is validated against. A replacement that fails to parse or parses as another tool's output is ignored and the original stands, but the hook's run is recorded `Failed` with the reason, so an exit-0 hook that shows "failed" is reporting a dropped replacement, not that it never ran. A mistyped `decision` (only `"block"` is honored) is reported the same way. Check `toolResultTruncated` first: an oversized payload reaches the hook as a plain string and cannot be echoed back.
+- **Building `updatedToolOutput`.** On a built-in tool it must carry fuigo's own output shape for the tool that ran, a tagged object such as `{"type": "Bash", …}`. Take the `toolResult` the event handed you, edit it, and send it back — that is exactly the shape it is validated against. A replacement that fails to parse or parses as another tool's output is ignored and the original stands, but the hook's run is recorded `Failed` with the reason, so an exit-0 hook that shows "failed" is reporting a dropped replacement, not that it never ran. A mistyped `decision` (only `"block"` is honored) is reported the same way. Check `toolResultTruncated` first: in a payload over 128 KB the longest values are cut (see [Input](#input)), and a replacement that repeats a cut value is ignored.
 - **MCP tools.** There is no shape to enforce, so both `updatedToolOutput` and `updatedMCPToolOutput` pass through un-checked — a JSON string becomes the model-facing text verbatim, any other value is serialized — and the last hook to write wins across both keys.
 - **Caps.** The block reason and `additionalContext` are clipped at 10,000 characters, the ceiling `Stop` feedback and `PreToolUse` context share. A replacement gets 64 K characters. Caps are measured on the rendered model-facing text and applied once the replacement has rendered, so a long `updatedToolOutput` is clipped like a string, not dropped for its size. A structured replacement is dropped only when it does not match the tool's own output shape.
 - **Broken hook.** A non-zero exit — exit 2 included — keeps the block reason and drops everything else: `additionalContext` and the replacement are dropped and the drop is named in the log, the same rule `PreToolUse` applies to `updatedInput`. The block is the fail-safe direction.
@@ -626,7 +656,72 @@ An `mcp_tool` handler calls a tool on an MCP server the session already has conf
 - **input** (optional): the tool's arguments. String values may hold `${path}` references into the event JSON, a dot-separated path such as `${tool_input.file_path}` or `${hook_event_name}`; a string is inserted as is, any other value as its JSON text, and a path that is not there as an empty string. Without `input`, the tool receives the whole event JSON as its arguments.
 - **timeout**: as for a command hook, the event's default when absent.
 
-The tool's text content is read exactly as a command hook's stdout on exit 0, so it decides, adds context or does nothing by the same rules as a command hook for that event. A result flagged `isError`, a server that cannot be reached, or a timeout is a failure: it is recorded and fails open (a [`failClosed`](#fail-closed-hooks) `PreToolUse` or `UserPromptSubmit` hook blocks instead). Upstream's `onFailure` is not supported. The `SessionEnd` hooks of a session that has already closed have no MCP client, so an `mcp_tool` hook there fails open.
+The tool’s text content supplies the hook output. For `WorktreeCreate`, use the JSON response described under [Worktree creation and removal](#worktree-creation-and-removal). An error result, an unreachable server or a timeout follows the event’s [failure policy](#fail-closed-hooks).
+
+---
+
+## Prompt and Agent Hooks
+
+A `prompt` or `agent` hook asks a model to judge the event instead of running a program. You write the condition; the model answers whether it is met.
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      { "hooks": [{ "type": "prompt", "prompt": "The agent ran the tests after its last code change. $ARGUMENTS" }] }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "agent", "prompt": "The command touches only files this repository owns.", "timeout": 60 }]
+      }
+    ]
+  }
+}
+```
+
+- **prompt** makes one model call without tools. Default timeout: 30 seconds.
+- **agent** starts a small agent that can read, search and list files, then answers. It cannot write, run commands, use the web or MCP servers, and no hooks run inside it. It never asks you for permission: a read that one of your rules would ask about is refused, in always-approve mode too. Default timeout: 60 seconds, at most 50 model calls. If what it reads no longer fits its model, the hook fails.
+
+A model check can be wrong, and the text it judges (a command, a file, a web page) can talk it into the wrong answer. Use it as a second opinion next to your permission rules, not as a security boundary.
+
+| Field | Meaning |
+|-------|---------|
+| `prompt` (required) | The condition. `$ARGUMENTS` is replaced by the event JSON; without it, the JSON is added at the end. |
+| `model` | The model to use, by any name `/model` accepts. A name this session does not have makes the hook fail; another model is never used in its place. |
+| `continueOnBlock` | `prompt` only, `false` by default. See the table below. An `agent` hook always behaves as if it were `true`. |
+| `onFailure` | `"block"` makes a hook that fails (no answer in time, an unreadable answer, a model that is not available, an event over the 16 KB limit below) block the action, like [`failClosed`](#fail-closed-hooks). The default, `"continue"`, lets the action go ahead. |
+
+When the condition is **met**, nothing happens: the hook has no opinion, and your permission prompts still appear. When it is **not met**:
+
+| Event | By default | With `continueOnBlock` |
+|-------|------------|------------------------|
+| `PreToolUse` | The call is refused and the turn ends. | The call is refused and the model is told why. |
+| `PostToolUse` | The turn ends with a warning. | The model is told why and goes on. |
+| `PostToolUseFailure` | The reason is added to what the model sees. | Same |
+| `UserPromptSubmit` | A prompt you submitted is blocked. | Same |
+| `PostToolBatch` | The turn ends before the next model call. | Same |
+| `Stop`, `SubagentStop` | The agent keeps working up to 8 times a turn, unless the checking model says the condition is impossible. | Same |
+| `PermissionRequest` (`prompt` only), `PermissionDenied` | Nothing. | Same |
+
+Other events do not take these handlers; `/hooks` shows a warning for such a hook.
+
+**Which model.** Without a `model` field, both use `prompt_model` from your own `config.toml` (or your organization's managed or requirements file), and otherwise the model that writes session summaries, or your session's model if that one is not available. A project's `config.toml` cannot set it.
+
+```toml
+[hooks]
+prompt_model = "your-small-model"
+```
+
+**What it costs.** You pay for these calls like any other; they count in `/cost`. Nothing is called unless such a hook is configured.
+
+- A `prompt` hook makes one call each time it runs: up to 16 KB of event JSON in (about 4,000 tokens, plus your prompt). An answer takes about 100 tokens; a reasoning model adds its reasoning. Fuigo requests a limit of 4,096 output tokens per call for both handlers where the provider supports it. **ChatGPT subscription routes drop this limit.** A hook on those routes can use more tokens before its timeout expires.
+- On `PreToolUse` without a `matcher`, that is **one extra call for every tool call**: a turn with 30 tool calls makes 30 extra calls, and each tool waits for its answer. Tool calls inside subagents count too.
+- On `Stop` it is one call per turn, or up to 8 if the hook keeps the agent working.
+- An `agent` hook makes one to 50 calls each time it runs. Use a `matcher`, and keep it off events that fire often. It does not count toward the limit on concurrent subagents.
+- The same hook in a file and in a plugin runs once. Two copies with different timeouts are two hooks.
+
+**What is sent.** The event JSON, with its camelCase keys (the tool's input and output, or your prompt), goes to the hook's model, at most 16 KB of it. The same clipping rules apply as for [tool input](#input). The model is told when part of an event is missing. On a gate that honors `onFailure: "block"`, a cut event blocks the action before any model call. An `agent` hook also sends the files it reads. The credentials Fuigo itself uses are removed from the event JSON first. Other secrets are not recognized, so do not put a model from a provider you do not trust on events that carry them. As with every hook, a project's own prompt and agent hooks run only in a folder you trust.
 
 ---
 
@@ -710,7 +805,7 @@ CMD=$(echo "$INPUT" | jq -r '.toolInput.command // empty')
 
 # Block destructive patterns
 if echo "$CMD" | grep -qE '(rm -rf /|mkfs|dd if=|:(){ :|& };:)'; then
-  echo '{"decision": "deny", "reason": "Blocked potentially destructive command"}' 
+  echo '{"decision": "deny", "reason": "Blocked potentially destructive command"}'
   exit 2
 fi
 

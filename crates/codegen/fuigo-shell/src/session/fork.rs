@@ -34,6 +34,10 @@ pub struct ForkSessionRequest {
     /// The request's `_meta` (1.0.36 item a: the launch policy key and hash a governed source requires).
     #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<serde_json::Map<String, serde_json::Value>>,
+    /// R-92(A): the copy time of a worktree made for this fork (see [`CopySessionOptions::project_rules_cutoff`]). Never
+    /// read from the wire: only the in-process caller that made the tree sets it.
+    #[serde(skip)]
+    pub project_rules_cutoff: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -142,6 +146,13 @@ pub async fn fork_session(
         cwd: request.source_cwd.clone(),
     };
 
+    if crate::session::persistence::is_pinned_local_resume(request.meta.as_ref()) {
+        crate::session::persistence::check_pinned_local_resume(
+            &source_info.id.0,
+            &source_info.cwd,
+        )?;
+    }
+
     let new_session_id = request
         .new_session_id
         .clone()
@@ -161,6 +172,7 @@ pub async fn fork_session(
         target_prompt_index: request.target_prompt_index,
         session_kind: request.session_kind.clone(),
         source_workspace_dir: request.source_workspace_dir.clone(),
+        project_rules_cutoff: request.project_rules_cutoff,
         // Carry the parent's compaction segment archive into the fork so the child retains pre-compaction history
         // The live summary is already copied via chat_history.jsonl
         copy_compaction_segments: true,
@@ -250,7 +262,17 @@ async fn sync_forked_session_to_backend(
     auth_manager: std::sync::Arc<crate::auth::AuthManager>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let client = BackendClient::new().with_auth_manager(auth_manager);
+    use crate::session::storage::StorageAdapter;
+    let summary = JsonlStorageAdapter::with_root(fuigo_home())
+        .load_summary(&Info {
+            id: acp::SessionId::new(session_id.to_owned()),
+            cwd: cwd.to_owned(),
+        })
+        .await?;
     let metadata = ExportedMetadata {
+        agent_name: summary.agent_name,
+        workflow_child: summary.workflow_child,
+        session_tool_policy: summary.session_tool_policy,
         title: None, // The title is generated later when the session runs
         cwd: cwd.to_string(),
         model_id,
@@ -265,6 +287,7 @@ async fn sync_forked_session_to_backend(
         fork_context_source: None,
         subagent_depth: None,
         title_is_manual: None,
+        side_title: None,
     };
 
     client

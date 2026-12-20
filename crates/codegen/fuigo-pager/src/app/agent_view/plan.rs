@@ -25,7 +25,7 @@ fn log_plan_submit(action: &str) {
 }
 impl AgentView {
     /// Resolve the absolute path to the plan file for this session.
-    fn plan_file_path(&self) -> Option<std::path::PathBuf> {
+    pub(crate) fn plan_file_path(&self) -> Option<std::path::PathBuf> {
         let session_id = self.session.session_id.as_ref()?;
         let cwd_str = self.session.cwd.to_string_lossy().into_owned();
         let encoded_cwd = urlencoding::encode(&cwd_str);
@@ -137,6 +137,7 @@ impl AgentView {
             let plan = viewer.plan_mut();
             plan.show_action_buttons = self.plan_approval_view.is_none();
             plan.feedback_active = self.plan_approval_view.is_some();
+            plan.clear_context = self.plan_approval_view.as_ref().is_some_and(|p| p.has_plan);
         }
         if let Some(ref pav) = self.plan_approval_view
             && !pav.comments.is_empty()
@@ -171,39 +172,110 @@ impl AgentView {
             self.prompt.slash_controller.registry(),
         )
     }
-    pub(crate) fn approve_plan(&mut self) -> InputOutcome {
-        if self.is_freeform_builtin_slash_command()
-            && let Some(pav) = self.plan_approval_view.as_mut()
-        {
-            let msg = match pav.focus {
-                PlanApprovalFocus::Commenting => {
-                    "The comment in progress is a slash command: finish or discard it before approving."
-                }
-                PlanApprovalFocus::Preview | PlanApprovalFocus::Prompt => {
-                    pav.focus = PlanApprovalFocus::Prompt;
-                    "Run the slash command in the notes with Enter, or clear it, before approving."
-                }
-            };
-            if crate::app::minimal_mode_active() {
-                self.scrollback
-                    .push_block(crate::scrollback::RenderBlock::system(msg));
-            } else {
-                self.show_toast(msg);
+    /// A notice about the open review: minimal mode draws no toast, so it goes to the transcript there.
+    pub(crate) fn show_plan_notice(&mut self, msg: &str) {
+        if crate::app::minimal_mode_active() {
+            self.scrollback
+                .push_block(crate::scrollback::RenderBlock::system(msg));
+        } else {
+            self.show_toast(msg);
+        }
+    }
+    /// The notes hold a slash command, which approving would send as text: say so and keep the review open.
+    fn refuse_approval_of_slash_command(&mut self) -> bool {
+        if !self.is_freeform_builtin_slash_command() {
+            return false;
+        }
+        let Some(pav) = self.plan_approval_view.as_mut() else {
+            return false;
+        };
+        let msg = match pav.focus {
+            PlanApprovalFocus::Commenting => {
+                "The comment in progress is a slash command: finish or discard it before approving."
             }
+            PlanApprovalFocus::Preview | PlanApprovalFocus::Prompt => {
+                pav.focus = PlanApprovalFocus::Prompt;
+                "Run the slash command in the notes with Enter, or clear it, before approving."
+            }
+        };
+        self.show_plan_notice(msg);
+        true
+    }
+    /// The review's freeform notes, if any.
+    fn plan_review_notes(&self) -> Option<String> {
+        let text = self.prompt.text_without_image_chips();
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+    /// W-TUI-115: the first prompt of the tab that implements the plan under review: the plan with the user's edits,
+    /// comments and notes, and its file's path. `None`, with the reason shown, when there is none to send. The review
+    /// stays open either way.
+    pub(crate) fn plan_for_new_tab(&mut self) -> Option<String> {
+        if self.refuse_approval_of_slash_command() {
+            return None;
+        }
+        let pav = self.plan_approval_view.as_ref()?;
+        // The file as it is now, like the approve path of the exit tool: the user may have edited it during the review.
+        let path = (pav.source == PlanReviewSource::FileBacked)
+            .then(|| self.plan_file_path())
+            .flatten();
+        let plan = match &path {
+            Some(path) => std::fs::read_to_string(path)
+                .map_err(|e| format!("The plan file can't be read ({e}). The review stays open."))
+                .and_then(|body| {
+                    (!body.trim().is_empty()).then_some(body).ok_or_else(|| {
+                        "The plan file is empty now. The review stays open.".to_owned()
+                    })
+                }),
+            None => pav.plan_content.clone().ok_or_else(|| {
+                "There is no plan to carry to a new session. Press a to approve.".to_owned()
+            }),
+        };
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(reason) => {
+                self.show_plan_notice(&reason);
+                return None;
+            }
+        };
+        let notes = [
+            crate::views::plan_approval_view::format_plan_comments(&pav.comments, Some(&plan)),
+            self.plan_review_notes().unwrap_or_default(),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+        let mut prompt = "Implement this plan. The user reviewed and approved it.".to_owned();
+        if let Some(path) = path {
+            prompt.push_str(&format!("\n\nPlan file: {}", path.display()));
+        }
+        prompt.push_str(&format!("\n\n{plan}"));
+        if !notes.is_empty() {
+            prompt.push_str(&format!(
+                "\n\nThe user approved the plan with the following review comments:\n\n{notes}"
+            ));
+        }
+        Some(prompt)
+    }
+    /// W-TUI-115: end the open review as `abandoned`. `permission_before_plan` is left for the caller to take.
+    pub(crate) fn abandon_plan_for_new_tab(&mut self) {
+        let Some(mut pav) = self.plan_approval_view.take() else {
+            return;
+        };
+        Self::merge_live_images_into_stash(&mut self.prompt, &mut pav.stashed_prompt);
+        pav.send_abandoned();
+        // Its restore is not for this tab: the new tab asks for the mode (R-192).
+        let _ = self.close_plan_review(pav, "clear_context");
+    }
+    pub(crate) fn approve_plan(&mut self) -> InputOutcome {
+        if self.refuse_approval_of_slash_command() {
             return InputOutcome::Changed;
         }
         let Some(mut pav) = self.plan_approval_view.take() else {
             return InputOutcome::Changed;
         };
-        let freeform = {
-            let t = self.prompt.text_without_image_chips();
-            let trimmed = t.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_owned())
-            }
-        };
+        let freeform = self.plan_review_notes();
         Self::merge_live_images_into_stash(&mut self.prompt, &mut pav.stashed_prompt);
         let review_comments = {
             let formatted = pav.format_feedback(freeform.as_deref());
@@ -217,14 +289,17 @@ impl AgentView {
             }
         };
         pav.send_approved();
-        self.close_plan_review(pav, "build");
-        if let Some(text) = review_comments {
-            return InputOutcome::Action(Action::Interject {
-                text,
-                images: vec![],
-            });
+        self.note_plan_resume_decision(&pav);
+        let restore = self.close_plan_review(pav, "build");
+        let interject = review_comments.map(|text| Action::Interject {
+            text: text.into(),
+            images: vec![],
+        });
+        match (restore, interject) {
+            (Some(restore), Some(interject)) => InputOutcome::ActionPair(restore, interject),
+            (Some(action), None) | (None, Some(action)) => InputOutcome::Action(action),
+            (None, None) => InputOutcome::Changed,
         }
-        InputOutcome::Changed
     }
     /// Fold freeform-only images into the session draft.
     /// Prefill clones share `display_number` *and* payload with the session image and are dropped.
@@ -292,21 +367,77 @@ impl AgentView {
         }
         false
     }
+    /// Approve or revise of a review the shell restored starts its `plan-resume-*` turn: hold the queue for it from the
+    /// key press, not from the `InteractionResolved` that follows (see `plan_resume_pending`).
+    fn note_plan_resume_decision(&mut self, pav: &PlanApprovalViewState) {
+        if self.is_restored_plan_review(&pav.tool_call_id) {
+            self.plan_resume_pending = true;
+        }
+    }
+    /// Whether `tool_call_id` is the review the shell restored after a load (not one a turn asked for).
+    fn is_restored_plan_review(&self, tool_call_id: &str) -> bool {
+        self.session.session_id.as_ref().is_some_and(|sid| {
+            tool_call_id == fuigo_shell::session::plan_resume_tool_call_id(sid.0.as_ref())
+        })
+    }
+    /// A turn ended or was cancelled: dismiss the plan review it asked for, shown or parked. The restored review belongs
+    /// to no turn, so it stays with its notes and composer text until the user decides (R-451).
+    pub(crate) fn dismiss_turn_plan_review(&mut self) {
+        if !self
+            .parked_plan_request
+            .as_ref()
+            .is_some_and(|parked| self.is_restored_plan_review(&parked.tool_call_id))
+        {
+            self.drop_parked_plan_request();
+        }
+        if self
+            .plan_approval_view
+            .as_ref()
+            .is_some_and(|pav| self.is_restored_plan_review(&pav.tool_call_id))
+        {
+            return;
+        }
+        if let Some(mut pav) = self.plan_approval_view.take() {
+            pav.send_stale_cancel();
+            self.plan_next_comment_id = pav.next_comment_id;
+            self.prompt.restore(pav.stashed_prompt);
+            self.line_viewer = None;
+        }
+    }
     pub(crate) fn abandon_plan(&mut self) -> InputOutcome {
         let Some(mut pav) = self.plan_approval_view.take() else {
             return InputOutcome::Changed;
         };
         pav.send_abandoned();
-        self.close_plan_review(pav, "abandon");
-        InputOutcome::Changed
+        // No turn follows an abandon (the shell only leaves plan mode), so a row queued behind the review drains now.
+        match self.close_plan_review(pav, "abandon") {
+            Some(restore) => InputOutcome::ActionPair(restore, Action::DrainQueue),
+            None => InputOutcome::Action(Action::DrainQueue),
+        }
+    }
+    /// W-TUI-80: the tab leaves Plan. The mode to ask for again (it waits for its result like any loosening, R-140), or
+    /// `None` when the nudge's jump did not start this plan or the tab is no longer in Ask.
+    pub(crate) fn take_permission_restore(
+        &mut self,
+    ) -> Option<crate::app::actions::PermissionModeKind> {
+        if self.session.is_yolo() || self.session.is_auto() {
+            self.permission_before_plan = None;
+        }
+        let prior = self.permission_before_plan.as_mut()?;
+        prior.due = true;
+        crate::app::actions::PermissionModeKind::from_canonical(prior.mode)
     }
     /// Shared teardown for the two plan-review decisions that end the review (approve and abandon).
     /// The shell leaves plan mode, but its confirming `CurrentModeUpdate("default")` is fire-and-forget and only arrives after the exit tool runs.
     /// So flip the mode indicator optimistically here; a lost update would otherwise leave the badge stuck on "plan".
-    /// Also restore the pre-review UI and log the decision.
+    /// Also restore the pre-review UI and log the decision. Returns the permission mode change to dispatch, if any.
     ///
     /// Not for the revision path (`send_plan_feedback`): the shell stays in plan mode there, so the indicator must stay on.
-    fn close_plan_review(&mut self, pav: PlanApprovalViewState, action: &'static str) {
+    fn close_plan_review(
+        &mut self,
+        pav: PlanApprovalViewState,
+        action: &'static str,
+    ) -> Option<Action> {
         self.plan_mode_pending = Some(false);
         self.plan_freeform_prefill_deferred = false;
         self.latest_inline_plan_content = None;
@@ -316,6 +447,8 @@ impl AgentView {
         self.casual_commenting_range = None;
         self.casual_editing_comment_id = None;
         log_plan_submit(action);
+        self.take_permission_restore()
+            .map(Action::SetPermissionMode)
     }
     fn send_plan_feedback(&mut self, feedback: Option<String>) -> InputOutcome {
         let Some(mut pav) = self.plan_approval_view.take() else {
@@ -335,6 +468,7 @@ impl AgentView {
         }
         Self::merge_live_images_into_stash(&mut self.prompt, &mut pav.stashed_prompt);
         pav.send_cancelled(to_send);
+        self.note_plan_resume_decision(&pav);
         if pav.source == PlanReviewSource::Inline {
             self.latest_inline_plan_content = None;
         }
@@ -394,6 +528,7 @@ impl AgentView {
                 parked.ext.response_tx,
                 "cancelled",
                 None,
+                false,
             );
         }
     }
@@ -513,7 +648,7 @@ impl AgentView {
                         return InputOutcome::Action(Action::SendPrompt(text));
                     }
                     if freeform_text.trim().is_empty() && !has_comments {
-                        self.show_toast("Type revision notes, or press a to approve.");
+                        self.show_plan_notice("Type revision notes, or press a to approve.");
                         return InputOutcome::Changed;
                     }
                     let freeform = {
@@ -1064,6 +1199,7 @@ mod plan_approval_enter_tests {
         let mut pav = crate::views::plan_approval_view::PlanApprovalViewState::new(
             request,
             crate::views::prompt_widget::StashedPrompt {
+                dictated: Default::default(),
                 text: String::new(),
                 cursor: 0,
                 images: Vec::new(),
@@ -1091,6 +1227,35 @@ mod plan_approval_enter_tests {
             agent.toast.as_ref().map(|(msg, _)| msg.as_str()),
             Some("Type revision notes, or press a to approve.")
         );
+    }
+    /// W-TUI-44: minimal mode draws no toast, so an empty revision is refused in the transcript.
+    #[test]
+    fn empty_revision_refusal_reaches_the_minimal_transcript() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        crate::app::set_minimal_mode_active_for_test(true);
+        let mut agent = agent_with_revise_prompt();
+        let before = agent.scrollback.len();
+        let outcome = agent.handle_plan_feedback_key(&enter_key());
+        assert!(matches!(outcome, InputOutcome::Changed));
+        assert!(agent.plan_approval_view.is_some(), "the review stays open");
+        assert_eq!(agent.scrollback.len(), before + 1, "the refusal is a row");
+    }
+    /// W-TUI-10: a revision draft that was sent is not shown again, in the composer or as the next review's notes.
+    #[test]
+    fn a_sent_revision_draft_is_not_shown_again() {
+        let mut agent = agent_with_revise_prompt();
+        agent.prompt.set_text("please use auth middleware");
+        agent.handle_plan_feedback_key(&enter_key());
+        assert!(agent.plan_approval_view.is_none());
+        assert_eq!(agent.prompt.text(), "");
+        assert_eq!(
+            agent.prompt.stash().text,
+            "",
+            "the next review starts empty"
+        );
+        assert!(!agent.plan_freeform_prefill_deferred);
     }
     #[test]
     fn enter_with_revision_text_requests_changes() {
@@ -1369,6 +1534,7 @@ mod plan_approval_enter_tests {
         let mut agent = agent_with_revise_prompt();
         if let Some(ref mut pav) = agent.plan_approval_view {
             pav.stashed_prompt = crate::views::prompt_widget::StashedPrompt {
+                dictated: Default::default(),
                 text: "session draft from mid-thinking".into(),
                 cursor: 0,
                 images: Vec::new(),
@@ -1395,6 +1561,7 @@ mod plan_approval_enter_tests {
         let mut agent = agent_with_revise_prompt();
         if let Some(ref mut pav) = agent.plan_approval_view {
             pav.stashed_prompt = crate::views::prompt_widget::StashedPrompt {
+                dictated: Default::default(),
                 text: "session draft".into(),
                 cursor: 0,
                 images: Vec::new(),
@@ -1408,7 +1575,7 @@ mod plan_approval_enter_tests {
         assert!(matches!(
             outcome,
             InputOutcome::Action(Action::Interject { ref text, .. })
-                if text.contains("please also fix auth")
+                if text.text.contains("please also fix auth")
         ));
         assert_eq!(
             agent.prompt.text(),
@@ -1433,6 +1600,7 @@ mod plan_approval_enter_tests {
         };
         if let Some(ref mut pav) = agent.plan_approval_view {
             pav.stashed_prompt = crate::views::prompt_widget::StashedPrompt {
+                dictated: Default::default(),
                 text: "see [Image #1] ".into(),
                 cursor: 0,
                 images: vec![session_img.clone()],
@@ -1470,6 +1638,7 @@ mod plan_approval_enter_tests {
         };
         if let Some(ref mut pav) = agent.plan_approval_view {
             pav.stashed_prompt = crate::views::prompt_widget::StashedPrompt {
+                dictated: Default::default(),
                 text: "session [Image #1] ".into(),
                 cursor: 0,
                 images: vec![session_img],
@@ -1553,11 +1722,11 @@ mod plan_approval_enter_tests {
         match outcome {
             InputOutcome::Action(Action::Interject { text, images }) => {
                 assert!(
-                    !text.contains("[Image #"),
+                    !text.text.contains("[Image #"),
                     "approve interjection must not leak image chip tokens, got {text:?}"
                 );
                 assert!(
-                    text.contains("also check auth"),
+                    text.text.contains("also check auth"),
                     "non-chip freeform text must still ship, got {text:?}"
                 );
                 assert!(

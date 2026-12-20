@@ -1,4 +1,4 @@
-//! Microphone capture (optional `audio` feature).
+//! Microphone capture and speaker playback (optional `audio` feature).
 //!
 //! Three backends share one interface (`spawn_pcm_capture`, `capture_pcm_for_duration`, `input_device_info`, `CaptureHandle`):
 //!
@@ -42,3 +42,6 @@ mod capture_linux;
 pub use capture_linux::{
     CaptureHandle, capture_pcm_for_duration, input_device_info, spawn_pcm_capture,
 };
+pub(crate) mod playback;
+#[cfg(any(not(target_os = "linux"), test))]
+mod playback_cpal;

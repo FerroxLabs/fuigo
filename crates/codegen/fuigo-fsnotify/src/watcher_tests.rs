@@ -322,6 +322,7 @@ mod integration {
             FsNotifyConfig {
                 debounce_ms: TEST_DEBOUNCE_MS,
                 ignore_patterns: vec![],
+                ..Default::default()
             },
             WatchStrategy::PerDir,
         )
@@ -362,6 +363,7 @@ mod integration {
             FsNotifyConfig {
                 debounce_ms: TEST_DEBOUNCE_MS,
                 ignore_patterns: vec![],
+                ..Default::default()
             },
             WatchStrategy::PerDir,
         )

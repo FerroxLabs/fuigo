@@ -38,6 +38,101 @@ impl Relation {
     }
 }
 
+const REMOTE_PREFIX: &str = "fuigo-peer:remote/";
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct PairRef(pub [u8; 16]);
+
+impl std::fmt::Display for PairRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::str::FromStr for PairRef {
+    type Err = ResolveError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text.len() != 32
+            || !text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(ResolveError::Invalid);
+        }
+        let mut bytes = [0; 16];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
+                .map_err(|_| ResolveError::Invalid)?;
+        }
+        Ok(Self(bytes))
+    }
+}
+
+impl serde::Serialize for PairRef {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PairRef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(deserializer)?;
+        text.parse()
+            .map_err(|_| serde::de::Error::custom("invalid machine pair reference"))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteDisplay {
+    #[serde(rename = "pairRef")]
+    pub pair: PairRef,
+    pub label: String,
+}
+
+impl RemoteDisplay {
+    pub fn heading(&self) -> String {
+        let pair = self.pair.to_string();
+        let label = display_escape(&self.label, DISPLAY_CAP);
+        if label.is_empty() {
+            format!("Remote peer [{pair}]")
+        } else {
+            format!("Remote peer · {label} [{}]", &pair[24..])
+        }
+    }
+}
+
+pub fn remote_target(pair: PairRef, address: &Address) -> String {
+    format!(
+        "{REMOTE_PREFIX}{pair}/{}/{}/{}",
+        address.host_id(),
+        address.session_id(),
+        address.incarnation()
+    )
+}
+
+pub fn parse_remote_target(text: &str) -> Result<Option<(PairRef, Address)>, ResolveError> {
+    let namespace = text.trim().split('/').next().unwrap_or_default();
+    if !namespace.eq_ignore_ascii_case("fuigo-peer:remote") {
+        return Ok(None);
+    }
+    let (pair, address) = text
+        .strip_prefix(REMOTE_PREFIX)
+        .and_then(|rest| rest.split_once('/'))
+        .ok_or(ResolveError::Invalid)?;
+    let pair = pair.parse()?;
+    let address = format!("fuigo-peer:{address}")
+        .parse()
+        .map_err(|_| ResolveError::Invalid)?;
+    if remote_target(pair, &address) != text {
+        return Err(ResolveError::Invalid);
+    }
+    Ok(Some((pair, address)))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerRow {
     pub address: Address,
@@ -45,6 +140,7 @@ pub struct PeerRow {
     pub name: String,
     pub session_ref: String,
     pub relation: Relation,
+    pub remote: Option<RemoteDisplay>,
     // No `state` or `transcript_synced` field: the session cannot cheaply know either for another session, and a constant
     // would be a false statement (S8.4 is reported as an unknown, see `render_list`).
 }
@@ -53,6 +149,7 @@ pub struct PeerRow {
 pub struct PeerPage {
     pub rows: Vec<PeerRow>,
     pub more: bool,
+    pub partial: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +178,7 @@ pub enum PeerHostError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendRequest {
     pub to: Address,
+    pub pair: Option<PairRef>,
     pub message: String,
     /// Never leaves the sender.
     pub summary: Option<String>,
@@ -93,6 +191,9 @@ pub trait PeerHost: Send + Sync {
     fn this_session(&self) -> Option<SelfInfo>;
     /// One page (0-based, 64 rows) of the other sessions this host can reach.
     fn list(&self, page: u32) -> HostFuture<'_, Result<PeerPage, PeerHostError>>;
+    fn list_agents(&self, page: u32) -> HostFuture<'_, Result<PeerPage, PeerHostError>> {
+        self.list(page)
+    }
     /// Build the envelope with `build_outgoing_envelope`, dial, and return the receiver's outcome.
     fn send(&self, request: SendRequest) -> HostFuture<'_, Result<DeliveryOutcome, PeerHostError>>;
 }
@@ -151,20 +252,21 @@ pub enum ResolveError {
 pub fn resolve_to(to: &str, rows: &[PeerRow]) -> Result<Address, ResolveError> {
     let target = resolve_target(to.trim());
     let to = to.trim();
+    let local = || rows.iter().filter(|row| row.remote.is_none());
     if let Some(inner) = to.strip_prefix('[').and_then(|r| r.strip_suffix(']'))
         && !matches!(target, Ok(Target::Address(_)))
     {
-        return pick(rows.iter().filter(|r| r.session_ref == inner).collect());
+        return pick(local().filter(|r| r.session_ref == inner).collect());
     }
     match target.map_err(|_| ResolveError::Invalid)? {
         Target::Address(a) => Ok(a),
         Target::NameRef(nr) => pick(
-            rows.iter()
+            local()
                 .filter(|r| r.session_ref == nr.reference && r.name == nr.name)
                 .collect(),
         ),
         Target::Name(name) => {
-            let named: Vec<&PeerRow> = rows.iter().filter(|r| r.name == name).collect();
+            let named: Vec<&PeerRow> = local().filter(|r| r.name == name).collect();
             let family: Vec<&PeerRow> = named
                 .iter()
                 .copied()
@@ -285,7 +387,19 @@ pub fn render_list(me: &SelfInfo, page: u32, p: &PeerPage) -> String {
     if p.rows.is_empty() {
         out.push_str("No other sessions.\n");
     }
+    let mut has_remote = false;
     for r in &p.rows {
+        if let Some(remote) = &r.remote {
+            has_remote = true;
+            out.push_str(&format!(
+                "- {} · {} [{}] address={} relation=peer\n",
+                remote.heading(),
+                display_escape(&r.name, DISPLAY_CAP),
+                display_escape(&r.session_ref, DISPLAY_CAP),
+                remote_target(remote.pair, &r.address),
+            ));
+            continue;
+        }
         out.push_str(&format!(
             "- {} [{}] address={} relation={}\n",
             display_escape(&r.name, DISPLAY_CAP),
@@ -299,6 +413,12 @@ pub fn render_list(me: &SelfInfo, page: u32, p: &PeerPage) -> String {
             "(more sessions: call list_agents with page={})\n",
             page + 1
         ));
+    }
+    if has_remote {
+        out.push_str("Copy the full address to message a remote peer. Remote messages do not support notify_when_idle.\n");
+    }
+    if p.partial {
+        out.push_str("The session list is partial.\n");
     }
     out.push_str(
         "Names are the sessions' own claims. Whether another session's transcript is also sent to a backend or relay is not \
@@ -321,7 +441,66 @@ mod host_tests {
             name: name.into(),
             session_ref: r.into(),
             relation: rel,
+            remote: None,
         }
+    }
+
+    #[test]
+    fn unpaired_bytes() {
+        let me = SelfInfo {
+            address: Address::new(H, "me", 1).unwrap(),
+            name: "mine".into(),
+            session_ref: "mmmmmmmm".into(),
+            is_subagent: false,
+        };
+        let page = PeerPage {
+            rows: vec![
+                row("peer", 7, "<peer>\n", "aaaaaaaa", Relation::Peer),
+                row("host", 8, "host", "bbbbbbbb", Relation::SameHost),
+                row("kid", 9, "kid", "cccccccc", Relation::Family),
+            ],
+            more: true,
+            partial: false,
+        };
+        let mut matrix = vec![
+            render_list(&me, 0, &page),
+            render_list(&me, 1, &PeerPage::default()),
+        ];
+        for outcome in [
+            DeliveryOutcome::Delivered {},
+            DeliveryOutcome::Watching {},
+            DeliveryOutcome::Unknown {},
+        ] {
+            matrix.push(outcome_text(&outcome));
+        }
+        for reason in [
+            HoldReason::ModeMismatch,
+            HoldReason::LoopGuard,
+            HoldReason::SenderDenied,
+            HoldReason::Integrity,
+            HoldReason::PolicyHold,
+        ] {
+            matrix.push(outcome_text(&DeliveryOutcome::Held {
+                reason,
+                expires_at: 300,
+            }));
+        }
+        for reason in [
+            RejectReason::Unavailable,
+            RejectReason::NoOperator,
+            RejectReason::Saturated,
+            RejectReason::RateLimited,
+            RejectReason::StaleAddress,
+            RejectReason::Ambiguous,
+            RejectReason::PolicyRefused,
+            RejectReason::TooLarge,
+        ] {
+            matrix.push(outcome_text(&DeliveryOutcome::Rejected { reason }));
+        }
+        crate::wire_tests::assert_g0(
+            serde_json::to_vec(&matrix).unwrap(),
+            "f605bffd24c496185810d748f818387dcec8c149c45d3790617d92201b0d5fb7",
+        );
     }
 
     #[test]
@@ -427,6 +606,7 @@ mod host_tests {
                 Relation::Peer,
             )],
             more: false,
+            partial: false,
         };
         let text = render_list(&me, 0, &page);
         assert!(
@@ -446,5 +626,28 @@ mod host_tests {
             text.contains("is not known here"),
             "the sync warning is always shown: {text}"
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn exact_remote_only() {
+    let pair = PairRef([0x3a; 16]);
+    let address = Address::new("0123456789abcdef0123456789abcdef", "same-local-name", 1).unwrap();
+    let target = remote_target(pair, &address);
+    assert_eq!(
+        parse_remote_target(&target),
+        Ok(Some((pair, address.clone())))
+    );
+    assert_eq!(parse_remote_target(&address.to_string()), Ok(None));
+    assert_eq!(parse_remote_target("same-local-name"), Ok(None));
+    for malformed in [
+        target.to_ascii_uppercase(),
+        format!("{target}/extra"),
+        format!(" {target}"),
+        target.replace("/1", "/01"),
+        "fuigo-peer:remote".to_owned(),
+    ] {
+        assert_eq!(parse_remote_target(&malformed), Err(ResolveError::Invalid));
     }
 }

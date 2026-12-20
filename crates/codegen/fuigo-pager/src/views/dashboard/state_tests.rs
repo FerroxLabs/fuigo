@@ -1,5 +1,11 @@
 use super::*;
 
+impl DashboardState {
+    fn handle_key(&mut self, key: &KeyEvent, registry: &ActionRegistry) -> InputOutcome {
+        self.handle_key_at(key, registry, Instant::now())
+    }
+}
+
 /// `set_error_toast` prefixes the message with the error glyph
 /// (`✗`/`x`) so the verbatim-rendering badge marks it as an error.
 #[test]
@@ -263,13 +269,15 @@ fn pin_unpin_toggle() {
     assert!(state.pinned.is_empty());
 }
 
-/// Grouping toggle round-trips State → Directory → State.
+/// Grouping toggle round-trips State → Directory → Repo → State.
 #[test]
 fn grouping_toggles() {
     let mut state = DashboardState::new();
     assert_eq!(state.grouping, Grouping::State);
     state.toggle_grouping();
     assert_eq!(state.grouping, Grouping::Directory);
+    state.toggle_grouping();
+    assert_eq!(state.grouping, Grouping::Repo);
     state.toggle_grouping();
     assert_eq!(state.grouping, Grouping::State);
 }
@@ -524,7 +532,10 @@ fn grouping_toggles_three_times() {
     state.toggle_grouping();
     state.toggle_grouping();
     state.toggle_grouping();
+    assert_eq!(state.grouping, start);
+    state.toggle_grouping();
     assert_ne!(state.grouping, start);
+    state.toggle_grouping();
     state.toggle_grouping();
     assert_eq!(state.grouping, start);
 }
@@ -817,6 +828,60 @@ fn ctrl_w_emits_toggle_worktree_action() {
             InputOutcome::Action(Action::DashboardToggleWorktree)
         ),
         "Ctrl+W must resolve to the DashboardToggleWorktree action",
+    );
+}
+
+/// With text in the focused box, Ctrl+W deletes a word back (as every other prompt does); Alt+W still toggles worktree mode.
+#[test]
+fn ctrl_w_deletes_a_word_in_a_box_with_text() {
+    let reg = crate::actions::ActionRegistry::defaults();
+    let ctrl_w = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    let alt_w = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT);
+    let end = KeyEvent::new(KeyCode::End, KeyModifiers::NONE);
+
+    let mut state = DashboardState::new();
+    state.dispatch.set_text("fix the bug");
+    state.handle_key(&end, &reg);
+    let outcome = state.handle_key(&ctrl_w, &reg);
+    assert!(matches!(outcome, InputOutcome::Changed), "got {outcome:?}");
+    assert_eq!(state.dispatch.text(), "fix the ");
+    let outcome = state.handle_key(&alt_w, &reg);
+    assert!(
+        matches!(
+            outcome,
+            InputOutcome::Action(Action::DashboardToggleWorktree)
+        ),
+        "got {outcome:?}"
+    );
+    assert_eq!(state.dispatch.text(), "fix the ");
+    state.list_focused = true;
+    let outcome = state.handle_key(&ctrl_w, &reg);
+    assert!(
+        matches!(
+            outcome,
+            InputOutcome::Action(Action::DashboardToggleWorktree)
+        ),
+        "the box is not focused, so its text is safe: {outcome:?}"
+    );
+
+    let mut state = make_state_with_selection();
+    state.peek = Some(super::super::peek::PeekPanelState::new(
+        DashboardRowId::TopLevel(AgentId(0)),
+        peek_fields_for_test("Idle"),
+    ));
+    state.peek_reply.set_text("looks good");
+    state.handle_key(&end, &reg);
+    let outcome = state.handle_key(&ctrl_w, &reg);
+    assert!(matches!(outcome, InputOutcome::Changed), "got {outcome:?}");
+    assert_eq!(state.peek_reply.text(), "looks ");
+    state.peek_reply.set_text("");
+    let outcome = state.handle_key(&ctrl_w, &reg);
+    assert!(
+        matches!(
+            outcome,
+            InputOutcome::Action(Action::DashboardToggleWorktree)
+        ),
+        "got {outcome:?}"
     );
 }
 
@@ -2809,15 +2874,18 @@ fn multiline_shift_tab_cycles_mode_with_non_empty_draft() {
     }
 }
 
-/// Shift+↑/↓ emits the reorder actions even with the peek open (the
-/// default state when a row is selected) and regardless of focus. Guards
-/// the reorder keybinding end-to-end through `handle_key`.
+/// Shift+↑/↓ jumps between groups and Alt+Shift+↑/↓ reorders, even with the peek open (the default state when a row is
+/// selected) and regardless of focus. Guards both end-to-end through `handle_key`.
 #[test]
-fn shift_arrows_emit_reorder_with_peek_open() {
+fn shift_arrows_jump_groups_and_alt_shift_arrows_reorder_with_peek_open() {
     let reg = crate::actions::ActionRegistry::defaults();
-    for (code, expected) in [
-        (KeyCode::Up, Action::DashboardReorderUp),
-        (KeyCode::Down, Action::DashboardReorderDown),
+    let shift = KeyModifiers::SHIFT;
+    let alt_shift = KeyModifiers::ALT | KeyModifiers::SHIFT;
+    for (code, modifiers, expected) in [
+        (KeyCode::Up, shift, "DashboardSelectGroup { next: false }"),
+        (KeyCode::Down, shift, "DashboardSelectGroup { next: true }"),
+        (KeyCode::Up, alt_shift, "DashboardReorderUp"),
+        (KeyCode::Down, alt_shift, "DashboardReorderDown"),
     ] {
         let mut state = make_state_with_selection();
         // Peek is shown by default when a row is selected.
@@ -2825,10 +2893,16 @@ fn shift_arrows_emit_reorder_with_peek_open() {
             DashboardRowId::TopLevel(AgentId(0)),
             peek_fields_for_test("Idle"),
         ));
-        let outcome = state.handle_key(&KeyEvent::new(code, KeyModifiers::SHIFT), &reg);
+        let outcome = state.handle_key(&KeyEvent::new(code, modifiers), &reg);
         assert!(
-            matches!(&outcome, InputOutcome::Action(a) if std::mem::discriminant(a) == std::mem::discriminant(&expected)),
-            "Shift+{code:?} must emit {expected:?}, got {outcome:?}",
+            matches!(&outcome, InputOutcome::Action(a) if format!("{a:?}") == expected),
+            "{modifiers:?}+{code:?} must emit {expected}, got {outcome:?}",
+        );
+        state.set_peek(None);
+        let outcome = state.handle_key(&KeyEvent::new(code, modifiers), &reg);
+        assert!(
+            matches!(&outcome, InputOutcome::Action(a) if format!("{a:?}") == expected),
+            "{modifiers:?}+{code:?} without a peek must emit {expected}, got {outcome:?}",
         );
     }
 }

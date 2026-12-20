@@ -12,6 +12,19 @@ use crate::session::ExtMethodResult;
 
 #[tracing::instrument(skip_all, fields(method = %args.method))]
 pub async fn handle(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
+    if crate::auth::is_launch_run() {
+        match args.method.as_ref() {
+            "fuigo/setApiKey"
+            | "fuigo/auth/submit_code"
+            | "fuigo/auth/get_url"
+            | "fuigo/auth/logout" => {
+                return Err(crate::acp_error::internal_error(
+                    crate::auth::launch_auth_refusal(),
+                ));
+            }
+            _ => {}
+        }
+    }
     match args.method.as_ref() {
         "fuigo/auth/getBearerToken" => handle_get_bearer_token(agent).await,
         "fuigo/getApiKey" => handle_get_api_key(),
@@ -49,16 +62,20 @@ async fn handle_get_bearer_token(agent: &MvpAgent) -> ExtResult {
     // Never return a hard-expired access token
     // Still return wire-valid session tokens and static user-supplied keys (process model key, env, or disk api_key)
     // That keeps non-session sessions working when AuthManager has no OIDC entry
-    let token = match agent.auth_manager.get_valid_token().await {
-        Ok(token) => Some(token),
-        Err(_) => agent
-            .auth_manager
-            .current_wire_valid()
-            .map(|a| a.key)
-            .or_else(|| agent.auth_manager.static_api_key_for_export()),
-    }
-    // A key a client supplied in `authenticate` (P08) is never handed back over the wire, whichever branch found it.
-    .filter(|key| !crate::agent::auth_method::is_runtime_api_key(key));
+    let token = if crate::auth::is_launch_run() {
+        None
+    } else {
+        match agent.auth_manager.get_valid_token().await {
+            Ok(token) => Some(token),
+            Err(_) => agent
+                .auth_manager
+                .current_wire_valid()
+                .map(|a| a.key)
+                .or_else(|| agent.auth_manager.static_api_key_for_export()),
+        }
+        // A key a client supplied in `authenticate` (P08) is never handed back over the wire, whichever branch found it.
+        .filter(|key| !crate::agent::auth_method::is_runtime_api_key(key))
+    };
     ExtMethodResult::success(serde_json::json!({ "token": token }))
         .to_ext_response()
         .map_err(|e| crate::acp_error::internal_error(e.to_string()))

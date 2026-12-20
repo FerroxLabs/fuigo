@@ -161,12 +161,20 @@ fn resolve_session_computer_sessions(
 ) -> Result<Option<Vec<()>>, acp::Error> {
     Ok(None)
 }
+/// A session's plugin set with the folder-trust verdict it was built on.
+#[derive(Debug)]
+pub(crate) struct SessionPlugins {
+    pub trusted: bool,
+    pub registry: Option<Arc<fuigo_agent::plugins::PluginRegistry>>,
+}
 pub(crate) struct SessionSpawnOptions<'a> {
     pub session_info: SessionInfo,
     pub cwd: AbsPathBuf,
     pub mcp_servers: Vec<acp::McpServer>,
     pub initial_client_mcp_servers: crate::session::managed_mcp::ClientMcpSeed,
     pub mcp_meta_config_map: McpMetaConfigMap,
+    /// The session's plugins as the MCP merge above used them; `None`: built at spawn.
+    pub plugins: Option<SessionPlugins>,
     pub persistence: PersistenceHandle,
     pub chat_history: Vec<crate::sampling::ConversationItem>,
     pub rewind_points_file_path: Option<std::path::PathBuf>,
@@ -355,6 +363,7 @@ pub(crate) fn chat_session_spawn_options<'a>(
         mcp_servers: Vec::new(),
         initial_client_mcp_servers: Default::default(),
         mcp_meta_config_map: Default::default(),
+        plugins: None,
         persistence: crate::session::persistence::PersistenceHandle::noop(),
         chat_history: Vec::new(),
         rewind_points_file_path: None,
@@ -687,6 +696,11 @@ pub struct MvpAgent {
     /// Lets the synchronous roster deltas reuse both instead of emitting empty ones; `resident_roster_entry` can't read disk.
     resident_roster_titles: RefCell<RosterDisplayCache>,
     pub(crate) initialize_request: OnceLock<acp::InitializeRequest>,
+    /// F2-SHARE: the host's MCP sharing pool, set once by a host that closes it on every exit. Unset means every
+    /// server runs privately. LEADER-SAFE(init-once): set before the first session, never replaced.
+    pub(crate) share_pool: std::cell::OnceCell<fuigo_mcp::share_pool::SharePool>,
+    /// Which connected clients display the post-turn side calls; `initialize_request` keeps only the first client.
+    pub(crate) display_clients: RefCell<crate::session::post_turn_display::DisplayClients>,
     pub(crate) gateway: GatewaySender,
     /// P189: this connection's hold for parked sessions' frames, shared with the `ParkHoldClient` around the connection.
     /// LEADER-SAFE(shared): connection-wide, touched only on the agent's thread.
@@ -740,9 +754,9 @@ pub struct MvpAgent {
     folder_trust_reload_owed: Rc<RefCell<std::collections::HashSet<acp::SessionId>>>,
     /// Grants a session made itself (`/trust`, the `/hooks` Trust action): every session reports into the sender, and
     /// the agent settles each like the modal's grant (`ensure_folder_trust_grant_listener` takes the receiver).
-    folder_trust_grant_tx: tokio::sync::mpsc::UnboundedSender<crate::session::notifications::SessionGrant>,
+    folder_trust_grant_tx: tokio::sync::mpsc::UnboundedSender<crate::session::notifications::SessionTrustChange>,
     folder_trust_grant_rx:
-        RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<crate::session::notifications::SessionGrant>>>,
+        RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<crate::session::notifications::SessionTrustChange>>>,
     /// Workspaces (canonical `workspace_key`) already prompted/decided for the interactive folder-trust round-trip this process.
     /// Dedups re-prompts on `load_session` reconnect and concurrent same-workspace sessions.
     /// Agent-owned (mirrors the `DECISIONS` cache, but not a process global) and captured into the detached prompt task.
@@ -890,6 +904,16 @@ pub struct MvpAgent {
     supervisor_started: std::cell::Cell<bool>,
     /// P121 (K6): whether the catalog-reload watcher that rebuilds helper clients is running.
     helper_watcher_started: std::cell::Cell<bool>,
+    /// W-CLI-07: whether the catalog-drop watcher (`ensure_catalog_drop_watcher`) is running.
+    catalog_drop_watcher_started: std::cell::Cell<bool>,
+    /// R-101 (1): sessions whose model the user picked; a catalog drop blocks them instead of switching them.
+    pinned_model_sessions: RefCell<std::collections::HashSet<acp::SessionId>>,
+    /// R-234: sessions started on a model that stands in for the saved one, until a switch lands.
+    stand_in_sessions: RefCell<std::collections::HashSet<acp::SessionId>>,
+    /// The model pick under way for each session ([`MvpAgent::register_model_pick`]); its prompts wait for it.
+    model_picks: RefCell<HashMap<acp::SessionId, std::rc::Rc<ModelPick>>>,
+    /// Each `session/cancel`, for the prompts that wait for a model pick.
+    prompt_cancels: tokio::sync::broadcast::Sender<acp::SessionId>,
     /// Dedup guard for `spawn_settings_reapply`; at most one task in flight.
     /// `Rc` so the drop-guard owns a clone without dereferencing the agent.
     settings_reapply_in_flight: std::rc::Rc<std::cell::Cell<bool>>,
@@ -1042,21 +1066,11 @@ pub(crate) fn carry_stock_profile_subagent_choice(
     else {
         return;
     };
-    let task_tool_id = format!(
-        "{}:task",
-        fuigo_tools::types::tool::ToolNamespace::FuigoBuild
-    );
-    let profile_spawns = profile
-        .definition()
-        .tool_config
-        .tools
-        .iter()
-        .any(|tool| tool.id == task_tool_id);
-    if !profile_spawns {
-        definition
-            .tool_config
-            .tools
-            .retain(|tool| tool.id != task_tool_id);
+    for id in profile.definition().creation_denied {
+        definition.tool_config.tools.retain(|tool| tool.id != id);
+        if !definition.creation_denied.contains(&id) {
+            definition.creation_denied.push(id);
+        }
     }
 }
 /// Whether the user picked an agent outside the session request: `FUIGO_AGENT`, `[agent] name` / `definition`, or `--agent-profile`.
@@ -1482,6 +1496,9 @@ pub(crate) use acp_agent::agent_capabilities_meta;
 pub(crate) mod reasoning_effort;
 mod sampler_prewarm;
 mod session_setup;
+pub(crate) use acp_agent::ModelPick;
+use acp_agent::StartPick;
+pub(crate) use session_setup::leader_connection_id;
 mod settings_manager;
 mod subagent_spawn;
 use session_registry::SessionRegistry;
@@ -2771,7 +2788,7 @@ mod replay;
 mod replay_tests;
 #[allow(clippy::disallowed_methods, reason = "test code: fixtures create, corrupt and remove files in test-owned temp dirs or a test FUIGO_HOME; no product session writer runs there")]
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 mod p42_summary_tests;
 #[cfg(test)]

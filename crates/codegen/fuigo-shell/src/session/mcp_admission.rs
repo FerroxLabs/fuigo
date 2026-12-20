@@ -51,6 +51,48 @@ impl AdmittedMcpLaunch {
         self.covered_oauth.is_some()
     }
 
+    /// Resolve sharing consent off the reactor before attach or restart. The caller also checks
+    /// top-level session liveness, local policy and the live start verdict under its start gate.
+    /// The raw definition is for preparing the child from one resolver snapshot.
+    pub(crate) fn share_consent(
+        &self,
+        cwd: &std::path::Path,
+    ) -> Result<(String, acp::McpServerStdio), &'static str> {
+        let name = self.name();
+        if !matches!(&self.server, acp::McpServer::Stdio(_)) {
+            return Err("Private");
+        }
+        let stamp = ap::read_stamp(&self.server)
+            .filter(|stamp| {
+                stamp.local_share == Some(true) && stamp.key.strip_prefix("user\0") == Some(name)
+            })
+            .ok_or("Private")?;
+        if !crate::agent::folder_trust::project_scope_allowed(cwd) {
+            return Err("Private — folder untrusted");
+        }
+        let durable = ap::load_durable_store_at(&ap::store_path());
+        if matches!(durable, ap::StoreState::Unavailable(_)) {
+            return Err("Private — approvals unreadable");
+        }
+        if !durable
+            .digests(&stamp.key)
+            .is_some_and(|set| set.contains(&stamp.digest))
+        {
+            return Err("Private — approval not saved");
+        }
+        let raw = crate::util::config::load_mcp_server_configs_with_origin(cwd)
+            .shift_remove(name)
+            .and_then(|(_, origin)| origin)
+            .filter(|origin| origin.local_share)
+            .and_then(|origin| origin.raw)
+            .filter(|raw| ap::mcpdef_v1_config(raw) == stamp.digest)
+            .ok_or("Private — definition changed")?;
+        let Some(acp::McpServer::Stdio(stdio)) = raw.to_acp_mcp_server(name) else {
+            return Err("Private");
+        };
+        Ok((format!("{name}\0{}", stamp.digest), stdio))
+    }
+
     /// The OAuth settings to connect with: the admitted ones for a covered server, else `fallback`.
     pub(crate) fn oauth<'a>(
         &'a self,
@@ -165,16 +207,38 @@ pub(crate) async fn admit_off_reactor(
     candidates: Vec<acp::McpServer>,
 ) -> Admission {
     let retry = candidates.clone();
+    // Test seam: a pool that does not run the gate (the panic is the join error).
+    #[cfg(test)]
+    let pool_fails = POOL_FAILS.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let pool_fails = false;
     match tokio::task::spawn_blocking({
         let session = session.clone();
-        move || admit_for_session(&session, candidates)
+        move || {
+            assert!(!pool_fails, "the blocking pool did not run the gate");
+            admit_for_session(&session, candidates)
+        }
     })
     .await
     {
         Ok(admission) => admission,
-        // The pool refused or the task was cancelled: gate in place, as before.
-        Err(_) => admit_for_session(&session, retry),
+        // The pool refused or the task was cancelled: nothing is gated on this thread; every covered server is held.
+        Err(_) => held_without_a_pool(&session, retry),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: while set, [`admit_off_reactor`] and the merges on this thread find the blocking pool unable to run.
+    pub(crate) static POOL_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The gate when the blocking pool cannot run it: no store is read or written, so every covered server is held as if
+/// the approvals file were unreadable, and an uncovered source is admitted as always.
+pub(crate) fn held_without_a_pool(session: &str, candidates: Vec<acp::McpServer>) -> Admission {
+    let store = ap::store_path();
+    let state = ap::StoreState::Unavailable(ap::BLOCKING_POOL_REASON.to_owned());
+    admit_in(session, candidates, &store, Some(state))
 }
 
 pub(crate) fn admit_with_store(
@@ -243,7 +307,17 @@ pub(crate) fn admit_in(
             continue;
         }
         match state.digests(&stamp.key) {
-            Some(set) if set.contains(&stamp.digest) => admit(&mut out, server),
+            Some(set) if set.contains(&stamp.digest) => {
+                // R-108 (4): the session UI says when the approval is this process's alone
+                if ap::approved_for_session_only(&stamp.key, &stamp.digest) {
+                    out.notices.push(format!(
+                        "MCP server `{}`: {}",
+                        fuigo_config::config_override::tidy_note_text(&name, 64),
+                        ap::SESSION_ONLY_APPROVAL
+                    ));
+                }
+                admit(&mut out, server);
+            }
             Some(_) => {
                 hold(&mut out, false);
                 out.notices.push(ap::held_notice(&name, &stamp.origin));

@@ -284,6 +284,16 @@ fn handle_inner(msg: AcpClientMessage, app: &mut AppView) -> bool {
                                 prompt_id = %notif_pid,
                                 "pending-adoption buffer full; dropping update (kept prefix)",
                             );
+                            // A dropped chunk was still seen: speech must not start mid-reply at the next one (R-419).
+                            if matches!(
+                                notif.request.update,
+                                acp::SessionUpdate::AgentMessageChunk(_)
+                            ) {
+                                agent.session.tracker.note_assistant_text(
+                                    notif_pid,
+                                    agent.session.current_prompt_id.as_deref(),
+                                );
+                            }
                         }
                         false
                     } else if !meta.is_replay
@@ -306,6 +316,15 @@ fn handle_inner(msg: AcpClientMessage, app: &mut AppView) -> bool {
                             loading_replay = agent.session.loading_replay,
                             "load-race: session/update DROPPED by promptId-mismatch gate on a non-viewer (stale/rewound-turn guard)"
                         );
+                        if matches!(
+                            notif.request.update,
+                            acp::SessionUpdate::AgentMessageChunk(_)
+                        ) {
+                            agent.session.tracker.note_assistant_text(
+                                notif_pid,
+                                agent.session.current_prompt_id.as_deref(),
+                            );
+                        }
                         !agent.session.loading_replay
                     } else {
                         if let Some(notif_pid) = meta.prompt_id.as_ref()
@@ -328,6 +347,29 @@ fn handle_inner(msg: AcpClientMessage, app: &mut AppView) -> bool {
 
                         let had_activity_before = agent.session.tracker.activity().is_some();
                         let update = notif.request.update;
+                        if app.speaker.enabled()
+                            && matches!(update, acp::SessionUpdate::AgentMessageChunk(_))
+                            && let Some(prompt) = agent.session.current_prompt_id.as_deref()
+                            && meta.prompt_id.as_deref().is_none_or(|pid| pid == prompt)
+                        {
+                            if app.active_view == super::app_view::ActiveView::Agent(id)
+                                && !app.voice_state.listening()
+                                && !app.voice_state.pending_cold_start()
+                                && !meta.is_replay
+                                && !agent.session.loading_replay
+                                && !agent.attached_as_viewer
+                                && agent.active_subagent.is_none()
+                                && agent.session.state.is_turn_running()
+                                && !is_server_initiated_prompt(prompt)
+                            {
+                                // Admit, do not mute: only the chunk that starts the turn's text can open speech (R-412).
+                                let first = !agent.session.tracker.assistant_text_started(prompt);
+                                app.speaker
+                                    .receive(id, prompt, first, &update, &app.voice_config);
+                            } else {
+                                app.speaker.mute(id, prompt);
+                            }
+                        }
                         let (is_visible_kind, is_bash) = if meta.is_replay {
                             (
                                 crate::acp::tracker::is_agent_output_update(&update),
@@ -351,6 +393,10 @@ fn handle_inner(msg: AcpClientMessage, app: &mut AppView) -> bool {
                                 .session
                                 .handle_update(update, &meta, &mut agent.scrollback)
                         };
+                        if let Some(pid) = meta.prompt_id.as_ref() {
+                            // R-210: it ran, so its text is not for the prompt box
+                            agent.queue_take_backs.retain(|row| row.id != *pid);
+                        }
                         if meta.is_replay
                             && let Some(pid) = meta.prompt_id.as_ref()
                         {
@@ -377,6 +423,7 @@ fn handle_inner(msg: AcpClientMessage, app: &mut AppView) -> bool {
                             let workflows_changed = workflow_commands(&commands)
                                 != workflow_commands(&agent.session.available_commands);
                             agent.session.available_commands = commands;
+                            agent.prompt.disarm_unknown_slash();
                             agent.session.available_commands_generation += 1;
                             refresh_workflow_run_capabilities(agent);
                             workflows_modal_refresh =
@@ -708,6 +755,8 @@ fn handle_interjection(notif: &acp::ExtNotification, app: &mut AppView) -> bool 
     };
 
     if let Some(iid) = interjection_id {
+        // The running turn took this row, so its text is not for the prompt box
+        agent.queue_take_backs.retain(|row| row.id != iid);
         if agent.self_interjection_ids.remove(iid) {
             return false;
         }
@@ -715,7 +764,7 @@ fn handle_interjection(notif: &acp::ExtNotification, app: &mut AppView) -> bool 
             && let Some((entry_id, _)) = agent.send_now_painted_blocks.remove(iid)
         {
             agent.send_now_echo_pending.remove(iid);
-            agent.send_now_attachments.remove(iid);
+            agent.pending_prompt_payloads.remove(iid);
             agent.clear_send_now_expectation();
             if let Some(index) = agent.scrollback.index_of_id(entry_id)
                 && let Some(RenderBlock::UserPrompt(block)) = agent

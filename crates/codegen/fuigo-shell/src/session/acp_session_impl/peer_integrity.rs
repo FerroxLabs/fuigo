@@ -58,11 +58,7 @@ impl SessionActor {
     }
 
     fn peer_integrity_roots(&self) -> Roots {
-        Roots {
-            cwd: self.tool_context.cwd.as_path().to_path_buf(),
-            home: fuigo_dirs::home_dir(),
-            fuigo_home: Some(fuigo_dirs::fuigo_home()),
-        }
+        Roots::production(self.tool_context.cwd.as_path().to_path_buf())
     }
 
     /// Take the baseline snapshot once the session is peer-influenced (idempotent).
@@ -93,18 +89,24 @@ impl SessionActor {
         }
     }
 
-    /// Write the persisted hold marker and show the human warning for findings that just tripped the hold (none: nothing).
-    async fn persist_integrity_trip(&self, changes: &[Change]) {
-        if changes.is_empty() {
-            return;
-        }
-        // S6.6: persist the hold (item kind, hashes nowhere) so a resume brings it back before any message is admitted.
+    /// Append the hold marker. Counted in the same step that queues it, so a clear can tell that its own marker is not the last.
+    pub(super) async fn store_integrity_hold(&self) {
+        self.peer_admission.note_integrity_hold_stored();
         let _ = self
             .chat_state_handle
             .push_state_marker_and_ack(
                 crate::sampling::ConversationItem::peer_integrity_tripped_marker(),
             )
             .await;
+    }
+
+    /// Write the persisted hold marker and show the human warning for findings that just tripped the hold (none: nothing).
+    async fn persist_integrity_trip(&self, changes: &[Change]) {
+        if changes.is_empty() {
+            return;
+        }
+        // S6.6: persist the hold (item kind, hashes nowhere) so a resume brings it back before any message is admitted.
+        self.store_integrity_hold().await;
         let warning = integrity_warning(changes);
         #[cfg(test)]
         self.peer_admission
@@ -126,6 +128,10 @@ impl SessionActor {
             return;
         }
         self.arm_peer_integrity();
+        self.recheck_peer_baseline().await;
+    }
+
+    pub(super) async fn recheck_peer_baseline(&self) {
         let changes = self.peer_admission.integrity_check_async().await;
         self.persist_integrity_trip(&changes).await;
     }

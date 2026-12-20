@@ -128,11 +128,12 @@ pub(super) async fn refresh_mcp_snapshot_and_schedule_reminder_with(
     let server_metadata: Vec<ServerMetadata> = {
         let mcp_state = mcp_state.lock().await;
         let mut metadata = Vec::new();
-        for (name, client) in mcp_state.all_clients() {
+        // Pooled servers ship instructions too (R-442 (1)); reading them sends nothing.
+        for (name, client) in mcp_state.session_clients() {
             if servers_with_tools.contains(name.as_str()) {
                 metadata.push(ServerMetadata {
-                    name: name.clone(),
                     description: client.server_instructions().await,
+                    name,
                 });
             }
         }
@@ -161,14 +162,20 @@ pub(super) async fn refresh_mcp_snapshot_and_schedule_reminder_with(
     // This keeps a server discoverable even when it connected after the first-turn prefix was built
     // Snapshot under the lock, then materialize outside
     if let Some(mcps_root) = mcps_root {
-        let clients: Vec<(String, Arc<crate::session::mcp_servers::McpClient>)> = {
+        // REVIEW-2 item 5: every server the session reaches, pooled ones included; a pooled one is listed only within a
+        // gated, counted call of this session's.
+        let (clients, pooled): (Vec<_>, Vec<_>) = {
             let state = mcp_state.lock().await;
             state
-                .all_clients()
-                .map(|(n, c)| (n.clone(), Arc::clone(c)))
-                .collect()
+                .session_clients()
+                .into_iter()
+                .partition(|(name, _)| state.get_client(name).is_some())
         };
-        let protected_connectors = clients.iter().map(|(name, _)| name.clone()).collect();
+        let protected_connectors = clients
+            .iter()
+            .chain(&pooled)
+            .map(|(name, _)| name.clone())
+            .collect();
         let mut gateway_descriptors = Vec::new();
         if let Some(catalog) = gateway_catalog.as_ref() {
             for tool in &catalog.tools {
@@ -185,6 +192,25 @@ pub(super) async fn refresh_mcp_snapshot_and_schedule_reminder_with(
         }
         crate::session::mcp_descriptors::materialize_descriptors_for_clients(&mcps_root, clients)
             .await;
+        for (name, _) in pooled {
+            let Some(Ok((client, call, deadline))) =
+                fuigo_mcp::servers::start_gated_pooled_call(&mcp_state, &name, None).await
+            else {
+                continue;
+            };
+            let dir = crate::session::mcp_descriptors::server_descriptor_dir(&mcps_root, &name);
+            let written = call
+                .request(deadline, async {
+                    client
+                        .materialize_descriptors(&dir)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            if let Err(error) = written {
+                tracing::warn!(server = %name, %error, "failed to materialize MCP descriptors");
+            }
+        }
         crate::session::mcp_descriptors::materialize_descriptors_for_gateway_tools(
             &mcps_root,
             gateway_descriptors,
@@ -319,9 +345,15 @@ impl SessionActor {
         let notified = self.mcp_handshakes_done.notified();
         tokio::pin!(notified);
 
+        // L-265 (F2 A1): servers whose tools came from the tool cache do not hold the wait.
         let (configs_empty, already_ready) = {
             let s = self.mcp_state.lock().await;
-            (s.configs.is_empty(), s.is_initialized())
+            (
+                s.configs.is_empty(),
+                // R-144 (1): only while init runs; outside it an empty handshaking set makes the check vacuous.
+                s.is_initialized()
+                    || (s.is_initializing() && !s.cached.is_empty() && s.all_handshaking_cached()),
+            )
         };
         if configs_empty || already_ready {
             return;
@@ -351,6 +383,9 @@ impl SessionActor {
     /// Per-server `list_tools` failures are logged and skipped.
     /// Afterwards the tool metadata snapshot is refreshed so `search_tool` stays accurate.
     pub(super) async fn re_register_mcp_tools_on_rebuilt_bridge(&self) {
+        // F2-SHARE (R-442 (1)): pooled servers list again through their leases, onto the new bridge.
+        // Boxed: a model switch awaits this inline on the session thread (8 MB stack).
+        Box::pin(self.relist_leases()).await;
         // Snapshot server names and client Arcs to avoid holding the lock across async list_tools calls
         let clients: Vec<(
             String,
@@ -380,8 +415,32 @@ impl SessionActor {
         > = std::collections::HashMap::new();
 
         for (server_name, client) in &clients {
-            let registrations = match client
-                .get_tool_registrations(std::sync::Arc::clone(&mcp_state_arc))
+            // R-149 (2): a server still `cached` gets its cached list now instead of parking on its handshake, and a
+            // re-list is queued for its settle (which re-registers here when the live list differs).
+            let cached_tools = {
+                let st = self.mcp_state.lock().await;
+                st.cached
+                    .contains(server_name.as_str())
+                    .then(|| st.listed_tools.get(server_name).cloned())
+                    .flatten()
+            };
+            if let Some(tools) = cached_tools {
+                let registrations = client
+                    .registrations_from_tools(tools, std::sync::Arc::clone(&mcp_state_arc))
+                    .await;
+                let mut st = self.mcp_state.lock().await;
+                if st.cached.contains(server_name.as_str()) {
+                    st.relist_after_settle.insert(server_name.clone());
+                    for reg in registrations {
+                        self.register_mcp_tool(server_name, reg, &mut st, &mut all_ui_tools)
+                            .await;
+                    }
+                    continue;
+                }
+                // Settled meanwhile: the live list below no longer parks.
+            }
+            let (tools, registrations) = match client
+                .get_tools_and_registrations(std::sync::Arc::clone(&mcp_state_arc))
                 .await
             {
                 Ok(regs) => regs,
@@ -397,13 +456,11 @@ impl SessionActor {
             };
 
             let tool_count = registrations.len();
-            let mut mcp_state = self.mcp_state.lock().await;
-
-            for reg in registrations {
-                self.register_mcp_tool(server_name, reg, &mut mcp_state, &mut all_ui_tools)
-                    .await;
-            }
-            drop(mcp_state);
+            let mcp_state = self.mcp_state.lock().await;
+            let ui_tools = self
+                .register_live_tools(server_name, client, tools, registrations, mcp_state)
+                .await;
+            all_ui_tools.extend(ui_tools);
 
             tracing::info!(
                 session_id = %self.session_info.id.0,
@@ -416,5 +473,69 @@ impl SessionActor {
         // Refresh the snapshot so search_tool returns accurate results against the newly-registered tools
         self.refresh_mcp_snapshot_and_schedule_reminder().await;
         self.emit_mcp_tools_changed_notifications(all_ui_tools);
+    }
+}
+
+#[cfg(test)]
+mod cache_wait_tests {
+    use super::super::support::create_test_actor;
+    use agent_client_protocol as acp;
+    use std::time::{Duration, Instant};
+
+    async fn mark_handshaking(
+        state: &tokio::sync::Mutex<crate::session::mcp_servers::McpState>,
+        cached: bool,
+    ) {
+        let mut st = state.lock().await;
+        st.configs = vec![acp::McpServer::Stdio(acp::McpServerStdio::new(
+            "slow",
+            std::path::PathBuf::from("/bin/true"),
+        ))];
+        assert!(st.try_start_init());
+        st.mark_servers_initializing(vec!["slow".to_string()]);
+        st.finish_init();
+        if cached {
+            st.cached.insert("slow".to_string());
+        }
+    }
+
+    /// L-265: in Blocking mode a cached slow server does not hold the handshake wait.
+    #[tokio::test]
+    async fn a_cached_slow_server_does_not_hold_the_blocking_wait() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+                let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+                mark_handshaking(&actor.mcp_state, true).await;
+                let start = Instant::now();
+                actor
+                    .wait_for_mcp_handshakes_bounded(Duration::from_secs(5))
+                    .await;
+                assert!(
+                    start.elapsed() < Duration::from_secs(1),
+                    "the wait held for a cached server: {:?}",
+                    start.elapsed()
+                );
+            })
+            .await;
+    }
+
+    /// An uncached handshaking server still holds the wait (today's behaviour).
+    #[tokio::test]
+    async fn an_uncached_slow_server_still_holds_the_blocking_wait() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+                let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+                mark_handshaking(&actor.mcp_state, false).await;
+                let start = Instant::now();
+                actor
+                    .wait_for_mcp_handshakes_bounded(Duration::from_millis(400))
+                    .await;
+                assert!(start.elapsed() >= Duration::from_millis(400));
+            })
+            .await;
     }
 }

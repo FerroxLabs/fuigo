@@ -174,14 +174,14 @@ enum Route {
     KeyInfo,
 }
 
-/// Host of the default API base (`FUIGO_API_BASE_URL_DEFAULT`, https://api.fluxrouter.ai/v1); a test pins the two together.
-/// Matched exactly, never by suffix.
-const FLUX_API_HOST: &str = "api.fluxrouter.ai";
+#[cfg(test)]
+use fuigo_extra_ca::fluxrouter::FLUXROUTER_API_HOST as FLUX_API_HOST;
 
-/// True when `base` is an http(s) URL whose host is exactly [`FLUX_API_HOST`].
 fn is_flux_base(base: &str) -> bool {
     url::Url::parse(base.trim()).is_ok_and(|u| {
-        matches!(u.scheme(), "http" | "https") && u.host_str() == Some(FLUX_API_HOST)
+        matches!(u.scheme(), "http" | "https")
+            && !u.host_str().is_some_and(|host| host.ends_with('.'))
+            && fuigo_extra_ca::fluxrouter::is_fluxrouter_url(u.as_str())
     })
 }
 

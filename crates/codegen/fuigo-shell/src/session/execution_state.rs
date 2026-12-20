@@ -617,15 +617,39 @@ pub(crate) async fn apply_as(
         return Err(denied("invalid execution identity"));
     }
     let path = dir.join(format!("execution-{}.json", mutation.key));
-    let mut state = match tokio::fs::read(&path).await {
-        Ok(bytes) => serde_json::from_slice::<Snapshot>(&bytes).map_err(io::Error::other)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+    let stored = match tokio::fs::read(&path).await {
+        Ok(bytes) => Some(serde_json::from_slice::<Snapshot>(&bytes).map_err(io::Error::other)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let (state, changed) = next_state(stored, mutation.change)?;
+    if !changed {
+        return Ok(state);
+    }
+    // Existing atomic primitive syncs bytes and the existing session directory.
+    // The actor serializes this write with all other execution mutations.
+    crate::session::storage::write_bytes_atomic_as_async(
+        writer,
+        &path,
+        serde_json::to_vec(&state).map_err(io::Error::other)?,
+    )
+    .await?;
+    Ok(state)
+}
+
+/// The record `change` leaves, and whether there is anything to store (a `Read` changes nothing).
+/// `stored` is the record as kept, `None` before its first `Open`. One set of rules for the file
+/// ([`apply_as`]) and for the in-memory record of an unpersisted session ([`apply_in_memory`]).
+fn next_state(stored: Option<Snapshot>, change: Change) -> io::Result<(Snapshot, bool)> {
+    let mut state = match stored {
+        Some(state) => state,
+        None => {
             let Change::Open {
                 max_calls,
                 deadline_ms,
                 max_tool_rounds,
                 limits,
-            } = &mutation.change
+            } = &change
             else {
                 return Err(denied(EXECUTION_STATE_MISSING));
             };
@@ -672,27 +696,71 @@ pub(crate) async fn apply_as(
                 largest_request: (0, 0),
             }
         }
-        Err(error) => return Err(error),
     };
     if state.version != 1 || state.calls > state.max_calls {
         return Err(denied("unsupported or inconsistent execution state"));
     }
-    if matches!(mutation.change, Change::Read) {
-        return Ok(state);
+    if matches!(change, Change::Read) {
+        return Ok((state, false));
     }
-    transition(
-        &mut state,
-        mutation.change,
-        chrono::Utc::now().timestamp_millis(),
-    )?;
-    // Existing atomic primitive syncs bytes and the existing session directory.
-    // The actor serializes this write with all other execution mutations.
-    crate::session::storage::write_bytes_atomic_as_async(
-        writer,
-        &path,
-        serde_json::to_vec(&state).map_err(io::Error::other)?,
-    )
-    .await?;
+    transition(&mut state, change, chrono::Utc::now().timestamp_millis())?;
+    Ok((state, true))
+}
+
+/// R-85(1). With session persistence off (the no-op persistence handle) there is no file and no actor:
+/// each record is kept here, keyed as its file would be, so `--max-turns` and every other limit still hold.
+/// A record leaves when the last [`Execution`] of its key drops (see its `Drop`), the turn's end; a
+/// goal's when its session closes ([`forget_unpersisted_session`]).
+static IN_MEMORY: OnceLock<Mutex<InMemory>> = OnceLock::new();
+
+#[derive(Default)]
+struct InMemory {
+    records: HashMap<String, Snapshot>,
+    /// Per key: its live [`Execution`] instances (two overlap when a displaced one is still
+    /// referenced), and the session channel that owns it (`None` once that session has closed).
+    holders: HashMap<String, (usize, Option<u64>)>,
+}
+
+impl InMemory {
+    fn forget(&mut self, key: &str) {
+        self.records.remove(key);
+        self.holders.remove(key);
+    }
+}
+
+fn in_memory_records() -> std::sync::MutexGuard<'static, InMemory> {
+    IN_MEMORY
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// R-85(1). The no-op session `session` closed: its goal records that no live [`Execution`] holds go
+/// now; one still held goes when its last holder drops.
+pub(crate) fn forget_unpersisted_session(session: u64) {
+    let mut memory = in_memory_records();
+    let mut idle = Vec::new();
+    for (key, (count, owner)) in &mut memory.holders {
+        if *owner == Some(session) {
+            *owner = None;
+            if *count == 0 {
+                idle.push(key.clone());
+            }
+        }
+    }
+    for key in idle {
+        memory.forget(&key);
+    }
+}
+
+/// [`apply_as`] for an unpersisted session. The lock serializes changes as the actor does, and a
+/// refused change leaves the record as it was, as it leaves the file.
+fn apply_in_memory(mutation: ExecutionMutation) -> io::Result<Snapshot> {
+    let mut memory = in_memory_records();
+    let (state, changed) = next_state(memory.records.get(&mutation.key).cloned(), mutation.change)?;
+    if changed {
+        memory.records.insert(mutation.key, state.clone());
+    }
     Ok(state)
 }
 
@@ -1136,6 +1204,10 @@ pub(crate) struct Execution {
     key: String,
     prompt_id: Mutex<String>,
     tx: mpsc::WeakUnboundedSender<PersistenceMsg>,
+    /// R-85(1). The session is not persisted: the record is [`apply_in_memory`]'s, not the actor's.
+    in_memory: bool,
+    /// R-85(1). A goal's record is read again by its next turn, so it outlives the turn.
+    goal: bool,
     deadline_ms: AtomicI64,
     parent_grant: Option<Arc<ChildGrant>>,
     /// Whether any attempt of this execution is abandoned and still waiting for a resubmit
@@ -1319,10 +1391,13 @@ impl Execution {
                 .take();
             return Ok(existing);
         }
+        let noop_session = crate::session::persistence::noop_session_id(tx);
         let execution = Arc::new(Self {
             key,
             prompt_id: Mutex::new(prompt_id.to_owned()),
             tx: tx.downgrade(),
+            in_memory: noop_session.is_some(),
+            goal: continuing,
             deadline_ms: AtomicI64::new(i64::MAX),
             parent_grant,
             abandoned_attempts: std::sync::atomic::AtomicBool::new(false),
@@ -1331,6 +1406,13 @@ impl Execution {
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             context_hint: std::sync::atomic::AtomicU64::new(0),
         });
+        if noop_session.is_some() {
+            in_memory_records()
+                .holders
+                .entry(execution.key.clone())
+                .or_insert((0, noop_session))
+                .0 += 1;
+        }
         let state = execution
             .change(Change::Open {
                 max_calls,
@@ -1471,16 +1553,21 @@ impl Execution {
         let key = blake3::hash(format!("{session_id}\0{goal_id}").as_bytes())
             .to_hex()
             .to_string();
-        let (respond_to, rx) = oneshot::channel();
-        tx.send(PersistenceMsg::ExecutionState {
-            mutation: ExecutionMutation {
-                key,
-                change: Change::Read,
-            },
-            respond_to,
-        })
-        .ok()?;
-        let state = rx.await.ok()?.ok()?;
+        let mutation = ExecutionMutation {
+            key,
+            change: Change::Read,
+        };
+        let state = if crate::session::persistence::is_noop_sender(tx) {
+            apply_in_memory(mutation).ok()?
+        } else {
+            let (respond_to, rx) = oneshot::channel();
+            tx.send(PersistenceMsg::ExecutionState {
+                mutation,
+                respond_to,
+            })
+            .ok()?;
+            rx.await.ok()?.ok()?
+        };
         goal_end_reason(&state, chrono::Utc::now().timestamp_millis())
     }
 
@@ -1512,16 +1599,20 @@ impl Execution {
     }
 
     async fn change(&self, change: Change) -> io::Result<Snapshot> {
+        let mutation = ExecutionMutation {
+            key: self.key.clone(),
+            change,
+        };
+        if self.in_memory {
+            return apply_in_memory(mutation);
+        }
         let tx = self
             .tx
             .upgrade()
             .ok_or_else(|| denied("execution persistence closed"))?;
         let (respond_to, rx) = oneshot::channel();
         tx.send(PersistenceMsg::ExecutionState {
-            mutation: ExecutionMutation {
-                key: self.key.clone(),
-                change,
-            },
+            mutation,
             respond_to,
         })
         .map_err(|_| denied("execution persistence closed"))?;
@@ -1691,7 +1782,7 @@ impl Execution {
         }
         self.change(Change::Admit {
             completion: purpose == RequestPurpose::Completion,
-            optional: matches!(purpose, RequestPurpose::Title | RequestPurpose::Recap),
+            optional: purpose.is_optional(),
             attempt_id,
         })
         .await
@@ -1711,6 +1802,19 @@ impl Execution {
 impl Drop for Execution {
     fn drop(&mut self) {
         self.give_back_reservation();
+        // R-85(1). An unpersisted turn's record is not a file: it goes with the last instance of its key.
+        // A goal's stays for its next turn, until its session is gone.
+        if self.in_memory {
+            let mut memory = in_memory_records();
+            let Some((count, owner)) = memory.holders.get_mut(&self.key) else {
+                return;
+            };
+            *count = count.saturating_sub(1);
+            let session_gone = owner.is_none() || self.tx.strong_count() == 0;
+            if *count == 0 && (!self.goal || session_gone) {
+                memory.forget(&self.key);
+            }
+        }
     }
 }
 
@@ -1753,8 +1857,7 @@ impl ExecutionAdmission for RequestAdmission {
                 .map_err(|(message, denial)| {
                     // An optional side call (a title, a recap) does not end anything, so its refusal
                     // is never recorded as a denial to report.
-                    let optional = matches!(purpose, RequestPurpose::Title | RequestPurpose::Recap);
-                    if let Some(denial) = denial.filter(|_| !optional) {
+                    if let Some(denial) = denial.filter(|_| !purpose.is_optional()) {
                         let mut slot = self.denial.lock().unwrap_or_else(|e| e.into_inner());
                         if slot.is_none() {
                             *slot = Some(denial);
@@ -5362,7 +5465,12 @@ mod tests {
         );
 
         // Optional purposes never record, even on the turn's own request.
-        for optional in [RequestPurpose::Title, RequestPurpose::Recap] {
+        for optional in [
+            RequestPurpose::Title,
+            RequestPurpose::TitleRefresh,
+            RequestPurpose::Recap,
+            RequestPurpose::TurnSummary,
+        ] {
             assert!(turn.admit(optional, next()).await.is_err());
         }
         assert_eq!(
@@ -5464,5 +5572,245 @@ mod tests {
         );
         drop(tx);
         actor.await.unwrap();
+    }
+
+    // ── R-85(1): with session persistence off, the record is kept in memory ─────────
+
+    /// `-p --no-session-persistence --max-turns N`: the session's persistence is the no-op handle, whose
+    /// channel has no actor. The record still opens, counts the turn's tool rounds and refuses the one
+    /// past the limit, instead of failing the turn with "Execution state could not be made durable".
+    #[tokio::test]
+    async fn an_unpersisted_session_keeps_its_execution_record_in_memory() {
+        let persistence = crate::session::persistence::PersistenceHandle::noop();
+        let session = uuid::Uuid::new_v4().to_string();
+        let execution = Execution::open(
+            &persistence.tx,
+            &session,
+            "prompt",
+            "prompt",
+            9,
+            None,
+            Some(1),
+            TokenLimits::default(),
+            None,
+        )
+        .await
+        .expect("an unpersisted session still opens its execution record");
+        execution
+            .tools(vec!["round-1".into()])
+            .await
+            .expect("the one round --max-turns 1 buys");
+        assert_eq!(execution.snapshot().await.unwrap().tool_rounds, 1);
+        assert!(
+            execution.tools(vec!["round-2".into()]).await.is_err(),
+            "the round past the limit is refused"
+        );
+        execution
+            .tools_settled(vec!["round-1".into()])
+            .await
+            .unwrap();
+        execution.terminal(true).await.unwrap();
+        assert_eq!(
+            Execution::goal_resume_blocker(&persistence.tx, &session, "goal").await,
+            None
+        );
+        execution.release(&session);
+    }
+
+    /// R-85(1), the other half: a persisted session is unchanged. Its record is the file its actor writes,
+    /// never the in-memory one, and an actor that has stopped still fails the open: a closed channel is not
+    /// "persistence off".
+    #[tokio::test]
+    async fn a_persisted_session_still_writes_its_record_and_a_stopped_actor_still_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, actor) = fixture_actor(dir.path().to_owned());
+        let session = uuid::Uuid::new_v4().to_string();
+        let open = |tx: &mpsc::UnboundedSender<PersistenceMsg>, session: &str| {
+            let (tx, session) = (tx.clone(), session.to_owned());
+            async move {
+                Execution::open(
+                    &tx,
+                    &session,
+                    "prompt",
+                    "prompt",
+                    9,
+                    None,
+                    Some(1),
+                    TokenLimits::default(),
+                    None,
+                )
+                .await
+            }
+        };
+        let execution = open(&tx, &session).await.unwrap();
+        assert!(!execution.in_memory);
+        execution.tools(vec!["round-1".into()]).await.unwrap();
+        let stored: Snapshot = serde_json::from_slice(
+            &std::fs::read(dir.path().join(format!("execution-{}.json", execution.key))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored.tool_rounds, 1, "the actor wrote the record");
+        assert!(
+            !in_memory_records().records.contains_key(&execution.key),
+            "a persisted record is never kept in memory"
+        );
+        execution.release(&session);
+        drop((execution, tx));
+        actor.await.unwrap();
+
+        let (stopped, rx) = mpsc::unbounded_channel();
+        drop(rx);
+        let session = uuid::Uuid::new_v4().to_string();
+        assert!(
+            open(&stopped, &session).await.is_err(),
+            "a persisted session whose actor stopped still cannot open a record"
+        );
+    }
+
+    /// R-85(1): an unpersisted record leaves the registry like a persisted one. The registry prunes an
+    /// execution whose session's persistence channel has closed; a no-op session's channel must still
+    /// close when the session drops, or an unreleased record (and its completion reservation) would
+    /// stay registered for the life of the process.
+    #[tokio::test]
+    async fn an_unpersisted_record_is_pruned_once_its_session_is_gone() {
+        let open = |tx: mpsc::UnboundedSender<PersistenceMsg>, session: String| async move {
+            Execution::open(
+                &tx,
+                &session,
+                "prompt",
+                "prompt",
+                9,
+                None,
+                Some(1),
+                TokenLimits::default(),
+                None,
+            )
+            .await
+        };
+        let gone = uuid::Uuid::new_v4().to_string();
+        let persistence = crate::session::persistence::PersistenceHandle::noop();
+        let execution = open(persistence.tx.clone(), gone.clone()).await.unwrap();
+        assert!(execution.in_memory);
+        drop((execution, persistence));
+
+        // The next open, of any session, prunes the registry.
+        let live = uuid::Uuid::new_v4().to_string();
+        let persistence = crate::session::persistence::PersistenceHandle::noop();
+        let execution = open(persistence.tx.clone(), live.clone()).await.unwrap();
+        assert!(
+            Execution::current(&gone).is_none(),
+            "the dropped session's record was pruned"
+        );
+        execution.release(&live);
+    }
+
+    /// R-85(1): the in-memory record is the turn's, not the process's. N turns of an unpersisted session
+    /// leave no record behind once they end.
+    #[tokio::test]
+    async fn unpersisted_turns_leave_no_in_memory_record_behind() {
+        let persistence = crate::session::persistence::PersistenceHandle::noop();
+        let session = uuid::Uuid::new_v4().to_string();
+        let mut keys = Vec::new();
+        for turn in 0..5 {
+            let prompt = format!("prompt-{turn}");
+            let execution = Execution::open(
+                &persistence.tx,
+                &session,
+                &prompt,
+                &prompt,
+                9,
+                None,
+                Some(1),
+                TokenLimits::default(),
+                None,
+            )
+            .await
+            .unwrap();
+            execution.terminal(true).await.unwrap();
+            assert!(in_memory_records().records.contains_key(&execution.key));
+            keys.push(execution.key.clone());
+            execution.release(&session);
+        }
+        let left = keys
+            .iter()
+            .filter(|key| in_memory_records().records.contains_key(*key))
+            .count();
+        assert_eq!(left, 0, "records of ended unpersisted turns were kept");
+    }
+
+    /// R-85(1), the P89 overlap with persistence off: two live instances of one key (a displaced
+    /// instance something still references, and its successor) share the record. Dropping the older
+    /// one must not take the record from the successor.
+    #[tokio::test]
+    async fn an_unpersisted_record_outlives_a_displaced_instance_of_its_key() {
+        let persistence = crate::session::persistence::PersistenceHandle::noop();
+        let session = uuid::Uuid::new_v4().to_string();
+        let open = |root: &'static str| {
+            let (tx, session) = (persistence.tx.clone(), session.clone());
+            async move {
+                Execution::open(
+                    &tx,
+                    &session,
+                    root,
+                    "p",
+                    9,
+                    None,
+                    None,
+                    TokenLimits::default(),
+                    None,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let displaced = open("goal").await;
+        let prompt = open("prompt").await;
+        let successor = open("goal").await;
+        assert!(!Arc::ptr_eq(&displaced, &successor));
+        drop(displaced);
+        successor
+            .snapshot()
+            .await
+            .expect("the successor's record survives the displaced instance");
+        successor.terminal(true).await.unwrap();
+        prompt.terminal(true).await.unwrap();
+        successor.release(&session);
+        let key = successor.key.clone();
+        drop((successor, prompt));
+        assert!(!in_memory_records().records.contains_key(&key));
+    }
+
+    /// R-85(1): a goal's record outlives its last turn for the goal's next one, but not its session.
+    /// When the session lets go of its no-op persistence, its kept records go too.
+    #[tokio::test]
+    async fn an_unpersisted_goal_record_leaves_with_its_session() {
+        let persistence = crate::session::persistence::PersistenceHandle::noop();
+        let session = uuid::Uuid::new_v4().to_string();
+        let goal = Execution::open_goal(
+            &persistence.tx,
+            &session,
+            "goal",
+            "g-1",
+            9,
+            None,
+            None,
+            TokenLimits::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        goal.terminal(true).await.unwrap();
+        goal.release(&session);
+        let key = goal.key.clone();
+        drop(goal);
+        assert!(
+            in_memory_records().records.contains_key(&key),
+            "kept for the goal's next turn"
+        );
+        drop(persistence);
+        assert!(
+            !in_memory_records().records.contains_key(&key),
+            "the closed session's goal record was kept"
+        );
     }
 }

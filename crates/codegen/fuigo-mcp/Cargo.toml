@@ -39,8 +39,11 @@ async-trait = { workspace = true }
 axum = { workspace = true }
 oauth2 = { workspace = true }
 parking_lot = { workspace = true }
+rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# F2 A1: the tool-cache seal (sha256 of the entry bytes).
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -88,6 +91,9 @@ serial_test = { workspace = true }
 # `test-util` enables `tokio::time::pause` / `advance`, required by
 # the deterministic timing tests in `liveness.rs`.
 tokio = { workspace = true, features = ["test-util"] }
+# R-449: a direct MCP call's image preview is written through a real session writer.
+fuigo-session-writer = { workspace = true }
+image = { workspace = true, features = ["png"] }
 
 # Tests create files with a chosen DACL (no icacls, no loose files).
 [target.'cfg(windows)'.dev-dependencies]

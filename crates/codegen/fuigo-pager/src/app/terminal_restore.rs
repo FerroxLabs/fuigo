@@ -69,6 +69,16 @@ pub(super) fn emit_terminal_teardown_sequences(mode: ScreenMode, inline_cursor_r
         let _ = stderr.write_all(crate::notifications::progress::OSC_CLEAR.as_bytes());
         let _ = stderr.flush();
     });
+    // The OSC 7501 status too, or the tab keeps saying "working"; only where the terminal is known to accept it
+    if let Some(clear) = crate::notifications::status::build_status_escape(
+        crate::notifications::status::ProgramStatus::Clear,
+        crate::terminal::terminal_context(),
+    ) {
+        fuigo_shell::util::with_locked_stderr(|stderr| {
+            let _ = stderr.write_all(clear.as_bytes());
+            let _ = stderr.flush();
+        });
+    }
 
     fuigo_shell::util::with_locked_stderr(|stderr| {
         let _ = execute!(stderr, crossterm::terminal::EndSynchronizedUpdate);

@@ -7,7 +7,7 @@ use crate::scrollback::selection::SelectionBox;
 use crate::scrollback::types::DisplayMode;
 use crate::theme::Theme;
 use crate::views::block_viewer::format_blockquote;
-use crate::views::btw_overlay::BTW_OVERLAY_ENTRY_IDX;
+use crate::views::btw_overlay::{BTW_OVERLAY_ENTRY_IDX, BtwOverlayState};
 use crate::views::file_search::line_viewer::{LineViewerState, PlanViewerItem};
 use crate::views::list_pane::ListItem;
 use crate::views::plan_approval_view::PlanApprovalFocus;
@@ -160,13 +160,13 @@ impl AgentView {
             return InputOutcome::Changed;
         }
 
-        // The first key after the review opens is text for the notes, never a shortcut: a stray `a` or `q` must not approve or abandon the plan.
+        // The first key after the review opens is text for the notes, never a shortcut: a stray `a`, `t` or `q` must not approve or abandon the plan.
         if in_plan_approval
             && self
                 .plan_approval_view
                 .as_ref()
                 .is_some_and(|pav| !pav.shortcuts_armed)
-            && matches!(key.code, KeyCode::Char('a' | 'q'))
+            && matches!(key.code, KeyCode::Char('a' | 'A' | 't' | 'T' | 'q'))
             && !key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -228,8 +228,13 @@ impl AgentView {
             return self.send_casual_plan_comments();
         }
 
-        if in_plan_approval && key!('a').matches(key) {
+        // Caps Lock sends `A` for `a`, so both cases of a key do the same.
+        if in_plan_approval && (key!('a').matches(key) || key!('A').matches(key)) {
             return self.approve_plan();
+        }
+        // Not `n`: that is the next match of a `/` search in the preview.
+        if in_plan_approval && (key!('t').matches(key) || key!('T').matches(key)) {
+            return InputOutcome::Action(crate::app::actions::Action::ImplementPlanInNewTab);
         }
 
         // s: switch to prompt so the user can type an overall revision message before submitting
@@ -365,6 +370,11 @@ impl AgentView {
     /// If false, confirms with just the file path (strips any existing range).
     fn confirm_line_viewer(&mut self, include_range: bool) {
         if let Some(viewer) = self.line_viewer.take() {
+            if viewer.kind
+                == crate::views::file_search::line_viewer::LineViewerKind::WorkflowPreview
+            {
+                return;
+            }
             if let Some(elem_id) = viewer.element_id {
                 let rel_path = viewer
                     .path
@@ -405,7 +415,11 @@ impl AgentView {
 
     /// Cancel line viewer: revert all changes.
     pub(crate) fn cancel_line_viewer(&mut self) {
-        self.line_viewer = None;
+        if self.line_viewer.take().is_some_and(|viewer| {
+            viewer.kind == crate::views::file_search::line_viewer::LineViewerKind::WorkflowPreview
+        }) {
+            return;
+        }
         self.prompt.textarea.cancel_undo_group();
         if let Some(ref mut pav) = self.plan_approval_view {
             pav.focus = PlanApprovalFocus::Preview;
@@ -420,34 +434,70 @@ impl AgentView {
         self.casual_editing_comment_id = None;
     }
 
-    /// Dismiss the /btw panel. If Done, flush response to scrollback first.
+    pub(crate) fn active_btw_state(&self) -> Option<&BtwOverlayState> {
+        self.btw_tabs
+            .get(self.active_btw_tab)
+            .map(|tab| &tab.state)
+            .or(self.btw_state.as_ref())
+    }
+
+    pub(super) fn active_btw_state_mut(&mut self) -> Option<&mut BtwOverlayState> {
+        self.btw_tabs
+            .get_mut(self.active_btw_tab)
+            .map(|tab| &mut tab.state)
+            .or(self.btw_state.as_mut())
+    }
+
+    pub(crate) fn show_btw_tab(&mut self, index: usize) {
+        self.active_btw_tab = index;
+        self.btw_tabs[index].unread = false;
+        self.clear_btw_drag_state();
+        self.clear_btw_owned_selection();
+    }
+
+    pub(crate) fn return_btw_focus_to_prompt(&mut self) {
+        if self.active_pane == AgentPane::Btw {
+            self.set_active_pane(AgentPane::Prompt, false);
+        }
+    }
+
+    /// Dismiss the active /btw tab, folding a completed answer into scrollback.
     pub(super) fn dismiss_btw_panel(&mut self) -> InputOutcome {
         use crate::scrollback::block::RenderBlock;
         use crate::scrollback::blocks::BtwBlock;
-        use crate::views::btw_overlay::BtwOverlayState;
-        let was_loading = matches!(self.btw_state, Some(BtwOverlayState::Loading { .. }));
+        let state = if self.btw_tabs.is_empty() {
+            self.minimal_btw_lifecycle = None;
+            self.btw_state.take()
+        } else {
+            let tab = self.btw_tabs.remove(self.active_btw_tab);
+            if matches!(tab.state, BtwOverlayState::Loading { .. })
+                && let Some(request_id) = tab.request_id
+                && let Some(session_id) = self.session.session_id.clone()
+            {
+                self.pending_effects
+                    .push(crate::app::actions::Effect::CancelBtw {
+                        session_id,
+                        request_id,
+                    });
+            }
+            self.active_btw_tab = self
+                .active_btw_tab
+                .min(self.btw_tabs.len().saturating_sub(1));
+            if let Some(next) = self.btw_tabs.get_mut(self.active_btw_tab) {
+                next.unread = false;
+            }
+            Some(tab.state)
+        };
         if let Some(BtwOverlayState::Done {
             question, content, ..
-        }) = self.btw_state.take()
+        }) = state
         {
             self.scrollback
                 .push_block(RenderBlock::Btw(BtwBlock::new(question, content.text())));
-        } else {
-            self.btw_state = None;
         }
-        // Esc on an unanswered fullscreen side question stops the shell's model call; the id is forgotten so a late answer is dropped
-        if let Some(request_id) = self.btw_request_id.take()
-            && was_loading
-            && let Some(session_id) = self.session.session_id.clone()
-        {
-            self.pending_effects
-                .push(crate::app::actions::Effect::CancelBtw {
-                    session_id,
-                    request_id,
-                });
+        if self.btw_tabs.is_empty() {
+            self.return_btw_focus_to_prompt();
         }
-        self.minimal_btw_lifecycle = None;
-        self.btw_focused = false;
         self.clear_btw_drag_state();
         // Panel gone: drop the held highlight. Scroll only cancels an in-flight drag.
         self.clear_btw_owned_selection();
@@ -495,6 +545,7 @@ impl AgentView {
         let send_area = viewer.plan_ref().and_then(|p| p.send_button_area);
         let abandon_area = viewer.plan_ref().and_then(|p| p.abandon_button_area);
         let approve_area = viewer.plan_ref().and_then(|p| p.approve_button_area);
+        let clear_context_area = viewer.plan_ref().and_then(|p| p.clear_context_button_area);
         let comment_btn_area = viewer.plan_ref().and_then(|p| p.comment_button_area);
         let copy_btn_area = viewer.plan_ref().and_then(|p| p.copy_button_area);
         let close_hit = viewer.comment_close_button_at(mouse.column, mouse.row);
@@ -569,6 +620,12 @@ impl AgentView {
                         return self.send_casual_plan_comments();
                     }
                     return InputOutcome::Changed;
+                }
+                if clear_context_area.is_some_and(|a| a.contains((mouse.column, mouse.row).into()))
+                {
+                    return InputOutcome::Action(
+                        crate::app::actions::Action::ImplementPlanInNewTab,
+                    );
                 }
                 if comment_btn_area.is_some_and(|a| a.contains((mouse.column, mouse.row).into())) {
                     if self.plan_approval_view.is_some() {
@@ -694,6 +751,13 @@ impl AgentView {
                 let prev_approve = viewer.plan_ref().is_some_and(|p| p.approve_hovered);
                 if approve_hover != prev_approve {
                     viewer.plan_mut().approve_hovered = approve_hover;
+                    changed = true;
+                }
+                let clear_context_hover = clear_context_area
+                    .is_some_and(|a| a.contains((mouse.column, mouse.row).into()));
+                let prev_clear_context = viewer.plan_ref().is_some_and(|p| p.clear_context_hovered);
+                if clear_context_hover != prev_clear_context {
+                    viewer.plan_mut().clear_context_hovered = clear_context_hover;
                     changed = true;
                 }
                 let comment_btn_hover =

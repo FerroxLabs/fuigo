@@ -34,6 +34,7 @@ import sys
 PRODUCERS = [
     "sessions_cwd_dir", "sessions_cwd_dir_in", "ensure_sessions_cwd_dir", "ensure_sessions_cwd_dir_in",
     "find_session_dir_by_id", "find_persisted_session_dir", "session_dir", "sessions_root", "sessions_root_in",
+    "create_hook_env_file",
     "logs_dir", "new_at", "open_at",
 ]
 PRODUCER_RE = re.compile(r"(?<![\w.])(?:[\w:]+::)?(" + "|".join(PRODUCERS) + r")\s*\(|(OutputLog::ByPath)\b")

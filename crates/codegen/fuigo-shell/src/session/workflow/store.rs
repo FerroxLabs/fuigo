@@ -116,6 +116,20 @@ impl WorkflowRunStore {
                     state.agents_used = 0;
                     state.token_leases.clear();
                     state.agent_usage_incomplete = true;
+                } else if state.status == super::tracker::WorkflowRunStatus::Active
+                    && !store.journal_is_v2(&state)
+                {
+                    // Only a v2 journal can resume past a restart (F1 §3.2, R-12(e)); a pre-v2 one would stop at
+                    // its legacy boundary, so it keeps the terminal path it had in 1.0.50.
+                    state.status = super::tracker::WorkflowRunStatus::Interrupted;
+                    state.pause_message = Some(
+                        "the session ended while this workflow was active; start a new run"
+                            .to_string(),
+                    );
+                    state.record_event(
+                        "workflow_interrupted",
+                        Some("restored_without_stable_operation_identity".into()),
+                    );
                 }
                 states.push(state);
             }
@@ -292,6 +306,15 @@ impl WorkflowRunStore {
         self.writer
             .as_ref()
             .map(|writer| writer.dir().join(run_rel(run_id)))
+    }
+
+    /// Whether the run's journal, at the path the resume would load, starts with the v2 header.
+    fn journal_is_v2(&self, state: &WorkflowRunState) -> bool {
+        let (Some(writer), Some(relative)) = (&self.writer, &state.journal_path) else {
+            return false;
+        };
+        *relative == format!("workflows/{}/journal.jsonl", state.run_id)
+            && fuigo_workflow::journal::is_v2_file(&writer.dir().join(relative))
     }
 
     /// The session writer run files are written through (`None`: a session-less run).
@@ -485,6 +508,61 @@ mod tests {
             "disk full"
         );
         writer.await.unwrap();
+    }
+
+    /// R-12(e): a run active at the restart restores as resumable only when its journal is v2. A pre-v2
+    /// journal keeps the terminal `Interrupted` path, since its resume would stop at the legacy boundary.
+    #[test]
+    fn restore_pauses_only_runs_with_a_v2_journal() {
+        use crate::session::workflow::tracker::WorkflowRunStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let mut restored = Vec::new();
+        for (run_id, v2) in [("wf_v2", true), ("wf_legacy", false)] {
+            let rel = format!("workflows/{run_id}/journal.jsonl");
+            let path = dir.path().join(&rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if v2 {
+                fuigo_workflow::Journal::create(path).unwrap();
+            } else {
+                std::fs::write(
+                    &path,
+                    "{\"seq\":0,\"kind\":\"spawn_agent\",\"req_hash\":\"h\",\"result\":1,\"at_ms\":0}\n",
+                )
+                .unwrap();
+            }
+            let state = WorkflowTracker::default().start_run(
+                run_id.into(),
+                run_id.into(),
+                "objective".into(),
+                Vec::new(),
+                Some(1_000),
+                Some(rel),
+            );
+            restored.push(RestoredWorkflowRun {
+                manifest: WorkflowRunManifest {
+                    version: WORKFLOW_RUN_MANIFEST_VERSION,
+                    state,
+                    script_revision: 0,
+                },
+                script: "complete(1);".into(),
+                args: serde_json::json!({}),
+                effort: None,
+            });
+        }
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_store, states) = WorkflowRunStore::from_restored(
+            test_writer_for(Some(dir.path().to_path_buf())),
+            tx,
+            restored,
+        );
+        let tracker = WorkflowTracker::from_snapshot(states);
+        assert_eq!(
+            tracker.get("wf_v2").unwrap().status,
+            WorkflowRunStatus::InfraPaused
+        );
+        let legacy = tracker.get("wf_legacy").unwrap();
+        assert_eq!(legacy.status, WorkflowRunStatus::Interrupted);
+        assert!(!legacy.status.is_resumable());
     }
 
     #[test]

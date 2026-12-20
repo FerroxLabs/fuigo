@@ -1349,6 +1349,41 @@ async fn reconstruct_full_config_wires_bearer_resolver_for_session_method_despit
         .await;
 }
 
+/// R-160: the session's subagent marker reaches its model clients, helper routes included.
+#[tokio::test(flavor = "current_thread")]
+async fn model_clients_of_a_subagent_session_say_so() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (_dir, am) = auth_manager_with_valid_token("fresh-session-token");
+            let (mut actor, _rx) = make_actor_with_method_and_credentials(
+                Some(am),
+                "cached_token",
+                fuigo_chat_state::AuthType::ApiKey,
+                "stale-session-jwt".to_string(),
+            )
+            .await;
+            for is_subagent in [false, true] {
+                Arc::get_mut(&mut actor).unwrap().startup_hints.is_subagent = is_subagent;
+                let cfg = actor
+                    .reconstruct_full_config(crate::session::acp_session::CallRole::Side)
+                    .await;
+                let mut helper = fuigo_sampler::SamplerConfig::default();
+                crate::agent::config::stamp_session_local_sampler_fields(
+                    &mut helper,
+                    &cfg,
+                    None,
+                    None,
+                    crate::agent::config::HelperModelChoice::Explicit,
+                );
+                for cfg in [cfg, helper] {
+                    assert_eq!(cfg.dispatch_gate.unwrap().is_subagent(), is_subagent);
+                }
+            }
+        })
+        .await;
+}
+
 /// Negative: a genuine `fuigo.api_key` method keeps its configured key on the wire (no live resolver).
 #[tokio::test(flavor = "current_thread")]
 async fn reconstruct_full_config_no_bearer_resolver_for_api_key_method() {
@@ -1625,11 +1660,20 @@ async fn set_session_model_invalidates_byok_memo_for_same_model_id() {
                 header_injector: None,
                 dispatch_gate: None,
                 mtls_cert_dir: None,
+                prompt_cache_ttl: None,
                 rate_limit_retry_threshold: None,
                 reasoning_summary: None,
             };
             let _ = actor
-                .handle_set_session_model(cfg, false, false, false, true, 85, Default::default())
+                .handle_set_session_model(
+                    cfg,
+                    false,
+                    false,
+                    false,
+                    true,
+                    85.into(),
+                    Default::default(),
+                )
                 .await;
 
             assert!(
@@ -1729,11 +1773,20 @@ async fn switch_to_first_party_model_drops_minted_provider_token() {
                 header_injector: None,
                 dispatch_gate: None,
                 mtls_cert_dir: None,
+                prompt_cache_ttl: None,
                 rate_limit_retry_threshold: None,
                 reasoning_summary: None,
             };
             let _ = actor
-                .handle_set_session_model(cfg, false, false, false, true, 85, Default::default())
+                .handle_set_session_model(
+                    cfg,
+                    false,
+                    false,
+                    false,
+                    true,
+                    85.into(),
+                    Default::default(),
+                )
                 .await;
 
             let creds = actor.chat_state_handle.get_credentials().await;
@@ -2507,6 +2560,11 @@ async fn p4_workflow_child_terminal_keeps_upstream_with_no_top_level_status() {
                 let data = err.data.unwrap();
                 assert_eq!(data["upstream"]["state"], "free_cap_reached");
                 assert_eq!(data["upstream"]["http_status"], 429);
+                assert!(data.get("limit").is_none());
+                assert_eq!(
+                    actor.tool_context.turn_limit.lock().as_ref().unwrap().kind,
+                    crate::sampling::LimitKind::Rate
+                );
                 assert!(data.get("http_status").is_none());
                 assert!(
                     data["message"]
@@ -2738,6 +2796,7 @@ async fn r7_terminal_wakes_are_accepted_without_dispatch() {
                 },
                 crate::session::PromptOrigin::SubagentCompleted {
                     subagent_id: "child".into(),
+                    origin_prompt_id: None,
                 },
                 crate::session::PromptOrigin::ParentAgentMessage {
                     message_id: "message".into(),
@@ -3024,6 +3083,15 @@ async fn r2_wire_golden_terminal_paths() {
                     let mut actual = serde_json::to_value(actual).unwrap();
                     assert!(actual["data"].as_object_mut().unwrap().remove("upstream").is_some());
                     let mut data = json!({"message":detail, "error_kind":kind});
+                    if status == 429 && matches!(path, "prompt" | "budgeted_child" | "child" | "legacy") {
+                        let model = actor.chat_state_handle.get_sampling_config().await.unwrap().model;
+                        assert_eq!(json!(&*actor.tool_context.turn_limit.lock()), json!({
+                            "kind": "rate",
+                            "model_id": model,
+                            "provider_id": "flux",
+                            "reset_at": null,
+                        }));
+                    }
                     if let Some(status) = http_status { data["http_status"] = json!(status); }
                     let expected = json!({"code":code,"message":message,"data":data});
                     if actual != expected { mismatches.push(format!("path={path} flux={flux} status={status} session={session_token}: expected={expected} actual={actual}")); }
@@ -3132,6 +3200,7 @@ async fn f2_compaction_refusal_ends_the_prompt_with_the_classified_error() {
                     tokens_used: 90_000,
                     context_window: 100_000,
                     percentage: 90,
+                    idle: false,
                 };
                 let err = actor
                     .run_compact_only(trigger, false)
@@ -3333,6 +3402,7 @@ async fn inline_compaction_401_wire(flux: bool) -> (serde_json::Value, u32) {
         tokens_used: 90_000,
         context_window: 100_000,
         percentage: 90,
+        idle: false,
     };
     let err = actor
         .run_compact_only(trigger, false)
@@ -3513,6 +3583,56 @@ async fn r3_wire_golden_flux_401_rows_and_signin_signal() {
                     "flux={flux}: {wire}"
                 );
             }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn limit_stop_and_pager_share_one_typed_reset() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (actor, mut updates) = make_actor_with_auth_manager(None).await;
+            let mut info = auth_error();
+            info.kind = fuigo_sampler::SamplingErrorKind::RateLimited;
+            info.status_code = Some(429);
+            info.message = "Usage exhausted".into();
+            info.upstream_details.flux_routed = true;
+            info.upstream_details = info.upstream_details.with_body(
+                429,
+                br#"{"error":{"code":"free_cap_reached","resets_at":"2035-02-03T11:22:00Z"}}"#,
+            );
+            let Err(error) = actor
+                .handle_sampling_failure(
+                    info,
+                    2,
+                    transient_state(0, true),
+                    false,
+                    TurnParkState::Fresh,
+                )
+                .await
+            else {
+                panic!()
+            };
+            let data = error.data.unwrap();
+            assert_eq!(data["message"], "Usage exhausted");
+            assert!(data.get("limit").is_none());
+            let hit = serde_json::json!(&*actor.tool_context.turn_limit.lock());
+            assert_eq!(hit["kind"], "usage");
+            assert_eq!(hit["reset_at"], "2035-02-03T11:22:00Z");
+            while let Ok(update) = updates.try_recv() {
+                if let PersistenceMsg::Update(crate::session::storage::SessionUpdate::Fuigo(
+                    notification,
+                )) = update
+                    && matches!(
+                        notification.update,
+                        crate::extensions::notification::SessionUpdate::RetryState(_)
+                    )
+                {
+                    assert_eq!(notification.meta.unwrap()["limit"], hit);
+                    return;
+                }
+            }
+            panic!("no stop notification");
         })
         .await;
 }

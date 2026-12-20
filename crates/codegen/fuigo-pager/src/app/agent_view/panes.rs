@@ -26,16 +26,24 @@ impl AgentView {
         if let Some(outcome) = self.handle_scrollback_search_key(key) {
             return outcome;
         }
+        if self.block_viewer.is_none()
+            && let Some(outcome) = self.handle_keyboard_selection_key(key)
+        {
+            return outcome;
+        }
         let viewer_has_input = self
             .block_viewer
             .as_ref()
             .is_some_and(|v| v.list_state.input_mode().is_some());
         let allow_i_alt = self.vim_mode;
+        // Behind a parked card or plan approval only Tab hands the keyboard back; Space and `i` keep their scrollback meaning
+        let parked_route = self.parked_card().is_some() || self.parked_plan_approval();
         if !viewer_has_input
             && (matches!(key.code, KeyCode::Tab | KeyCode::Char(' '))
                 || (allow_i_alt && matches!(key.code, KeyCode::Char('i'))))
+            && !(parked_route && key.code != KeyCode::Tab)
         {
-            if self.parked_card().is_some() {
+            if parked_route {
                 self.set_active_pane(AgentPane::Prompt, false);
                 return InputOutcome::Changed;
             }
@@ -55,6 +63,13 @@ impl AgentView {
                 return InputOutcome::Changed;
             }
             return InputOutcome::Action(Action::FocusPrompt);
+        }
+        // The registry also binds Space to FocusPrompt; behind a parked card or plan approval that key does nothing
+        if parked_route
+            && !viewer_has_input
+            && (key.code == KeyCode::Char(' ') || (allow_i_alt && key.code == KeyCode::Char('i')))
+        {
+            return InputOutcome::Changed;
         }
         if key!(Enter).matches(key)
             && let Some(target) = self.highlighted_link_target().cloned()
@@ -105,7 +120,7 @@ impl AgentView {
         if self.vim_mode
             && key!('/').matches(key)
             && self.no_input_overlay_pending()
-            && self.btw_state.is_none()
+            && self.active_btw_state().is_none()
         {
             if self.scrollback.is_empty() {
                 return InputOutcome::ActionThenForward(Action::FocusPrompt);
@@ -121,6 +136,8 @@ impl AgentView {
         {
             return outcome;
         }
+        // Typing goes on to the composer, but never takes the keyboard back from a parked card or plan approval (as with a paste).
+        // There it is consumed, so it does not reach the global shortcuts either.
         if !self.vim_mode
             && let KeyCode::Char(c) = key.code
             && !c.is_control()
@@ -129,6 +146,9 @@ impl AgentView {
             && !matches!(c, '?' | '!' | '#')
             && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
         {
+            if parked_route {
+                return InputOutcome::Changed;
+            }
             return InputOutcome::ActionThenForward(Action::FocusPrompt);
         }
         InputOutcome::Unchanged
@@ -958,6 +978,26 @@ impl AgentView {
         InputOutcome::Changed
     }
 
+    fn scheduled_row_action(&self, id: &str, key: &KeyEvent) -> Option<Action> {
+        use fuigo_shell::extensions::task::SchedulerControl;
+        if id.starts_with("provisional-") {
+            return None;
+        }
+        let info = self.session.scheduled_tasks.get(id)?;
+        let control = if key!('p').matches(key) {
+            if info.paused {
+                SchedulerControl::Resume { id: id.into() }
+            } else {
+                SchedulerControl::Pause { id: id.into() }
+            }
+        } else if key!('r').matches(key) {
+            SchedulerControl::Run { id: id.into() }
+        } else {
+            return None;
+        };
+        Some(Action::ControlScheduler(control))
+    }
+
     /// Dock-focused key handling (experimental `FUIGO_DOCK_V2`).
     pub(super) fn handle_dock_key(&mut self, key: &KeyEvent) -> InputOutcome {
         use crate::views::dock::DockItem;
@@ -1008,6 +1048,17 @@ impl AgentView {
                 .map_or(InputOutcome::Unchanged, |item| {
                     self.activate_dock_item(item)
                 }),
+            KeyCode::Char('p' | 'r') => {
+                if let Some(DockItem::Row(crate::views::dock::Section::Watchers, i)) =
+                    items.get(self.dock_cursor)
+                    && let Some((DockWatcherId::Loop(id), _)) = self.dock_watcher_rows().get(*i)
+                    && let Some(action) = self.scheduled_row_action(id, key)
+                {
+                    InputOutcome::Action(action)
+                } else {
+                    InputOutcome::Unchanged
+                }
+            }
             KeyCode::Char('x') => items
                 .get(self.dock_cursor)
                 .copied()
@@ -1084,7 +1135,7 @@ impl AgentView {
                         return InputOutcome::Changed;
                     }
                 }
-                Some(TaskEntry::Scheduled { .. }) => {}
+                Some(TaskEntry::Scheduled { .. } | TaskEntry::Session { .. }) => {}
                 Some(TaskEntry::Workflow { name, .. }) => {
                     let name = name.clone();
                     self.open_workflow_detail(&name);
@@ -1093,6 +1144,12 @@ impl AgentView {
                 Some(TaskEntry::Header { .. }) => {}
                 None => {}
             }
+        }
+        if self.tasks.list_state.input_mode().is_none()
+            && let Some(TaskEntry::Scheduled { task_id, .. }) = self.tasks.selected_entry()
+            && let Some(action) = self.scheduled_row_action(task_id, key)
+        {
+            return InputOutcome::Action(action);
         }
         if key!('x').matches(key) && self.tasks.list_state.input_mode().is_none() {
             match self.tasks.selected_entry() {
@@ -1124,6 +1181,25 @@ impl AgentView {
                     if *stoppable {
                         return InputOutcome::Action(Action::SendSlashCommandPreservingDraft(
                             format!("/workflow stop {name}"),
+                        ));
+                    }
+                }
+                Some(TaskEntry::Session {
+                    fork: Some(tab), ..
+                }) => return InputOutcome::Action(Action::CloseForkTab(*tab)),
+                // `x` on the goal pauses it, only while it runs
+                Some(TaskEntry::Session { fork: None, .. }) => {
+                    if self
+                        .goal_state
+                        .as_ref()
+                        .is_some_and(|g| g.status == crate::app::agent::GoalDisplayStatus::Active)
+                    {
+                        // Mid-turn a slash command only queues; cancelling pauses the goal, in the same states Ctrl+C cancels
+                        if self.cancel_turn_applies() {
+                            return InputOutcome::Action(Action::CancelTurn);
+                        }
+                        return InputOutcome::Action(Action::SendSlashCommandPreservingDraft(
+                            "/goal pause".into(),
                         ));
                     }
                 }
@@ -1246,7 +1322,7 @@ impl AgentView {
                     crate::views::modal::apply_doc_scroll_delta(scroll, lines);
                     return;
                 }
-                _ => {}
+                _ => return,
             }
         }
         if let Some(ref mut viewer) = self.block_viewer {
@@ -1276,20 +1352,7 @@ impl AgentView {
             }
             return;
         }
-        if let Some(ref mut btw) = self.btw_state
-            && matches!(btw, crate::views::btw_overlay::BtwOverlayState::Done { .. })
-            && self.last_btw_area.area() > 0
-            && self.last_btw_area.contains((col, row).into())
-        {
-            use crate::views::btw_overlay::DONE_MAX_BODY_LINES;
-            let max_body = DONE_MAX_BODY_LINES as usize;
-            let content_width = self.last_btw_area.width.saturating_sub(4) as usize;
-            let max_off = btw.max_scroll_offset(content_width, max_body);
-            if lines > 0 {
-                btw.scroll_down(lines as usize, max_off);
-            } else {
-                btw.scroll_up((-lines) as usize);
-            }
+        if self.modal_owns_input() || self.peer.dialog_open() {
             return;
         }
         if let Some(hd_area) = self.history_dropdown_area
@@ -1355,6 +1418,22 @@ impl AgentView {
             }
             return;
         }
+        if self.last_btw_area.contains((col, row).into()) {
+            if !self.no_input_overlay_pending() || self.prompt.any_dropdown_open() {
+                return;
+            }
+            let width = self.last_btw_area.width.saturating_sub(4) as usize;
+            let height = self.last_btw_area.height.saturating_sub(2) as usize;
+            if let Some(btw) = self.active_btw_state_mut() {
+                let max_offset = btw.max_scroll_offset(width, height);
+                if lines > 0 {
+                    btw.scroll_down(lines as usize, max_offset);
+                } else {
+                    btw.scroll_up(lines.unsigned_abs() as usize);
+                }
+                return;
+            }
+        }
         let target = self
             .pane_areas
             .hit_test(col, row)
@@ -1391,7 +1470,7 @@ impl AgentView {
                     }
                 }
             },
-            ActivePane::Prompt => {
+            ActivePane::Prompt | ActivePane::Btw => {
                 if self.question_view.is_some() {
                     return;
                 }

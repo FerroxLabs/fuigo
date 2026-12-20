@@ -9,6 +9,7 @@ fn voice_final_appends_to_dashboard_dispatch() {
     ensure_dashboard_state(&mut app);
     app.dashboard.as_mut().unwrap().dispatch.set_text("fix");
     app.voice_state = VoiceState::Stopping {
+        submit_snapshot: None,
         session: 1,
         target: VoiceTarget::DashboardDispatch,
         interim: None,
@@ -49,6 +50,7 @@ fn voice_final_appends_to_peek_reply_when_peek_open() {
     ));
     dash.peek_reply.set_text("reply");
     app.voice_state = VoiceState::Stopping {
+        submit_snapshot: None,
         session: 1,
         target: VoiceTarget::DashboardPeekReply(id),
         interim: None,
@@ -95,6 +97,7 @@ fn voice_final_discarded_when_peek_row_changed_after_stop() {
     app.active_view = ActiveView::AgentDashboard;
     ensure_dashboard_state(&mut app);
     app.voice_state = VoiceState::Stopping {
+        submit_snapshot: None,
         session: 1,
         target: VoiceTarget::DashboardPeekReply(AgentId(0)),
         interim: None,
@@ -130,6 +133,7 @@ fn voice_dashboard_dispatch_submit_keeps_the_recording_it_cannot_yet_have() {
     app.voice_mode_enabled = true;
     app.voice_cmd_tx = Some(tx);
     app.voice_state = VoiceState::Recording {
+        submit_snapshot: None,
         session: 1,
         hold: false,
         target: VoiceTarget::DashboardDispatch,
@@ -174,6 +178,7 @@ fn submit_cancels_pending_voice_cold_start() {
     app.voice_state = VoiceState::ColdStart {
         hold: false,
         target: VoiceTarget::DashboardDispatch,
+        submit_snapshot: None,
     };
     let _ = dispatch_dashboard_dispatch(&mut app, "ship it".into(), false);
     assert!(
@@ -191,6 +196,7 @@ fn voice_dashboard_peek_reply_submit_keeps_the_recording() {
     app.voice_mode_enabled = true;
     app.voice_cmd_tx = Some(tx);
     app.voice_state = VoiceState::Recording {
+        submit_snapshot: None,
         session: 1,
         hold: false,
         target: VoiceTarget::DashboardPeekReply(AgentId(0)),
@@ -280,6 +286,7 @@ fn voice_auto_stops_when_peek_row_changes() {
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
     app.voice_cmd_tx = Some(tx);
     app.voice_state = VoiceState::Recording {
+        submit_snapshot: None,
         session: 1,
         hold: false,
         target: VoiceTarget::DashboardPeekReply(AgentId(0)),
@@ -311,6 +318,7 @@ fn voice_suppressed_while_dashboard_popup_open() {
     assert!(!app.voice_listening());
     assert!(app.voice_recording_target().is_none());
     app.voice_state = VoiceState::Recording {
+        submit_snapshot: None,
         session: 1,
         hold: false,
         target: VoiceTarget::DashboardDispatch,
@@ -937,6 +945,7 @@ fn dashboard_confirm_worktree_applies_pending_model_and_plan() {
             model_id,
             effort: Some(fuigo_shell::sampling::types::ReasoningEffort::High),
             prev_model_id: None,
+            source: "command",
         }),
         "effort must be stashed for the shell",
     );
@@ -973,7 +982,11 @@ fn dashboard_confirm_worktree_carries_auto_permission_override() {
         })
         .expect("Auto must ride on the worktree create effect");
     assert!(app.agents[&agent_id].session.is_auto());
-    assert_eq!(app.current_ui.permission_mode.as_deref(), Some("auto"));
+    assert_ne!(
+        app.current_ui.permission_mode.as_deref(),
+        Some("auto"),
+        "R-124 (1): the agent's own Auto does not become the window default"
+    );
     assert!(!app.default_yolo);
 }
 /// Images pasted into the dispatch input survive a worktree dispatch:
@@ -1012,7 +1025,7 @@ fn dashboard_confirm_worktree_replays_pasted_images() {
         1,
         "pasted images must travel to the worktree agent",
     );
-    assert!(entry.text.contains("[Image #1]"));
+    assert!(entry.text.text.contains("[Image #1]"));
     assert_eq!(
         entry
             .chip_elements
@@ -1198,6 +1211,89 @@ fn dashboard_dispatch_send_before_paste_probe_keeps_image() {
         1,
         "the dispatched prompt carries the pasted image"
     );
+}
+/// W-TUI-42/56: an image pasted in the dispatch box lands there even when the cursor moved to a row before the clipboard
+/// answered, and the peek keeps taking keys while its own reply waits for that answer.
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn dashboard_image_paste_goes_to_the_box_that_had_focus_and_peek_keys_still_work() {
+    use crate::views::dashboard::DashboardRowId;
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    let mut app = test_app_with_agent();
+    open_dashboard(&mut app);
+    let row = DashboardRowId::TopLevel(AgentId(0));
+    let reg = crate::actions::ActionRegistry::defaults();
+    let press = |app: &mut AppView, code, modifiers| {
+        app.dashboard
+            .as_mut()
+            .unwrap()
+            .handle_input(&Event::Key(KeyEvent::new(code, modifiers)), &reg)
+    };
+    crate::clipboard::set_clipboard_probe_hook(crate::clipboard::ClipboardProbeHook::with_raster(
+        None,
+    ));
+    press(&mut app, KeyCode::Char('v'), KeyModifiers::CONTROL);
+    crate::clipboard::clear_clipboard_probe_hook();
+    let ctx = app
+        .dashboard
+        .as_ref()
+        .unwrap()
+        .pending_effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::ProbeClipboardAttachment { ctx, .. } => Some(ctx.clone()),
+            _ => None,
+        })
+        .expect("an image paste must defer a probe");
+
+    let d = app.dashboard.as_mut().unwrap();
+    d.focus_row(row.clone());
+    let fields = crate::views::dashboard::peek::compute_peek_fields(&row, &app.agents).unwrap();
+    d.set_peek(Some(crate::views::dashboard::peek::PeekPanelState::new(
+        row.clone(),
+        fields,
+    )));
+    d.peek_reply.set_text("reply");
+    let effects = dispatch(
+        Action::DashboardPeekReply {
+            row,
+            text: "reply".into(),
+            attach: false,
+        },
+        &mut app,
+    );
+    assert!(effects.is_empty());
+    assert!(app.dashboard.as_ref().unwrap().deferred_peek_send.is_some());
+    press(&mut app, KeyCode::End, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+    assert_eq!(app.dashboard.as_ref().unwrap().peek_reply.text(), "reply!");
+    let outcome = press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+    assert!(
+        matches!(
+            outcome,
+            crate::app::app_view::InputOutcome::Action(Action::DashboardStop)
+        ),
+        "got {outcome:?}"
+    );
+
+    let pasted = crate::prompt_images::from_clipboard_data(&crate::clipboard::ImageData {
+        data: vec![1, 2, 3],
+        mime_type: "image/png".into(),
+    });
+    let _ = dispatch(
+        Action::TaskComplete(TaskResult::ClipboardAttachmentProbed {
+            ctx,
+            image: crate::app::actions::ProbedAttachment::Image(pasted),
+            file_urls: None,
+        }),
+        &mut app,
+    );
+    let d = app.dashboard.as_ref().unwrap();
+    assert_eq!(d.dispatch.images.len(), 1, "the dispatch box had the focus");
+    assert!(d.peek_reply.images.is_empty());
+    assert!(d.deferred_peek_send.is_none(), "the waiting reply went out");
+    let sent = app.agents[&AgentId(0)].session.pending_prompts.back();
+    assert!(sent.is_none_or(|p| p.images.is_empty()));
 }
 /// Per-surface stashes: a dispatch send AND a peek reply stashed during the
 /// same probe window must both survive (the old single slot let the second
@@ -1549,6 +1645,123 @@ fn idle_roster_entry(session_id: &str, title: &str) -> crate::app::roster::Roste
         last_change_unix_ms: 1,
         origin: crate::app::roster::RosterOrigin::default(),
     }
+}
+/// One idle on-disk session on the open dashboard, selected, outside leader mode.
+fn app_with_selected_disk_session() -> AppView {
+    let mut app = test_app();
+    app.leader_mode = false;
+    app.dashboard_local_sessions = vec![idle_roster_entry("disk-1", "Disk row")];
+    open_dashboard(&mut app);
+    app.dashboard
+        .as_mut()
+        .unwrap()
+        .focus_row(crate::views::dashboard::DashboardRowId::Roster {
+            session_id: "disk-1".into(),
+        });
+    app
+}
+fn owner_checked(app: &mut AppView, owner: crate::app::roster::SessionOwner) {
+    let _ = dispatch_task_result(
+        crate::app::actions::TaskResult::SessionOwnerChecked {
+            session_id: "disk-1".into(),
+            owner,
+        },
+        app,
+    );
+}
+fn dashboard_toast(app: &AppView) -> String {
+    app.dashboard
+        .as_ref()
+        .unwrap()
+        .error_toast
+        .clone()
+        .unwrap_or_default()
+}
+/// A session another Fuigo has open is never deleted from here: the arm goes away and the user reads where it runs.
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn dashboard_never_deletes_a_session_open_in_another_fuigo() {
+    let mut app = app_with_selected_disk_session();
+    let first = dispatch_dashboard_stop(&mut app);
+    assert!(
+        matches!(&first[..], [Effect::CheckSessionOwner { session_id }]
+            if session_id == "disk-1"),
+        "{first:?}"
+    );
+    // A second press, or `y`, that beats the answer deletes nothing.
+    assert!(dispatch_dashboard_stop(&mut app).is_empty());
+    assert!(dispatch_dashboard_delete(&mut app).is_empty());
+    owner_checked(&mut app, crate::app::roster::SessionOwner::Elsewhere);
+    assert!(app.dashboard.as_ref().unwrap().delete_confirm.is_none());
+    let toast = dashboard_toast(&app);
+    assert!(
+        toast.contains("another Fuigo") && toast.contains("/repo") && toast.contains("there"),
+        "{toast}"
+    );
+    assert!(dispatch_dashboard_delete(&mut app).is_empty());
+    // The next press asks again instead of trusting the old answer.
+    let again = dispatch_dashboard_stop(&mut app);
+    assert!(
+        matches!(&again[..], [Effect::CheckSessionOwner { .. }]),
+        "{again:?}"
+    );
+}
+/// Nobody has it open: the second press deletes it, as before.
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn dashboard_deletes_a_free_session_on_the_second_press() {
+    let mut app = app_with_selected_disk_session();
+    let _ = dispatch_dashboard_stop(&mut app);
+    owner_checked(&mut app, crate::app::roster::SessionOwner::Free);
+    let effects = dispatch_dashboard_stop(&mut app);
+    assert!(
+        matches!(&effects[..], [Effect::DeleteSession { session_id, .. }] if session_id == "disk-1"),
+        "{effects:?}"
+    );
+}
+/// The check could not tell: nothing is deleted until the user has seen the question.
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn dashboard_asks_when_it_cannot_tell_whether_a_session_is_open() {
+    let mut app = app_with_selected_disk_session();
+    let _ = dispatch_dashboard_stop(&mut app);
+    owner_checked(&mut app, crate::app::roster::SessionOwner::Unknown);
+    app.dashboard.as_mut().unwrap().collapsed_sections.clear();
+    let screen = paint_live(&mut app);
+    assert!(screen.contains("may be open in another window") && screen.contains("Delete it?"));
+    assert!(matches!(
+        &dispatch_dashboard_delete(&mut app)[..],
+        [Effect::DeleteSession { session_id, .. }] if session_id == "disk-1"
+    ));
+    assert!(app.dashboard.as_ref().unwrap().delete_confirm.is_none());
+    assert!(dispatch_dashboard_delete(&mut app).is_empty());
+}
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn leader_delete_warns_before_confirmation() {
+    let mut app = app_with_selected_disk_session();
+    app.leader_mode = true;
+    app.leader_roster = std::mem::take(&mut app.dashboard_local_sessions);
+    assert!(dispatch_dashboard_stop(&mut app).is_empty());
+    app.dashboard.as_mut().unwrap().collapsed_sections.clear();
+    let screen = paint_live(&mut app);
+    assert!(screen.contains("may be open in another window") && screen.contains("Delete it?"));
+    assert!(dashboard_toast(&app).is_empty());
+    assert!(matches!(
+        &dispatch_dashboard_stop(&mut app)[..],
+        [Effect::DeleteSession { .. }]
+    ));
+}
+/// An answer for a row the cursor has left changes nothing.
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn a_late_owner_answer_does_not_rearm_a_delete() {
+    let mut app = app_with_selected_disk_session();
+    let _ = dispatch_dashboard_stop(&mut app);
+    app.dashboard.as_mut().unwrap().focus_new_agent_button();
+    owner_checked(&mut app, crate::app::roster::SessionOwner::Unknown);
+    let d = app.dashboard.as_ref().unwrap();
+    assert!(d.delete_confirm.is_none() && d.error_toast.is_none());
 }
 /// Without a leader there is no live roster to poll, so opening the
 /// dashboard must kick off a fetch of the local on-disk idle sessions so
@@ -1980,6 +2193,89 @@ fn seed_model(app: &mut AppView, id: &str, name: &str) {
         acp::ModelInfo::new(model_id, name.to_string()),
     );
 }
+/// `/help`, `/docs` and `/release-notes` open in an agent view (the dashboard's session overlay is one). On the full
+/// dashboard, which has no host for their windows, `/help` opens the shortcuts sheet and the others say what to do.
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn dashboard_slash_help_docs_and_release_notes_always_answer() {
+    let notes = || Action::ShowReleaseNotes {
+        title: "Release notes".into(),
+        content: "x".into(),
+    };
+    // Full dashboard
+    let mut app = test_app_with_agent();
+    open_dashboard(&mut app);
+    dispatch_dashboard_dispatch_slash(&mut app, "/help".into());
+    assert!(app.dashboard.as_ref().unwrap().shortcuts_modal.is_some());
+    for (command, action) in [
+        ("/docs", Action::OpenHowtoGuides),
+        ("/release-notes", notes()),
+    ] {
+        app.dashboard.as_mut().unwrap().error_toast = None;
+        super::super::dashboard::dashboard_slash_action(&mut app, action);
+        let toast = app.dashboard.as_ref().unwrap().error_toast.clone();
+        assert!(
+            toast
+                .as_deref()
+                .is_some_and(|t| t.contains("Open a session")),
+            "{command} must answer on the full dashboard, got {toast:?}"
+        );
+    }
+    // Session overlay
+    let id = AgentId(0);
+    dispatch(
+        Action::DashboardAttach(crate::views::dashboard::DashboardRowId::TopLevel(id)),
+        &mut app,
+    );
+    for action in [Action::OpenCommandPalette, Action::OpenHowtoGuides, notes()] {
+        app.agents[&id].active_modal = None;
+        let name = format!("{action:?}");
+        dispatch(action, &mut app);
+        assert!(
+            app.agents[&id].active_modal.is_some(),
+            "{name} in the overlay"
+        );
+    }
+}
+/// Shift+Down / Shift+Up move the cursor from group to group; Shift+Up above the first group lands on `[+ New Agent]`.
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn dashboard_select_group_jumps_between_groups() {
+    use crate::views::dashboard::{RowState, SectionKey};
+    let mut app = test_app();
+    open_dashboard(&mut app);
+    let mut working = idle_roster_entry("w", "working");
+    working.activity = crate::app::roster::RosterActivity::Working;
+    app.leader_mode = false;
+    app.dashboard_local_sessions = vec![
+        working,
+        idle_roster_entry("a", "one"),
+        idle_roster_entry("b", "two"),
+    ];
+    app.dashboard.as_mut().unwrap().collapsed_sections.clear();
+    let mut jump = |next| {
+        dispatch(Action::DashboardSelectGroup { next }, &mut app);
+        let d = app.dashboard.as_ref().unwrap();
+        (d.selected_section, d.new_agent_button_focused)
+    };
+    assert_eq!(
+        jump(true),
+        (Some(SectionKey::State(RowState::Working)), false)
+    );
+    assert_eq!(
+        jump(true),
+        (Some(SectionKey::State(RowState::Inactive)), false)
+    );
+    assert_eq!(
+        jump(true),
+        (Some(SectionKey::State(RowState::Inactive)), false)
+    );
+    assert_eq!(
+        jump(false),
+        (Some(SectionKey::State(RowState::Working)), false)
+    );
+    assert_eq!(jump(false), (None, true));
+}
 /// `/model <name>` on the dashboard stages the model for the next
 /// spawned agent instead of dispatching a (session-scoped) switch.
 #[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
@@ -2124,16 +2420,16 @@ fn dashboard_plan_description_transforms_snapshot_and_chip_ranges() {
     let _ = dispatch_dashboard_dispatch_slash(&mut app, command);
     let agent = app.agents.values().next().expect("plan session");
     let queued = agent.session.pending_prompts.back().expect("plan prompt");
-    assert!(!queued.text.starts_with("/plan"));
-    assert!(queued.text.starts_with("line one"));
-    assert!(queued.text.contains("[Image #1]"));
+    assert!(!queued.text.text.starts_with("/plan"));
+    assert!(queued.text.text.starts_with("line one"));
+    assert!(queued.text.text.contains("[Image #1]"));
     assert_eq!(queued.images.len(), 1);
     assert_eq!(queued.chip_elements.len(), 2);
     assert!(
         queued
             .chip_elements
             .iter()
-            .all(|chip| chip.range.end <= queued.text.len())
+            .all(|chip| chip.range.end <= queued.text.text.len())
     );
     assert_eq!(
         agent.deferred_session_mode,
@@ -2191,6 +2487,39 @@ fn dashboard_does_not_advertise_or_dispatch_doctor() {
         let effects = dispatch_dashboard_dispatch_slash(&mut app, command);
         assert!(effects.is_empty(), "must not enqueue spawn effects");
         assert_eq!(app.agents.len(), 3, "must not add an agent");
+        let dashboard = app.dashboard.as_ref().unwrap();
+        assert_eq!(dashboard.dispatch.text(), "");
+        assert_eq!(dashboard.error_toast.as_deref(), Some(expected.as_str()));
+    }
+}
+/// With no session there are no task ids to tell a control from a prompt: `/loop pause|resume|run <id>` on the
+/// dashboard stays a control and asks for a session, instead of opening one with the text as its first prompt.
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn dashboard_loop_task_controls_ask_for_a_session() {
+    let mut app = three_agent_app();
+    open_dashboard(&mut app);
+    // As the shell advertises it: `/loop` needs the scheduler tool.
+    app.dashboard
+        .as_mut()
+        .unwrap()
+        .dispatch
+        .slash_controller
+        .registry_mut()
+        .set_available_tools(std::collections::HashSet::from([
+            fuigo_tools::implementations::fuigo_build::SCHEDULER_CREATE_TOOL_NAME.to_string(),
+        ]));
+    let expected = format!(
+        "{} Open a session to manage its scheduled tasks",
+        crate::glyphs::ballot_x()
+    );
+    for command in ["/loop pause t1", "/loop resume t1", "/loop run t1"] {
+        let effects = dispatch_dashboard_dispatch_slash(&mut app, command.into());
+        assert!(
+            effects.is_empty(),
+            "{command} must not enqueue spawn effects: {effects:?}"
+        );
+        assert_eq!(app.agents.len(), 3, "{command} must not add an agent");
         let dashboard = app.dashboard.as_ref().unwrap();
         assert_eq!(dashboard.dispatch.text(), "");
         assert_eq!(dashboard.error_toast.as_deref(), Some(expected.as_str()));
@@ -2839,18 +3168,22 @@ fn dashboard_dispatch_auto_sets_classifier_without_changing_globals() {
 }
 #[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
 #[test]
-fn dashboard_dispatch_auto_attach_syncs_mirror_and_new_inherits_auto() {
+fn dashboard_dispatch_auto_attach_keeps_the_window_default_for_new() {
     use crate::views::dashboard::DashboardDispatchMode;
     let mut app = test_app();
     app.current_ui.permission_mode = Some("ask".into());
     open_dashboard(&mut app);
     app.dashboard.as_mut().unwrap().pending_mode = DashboardDispatchMode::Auto;
     let _ = dispatch_dashboard_dispatch(&mut app, "do the thing".into(), true);
-    assert_eq!(app.current_ui.permission_mode.as_deref(), Some("auto"));
+    assert!(
+        app.agents[&AgentId(0)].session.is_auto(),
+        "the dispatched agent runs Auto"
+    );
+    assert_eq!(app.current_ui.permission_mode.as_deref(), Some("ask"));
     let _ = dispatch_new_session_inner(&mut app, None);
     assert!(
-        app.agents[&AgentId(1)].session.is_auto(),
-        "/new must inherit the active attached agent's Auto mirror"
+        !app.agents[&AgentId(1)].session.is_auto(),
+        "R-124 (1): /new starts in the window default, not the attached agent's mode"
     );
 }
 #[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
@@ -2981,6 +3314,7 @@ fn dashboard_dispatch_applies_pending_model_and_plan() {
             model_id,
             effort: Some(fuigo_shell::sampling::types::ReasoningEffort::High),
             prev_model_id: None,
+            source: "command",
         }),
         "effort must be stashed for the shell"
     );
@@ -3023,6 +3357,7 @@ fn dashboard_new_agent_button_applies_pending_model_and_plan() {
             model_id,
             effort: Some(fuigo_shell::sampling::types::ReasoningEffort::High),
             prev_model_id: None,
+            source: "command",
         }),
         "effort must be stashed for the shell"
     );
@@ -3043,7 +3378,11 @@ fn dashboard_new_agent_button_carries_auto_permission_override() {
     let effects = dispatch(Action::DashboardCreateNewAgentWithDetail, &mut app);
     let new_id = *app.agents.keys().next().unwrap();
     assert!(app.agents[&new_id].session.is_auto());
-    assert_eq!(app.current_ui.permission_mode.as_deref(), Some("auto"));
+    assert_ne!(
+        app.current_ui.permission_mode.as_deref(),
+        Some("auto"),
+        "R-124 (1): the agent's own Auto does not become the window default"
+    );
     assert!(effects.iter().any(|effect| matches!(
         effect,
         Effect::CreateSession {
@@ -4633,7 +4972,10 @@ fn dashboard_toggle_auto_approve_flips_yolo_on_selected_agent() {
     if let Some(d) = app.dashboard.as_mut() {
         d.focus_row(crate::views::dashboard::DashboardRowId::TopLevel(id));
     }
-    let _ = dispatch_dashboard_toggle_auto_approve(&mut app);
+    let effects = dispatch_dashboard_toggle_auto_approve(&mut app);
+    // R-140: turning YOLO on waits for the leader's confirmation.
+    assert!(!app.agents.get(&id).unwrap().session.yolo_mode, "pending");
+    confirm_mode_changes(&mut app, &effects);
     assert!(
         app.agents.get(&id).unwrap().session.yolo_mode,
         "first toggle must turn YOLO on",
@@ -5961,6 +6303,7 @@ fn dashboard_stop_bg_work_row_stops_without_arming() {
                 human_schedule: "every 5m".into(),
                 created_at: std::time::Instant::now(),
                 next_fire_at: None,
+                paused: false,
                 tag: "loop".into(),
                 last_subagent_id: None,
             },
@@ -6111,7 +6454,7 @@ fn dashboard_stop_running_workflow_row_stops_the_workflow() {
     let sent: Vec<&str> = effects
         .iter()
         .filter_map(|e| match e {
-            Effect::SendPrompt { text, .. } => Some(text.as_str()),
+            Effect::SendPrompt { text, .. } => Some(text.text.as_str()),
             _ => None,
         })
         .collect();
@@ -6238,6 +6581,35 @@ fn dashboard_delete_top_level_without_session_id_toasts() {
         Some("No session history to delete"),
     );
 }
+fn peek_enter() -> (crossterm::event::KeyEvent, Instant) {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    (
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        Instant::now() + std::time::Duration::from_secs(2),
+    )
+}
+
+fn paint_permission_peek(app: &mut AppView) {
+    use crate::views::dashboard::{DashboardRowId, render_dashboard};
+    let d = app.dashboard.as_mut().unwrap();
+    d.focus_row(DashboardRowId::TopLevel(AgentId(0)));
+    let area = ratatui::layout::Rect::new(0, 0, 80, 40);
+    render_dashboard(
+        &mut ratatui::buffer::Buffer::empty(area),
+        area,
+        d,
+        &mut app.agents,
+        &app.registry,
+        None,
+        &[],
+        false,
+        None,
+        false,
+        None,
+        None,
+    );
+}
+
 /// Happy path: matching ids, so no panic and the queue is popped.
 /// Also assert the response was actually sent through
 /// the oneshot (not just popped). A regression that pops without
@@ -6248,12 +6620,15 @@ fn dashboard_permission_select_happy_path() {
     let mut app = test_app_with_agent();
     let agent = app.agents.get_mut(&AgentId(0)).unwrap();
     let mut rx = push_synthetic_permission(agent, 42, vec![("allow", "Allow")]);
+    mark_agent_nonempty(&mut app, AgentId(0));
     open_dashboard(&mut app);
+    paint_permission_peek(&mut app);
     let _ = dispatch_dashboard_permission_select(
         &mut app,
         crate::views::dashboard::DashboardRowId::TopLevel(AgentId(0)),
         42,
         acp::PermissionOptionId::new(std::sync::Arc::from("allow")),
+        peek_enter(),
     );
     assert!(app.agents[&AgentId(0)].permission_queue.is_empty());
     let resp = rx
@@ -6302,6 +6677,7 @@ fn dashboard_permission_select_drops_stale_request() {
         crate::views::dashboard::DashboardRowId::TopLevel(AgentId(0)),
         123,
         acp::PermissionOptionId::new(std::sync::Arc::from("allow")),
+        peek_enter(),
     );
     assert_eq!(app.agents[&AgentId(0)].permission_queue.len(), 1);
     let d = app.dashboard.as_ref().unwrap();
@@ -6334,6 +6710,7 @@ fn dashboard_permission_select_for_missing_row_clears_peek() {
         crate::views::dashboard::DashboardRowId::TopLevel(AgentId(99)),
         1,
         acp::PermissionOptionId::new(std::sync::Arc::from("allow")),
+        peek_enter(),
     );
     assert!(effects.is_empty());
     let d = app.dashboard.as_ref().unwrap();
@@ -6392,7 +6769,9 @@ fn dashboard_peek_reply_to_idle_agent_sends() {
         false,
     );
     assert_eq!(effects.len(), 1);
-    assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text == "please continue"));
+    assert!(
+        matches!(&effects[0], Effect::SendPrompt { text, .. } if text.text == "please continue")
+    );
     assert!(app.agents[&AgentId(0)].session.state.is_turn_running());
     assert_eq!(app.agents[&AgentId(0)].session.queue_len(), 0);
     assert!(app.dashboard.as_ref().unwrap().peek_reply.text().is_empty());
@@ -6570,15 +6949,15 @@ fn dashboard_peek_reply_image_with_whitespace_survives_rewind_restore() {
         .expect("idle send sets in_flight_prompt");
     for chip in &stashed.chip_elements {
         assert!(
-            chip.range.end <= stashed.text.len(),
+            chip.range.end <= stashed.text.text.len(),
             "chip range {:?} out of bounds for stored text {:?} (len {})",
             chip.range,
             stashed.text,
-            stashed.text.len()
+            stashed.text.text.len()
         );
     }
     let agent = app.agents.get_mut(&AgentId(0)).unwrap();
-    agent.prompt.set_text(&stashed.text);
+    agent.prompt.set_text(&stashed.text.text);
     agent.prompt.restore_chip_elements(&stashed.chip_elements);
     agent.prompt.set_images(stashed.images);
     assert!(agent.prompt.text().contains("[Image #1]"));
@@ -7108,4 +7487,533 @@ fn dashboard_slash_loop_without_prompt_shows_usage_not_a_new_session() {
         .as_deref()
         .expect("usage must be shown");
     assert!(toast.contains("/loop"), "usage names the command: {toast}");
+}
+
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn r329_peek_grant_needs_a_fresh_enter_after_its_own_paint() {
+    use crate::app::app_view::PasteProvenance;
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use std::time::Duration;
+
+    let mut app = test_app_with_agent();
+    mark_agent_nonempty(&mut app, AgentId(0));
+    let mut rx = push_synthetic_permission(
+        app.agents.get_mut(&AgentId(0)).unwrap(),
+        42,
+        vec![("allow", "Allow")],
+    );
+    open_dashboard(&mut app);
+    let before = Instant::now() - Duration::from_secs(2);
+    paint_permission_peek(&mut app);
+    let mut send = |key, at| {
+        if let InputOutcome::Action(action) = app.handle_input_at_with_paste_provenance(
+            &Event::Key(key),
+            at,
+            PasteProvenance::Terminal,
+        ) {
+            dispatch(action, &mut app);
+        }
+    };
+    send(
+        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+        before,
+    );
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    send(enter, before);
+    assert!(rx.try_recv().is_err());
+    let later = Instant::now() + Duration::from_secs(2);
+    send(
+        KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..enter
+        },
+        later,
+    );
+    assert!(rx.try_recv().is_err());
+    send(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+        later + Duration::from_secs(2),
+    );
+    assert!(rx.try_recv().is_err());
+    send(enter, later + Duration::from_secs(4));
+    assert!(rx.try_recv().unwrap().is_ok());
+}
+
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn peek_grant_waits_for_typing_to_stop_when_permission_replaces_reply() {
+    use crate::app::app_view::PasteProvenance;
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use std::time::Duration;
+
+    let send = |app: &mut AppView, code, at| {
+        let event = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        if let InputOutcome::Action(action) =
+            app.handle_input_at_with_paste_provenance(&event, at, PasteProvenance::Terminal)
+        {
+            dispatch(action, app);
+        }
+    };
+    let mut app = test_app_with_agent();
+    mark_agent_nonempty(&mut app, AgentId(0));
+    open_dashboard(&mut app);
+    paint_permission_peek(&mut app);
+    send(&mut app, KeyCode::Char('i'), Instant::now());
+    let mut rx = push_synthetic_permission(
+        app.agents.get_mut(&AgentId(0)).unwrap(),
+        42,
+        vec![("allow", "Allow")],
+    );
+    paint_permission_peek(&mut app);
+    let painted = Instant::now();
+    for (i, c) in "tem 1".chars().enumerate() {
+        send(
+            &mut app,
+            KeyCode::Char(c),
+            painted + Duration::from_millis(i as u64 * 100),
+        );
+    }
+    send(
+        &mut app,
+        KeyCode::Enter,
+        painted + Duration::from_millis(500),
+    );
+    assert!(rx.try_recv().is_err(), "Enter during typing must not grant");
+    send(&mut app, KeyCode::Enter, painted + Duration::from_secs(2));
+    assert!(rx.try_recv().unwrap().is_ok());
+}
+
+const DASH_HOST: &str = "0123456789abcdef0123456789abcdef";
+fn fake_live(i: usize) -> fuigo_peer::RosterRow {
+    let sid = format!("s-{i}");
+    fuigo_peer::RosterRow {
+        address: fuigo_peer::Address::new(DASH_HOST, &sid, 1).unwrap(),
+        session_ref: sid,
+        title: format!("agent {i}"),
+        cwd: format!("/work/{i}"),
+        repo_key: Some(format!("{:016x}", i % 2)),
+        repo_name: Some(format!("repo {}", i % 2)),
+        is_worktree: i > 1,
+        model_id: None,
+        activity: fuigo_peer::RosterActivity::NeedsInput,
+        pending: Some("Allow edit?".into()),
+        last_turn_summary: None,
+        last_change_unix_ms: 100 + i as i64,
+        pid: 123,
+    }
+}
+fn feed_registry(app: &mut AppView, answer: fuigo_shell::agent::HostRoster) {
+    let _ = dispatch_task_result(
+        TaskResult::DashboardRegistry(vec![(fuigo_peer::HostId::new(DASH_HOST).unwrap(), answer)]),
+        app,
+    );
+}
+fn paint_live(app: &mut AppView) -> String {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let area = Rect::new(0, 0, 110, 40);
+    let mut buf = Buffer::empty(area);
+    let _ = crate::views::dashboard::render_dashboard(
+        &mut buf,
+        area,
+        app.dashboard.as_mut().unwrap(),
+        &mut app.agents,
+        &crate::actions::ActionRegistry::defaults(),
+        None,
+        if app.leader_mode {
+            &app.leader_roster
+        } else {
+            &app.dashboard_local_sessions
+        },
+        false,
+        None,
+        false,
+        None,
+        None,
+    );
+    buf.content.iter().map(|c| c.symbol()).collect()
+}
+fn dash_key(app: &mut AppView, key: crossterm::event::KeyCode) -> Vec<Effect> {
+    use crossterm::event::{Event, KeyEvent, KeyModifiers};
+    let outcome = app.dashboard.as_mut().unwrap().handle_input(
+        &Event::Key(KeyEvent::new(key, KeyModifiers::NONE)),
+        &crate::actions::ActionRegistry::defaults(),
+    );
+    if let InputOutcome::Action(action) = outcome {
+        dispatch(action, app)
+    } else {
+        vec![]
+    }
+}
+fn live_id(i: usize) -> crate::views::dashboard::DashboardRowId {
+    crate::views::dashboard::DashboardRowId::Roster {
+        session_id: format!("s-{i}"),
+    }
+}
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn dashboard_lists_both_registry_pages_groups_worktrees_and_prefers_local_agents() {
+    use crate::views::dashboard::{DashboardRowId, Grouping};
+    let mut app = test_app_with_agent();
+    mark_agent_nonempty(&mut app, AgentId(0));
+    app.agents.get_mut(&AgentId(0)).unwrap().session.session_id =
+        Some(acp::SessionId::new("local"));
+    app.dashboard_local_sessions = vec![idle_roster_entry("s-0", "stale")];
+    app.leader_mode = false;
+    open_dashboard(&mut app);
+    let mut rows: Vec<_> = (0..20).map(fake_live).collect();
+    let mut local = fake_live(21);
+    local.session_ref = "local".into();
+    local.address = fuigo_peer::Address::new(DASH_HOST, "local", 1).unwrap();
+    rows.push(local);
+    feed_registry(&mut app, fuigo_shell::agent::HostRoster::Rows(rows));
+    let d = app.dashboard.as_mut().unwrap();
+    d.grouping = Grouping::Repo;
+    let visible = d.rows(&app.agents, &app.dashboard_local_sessions, false, None);
+    assert_eq!(visible.len(), 21);
+    assert!(
+        visible
+            .iter()
+            .any(|r| r.id == DashboardRowId::TopLevel(AgentId(0)))
+    );
+    let peers: Vec<_> = visible
+        .iter()
+        .filter(|r| matches!(r.id, DashboardRowId::Roster { .. }))
+        .map(|r| r.id.clone())
+        .collect();
+    assert_eq!(
+        peers,
+        [0, 1]
+            .into_iter()
+            .flat_map(|k| (0..20).rev().filter(move |i| i % 2 == k).map(live_id))
+            .collect::<Vec<_>>()
+    );
+    assert!(!visible.iter().any(|r| r.label == "stale"));
+}
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn planted_rows_are_escaped_read_only_and_stop_only_on_double_x_to_the_serving_host() {
+    use crossterm::event::KeyCode::{Char, Enter};
+    let mut app = test_app();
+    app.leader_mode = false;
+    open_dashboard(&mut app);
+    let mut row = fake_live(0);
+    row.title = "bad\x1b[2J\u{202e}".into();
+    feed_registry(&mut app, fuigo_shell::agent::HostRoster::Rows(vec![row]));
+    let d = app.dashboard.as_mut().unwrap();
+    d.focus_row(live_id(0));
+    d.list_focused = true;
+    let text = paint_live(&mut app);
+    assert!(text.contains("bad") && !text.contains(['\x1b', '\u{202e}']));
+    assert!(text.contains("Allow edit?") && text.contains("NeedsInput"));
+    assert!(app.dashboard.as_ref().unwrap().peek_reply_rect.is_none());
+    assert!(dash_key(&mut app, Enter).is_empty());
+    assert!(dashboard_toast(&app).contains("running in another Fuigo (pid 123)"));
+    assert!(dispatch_dashboard_stop(&mut app).is_empty());
+    assert!(app.dashboard.as_ref().unwrap().delete_confirm.is_none());
+    assert!(dash_key(&mut app, Char('x')).is_empty());
+    assert!(
+        matches!(&dash_key(&mut app,Char('x'))[..],[Effect::StopRemote { host, session_id }] if host.as_str()==DASH_HOST && session_id=="s-0")
+    );
+}
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn remote_peek_can_page_through_all_forty_items() {
+    use crossterm::event::KeyCode::{PageDown, PageUp};
+    let mut app = test_app();
+    app.leader_mode = false;
+    open_dashboard(&mut app);
+    let row = fake_live(0);
+    feed_registry(
+        &mut app,
+        fuigo_shell::agent::HostRoster::Rows(vec![row.clone()]),
+    );
+    let d = app.dashboard.as_mut().unwrap();
+    d.focus_row(live_id(0));
+    d.list_focused = true;
+    d.tail = Some((
+        row.address,
+        row.last_change_unix_ms,
+        (0..40).map(|i| format!("line {i:02}")).collect(),
+    ));
+    let text = paint_live(&mut app);
+    assert!(text.contains("line 39") && !text.contains("line 00"));
+    for (key, expected) in [(PageUp, "line 00"), (PageDown, "line 39")] {
+        for _ in 0..40 {
+            assert!(dash_key(&mut app, key).is_empty());
+            if paint_live(&mut app).contains(expected) {
+                break;
+            }
+        }
+        assert!(paint_live(&mut app).contains(expected));
+    }
+}
+
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn older_fuigo_rows_are_name_only_without_stop() {
+    let mut app = test_app();
+    app.leader_mode = false;
+    open_dashboard(&mut app);
+    feed_registry(
+        &mut app,
+        fuigo_shell::agent::HostRoster::Legacy(vec![fuigo_peer::SessionRow {
+            address: fake_live(0).address,
+            session_ref: "s-0".into(),
+            name: "previous".into(),
+        }]),
+    );
+    let d = app.dashboard.as_mut().unwrap();
+    d.focus_row(live_id(0));
+    d.list_focused = true;
+    let text = paint_live(&mut app);
+    assert!(text.contains("older Fuigo") && text.contains("previous"));
+    for _ in 0..2 {
+        assert!(dash_key(&mut app, crossterm::event::KeyCode::Char('x')).is_empty());
+    }
+}
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn unseen_change_shows_dot_until_peek_and_u_toggles_it() {
+    use crossterm::event::KeyCode::Char;
+    let mut app = test_app();
+    app.leader_mode = false;
+    open_dashboard(&mut app);
+    let mut row = fake_live(0);
+    app.dashboard
+        .as_mut()
+        .unwrap()
+        .seen
+        .insert("s-0".into(), 99);
+    row.activity = fuigo_peer::RosterActivity::Working;
+    feed_registry(
+        &mut app,
+        fuigo_shell::agent::HostRoster::Rows(vec![row.clone()]),
+    );
+    assert!(!paint_live(&mut app).contains("● agent 0"));
+    row.activity = fuigo_peer::RosterActivity::Idle;
+    feed_registry(&mut app, fuigo_shell::agent::HostRoster::Rows(vec![row]));
+    assert!(paint_live(&mut app).contains("● agent 0"));
+    let d = app.dashboard.as_mut().unwrap();
+    d.focus_row(live_id(0));
+    d.list_focused = true;
+    assert!(!paint_live(&mut app).contains("● agent 0"));
+    let _ = dash_key(&mut app, Char('u'));
+    assert!(paint_live(&mut app).contains("● agent 0"));
+    let _ = dash_key(&mut app, Char('u'));
+    assert!(!paint_live(&mut app).contains("● agent 0"));
+}
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn search_miss_opens_past_sessions_seeded_with_the_query() {
+    let mut app = test_app();
+    app.leader_mode = false;
+    open_dashboard(&mut app);
+    let d = app.dashboard.as_mut().unwrap();
+    d.enter_search_mode();
+    d.dispatch.set_text("missing");
+    d.filter = crate::views::dashboard::Filter::Substring("missing".into());
+    assert!(paint_live(&mut app).contains("Search past sessions for 'missing'"));
+    let effects = dash_key(&mut app, crossterm::event::KeyCode::Enter);
+    assert!(matches!(app.active_view, ActiveView::Welcome));
+    assert_eq!(app.session_picker_state.query(), "missing");
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::FetchSessionList { .. }))
+    );
+}
+
+#[test]
+#[allow(clippy::disallowed_methods, reason = "test-owned replay fixture")]
+fn remote_peek_reads_only_the_last_forty_transcript_items() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = fuigo_config::sessions_cwd_dir_in(home.path(), "/work").join("s");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lines = (0..43).map(|i| serde_json::json!({
+        "timestamp":1, "method":"session/update", "params":{"sessionId":"s","update":{
+            "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("item {i}")}
+        }}
+    }).to_string()).collect::<Vec<_>>().join("\n");
+    std::fs::write(dir.join("updates.jsonl"), lines).unwrap();
+    let tail = crate::app::roster::remote_tail(home.path(), "s", "/work");
+    assert_eq!(tail.len(), 40);
+    assert_eq!(tail[0], "item 3");
+    assert_eq!(tail[39], "item 42");
+}
+
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn dashboard_read_marks_drain_without_workspace_membership_and_survive_reopen() {
+    let mut app = test_app();
+    app.leader_mode = false;
+    open_dashboard(&mut app);
+    assert!(!app.workspace_dashboard_enabled);
+    assert!(matches!(
+        &app.dashboard_effects()[..],
+        [Effect::SyncDashboardSeen { store: None, .. }]
+    ));
+    assert!(app.dashboard_effects().is_empty());
+    let home = tempfile::tempdir().unwrap();
+    let db = fuigo_dashboard_store::default_db_path(home.path());
+    let mut store = Some(fuigo_dashboard_store::WorkspaceStore::open(&db).unwrap());
+    crate::app::roster::sync_seen(
+        &mut store,
+        std::collections::HashMap::from([("s".into(), 5)]),
+        Some(crate::views::dashboard::Grouping::Repo),
+    )
+    .unwrap();
+    drop(store);
+    let reopened = fuigo_dashboard_store::WorkspaceStore::open(&db).unwrap();
+    assert_eq!(
+        reopened.seen().unwrap()[&fuigo_dashboard_store::SessionId::new("s").unwrap()],
+        5
+    );
+    assert!(reopened.snapshot().unwrap().members.is_empty());
+    assert_eq!(
+        reopened.snapshot().unwrap().grouping,
+        fuigo_dashboard_store::Grouping::Repo
+    );
+}
+
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn registry_poll_only_runs_on_the_open_nonleader_dashboard() {
+    let mut app = test_app();
+    app.leader_mode = false;
+    assert!(app.dashboard_poll().is_empty());
+    open_dashboard(&mut app);
+    assert!(matches!(
+        &app.dashboard_poll()[..],
+        [
+            Effect::FetchDashboardRegistry,
+            Effect::FetchDashboardSessions
+        ]
+    ));
+    app.workspace_dashboard_enabled = true;
+    assert!(matches!(
+        &app.dashboard_poll()[..],
+        [Effect::FetchDashboardRegistry]
+    ));
+    app.leader_mode = true;
+    assert!(!app.dashboard_poll_enabled());
+    assert!(app.dashboard_poll().is_empty());
+    app.workspace_dashboard_enabled = false;
+    assert!(matches!(&app.dashboard_poll()[..], [Effect::FetchRoster]));
+    app.leader_mode = false;
+    let _ = dispatch_exit_dashboard(&mut app);
+    assert!(app.dashboard_poll().is_empty());
+}
+
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn remote_stop_confirmation_does_not_follow_the_id_to_a_new_host() {
+    use crossterm::event::KeyCode::Char;
+    let mut app = test_app();
+    app.leader_mode = false;
+    open_dashboard(&mut app);
+    feed_registry(
+        &mut app,
+        fuigo_shell::agent::HostRoster::Rows(vec![fake_live(0)]),
+    );
+    app.dashboard.as_mut().unwrap().focus_row(live_id(0));
+    assert!(dash_key(&mut app, Char('x')).is_empty());
+    let other = "fedcba9876543210fedcba9876543210";
+    let mut moved = fake_live(0);
+    moved.address = fuigo_peer::Address::new(other, "s-0", 2).unwrap();
+    let _ = dispatch_task_result(
+        TaskResult::DashboardRegistry(vec![(
+            fuigo_peer::HostId::new(other).unwrap(),
+            fuigo_shell::agent::HostRoster::Rows(vec![moved]),
+        )]),
+        &mut app,
+    );
+    assert!(dash_key(&mut app, Char('x')).is_empty());
+    assert!(
+        matches!(&dash_key(&mut app, Char('x'))[..],[Effect::StopRemote { host, .. }] if host.as_str() == other)
+    );
+}
+
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn opening_a_saved_session_marks_its_last_change_read() {
+    let mut app = app_with_selected_disk_session();
+    app.dashboard_local_sessions[0].last_change_unix_ms = 246;
+    let _ = paint_live(&mut app);
+    let id = crate::views::dashboard::DashboardRowId::Roster {
+        session_id: "disk-1".into(),
+    };
+    let _ = dispatch_dashboard_attach(&mut app, id);
+    assert_eq!(app.dashboard.as_ref().unwrap().dirty_seen["disk-1"], 246);
+}
+
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn r419_dashboard_dictation_brought_back_by_yank_or_undo_is_not_a_command() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    let ctrl = KeyModifiers::CONTROL;
+    for restore in [
+        [KeyCode::Char('u'), KeyCode::Char('y')],
+        [KeyCode::Char('w'), KeyCode::Char('z')],
+    ] {
+        let mut app = test_app_with_agent();
+        open_dashboard(&mut app);
+        app.voice_state = VoiceState::Stopping {
+            submit_snapshot: None,
+            session: 1,
+            target: VoiceTarget::DashboardDispatch,
+            interim: None,
+        };
+        crate::voice::handle_voice_event(
+            &mut app,
+            fuigo_voice::VoiceEvent::UtteranceFinal {
+                session: 1,
+                text: "/model".into(),
+            },
+        );
+        let reg = crate::actions::ActionRegistry::defaults();
+        let d = app.dashboard.as_mut().unwrap();
+        assert!(d.dispatch.dictated());
+        // The box has the focus, as after a click or Tab into it.
+        d.list_focused = false;
+        let _ = d.handle_input(&Event::Key(KeyEvent::new(restore[0], ctrl)), &reg);
+        let emptied = (d.dispatch.text().to_owned(), d.dispatch.dictated());
+        let _ = d.handle_input(&Event::Key(KeyEvent::new(restore[1], ctrl)), &reg);
+        assert_eq!(emptied, (String::new(), false), "{restore:?}");
+        assert_eq!(d.dispatch.text(), "model", "{restore:?}");
+        let outcome = d.handle_input(
+            &Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &reg,
+        );
+        assert!(
+            matches!(&outcome, InputOutcome::Action(Action::DashboardDispatch { text, .. }) if text == "model"),
+            "{restore:?}: the restored dictation was routed as a command: {outcome:?}"
+        );
+    }
+}
+
+// R-426 note 3: the dashboard send merges what a live preview landed into what it sends, and a spoken command is text.
+#[serial_test::serial(FUIGO_AGENT_DASHBOARD)]
+#[test]
+fn r426_a_dashboard_dispatch_with_a_live_slash_preview_sends_the_words() {
+    let mut app = test_app();
+    open_dashboard(&mut app);
+    app.voice_mode_enabled = true;
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    app.voice_cmd_tx = Some(tx);
+    app.voice_state = VoiceState::Recording {
+        submit_snapshot: None,
+        session: 1,
+        hold: false,
+        target: VoiceTarget::DashboardDispatch,
+        interim: Some("/model".into()),
+    };
+    let _ = dispatch_dashboard_dispatch(&mut app, String::new(), false);
+    let new_id = *app
+        .agents
+        .keys()
+        .next()
+        .expect("the dispatch made an agent");
+    let row = app.agents[&new_id].session.pending_prompts.back().unwrap();
+    assert_eq!(row.text.text, "model");
 }

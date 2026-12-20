@@ -10,14 +10,16 @@
 //!   registry that fire after every tool call.
 //!
 //! This module contains the cross-cutting reminders:
-//! - [`LspDiagnosticsReminder`], [`SkillDiscoveryReminder`], [`TaskCompletionReminder`]
+//! - [`InstructionReminder`], [`LspDiagnosticsReminder`], [`SkillDiscoveryReminder`], [`TaskCompletionReminder`]
 //!
 //! All reminders are collected and appended in `call_new_tool()`.
 
+pub mod instructions;
 pub mod lsp_diagnostics;
 pub mod skill_discovery;
 pub mod task_completion;
 
+pub use instructions::InstructionReminder;
 pub use lsp_diagnostics::LspDiagnosticsReminder;
 pub use skill_discovery::SkillDiscoveryReminder;
 pub use task_completion::TaskCompletionReminder;

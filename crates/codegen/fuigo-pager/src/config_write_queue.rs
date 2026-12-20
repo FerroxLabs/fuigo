@@ -54,7 +54,7 @@ static PENDING_FAILURES: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
 pub struct WriteFailure {
     /// 0 for a failure that was never pending (the write never ran).
     id: u64,
-    message: String,
+    pub(crate) message: String,
 }
 
 impl WriteFailure {

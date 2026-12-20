@@ -9,7 +9,7 @@ impl SessionActor {
             .as_deref()
             .is_some_and(crate::agent::auth_method::is_session_based_method)
     }
-    pub(super) fn to_acp_error(&self, err: SamplingError) -> acp::Error {
+    pub(in crate::session) fn to_acp_error(&self, err: SamplingError) -> acp::Error {
         if err.is_auth_error() {
             let method_guard = self.auth_method_id.load();
             let method = method_guard.as_deref();
@@ -39,6 +39,7 @@ impl SessionActor {
     pub(super) async fn initialize(&self, system_prompt: String) {
         let bridge = self.agent.borrow().tool_bridge().clone();
         bridge.on_skill_discovery_clear().await;
+        bridge.on_agents_md_compaction().await;
         save_system_prompt(
             &self.session_info,
             self.rebuild_spec.session_writer.as_ref(),
@@ -347,6 +348,14 @@ impl SessionActor {
             self.persist_announcement_state().await;
             return;
         };
+        if self.store_or_queue_user_item(item) {
+            self.persist_announcement_state().await;
+        }
+    }
+    /// Stores a user item now, or, while a turn runs, queues it for `flush_pending_skill_reminders`: a store in the middle of a
+    /// tool batch would repair the calls still waiting for a result with a made-up "cancelled by the user" result.
+    /// Returns true when the item was stored now.
+    pub(super) fn store_or_queue_user_item(&self, item: ConversationItem) -> bool {
         let turn_running = self.current_prompt_id.lock().map_or_else(
             |poisoned| poisoned.into_inner().is_some(),
             |guard| guard.is_some(),
@@ -355,8 +364,8 @@ impl SessionActor {
             self.pending_skill_reminders.lock().push(item);
         } else {
             self.chat_state_handle.push_user_message(item);
-            self.persist_announcement_state().await;
         }
+        !turn_running
     }
     #[tracing::instrument(level = "debug", skip_all)]
     pub(super) async fn flush_pending_skill_reminders(&self) {
@@ -487,15 +496,30 @@ impl SessionActor {
             tracing::debug!("Model metadata refresh: no update or fetch failed");
             return;
         };
+        self.apply_refreshed_metadata(
+            &current_config,
+            new_context_window,
+            new_max_completion_tokens,
+        );
+    }
+    /// Applies what the idle refresh fetched. The window goes through the one setter, so a user's window stays (R-48).
+    pub(super) fn apply_refreshed_metadata(
+        &self,
+        current_config: &fuigo_sampling_types::SamplingConfig,
+        new_context_window: Option<std::num::NonZeroU64>,
+        new_max_completion_tokens: Option<u32>,
+    ) {
         let mut config_changed = false;
         let mut updated_config = current_config.clone();
-        if current_config.context_window != new_context_window
+        if let Some(new_context_window) =
+            new_context_window.map(|report| self.runtime_window(current_config, report))
+            && new_context_window < current_config.context_window
             && !self.is_context_window_fixed(current_config.context_window)
         {
             tracing::info!(
                 old_context_window = current_config.context_window.get(),
                 new_context_window = new_context_window.get(),
-                "Context window updated on session resume"
+                "Context window lowered on session resume"
             );
             updated_config.context_window = new_context_window;
             config_changed = true;
@@ -532,25 +556,23 @@ impl SessionActor {
         let mut config_changed = false;
         let mut new_context_window = current_config.context_window;
         let mut new_max_completion_tokens = current_config.max_completion_tokens;
-        if let Some(new_cw) = metadata.context_window.and_then(std::num::NonZeroU64::new)
-            && current_config.context_window != new_cw
+        // R-54(a): the header is this destination's report for the session's pair, so it goes through the
+        // one setter: a lower report is applied, a higher one never is.
+        if let Some(new_cw) = metadata
+            .context_window
+            .and_then(std::num::NonZeroU64::new)
+            .map(|report| self.runtime_window(&current_config, report))
+            && new_cw < current_config.context_window
             && !self.is_context_window_fixed(current_config.context_window)
         {
-            if new_cw < current_config.context_window {
-                tracing::warn!(
-                    current_context_window = current_config.context_window.get(),
-                    header_context_window = new_cw.get(),
-                    "Ignoring context_window downgrade from response header"
-                );
-            } else {
-                tracing::info!(
-                    old_context_window = current_config.context_window.get(),
-                    new_context_window = new_cw.get(),
-                    "Model context_window upgraded via response header"
-                );
-                new_context_window = new_cw;
-                config_changed = true;
-            }
+            // R-64: a runtime source only lowers; a raise waits for the next resolution.
+            tracing::info!(
+                old_context_window = current_config.context_window.get(),
+                new_context_window = new_cw.get(),
+                "Model context_window lowered via response header"
+            );
+            new_context_window = new_cw;
+            config_changed = true;
         }
         if let Some(new_mct) = metadata.max_completion_tokens
             && current_config.max_completion_tokens != Some(new_mct)
@@ -574,6 +596,46 @@ impl SessionActor {
         self.chat_state_handle
             .update_sampling_config(updated_config);
     }
+    /// R-116, the one place the effective numeric window is computed (every model switch, auto or user, and the
+    /// turn-start reapply): the stored selection while the row lists it, else the row's default. The selection itself
+    /// is kept. R-127: only after an automatic switch (`auto`) is it capped by what
+    /// [`crate::agent::config::window_for_pair`] knows for the pair (R-104/R-116); a user-set window is used as is (R-64).
+    pub(super) fn effective_window(
+        model: &str,
+        base_url: &str,
+        default: std::num::NonZeroU64,
+        listed: &[std::num::NonZeroU64],
+        selection: Option<std::num::NonZeroU64>,
+        auto: bool,
+    ) -> std::num::NonZeroU64 {
+        let wanted = selection
+            .filter(|w| *w == default || listed.contains(w))
+            .unwrap_or(default);
+        if auto {
+            crate::agent::config::window_for_pair(model, base_url, Some(wanted)).0
+        } else {
+            wanted
+        }
+    }
+    /// R-143: a resume that loads `auto = true` caps the current numeric window by `window_for_pair` at once, keeping the
+    /// stored selection. A failed restore leaves the spawn window (a debug override included) and the turn reapply skips an override.
+    pub(super) async fn cap_window_for_auto_switch(&self) {
+        let Some(cfg) = self.chat_state_handle.get_sampling_config().await else {
+            return;
+        };
+        let (capped, _) = crate::agent::config::window_for_pair(
+            &cfg.model,
+            &cfg.base_url,
+            Some(cfg.context_window),
+        );
+        if capped < cfg.context_window {
+            self.chat_state_handle
+                .update_sampling_config(fuigo_sampling_types::SamplingConfig {
+                    context_window: capped,
+                    ..cfg
+                });
+        }
+    }
     /// Uses a kept selection once the catalog lists it, as after a resume without a catalog.
     pub(super) async fn apply_supported_context_window_selection(&self) {
         let Some(selection) = crate::session::handle::load_context_window_selection(
@@ -581,25 +643,83 @@ impl SessionActor {
         ) else {
             return;
         };
+        if self.compaction.context_window_override.is_some() {
+            return;
+        }
         let Some(cfg) = self.chat_state_handle.get_sampling_config().await else {
             return;
         };
-        if cfg.context_window == selection || self.compaction.context_window_override.is_some() {
-            return;
-        }
-        let supported = {
+        let window = {
             let models = self.models_manager.models();
-            crate::agent::config::find_model_by_id(&models, &cfg.model)
-                .is_some_and(|entry| entry.info.supports_context_window(selection))
+            let Some(entry) = crate::agent::config::find_model_by_id(&models, &cfg.model)
+                .filter(|entry| entry.info.supports_context_window(selection))
+            else {
+                return;
+            };
+            Self::effective_window(
+                &cfg.model,
+                &cfg.base_url,
+                entry.info.context_window,
+                &entry.info.context_windows,
+                Some(selection),
+                self.last_switch_auto.get(),
+            )
         };
-        if !supported {
+        if cfg.context_window == window {
             return;
         }
         self.chat_state_handle
             .update_sampling_config(fuigo_sampling_types::SamplingConfig {
-                context_window: selection,
+                context_window: window,
                 ..cfg
             });
+    }
+    /// R-54(a), the one setter at runtime: a destination's report for the session's pair, bounded by every
+    /// limit [`crate::agent::config::window_for_pair`] knows and by the window the session's resolved row
+    /// holds for that same pair (its own report, or the user's choice).
+    pub(in crate::session) fn runtime_window(
+        &self,
+        cfg: &fuigo_sampling_types::SamplingConfig,
+        report: std::num::NonZeroU64,
+    ) -> std::num::NonZeroU64 {
+        let (window, _) =
+            crate::agent::config::window_for_pair(&cfg.model, &cfg.base_url, Some(report));
+        let pair = crate::agent::config::pair_endpoint(&cfg.base_url);
+        let models = self.models_manager.models();
+        let rows = || Self::pair_rows(&models, cfg, &pair);
+        // R-48: a window the user set wins outright; no report or header moves it. R-67/R-68: only when the
+        // session's own row is a user row (it holds the session's window); a non-user session that shares the pair
+        // with a user row still takes a lower report.
+        if rows().any(|e| e.info.window_user && e.info.context_window == cfg.context_window) {
+            return cfg.context_window;
+        }
+        rows()
+            .map(|e| e.info.context_window)
+            .fold(window, std::cmp::Ord::min)
+    }
+    /// Rows for the session's pair: the row of its own wire id, and the parents whose `variants` name it (R-64).
+    fn pair_rows<'a>(
+        models: &'a indexmap::IndexMap<String, crate::agent::config::ModelEntry>,
+        cfg: &'a fuigo_sampling_types::SamplingConfig,
+        pair: &'a str,
+    ) -> impl Iterator<Item = &'a crate::agent::config::ModelEntry> {
+        models.values().filter(move |e| {
+            (e.info.model == cfg.model || e.info.variants.iter().any(|v| v.model_id == cfg.model))
+                && !e.info.window_unknown
+                && crate::agent::config::pair_endpoint(&e.info.base_url) == pair
+        })
+    }
+    /// The window the user set for the session's pair, if any.
+    pub(in crate::session) fn user_window(
+        &self,
+        cfg: &fuigo_sampling_types::SamplingConfig,
+    ) -> Option<std::num::NonZeroU64> {
+        let pair = crate::agent::config::pair_endpoint(&cfg.base_url);
+        let models = self.models_manager.models();
+        Self::pair_rows(&models, cfg, &pair)
+            .filter(|e| e.info.window_user)
+            .map(|e| e.info.context_window)
+            .min()
     }
     /// True when the debug override or the selection in use set `current`.
     pub(super) fn is_context_window_fixed(&self, current: std::num::NonZeroU64) -> bool {
@@ -625,6 +745,7 @@ impl SessionActor {
     /// Shared by `/session-info`, `/context`, and `GetSessionInfo`.
     #[tracing::instrument(level = "debug", skip_all)]
     pub(super) async fn build_session_info(&self) -> SessionInfoData {
+        self.flux_trims().await;
         let config = self.chat_state_handle.get_sampling_config().await;
         let model = config.as_ref().map(|c| c.model.clone());
         let context_window = config.as_ref().map(|c| c.context_window.get()).unwrap_or(0);
@@ -653,7 +774,7 @@ impl SessionActor {
             .as_ref()
             .map(fuigo_chat_state::estimate_system_message_tokens)
             .unwrap_or(0);
-        let backend_search_active = self.backend_search_active();
+        let backend_search_active = self.hosted_web_search_active();
         let tool_defs: Vec<_> = self
             .prepare_tool_definitions_inner()
             .await
@@ -695,7 +816,7 @@ impl SessionActor {
                 message_tokens,
                 free_tokens,
                 usage_pct,
-                auto_compact_threshold_percent: self.compaction.threshold_percent.get(),
+                auto_compact_threshold_percent: self.compaction.threshold(),
                 usage_categories,
             },
         }
@@ -714,6 +835,16 @@ impl SessionActor {
                 &listing.text,
                 listing.skill_count,
             ));
+            rows.extend(
+                listing
+                    .costs
+                    .into_iter()
+                    .map(|(name, tokens)| TokenUsageCategory {
+                        label: format!("  /{name}"),
+                        tokens,
+                        detail: None,
+                    }),
+            );
         }
         if let Some((listing, count)) = self.workflow_listing_snapshot() {
             rows.push(TokenUsageCategory::workflows_listing(&listing, count));
@@ -756,13 +887,20 @@ fn refreshed_metadata(
     json: serde_json::Value,
     base_url: &str,
     current_model: &str,
-) -> Option<(std::num::NonZeroU64, Option<u32>)> {
+) -> Option<(Option<std::num::NonZeroU64>, Option<u32>)> {
     let body: crate::remote::model_source::oai::ModelsResponse =
         serde_json::from_value(json).ok()?;
     crate::remote::model_source::oai::parse_models(body.data, base_url)
         .into_iter()
         .find(|m| m.model == current_model)
-        .map(|m| (m.context_window, m.max_completion_tokens))
+        .map(|m| {
+            // R-54(a): an unsized row reports nothing (its 200K is only the parser's working size); a sized
+            // one goes through the one setter for the session's pair.
+            let report = (!m.window_unknown).then_some(m.context_window);
+            let (window, known) =
+                crate::agent::config::window_for_pair(current_model, base_url, report);
+            (known.then_some(window), m.max_completion_tokens)
+        })
 }
 
 /// The idle-resume `GET {base}/models` request. P43: the client version is identity-class, so only a
@@ -829,6 +967,30 @@ mod idle_refresh_tests {
         );
     }
 
+    /// R-54(a): the idle refresh is a report for the session's pair: an unsized row changes nothing (it
+    /// used to apply the parser's 200K working size), and a sized one goes through the one setter.
+    #[test]
+    fn idle_refresh_window_goes_through_the_one_setter() {
+        let window = |row: serde_json::Value, model: &str| {
+            let json = serde_json::json!({ "data": [row] });
+            super::refreshed_metadata(json, "https://api.fluxrouter.ai/v1", model)
+                .unwrap()
+                .0
+                .map(std::num::NonZeroU64::get)
+        };
+        assert_eq!(
+            window(serde_json::json!({ "id": "zz-no-size" }), "zz-no-size"),
+            None
+        );
+        assert_eq!(
+            window(
+                serde_json::json!({ "id": "grok-4.7", "max_input_tokens": 1_000_000 }),
+                "grok-4.7"
+            ),
+            Some(500_000)
+        );
+    }
+
     /// Mock server: only `/v1/models` answers (the leftover `/models-v2` is a 404, as on FluxRouter).
     /// The refresh request goes to `/v1/models` and its result is applied, even when an earlier
     /// entry in the list does not parse.
@@ -875,7 +1037,7 @@ mod idle_refresh_tests {
         assert_eq!(v2_hits.load(Ordering::SeqCst), 0, "/v1/models-v2 never hit");
         assert_eq!(
             applied,
-            Some((std::num::NonZeroU64::new(300_000).unwrap(), Some(16384)))
+            Some((std::num::NonZeroU64::new(300_000), Some(16384)))
         );
     }
 }

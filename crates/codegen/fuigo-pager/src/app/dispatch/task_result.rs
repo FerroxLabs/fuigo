@@ -55,9 +55,9 @@ use super::transcript::{
 };
 use super::turn::handle_bg_task_killed;
 use crate::app::actions::{
-    ClipboardPasteCompletion, ClipboardPasteContext, ClipboardPasteFailure, ClipboardPasteTarget,
-    DoctorFixTarget, DoctorPlanningOutcome, Effect, ProbedAttachment, SubagentKillOutcome,
-    TaskResult,
+    Action, ClipboardPasteCompletion, ClipboardPasteContext, ClipboardPasteFailure,
+    ClipboardPasteTarget, DoctorFixTarget, DoctorPlanningOutcome, Effect, ProbedAttachment,
+    SubagentKillOutcome, SwitchModelError, TaskResult,
 };
 use crate::app::agent::AgentId;
 use crate::app::agent_view::AgentDeferredSend;
@@ -296,14 +296,21 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             session_id,
             models: new_models,
             scheduler_background_loops,
-        } => handle_session_created(
-            app,
-            agent_id,
-            session_id,
-            new_models,
-            scheduler_background_loops,
-        ),
+        } => {
+            let mut effects = handle_session_created(
+                app,
+                agent_id,
+                session_id,
+                new_models,
+                scheduler_background_loops,
+            );
+            // R-152: a loosening held (not saved) until the session existed is sent to it now.
+            effects.extend(super::modes::send_held_loosening(app, agent_id));
+            effects
+        }
         TaskResult::SessionFailed { agent_id, error } => {
+            // R-152: no session came, so what the tab held goes unsent (nothing was saved).
+            super::modes::drop_held_loosenings(app, agent_id);
             handle_session_failed(app, agent_id, error)
         }
         TaskResult::WorktreeSessionCreated {
@@ -314,16 +321,20 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             models: new_models,
             scheduler_background_loops,
             copy_notice,
-        } => handle_worktree_session_created(
-            app,
-            agent_id,
-            session_id,
-            worktree_path,
-            session_cwd,
-            new_models,
-            scheduler_background_loops,
-            copy_notice,
-        ),
+        } => {
+            let mut effects = handle_worktree_session_created(
+                app,
+                agent_id,
+                session_id,
+                worktree_path,
+                session_cwd,
+                new_models,
+                scheduler_background_loops,
+                copy_notice,
+            );
+            effects.extend(super::modes::send_held_loosening(app, agent_id));
+            effects
+        }
         TaskResult::WorktreeForked {
             agent_id,
             session_id,
@@ -347,6 +358,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             copy_notice,
         ),
         TaskResult::WorktreeSessionFailed { agent_id, error } => {
+            super::modes::drop_held_loosenings(app, agent_id);
             handle_worktree_session_failed(app, agent_id, error)
         }
         TaskResult::ForkSessionReady {
@@ -356,6 +368,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             parent_session_id,
         } => handle_fork_session_ready(app, agent_id, new_session_id, cwd, parent_session_id),
         TaskResult::ForkSessionFailed { agent_id, error } => {
+            super::modes::drop_held_loosenings(app, agent_id);
             handle_fork_session_failed(app, agent_id, error)
         }
         TaskResult::BillingFetched {
@@ -432,6 +445,8 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             running_prompt_id,
             scheduler_background_loops,
             attempt,
+            restored_permission_mode,
+            plan_review_restoring,
         } => handle_session_loaded(
             app,
             agent_id,
@@ -443,6 +458,8 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             running_prompt_id,
             scheduler_background_loops,
             attempt,
+            restored_permission_mode,
+            plan_review_restoring,
         ),
         TaskResult::FolderTrustReloadOwed { loaded } => {
             let target = crate::app::folder_trust_reload::loaded_target(&loaded);
@@ -594,6 +611,84 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
         TaskResult::DashboardSessionsLoaded { sessions } => {
             app.dashboard_local_sessions = sessions;
             app.dashboard_sessions_loading = false;
+            vec![]
+        }
+        TaskResult::DashboardRegistry(hosts) => {
+            if !app.leader_mode
+                && matches!(
+                    app.active_view,
+                    crate::app::app_view::ActiveView::AgentDashboard
+                )
+                && let Some(d) = app.dashboard.as_mut()
+            {
+                d.remote = crate::app::roster::remote_rows(hosts);
+                if d.armed_delete_row_ref()
+                    .is_some_and(|id| d.remote_row(id).is_some())
+                {
+                    d.delete_confirm = None;
+                }
+            }
+            vec![]
+        }
+        TaskResult::RemoteStopped(stopped) => {
+            app.show_toast(if stopped {
+                "Stopped the turn in the other Fuigo"
+            } else {
+                "No turn stopped. Check the other Fuigo window."
+            });
+            vec![]
+        }
+        TaskResult::RemoteTail(address, change, tail) => {
+            if let Some(d) = app.dashboard.as_mut() {
+                d.tail_loading = false;
+                d.tail = Some((address, change, tail));
+            }
+            vec![]
+        }
+        TaskResult::PhonePeek {
+            device,
+            ticket,
+            session,
+            tail,
+        } => {
+            let transcript = crate::phone::mirror::remote_transcript(&session, tail);
+            app.phone_peeks.finish(&device, ticket, transcript);
+            vec![]
+        }
+        TaskResult::PhoneRevoked(result) => {
+            crate::phone::remote::revoked(app, result);
+            vec![]
+        }
+        TaskResult::PhoneMachines(result) => {
+            crate::phone::remote::machines_written(app, result);
+            vec![]
+        }
+        TaskResult::DashboardRepos(repos) => {
+            if let Some(d) = app.dashboard.as_mut() {
+                d.repos_loading = false;
+                d.repos.extend(repos);
+            }
+            vec![]
+        }
+        TaskResult::DashboardSeen { store, seen } => {
+            app.workspace_store = store;
+            app.workspace_write_in_flight = false;
+            if let Some(d) = app.dashboard.as_mut() {
+                match seen {
+                    Ok(mut seen) => {
+                        seen.extend(d.dirty_seen.clone());
+                        d.seen = seen;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "dashboard read marks unavailable");
+                        d.set_error_toast("Could not sync dashboard read marks");
+                    }
+                }
+            }
+            vec![]
+        }
+        TaskResult::SessionOwnerChecked { session_id, owner } => {
+            super::dashboard::dashboard_owner_checked(app, &session_id, owner);
             vec![]
         }
         TaskResult::WorkspaceSnapshotLoaded { store, snapshot } => {
@@ -771,7 +866,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 // Taken before the retire below drops it: the requeued row gets the typed text, images and chips back
                 // A payload kept only for its sent marks (no images or chips) requeues its wire blocks, as before
                 let sent = agent
-                    .send_now_attachments
+                    .pending_prompt_payloads
                     .remove(&prompt_id)
                     .filter(|sent| !sent.images.is_empty() || !sent.chip_elements.is_empty());
                 agent.shared_queue.retain(|e| e.id != prompt_id);
@@ -791,6 +886,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                     .unwrap_or_default();
                 let id = agent.session.next_queue_id;
                 agent.session.next_queue_id += 1;
+
                 let row = match sent {
                     // Same payload the send built its blocks from; the drain rebuilds them and restores chips on edit or cancel
                     Some(sent) => crate::app::agent::QueuedPrompt {
@@ -798,18 +894,23 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                         chip_elements: sent.chip_elements,
                         ..crate::app::agent::QueuedPrompt::plain(
                             id,
-                            &sent.text,
+                            sent.text,
                             crate::app::agent::QueueEntryKind::Prompt,
                         )
                     },
-                    None => crate::app::agent::QueuedPrompt {
-                        wire_blocks: Some(blocks),
-                        ..crate::app::agent::QueuedPrompt::plain(
-                            id,
-                            &text,
-                            crate::app::agent::QueueEntryKind::Prompt,
-                        )
-                    },
+                    None => {
+                        let text = fuigo_shell::extensions::prompt_meta::PromptText::from_blocks(
+                            text, &blocks,
+                        );
+                        crate::app::agent::QueuedPrompt {
+                            wire_blocks: Some(blocks),
+                            ..crate::app::agent::QueuedPrompt::plain(
+                                id,
+                                text,
+                                crate::app::agent::QueueEntryKind::Prompt,
+                            )
+                        }
+                    }
                 };
                 agent.session.pending_prompts.push_front(row);
                 agent.show_toast(&format!("Send now failed. Requeued: {error}"));
@@ -823,6 +924,18 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 agent.scrollback.push_block(RenderBlock::system(format!(
                     "Couldn't save preferred model: {err} (still active for this session)"
                 )));
+            }
+            vec![]
+        }
+        TaskResult::SchedulerControlComplete {
+            agent_id,
+            session_id,
+            message,
+        } => {
+            if let Some(agent) = app.agents.get_mut(&agent_id)
+                && agent.session.session_id.as_ref() == Some(&session_id)
+            {
+                agent.scrollback.push_block(RenderBlock::system(message));
             }
             vec![]
         }
@@ -866,6 +979,60 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
         }
         TaskResult::CompactComplete { agent_id, result } => {
             handle_compact_complete(app, agent_id, result)
+        }
+        TaskResult::LimitReady {
+            ticket,
+            session_id,
+            switched,
+            result,
+        } => {
+            let Some((&id, agent)) = app
+                .agents
+                .iter_mut()
+                .find(|(_, agent)| agent.session.session_id.as_ref() == Some(&session_id))
+            else {
+                return vec![];
+            };
+            if switched {
+                agent.session.model_switch_pending = false;
+                agent.session.models.model_changed_during_switch = false;
+            }
+            let Some(limit) = agent
+                .limit_prompt
+                .as_mut()
+                .filter(|limit| limit.pending == Some(ticket))
+            else {
+                return vec![];
+            };
+            if let Err(error) = result {
+                limit.pending = None;
+                if let SwitchModelError::Other(message) = error {
+                    agent.show_toast(&message);
+                } else if let Some(model) = limit.failover.clone() {
+                    return handle_switch_model_complete(
+                        app,
+                        id,
+                        acp::ModelId::new(model),
+                        None,
+                        Err(error),
+                        None,
+                    );
+                }
+                return vec![];
+            }
+            if switched && let Some(model) = limit.failover.clone() {
+                agent
+                    .session
+                    .models
+                    .set_current(acp::ModelId::new(model), None);
+                agent.refresh_context_total();
+            }
+            agent.limit_prompt = None;
+            agent.session.enqueue_prompt("continue".into());
+            if app.reconnect_pending {
+                return vec![];
+            }
+            super::queue::maybe_drain_queue_and_note_peek(app, id)
         }
         TaskResult::SwitchModelComplete {
             agent_id,
@@ -941,6 +1108,31 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             effects
         }
         TaskResult::PromptImagePreviewPrepared => vec![],
+        TaskResult::PromptImagePersisted { agent_id, image } => {
+            let Some(agent) = app.agents.get_mut(&agent_id) else {
+                return vec![];
+            };
+            agent.paste_probe_in_flight = agent.paste_probe_in_flight.saturating_sub(1);
+            // The chip may have been deleted meanwhile; otherwise swap its bytes for the file
+            if image.session_image_path.is_some()
+                && let Some(live) = agent
+                    .prompt
+                    .images
+                    .iter_mut()
+                    .find(|live| live.preview.identity() == image.preview.identity())
+            {
+                live.session_image_path = image.session_image_path;
+                live.encoded_bytes = None;
+            }
+            drain_clipboard_target(
+                &ClipboardPasteTarget::AgentPrompt {
+                    agent_id,
+                    images_dir: None,
+                    from_feedback_pane: false,
+                },
+                app,
+            )
+        }
         TaskResult::DoctorFixPlanned { target, result } => {
             let Some(target) = current_doctor_target(app, &target) else {
                 deliver_doctor_message(
@@ -1091,15 +1283,17 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             vec![]
         }
         TaskResult::McpAuthTriggerDone {
+            request_id,
             agent_id,
             server_name,
             result,
-        } => handle_mcp_auth_trigger_done(app, agent_id, server_name, result),
+        } => handle_mcp_auth_trigger_done(app, agent_id, request_id, server_name, result),
         TaskResult::McpSetupSubmitDone {
+            request_id,
             agent_id,
             server_name,
             result,
-        } => handle_mcp_setup_submit_done(app, agent_id, server_name, result),
+        } => handle_mcp_setup_submit_done(app, agent_id, request_id, server_name, result),
         TaskResult::HooksListLoaded { agent_id, result } => {
             handle_hooks_list_loaded(app, agent_id, result)
         }
@@ -1121,6 +1315,18 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             plugin_name,
             result,
         } => handle_cta_plugin_reload_done(app, agent_id, plugin_name, result),
+        TaskResult::WorkingDiffLoaded {
+            agent_view_id,
+            session_id,
+            result,
+        } => {
+            if let Some(agent) = app.agents.get_mut(&agent_view_id)
+                && agent.session.session_id.as_ref() == Some(&session_id)
+            {
+                crate::slash::commands::diff::show_result(agent, result);
+            }
+            vec![]
+        }
         TaskResult::PluginCtaMcpsLoaded {
             agent_id,
             plugin_name,
@@ -1168,6 +1374,22 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 };
                 modal.pending_action = None;
                 modal.pending_entry_index = None;
+            }
+            vec![]
+        }
+        TaskResult::RecentlyBlockedLoaded {
+            agent_id,
+            session_id,
+            request_id,
+            rows,
+        } => {
+            if let Some(agent) = app.agents.get_mut(&agent_id)
+                && agent.session.session_id.as_ref() == Some(&session_id)
+                && let Some(crate::views::modal::ActiveModal::FolderTrust { state }) =
+                    agent.active_modal.as_mut()
+                && state.request_id == request_id
+            {
+                state.blocked = rows;
             }
             vec![]
         }
@@ -1646,6 +1868,11 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             vec![]
         }
+        TaskResult::BtwHistoryLoaded {
+            agent_id,
+            binding_epoch,
+            result,
+        } => super::notes::handle_btw_history_loaded(app, agent_id, binding_epoch, result),
         TaskResult::BtwResponse {
             agent_id,
             result,
@@ -1684,19 +1911,12 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                     .session
                     .pending_prompts
                     .push_front(crate::app::agent::QueuedPrompt {
-                        id,
-                        text,
-                        kind: crate::app::agent::QueueEntryKind::Prompt,
                         wire_blocks: blocks,
-                        images: Vec::new(),
-                        display_as_skill: false,
-                        task_id: None,
-                        human_schedule: None,
-                        chip_elements: Vec::new(),
-                        skill_token_ranges: Vec::new(),
-                        combined_texts: Vec::new(),
-                        side_question_minimal: false,
-                        fire_ticket: None,
+                        ..crate::app::agent::QueuedPrompt::plain(
+                            id,
+                            text,
+                            crate::app::agent::QueueEntryKind::Prompt,
+                        )
                     });
                 agent.show_toast(&format!("Interjection failed. Requeued: {error}"));
             }
@@ -1707,6 +1927,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                 && let Some(agent) = app.agents.get_mut(&agent_id)
             {
                 agent.session.available_commands = commands;
+                agent.prompt.disarm_unknown_slash();
                 agent.session.available_commands_generation += 1;
                 super::super::acp_handler::refresh_workflow_run_capabilities(agent);
             }
@@ -1843,6 +2064,66 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             vec![]
         }
+        TaskResult::ModelsRefreshed { force, success } => {
+            if force {
+                app.show_toast(if success {
+                    "Model list refreshed. Use /model to choose."
+                } else {
+                    "Could not refresh models. Keeping the current list."
+                });
+            } else if !success {
+                tracing::warn!("model catalog revalidation failed");
+            }
+            vec![]
+        }
+        TaskResult::PresetSaved { slot, result } => {
+            match result {
+                Ok(()) => app.show_toast(&format!("Saved preset {slot}.")),
+                Err(e) => app.show_toast(&format!(
+                    "Could not save preset {slot}: {}",
+                    scrub_error_for_toast(&e.acknowledge())
+                )),
+            }
+            vec![]
+        }
+        TaskResult::SettingWritten { key, edit, result } => {
+            let Some(mut saves) = app.setting_saves.remove(key) else {
+                tracing::error!(%key, "setting write result without a pending save");
+                return vec![];
+            };
+            saves.pending[edit - saves.first].result = Some(result);
+            let mut effects = vec![];
+            while let Some(result) = saves
+                .pending
+                .front_mut()
+                .and_then(|edit| edit.result.take())
+            {
+                let Some(edit) = saves.pending.pop_front() else {
+                    break;
+                };
+                saves.first += 1;
+                match result {
+                    Ok(()) => saves.confirmed_live = Some(edit.after),
+                    Err(error) => {
+                        let confirmed = saves.confirmed_live.get_or_insert(edit.before);
+                        let failed = if saves.pending.is_empty() {
+                            TaskResult::SettingPersistFailed {
+                                key,
+                                rollback_value: confirmed.clone(),
+                                error: error.acknowledge(),
+                            }
+                        } else {
+                            TaskResult::SettingPersistFailedBestEffort { key, error }
+                        };
+                        effects.extend(dispatch_task_result(failed, app));
+                    }
+                }
+            }
+            if !saves.pending.is_empty() {
+                app.setting_saves.insert(key, saves);
+            }
+            effects
+        }
         TaskResult::SettingPersisted { key, value } => {
             tracing::trace!(target: "settings", ?key, ?value, "setting persisted");
             vec![]
@@ -1885,29 +2166,177 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             vec![]
         }
-        TaskResult::ProviderConfigWritten { report_to, result } => {
+        TaskResult::ProviderConfigWritten {
+            report_to,
+            result,
+            offer,
+        } => {
             // Shown by `deliver_provider_write_result`, right here.
             let result = result.map_err(crate::config_write_queue::WriteFailure::acknowledge);
             deliver_provider_write_result(app, report_to, result);
-            vec![]
+            offer
+                .map(|id| Effect::OfferProviderModels { id, report_to })
+                .into_iter()
+                .collect()
         }
         TaskResult::PermissionModeRefused {
-            session_id,
+            session_id: _,
             rollback,
+            before,
             error,
         } => {
-            let effects =
-                super::modes::roll_back_refused_permission_mode(app, &session_id, rollback);
+            let effects = super::modes::settle_failed_permission_change(app, rollback, before);
             let scrubbed = scrub_error_for_toast(&error);
             app.show_toast(&format!("\u{2717} Permission mode not changed: {scrubbed}"));
             effects
         }
-        TaskResult::PermissionModeNotSavedOldLeader => {
+        TaskResult::PermissionModeSaveFailed {
+            rollback,
+            before,
+            error,
+        } => {
+            let error = error.acknowledge();
+            tracing::warn!(target: "settings", rollback, %error, "permission mode not saved; rolled back");
+            let effects = super::modes::settle_failed_permission_change(app, rollback, before);
+            let scrubbed = scrub_error_for_toast(&error);
+            app.show_toast(&format!(
+                "\u{2717} Could not save permission_mode: {scrubbed}"
+            ));
+            effects
+        }
+        TaskResult::PermissionModeResolved {
+            tab,
+            canonical,
+            request,
+            loosening,
+            tab_waits,
+            result,
+        } => {
+            use crate::app::actions::PermissionModeResult as R;
+            crate::app::actions::ModeSaves::lock(&app.confirmed_modes.saves()).settle(request);
+            // R-140 ("loosen waits, tighten instant"): a loosened part (tab or window default) is not applied yet; a
+            // tightened tab already is. R-124 (2): one classification over every result, with no wildcard, keyed on the
+            // tab. Only a change saved and told to the session confirms. A tab that waited has nothing to undo; a tab
+            // that tightened stays tighter (with a warning) when the save or the send failed, and goes back to the last
+            // confirmed state when the change was refused or the leader is out of date (the session never changed).
+            enum Settle {
+                Confirm,
+                Abandon(Option<String>),
+                KeepTighter(String),
+                RollBack,
+                Superseded,
+            }
+            let settle = match (&result, tab_waits) {
+                (R::Saved { .. }, _) => Settle::Confirm,
+                // R-152 (Fable R7 M3): a later change on the tab was asked first; this one did nothing, so says nothing.
+                (R::Superseded, _) => Settle::Superseded,
+                (R::SaveFailed { error, .. }, true) => {
+                    Settle::Abandon(Some(format!("could not save it: {}", error.message)))
+                }
+                (R::NotNotified { error, .. }, true) => {
+                    Settle::Abandon(Some(format!("the session was not told: {}", error.message)))
+                }
+                (R::Refused { error, .. }, true) => Settle::Abandon(Some(error.clone())),
+                (R::NotSavedOldLeader { .. }, true) => Settle::Abandon(None),
+                (R::SaveFailed { error, .. }, false) => Settle::KeepTighter(format!(
+                    "applied, but not saved as the default: {}",
+                    error.message
+                )),
+                (R::NotNotified { error, .. }, false) => Settle::KeepTighter(format!(
+                    "shown, but the session was not told: {}",
+                    error.message
+                )),
+                (R::Refused { .. } | R::NotSavedOldLeader { .. }, false) => Settle::RollBack,
+                // Only an uncounted pre-session save ends this way; were one counted, it would still settle as failed.
+                (R::BestEffortSaveFailed { .. }, _) => Settle::RollBack,
+            };
+            let tracking = app.confirmed_modes.tracking();
+            let mut restores = vec![];
+            let mut effects = vec![];
+            let mut forward = matches!(result, R::Saved { .. });
+            match settle {
+                Settle::Confirm => {
+                    // A superseded loosening applies nothing and confirms nothing.
+                    let window = if loosening {
+                        let (window, settle_effects) =
+                            super::modes::apply_confirmed_loosening(app, tab, request, canonical);
+                        effects = settle_effects;
+                        window
+                    } else {
+                        Some(true)
+                    };
+                    if tracking {
+                        restores = match window {
+                            Some(window) => app.confirmed_modes.confirm(tab, canonical, window),
+                            None => app.confirmed_modes.abandon(),
+                        };
+                    }
+                }
+                Settle::Superseded => {
+                    super::modes::settle_pending_loosening(app, tab, request);
+                    if tracking {
+                        restores = app.confirmed_modes.abandon();
+                    }
+                }
+                Settle::Abandon(why) => {
+                    super::modes::settle_pending_loosening(app, tab, request);
+                    if tracking {
+                        restores = app.confirmed_modes.abandon();
+                    }
+                    match why {
+                        Some(why) => {
+                            let scrubbed = scrub_error_for_toast(&why);
+                            app.show_toast(&format!(
+                                "\u{2717} Permission mode not changed: {scrubbed}"
+                            ));
+                        }
+                        None if !app.out_of_date_leader_mode_notice_shown => {
+                            app.out_of_date_leader_mode_notice_shown = true;
+                            app.show_toast(OUT_OF_DATE_LEADER_MODE_NOTICE);
+                        }
+                        None => {}
+                    }
+                }
+                Settle::KeepTighter(why) => {
+                    tracing::warn!(target: "settings", canonical, %why, "permission mode kept");
+                    // A waiting window part (the tab tightened, the default loosened) is dropped, not applied.
+                    if loosening {
+                        super::modes::settle_pending_loosening(app, tab, request);
+                    }
+                    if tracking {
+                        restores = app.confirmed_modes.confirm(tab, canonical, !loosening);
+                    }
+                    let scrubbed = scrub_error_for_toast(&why);
+                    app.show_toast(&format!("\u{26A0} Permission mode {canonical} {scrubbed}"));
+                }
+                Settle::RollBack => {
+                    if loosening {
+                        super::modes::settle_pending_loosening(app, tab, request);
+                    }
+                    if matches!(result, R::BestEffortSaveFailed { .. }) && tracking {
+                        restores = app.confirmed_modes.settle(tab, canonical, false);
+                    }
+                    // A refusal's own arm settles it through `settle_failed_permission_change`.
+                    forward = true;
+                }
+            }
+            for (mode, snapshot) in restores {
+                effects.extend(super::modes::roll_back_permission_mode(app, mode, snapshot));
+            }
+            if forward {
+                effects.extend(dispatch_task_result(result.into_task_result(), app));
+            } else if let R::SaveFailed { error, .. } | R::NotNotified { error, .. } = result {
+                error.acknowledge();
+            }
+            effects
+        }
+        TaskResult::PermissionModeNotSavedOldLeader { rollback, before } => {
+            let effects = super::modes::settle_failed_permission_change(app, rollback, before);
             if !app.out_of_date_leader_mode_notice_shown {
                 app.out_of_date_leader_mode_notice_shown = true;
                 app.show_toast(OUT_OF_DATE_LEADER_MODE_NOTICE);
             }
-            vec![]
+            effects
         }
         TaskResult::SessionModeChangeFailed { session_id, error } => {
             if let Some(agent) = find_agent_by_session_id(&mut app.agents, &session_id.0) {
@@ -1919,6 +2348,7 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             vec![]
         }
         TaskResult::SettingPersistFailedBestEffort { key, error } => {
+            let error = error.acknowledge();
             tracing::warn!(
                 target: "settings",
                 ?key, %error,
@@ -1931,8 +2361,8 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
     }
 }
 
-/// Shown once per window when the shared leader is older than `fuigo/session/owner_check`.
-pub(super) const OUT_OF_DATE_LEADER_MODE_NOTICE: &str = "Default permission mode not saved: the shared leader is out of date. \
+/// Shown once per window when the shared leader is older than `fuigo/session/owner_check` (the change rolls back).
+pub(super) const OUT_OF_DATE_LEADER_MODE_NOTICE: &str = "Permission mode not changed: the shared leader is out of date. \
      Run `fuigo leader kill`, or restart the leader.";
 /// A `/feedback` outcome whose tab closed before the send finished goes to the tab the user is on (P152).
 fn feedback_outcome_on_active_tab(app: &mut AppView, message: String) {

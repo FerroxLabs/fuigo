@@ -173,8 +173,11 @@ mod prompt_stash;
 pub(in crate::app) use prompt_stash::prompt_history_text;
 pub use prompt_stash::{PromptStashEntry, StashCause};
 mod queue;
+pub(crate) use queue::has_image;
 mod render;
 pub use render::AppRenderParams;
+#[cfg(test)]
+mod card_tests;
 #[cfg(test)]
 mod dock_input_tests;
 #[cfg(test)]
@@ -275,9 +278,9 @@ fn record_dot_pulse() -> (bool, f32) {
     (s >= 0.0, brightness)
 }
 /// What a sent prompt carried besides its wire blocks: kept so a cancel, a failed send or `/rewind` can put it back.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct SentPromptAttachments {
-    pub text: String,
+    pub text: fuigo_shell::extensions::prompt_meta::PromptText,
     pub images: Vec<crate::prompt_images::PastedImage>,
     pub chip_elements: Vec<crate::app::agent::ChipElement>,
     /// `[Image #N]` numbers whose image was actually sent: a Send Now block painted only at the turn-start adoption is marked from these.
@@ -508,6 +511,30 @@ const DEFAULT_SELECTION_HIGHLIGHT_DURATION_MS: u64 = 150;
 /// Duration of the transient mode-switch banner (shown above prompt on Shift+Tab).
 /// 2 s fully visible plus 0.3 s of fade, at 30 fps.
 const MODE_BANNER_TOTAL_TICKS: u8 = 69;
+/// R-140: a change to more approval waiting for its result.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingLoosening {
+    /// The mode asked for.
+    pub(crate) mode: &'static str,
+    /// The session the request was sent to: a confirm for a tab now running another session applies nothing. `None`:
+    /// asked before the tab had a session, so held (nothing saved, R-152) and sent once the session exists.
+    pub(crate) session: Option<agent_client_protocol::SessionId>,
+    /// The change as asked: its request id (R-146 (1)), and the window default it would replace (the confirm writes the
+    /// default only if it was not tightened since); with the tab's mode then, it is sent again to a session created after
+    /// it was asked (R-146 (3)).
+    pub(crate) before: crate::app::actions::PermissionModeSnapshot,
+    pub(crate) tab_mode: &'static str,
+}
+/// W-TUI-80: the permission mode of a tab just before the plan nudge's jump collapsed it to Ask. Memory only. Any other
+/// mode change on the tab drops it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PermissionBeforePlan {
+    pub(crate) mode: &'static str,
+    /// The collapse as asked: its request id and the window default it replaced.
+    pub(crate) before: crate::app::actions::PermissionModeSnapshot,
+    /// The plan was left: the next `SetPermissionMode` on the tab is this restore, not a mode the user picked.
+    pub(crate) due: bool,
+}
 /// Final portion of the banner lifetime spent fading out (full to invisible).
 const MODE_BANNER_FADE_TICKS: u8 = 9;
 /// Whether `Event::Paste(text)` should probe the clipboard for image
@@ -634,6 +661,8 @@ pub(crate) struct PendingTurnEnd {
     pub error_kind: Option<crate::app::error_display::WireErrorType>,
     /// The broadcast's typed verdicts for a failed stop (`None` from an older shell).
     pub verdicts: Option<fuigo_shell::sampling::error_verdicts::ErrorVerdicts>,
+    /// The broadcast's turn token count (`TurnCompleted.usage`, W-TUI-78); `None` from an older shell.
+    pub tokens: Option<u64>,
     /// When the broadcast arrived; the reconcile fires after
     /// [`super::dispatch::TURN_END_RECONCILE_GRACE`].
     pub received_at: std::time::Instant,
@@ -838,11 +867,11 @@ pub(crate) struct FollowUps {
 }
 /// A composer action held back while a clipboard attachment probe is off-thread.
 ///
-/// Kind-only: the payload is re-derived at resume (see [`AgentView::resume_deferred_send`]), so the freshly attached image chip travels with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The payload is updated at resume so the freshly attached image chip travels with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AgentDeferredSend {
     /// Enter: a normal prompt send.
-    SendPrompt,
+    SendPrompt(fuigo_shell::extensions::prompt_meta::PromptText),
     /// Ctrl+Enter: a mid-turn interjection.
     Interject,
     /// Enter on the `/feedback` pane: a feedback submit.
@@ -1199,6 +1228,8 @@ pub struct AgentView {
     /// completion, double-click, or triple-click. Cleared on next click
     /// elsewhere, Escape, or navigation.
     pub persistent_text_selection: Option<PersistentTextSelection>,
+    /// Keyboard line selection over the scrollback (vim `v`), anchor to head; `None` when not selecting.
+    pub(crate) keyboard_selection: Option<crate::scrollback::text_selection::ActiveTextDrag>,
     /// Table geometry for the held highlight. Not shared with an in-progress drag.
     pub table_selection_geometry: Option<TableSelectionGeometry>,
     /// Table geometry for the active drag. A `/btw` drag must not steal the held slot.
@@ -1428,18 +1459,17 @@ pub struct AgentView {
     /// renders as a centered overlay. Opened by `/config-agents` or `/agents`.
     pub(crate) agents_modal: Option<crate::views::agents_modal::AgentsModalState>,
     pub(crate) persona_detail: Option<crate::views::persona_detail::PersonaDetailState>,
-    /// Active /btw side question overlay. When `Some`, renders as a dismissible
-    /// overlay and captures keyboard input (Esc/Enter/Space to dismiss).
+    /// Minimal mode's single /btw panel.
     pub btw_state: Option<crate::views::btw_overlay::BtwOverlayState>,
     /// Minimal-only ownership/correlation for `btw_state`; absent in fullscreen.
     pub(crate) minimal_btw_lifecycle: Option<crate::minimal_api::MinimalBtwLifecycle>,
-    /// Fullscreen-only id of the `/btw` request whose answer `btw_state` is waiting for; `None` once answered or dismissed.
-    pub(crate) btw_request_id: Option<uuid::Uuid>,
-    /// Whether the /btw panel holds keyboard focus. The panel is non-blocking,
-    /// so Up/Down/PgUp/PgDn scroll it when focused and otherwise reach the
-    /// prompt. Set on a `Done` answer; cleared when the user types in or clicks
-    /// the prompt.
-    pub(crate) btw_focused: bool,
+    pub(crate) btw_tabs: Vec<crate::views::btw_overlay::BtwTab>,
+    pub(crate) active_btw_tab: usize,
+    pub(crate) btw_history_loaded: bool,
+    pub(crate) btw_history_pending: bool,
+    /// The last history fetch died with the connection: held side questions wait for the next connection to ask again.
+    pub(crate) btw_history_retry: bool,
+    pub(crate) btw_history_truncated: bool,
     /// Packet 12b: held peer messages and the hold dialog (flag off: always empty).
     pub(crate) peer: crate::peer_ui_state::PeerUiState,
     /// Hit area for the [Esc] close button in the /btw panel title.
@@ -1474,6 +1504,11 @@ pub struct AgentView {
     /// Shift+Tab. (message, remaining_ticks). Full brightness for 2 s, then
     /// fades out over the final 0.3 s.
     pub(crate) mode_switch_banner: Option<(String, u8)>,
+    /// R-140: changes to more approval waiting for their results, oldest first; the banner reads "Switching to mode: X…"
+    /// (the latest) until they settle. A change on the tab that applies at once clears them.
+    pub(crate) pending_permission_modes: Vec<PendingLoosening>,
+    /// W-TUI-80: the mode the plan nudge's jump took this tab out of, to go back to when the plan is left.
+    pub(crate) permission_before_plan: Option<PermissionBeforePlan>,
     /// Session announcement banner (critical or promo) is showing (set at
     /// start of `draw`). Ephemeral-tip occluder: unlike short-lived
     /// mode-switch, an announcement can last the session, so tips must not
@@ -1572,9 +1607,30 @@ pub struct AgentView {
     /// The card (`PermissionRequestState::id`) and time a plain text key last arrived at its option rows (P152). Keys inside such a burst are the
     /// user's next message typed straight through the prompt, so they must not answer it (see `permission_typing_guard`).
     pub(crate) permission_typed_at: Option<(usize, Instant)>,
-    /// When a plain text, edit or Enter key last reached the composer with no card open. A permission card that opens
-    /// inside the typing window of this key starts with the typing guard on (audit S9-F4).
+    /// When the last plain text key arrived that no card answered: typed into the composer, or dropped because it came
+    /// before the card in front could be answered. The Enter that ends such typing is held (see `recently_typed`).
+    pub(crate) typed_at: Option<Instant>,
+    /// When the app read the input being handled (the read, not the handling), so that what was typed before a card was
+    /// painted is never taken for an answer to it. `None` outside the app's input path: now.
+    pub(crate) input_arrived: Option<Instant>,
+    /// Whether the Ctrl+C being handled is a held key (the app decides; see `AppView::note_ctrl_c`).
+    pub(crate) ctrl_c_held: bool,
+    /// When `e` opened the always-allow pattern editor: text that follows at once is a message that begins with `e`.
+    pub(crate) pattern_opened_at: Option<Instant>,
+    /// The rows of the front permission card in the last frame, and since when they last changed (R-325 (b)): an input
+    /// read before that was aimed at rows that are no longer there.
+    pub(crate) card_geometry: Option<(usize, Vec<(usize, u16)>)>,
+    pub(crate) geometry_at: Option<Instant>,
+    /// The card the last frame showed with the keyboard on it, and since when. `None` until the first frame.
+    pub(crate) painted_card: Option<(Option<key_owner::CardId>, Instant)>,
+    /// When a key last went into a card's text field as part of a run of typing that began elsewhere: the Enter that ends
+    /// the run is held (see `carried_enter_guard`).
     pub(crate) composer_key_at: Option<Instant>,
+    /// The last plain key on the answer rows of a question card (W-TUI-54).
+    question_burst: Option<interactions::QuestionBurst>,
+    /// When Ctrl+C last cancelled something. A second press within [`AgentView::CTRL_C_QUIT_WINDOW`] offers to quit instead
+    /// of cancelling the queued prompt that just started (W-TUI-12).
+    last_ctrl_c_at: Option<Instant>,
     /// Queue of pending permission requests. Only the front request is rendered
     /// and interactive. Subsequent requests wait until the front is resolved.
     /// Matches the TUI's `VecDeque<PermissionRequest>` behavior.
@@ -1703,6 +1759,16 @@ pub struct AgentView {
     /// An `exit_plan_mode` request that arrived while a dialog the user is working in (question, elicitation, `/feedback`, queued-prompt edit, cancel-turn confirm) was open.
     /// It is shown, not discarded, once the last of those closes (see `release_parked_plan_requests`).
     pub(crate) parked_plan_request: Option<ParkedPlanRequest>,
+    /// The load response said the shell re-parks a plan review after it (`fuigo/planReviewRestoring`): queued prompts wait
+    /// until the review arrives (it then holds them), another client resolves it, or `PlanReviewEnded` says it is over.
+    pub(crate) plan_review_restoring: bool,
+    /// A plan review arrived, was resolved elsewhere or was announced over since this load began: a load result handled
+    /// after that must not start the hold above, as nothing would clear it.
+    pub(crate) plan_review_settled: bool,
+    /// The restored review was decided (here or elsewhere): approve and revise start the shell's `plan-resume-*` turn,
+    /// which this pane does not adopt (it stays idle). Queued prompts wait for that turn's `TurnCompleted`, which drains
+    /// them, or `PlanReviewEnded` (no turn follows). Reset by each load attempt, whose replay may carry that terminal.
+    pub(crate) plan_resume_pending: bool,
     /// Deferred fork banner to push at the bottom of the scrollback once
     /// the fork session finishes loading (in `TaskResult::SessionLoaded`).
     /// Set by `dispatch_fork_resolved`; stores the parent session id and
@@ -1716,11 +1782,23 @@ pub struct AgentView {
     pub(crate) pending_fork_banner: Option<PendingForkBanner>,
     /// Set when `session/load` failed, so this tab has no session and a plain prompt is refused with a notice.
     pub(crate) load_failed: bool,
+    /// W-TUI-115 (R-193): this tab was opened to implement an approved plan, so it stays, with the plan in its prompt box,
+    /// when its session cannot start.
+    pub(crate) holds_approved_plan: bool,
+    /// R-203: this client's rows in the shell's queue it was asked to take out for "approve, clear context", as they were
+    /// then. Each leaves here on the shell's next queue update.
+    pub(crate) queue_take_backs: Vec<crate::app::prompt_queue::QueueEntryWire>,
+    /// R-210: the connection was lost since [`Self::queue_take_backs`] were asked for, so the shell may never have heard it.
+    /// The rows can be asked for again, and the shell answers every such request with its queue.
+    pub(crate) queue_take_backs_reconnected: bool,
     /// The tab that was showing when this tab was opened to load a session (`/resume`): where the window goes back to when
     /// the load is refused because the session is open in another window.
     pub(crate) load_return_to: Option<crate::app::agent::AgentId>,
     /// Latest load attempt number issued for this agent ([`AgentView::begin_load_attempt`]).
     pub(crate) load_attempt: u64,
+    /// F3-SNAP-14 (R-112 (4)): a load asked the shell for the session's approval mode and no load result has applied the
+    /// answer yet; a reconnect that makes that result stale asks again.
+    pub(crate) mode_report_owed: bool,
     /// Entry ID of the "Loading session ..." placeholder block pushed
     /// by `dispatch_load_session_inner`. Cleared by the `SessionLoaded`
     /// handler so the placeholder doesn't linger on screen when the
@@ -1830,14 +1908,17 @@ pub struct AgentView {
     /// adoption captures). Cleared on session reload.
     pub(crate) send_now_painted_blocks:
         std::collections::HashMap<String, (crate::scrollback::EntryId, bool)>,
+    /// Queue-row version a painted send-now was sent against, keyed by prompt id (R-6).
+    /// A broadcast showing the row still queued at a higher version means the send-now no-opped shell-side.
+    pub(crate) send_now_sent_versions: std::collections::HashMap<String, u64>,
     /// Text of a send-now-painted prompt, keyed by prompt id, kept until the
     /// shell's live user echo for it arrives (and is swallowed) or the paint is
     /// adopted/retired. Without it a send-now'd queue row renders twice: once
     /// from the optimistic paint and once from the racing `UserMessageChunk`.
     pub(crate) send_now_echo_pending: std::collections::HashMap<String, String>,
-    /// Payload of a send-now'd prompt, keyed by prompt id, until the turn-start adoption moves it into
+    /// Payload details of a server-queued prompt, keyed by prompt id, until the turn-start adoption moves them into
     /// the in-flight prompt (Ctrl+C restore) or a failed send requeues it. Cleared on session reload.
-    pub(crate) send_now_attachments: std::collections::HashMap<String, SentPromptAttachments>,
+    pub(crate) pending_prompt_payloads: std::collections::HashMap<String, SentPromptAttachments>,
     /// Images and chips of sent prompts that had any, keyed by their user block, for `/rewind`.
     /// Cleared on session reload (a resumed session's earlier prompts rewind to text only, as before).
     pub(crate) sent_prompt_attachments:
@@ -1845,6 +1926,7 @@ pub struct AgentView {
     /// Cached official-marketplace candidates for the plugin CTA, populated on
     /// session start independently of the Extensions modal.
     pub plugin_cta: PluginCtaState,
+    pub(crate) limit_prompt: Option<cta::LimitPrompt>,
     /// Follow-up suggestion chips for the latest assistant response
     /// (`fuigo/follow_ups`). `None` when no chips are shown. Set by
     /// [`AgentView::apply_follow_ups`]; cleared at each turn start.
@@ -2016,9 +2098,10 @@ fn translate_local_submit(
             return InputOutcome::Changed;
         };
         return InputOutcome::Action(match kind {
-            LocalQuestionKind::Fork { directive } => Action::ForkAnswered {
+            LocalQuestionKind::Fork { directive, at_turn } => Action::ForkAnswered {
                 worktree,
                 directive,
+                at_turn,
                 persist_mode,
             },
             _ => Action::NewSessionAnswered {
@@ -2057,13 +2140,14 @@ fn translate_local_submit(
             };
             InputOutcome::Action(Action::PromptBlockAnswered { row_id, choice })
         }
-        LocalQuestionKind::Fork { directive } => {
+        LocalQuestionKind::Fork { directive, at_turn } => {
             let Some((worktree, persist_mode)) = worktree_choice_from_index(*idx) else {
                 return InputOutcome::Changed;
             };
             InputOutcome::Action(Action::ForkAnswered {
                 worktree,
                 directive,
+                at_turn,
                 persist_mode,
             })
         }
@@ -2119,6 +2203,18 @@ fn translate_local_submit(
                 effort,
             })
         }
+        LocalQuestionKind::ModelSwitchConfirm {
+            model_id,
+            effort,
+            confirm_token,
+            source,
+        } => InputOutcome::Action(Action::ModelSwitchConfirmAnswered {
+            confirmed: *idx == 0,
+            model_id,
+            effort,
+            confirm_token,
+            source,
+        }),
         LocalQuestionKind::DoctorFix { target, plan } => {
             if *idx == 0 {
                 InputOutcome::Action(Action::DoctorFixConfirmed { target, plan })
@@ -2607,7 +2703,9 @@ pub(crate) mod test_fixtures {
             args_expanded: false,
             desc_scroll: 0,
             subagent_label: None,
-            options_area_height: 0,
+            auto_review: None,
+            painted_rows: vec![],
+            pattern: String::new(),
             options_scroll_offset: 0,
         }
     }
@@ -2622,6 +2720,7 @@ pub(crate) mod test_fixtures {
         crate::views::plan_approval_view::PlanApprovalViewState::new(
             request,
             crate::views::prompt_widget::StashedPrompt {
+                dictated: Default::default(),
                 text: String::new(),
                 cursor: 0,
                 images: Vec::new(),
@@ -2798,6 +2897,7 @@ pub(crate) mod test_fixtures {
             workflow_run_id: None,
             context_normalized: false,
             parent_prompt_id: None,
+            parent_subagent_id: None,
             started_at: Instant::now(),
             last_progress_at: Instant::now(),
             finished: false,
@@ -2940,6 +3040,7 @@ pub(crate) mod test_fixtures {
             owner: None,
             last_editor: None,
             kind: "prompt".into(),
+            send_as_text: false,
             text: "server one".into(),
             position: 0,
             combined_texts: None,

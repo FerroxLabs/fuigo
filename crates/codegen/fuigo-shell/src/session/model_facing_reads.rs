@@ -161,8 +161,8 @@ mod tests {
     const RAW_READ_ALLOW: &[(&str, usize, &str)] = &[
         (
             "session/compaction.rs",
-            3,
-            "prefire/two-pass indices and fingerprint align with the raw history; inputs go through prepare_conversation_*, which drop markers",
+            4,
+            "prefire/two-pass indices and fingerprint align with the raw history; inputs go through prepare_conversation_*, which drop markers; the size refusal measures the unread message text of the raw history its compaction read, and sends it nowhere",
         ),
         (
             "session/acp_session_impl/goal.rs",
@@ -176,8 +176,8 @@ mod tests {
         ),
         (
             "session/acp_session_impl/rewind.rs",
-            2,
-            "rewind/replay rewrites the stored history; the other is a user-turn count",
+            1,
+            "a user-turn count; the rewind plan now reads its history from one chat-state snapshot",
         ),
         (
             "session/acp_session_impl/turn.rs",

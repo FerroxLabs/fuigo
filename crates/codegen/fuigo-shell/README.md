@@ -2688,7 +2688,7 @@ If auto-compact triggers too often, lower the threshold to compact earlier and p
 
 ```toml
 [session]
-auto_compact_threshold_percent = 70    # default is 85
+auto_compact_threshold_percent = 70    # default is 85 (75 on Flux Router except its own flux-* tiers; 40 from 800K)
 ```
 
 ---

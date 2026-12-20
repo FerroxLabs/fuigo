@@ -340,6 +340,9 @@ pub struct PagerLocalSnapshot {
     /// Falls back to `AppView::scheduler_background_loops_seed` before the session response lands.
     /// `/loop` reads it to describe where a scheduled fire runs.
     pub scheduler_background_loops: bool,
+    /// Ids of the active session's scheduled tasks: `/loop pause|resume|run <word>` is a control only for one of them.
+    /// `None` where no session is open (the dashboard): there every such form stays a control, which asks for a session.
+    pub scheduled_task_ids: Option<Vec<String>>,
 }
 
 impl Default for PagerLocalSnapshot {
@@ -366,6 +369,7 @@ impl Default for PagerLocalSnapshot {
             voice_stt_language: fuigo_voice::STT_LANGUAGE_DEFAULT.to_string(),
             // Matches `resolve_scheduler_background_loops`'s default.
             scheduler_background_loops: true,
+            scheduled_task_ids: Some(Vec::new()),
         }
     }
 }

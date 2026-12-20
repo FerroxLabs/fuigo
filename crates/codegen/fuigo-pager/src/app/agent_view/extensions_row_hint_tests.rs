@@ -90,6 +90,10 @@ fn hook_info(name: &str, source_dir: &str) -> fuigo_hooks_plugins_types::HookInf
         pinned: false,
         removable: false,
         health: Default::default(),
+        source_file: None,
+        prompt_preview: None,
+        model: None,
+        handler_kind: None,
     }
 }
 

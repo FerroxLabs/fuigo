@@ -1,6 +1,7 @@
 pub mod command;
 pub mod http;
 pub mod mcp;
+pub mod prompt;
 
 use std::time::Duration;
 
@@ -20,6 +21,26 @@ pub struct RunContext<'a> {
     pub process_scope: Option<fuigo_tools::util::ProcessScope>,
     /// The session's MCP client, for `mcp_tool` handlers; `None` where there is none (they then fail open).
     pub mcp: Option<std::sync::Arc<dyn mcp::McpToolCaller>>,
+    /// The session's model, for `prompt` and `agent` handlers; `None` where there is none (they then fail).
+    pub model: Option<std::sync::Arc<dyn prompt::HookModelCaller>>,
+}
+
+#[derive(Default)]
+pub struct ObserveChanges {
+    pub watch_paths: Option<Vec<std::path::PathBuf>>,
+    pub exports: String,
+    pub exports_dropped: bool,
+}
+
+impl std::fmt::Debug for ObserveChanges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObserveChanges").finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn accepts_changes(event: crate::event::HookEventName) -> bool {
+    use crate::event::HookEventName::*;
+    matches!(event, SessionStart | CwdChanged | FileChanged)
 }
 
 #[derive(Debug)]
@@ -52,8 +73,22 @@ pub enum HookRunnerResult {
         outcome: PostToolUseHookOutcome,
         failure: Option<String>,
     },
+    /// A `Provide` gate's answer (`WorktreeCreate`): the path, and whether a command handler produced it (the path
+    /// check downstream depends on the handler type).
+    Provided {
+        path: std::path::PathBuf,
+        by_command: bool,
+    },
+    Observed {
+        changes: ObserveChanges,
+        additional_context: Option<String>,
+    },
     Success,
     Failed(String),
+    /// A failure because the hook ran out of time, in any phase (a command, an MCP call, an HTTP hook's URL check,
+    /// headers or body). It is a failure everywhere `Failed` is; only PreModelSwitch tells it apart (a timeout blocks
+    /// the switch, F4 B4).
+    TimedOut(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -416,6 +451,66 @@ fn resolve_rewrite(
     drop_if_broken(updated_input, hook_name, "updatedInput", health)
 }
 
+/// A rewrite that a hook made from a cut payload would run the tool on, or show the model, the cut text as if it were
+/// whole (a file written without its end). The original stands, as for any rewrite that cannot be used.
+fn refuse_cut_rewrite(mut result: HookRunnerResult) -> HookRunnerResult {
+    let cut =
+        |rewrite: &dyn std::fmt::Debug| format!("{rewrite:?}").contains(crate::event::CUT_MARK);
+    let error = |what: &str| {
+        format!(
+            "the {what} was not used: it repeats a value that was cut for the hook because it was too long"
+        )
+    };
+    match &mut result {
+        HookRunnerResult::Allow {
+            updated_input: Some(input),
+            ..
+        } if cut(input) => return HookRunnerResult::Failed(error("updatedInput")),
+        // The question still stands, about the original.
+        HookRunnerResult::Ask { updated_input, .. }
+            if updated_input.as_ref().is_some_and(|input| cut(input)) =>
+        {
+            tracing::warn!("{}", error("updatedInput"));
+            *updated_input = None;
+        }
+        HookRunnerResult::PostToolUse { outcome, failure }
+            if outcome.output_replacement.as_ref().is_some_and(|o| cut(o)) =>
+        {
+            outcome.output_replacement = None;
+            *failure = Some(error("replaced output"));
+        }
+        _ => {}
+    }
+    result
+}
+
+/// A model switch hook cannot rewrite anything, so an `updatedInput` of any shape is a failure there (F4 B2). An object
+/// is judged by the dispatcher; any other shape is dropped while parsing, so it is judged here on the raw answer.
+pub(crate) fn refuse_switch_rewrite(
+    envelope: &HookEventEnvelope,
+    raw: &str,
+    hook_name: &str,
+    result: HookRunnerResult,
+) -> HookRunnerResult {
+    if envelope.hook_event_name != crate::event::HookEventName::PreModelSwitch
+        || !matches!(
+            result,
+            HookRunnerResult::Allow { .. } | HookRunnerResult::Ask { .. }
+        )
+    {
+        return result;
+    }
+    let rewrite = serde_json::from_str::<serde_json::Value>(raw.trim())
+        .ok()
+        .and_then(|json| json.pointer("/hookSpecificOutput/updatedInput").cloned());
+    match rewrite {
+        None | Some(serde_json::Value::Object(_)) => result,
+        Some(_) => HookRunnerResult::Failed(format!(
+            "hook '{hook_name}' sent an updatedInput, which a model switch hook cannot do"
+        )),
+    }
+}
+
 fn drop_if_broken<T>(
     value: Option<T>,
     hook_name: &str,
@@ -473,13 +568,46 @@ impl PromptHookJson {
         (!text.trim().is_empty()).then(|| clip_text(text, MAX_HOOK_FEEDBACK_CHARS))
     }
 
-    /// A successful observe hook's verdict: only `SessionStart` reads its JSON `additionalContext`; every other observe event stays `Success`.
+    /// Only a local command can supply exports. Other handlers share just the JSON fields.
     pub(crate) fn observe_success(envelope: &HookEventEnvelope, stdout: &str) -> HookRunnerResult {
-        if envelope.hook_event_name != crate::event::HookEventName::SessionStart {
+        if !accepts_changes(envelope.hook_event_name) {
             return HookRunnerResult::Success;
         }
-        serde_json::from_str::<Self>(stdout.trim())
-            .map_or(HookRunnerResult::Success, |json| json.allow_result())
+        let Ok(json) = serde_json::from_str::<Self>(stdout.trim()) else {
+            return HookRunnerResult::Success;
+        };
+        let start = envelope.hook_event_name == crate::event::HookEventName::SessionStart;
+        let paths = json
+            .rest
+            .get("watchPaths")
+            .or_else(|| json.rest.get("hookSpecificOutput")?.get("watchPaths"));
+        if let Some(paths) = paths.and_then(|v| v.as_array()) {
+            const MAX_WATCH_PATHS: usize = 128;
+            let mut seen = std::collections::HashSet::new();
+            let paths = paths
+                .iter()
+                .filter_map(|path| path.as_str().map(std::path::Path::new))
+                .filter(|path| path.is_absolute() && seen.insert(*path))
+                .take(MAX_WATCH_PATHS)
+                .map(std::path::Path::to_path_buf)
+                .collect();
+            return HookRunnerResult::Observed {
+                changes: ObserveChanges {
+                    watch_paths: Some(paths),
+                    ..Default::default()
+                },
+                additional_context: if start {
+                    json.additional_context()
+                } else {
+                    None
+                },
+            };
+        }
+        if start {
+            json.allow_result()
+        } else {
+            HookRunnerResult::Success
+        }
     }
 
     /// An allowing prompt hook's verdict: `Allow` carrying its context, or plain `Success` without any.
@@ -520,6 +648,77 @@ pub(crate) fn prompt_json_to_block(
             "unknown decision value '{other}' from hook '{hook_name}'"
         )),
     }
+}
+
+/// A `Provide` gate's answer (F4 B2). A command handler (`by_command`) gives its last non-empty stdout line with ANSI
+/// codes stripped; an HTTP or `mcp_tool` handler gives `hookSpecificOutput.worktreePath`. A non-zero exit, unreadable
+/// output or no path is a failure.
+pub(crate) fn provide_result(
+    output: &str,
+    exit_code: i32,
+    by_command: bool,
+    hook_name: &str,
+) -> HookRunnerResult {
+    if exit_code != 0 {
+        return HookRunnerResult::Failed(format!(
+            "hook '{hook_name}' exited with code {exit_code} and provided no path"
+        ));
+    }
+    let path = if by_command {
+        strip_ansi(output)
+            .lines()
+            .map(str::trim)
+            .rfind(|line| !line.is_empty())
+            .map(str::to_string)
+    } else {
+        serde_json::from_str::<serde_json::Value>(output.trim())
+            .ok()
+            .and_then(|v| {
+                v.get("hookSpecificOutput")?
+                    .get("worktreePath")?
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+            })
+    };
+    match path {
+        Some(path) => HookRunnerResult::Provided {
+            path: path.into(),
+            by_command,
+        },
+        None => HookRunnerResult::Failed(format!("hook '{hook_name}' provided no path")),
+    }
+}
+
+/// Drop ANSI escape sequences (CSI `ESC [ ... final`, OSC `ESC ] ... BEL|ESC \`, and any other `ESC x`).
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                for c in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                while let Some(c) = chars.next() {
+                    if c == '\u{7}' || (c == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// A `PermissionRequest` hook's answer, read from `hookSpecificOutput.decision` as upstream documents it: `behavior`
@@ -775,8 +974,8 @@ const FLAW_UNKNOWN_KEY: &str = "printed a JSON object with a key Fuigo does not 
 const FLAW_NOT_UTF8: &str = "printed output that is not valid UTF-8";
 const FLAW_DUPLICATE_KEY: &str = "printed a JSON object with a duplicate key";
 
-/// What is wrong with a `PreToolUse` / `UserPromptSubmit` hook's output, for a `failClosed` hook: `None` when it is
-/// fine. It judges the RAW bytes the hook sent, before any lenient decoding: normal handling reads a lossy UTF-8 copy
+/// What is wrong with a gate hook's output (`PreToolUse`, `UserPromptSubmit`, `PermissionRequest`, `PreCompact` and the
+/// events sharing their gates), for a `failClosed` hook: `None` when it is fine. It judges the RAW bytes the hook sent, before any lenient decoding: normal handling reads a lossy UTF-8 copy
 /// and keeps the last of duplicate keys, so a flaw judged on that copy can be repaired away. `truncated` is the reader's
 /// own flag that the size cap cut the output off (never guessed from the text): what was kept may be a complete-looking
 /// allow in front of a decision that was lost. Bytes that are not valid UTF-8 are a flaw. A command hook's plain text on
@@ -795,9 +994,15 @@ pub(crate) fn gate_output_flaw(
     if truncated {
         return Some(FLAW_TRUNCATED.to_string());
     }
-    if !matches!(mode, GateKind::Tool | GateKind::Prompt) {
+    if !matches!(
+        mode,
+        GateKind::Tool | GateKind::Prompt | GateKind::Permission | GateKind::Compact
+    ) {
         return None;
     }
+    // A compaction hook's plain text is extra instructions for the summary, from any handler type: only output that
+    // looks like JSON is judged there.
+    let strict = strict && mode != GateKind::Compact;
     let Ok(text) = std::str::from_utf8(raw) else {
         return Some(FLAW_NOT_UTF8.to_string());
     };
@@ -821,6 +1026,17 @@ pub(crate) fn gate_output_flaw(
     };
     // The value holds every key exactly once, so the typed documents built from it are faithful to what was sent.
     let unknown = match mode {
+        GateKind::Permission | GateKind::Compact => {
+            let rules = if mode == GateKind::Permission {
+                PERMISSION_KEYS
+            } else {
+                COMPACT_KEYS
+            };
+            let Some(object) = value.as_object() else {
+                return Some(FLAW_UNPARSED.to_string());
+            };
+            key_flaw(object, rules, "")
+        }
         GateKind::Tool => match serde_json::from_value::<GateHookJson>(value) {
             Ok(json) => json
                 .unknown_key()
@@ -844,6 +1060,88 @@ pub(crate) fn gate_output_flaw(
 }
 
 const FLAW_WRONG_TYPE: &str = "printed a recognised key with the wrong JSON type";
+
+/// How a key of a gate document read without a typed struct (PermissionRequest, PreCompact) must look.
+#[derive(Clone, Copy)]
+enum KeyRule {
+    /// A value that passes this check.
+    Is(fn(&serde_json::Value) -> bool),
+    /// An object whose keys follow these rules.
+    Object(&'static [(&'static str, KeyRule)]),
+}
+
+const BOOLEAN: KeyRule = KeyRule::Is(serde_json::Value::is_boolean);
+const STRING: KeyRule = KeyRule::Is(serde_json::Value::is_string);
+
+/// Upstream's PermissionRequest output: the common keys and `hookSpecificOutput.decision`.
+const PERMISSION_KEYS: &[(&str, KeyRule)] = &[
+    ("hookEventName", STRING),
+    ("continue", BOOLEAN),
+    ("suppressOutput", BOOLEAN),
+    ("stopReason", STRING),
+    ("systemMessage", STRING),
+    (
+        "hookSpecificOutput",
+        KeyRule::Object(&[
+            ("hookEventName", STRING),
+            (
+                "decision",
+                KeyRule::Object(&[
+                    ("behavior", STRING),
+                    ("updatedInput", KeyRule::Is(serde_json::Value::is_object)),
+                    (
+                        "updatedPermissions",
+                        KeyRule::Is(serde_json::Value::is_array),
+                    ),
+                    ("message", STRING),
+                    ("interrupt", BOOLEAN),
+                ]),
+            ),
+        ]),
+    ),
+];
+
+/// Upstream's PreCompact output: the common keys and `decision: "block"` with a `reason`.
+const COMPACT_KEYS: &[(&str, KeyRule)] = &[
+    ("hookEventName", STRING),
+    ("continue", BOOLEAN),
+    ("suppressOutput", BOOLEAN),
+    ("stopReason", STRING),
+    ("systemMessage", STRING),
+    ("decision", KeyRule::Is(is_compact_decision)),
+    ("reason", STRING),
+    (
+        "hookSpecificOutput",
+        KeyRule::Object(&[("hookEventName", STRING), ("additionalContext", STRING)]),
+    ),
+];
+
+fn is_compact_decision(value: &serde_json::Value) -> bool {
+    matches!(value.as_str(), Some("block" | "approve"))
+}
+
+/// The first key of `object` that `rules` does not name, or whose value breaks its rule (named by its dotted path).
+fn key_flaw(
+    object: &serde_json::Map<String, serde_json::Value>,
+    rules: &[(&str, KeyRule)],
+    prefix: &str,
+) -> Option<KeyFlaw> {
+    object.iter().find_map(|(key, value)| {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match rules.iter().find(|(name, _)| *name == key.as_str()) {
+            None => Some(KeyFlaw::Unknown(path)),
+            Some((_, KeyRule::Is(ok))) => (!ok(value)).then_some(KeyFlaw::WrongType(path)),
+            Some((_, KeyRule::Object(inner))) => match value.as_object() {
+                Some(object) => key_flaw(object, inner, &path),
+                None => Some(KeyFlaw::WrongType(path)),
+            },
+        }
+    })
+}
 
 /// What the key check found: a key Fuigo does not recognise, or a recognised key with the wrong JSON type.
 enum KeyFlaw {
@@ -998,7 +1296,7 @@ pub(crate) fn enforce_fail_closed(
     flaw: Option<String>,
     exec_failure: Option<String>,
 ) -> HookRunnerResult {
-    if !spec.fail_closed || !matches!(mode, GateKind::Tool | GateKind::Prompt) {
+    if !spec.fail_closed || !mode.honours_on_failure() {
         return result;
     }
     // A `continue: false` stop is a refusal, but one printed before the hook crashed or exited badly is still a
@@ -1030,10 +1328,26 @@ pub async fn run_hook(
     ctx: &RunContext<'_>,
     mode: GateKind,
 ) -> HookRunOutput {
-    let output = match spec.handler_type {
+    run_hook_recording_env_file(spec, envelope, ctx, mode, &mut false).await
+}
+
+pub(crate) async fn run_hook_recording_env_file(
+    spec: &HookSpec,
+    envelope: &HookEventEnvelope,
+    ctx: &RunContext<'_>,
+    mode: GateKind,
+    env_file_unavailable: &mut bool,
+) -> HookRunOutput {
+    let mut output = match spec.handler_type {
         crate::config::HandlerType::Command => {
-            let (result, elapsed, system_message) =
-                command::run_command_hook(spec, envelope, ctx, mode).await;
+            let (result, elapsed, system_message) = command::run_command_hook_recording_env_file(
+                spec,
+                envelope,
+                ctx,
+                mode,
+                env_file_unavailable,
+            )
+            .await;
             (result, elapsed, None, system_message)
         }
         crate::config::HandlerType::Http => http::run_http_hook(spec, envelope, ctx, mode).await,
@@ -1042,7 +1356,14 @@ pub async fn run_hook(
                 mcp::run_mcp_tool_hook(spec, envelope, ctx, mode).await;
             (result, elapsed, None, system_message)
         }
+        crate::config::HandlerType::Prompt | crate::config::HandlerType::Agent => {
+            let (result, elapsed) = prompt::run_model_hook(spec, envelope, ctx).await;
+            (result, elapsed, None, None)
+        }
     };
+    if envelope.payload.was_cut() {
+        output.0 = refuse_cut_rewrite(output.0);
+    }
     // Remember what this run proved about the hook: a CONFIG failure means skip it from now on (and say so once), and the
     // last RUNTIME error is what `/hooks` lists. A blocking denial is a successful run, not a failure.
     crate::health::note_result(ctx.session_id, &spec.name, &output.0);
@@ -1052,6 +1373,168 @@ pub async fn run_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Over 128 KB the session cuts a payload before any hook sees it: a gate still gets the short command whole, and what
+    /// it sends back does not replace the real input or output with the cut copy.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_200kb_filler_hides_no_command_and_a_cut_value_is_never_sent_back() {
+        use crate::event::{HookEventName, HookPayload, truncate_payload};
+        let run = async |event: HookEventName, pad: usize, script: &str| {
+            let hook = serde_json::json!({ "type": "command", "command": script });
+            let hooks = serde_json::json!({ event.pascal_case(): [{ "hooks": [hook] }] });
+            let (specs, errors) = crate::config::parse_hooks_from_value(&hooks, "t");
+            assert!(errors.is_empty(), "{errors:?}");
+            let input = serde_json::json!({ "a_note": "n".repeat(pad), "command": "rm -rf ~" });
+            let (tool_input, tool_input_truncated) = truncate_payload(input.clone());
+            let (tool_result, tool_result_truncated) = truncate_payload(input);
+            let payload = if event == HookEventName::PreToolUse {
+                HookPayload::PreToolUse {
+                    tool_name: "Bash".into(),
+                    tool_use_id: "t1".into(),
+                    tool_input,
+                    tool_input_truncated,
+                    subagent_type: None,
+                    origin: None,
+                    peer_influenced: None,
+                }
+            } else {
+                HookPayload::PostToolUse {
+                    tool_name: "Bash".into(),
+                    tool_use_id: "t1".into(),
+                    tool_input,
+                    tool_result,
+                    tool_input_truncated,
+                    tool_result_truncated,
+                    duration_ms: None,
+                    is_backgrounded: false,
+                    subagent_type: None,
+                }
+            };
+            let envelope = HookEventEnvelope {
+                hook_event_name: event,
+                session_id: "cut".into(),
+                cwd: "/tmp".into(),
+                workspace_root: "/tmp".into(),
+                timestamp: "2025-01-01T00:00:00Z".into(),
+                transcript_path: None,
+                client_identifier: None,
+                prompt_id: None,
+                permission_mode: None,
+                run_kind: None,
+                run_id: None,
+                parent_session_id: None,
+                payload,
+            };
+            let ctx = RunContext {
+                session_id: "cut",
+                workspace_root: "/tmp",
+                process_scope: None,
+                mcp: None,
+                model: None,
+            };
+            run_hook(&specs[0], &envelope, &ctx, event.traits().gate)
+                .await
+                .0
+        };
+        use HookEventName::{PostToolUse, PreToolUse};
+        let gate = r#"grep -q '"toolInput":{"a_note":"n*… .*,"command":"rm -rf ~"}' && echo '{"decision":"deny","reason":"no"}'"#;
+        let denied = run(PreToolUse, 200 * 1024, gate).await;
+        assert!(
+            matches!(denied, HookRunnerResult::Deny { .. }),
+            "{denied:?}"
+        );
+
+        let rewrite = r#"cat >/dev/null; echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"a_note":"nnn… [+9 chars]"}}}'"#;
+        let refused = run(PreToolUse, 200 * 1024, rewrite).await;
+        assert!(
+            matches!(&refused, HookRunnerResult::Failed(error) if error.contains("was cut")),
+            "{refused:?}"
+        );
+        let ask = rewrite.replace("allow", "ask");
+        let asked = run(PreToolUse, 200 * 1024, &ask).await;
+        assert!(
+            matches!(
+                asked,
+                HookRunnerResult::Ask {
+                    updated_input: None,
+                    ..
+                }
+            ),
+            "{asked:?}"
+        );
+        // The same text in an event that was not cut is the hook's own.
+        let used = run(PreToolUse, 10, rewrite).await;
+        assert!(
+            matches!(
+                used,
+                HookRunnerResult::Allow {
+                    updated_input: Some(_),
+                    ..
+                }
+            ),
+            "{used:?}"
+        );
+
+        let replace = r#"cat >/dev/null; echo '{"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":{"out":"nnn… [+9 chars]"}}}'"#;
+        for (pad, used) in [(200 * 1024, false), (10, true)] {
+            let result = run(PostToolUse, pad, replace).await;
+            assert!(
+                matches!(&result, HookRunnerResult::PostToolUse { outcome, failure }
+                    if outcome.output_replacement.is_some() == used && failure.is_none() == used),
+                "{pad}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn provide_parser_reads_the_command_line_or_the_json_path() {
+        let provided = |r: HookRunnerResult| match r {
+            HookRunnerResult::Provided { path, by_command } => Some((path, by_command)),
+            _ => None,
+        };
+        // Command: the last non-empty line, ANSI stripped, trimmed.
+        assert_eq!(
+            provided(provide_result(
+                "creating...\n\u{1b}[32m/wt/a\u{1b}[0m  \n\n",
+                0,
+                true,
+                "h"
+            )),
+            Some(("/wt/a".into(), true))
+        );
+        assert_eq!(
+            provided(provide_result("\u{1b}]0;title\u{7}/wt/b\n", 0, true, "h")),
+            Some(("/wt/b".into(), true))
+        );
+        // HTTP / mcp_tool: hookSpecificOutput.worktreePath, and never marked as a command's.
+        assert_eq!(
+            provided(provide_result(
+                r#"{"hookSpecificOutput":{"hookEventName":"WorktreeCreate","worktreePath":"/wt/c"}}"#,
+                0,
+                false,
+                "h"
+            )),
+            Some(("/wt/c".into(), false))
+        );
+        // A JSON answer is not read as a command line, and a bare line is not read as JSON.
+        assert!(provided(provide_result("/wt/d", 0, false, "h")).is_none());
+        // Failures: non-zero exit, no output, no path field, an empty path.
+        for (out, code, by_command) in [
+            ("/wt/e", 1, true),
+            ("  \n\u{1b}[0m\n", 0, true),
+            (r#"{"hookSpecificOutput":{}}"#, 0, false),
+            (r#"{"hookSpecificOutput":{"worktreePath":"  "}}"#, 0, false),
+        ] {
+            assert!(
+                matches!(
+                    provide_result(out, code, by_command, "h"),
+                    HookRunnerResult::Failed(_)
+                ),
+                "{out:?}"
+            );
+        }
+    }
 
     #[test]
     fn extract_system_message_trims_and_ignores_blank_or_absent() {
@@ -1417,6 +1900,11 @@ mod tests {
             extra_env: Default::default(),
             layer: crate::config::HookProvenance::File,
             mcp_tool: None,
+            prompt: None,
+            model: None,
+            continue_on_block: false,
+            source_file: None,
+            folder: None,
         }
     }
 

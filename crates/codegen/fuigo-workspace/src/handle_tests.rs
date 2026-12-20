@@ -168,6 +168,7 @@ impl fuigo_tool_runtime::Tool for BashCcoStub {
                 output_file: String::new(),
                 total_bytes: output.len(),
                 output_delta: None,
+                cwd_after: None,
                 was_bare_echo: false,
             },
         ))
@@ -3286,6 +3287,11 @@ async fn hook_registry_snapshot_is_disconnected() {
             extra_env: std::collections::HashMap::new(),
             layer: fuigo_hooks::config::HookProvenance::File,
             mcp_tool: None,
+            prompt: None,
+            model: None,
+            continue_on_block: false,
+            source_file: None,
+            folder: None,
         };
         handle.shared.hook_registry.write().append_specs(vec![spec]);
     }
@@ -9322,5 +9328,66 @@ async fn cancel_tool_call_leaves_parallel_calls_active() {
         tracker.snapshot_session("other-sess").active_tool_calls,
         1,
         "another session is untouched"
+    );
+}
+/// R-145(4): a hub call in a session whose backend keeps a persistent shell is judged where that shell starts it: a
+/// `cd` into another session's folder in one call, then a relative `rm` in the next, asks (always-approve on, no hub
+/// prompt here, so it is refused); the same `rm` in a project folder runs.
+#[cfg(unix)]
+#[tokio::test]
+async fn sessfence_r145_persistent_hub_cd_then_rm_asks() {
+    let handle = make_persistent_shell_handle();
+    let root = handle.root_cwd().expect("root cwd");
+    let session = handle
+        .create_session("fence-shell")
+        .expect("create session");
+    session.set_yolo_mode(true);
+    let home = fuigo_config::user_fuigo_home().expect("a fuigo home");
+    let sessions = fuigo_config::sessions_root_in(&home);
+    std::fs::create_dir_all(&sessions).expect("sessions root");
+    let other = tempfile::Builder::new()
+        .prefix("sessfence-shell-other-")
+        .tempdir_in(&sessions)
+        .expect("other session folder");
+    std::fs::create_dir_all(other.path().join("s1")).expect("other s1");
+    std::fs::create_dir_all(root.join("proj/s1")).expect("project s1");
+    let rm = |id: &'static str| {
+        let (handle, session) = (handle.clone(), session.clone());
+        async move {
+            let accesses = [crate::permission::AccessKind::Bash("rm -rf s1".to_owned())];
+            crate::hub::enforce_hub_policy(
+                &handle,
+                &session,
+                "fence-shell",
+                id,
+                "bash",
+                &accesses,
+                &accesses,
+                crate::hub::HubCallFacts::default(),
+            )
+            .await
+        }
+    };
+    let cd = |dir: std::path::PathBuf, id: &'static str| {
+        let (session, root) = (session.clone(), root.clone());
+        async move {
+            let result = session
+                .terminal_backend()
+                .run(terminal_run_request(
+                    &format!("cd '{}'", dir.display()),
+                    &root,
+                    id,
+                ))
+                .await
+                .expect("cd through the persistent shell");
+            assert_eq!(result.exit_code, Some(0), "{}", result.combined_output);
+        }
+    };
+    cd(root.join("proj"), "cd-1").await;
+    assert!(rm("rm-1").await.is_ok(), "control: a project folder runs");
+    cd(other.path().to_path_buf(), "cd-2").await;
+    assert!(
+        rm("rm-2").await.is_err(),
+        "the shell's directory is another session's: asks"
     );
 }

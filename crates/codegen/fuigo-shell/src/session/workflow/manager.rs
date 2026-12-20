@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use fuigo_sampling_types::ReasoningEffort;
 use fuigo_tools::implementations::fuigo_build::workflow::{WorkflowControl, WorkflowLaunchAck};
 use fuigo_workflow::{Journal, WorkflowOutcome, WorkflowRunParams};
+use futures::FutureExt as _;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -17,13 +18,17 @@ use super::registry::{ResolvedWorkflow, WorkflowSource};
 use super::store::WorkflowRunStore;
 use super::tracker::{WorkflowRunState, WorkflowRunStatus, WorkflowTracker};
 
+#[path = "limits.rs"]
+mod limits;
+use limits::LimitTimers;
+
 pub(crate) const WORKFLOW_MAX_ACTIVE_RUNS_PER_SESSION: usize = 4;
 pub(crate) const WORKFLOW_DEFAULT_AGENT_BUDGET: u64 = fuigo_workflow::DEFAULT_AGENT_BUDGET;
 
 struct ActiveRun {
     cancel: CancellationToken,
     pause_intent: Arc<AtomicBool>,
-    done: oneshot::Receiver<()>,
+    done: RunDone,
 }
 
 pub(crate) struct LaunchSpec {
@@ -72,7 +77,11 @@ pub(crate) enum ControlError {
     },
 }
 
+/// Resolves when a run's watcher is done with it.
+pub(crate) type RunDone = futures::future::Shared<oneshot::Receiver<()>>;
+
 pub(crate) struct WorkflowManager {
+    timers: Option<LimitTimers>,
     session_id: String,
     session_dir: Option<PathBuf>,
     cwd: PathBuf,
@@ -86,7 +95,7 @@ pub(crate) struct WorkflowManager {
     session_cmd_tx: mpsc::UnboundedSender<crate::session::commands::SessionCommand>,
     templates: HashMap<String, String>,
     active: HashMap<String, ActiveRun>,
-    retiring: Vec<(String, oneshot::Receiver<()>)>,
+    retiring: Vec<(String, RunDone)>,
     max_concurrent_agents: usize,
 }
 
@@ -108,6 +117,7 @@ impl WorkflowManager {
         max_concurrent_agents: usize,
     ) -> Self {
         Self {
+            timers: None,
             session_id,
             session_dir,
             cwd,
@@ -138,7 +148,16 @@ impl WorkflowManager {
     pub(crate) fn launch(
         &mut self,
         resolved: ResolvedWorkflow,
+        spec: LaunchSpec,
+    ) -> Result<(String, oneshot::Receiver<WorkflowOutcome>), LaunchError> {
+        self.launch_with_failover(resolved, spec, None)
+    }
+
+    fn launch_with_failover(
+        &mut self,
+        resolved: ResolvedWorkflow,
         mut spec: LaunchSpec,
+        auto_resume: Option<(super::tracker::LimitPause, Option<String>)>,
     ) -> Result<(String, oneshot::Receiver<WorkflowOutcome>), LaunchError> {
         self.reap_terminal_runs();
         if self.active.len().saturating_add(self.retiring.len())
@@ -147,7 +166,6 @@ impl WorkflowManager {
             return Err(LaunchError::TooManyActiveRuns);
         }
 
-        let allow_fork_context = resolved.source == WorkflowSource::Builtin;
         let mut execution_script = resolved.script;
         let (run_id, journal, state) = match &spec.resume_run_id {
             Some(run_id) => {
@@ -198,10 +216,44 @@ impl WorkflowManager {
                     }
                     None => Journal::new(None),
                 };
-                if existing.status == crate::session::workflow::tracker::WorkflowRunStatus::Failed {
-                    journal
-                        .prune_trailing_host_error(existing.pause_message.as_deref().unwrap_or(""))
-                        .map_err(|e| LaunchError::Journal(e.to_string()))?;
+                // R-40: recomputed on every load from the escaped range the failure recorded; a failure recorded
+                // before R-40 has none and keeps trailing-only recovery.
+                match existing.escaped.clone() {
+                    Some(escaped) => journal.recover_escaped(
+                        escaped,
+                        &existing
+                            .dispatched
+                            .iter()
+                            .flatten()
+                            .map(|(seq, _)| *seq)
+                            .collect(),
+                    ),
+                    None if existing.status
+                        == crate::session::workflow::tracker::WorkflowRunStatus::Failed =>
+                    {
+                        journal.prune_trailing_host_error(
+                            existing.pause_message.as_deref().unwrap_or(""),
+                        )
+                    }
+                    None => Ok(false),
+                }
+                .map_err(|e| LaunchError::Journal(e.to_string()))?;
+                // F1 §3.2: unmatched intents reconcile on the acked `dispatched` evidence, but only when no child of
+                // this run can still be live (its last execution has fully drained, or it was restored from disk).
+                let child_may_be_live = self.active.contains_key(run_id)
+                    || self.retiring.iter().any(|(retiring, _)| retiring == run_id);
+                if !child_may_be_live {
+                    journal.enable_reconcile(existing.dispatched.as_ref().map(|dispatched| {
+                        dispatched
+                            .iter()
+                            .map(|(seq, child)| {
+                                (
+                                    *seq,
+                                    self.child_session_on_disk(child).then(|| child.clone()),
+                                )
+                            })
+                            .collect()
+                    }));
                 }
                 let state = {
                     let mut tracker = self.tracker.lock();
@@ -224,6 +276,13 @@ impl WorkflowManager {
                 (run_id.clone(), journal, state)
             }
             None => {
+                if resolved.source == WorkflowSource::Builtin {
+                    super::registry::fill_advisor_model(
+                        &resolved.meta.name,
+                        &mut spec.args,
+                        crate::config::workflows_advisor_model,
+                    );
+                }
                 let run_id = format!("wf_{}", uuid::Uuid::now_v7().simple());
                 let agent_budget = spec.agent_budget.unwrap_or(WORKFLOW_DEFAULT_AGENT_BUDGET);
                 self.store
@@ -242,12 +301,20 @@ impl WorkflowManager {
                 };
                 let state = self.tracker.lock().start_run(
                     run_id.clone(),
-                    resolved.meta.name,
+                    resolved.meta.name.clone(),
                     spec.objective.clone(),
                     resolved.meta.phases,
                     Some(agent_budget),
                     self.session_dir.as_ref().map(|_| journal_rel),
                 );
+                let state = if resolved.source == WorkflowSource::Builtin {
+                    self.tracker
+                        .lock()
+                        .set_builtin(&run_id, resolved.meta.name)
+                        .unwrap_or(state)
+                } else {
+                    state
+                };
                 (run_id, journal, state)
             }
         };
@@ -295,8 +362,12 @@ impl WorkflowManager {
             .join("scratch");
 
         let agent_stats = Arc::new(super::host_service::WorkflowAgentStats::default());
+        let limit = Arc::new(parking_lot::Mutex::new(None));
+        let timers = self.timers.clone();
         let (host_service, host_drained) = spawn_workflow_host_service(
             WorkflowHostParams {
+                limit: limit.clone(),
+                resume: auto_resume,
                 run_id: run_id.clone(),
                 max_concurrent_agents: self.max_concurrent_agents,
                 cwd: self.cwd.clone(),
@@ -307,7 +378,7 @@ impl WorkflowManager {
                 subagent_event_tx: self.subagent_event_tx.clone(),
                 parent_session_id: self.session_id.clone(),
                 origin_prompt_id: spec.origin_prompt_id.clone(),
-                allow_fork_context,
+                builtin: state.builtin.clone(),
                 effort: spec.effort,
                 templates: self.templates.clone(),
                 telemetry: self.telemetry.clone(),
@@ -321,7 +392,7 @@ impl WorkflowManager {
         let args = spec.args;
         let exec_cancel = cancel.clone();
         let exec = tokio::task::spawn_blocking(move || {
-            fuigo_workflow::run_workflow(WorkflowRunParams {
+            fuigo_workflow::engine::run_workflow_escaped(WorkflowRunParams {
                 script,
                 args,
                 journal,
@@ -338,7 +409,7 @@ impl WorkflowManager {
             ActiveRun {
                 cancel: cancel.clone(),
                 pause_intent: pause_intent.clone(),
-                done: done_rx,
+                done: done_rx.shared(),
             },
         );
 
@@ -348,14 +419,20 @@ impl WorkflowManager {
         let notify = self.notify.clone();
         let session_cmd_tx = self.session_cmd_tx.clone();
         let watcher_run_id = run_id.clone();
+        let watcher_origin = spec.origin_prompt_id;
         let watcher_cancel = cancel.clone();
         let watcher_session_id = self.session_id.clone();
         let watcher_agent_stats = agent_stats;
         let execution_epoch = self.tracker.lock().execution_epoch(&run_id).unwrap_or(0);
         tokio::spawn(async move {
             let _active = active;
-            let mut outcome = exec.await.unwrap_or_else(|e| WorkflowOutcome::Failed {
-                error: format!("workflow executor panicked: {e}"),
+            let (mut outcome, escaped) = exec.await.unwrap_or_else(|e| {
+                (
+                    WorkflowOutcome::Failed {
+                        error: format!("workflow executor panicked: {e}"),
+                    },
+                    0..0,
+                )
             });
             if !host_service.is_finished() {
                 watcher_cancel.cancel();
@@ -375,22 +452,59 @@ impl WorkflowManager {
                             .into(),
                 };
             }
+            let mut arm = None;
+            let copies = if state.builtin.as_deref() == Some("best-of-n") {
+                let id = watcher_run_id.clone();
+                tokio::task::spawn_blocking(move || super::copies::find(&id))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
             // Epoch check and lifecycle mutation stay under one lock, or a quick resume could let this stale watcher stomp the successor
             let (epoch_matches, state) = {
                 let mut tracker = tracker.lock();
                 if tracker.execution_epoch(&watcher_run_id) != Some(execution_epoch) {
                     (false, None)
                 } else {
-                    (
-                        true,
-                        settle_finished_run(
-                            &mut tracker,
-                            &watcher_run_id,
-                            drain_failed,
-                            pause_intent.load(Ordering::Relaxed),
-                            &outcome,
-                        ),
-                    )
+                    if let Some(copies) = copies {
+                        let best = match &outcome {
+                            WorkflowOutcome::Completed { result } => result["winner"].as_str(),
+                            _ => None,
+                        };
+                        tracker.set_copies(&watcher_run_id, copies, best);
+                    }
+                    if let Some(pause) = limit.lock().take()
+                        && matches!(outcome, WorkflowOutcome::Cancelled)
+                        && !drain_failed
+                        && !pause_intent.load(Ordering::Relaxed)
+                        && tracker
+                            .get(&watcher_run_id)
+                            .is_some_and(|run| run.status == WorkflowRunStatus::Active)
+                    {
+                        let wait = timers
+                            .as_ref()
+                            .is_some_and(|timers| timers.can_wait(&pause));
+                        let message = super::listing::limit_message(&pause, wait);
+                        outcome = WorkflowOutcome::Paused {
+                            kind: fuigo_workflow::PauseKind::BackOff,
+                            message: message.clone(),
+                        };
+                        (true, tracker.pause_limit(&watcher_run_id, pause, message))
+                    } else {
+                        (
+                            true,
+                            settle_finished_run(
+                                &mut tracker,
+                                &watcher_run_id,
+                                drain_failed,
+                                pause_intent.load(Ordering::Relaxed),
+                                &outcome,
+                                escaped,
+                            ),
+                        )
+                    }
                 }
             };
             if !epoch_matches {
@@ -435,7 +549,11 @@ impl WorkflowManager {
             }
             if let Some(mut state) = state {
                 let mut persisted = true;
-                if let Err(error) = store.persist_ack(&state).await {
+                // A run cleared under its finishing watcher has no state left to write; it still ended as it
+                // reports (R-12(g)). Its source is unregistered before the storage tombstones it.
+                if let Err(error) = store.persist_ack(&state).await
+                    && store.script_for(&watcher_run_id).is_some()
+                {
                     tracing::warn!(run_id = %watcher_run_id, %error, "workflow terminal manifest was not durably written");
                     outcome = WorkflowOutcome::Failed {
                         error: format!(
@@ -475,17 +593,23 @@ impl WorkflowManager {
                     return;
                 }
                 notify.broadcast(&state, elapsed, 0, true);
-                if state.status.is_completion_reportable() {
+                if state.status == WorkflowRunStatus::BackOffPaused && state.limit_pause.is_some() {
+                    arm = Some(state);
+                } else if state.status.is_completion_reportable() {
                     let _ = session_cmd_tx.send(
                         crate::session::commands::SessionCommand::WorkflowCompletionTurn {
                             run_id: watcher_run_id.clone(),
                             revision: state.revision,
+                            origin_prompt_id: watcher_origin,
                         },
                     );
                 }
             }
             let _ = done_tx.send(());
             let _ = outcome_tx.send(outcome);
+            if let (Some(timers), Some(state)) = (timers, arm) {
+                timers.arm(state);
+            }
         });
 
         Ok((run_id, outcome_rx))
@@ -535,7 +659,64 @@ impl WorkflowManager {
         (manager, tracker)
     }
 
+    /// Whether `child` left a finished session record under this session, the same record `resume_from` continues
+    /// from (`agent/subagent/mod.rs` `durable_resume_source_for`), and the child session it names is on disk
+    /// (its `summary.json`, the first file the resume copy reads; R-12(d)). A crashed child's `running` record is
+    /// healed to `cancelled` when the session loads; until then it is not evidence.
+    fn child_session_on_disk(&self, child: &str) -> bool {
+        let Some(session_dir) = &self.session_dir else {
+            return false;
+        };
+        let safe_id = |id: &str| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        };
+        if !safe_id(child) {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(session_dir.join("subagents").join(child).join("meta.json"))
+        else {
+            return false;
+        };
+        let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return false;
+        };
+        let Some(child_session_id) = meta
+            .get("child_session_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| safe_id(id))
+        else {
+            return false;
+        };
+        let child_session = crate::session::info::Info {
+            id: agent_client_protocol::SessionId::new(child_session_id),
+            cwd: meta
+                .get("child_cwd")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        };
+        let child_dir = crate::session::persistence::session_dir(&child_session);
+        meta.get("parent_session_id").and_then(|v| v.as_str()) == Some(self.session_id.as_str())
+            && matches!(
+                meta.get("status").and_then(|v| v.as_str()),
+                Some("completed" | "failed" | "cancelled")
+            )
+            && child_dir.join(crate::session::storage::SUMMARY_FILE).is_file()
+            // The same check the resume makes (`agent/subagent/mod.rs`): a transcript that loads and is not empty (R-24).
+            && crate::session::storage::jsonl::JsonlStorageAdapter::with_root(
+                crate::util::fuigo_home::fuigo_home(),
+            )
+            .load_chat_history_from_dir(&child_dir, None)
+            .is_ok_and(|items| !items.is_empty())
+    }
+
     fn reap_terminal_runs(&mut self) {
+        // A drained pause has no live child and must reconcile from the journal even without a restart.
+        self.active
+            .retain(|_, run| run.done.clone().now_or_never().is_none());
         let terminal: Vec<String> = self
             .active
             .keys()
@@ -553,10 +734,8 @@ impl WorkflowManager {
             }
         }
 
-        self.retiring.retain_mut(|(_, done)| match done.try_recv() {
-            Ok(()) | Err(oneshot::error::TryRecvError::Closed) => false,
-            Err(oneshot::error::TryRecvError::Empty) => true,
-        });
+        self.retiring
+            .retain(|(_, done)| done.clone().now_or_never().is_none());
     }
 
     fn reap_if_terminal(&mut self, run_id: &str) -> bool {
@@ -569,6 +748,17 @@ impl WorkflowManager {
             self.retiring.push((run_id.to_owned(), run.done));
         }
         terminal
+    }
+
+    /// Resolves once the stopped or paused run's agents have ended, the creation of their copies included, and its state
+    /// names the copies. `None` when nothing of the run is left to wait for.
+    pub(crate) fn run_done(&self, run_id: &str) -> Option<RunDone> {
+        let retiring = self.retiring.iter().rev();
+        retiring
+            .clone()
+            .find(|(id, _)| id == run_id)
+            .map(|(_, done)| done.clone())
+            .or_else(|| self.active.get(run_id).map(|run| run.done.clone()))
     }
 
     fn cancel_children_for_run(&self, run_id: &str) -> bool {
@@ -712,9 +902,8 @@ impl WorkflowManager {
     }
 
     /// The workflow tool's pause/stop: [`Self::control_run`] as a launch ack.
-    /// The model gets the outcome from the tool result; a `/workflow stop`
-    /// relies on the completion wake to learn about it, so only the tool path
-    /// opts out of that wake.
+    /// The tool already reports the stop. A slash stop normally needs a completion
+    /// wake unless its reply included the retained copies.
     pub(crate) fn control_ack(&mut self, key: &str, control: WorkflowControl) -> WorkflowLaunchAck {
         match self.control_run(key, control) {
             Ok(run) => {
@@ -742,12 +931,15 @@ impl WorkflowManager {
         &mut self,
         timeout: std::time::Duration,
     ) -> Result<(), Vec<String>> {
+        if let Some(timers) = self.timers.take() {
+            timers.shutdown.cancel();
+        }
         let active: Vec<(String, ActiveRun)> = self.active.drain().collect();
         for (run_id, run) in &active {
             run.cancel.cancel();
             let _ = self.cancel_children_for_run(run_id);
         }
-        let mut pending: Vec<(Option<String>, oneshot::Receiver<()>)> = active
+        let mut pending: Vec<(Option<String>, RunDone)> = active
             .into_iter()
             .map(|(run_id, run)| (Some(run_id), run.done))
             .collect();
@@ -811,7 +1003,7 @@ impl WorkflowManager {
             ActiveRun {
                 cancel: CancellationToken::new(),
                 pause_intent: Arc::new(AtomicBool::new(false)),
-                done,
+                done: done.shared(),
             },
         );
     }
@@ -843,6 +1035,7 @@ fn settle_finished_run(
     drain_failed: bool,
     pause_intent: bool,
     outcome: &WorkflowOutcome,
+    escaped: std::ops::Range<u64>,
 ) -> Option<WorkflowRunState> {
     if drain_failed {
         tracker.interrupt(
@@ -857,7 +1050,7 @@ fn settle_finished_run(
     {
         tracker.pause_user(run_id, None)
     } else {
-        tracker.apply_outcome(run_id, outcome)
+        tracker.apply_outcome_escaped(run_id, outcome, Some(escaped))
     }
 }
 
@@ -950,6 +1143,13 @@ mod tests {
             Vec<fuigo_tools::implementations::fuigo_build::task::types::SubagentCancelTarget>,
         >,
     >;
+    /// R-40: how the test persistence answers the first manifest write that records a dispatched seq (once each).
+    #[derive(Clone, Copy)]
+    enum AckFault {
+        Fail,
+        Hold,
+    }
+    type AckFaults = Arc<parking_lot::Mutex<std::collections::BTreeMap<u64, AckFault>>>;
 
     /// How long a test waits on a workflow channel before it declares the run wedged.
     ///
@@ -1144,6 +1344,21 @@ mod tests {
     fn test_manager_with_cancels(
         session_dir: Option<PathBuf>,
     ) -> (WorkflowManager, SubagentEventRx, CancelLog) {
+        test_manager_with_ack_faults(session_dir, AckFaults::default())
+    }
+
+    fn test_manager_with_ack_faults(
+        session_dir: Option<PathBuf>,
+        faults: AckFaults,
+    ) -> (WorkflowManager, SubagentEventRx, CancelLog) {
+        restored_test_manager(session_dir, faults, Vec::new())
+    }
+
+    fn restored_test_manager(
+        session_dir: Option<PathBuf>,
+        faults: AckFaults,
+        restored: Vec<crate::session::workflow::store::RestoredWorkflowRun>,
+    ) -> (WorkflowManager, SubagentEventRx, CancelLog) {
         use fuigo_tools::implementations::fuigo_build::task::types::{
             SubagentCancelOutcome, SubagentEvent,
         };
@@ -1170,16 +1385,34 @@ mod tests {
 
         let (persist_tx, mut persist_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
+            let mut held = Vec::new();
             while let Some(message) = persist_rx.recv().await {
-                if let PersistenceMsg::WorkflowRunStateAndAck { respond_to, .. } = message {
-                    let _ = respond_to.send(Ok(()));
+                if let PersistenceMsg::WorkflowRunStateAndAck {
+                    manifest,
+                    respond_to,
+                } = message
+                {
+                    let fault = manifest.state.dispatched.as_ref().and_then(|dispatched| {
+                        let mut faults = faults.lock();
+                        dispatched.keys().find_map(|seq| faults.remove(seq))
+                    });
+                    match fault {
+                        None => {
+                            let _ = respond_to.send(Ok(()));
+                        }
+                        Some(AckFault::Fail) => {
+                            let _ = respond_to.send(Err(std::io::Error::other("disk full")));
+                        }
+                        Some(AckFault::Hold) => held.push(respond_to),
+                    }
                 }
             }
         });
         let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
-        let store = WorkflowRunStore::new(
+        let (store, snapshots) = WorkflowRunStore::from_restored(
             crate::session::workflow::store::test_writer_for(session_dir.clone()),
             persist_tx.clone(),
+            restored,
         );
         let notify = WorkflowNotifySender::new(
             agent_client_protocol::SessionId::new("test-session"),
@@ -1187,7 +1420,9 @@ mod tests {
             persist_tx,
             store.clone(),
         );
-        let tracker = Arc::new(parking_lot::Mutex::new(WorkflowTracker::default()));
+        let tracker = Arc::new(parking_lot::Mutex::new(WorkflowTracker::from_snapshot(
+            snapshots,
+        )));
         let manager = WorkflowManager::new(
             "test-session".into(),
             session_dir,
@@ -1248,6 +1483,856 @@ mod tests {
         ($manager:expr, $rx:expr) => {
             recv_spawn(&$manager, &mut $rx, concat!(file!(), ":", line!())).await
         };
+    }
+
+    mod limit_tests {
+        use super::*;
+        use crate::agent::folder_trust::record_for_test;
+        use crate::session::acp_session::sampler_turn::{
+            bind_refusal_prompt, user_turn_cleared_hold,
+        };
+        use fuigo_sampling_types::refusal::{PromptSM, PromptState};
+        use fuigo_tools::implementations::fuigo_build::task::types::{
+            SubagentEvent, SubagentResult,
+        };
+
+        async fn wait_for_pause(
+            tracker: &parking_lot::Mutex<WorkflowTracker>,
+            id: &str,
+            reason: &str,
+        ) {
+            tokio::time::timeout(workflow_test_deadline(), async {
+                while !tracker
+                    .lock()
+                    .get(id)
+                    .unwrap()
+                    .pause_message
+                    .is_some_and(|msg| msg.contains(reason))
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("limit pause reason did not arrive");
+        }
+
+        fn write_limited_child(dir: &std::path::Path, child: &str, parent: &str) {
+            write_child_session(dir, child);
+            let meta = dir.join("subagents").join(child).join("meta.json");
+            let mut record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+            record["parent_session_id"] = parent.into();
+            std::fs::write(meta, record.to_string()).unwrap();
+        }
+
+        fn failover_models() -> crate::agent::models::ModelsManager {
+            use crate::agent::config::{Config, default_model_entries};
+            let models = crate::agent::models::ModelsManager::default();
+            let mut cfg = Config::default();
+            cfg.limits.failover_model = Some("alternate".into());
+            let mut entry = default_model_entries(&cfg.endpoints)
+                .into_values()
+                .next()
+                .unwrap();
+            entry.info.model = "alternate".into();
+            entry.info.base_url = "https://other.invalid".into();
+            entry.info.hidden = false;
+            entry.info.user_selectable = true;
+            entry.info.supported_in_api = true;
+            entry.api_base_url = None;
+            models.apply_config(cfg);
+            models.insert_test_entry("alternate", entry);
+            models
+        }
+
+        #[test]
+        fn disk_restart_honors_grandparent_stop_pause_trust_cancel_and_expiry() {
+            use crate::session::acp_session::{
+                CallRole, ParkGate, held_wakes::HeldWakes, support::create_test_actor,
+            };
+            use crate::session::quiesce::SessionGuard;
+            use crate::session::storage::{Access, JsonlStorageAdapter, StorageAdapter};
+            use agent_client_protocol as acp;
+            use fuigo_test_support::{MockInferenceServer, ScriptedResponse};
+            let test = async {
+                for (status, case) in [
+                    (402, "resume"),
+                    (429, "resume"),
+                    (402, "stop"),
+                    (429, "trust"),
+                    (429, "expired"),
+                    (402, "expired-failover"),
+                    (402, "unknown-failover"),
+                ] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let info = crate::session::info::Info {
+                        id: acp::SessionId::new(uuid::Uuid::now_v7().to_string()),
+                        cwd: dir.path().to_string_lossy().into_owned(),
+                    };
+                    let parent = info.id.to_string();
+                    let root = format!("root-{parent}");
+                    let root_dir = dir.path().join("ancestor");
+                    let root_writer =
+                        crate::session::workflow::store::test_writer_for(Some(root_dir.clone()))
+                            .unwrap();
+                    let server = Arc::new(MockInferenceServer::start().await.unwrap());
+                    let client = |gate: ParkGate| {
+                        fuigo_sampler::SamplingClient::new(fuigo_sampler::SamplerConfig {
+                            model: "test".into(),
+                            base_url: server.url(),
+                            flux_base_url: Some(server.url()),
+                            api_backend: fuigo_sampler::ApiBackend::Responses,
+                            dispatch_gate: Some(Arc::new(gate)),
+                            ..Default::default()
+                        })
+                        .unwrap()
+                    };
+                    {
+                        let prompt = Arc::new(std::sync::Mutex::new(PromptSM::new(false)));
+                        bind_refusal_prompt(&root, &prompt);
+                        let gate = ParkGate::new(
+                            root.clone(),
+                            CallRole::Main,
+                            Some((Default::default(), root_writer.clone())),
+                        );
+                        server.enqueue_response(
+                            "/v1/responses",
+                            ScriptedResponse::json(
+                                status,
+                                serde_json::json!({"error":{"message":"refused"}}),
+                            ),
+                        );
+                        assert!(
+                            client(gate)
+                                .conversation_stream_responses(
+                                    fuigo_sampling_types::ConversationRequest::new()
+                                )
+                                .await
+                                .is_err()
+                        );
+                        assert_eq!(server.request_count(), 1);
+                    }
+                    let storage = JsonlStorageAdapter::with_explicit_session_dir(dir.path().into());
+                    storage
+                        .init_session(&info, acp::ModelId::new("model"))
+                        .await
+                        .unwrap();
+                    drop(storage);
+                    let (mut original, mut rx) = test_manager(Some(dir.path().into()));
+                    original.session_id.clone_from(&parent);
+                    let script = r#"let meta = #{name:"test", description:"d"}; agent("work"); complete("done");"#;
+                    let (id, done) = original
+                        .launch(resolve_inline(script.into()).unwrap(), spec())
+                        .unwrap();
+                    let child = spawn_of!(original, rx);
+                    let source = child.id.clone();
+                    write_limited_child(dir.path(), &source, &parent);
+                    let mut result = limited(Some(
+                        chrono::Utc::now() + chrono::Duration::milliseconds(200),
+                    ));
+                    if case == "unknown-failover" {
+                        let hit = result.limit.as_mut().unwrap();
+                        hit.kind = crate::sampling::LimitKind::Usage;
+                        hit.reset_at = None;
+                    }
+                    child.result_tx.send(result).unwrap();
+                    assert!(matches!(
+                        outcome_of!(original, done),
+                        WorkflowOutcome::Paused { .. }
+                    ));
+                    let mut state = original.tracker.lock().get(&id).unwrap();
+                    if case.starts_with("expired") {
+                        let pause = state.limit_pause.as_mut().unwrap();
+                        let reset = chrono::Utc::now() - chrono::Duration::days(7);
+                        pause.hit.reset_at = Some(reset);
+                        pause.paused_at_ms = reset.timestamp_millis() - 1000;
+                        state.resume_at_ms = Some(reset.timestamp_millis());
+                    }
+                    original.store.persist_now(&state).unwrap();
+                    drop(original);
+                    drop(rx);
+                    let storage = JsonlStorageAdapter::with_explicit_session_dir(dir.path().into());
+                    let restored = storage
+                        .load_session(&info, Access::Reader)
+                        .await
+                        .unwrap()
+                        .workflow_runs;
+                    assert_eq!(restored.len(), 1);
+                    drop(storage);
+                    let (mut manager, mut rx, _) = restored_test_manager(
+                        Some(dir.path().into()),
+                        Default::default(),
+                        restored,
+                    );
+                    manager.session_id.clone_from(&parent);
+                    manager.cwd = dir.path().into();
+                    record_for_test(dir.path(), true);
+                    let _root = SessionGuard::new(&root, None);
+                    let middle = format!("middle-{parent}");
+                    let _middle = SessionGuard::new(&middle, Some(&root));
+                    let _parent = SessionGuard::new(
+                        &parent,
+                        Some(if status == 429 { &middle } else { &root }),
+                    );
+                    let mut actor = create_test_actor(
+                        0,
+                        100_000,
+                        85,
+                        mpsc::unbounded_channel().0,
+                        mpsc::unbounded_channel().0,
+                    )
+                    .await;
+                    actor.session_info.id = acp::SessionId::new(root.clone());
+                    let held = HeldWakes::load(&root_dir, &root_writer).unwrap();
+                    assert!(held.terminal);
+                    *actor.refusal_prompt.lock().unwrap() = held.refusal_prompt();
+                    *actor.held_wakes.lock().unwrap() = held;
+                    Arc::get_mut(&mut actor.rebuild_spec)
+                        .unwrap()
+                        .session_writer = Some(root_writer.clone());
+                    bind_refusal_prompt(&root, &actor.refusal_prompt);
+                    let tracker = manager.tracker();
+                    let manager = Arc::new(tokio::sync::Mutex::new(manager));
+                    let child_server = server.clone();
+                    let worker = tokio::task::spawn_local(async move {
+                        while let Some(SubagentEvent::Spawn(req)) = rx.recv().await {
+                            assert_eq!(req.resume_from.as_deref(), Some(source.as_str()));
+                            let _child = SessionGuard::new(&req.id, Some(&parent));
+                            let sampler =
+                                fuigo_sampler::SamplingClient::new(fuigo_sampler::SamplerConfig {
+                                    model: "test".into(),
+                                    base_url: child_server.url(),
+                                    api_backend: fuigo_sampler::ApiBackend::Responses,
+                                    dispatch_gate: Some(Arc::new(ParkGate::new(
+                                        req.id.clone(),
+                                        CallRole::Main,
+                                        None,
+                                    ))),
+                                    ..Default::default()
+                                })
+                                .unwrap();
+                            assert!(
+                                sampler
+                                    .conversation_stream_responses(
+                                        fuigo_sampling_types::ConversationRequest::new()
+                                    )
+                                    .await
+                                    .is_ok()
+                            );
+                            complete_spawn(req);
+                        }
+                    });
+                    let models = if case.ends_with("failover") {
+                        failover_models()
+                    } else {
+                        Default::default()
+                    };
+                    let metrics = tokio::runtime::Handle::current().metrics();
+                    let tasks = metrics.num_alive_tasks();
+                    WorkflowManager::arm_limits(&manager, models).await;
+                    if case == "unknown-failover" {
+                        assert_eq!(metrics.num_alive_tasks(), tasks, "armed with no reset");
+                    }
+                    wait_for_pause(
+                        &tracker,
+                        &id,
+                        if case.starts_with("expired") {
+                            "expired"
+                        } else if case == "unknown-failover" {
+                            "reset time unknown"
+                        } else {
+                            "user turn"
+                        },
+                    )
+                    .await;
+                    assert_eq!(server.request_count(), 1);
+                    assert_eq!(
+                        tracker.lock().get(&id).unwrap().resume_at_ms,
+                        state.resume_at_ms
+                    );
+                    if case == "stop" {
+                        assert!(manager.lock().await.cancel(&id));
+                    }
+                    if case == "trust" {
+                        record_for_test(dir.path(), false);
+                    }
+                    #[allow(
+                        clippy::arc_with_non_send_sync,
+                        reason = "handle_prompt requires Arc on the local actor thread"
+                    )]
+                    let actor = Arc::new(actor);
+                    let _ = actor
+                        .handle_prompt(
+                            "user-turn",
+                            vec![acp::ContentBlock::Text(acp::TextContent::new("go"))],
+                            crate::session::plan_mode::PromptMode::Agent,
+                            None,
+                            None,
+                            None,
+                            None,
+                            false,
+                            false,
+                            None,
+                            None,
+                            None,
+                        )
+                        .await;
+                    assert!(!HeldWakes::load(&root_dir, &root_writer).unwrap().terminal);
+                    if case == "trust" {
+                        wait_for_pause(&tracker, &id, "trust").await;
+                    }
+                    if case == "resume" {
+                        tokio::time::timeout(workflow_test_deadline(), async {
+                            while tracker.lock().get(&id).unwrap().status
+                                != WorkflowRunStatus::Complete
+                            {
+                                assert!(!worker.is_finished());
+                                tokio::task::yield_now().await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                    } else {
+                        tokio::task::yield_now().await;
+                        assert_eq!(
+                            tracker.lock().get(&id).unwrap().status,
+                            if case == "stop" {
+                                WorkflowRunStatus::Cancelled
+                            } else {
+                                WorkflowRunStatus::BackOffPaused
+                            }
+                        );
+                    }
+                    drop(manager);
+                    tokio::time::timeout(workflow_test_deadline(), worker)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(server.request_count(), if case == "resume" { 2 } else { 1 });
+                }
+            };
+            run_workflow_test(tokio::task::LocalSet::new().run_until(test));
+        }
+
+        fn limited(reset: Option<chrono::DateTime<chrono::Utc>>) -> SubagentResult {
+            SubagentResult {
+                limit: Some(crate::sampling::LimitHit {
+                    reset_at: reset,
+                    provider_id: "first.invalid".into(),
+                    model_id: "model".into(),
+                    kind: crate::sampling::LimitKind::Rate,
+                }),
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn plain_429_fails_one_parallel_agent_without_pausing() {
+            run_workflow_test(async {
+                let (mut manager, mut rx) = test_manager(None);
+                let script = r#"let meta = #{name:"test", description:"d"};
+                    let a = parallel([#{prompt:"limited"}, #{prompt:"ok"}]);
+                    complete([a[0].success, a[1].success]);"#;
+                let (_, done) = manager
+                    .launch(resolve_inline(script.into()).unwrap(), spec())
+                    .unwrap();
+                for _ in 0..2 {
+                    let child = spawn_of!(manager, rx);
+                    if child.prompt == "limited" {
+                        let error = fuigo_sampling_types::SamplingError::Api {
+                            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                            message: "busy".into(),
+                            model_metadata: None,
+                            retry_after_secs: None,
+                            should_retry: None,
+                            error_code: None,
+                            upstream_state: None,
+                            upstream_type: None,
+                            upstream_details: fuigo_sampling_types::error::UpstreamError {
+                                flux_routed: true,
+                                ..Default::default()
+                            }
+                            .with_body(429, b"{}"),
+                        };
+                        let hit = fuigo_sampler::retry::limit_hit(
+                            &fuigo_sampler::SamplingErrorInfo::from(&error),
+                            "flux",
+                            "model",
+                        )
+                        .unwrap();
+                        assert_eq!(hit.kind, crate::sampling::LimitKind::Rate);
+                        child
+                            .result_tx
+                            .send(SubagentResult {
+                                limit: Some(hit),
+                                ..Default::default()
+                            })
+                            .unwrap();
+                    } else {
+                        complete_spawn(child);
+                    }
+                }
+                assert!(
+                    matches!(outcome_of!(manager, done), WorkflowOutcome::Completed { result } if result == serde_json::json!([false, true]))
+                );
+            });
+        }
+
+        #[test]
+        fn two_parallel_limits_drain_siblings_and_resume_only_the_two_at_the_later_reset() {
+            run_workflow_test(async {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut manager, mut rx, cancels) =
+                    test_manager_with_cancels(Some(dir.path().into()));
+                let script = r#"let meta = #{name:"test", description:"d"};
+                    let a = parallel([#{prompt:"early"}, #{prompt:"late"}, #{prompt:"drain"}]);
+                    complete([a[0].success, a[1].success, a[2].success]);"#;
+                let (id, done) = manager
+                    .launch(resolve_inline(script.into()).unwrap(), spec())
+                    .unwrap();
+                let mut children = HashMap::new();
+                for _ in 0..3 {
+                    let child = spawn_of!(manager, rx);
+                    children.insert(child.prompt.clone(), child);
+                }
+                let reset = chrono::Utc::now() + chrono::Duration::minutes(1);
+                let mut ids = std::collections::BTreeSet::new();
+                for (name, minutes) in [("early", 0), ("late", 1)] {
+                    let child = children.remove(name).unwrap();
+                    write_child_session(dir.path(), &child.id);
+                    ids.insert(child.id.clone());
+                    child
+                        .result_tx
+                        .send(limited(Some(reset + chrono::Duration::minutes(minutes))))
+                        .unwrap();
+                    tokio::time::timeout(workflow_test_deadline(), async {
+                        while !manager
+                            .tracker
+                            .lock()
+                            .get(&id)
+                            .unwrap()
+                            .agents
+                            .iter()
+                            .any(|a| a.agent_id == child.request.id && a.state == "paused")
+                        {
+                            assert!(!children["drain"].cancel_token.is_cancelled());
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                }
+                assert!(!children["drain"].cancel_token.is_cancelled());
+                assert!(cancels.lock().is_empty());
+                complete_spawn(children.remove("drain").unwrap());
+                assert!(matches!(
+                    outcome_of!(manager, done),
+                    WorkflowOutcome::Paused { .. }
+                ));
+                assert_eq!(
+                    manager.tracker.lock().get(&id).unwrap().resume_at_ms,
+                    Some(reset.timestamp_millis() + 60000)
+                );
+                let (_, resumed) = manager
+                    .launch(resolve_inline(script.into()).unwrap(), resume_spec(&id))
+                    .unwrap();
+                for _ in 0..2 {
+                    let child = spawn_of!(manager, rx);
+                    assert!(ids.remove(child.resume_from.as_ref().unwrap()));
+                    complete_spawn(child);
+                }
+                assert!(
+                    matches!(outcome_of!(manager, resumed), WorkflowOutcome::Completed { result } if result == serde_json::json!([true,true,true]))
+                );
+                assert!(rx.try_recv().is_err());
+                assert_eq!(manager.tracker.lock().get(&id).unwrap().agents_used, 3);
+            });
+        }
+
+        #[test]
+        fn repeated_short_limits_stop_after_three_automatic_resumes() {
+            run_workflow_test(async {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut manager, mut rx) = test_manager(Some(dir.path().into()));
+                manager.cwd = dir.path().into();
+                record_for_test(dir.path(), true);
+                let tracker = manager.tracker();
+                let manager = Arc::new(tokio::sync::Mutex::new(manager));
+                WorkflowManager::arm_limits(&manager, Default::default()).await;
+                let script = r#"let meta = #{name:"test", description:"d"}; agent("work");"#;
+                let (id, _) = manager
+                    .lock()
+                    .await
+                    .launch(resolve_inline(script.into()).unwrap(), spec())
+                    .unwrap();
+                for _ in 0..=3 {
+                    let Some(SubagentEvent::Spawn(child)) =
+                        tokio::time::timeout(workflow_test_deadline(), rx.recv())
+                            .await
+                            .unwrap()
+                    else {
+                        panic!()
+                    };
+                    write_child_session(dir.path(), &child.id);
+                    child
+                        .result_tx
+                        .send(limited(Some(
+                            chrono::Utc::now() + chrono::Duration::milliseconds(80),
+                        )))
+                        .unwrap();
+                }
+                tokio::select! {
+                    _ = rx.recv() => panic!("fourth automatic resume"),
+                    () = wait_for_pause(&tracker, &id, "cap reached") => {}
+                }
+                assert_eq!(
+                    tracker.lock().get(&id).unwrap().status,
+                    WorkflowRunStatus::BackOffPaused
+                );
+            });
+        }
+
+        #[test]
+        fn limit_timer_replays_only_unfinished_child_and_obeys_restored_parent() {
+            run_workflow_test(async {
+                for case in ["live", "restart", "stop", "untrusted", "far", "unknown"] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let (mut manager, mut rx) = test_manager(Some(dir.path().into()));
+                    manager.session_id = uuid::Uuid::now_v7().to_string();
+                    manager.cwd = dir.path().into();
+                    record_for_test(dir.path(), true);
+                    let prompt = Arc::new(std::sync::Mutex::new(PromptSM::new(false)));
+                    bind_refusal_prompt(&manager.session_id, &prompt);
+                    let tracker = manager.tracker();
+                    let manager = Arc::new(tokio::sync::Mutex::new(manager));
+                    if case == "live" {
+                        WorkflowManager::arm_limits(&manager, Default::default()).await;
+                    }
+                    let script = r#"let meta = #{ name: "test", description: "d" };
+                agent("first"); agent("limited"); complete("done");"#;
+                    let (id, outcome) = manager
+                        .lock()
+                        .await
+                        .launch(resolve_inline(script.into()).unwrap(), spec())
+                        .unwrap();
+                    let handle = manager.lock().await;
+                    complete_spawn(spawn_of!(handle, rx));
+                    let child = spawn_of!(handle, rx);
+                    let child_id = child.id.clone();
+                    write_limited_child(dir.path(), &child_id, &handle.session_id);
+                    let reset_at = (case != "unknown").then(|| {
+                        chrono::Utc::now()
+                            + if case == "far" {
+                                chrono::Duration::hours(13)
+                            } else {
+                                chrono::Duration::milliseconds(150)
+                            }
+                    });
+                    child
+                        .result_tx
+                        .send(SubagentResult {
+                            limit: Some(fuigo_sampling_types::limit::LimitHit {
+                                reset_at,
+                                provider_id: "a".into(),
+                                model_id: "model".into(),
+                                kind: fuigo_sampling_types::limit::LimitKind::Usage,
+                            }),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    assert!(matches!(
+                        outcome_of!(handle, outcome),
+                        WorkflowOutcome::Paused {
+                            kind: fuigo_workflow::PauseKind::BackOff,
+                            ..
+                        }
+                    ));
+                    let paused = tracker.lock().get(&id).unwrap();
+                    assert_eq!(paused.status, WorkflowRunStatus::BackOffPaused);
+                    assert_eq!(
+                        paused.resume_at_ms,
+                        reset_at.map(|reset| reset.timestamp_millis())
+                    );
+                    assert!(
+                        paused
+                            .pause_message
+                            .as_deref()
+                            .unwrap()
+                            .contains("usage limit")
+                    );
+                    if case != "live" {
+                        let snapshot = serde_json::to_value(tracker.lock().snapshot()).unwrap();
+                        *tracker.lock() = WorkflowTracker::from_snapshot(
+                            serde_json::from_value(snapshot).unwrap(),
+                        );
+                        prompt.lock().unwrap().state = PromptState::Terminal;
+                        drop(handle);
+                        WorkflowManager::arm_limits(&manager, Default::default()).await;
+                    } else {
+                        drop(handle);
+                    }
+                    if case != "live" {
+                        if matches!(case, "restart" | "stop" | "untrusted") {
+                            wait_for_pause(&tracker, &id, "user turn").await;
+                        }
+                        assert!(rx.try_recv().is_err());
+                        let waiting = tracker.lock().get(&id).unwrap();
+                        assert_eq!(waiting.status, WorkflowRunStatus::BackOffPaused);
+                        assert_eq!(waiting.resume_at_ms, paused.resume_at_ms);
+                        if case == "stop" {
+                            assert!(manager.lock().await.cancel(&id));
+                        }
+                        if case == "untrusted" {
+                            record_for_test(dir.path(), false);
+                        }
+                        *prompt.lock().unwrap() = PromptSM::new(false);
+                        user_turn_cleared_hold();
+                        user_turn_cleared_hold();
+                    }
+                    if matches!(case, "restart" | "live") {
+                        let Some(SubagentEvent::Spawn(req)) =
+                            tokio::time::timeout(workflow_test_deadline(), rx.recv())
+                                .await
+                                .unwrap()
+                        else {
+                            panic!()
+                        };
+                        assert_eq!(req.resume_from.as_deref(), Some(child_id.as_str()));
+                        complete_spawn(req);
+                        tokio::time::timeout(workflow_test_deadline(), async {
+                            while tracker.lock().get(&id).unwrap().status
+                                == WorkflowRunStatus::Active
+                            {
+                                tokio::task::yield_now().await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                        assert_eq!(
+                            tracker.lock().get(&id).unwrap().status,
+                            WorkflowRunStatus::Complete
+                        );
+                        assert!(rx.try_recv().is_err());
+                    } else {
+                        if case == "untrusted" {
+                            wait_for_pause(&tracker, &id, "trust").await;
+                        }
+                        tokio::task::yield_now().await;
+                        assert!(rx.try_recv().is_err());
+                        let run = tracker.lock().get(&id).unwrap();
+                        assert_eq!(
+                            run.status,
+                            if case == "stop" {
+                                WorkflowRunStatus::Cancelled
+                            } else {
+                                WorkflowRunStatus::BackOffPaused
+                            }
+                        );
+                        if case == "untrusted" {
+                            assert!(run.pause_message.unwrap().contains("trust"));
+                        }
+                    }
+                }
+            });
+        }
+
+        #[test]
+        fn limit_failover_waits_for_parent_runs_auto_hook_and_never_chains() {
+            use crate::session::commands::{ModelSwitchOrigin, SessionCommand};
+            use fuigo_tools::implementations::fuigo_build::task::types::ModelOverrideProvenance;
+
+            let test = async {
+                for decision in ["allow", "deny", "ask"] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let (mut manager, mut rx) = test_manager(Some(dir.path().into()));
+                    manager.cwd = dir.path().into();
+                    record_for_test(dir.path(), true);
+                    let prompt = Arc::new(std::sync::Mutex::new(PromptSM::new(false)));
+                    manager.session_id = uuid::Uuid::now_v7().to_string();
+                    bind_refusal_prompt(&manager.session_id, &prompt);
+                    let (tx, mut commands) = mpsc::unbounded_channel();
+                    let (parent, mut parent_commands) = mpsc::unbounded_channel();
+                    manager.session_cmd_tx = parent;
+                    let models = failover_models();
+                    let mut hit = crate::sampling::LimitHit {
+                        reset_at: None,
+                        model_id: "model".into(),
+                        provider_id: "other.invalid".into(),
+                        kind: crate::sampling::LimitKind::Usage,
+                    };
+                    assert!(
+                        models
+                            .failover_model(&hit.model_id, &hit.provider_id)
+                            .is_none()
+                    );
+                    hit.provider_id = "original.invalid".into();
+                    assert_eq!(
+                        models
+                            .failover_model(&hit.model_id, &hit.provider_id)
+                            .as_deref(),
+                        Some("alternate")
+                    );
+                    let tracker = manager.tracker();
+                    let manager = Arc::new(tokio::sync::Mutex::new(manager));
+                    WorkflowManager::arm_limits(&manager, models.clone()).await;
+                    let script = r#"let meta = #{ name: "test", description: "d" };
+                    agent("limited"); complete("done");"#;
+                    let mut handle = manager.lock().await;
+                    let (id, outcome) = handle
+                        .launch(resolve_inline(script.into()).unwrap(), spec())
+                        .unwrap();
+                    let child = spawn_of!(handle, rx);
+                    let child_id = child.id.clone();
+                    write_limited_child(dir.path(), &child_id, &handle.session_id);
+                    prompt.lock().unwrap().state = PromptState::Terminal;
+                    child
+                        .result_tx
+                        .send(SubagentResult {
+                            limit: Some(hit.clone()),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    settled_of!(handle, outcome);
+                    drop(handle);
+                    assert_eq!(
+                        tracker.lock().get(&id).unwrap().status,
+                        WorkflowRunStatus::BackOffPaused
+                    );
+                    wait_for_pause(&tracker, &id, "user turn").await;
+                    assert!(commands.try_recv().is_err());
+                    assert!(rx.try_recv().is_err());
+                    *prompt.lock().unwrap() = PromptSM::new(false);
+                    user_turn_cleared_hold();
+                    let Some(SubagentEvent::Spawn(req)) =
+                        tokio::time::timeout(workflow_test_deadline(), rx.recv())
+                            .await
+                            .unwrap()
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(req.resume_from.as_deref(), Some(child_id.as_str()));
+                    assert_eq!(req.runtime_overrides.model.as_deref(), Some("alternate"));
+                    assert_eq!(
+                        req.runtime_overrides.model_override_provenance,
+                        ModelOverrideProvenance::LimitFailover
+                    );
+                    assert!(parent_commands.try_recv().is_err());
+                    let approval = crate::agent::subagent::approve_workflow_failover(
+                        &tx,
+                        &req.request,
+                        &models,
+                        dir.path(),
+                    );
+                    tokio::pin!(approval);
+                    let command = tokio::select! {
+                        _ = &mut approval => panic!("missing child hook"),
+                        command = commands.recv() => command,
+                    };
+                    let Some(SessionCommand::PreModelSwitch {
+                        switch,
+                        responds_to,
+                    }) = command
+                    else {
+                        panic!()
+                    };
+                    assert!(matches!(switch.origin, ModelSwitchOrigin::Auto));
+                    assert_eq!(switch.to_model, "alternate");
+                    if decision != "allow" {
+                        let mut actor = crate::session::acp_session::support::create_test_actor(
+                            0,
+                            100_000,
+                            85,
+                            mpsc::unbounded_channel().0,
+                            mpsc::unbounded_channel().0,
+                        )
+                        .await;
+                        actor.session_info.id =
+                            agent_client_protocol::SessionId::new(req.id.clone());
+                        actor.hook_resolved_workspace_root =
+                            dir.path().to_string_lossy().into_owned();
+                        let output = serde_json::json!({"hookSpecificOutput":{"permissionDecision":decision}});
+                        let (specs, errors) = fuigo_hooks::config::parse_hooks_from_value_with_dir(
+                            &serde_json::json!({"PreModelSwitch":[{"hooks":[{"type":"command","command":format!("echo '{output}'")}]}]}),
+                            "agent:child",
+                            dir.path(),
+                        );
+                        assert!(errors.is_empty());
+                        let mut registry = fuigo_hooks::discovery::HookRegistry::default();
+                        registry.append_specs(specs);
+                        *actor.hook_registry.borrow_mut() = Some(Arc::new(registry));
+                        let error = actor.handle_pre_model_switch(switch).await.unwrap_err();
+                        let reason = error.data.as_ref().unwrap()["message"].as_str().unwrap();
+                        assert!(reason.contains(if decision == "ask" {
+                            "cannot ask"
+                        } else {
+                            "blocked"
+                        }));
+                        responds_to.send(Err(error)).unwrap();
+                        assert!(!approval.await);
+                        assert!(commands.try_recv().is_err());
+                        req.result_tx
+                            .send(SubagentResult {
+                                failover_refused: true,
+                                ..Default::default()
+                            })
+                            .unwrap();
+                        wait_for_pause(&tracker, &id, "refused").await;
+                        assert_eq!(
+                            tracker
+                                .lock()
+                                .get(&id)
+                                .unwrap()
+                                .dispatched
+                                .unwrap()
+                                .values()
+                                .next(),
+                            Some(&child_id)
+                        );
+                        assert!(rx.try_recv().is_err());
+                        assert!(
+                            tracker
+                                .lock()
+                                .get(&id)
+                                .unwrap()
+                                .pause_message
+                                .unwrap()
+                                .contains("refused")
+                        );
+                        continue;
+                    }
+                    responds_to.send(Ok(())).unwrap();
+                    assert!(approval.await);
+                    assert!(matches!(
+                        commands.try_recv(),
+                        Ok(SessionCommand::PostModelSwitch { .. })
+                    ));
+                    req.result_tx
+                        .send(SubagentResult {
+                            limit: Some(hit),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    tokio::time::timeout(workflow_test_deadline(), async {
+                        while tracker.lock().get(&id).unwrap().status == WorkflowRunStatus::Active {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    assert!(
+                        tracker
+                            .lock()
+                            .get(&id)
+                            .unwrap()
+                            .limit_pause
+                            .unwrap()
+                            .tried_failover
+                    );
+                    assert!(commands.try_recv().is_err());
+                }
+            };
+            run_workflow_test(tokio::task::LocalSet::new().run_until(test));
+        }
     }
 
     fn complete_spawn(
@@ -2266,7 +3351,7 @@ mod tests {
                 let (done_tx, done_rx) = oneshot::channel();
                 manager
                     .retiring
-                    .push((format!("retiring-{index}"), done_rx));
+                    .push((format!("retiring-{index}"), done_rx.shared()));
                 done_senders.push(done_tx);
                 assert_eq!(manager.retiring.len(), index + 1);
             }
@@ -2848,7 +3933,7 @@ mod tests {
             ActiveRun {
                 cancel: cancel.clone(),
                 pause_intent: pause_intent.clone(),
-                done: done_rx,
+                done: done_rx.shared(),
             },
         );
 
@@ -2923,6 +4008,7 @@ mod tests {
             false,
             pause_intent.load(Ordering::Relaxed),
             &outcome,
+            0..0,
         )
         .expect("run is tracked")
         .status;
@@ -2977,5 +4063,945 @@ mod tests {
             WorkflowRunStatus::Cancelled,
             "engine outcome {outcome:?}"
         );
+    }
+
+    /// The finished child record `resume_from` reads after a restart (the session load heals a crashed child's
+    /// `running` record to `cancelled`). Returns the folder of the child's own session, which it names.
+    fn write_child_meta(dir: &std::path::Path, child: &str) -> PathBuf {
+        let meta = dir.join("subagents").join(child);
+        std::fs::create_dir_all(&meta).unwrap();
+        let child_cwd = dir.join("child-cwd").to_string_lossy().into_owned();
+        std::fs::write(
+            meta.join("meta.json"),
+            serde_json::json!({
+                "parent_session_id": "test-session",
+                "status": "cancelled",
+                "child_session_id": child,
+                "child_cwd": child_cwd,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        crate::session::persistence::session_dir(&crate::session::info::Info {
+            id: agent_client_protocol::SessionId::new(child),
+            cwd: child_cwd,
+        })
+    }
+
+    /// The child record plus the child's own session (`summary.json`, the first file a resume reads).
+    fn write_child_session(dir: &std::path::Path, child: &str) {
+        let session = write_child_meta(dir, child);
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(session.join("summary.json"), "{}").unwrap();
+        let item = serde_json::to_string(
+            &fuigo_sampling_types::conversation::ConversationItem::user("work"),
+        )
+        .unwrap();
+        std::fs::write(
+            session.join(crate::session::storage::CHAT_HISTORY_FILE),
+            format!("{item}\n"),
+        )
+        .unwrap();
+    }
+
+    /// Simulates a crash of a live run: keeps the state as the last acked manifest had it (Active), lets the old
+    /// executor go without journaling anything more, and restores a fresh tracker from that state.
+    async fn crash_and_restore(
+        manager: &mut WorkflowManager,
+        run_id: &str,
+        outcome_rx: oneshot::Receiver<WorkflowOutcome>,
+        edit: impl FnOnce(&mut WorkflowRunState),
+    ) {
+        let mut state = manager.tracker.lock().get(run_id).unwrap();
+        assert_eq!(state.status, WorkflowRunStatus::Active);
+        assert!(manager.cancel(run_id));
+        settled_of!(manager, outcome_rx);
+        edit(&mut state);
+        manager.tracker = Arc::new(parking_lot::Mutex::new(WorkflowTracker::from_snapshot(
+            vec![state],
+        )));
+        assert_eq!(
+            manager.tracker.lock().get(run_id).unwrap().status,
+            WorkflowRunStatus::InfraPaused
+        );
+    }
+
+    fn resume_spec(run_id: &str) -> LaunchSpec {
+        LaunchSpec {
+            resume_run_id: Some(run_id.to_owned()),
+            ..spec()
+        }
+    }
+
+    /// F1 §3.2: after a restart a completed agent replays from the journal (no respawn), an in-flight agent whose
+    /// acked child has a session on disk continues that child, and a seq the acked map lacks spawns fresh.
+    #[test]
+    fn restart_resume_reconciles_in_flight_agents_on_acked_evidence() {
+        run_workflow_test(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut manager, mut subagent_rx) = test_manager(Some(dir.path().to_path_buf()));
+            let script = "let meta = #{ name: \"t\", description: \"d\" };\n\
+                          let a = agent(\"one\");\n\
+                          let rs = parallel([#{ prompt: \"p1\" }, #{ prompt: \"p2\" }]);\n\
+                          complete(rs.len());";
+            let (run_id, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), spec())
+                .unwrap();
+            complete_spawn(spawn_of!(manager, subagent_rx));
+            let held = [
+                spawn_of!(manager, subagent_rx),
+                spawn_of!(manager, subagent_rx),
+            ];
+            let dispatched = manager
+                .tracker
+                .lock()
+                .get(&run_id)
+                .unwrap()
+                .dispatched
+                .unwrap();
+            assert_eq!(
+                dispatched.len(),
+                3,
+                "every dispatch is acked: {dispatched:?}"
+            );
+            let in_flight = dispatched[&1].clone();
+            write_child_session(dir.path(), &in_flight);
+            crash_and_restore(&mut manager, &run_id, outcome_rx, |state| {
+                // The crash fell between seq 2's journal intent and its acked record.
+                state.dispatched.as_mut().unwrap().remove(&2);
+            })
+            .await;
+            drop(held);
+
+            let (_, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), resume_spec(&run_id))
+                .unwrap();
+            let mut spawns = [
+                spawn_of!(manager, subagent_rx),
+                spawn_of!(manager, subagent_rx),
+            ];
+            spawns.sort_by_key(|spawn| spawn.resume_from.is_none());
+            assert_eq!(spawns[0].resume_from.as_deref(), Some(in_flight.as_str()));
+            assert_eq!(
+                spawns[0].prompt,
+                fuigo_workflow::engine::RESUME_INTERRUPTED_PROMPT
+            );
+            assert_eq!(spawns[1].resume_from, None, "never started: spawn fresh");
+            assert_eq!(spawns[1].prompt, "p2");
+            let fresh = spawns[1].id.clone();
+            for spawn in spawns {
+                complete_spawn(spawn);
+            }
+            match outcome_of!(manager, outcome_rx) {
+                WorkflowOutcome::Completed { result } => assert_eq!(result, serde_json::json!(2)),
+                other => panic!("expected Completed, got {other:?}"),
+            }
+            assert!(
+                subagent_rx.try_recv().is_err(),
+                "the completed agent never respawns"
+            );
+            let dispatched = manager
+                .tracker
+                .lock()
+                .get(&run_id)
+                .unwrap()
+                .dispatched
+                .unwrap();
+            assert_eq!(dispatched[&2], fresh, "the fresh child is acked too");
+        });
+    }
+
+    /// F1 §3.2: no durable evidence, no re-run. An acked child with no session on disk, and an in-flight agent of a
+    /// 1.0.50 state (`dispatched: None`), stay `UnknownOutcome`.
+    #[test]
+    fn restart_resume_without_evidence_stays_unknown_outcome() {
+        run_workflow_test(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut manager, mut subagent_rx) = test_manager(Some(dir.path().to_path_buf()));
+            let script = "let meta = #{ name: \"t\", description: \"d\" };\nlet r = agent(\"work\");\ncomplete(r.output);";
+            let (run_id, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), spec())
+                .unwrap();
+            let held = spawn_of!(manager, subagent_rx);
+            let child = held.id.clone();
+            crash_and_restore(&mut manager, &run_id, outcome_rx, |_| {}).await;
+            drop(held);
+            let snapshot = manager.tracker.lock().get(&run_id).unwrap();
+
+            for legacy in [false, true] {
+                let mut state = snapshot.clone();
+                if legacy {
+                    write_child_session(dir.path(), &child);
+                    state.dispatched = None;
+                }
+                manager.tracker = Arc::new(parking_lot::Mutex::new(
+                    WorkflowTracker::from_snapshot(vec![state]),
+                ));
+                let (_, outcome_rx) = manager
+                    .launch(resolve_inline(script.into()).unwrap(), resume_spec(&run_id))
+                    .unwrap();
+                match outcome_of!(manager, outcome_rx) {
+                    WorkflowOutcome::Failed { error } => {
+                        assert!(
+                            error.contains("unknown outcome"),
+                            "legacy={legacy}: {error}"
+                        )
+                    }
+                    other => panic!("legacy={legacy}: expected unknown outcome, got {other:?}"),
+                }
+                assert!(
+                    subagent_rx.try_recv().is_err(),
+                    "legacy={legacy}: no respawn"
+                );
+            }
+        });
+    }
+
+    /// R-12(d): a surviving child record whose own session is gone is not evidence. The resume refuses with
+    /// `UnknownOutcome` and dispatches nothing, instead of a resume that fails in the backend.
+    #[test]
+    fn restart_resume_with_child_record_but_no_child_session_stays_unknown_outcome() {
+        run_workflow_test(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut manager, mut subagent_rx) = test_manager(Some(dir.path().to_path_buf()));
+            let script = "let meta = #{ name: \"t\", description: \"d\" };\nlet r = agent(\"work\");\ncomplete(r.output);";
+            let (run_id, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), spec())
+                .unwrap();
+            let held = spawn_of!(manager, subagent_rx);
+            let session = write_child_meta(dir.path(), &held.id);
+            assert!(!session.exists());
+            crash_and_restore(&mut manager, &run_id, outcome_rx, |_| {}).await;
+            drop(held);
+            let (_, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), resume_spec(&run_id))
+                .unwrap();
+            match outcome_of!(manager, outcome_rx) {
+                WorkflowOutcome::Failed { error } => {
+                    assert!(error.contains("unknown outcome"), "{error}")
+                }
+                other => panic!("expected unknown outcome, got {other:?}"),
+            }
+            assert!(subagent_rx.try_recv().is_err(), "no resume is dispatched");
+        });
+    }
+
+    /// R-24: a surviving `summary.json` without a resumable child history is not evidence either: the resume
+    /// reader rejects an empty transcript, so the run stays `UnknownOutcome` and dispatches nothing.
+    #[test]
+    fn restart_resume_with_summary_but_no_child_history_stays_unknown_outcome() {
+        run_workflow_test(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut manager, mut subagent_rx) = test_manager(Some(dir.path().to_path_buf()));
+            let script = "let meta = #{ name: \"t\", description: \"d\" };\nlet r = agent(\"work\");\ncomplete(r.output);";
+            let (run_id, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), spec())
+                .unwrap();
+            let held = spawn_of!(manager, subagent_rx);
+            let session = write_child_meta(dir.path(), &held.id);
+            std::fs::create_dir_all(&session).unwrap();
+            std::fs::write(session.join("summary.json"), "{}").unwrap();
+            crash_and_restore(&mut manager, &run_id, outcome_rx, |_| {}).await;
+            drop(held);
+            let (_, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), resume_spec(&run_id))
+                .unwrap();
+            match outcome_of!(manager, outcome_rx) {
+                WorkflowOutcome::Failed { error } => {
+                    assert!(error.contains("unknown outcome"), "{error}")
+                }
+                other => panic!("expected unknown outcome, got {other:?}"),
+            }
+            assert!(subagent_rx.try_recv().is_err(), "no resume is dispatched");
+        });
+    }
+
+    /// R-44(a) (Astra R6 High): a child history the full loader repairs to nothing is not resume evidence: an
+    /// unreadable line plus only orphan tool results, and orphan tool results beside an earlier load's `.corrupt`
+    /// copy. A readable history is (the control).
+    #[test]
+    fn child_history_repaired_to_empty_is_not_on_disk() {
+        run_workflow_test(async {
+            let orphan = serde_json::to_string(
+                &fuigo_sampling_types::conversation::ConversationItem::tool_result("call-1", "out"),
+            )
+            .unwrap();
+            for (lines, quarantine) in [
+                (format!("not json\n{orphan}\n"), false),
+                (format!("{orphan}\n"), true),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let (manager, _subagent_rx) = test_manager(Some(dir.path().to_path_buf()));
+                write_child_session(dir.path(), "child-ok");
+                assert!(manager.child_session_on_disk("child-ok"));
+                let session = write_child_meta(dir.path(), "child-1");
+                std::fs::create_dir_all(&session).unwrap();
+                std::fs::write(session.join("summary.json"), "{}").unwrap();
+                let history = session.join(crate::session::storage::CHAT_HISTORY_FILE);
+                std::fs::write(&history, lines).unwrap();
+                if quarantine {
+                    std::fs::write(history.with_extension("jsonl.corrupt"), "x\n").unwrap();
+                }
+                assert!(
+                    !manager.child_session_on_disk("child-1"),
+                    "quarantine: {quarantine}"
+                );
+            }
+        });
+    }
+
+    /// R-40 (Astra R4 High): a caught NotDispatched (seq 0) followed by a successful retry (seq 1) is not
+    /// re-dispatched when a later call (seq 2) fails with the same message: only the call that escaped is recovered.
+    #[test]
+    fn resume_recovers_only_the_escaped_call_not_a_caught_not_dispatched() {
+        run_workflow_test(async {
+            let dir = tempfile::tempdir().unwrap();
+            let faults = AckFaults::default();
+            faults
+                .lock()
+                .extend([(0, AckFault::Fail), (2, AckFault::Fail)]);
+            let (mut manager, mut subagent_rx, _) =
+                test_manager_with_ack_faults(Some(dir.path().to_path_buf()), faults);
+            let script = "let meta = #{ name: \"t\", description: \"d\" };\n\
+                          let first = \"\";\n\
+                          try { first = agent(\"x\").output; } catch (e) { first = agent(\"x\").output; }\n\
+                          let later = agent(\"later\");\n\
+                          complete(first + later.output);";
+            let (run_id, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), spec())
+                .unwrap();
+            let retry = spawn_of!(manager, subagent_rx);
+            assert_eq!(retry.prompt, "x");
+            complete_spawn(retry);
+            match outcome_of!(manager, outcome_rx) {
+                WorkflowOutcome::Failed { error } => {
+                    assert!(error.contains("disk full"), "{error}")
+                }
+                other => panic!("expected Failed, got {other:?}"),
+            }
+            let (_, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), resume_spec(&run_id))
+                .unwrap();
+            let fresh = spawn_of!(manager, subagent_rx);
+            assert_eq!(
+                fresh.prompt, "later",
+                "the caught seq 0 must not be re-dispatched"
+            );
+            complete_spawn(fresh);
+            match outcome_of!(manager, outcome_rx) {
+                WorkflowOutcome::Completed { result } => {
+                    assert_eq!(result, serde_json::json!("okok"))
+                }
+                other => panic!("expected Completed, got {other:?}"),
+            }
+            assert!(
+                subagent_rx.try_recv().is_err(),
+                "nothing else is dispatched"
+            );
+        });
+    }
+
+    /// R-40 (Astra R4 Medium): with a budget of 3, `[NotDispatched, ok, ok]` resumes within budget. The entry a
+    /// resume re-dispatches is not counted as a reservation as well, so the host's budget check admits its replacement.
+    #[test]
+    fn resume_of_not_dispatched_job_fits_the_reservation_budget() {
+        run_workflow_test(async {
+            let dir = tempfile::tempdir().unwrap();
+            let faults = AckFaults::default();
+            faults.lock().insert(0, AckFault::Fail);
+            let (mut manager, mut subagent_rx, _) =
+                test_manager_with_ack_faults(Some(dir.path().to_path_buf()), faults);
+            let script = "let meta = #{ name: \"t\", description: \"d\" };\n\
+                          let rs = parallel([#{ prompt: \"p0\" }, #{ prompt: \"p1\" }, #{ prompt: \"p2\" }]);\n\
+                          complete(rs[0].output + rs[1].output + rs[2].output);";
+            let (run_id, outcome_rx) = manager
+                .launch(
+                    resolve_inline(script.into()).unwrap(),
+                    LaunchSpec {
+                        agent_budget: Some(3),
+                        ..spec()
+                    },
+                )
+                .unwrap();
+            complete_spawn(spawn_of!(manager, subagent_rx));
+            complete_spawn(spawn_of!(manager, subagent_rx));
+            match outcome_of!(manager, outcome_rx) {
+                WorkflowOutcome::Failed { error } => {
+                    assert!(error.contains("disk full"), "{error}")
+                }
+                other => panic!("expected Failed, got {other:?}"),
+            }
+            let (_, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), resume_spec(&run_id))
+                .unwrap();
+            let fresh = spawn_of!(manager, subagent_rx);
+            assert_eq!(fresh.prompt, "p0");
+            complete_spawn(fresh);
+            match outcome_of!(manager, outcome_rx) {
+                WorkflowOutcome::Completed { result } => {
+                    assert_eq!(result, serde_json::json!("okokok"))
+                }
+                other => panic!("expected Completed, got {other:?}"),
+            }
+            assert_eq!(manager.tracker.lock().get(&run_id).unwrap().agents_used, 3);
+        });
+    }
+
+    /// R-40 (Astra R4 Medium): a crash after the resume went Active but before the replacement was acked keeps the
+    /// recovery: the next resume after the restart re-dispatches the escaped job instead of replaying its failure.
+    #[test]
+    fn crash_between_resume_and_replacement_still_recovers_after_restore() {
+        run_workflow_test(async {
+            let dir = tempfile::tempdir().unwrap();
+            let faults = AckFaults::default();
+            faults.lock().insert(0, AckFault::Fail);
+            let (mut manager, mut subagent_rx, _) =
+                test_manager_with_ack_faults(Some(dir.path().to_path_buf()), faults.clone());
+            // The failed job is not the last entry, so the resume keeps it in the journal (not a truncation).
+            let script = "let meta = #{ name: \"t\", description: \"d\" };\n\
+                          let rs = parallel([#{ prompt: \"p0\" }, #{ prompt: \"p1\" }]);\n\
+                          complete(rs[0].output + rs[1].output);";
+            let (run_id, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), spec())
+                .unwrap();
+            complete_spawn(spawn_of!(manager, subagent_rx));
+            match outcome_of!(manager, outcome_rx) {
+                WorkflowOutcome::Failed { error } => {
+                    assert!(error.contains("disk full"), "{error}")
+                }
+                other => panic!("expected Failed, got {other:?}"),
+            }
+            faults.lock().insert(0, AckFault::Hold);
+            let (_, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), resume_spec(&run_id))
+                .unwrap();
+            let deadline = tokio::time::Instant::now() + workflow_test_deadline();
+            while !faults.lock().is_empty() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(
+                faults.lock().is_empty(),
+                "the replacement's ack was never sent"
+            );
+            crash_and_restore(&mut manager, &run_id, outcome_rx, |state| {
+                // The replacement's record was never acked, so the last durable manifest lacks it.
+                state.dispatched.as_mut().unwrap().remove(&0);
+            })
+            .await;
+            let (_, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), resume_spec(&run_id))
+                .unwrap();
+            let fresh = spawn_of!(manager, subagent_rx);
+            assert_eq!(fresh.prompt, "p0");
+            complete_spawn(fresh);
+            match outcome_of!(manager, outcome_rx) {
+                WorkflowOutcome::Completed { result } => {
+                    assert_eq!(result, serde_json::json!("okok"))
+                }
+                other => panic!("expected Completed, got {other:?}"),
+            }
+        });
+    }
+
+    /// R-53 (round-7 High, all three reviewers), on the real host: `x` fails before dispatch; the handler runs `y` with
+    /// an output schema, whose first child is acked and runs, and whose correction attempt's ack fails; the handler
+    /// rethrows `x`. `y`'s call went out, so a resume never continues `y`'s child as a later call `z`.
+    #[test]
+    fn failed_correction_ack_in_the_handler_never_continues_ys_child_as_z() {
+        run_workflow_test(async {
+            use fuigo_tools::implementations::fuigo_build::task::types::{
+                SubagentEvent, SubagentResult,
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let faults = AckFaults::default();
+            faults.lock().insert(0, AckFault::Fail);
+            let (mut manager, mut subagent_rx, _) =
+                test_manager_with_ack_faults(Some(dir.path().to_path_buf()), faults.clone());
+            let script = "let meta = #{ name: \"t\", description: \"d\" };\n\
+                          try { agent(\"x\"); } catch (e) {\n\
+                          try { agent(\"y\", #{ output_schema: #{ \"type\": \"object\", \
+                          \"required\": [\"ok\"], \"properties\": #{ \"ok\": #{ \"type\": \"boolean\" } } } }); } \
+                          catch (_err) {}\n\
+                          throw e;\n\
+                          }\n\
+                          let z = agent(\"z\");\n\
+                          complete(z.output);";
+            let (run_id, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), spec())
+                .unwrap();
+            let first = spawn_of!(manager, subagent_rx);
+            assert!(
+                first.prompt.contains("<output-contract>"),
+                "{}",
+                first.prompt
+            );
+            let y_child = first.id.clone();
+            // The next manifest naming seq 1 is the correction attempt's dispatch record: its ack fails.
+            faults.lock().insert(1, AckFault::Fail);
+            let _ = first.result_tx.send(SubagentResult {
+                success: true,
+                output: std::sync::Arc::from("not json"),
+                subagent_id: y_child.clone(),
+                child_session_id: y_child.clone(),
+                ..Default::default()
+            });
+            match outcome_of!(manager, outcome_rx) {
+                WorkflowOutcome::Failed { error } => {
+                    assert!(error.contains("disk full"), "{error}")
+                }
+                other => panic!("expected Failed, got {other:?}"),
+            }
+            assert!(faults.lock().is_empty(), "the correction ack was refused");
+            assert_eq!(
+                manager
+                    .tracker
+                    .lock()
+                    .get(&run_id)
+                    .unwrap()
+                    .dispatched
+                    .unwrap()
+                    .get(&1),
+                Some(&y_child),
+                "y's first child ran and stays acked at seq 1"
+            );
+            write_child_session(dir.path(), &y_child);
+
+            let (_, mut outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), resume_spec(&run_id))
+                .unwrap();
+            let outcome = loop {
+                tokio::select! {
+                    outcome = &mut outcome_rx => break outcome.expect("outcome sender dropped"),
+                    event = subagent_rx.recv() => {
+                        let Some(SubagentEvent::Spawn(spawn)) = event else {
+                            panic!("expected a spawn event");
+                        };
+                        assert_ne!(
+                            spawn.resume_from.as_deref(),
+                            Some(y_child.as_str()),
+                            "a later call must never continue y's child (prompt {:?})",
+                            spawn.prompt
+                        );
+                        assert_ne!(spawn.prompt, fuigo_workflow::engine::RESUME_INTERRUPTED_PROMPT);
+                        complete_spawn(spawn);
+                    }
+                    _ = tokio::time::sleep(workflow_test_deadline()) => panic!("resume wedged"),
+                }
+            };
+            // y's call is an effect past the escaped range, so nothing is recovered and nothing runs twice.
+            assert!(
+                matches!(outcome, WorkflowOutcome::Failed { .. }),
+                "expected Failed, got {outcome:?}"
+            );
+            assert!(subagent_rx.try_recv().is_err(), "nothing is dispatched");
+        });
+    }
+
+    /// R-53 (Fable R8 Low), on the real host: a RESUMED child's re-dispatch ack fails. The seq already has an acked
+    /// child, so the call is an effect-bearing `Failed`, never `NotDispatched`, and the child record is put back.
+    #[test]
+    fn failed_ack_of_a_resumed_child_is_failed_and_restores_the_record() {
+        run_workflow_test(async {
+            let dir = tempfile::tempdir().unwrap();
+            let faults = AckFaults::default();
+            let (mut manager, mut subagent_rx, _) =
+                test_manager_with_ack_faults(Some(dir.path().to_path_buf()), faults.clone());
+            let script = "let meta = #{ name: \"t\", description: \"d\" };\n\
+                          let a = agent(\"one\");\n\
+                          complete(a.output);";
+            let (run_id, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), spec())
+                .unwrap();
+            let held = spawn_of!(manager, subagent_rx);
+            let child = manager
+                .tracker
+                .lock()
+                .get(&run_id)
+                .unwrap()
+                .dispatched
+                .unwrap()[&0]
+                .clone();
+            write_child_session(dir.path(), &child);
+            crash_and_restore(&mut manager, &run_id, outcome_rx, |_| {}).await;
+            drop(held);
+
+            faults.lock().insert(0, AckFault::Fail);
+            let (_, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), resume_spec(&run_id))
+                .unwrap();
+            match outcome_of!(manager, outcome_rx) {
+                WorkflowOutcome::Failed { error } => {
+                    assert!(error.contains("disk full"), "{error}")
+                }
+                other => panic!("expected Failed, got {other:?}"),
+            }
+            assert!(
+                faults.lock().is_empty(),
+                "the resumed child's ack was refused"
+            );
+            assert_eq!(
+                manager
+                    .tracker
+                    .lock()
+                    .get(&run_id)
+                    .unwrap()
+                    .dispatched
+                    .unwrap()
+                    .get(&0),
+                Some(&child),
+                "the acked child record is put back"
+            );
+            assert!(subagent_rx.try_recv().is_err(), "nothing is dispatched");
+            // An effect-bearing failure, not a NotDispatched mark: a second resume re-dispatches nothing.
+            let (_, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), resume_spec(&run_id))
+                .unwrap();
+            match outcome_of!(manager, outcome_rx) {
+                WorkflowOutcome::Failed { .. } => {}
+                other => panic!("expected Failed, got {other:?}"),
+            }
+            assert!(
+                subagent_rx.try_recv().is_err(),
+                "a second resume dispatches nothing"
+            );
+        });
+    }
+
+    /// R-12(g): a run cleared while its last agent finishes still reports Completed. The terminal write that
+    /// finds it cleared is not a persistence failure.
+    #[test]
+    fn terminal_ack_of_a_cleared_run_reports_completed() {
+        run_workflow_test(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut manager, mut subagent_rx) = test_manager(Some(dir.path().to_path_buf()));
+            let script = "let meta = #{ name: \"t\", description: \"d\" };\nlet r = agent(\"work\");\ncomplete(r.output);";
+            let (run_id, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), spec())
+                .unwrap();
+            let held = spawn_of!(manager, subagent_rx);
+            manager.store.remove(&run_id);
+            complete_spawn(held);
+            match outcome_of!(manager, outcome_rx) {
+                WorkflowOutcome::Completed { .. } => {}
+                other => panic!("expected Completed, got {other:?}"),
+            }
+        });
+    }
+
+    /// F1 §3.2/§10: a 1.0.50 run (`dispatched: None`) keeps working after resume and stays `None` for life: its new
+    /// spawns record nothing.
+    #[test]
+    fn legacy_run_spawns_without_evidence_and_stays_none() {
+        run_workflow_test(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut manager, mut subagent_rx) = test_manager(Some(dir.path().to_path_buf()));
+            let script = "let meta = #{ name: \"t\", description: \"d\" };\n\
+                          let a = agent(\"one\");\n\
+                          await_user(\"user\", \"check\");\n\
+                          let b = agent(\"two\");\n\
+                          complete(b.output);";
+            let (run_id, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), spec())
+                .unwrap();
+            assert_eq!(
+                manager.tracker.lock().get(&run_id).unwrap().dispatched,
+                Some(Default::default()),
+                "a new run starts with empty evidence"
+            );
+            complete_spawn(spawn_of!(manager, subagent_rx));
+            settled_of!(manager, outcome_rx);
+            let mut state = manager.tracker.lock().get(&run_id).unwrap();
+            assert!(state.status.is_resumable(), "{:?}", state.status);
+            state.dispatched = None;
+            manager.tracker = Arc::new(parking_lot::Mutex::new(WorkflowTracker::from_snapshot(
+                vec![state],
+            )));
+            let (_, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), resume_spec(&run_id))
+                .unwrap();
+            let spawn = spawn_of!(manager, subagent_rx);
+            assert_eq!(spawn.prompt, "two");
+            complete_spawn(spawn);
+            assert!(matches!(
+                outcome_of!(manager, outcome_rx),
+                WorkflowOutcome::Completed { .. }
+            ));
+            assert_eq!(
+                manager.tracker.lock().get(&run_id).unwrap().dispatched,
+                None
+            );
+        });
+    }
+
+    /// F1 §3.2 (ASTRA round 2): the display roster is not evidence. In a 1,024-job batch the completed rows are
+    /// evicted from `agents` long before the batch journals; after a crash every job still continues its own
+    /// child and none spawns fresh.
+    #[test]
+    #[ignore = "R-7(b): heavy; the lane and wave gates run it by name with --ignored --exact"]
+    fn crash_mid_batch_resumes_every_child_even_after_roster_eviction() {
+        run_workflow_test(async {
+            const N: usize = fuigo_workflow::MAX_PARALLEL;
+            let dir = tempfile::tempdir().unwrap();
+            let (mut manager, mut subagent_rx) = test_manager(Some(dir.path().to_path_buf()));
+            manager.test_set_max_concurrent_agents(32);
+            let script = parallel_n_script(N);
+            let (run_id, outcome_rx) = manager
+                .launch(
+                    resolve_inline(script.clone()).unwrap(),
+                    LaunchSpec {
+                        agent_budget: Some(N as u64),
+                        ..spec()
+                    },
+                )
+                .unwrap();
+            let mut last = None;
+            for i in 0..N {
+                let spawn = spawn_of!(manager, subagent_rx);
+                write_child_session(dir.path(), &spawn.id);
+                if i + 1 == N {
+                    last = Some(spawn);
+                } else {
+                    complete_spawn(spawn);
+                }
+            }
+            let state = manager.tracker.lock().get(&run_id).unwrap();
+            assert!(
+                state.agents.len() <= super::super::tracker::WORKFLOW_AGENT_ROWS_MAX,
+                "completed rows were evicted"
+            );
+            let dispatched = state.dispatched.clone().unwrap();
+            assert_eq!(dispatched.len(), N, "evidence is never evicted");
+            crash_and_restore(&mut manager, &run_id, outcome_rx, |_| {}).await;
+            drop(last);
+
+            let (_, outcome_rx) = manager
+                .launch(
+                    resolve_inline(script).unwrap(),
+                    LaunchSpec {
+                        agent_budget: Some(N as u64),
+                        ..resume_spec(&run_id)
+                    },
+                )
+                .unwrap();
+            let mut resumed = std::collections::BTreeSet::new();
+            for _ in 0..N {
+                let spawn = spawn_of!(manager, subagent_rx);
+                let source = spawn
+                    .resume_from
+                    .clone()
+                    .expect("every job continues its own child; none spawns fresh");
+                resumed.insert(source);
+                complete_spawn(spawn);
+            }
+            assert_eq!(
+                resumed,
+                dispatched
+                    .values()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>()
+            );
+            match outcome_of!(manager, outcome_rx) {
+                WorkflowOutcome::Completed { result } => assert_eq!(result, serde_json::json!(N)),
+                other => panic!("expected Completed, got {other:?}"),
+            }
+        });
+    }
+
+    /// P-4: stopping one workflow child returns a failed agent result to the script, and the run continues.
+    #[test]
+    fn stopping_one_workflow_child_fails_that_agent_and_the_run_continues() {
+        run_workflow_test(async {
+            use fuigo_tools::implementations::fuigo_build::task::types::SubagentResult;
+            let dir = tempfile::tempdir().unwrap();
+            let (mut manager, mut subagent_rx) = test_manager(Some(dir.path().to_path_buf()));
+            let script = "let meta = #{ name: \"t\", description: \"d\" };\n\
+                          let a = agent(\"one\");\n\
+                          let b = agent(\"two\");\n\
+                          complete(#{ first: a.success, cancelled: a.cancelled, second: b.success });";
+            let (run_id, outcome_rx) = manager
+                .launch(resolve_inline(script.into()).unwrap(), spec())
+                .unwrap();
+            let stopped = spawn_of!(manager, subagent_rx);
+            let id = stopped.id.clone();
+            let _ = stopped.result_tx.send(SubagentResult {
+                success: false,
+                cancelled: true,
+                error: Some("stopped by user".into()),
+                subagent_id: id.clone(),
+                child_session_id: id,
+                ..Default::default()
+            });
+            let next = spawn_of!(manager, subagent_rx);
+            assert_eq!(
+                manager.tracker.lock().get(&run_id).unwrap().status,
+                WorkflowRunStatus::Active
+            );
+            complete_spawn(next);
+            match outcome_of!(manager, outcome_rx) {
+                WorkflowOutcome::Completed { result } => assert_eq!(
+                    result,
+                    serde_json::json!({ "first": false, "cancelled": true, "second": true })
+                ),
+                other => panic!("expected Completed, got {other:?}"),
+            }
+        });
+    }
+
+    /// `second-opinion` forks the conversation, read-only, on the model asked for; a resume before it was dispatched,
+    /// which arrives as an inline copy of the stored script, still may.
+    #[test]
+    fn second_opinion_forks_read_only_and_still_forks_after_a_resume() {
+        run_workflow_test(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut manager, mut rx) = test_manager(Some(dir.path().to_path_buf()));
+            let resolved = || {
+                crate::session::workflow::registry::resolve_by_name("second-opinion", None).unwrap()
+            };
+            let launch = || LaunchSpec {
+                args: serde_json::json!({"question": "q", "model": "other-vendor"}),
+                ..spec()
+            };
+            let check = |req: &fuigo_tools::implementations::fuigo_build::task::types::SubagentSpawnRequest| {
+                assert!(req.fork_context);
+                assert_eq!(
+                    req.runtime_overrides.child_guard,
+                    Some(fuigo_tools::implementations::fuigo_build::task::types::ChildGuard::ReadFiles)
+                );
+                assert_eq!(
+                    req.runtime_overrides.model.as_deref(),
+                    Some("other-vendor")
+                );
+                assert_eq!(
+                    req.runtime_overrides.capability_mode,
+                    Some(fuigo_tool_types::SubagentCapabilityMode::ReadOnly)
+                );
+            };
+            let (_, outcome_rx) = manager.launch(resolved(), launch()).unwrap();
+            let req = spawn_of!(manager, rx);
+            check(&req);
+            complete_spawn(req);
+            assert!(matches!(
+                outcome_of!(manager, outcome_rx),
+                WorkflowOutcome::Completed { .. }
+            ));
+
+            // Paused before its first step, then resumed from the stored script.
+            let (run_id, outcome_rx) = manager.launch(resolved(), launch()).unwrap();
+            assert!(manager.pause(&run_id));
+            settled_of!(manager, outcome_rx);
+            while rx.try_recv().is_ok() {}
+            let stored = manager.script_copy_for(&run_id).unwrap();
+            // The same text from anyone else gives no right to the conversation.
+            let (_, outcome_rx) = manager
+                .launch(resolve_inline(stored.clone()).unwrap(), launch())
+                .unwrap();
+            let outcome = outcome_of!(manager, outcome_rx);
+            assert!(
+                matches!(&outcome, WorkflowOutcome::Failed { error } if error.contains("fork_context")),
+                "{outcome:?}"
+            );
+            // The right is the run's: it survives a new version of the bundled script and a restart.
+            let saved = manager.tracker.lock().get(&run_id).unwrap();
+            let saved: WorkflowRunState =
+                serde_json::from_value(serde_json::to_value(saved).unwrap()).unwrap();
+            assert_eq!(saved.builtin.as_deref(), Some("second-opinion"));
+            let (_, outcome_rx) = manager
+                .launch(
+                    resolve_inline(stored).unwrap(),
+                    LaunchSpec {
+                        resume_run_id: Some(run_id.clone()),
+                        ..launch()
+                    },
+                )
+                .unwrap();
+            let req = spawn_of!(manager, rx);
+            check(&req);
+            complete_spawn(req);
+            assert!(matches!(
+                outcome_of!(manager, outcome_rx),
+                WorkflowOutcome::Completed { .. }
+            ));
+        });
+    }
+
+    #[test]
+    fn best_of_n_restart_replays_copies_and_resumes_only_the_constrained_judge() {
+        use fuigo_tools::implementations::fuigo_build::task::types::{ChildGuard, SubagentResult};
+        run_workflow_test(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut manager, mut rx) = test_manager(Some(dir.path().to_path_buf()));
+            let args = serde_json::json!({"task": "do it", "n": 2});
+            let workflow = super::super::registry::resolve_by_name("best-of-n", None).unwrap();
+            let (id, outcome) = manager
+                .launch(
+                    workflow,
+                    LaunchSpec {
+                        args: args.clone(),
+                        ..spec()
+                    },
+                )
+                .unwrap();
+            let mut paths = Vec::new();
+            for _ in 0..2 {
+                let candidate = spawn_of!(manager, rx);
+                assert_eq!(
+                    candidate.runtime_overrides.child_guard,
+                    Some(ChildGuard::StayInWorktree)
+                );
+                let path = dir.path().join(&candidate.id);
+                std::fs::create_dir(&path).unwrap();
+                paths.push(path.display().to_string());
+                candidate
+                    .respond_with(|req| SubagentResult {
+                        success: true,
+                        worktree_path: paths.last().cloned(),
+                        output: "done".into(),
+                        subagent_id: req.id.clone(),
+                        child_session_id: req.id.clone(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+            let judge = spawn_of!(manager, rx);
+            assert!(paths.iter().all(|path| judge.prompt.contains(path)));
+            write_child_session(dir.path(), &judge.id);
+            crash_and_restore(&mut manager, &id, outcome, |state| {
+                *state = serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+            })
+            .await;
+            let stored = manager.script_copy_for(&id).unwrap();
+            let (_, outcome) = manager
+                .launch(
+                    resolve_inline(stored).unwrap(),
+                    LaunchSpec {
+                        args,
+                        ..resume_spec(&id)
+                    },
+                )
+                .unwrap();
+            let resumed = spawn_of!(manager, rx);
+            assert_eq!(resumed.resume_from.as_deref(), Some(judge.id.as_str()));
+            assert_eq!(
+                resumed.runtime_overrides.child_guard,
+                Some(ChildGuard::ReadFiles)
+            );
+            resumed
+                .respond_with(|req| SubagentResult {
+                    success: true,
+                    output: "```json\n{\"winner\":1,\"reasons\":\"works\"}\n```".into(),
+                    subagent_id: req.id.clone(),
+                    child_session_id: req.id.clone(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let result = outcome_of!(manager, outcome);
+            let WorkflowOutcome::Completed { result } = result else {
+                panic!("{result:?}")
+            };
+            let report = result["report"].as_str().unwrap();
+            assert!(paths.iter().all(|path| report.contains(path)), "{report}");
+            assert!(report.contains("The judge's words: works"));
+            assert!(rx.try_recv().is_err());
+        });
     }
 }

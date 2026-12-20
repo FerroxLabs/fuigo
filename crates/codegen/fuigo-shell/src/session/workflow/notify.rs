@@ -152,6 +152,7 @@ pub(crate) fn build_workflow_updated(
         .map(|total| total.saturating_sub(state.agents_used.saturating_add(agents_reserved)));
 
     FuigoSessionUpdate::WorkflowUpdated {
+        resume_at_ms: state.resume_at_ms,
         run_id: state.run_id.clone(),
         revision: state.revision,
         name: state.name.clone(),
@@ -173,7 +174,7 @@ pub(crate) fn build_workflow_updated(
         last_event_detail: last.and_then(|e| e.detail.clone()),
         last_event_timestamp: last.map(|e| e.at.clone()),
         pause_message: state.pause_message.clone(),
-        result_summary: state.result_summary.clone(),
+        result_summary: super::copies::report(state),
     }
 }
 

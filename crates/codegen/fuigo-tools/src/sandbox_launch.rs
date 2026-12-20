@@ -369,16 +369,16 @@ pub(crate) fn u35_test_trust_judge(command: &str, dirs: &[&std::path::Path]) -> 
 /// u35 g10 (Fable r9 Low): the remedies named are the ones that exist when this refuses; a remembered
 /// "always allow" is written only by a prompt answer, and nothing prompts here.
 /// u35 g9: a command approved without a grant did not run, because the environment its shell
-/// would give it (the login shell's capture, the persistent shell's exports, the session's
-/// variables) can change which program runs or what it loads.
+/// would give it (the login shell's capture, the persistent shell's exports, hook env files,
+/// or the session's variables) can change which program runs or what it loads.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "the command did not run: it was approved without a grant, as a read-only command, but the shell \
      environment Fuigo would run it in sets {name} in a way that can change which program runs or what \
      it loads. In this environment the command needs the user's approval: the user can allow it with an \
      allow rule (such as `--allow 'Bash(ls *)'`), \"allow all commands\" or always-approve, or remove \
-     {name} from the environment (the login shell's startup files, an earlier `export`, or the \
-     session's variables)"
+     {name} from the environment (the login shell's startup files, an earlier `export`, hook env \
+     files, or the session's variables)"
 )]
 pub struct ChildEnvSteers {
     pub name: String,

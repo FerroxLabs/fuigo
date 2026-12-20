@@ -16,7 +16,7 @@ impl AgentView {
         self.blocking_card().is_some() // permission card, cancel-turn panel, question, MCP elicitation
             || self.rewind_state.is_some()
             || self.jump_state.is_some()
-            || self.btw_state.is_some()
+            || self.active_btw_state().is_some()
             || self.active_modal.is_some()
             || self.line_viewer.is_some()
             || self.image_viewer.is_some()

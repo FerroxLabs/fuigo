@@ -639,7 +639,7 @@ fn an_explicit_lock_file_is_the_one_taken() {
 /// Re-run this test binary as a child in `role` (see [`p61_child_role`]).
 fn spawn_role(role: &str) -> std::process::Child {
     #[allow(clippy::disallowed_methods)] // test fixture; waited for by the caller
-    std::process::Command::new(std::env::current_exe().unwrap())
+    fuigo_test_support::env::child_command()
         .env("FUIGO_P61_ROLE", role)
         .args([
             "--ignored",

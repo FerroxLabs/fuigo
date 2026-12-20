@@ -95,7 +95,7 @@ impl SubscriptionClient {
         extend: impl FnOnce(ClientBuilder) -> ClientBuilder,
     ) -> reqwest::Result<Self> {
         crate::ensure_default_crypto_provider();
-        let mut builder = Client::builder()
+        let mut builder = crate::proxy_gate!(Client::builder())
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(20))
             .user_agent("Fuigo/subscription")

@@ -140,6 +140,10 @@ async fn run_rewind_scenario() {
     snap.prompt_texts = (0..7).map(|i| format!("P{i}")).collect();
     snap.last_compaction_prompt_index = Some(5);
     actor.chat_state_handle.restore_snapshot(snap);
+    actor
+        .compaction
+        .density
+        .replace(Some(("test".to_owned(), 30_000, 60_000)));
 
     let resp = actor
         .handle_rewind(RewindRequest {
@@ -150,6 +154,10 @@ async fn run_rewind_scenario() {
         .await
         .expect("handle_rewind ok");
     assert!(resp.success, "rewind should succeed: {resp:?}");
+    assert!(
+        actor.compaction.density.borrow().is_none(),
+        "the provider's count was for the history before the rewind"
+    );
 
     let conv = actor.chat_state_handle.get_conversation().await;
     let texts: Vec<String> = conv.iter().map(|c| c.text_content()).collect();

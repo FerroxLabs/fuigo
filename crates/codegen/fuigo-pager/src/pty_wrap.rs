@@ -191,7 +191,7 @@ pub(crate) fn run_wrapped_command(program: &str, args: &[String]) -> Result<i32>
     {
         let mut stdout = std::io::stdout().lock();
         let mut filter = Osc52Filter::new()
-            .with_wrap_nonce(nonce)
+            .with_wrap_nonce(nonce, crate::wrap_clipboard_image::outer_wrap_nonce())
             .with_wrap_image_handler(move |ticket| {
                 let tx = write_tx.clone();
                 std::thread::spawn(move || {

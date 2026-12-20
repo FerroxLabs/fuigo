@@ -44,6 +44,7 @@ mod auth_status;
 pub mod bearer_token_file;
 pub mod credentials;
 pub mod elicitation;
+pub mod headers_helper;
 mod http_policy;
 pub use http_policy::auth_refusal_for_url;
 pub mod liveness;
@@ -53,6 +54,10 @@ pub mod oauth_config;
 pub mod owned_clients;
 pub mod progress;
 pub mod servers;
+pub mod share_key;
+pub mod share_pool;
+pub mod share_types;
+pub mod tool_cache;
 /// Ported from upstream VERBATIM (module and its tests), so `tool_name.rs` and
 /// `tool_name_tests.rs` diff byte-for-byte against upstream's copies bar the crate rename.
 ///

@@ -633,6 +633,8 @@ pub enum LineViewerKind {
     /// Normal file preview opened from an `@file` reference.
     #[default]
     FilePreview,
+    /// Browse workflow source without editing a prompt reference.
+    WorkflowPreview,
     /// Plan document preview (plan.md): supports commenting, approval buttons, send-feedback, and double-click-to-comment.
     PlanPreview,
 }
@@ -645,6 +647,10 @@ pub struct PlanViewerExtras {
     pub feedback_active: bool,
     pub approve_button_area: Option<Rect>,
     pub approve_hovered: bool,
+    /// W-TUI-115: offer "approve, clear context" (an approval review that has a plan to carry).
+    pub clear_context: bool,
+    pub clear_context_button_area: Option<Rect>,
+    pub clear_context_hovered: bool,
     pub comment_button_area: Option<Rect>,
     pub comment_hovered: bool,
     pub abandon_button_area: Option<Rect>,
@@ -723,7 +729,11 @@ impl LineViewerState {
     /// Returns `None` if the file can't be read.
     pub fn open(path: &Path, element_id: Option<ElementId>) -> Option<Self> {
         let content = std::fs::read_to_string(path).ok()?;
-        let source_lines = build_source_lines(path, &content);
+        Some(Self::from_content(path, &content, element_id))
+    }
+
+    pub(crate) fn from_content(path: &Path, content: &str, element_id: Option<ElementId>) -> Self {
+        let source_lines = build_source_lines(path, content);
         let lines = source_lines
             .iter()
             .cloned()
@@ -742,7 +752,7 @@ impl LineViewerState {
         };
         let list_state = ListPaneState::new_with_config(WrapMode::Wrap, false, config);
 
-        Some(Self {
+        Self {
             kind: LineViewerKind::FilePreview,
             path: path.to_path_buf(),
             lines,
@@ -764,7 +774,7 @@ impl LineViewerState {
             last_comments: Vec::new(),
             mermaid_after: Vec::new(),
             fullscreen: false,
-        })
+        }
     }
 
     /// Open a file and create the viewer with markdown rendering.
@@ -1399,6 +1409,8 @@ fn digit_count(n: usize) -> usize {
 
 // ── Rendering helpers ───────────────────────────────────────────────────
 
+const CLEAR_CONTEXT_LABEL: &str = "approve, clear context";
+
 /// Build a single review-footer shortcut button styled to match the shortcut hints in `modal_window::render_modal_shortcuts`.
 /// The style is a bold key in the primary text color and a dim label, with a hover-highlighted background.
 fn build_shortcut_button<'a>(
@@ -1445,6 +1457,7 @@ pub fn render_line_viewer(
     // early return for a tiny area or a switch out of plan mode.
     if let Some(plan) = viewer.plan.as_mut() {
         plan.approve_button_area = None;
+        plan.clear_context_button_area = None;
         plan.send_button_area = None;
         plan.comment_button_area = None;
         plan.abandon_button_area = None;
@@ -1513,9 +1526,15 @@ pub fn render_line_viewer(
     } else {
         0
     };
+    let clear_context =
+        viewer.feedback_active() && viewer.plan_ref().is_some_and(|p| p.clear_context);
     let required_footer_width = if viewer.feedback_active() {
         61 + if comment_count > 0 {
             12 + badge_width
+        } else {
+            0
+        } + if clear_context {
+            CLEAR_CONTEXT_LABEL.len() as u16 + 7
         } else {
             0
         }
@@ -1538,6 +1557,13 @@ pub fn render_line_viewer(
                 .to_string(),
                 plan.approve_hovered,
             ));
+            if clear_context {
+                labels.push((
+                    5,
+                    format!("t {CLEAR_CONTEXT_LABEL}"),
+                    plan.clear_context_hovered,
+                ));
+            }
             labels.push((1, "s request changes".to_string(), plan.send_hovered));
         } else if comment_count > 0 {
             labels.push((0, "s send".to_string(), plan.approve_hovered));
@@ -1783,6 +1809,7 @@ pub fn render_line_viewer(
                     2 => plan.comment_button_area = Some(hit.rect),
                     3 => plan.abandon_button_area = Some(hit.rect),
                     4 => plan.copy_button_area = Some(hit.rect),
+                    5 => plan.clear_context_button_area = Some(hit.rect),
                     _ => {}
                 }
             }
@@ -1827,6 +1854,14 @@ pub fn render_line_viewer(
             ("", 0, None)
         };
 
+        // W-TUI-115: next to approve when there is a plan to carry to a new session
+        let clear_context_button = clear_context.then(|| {
+            let hovered = viewer.plan_ref().is_some_and(|p| p.clear_context_hovered);
+            let spans = build_shortcut_button('t', CLEAR_CONTEXT_LABEL, hovered, theme);
+            let w: u16 = spans.iter().map(|s| s.width() as u16).sum();
+            (w, spans)
+        });
+
         // `s revise` button, always visible in approval mode so the user can request changes (switches to prompt for revision notes)
         let (revise_w, revise_spans): (u16, Option<Vec<Span>>) = if is_approval {
             let send_hovered = viewer.plan_ref().is_some_and(|p| p.send_hovered);
@@ -1865,6 +1900,9 @@ pub fn render_line_viewer(
         if action_w > 0 {
             base_w = base_w.saturating_add(action_w).saturating_add(sep_w);
         }
+        if let Some((w, _)) = &clear_context_button {
+            base_w = base_w.saturating_add(*w).saturating_add(sep_w);
+        }
         if revise_w > 0 {
             base_w = base_w.saturating_add(revise_w).saturating_add(sep_w);
         }
@@ -1894,6 +1932,18 @@ pub fn render_line_viewer(
                 x += sep_w;
             } else {
                 viewer.plan_mut().approve_button_area = None;
+            }
+
+            if let Some((clear_w, spans)) = &clear_context_button {
+                viewer.plan_mut().clear_context_button_area =
+                    Some(Rect::new(x, bottom_y, *clear_w, 1));
+                for span in spans {
+                    let w = span.width() as u16;
+                    buf.set_span(x, bottom_y, span, w);
+                    x += w;
+                }
+                buf.set_string(x, bottom_y, separator, sep_style);
+                x += sep_w;
             }
 
             // Revise button, approval mode with comments
@@ -2105,6 +2155,44 @@ mod tests {
         assert!(plan.send_button_area.is_none());
         assert!(plan.comment_button_area.is_none());
         assert!(plan.abandon_button_area.is_none());
+    }
+
+    /// W-TUI-115: the clear-context button is drawn and clickable at every width, only where it is offered.
+    #[test]
+    fn clear_context_button_fits_every_width() {
+        let theme = Theme::current();
+        for (width, comments) in [(40, 0), (80, 0), (95, 1), (100, 0), (130, 2)] {
+            for offered in [true, false] {
+                let area = Rect::new(0, 0, width, 24);
+                let mut viewer =
+                    LineViewerState::open_markdown_content("plan.md", "# Plan".into(), None)
+                        .unwrap();
+                viewer.kind = LineViewerKind::PlanPreview;
+                viewer.fullscreen = true;
+                viewer.plan_mut().feedback_active = true;
+                viewer.plan_mut().clear_context = offered;
+                let mut buf = Buffer::empty(area);
+                render_line_viewer(
+                    &mut buf,
+                    area,
+                    &mut viewer,
+                    Path::new("."),
+                    &theme,
+                    comments,
+                );
+                let plan = viewer.plan_ref().unwrap();
+                assert!(plan.approve_button_area.is_some(), "{width}");
+                assert!(plan.abandon_button_area.is_some(), "{width}");
+                assert_eq!(plan.clear_context_button_area.is_some(), offered, "{width}");
+                if let Some(rect) = plan.clear_context_button_area {
+                    assert!(rect.right() <= area.right());
+                    let row: String = (rect.x..rect.right())
+                        .map(|x| buf[(x, rect.y)].symbol())
+                        .collect();
+                    assert!(row.contains("t approve, clear context"), "{width}: {row:?}");
+                }
+            }
+        }
     }
 
     #[test]

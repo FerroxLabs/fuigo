@@ -53,6 +53,9 @@ fn envelope() -> HookEventEnvelope {
         client_identifier: None,
         prompt_id: None,
         permission_mode: None,
+        run_kind: None,
+        run_id: None,
+        parent_session_id: None,
         payload: HookPayload::SessionStart {
             source: "new".into(),
             model_id: None,
@@ -92,6 +95,7 @@ fn run_plugin_hooks(
             workspace_root: "/tmp",
             process_scope: None,
             mcp: None,
+            model: None,
         };
         let result = rt
             .block_on(run_command_hook(

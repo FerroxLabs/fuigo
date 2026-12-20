@@ -7,7 +7,8 @@
 use std::process::Command;
 
 fn server() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_fuigo-workspace-server"));
+    let mut command =
+        fuigo_test_support::env::clean_command(env!("CARGO_BIN_EXE_fuigo-workspace-server"));
     // Plain log text: the server colours its log lines unless NO_COLOR is set, and an escape
     // code inside `profile=minimal` would fail a positive match or pass a negative one.
     command.env("NO_COLOR", "1");

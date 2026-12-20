@@ -40,6 +40,9 @@ pub enum SubagentOwner {
     Workflow {
         run_id: String,
     },
+    /// An `agent` hook of the session. Only the session's hook runner sets it: a task call is always `Task`, and no
+    /// request from a client carries an owner.
+    Hook,
 }
 
 impl SubagentOwner {
@@ -51,13 +54,18 @@ impl SubagentOwner {
 
     pub fn workflow_run_id(&self) -> Option<&str> {
         match self {
-            Self::Task => None,
+            Self::Task | Self::Hook => None,
             Self::Workflow { run_id } => Some(run_id),
         }
     }
 
     pub fn is_workflow(&self) -> bool {
         matches!(self, Self::Workflow { .. })
+    }
+
+    /// Started by Fuigo, not by the model: it takes none of the session's slots and is not in the model's agent lists.
+    pub fn is_internal(&self) -> bool {
+        *self != Self::Task
     }
 }
 
@@ -177,6 +185,8 @@ impl SubagentSpawnRequest {
 /// precedence over role defaults.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ModelOverrideProvenance {
+    /// A workflow continuation requiring the child’s PreModelSwitch approval.
+    LimitFailover,
     /// Internal harness, role, persona, or config resolution.
     #[default]
     Harness,
@@ -184,12 +194,55 @@ pub enum ModelOverrideProvenance {
     Tool,
 }
 
+/// The workflow host assigns the guard. A resume keeps the original restrictions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildGuard {
+    /// Reads, searches and lists files; no other tool.
+    ReadFiles,
+    /// Every write outside its own worktree asks the user, whatever the parent approves.
+    StayInWorktree,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, strum::Display,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum RunKind {
+    Workflow,
+    Scheduled,
+    Automation,
+    Subagent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RunRef {
+    pub kind: RunKind,
+    pub id: String,
+    /// Only file-triggered automations carry paths.
+    #[serde(default)]
+    pub changed_paths: Vec<String>,
+}
+
+impl RunRef {
+    pub fn new(kind: RunKind, id: impl Into<String>) -> Self {
+        Self {
+            kind,
+            id: id.into(),
+            changed_paths: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SubagentRuntimeOverrides {
+    pub child_guard: Option<ChildGuard>,
     /// Override the model (e.g. "test-model").
     pub model: Option<String>,
     /// Whether `model` came from a model-facing Task call or internal harness logic.
     pub model_override_provenance: ModelOverrideProvenance,
+    pub failover_from: Option<LimitHit>,
     /// Override reasoning effort (e.g. "low", "medium", "high").
     pub reasoning_effort: Option<String>,
     /// Named persona/SOUL template to apply.
@@ -210,9 +263,13 @@ pub struct SubagentRuntimeOverrides {
     pub harness_agent_type: Option<String>,
     pub completion_output_cap: Option<usize>,
     pub spawn_depth: Option<u32>,
+    /// Session that issued a task-tool spawn. The coordinator reparents nested spawns to the root, so the per-agent spawn
+    /// budget keys on this, not on the coordinator's parent.
+    pub spawned_by: Option<String>,
     pub output_token_budget: Option<u64>,
     pub output_schema: Option<serde_json::Value>,
     pub loop_task_id: Option<String>,
+    pub run: Option<RunRef>,
     /// Design A7: the client prompt whose work made this spawn (the `originPromptId` of the turn that asked for it),
     /// captured when it was asked for. The child's turn names it as its origin. `None` outside a prompt.
     pub origin_prompt_id: Option<String>,
@@ -417,9 +474,26 @@ impl SubagentCapabilityModeExt for SubagentCapabilityMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitKind {
+    Usage,
+    Rate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LimitHit {
+    pub reset_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub provider_id: String,
+    pub model_id: String,
+    pub kind: LimitKind,
+}
+
 /// Result returned by a completed subagent.
 #[derive(Debug, Clone)]
 pub struct SubagentResult {
+    pub limit: Option<LimitHit>,
+    pub failover_refused: bool,
     pub success: bool,
     /// The subagent's final output text.
     ///
@@ -456,6 +530,8 @@ pub struct SubagentResult {
 impl Default for SubagentResult {
     fn default() -> Self {
         Self {
+            limit: None,
+            failover_refused: false,
             success: false,
             output: Arc::from(""),
             error: None,
@@ -512,7 +588,18 @@ pub struct SubagentQueryRequest {
 pub struct SubagentLoopUnitActiveRequest {
     pub task_id: String,
     #[educe(Debug(ignore))]
-    pub respond_to: oneshot::Sender<bool>,
+    pub respond_to: oneshot::Sender<LoopUnitState>,
+}
+
+/// What the coordinator knows of a loop task's children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopUnitState {
+    /// A child of the task is queued or running.
+    Active,
+    /// No child of the task is queued or running; when its last child ended, if the coordinator still remembers.
+    Idle {
+        last_ended: Option<chrono::DateTime<chrono::Utc>>,
+    },
 }
 
 /// Point-in-time snapshot of a subagent's state.
@@ -811,6 +898,9 @@ pub struct SubagentHandOffForegroundRequest {
 /// In-memory source data used by a runtime adapter to resume a child.
 #[derive(Debug, Clone)]
 pub struct SubagentResumeSource {
+    /// Older workflow records identify a workflow but lack its run ID.
+    pub owner: Option<SubagentOwner>,
+    pub child_guard: Option<ChildGuard>,
     pub subagent_id: String,
     pub child_session_id: String,
     pub child_cwd: String,
@@ -819,13 +909,14 @@ pub struct SubagentResumeSource {
     pub subagent_type: String,
     pub persona: Option<String>,
     pub model_id: Option<String>,
+    pub capability_mode: Option<SubagentCapabilityMode>,
 }
 
 /// Result of a resume-source lookup.
 #[derive(Debug, Clone)]
 pub enum SubagentResumeLookup {
     Active,
-    Completed(SubagentResumeSource),
+    Completed(Box<SubagentResumeSource>),
     Missing,
 }
 
@@ -1031,6 +1122,16 @@ register_resource!("fuigo_build", "SubagentDepthCounter", SubagentDepthCounter);
 pub struct MaxSubagentDepth(pub u32);
 
 register_resource!("fuigo_build", "MaxSubagentDepth", MaxSubagentDepth);
+
+/// Host-injected default for an omitted `run_in_background`, set per surface; absent → `false` (foreground).
+#[derive(Debug, Clone, Copy)]
+pub struct TaskBackgroundDefault(pub bool);
+
+register_resource!(
+    "fuigo_build",
+    "TaskBackgroundDefault",
+    TaskBackgroundDefault
+);
 
 /// Session-scoped validator for model-facing `Task.model` arguments.
 ///

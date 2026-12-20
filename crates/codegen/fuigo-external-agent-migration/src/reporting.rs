@@ -40,7 +40,8 @@ fn format_item_summary(items: &[ImportableItem]) -> String {
             ImportableItem::EnvVar { .. }
             | ImportableItem::McpServer { .. }
             | ImportableItem::Hook { .. }
-            | ImportableItem::PathEntry { .. } => None,
+            | ImportableItem::PathEntry { .. }
+            | ImportableItem::MemoryNote { .. } => None,
         })
         .collect();
     if !perms.is_empty() {
@@ -86,7 +87,8 @@ fn format_item_summary(items: &[ImportableItem]) -> String {
             ImportableItem::Permission(_)
             | ImportableItem::McpServer { .. }
             | ImportableItem::Hook { .. }
-            | ImportableItem::PathEntry { .. } => None,
+            | ImportableItem::PathEntry { .. }
+            | ImportableItem::MemoryNote { .. } => None,
         })
         .collect();
     if !envs.is_empty() {
@@ -104,7 +106,8 @@ fn format_item_summary(items: &[ImportableItem]) -> String {
             ImportableItem::Permission(_)
             | ImportableItem::EnvVar { .. }
             | ImportableItem::Hook { .. }
-            | ImportableItem::PathEntry { .. } => None,
+            | ImportableItem::PathEntry { .. }
+            | ImportableItem::MemoryNote { .. } => None,
         })
         .collect();
     if !mcps.is_empty() {
@@ -126,7 +129,8 @@ fn format_item_summary(items: &[ImportableItem]) -> String {
             ImportableItem::Permission(_)
             | ImportableItem::EnvVar { .. }
             | ImportableItem::McpServer { .. }
-            | ImportableItem::PathEntry { .. } => None,
+            | ImportableItem::PathEntry { .. }
+            | ImportableItem::MemoryNote { .. } => None,
         })
         .collect();
     if !hooks.is_empty() {
@@ -148,7 +152,8 @@ fn format_item_summary(items: &[ImportableItem]) -> String {
         ImportableItem::Permission(_)
         | ImportableItem::EnvVar { .. }
         | ImportableItem::McpServer { .. }
-        | ImportableItem::Hook { .. } => None,
+        | ImportableItem::Hook { .. }
+        | ImportableItem::MemoryNote { .. } => None,
     });
     let skill_paths: Vec<&String> = paths
         .clone()
@@ -173,6 +178,23 @@ fn format_item_summary(items: &[ImportableItem]) -> String {
         out.push_str(&format!("  - {} extra rule dir(s)\n", rule_paths.len()));
         for path in &rule_paths {
             out.push_str(&format!("      {path}\n"));
+        }
+    }
+
+    let notes: Vec<&String> = items
+        .iter()
+        .filter_map(|item| match item {
+            ImportableItem::MemoryNote { name, .. } => Some(name),
+            _ => None,
+        })
+        .collect();
+    if !notes.is_empty() {
+        out.push_str(&format!(
+            "  - {} memory note(s) (into workspace memory)\n",
+            notes.len()
+        ));
+        for name in &notes {
+            out.push_str(&format!("      {name}\n"));
         }
     }
 

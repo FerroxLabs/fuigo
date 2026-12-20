@@ -383,6 +383,7 @@ impl SessionActor {
                 output_file: String::new(),
                 total_bytes: full_output.len(),
                 output_delta: None,
+                cwd_after: None,
                 was_bare_echo: false,
             };
             let raw_output_value = serde_json::to_value(ToolsToolOutput::Bash(bash_output)).ok();
@@ -592,6 +593,7 @@ impl SessionActor {
             output_file: String::new(),
             total_bytes: refusal.len(),
             output_delta: None,
+            cwd_after: None,
             was_bare_echo: false,
         };
         self.send_update(
@@ -1410,6 +1412,7 @@ mod bash_mode_output_tests {
             output_file: String::new(),
             total_bytes: split.full.len(),
             output_delta: None,
+            cwd_after: None,
             was_bare_echo: false,
         };
         let notification = acp::SessionNotification::new(

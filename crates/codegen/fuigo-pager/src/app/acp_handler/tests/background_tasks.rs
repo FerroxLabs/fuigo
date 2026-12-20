@@ -54,6 +54,7 @@
                     prompt: "check deploy".into(),
                     human_schedule: "every 5 minutes".into(),
                     next_fire_at: Some("2026-01-01T00:00:00Z".into()),
+                    paused: false,
                 },
             ),
             &mut app,
@@ -667,6 +668,50 @@
         acp::ExtNotification::new("fuigo/task_completed", std::sync::Arc::from(raw))
     }
 
+    /// The kind of the newest scrollback block, which is the completion block just pushed.
+    fn completion_block_kind(app: &AppView) -> crate::scrollback::blocks::BgTaskKind {
+        let agent = app.agents.get(&AgentId(0)).unwrap();
+        match &agent.scrollback.last().unwrap().block {
+            crate::scrollback::block::RenderBlock::BgTask(b) => b.kind.clone(),
+            _ => panic!("expected a bg task block"),
+        }
+    }
+
+    /// R-89: a task killed on quit shows "cancelled", for a task the pager knew and for one it had not seen yet.
+    #[test]
+    fn quit_killed_task_is_cancelled_not_failed() {
+        use crate::scrollback::blocks::BgTaskKind;
+        let mut app = make_app_with_agent("sess-1");
+        let started = make_task_backgrounded_notif("sess-1", "tc-k", "task-known", "sleep 99");
+        assert!(handle_task_backgrounded(&started, &mut app));
+        for (task_id, code, signal) in [("task-known", None, Some("killed")), ("task-unseen", Some(143), None)] {
+            let mut snapshot = race_snapshot(task_id, "sleep 99", code);
+            snapshot.signal = signal.map(Into::into);
+            snapshot.explicitly_killed = true;
+            let done = completed_notif_from_snapshot("sess-1", snapshot, false);
+            assert!(handle_task_completed(&done, &mut app));
+            let status = app.agents[&AgentId(0)].session.bg_tasks[task_id].status;
+            assert_eq!(status, BgTaskStatus::Cancelled, "{task_id}");
+            assert!(
+                matches!(completion_block_kind(&app), BgTaskKind::Cancelled { .. }),
+                "{task_id}"
+            );
+        }
+    }
+
+    /// A task that fails on its own, with no kill from us, stays Failed.
+    #[test]
+    fn normally_failing_task_stays_failed() {
+        use crate::scrollback::blocks::BgTaskKind;
+        let mut app = make_app_with_agent("sess-1");
+        let bad = race_snapshot("task-bad", "false", Some(1));
+        let done = completed_notif_from_snapshot("sess-1", bad, false);
+        assert!(handle_task_completed(&done, &mut app));
+        let status = app.agents[&AgentId(0)].session.bg_tasks["task-bad"].status;
+        assert_eq!(status, BgTaskStatus::Failed);
+        assert!(matches!(completion_block_kind(&app), BgTaskKind::Failed { .. }));
+    }
+
     /// Short bg shells can exit (and `TaskCompleted` arrive) before their `TaskBackgrounded`.
     /// The late `TaskBackgrounded` must not resurrect the finished task as Running or push a stray "Task started" block.
     #[test]
@@ -880,4 +925,46 @@ fn u42_b4_replayed_background_task_keeps_its_real_run_time() {
     handle_task_completed(&notif, &mut app);
     let task = &app.agents[&AgentId(0)].session.bg_tasks["task-r"];
     assert_eq!(task.elapsed(), std::time::Duration::from_secs(90));
+}
+
+/// L-163: on resume, a background task's row sits where the stream put it, between the prompts around it, not after the last one.
+#[test]
+fn replayed_background_task_row_sits_between_its_prompts() {
+    let mut app = make_app_with_agent("sess-1");
+    let replay = crate::acp::meta::NotificationMeta {
+        is_replay: true,
+        ..Default::default()
+    };
+    let user = |text: &str| {
+        acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
+            acp::TextContent::new(text),
+        )))
+    };
+    {
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        agent
+            .session
+            .tracker
+            .handle_update(user("start the server"), &replay, &mut agent.scrollback);
+    }
+    handle_task_backgrounded(
+        &make_replayed_task_backgrounded_notif("sess-1", "tc-r", "task-r", "sleep 90"),
+        &mut app,
+    );
+    {
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        agent
+            .session
+            .tracker
+            .handle_update(user("check it"), &replay, &mut agent.scrollback);
+    }
+    let agent = &app.agents[&AgentId(0)];
+    let kinds: Vec<&str> = (0..agent.scrollback.len())
+        .map(|i| match &agent.scrollback.get(i).unwrap().block {
+            RenderBlock::UserPrompt(_) => "prompt",
+            RenderBlock::BgTask(_) => "bg",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(kinds, vec!["prompt", "bg", "prompt"]);
 }

@@ -89,6 +89,7 @@ pub struct UsageInfoModalState {
     pub session_error: Option<String>,
     /// Pre-formatted session token/cost summary (`session_usage_block_text`).
     pub session_usage_text: Option<String>,
+    pub(crate) warnings: Vec<&'static str>,
     pub billing_loading: bool,
     pub billing_error: Option<String>,
     /// Fetch generation stamped at open; results from an earlier open (same session, modal reopened) are dropped instead of overwriting.
@@ -171,6 +172,7 @@ impl UsageInfoModalState {
             context_error: None,
             session_error: None,
             session_usage_text: None,
+            warnings: Vec::new(),
             billing_loading: false,
             billing_error: None,
             fetch_nonce: Default::default(),
@@ -874,13 +876,78 @@ fn context_tab_lines(state: &UsageInfoModalState, theme: &Theme, width: u16) -> 
 }
 
 /// Account allowance followed by this session's token/cost totals.
+pub(crate) fn session_warnings(agent: &crate::app::agent_view::AgentView) -> Vec<&'static str> {
+    use crate::scrollback::block::RenderBlock;
+    use crate::scrollback::blocks::ToolCallBlock;
+    use fuigo_shell::sampling::types::ReasoningEffort;
+    use fuigo_token_estimation::estimate_tokens;
+
+    let mut warnings = Vec::new();
+    let models = &agent.session.models;
+    if models.reasoning_effort.is_some_and(|effort| {
+        effort == ReasoningEffort::Max
+            || models
+                .reasoning_effort_options()
+                .iter()
+                .map(|opt| opt.value)
+                .max_by_key(|v| *v as u8)
+                == Some(effort)
+    }) {
+        warnings.push("Reasoning effort is at its maximum.");
+    }
+    if !agent.workflow_runs.is_empty() {
+        warnings.push("Workflows ran in this session.");
+    }
+    if agent.scrollback.iter_entries().any(|(_, entry)| {
+        let RenderBlock::ToolCall(tool) = &entry.block else {
+            return false;
+        };
+        let text = match tool {
+            ToolCallBlock::Execute(b) => b.output.as_deref(),
+            ToolCallBlock::Read(b) => b.content.as_deref(),
+            ToolCallBlock::ListDir(b) => Some(b.output.as_str()),
+            ToolCallBlock::WebFetch(b) => b.output.as_deref(),
+            ToolCallBlock::WebSearch(b) => b.content.as_deref(),
+            ToolCallBlock::IntegrationSearch(b) => b.content.as_deref(),
+            ToolCallBlock::UseTool(b) => b.output.as_deref(),
+            ToolCallBlock::Skill(b) | ToolCallBlock::Other(b) => b.output.as_deref(),
+            ToolCallBlock::Search(b) => {
+                return b
+                    .file_matches
+                    .iter()
+                    .flat_map(|f| &f.matches)
+                    .map(|m| estimate_tokens(&m.content))
+                    .sum::<u64>()
+                    > 10_000;
+            }
+            ToolCallBlock::MemorySearch(b) => {
+                return b
+                    .results
+                    .iter()
+                    .map(|m| estimate_tokens(&m.snippet))
+                    .sum::<u64>()
+                    > 10_000;
+            }
+            _ => None,
+        };
+        text.is_some_and(|s| estimate_tokens(s) > 10_000)
+    }) {
+        warnings.push("A tool result exceeded 10,000 estimated tokens.");
+    }
+    warnings
+}
+
 fn usage_limit_lines(
     state: &UsageInfoModalState,
     balance: Option<&CreditBalance>,
     theme: &Theme,
     width: usize,
 ) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut lines: Vec<Line<'static>> = state
+        .warnings
+        .iter()
+        .map(|message| muted_line(theme, *message))
+        .collect();
 
     if state.ctx.chat_kind {
         // Gateway chat sessions have no Build coding credits to show.

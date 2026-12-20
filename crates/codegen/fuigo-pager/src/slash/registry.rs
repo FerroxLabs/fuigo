@@ -137,9 +137,11 @@ pub struct CommandRegistry {
     /// - `Some(set)`: the agent has advertised exactly this toolset.
     ///   Commands whose `required_tools()` are not all present in the set are hidden, the same way `hidden` hides commands by name.
     available_tools: Option<HashSet<String>>,
+    advertised_names: HashSet<String>,
     /// Launchable workflow definitions from the last ACP catalog sync.
     /// Extracted from `_meta.workflowSource` on the incoming list (including names skipped as reserved/claimed) so `/workflow` can suggest them.
     saved_workflows: Vec<WorkflowChoice>,
+    pub(crate) acp_catalog_seen: bool,
 }
 
 impl CommandRegistry {
@@ -172,7 +174,9 @@ impl CommandRegistry {
             menu_hidden,
             restricted: HashSet::new(),
             available_tools: None,
+            advertised_names: HashSet::new(),
             saved_workflows: Vec::new(),
+            acp_catalog_seen: false,
         };
         reg.rebuild_triggers();
         reg
@@ -211,6 +215,16 @@ impl CommandRegistry {
             .filter(|cmd| !self.hidden.contains(cmd.name()))
             .filter(|cmd| !self.restricted_match(cmd))
             .filter(|cmd| self.tools_satisfied(cmd))
+    }
+
+    /// Hidden, tool-gated and filtered ACP commands can be absent from the dispatch map.
+    pub(crate) fn knows(&self, key: &str) -> bool {
+        self.advertised_names.contains(key)
+            || self
+                .commands
+                .iter()
+                .any(|cmd| cmd.name() == key || cmd.aliases().contains(&key))
+            || self.is_restricted(key)
     }
 
     /// Declared modes for `key` (canonical name or alias), unfiltered by any runtime gate.
@@ -450,6 +464,8 @@ impl CommandRegistry {
     }
 
     fn apply_acp_commands(&mut self, commands: &[agent_client_protocol::AvailableCommand]) {
+        self.acp_catalog_seen = true;
+        self.advertised_names = commands.iter().map(|cmd| cmd.name.clone()).collect();
         // The catalog of launchable workflows is independent of which ACP names survive reserved/claimed filtering; `/workflow` still needs them
         let mut saved_workflows: Vec<WorkflowChoice> = commands
             .iter()

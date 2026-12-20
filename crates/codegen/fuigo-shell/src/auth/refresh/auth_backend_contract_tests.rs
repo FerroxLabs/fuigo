@@ -19,8 +19,7 @@ async fn start_idp(
     hits: Arc<AtomicU32>,
     delay_ms: u64,
 ) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (listener, base) = crate::auth::oidc::test_helpers::bind_mock_issuer("127.0.0.1:0").await;
     let disco = base.clone();
 
     let app = axum::Router::new()

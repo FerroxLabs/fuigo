@@ -248,6 +248,8 @@ where
     /// Last known position of the cursor. Used to find the new area when the viewport is inlined
     /// and the terminal resized.
     last_known_cursor_pos: Position,
+    /// The terminal missed the cursor query once. It is not asked again: every miss blocks for the whole timeout.
+    cursor_query_unanswered: bool,
     /// Decides where an inline resize finds the previous viewport top relative to the cursor.
     width_shrink: WidthShrink,
     /// Number of frames rendered up until current time.
@@ -320,10 +322,16 @@ where
             }
             Viewport::Fixed(area) => area,
         };
+        let mut cursor_query_unanswered = false;
         let (viewport_area, cursor_pos) = match options.viewport {
             Viewport::Fullscreen => (area, Position::ORIGIN),
             Viewport::Inline(height) => {
-                compute_inline_size(&mut backend, height, area.as_size(), 0)?
+                let pos = cursor_position_or_bottom(
+                    &mut backend,
+                    &mut cursor_query_unanswered,
+                    area.as_size(),
+                );
+                compute_inline_size(&mut backend, pos, height, area.as_size(), 0)?
             }
             Viewport::Fixed(area) => (area, area.as_position()),
         };
@@ -337,6 +345,7 @@ where
             viewport_area,
             last_known_area: area,
             last_known_cursor_pos: cursor_pos,
+            cursor_query_unanswered,
             width_shrink: WidthShrink::default(),
             frame_count: 0,
             link_ids: [vec![0; link_len], vec![0; link_len]],
@@ -522,8 +531,14 @@ where
             Viewport::Inline(_) => {
                 let offset_in_previous_viewport = self.reflowed_cursor_offset(area.width);
                 // The stored `Inline` height lags `set_viewport_area`. A stale taller height makes the new area cover committed rows
+                let pos = cursor_position_or_bottom(
+                    &mut self.backend,
+                    &mut self.cursor_query_unanswered,
+                    area.as_size(),
+                );
                 compute_inline_size(
                     &mut self.backend,
+                    pos,
                     self.viewport_area.height,
                     area.as_size(),
                     offset_in_previous_viewport,
@@ -804,6 +819,17 @@ where
     pub fn reset_back_buffer(&mut self) {
         self.buffers[1 - self.current].reset();
         self.reset_back_links();
+    }
+
+    /// Make the next draw rewrite every cell in place. Nothing is erased first, so the screen does not flicker and
+    /// terminal images stay.
+    pub fn invalidate_back_buffer(&mut self) {
+        let back = 1 - self.current;
+        for cell in &mut self.buffers[back].content {
+            cell.reset();
+            // Differs from every cell the diff can emit: it never emits a `skip` cell
+            cell.skip = true;
+        }
     }
 
     /// Clears the inactive buffer and swaps it with the current buffer
@@ -1373,13 +1399,32 @@ fn row_extent(buf: &Buffer, y: u16) -> u16 {
         .unwrap_or(0)
 }
 
+/// W-TUI-50: a terminal that misses the query timeout gets the bottom row, so the first frame is not lost. The lines
+/// [`compute_inline_size`] appends then scroll whatever the shell printed above the viewport.
+fn cursor_position_or_bottom<B: Backend>(
+    backend: &mut B,
+    cursor_query_unanswered: &mut bool,
+    size: Size,
+) -> Position {
+    let reply = if *cursor_query_unanswered {
+        None
+    } else {
+        backend.get_cursor_position().ok()
+    };
+    *cursor_query_unanswered = reply.is_none();
+    reply.unwrap_or(Position {
+        x: 0,
+        y: size.height.saturating_sub(1),
+    })
+}
+
 fn compute_inline_size<B: Backend>(
     backend: &mut B,
+    pos: Position,
     height: u16,
     size: Size,
     offset_in_previous_viewport: u16,
 ) -> io::Result<(Rect, Position)> {
-    let pos = backend.get_cursor_position()?;
     let mut row = pos.y;
 
     let max_height = size.height.min(height);
@@ -1458,7 +1503,8 @@ impl<B: Backend> Terminal<B> {
     /// Switch the viewport kind in place, keeping the backend alive.
     ///
     /// `Viewport::Inline` issues a cursor-position query (caller must be the
-    /// only stdin reader), and both buffers reset — follow with a full redraw.
+    /// only stdin reader) and returns its error with the viewport unchanged.
+    /// Both buffers reset — follow with a full redraw.
     pub fn set_viewport(&mut self, viewport: Viewport) -> io::Result<()> {
         let area = match viewport {
             Viewport::Fullscreen | Viewport::Inline(_) => {
@@ -1469,7 +1515,10 @@ impl<B: Backend> Terminal<B> {
         let (viewport_area, cursor_pos) = match viewport {
             Viewport::Fullscreen => (area, Position::ORIGIN),
             Viewport::Inline(height) => {
-                compute_inline_size(&mut self.backend, height, area.as_size(), 0)?
+                // No fallback row here: the caller can go back to the viewport it had
+                let pos = self.backend.get_cursor_position()?;
+                self.cursor_query_unanswered = false;
+                compute_inline_size(&mut self.backend, pos, height, area.as_size(), 0)?
             }
             Viewport::Fixed(area) => (area, area.as_position()),
         };

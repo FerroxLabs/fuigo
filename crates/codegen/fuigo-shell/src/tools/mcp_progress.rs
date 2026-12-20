@@ -58,15 +58,21 @@ pub(crate) fn progress_sink(
     event_tx: mpsc::UnboundedSender<SessionEvent>,
     session_id: acp::SessionId,
     gateway_enabled: Arc<AtomicBool>,
+    scopes: Arc<crate::session::prompt_scope::PromptScopeRegistry>,
 ) -> McpProgressSink {
     Arc::new(move |update| {
         if !gateway_enabled.load(Ordering::Relaxed) {
             return;
         }
-        let _ = event_tx.send(SessionEvent::Transient(Box::new(progress_notification(
-            &session_id,
-            &update,
-        ))));
+        let mut notification = progress_notification(&session_id, &update);
+        // Stamped when queued: the registry's tool-call handler runs in no prompt, but the call's own turn was recorded
+        // under its id when its `tool_call` frame was sent.
+        if let Some(scope) = scopes.scope_of(&crate::session::prompt_scope::tool_call_work_id(
+            &update.tool_call_id,
+        )) {
+            scope.stamp(notification.meta.get_or_insert_with(acp::Meta::new));
+        }
+        let _ = event_tx.send(SessionEvent::Transient(Box::new(notification)));
     })
 }
 

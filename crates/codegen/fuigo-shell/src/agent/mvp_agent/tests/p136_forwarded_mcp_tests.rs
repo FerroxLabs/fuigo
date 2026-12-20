@@ -23,7 +23,7 @@ async fn the_session_entry_keeps_a_forwarded_user_server_s_key_reference() {
     let forwarded =
         crate::util::config::load_mcp_servers(cwd.path(), &fuigo_tools::types::compat::CompatConfig::default());
     let agent = build_minimal_agent_for_tests();
-    let (seed, merged) = agent.resolve_mcp_servers(forwarded, cwd.path()).await;
+    let (seed, merged, _) = agent.resolve_mcp_servers(forwarded, cwd.path(), Vec::new(), None).await.expect("merge");
     // P141: the hot-reload seed keeps the forwarded copy, marked as the user's disk definition (every merge resolves it
     // against the current disk, so it neither goes stale nor outlives a delete).
     assert_eq!(seed.disk_copy_names(), ["p136-agent"], "the forwarded copy is not marked as the user's definition: {seed:?}");

@@ -171,7 +171,8 @@ impl fuigo_tool_runtime::Tool for WriteTool {
         }
 
         // ── Write the file ───────────────────────────────────────
-        fs.write_file(&path, input.content.as_bytes())
+        let identity = fs
+            .write_file_identity(&path, input.content.as_bytes())
             .await
             .map_err(|e| {
                 fuigo_tool_runtime::ToolError::execution(
@@ -187,6 +188,7 @@ impl fuigo_tool_runtime::Tool for WriteTool {
             content: input.content.clone(),
             previous_content: old_content.clone(),
             is_new_file: prior.is_new_file(),
+            identity,
         });
 
         let old_string = old_content.unwrap_or_default();
@@ -264,6 +266,50 @@ mod tests {
         resources.insert(FileSystem(Arc::new(LocalFs)));
         resources.insert(NotificationHandle(ToolNotificationHandle::noop()));
         resources
+    }
+
+    /// R-45 (c): a command that swaps the file right after the write lands cannot make the recorded identity match:
+    /// it is the written file's own, not what a later look at the path finds.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_identity_is_the_written_files_own_not_a_later_swaps() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("a.txt");
+        // Made before the write, so its inode can never be the written file's.
+        std::fs::write(tmp.path().join("decoy"), "decoy").unwrap();
+        crate::computer::local::file_system::AFTER_WRITE
+            .lock()
+            .unwrap()
+            .push((path.clone(), |p| {
+                std::fs::rename(p, p.with_file_name("written")).unwrap();
+                std::fs::rename(p.with_file_name("decoy"), p).unwrap();
+            }));
+        let (handle, mut rx) = ToolNotificationHandle::channel();
+        let mut resources = test_resources(tmp.path());
+        resources.insert(NotificationHandle(handle));
+        let input = WriteInput {
+            file_path: path.to_string_lossy().into_owned(),
+            content: "by the tool".to_string(),
+        };
+        fuigo_tool_runtime::Tool::run(&WriteTool, test_ctx(resources.into_shared()), input)
+            .await
+            .unwrap();
+        let identity = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|n| match n {
+                crate::notification::ToolNotification::FileWritten(w) => Some(w.identity),
+                _ => None,
+            })
+            .expect("a FileWritten notification");
+        let written = tmp.path().join("written");
+        assert_eq!(std::fs::read(&written).unwrap(), b"by the tool");
+        assert_eq!(
+            identity,
+            crate::notification::types::FileIdentity::of(&written)
+        );
+        assert_ne!(
+            identity,
+            crate::notification::types::FileIdentity::of(&path)
+        );
     }
 
     // ── Write new file ──────────────────────────────────────────

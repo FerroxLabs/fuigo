@@ -431,6 +431,9 @@ pub struct BashOutput {
     pub timed_out: bool,
     /// describes the intent of this bash command
     pub description: Option<String>,
+    /// The new working directory when a foreground command changed the persistent shell directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd_after: Option<std::path::PathBuf>,
     /// the current working directory after the command completes
     pub current_dir: String,
     /// Path to the output file where full output is stored.
@@ -2594,6 +2597,7 @@ mod tests {
             output_file: String::new(),
             total_bytes: output.len(),
             output_delta: None,
+            cwd_after: None,
             was_bare_echo: false,
         }
     }

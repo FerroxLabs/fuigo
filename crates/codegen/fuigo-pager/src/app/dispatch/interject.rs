@@ -6,6 +6,7 @@ use crate::app::actions::Effect;
 use crate::app::agent::AgentId;
 use crate::app::app_view::{ActiveView, AppView};
 use crate::scrollback::block::RenderBlock;
+use fuigo_shell::extensions::prompt_meta::PromptText;
 
 /// Send a mid-turn interjection.
 /// Pushes a standard user prompt block locally for instant feedback, records the text in prompt history, and clears the prompt.
@@ -18,7 +19,7 @@ use crate::scrollback::block::RenderBlock;
 /// Other panes lack the id and render it. (An optimistic echo reconciled by id, mirroring the shared prompt queue.)
 pub(super) fn dispatch_interject(
     app: &mut AppView,
-    text: String,
+    text: PromptText,
     images: Vec<crate::prompt_images::PastedImage>,
 ) -> Vec<Effect> {
     let ActiveView::Agent(id) = app.active_view else {
@@ -32,7 +33,7 @@ pub(super) fn dispatch_interject(
 pub(super) fn dispatch_interject_on(
     app: &mut AppView,
     id: AgentId,
-    text: String,
+    text: PromptText,
     images: Vec<crate::prompt_images::PastedImage>,
 ) -> Vec<Effect> {
     // Voice is app-wide and bound to the focused composer
@@ -67,7 +68,7 @@ pub(super) fn dispatch_interject_on(
         return vec![];
     };
 
-    agent.record_prompt_in_history(&text);
+    agent.record_prompt_in_history(&text.text);
 
     // Push a standard user prompt block locally for instant feedback
     // Record its id so the broadcast echo (`fuigo/session/interjection`) is deduped instead of rendering a second copy on this pane
@@ -75,7 +76,7 @@ pub(super) fn dispatch_interject_on(
     agent.self_interjection_ids.insert(interjection_id.clone());
     let entry_id = agent
         .scrollback
-        .push_block(RenderBlock::interjection_prompt(&text));
+        .push_block(RenderBlock::interjection_prompt(&text.text));
 
     // The composer is NOT touched here: the producer that consumed composer text (the InterjectPrompt registry arm) clears it at the call site
     // Every other producer (Send now, edit-interject, plan review comments) carries non-composer text and must keep the user's draft/stash
@@ -87,7 +88,7 @@ pub(super) fn dispatch_interject_on(
         None
     } else {
         let build = crate::prompt_images::build_content_blocks_with_workspace_report(
-            text.clone(),
+            text.text.clone(),
             images,
             Some(std::path::Path::new(&agent.session.cwd)),
         );
@@ -113,7 +114,7 @@ pub(super) fn dispatch_interject_on(
 /// Put a payload its producer already consumed back at the front of the queue.
 fn requeue_consumed(
     agent: &mut crate::app::agent_view::AgentView,
-    text: String,
+    text: PromptText,
     images: Vec<crate::prompt_images::PastedImage>,
     chip_elements: Vec<crate::app::agent::ChipElement>,
 ) {
@@ -127,7 +128,7 @@ fn requeue_consumed(
             chip_elements,
             ..crate::app::agent::QueuedPrompt::plain(
                 queue_id,
-                &text,
+                text,
                 crate::app::agent::QueueEntryKind::Prompt,
             )
         });
@@ -136,7 +137,7 @@ fn requeue_consumed(
 /// A tab whose session never opened cannot send: the consumed payload returns to the composer, or is listed as not sent, with the notice.
 fn give_back_consumed(
     agent: &mut crate::app::agent_view::AgentView,
-    text: String,
+    text: PromptText,
     images: Vec<crate::prompt_images::PastedImage>,
     chip_elements: Vec<crate::app::agent::ChipElement>,
     minimal: bool,
@@ -150,7 +151,7 @@ fn give_back_consumed(
 /// The user block paints at dispatch (the arm hides the queue echo; the adoption reuses the block).
 pub(super) fn dispatch_send_prompt_now(
     app: &mut AppView,
-    text: String,
+    text: PromptText,
     images: Vec<crate::prompt_images::PastedImage>,
     chip_elements: Vec<crate::app::agent::ChipElement>,
     image_notice: Option<String>,
@@ -176,20 +177,7 @@ pub(super) fn dispatch_send_prompt_now(
     // Mid-outage guard (mirrors the plain prompt path): the producers already consumed the payload (composer text / queue row)
     // Requeue it locally instead of firing into a dead channel and losing the message
     if reconnect_pending {
-        let queue_id = agent.session.next_queue_id;
-        agent.session.next_queue_id += 1;
-        agent
-            .session
-            .pending_prompts
-            .push_front(crate::app::agent::QueuedPrompt {
-                images,
-                chip_elements,
-                ..crate::app::agent::QueuedPrompt::plain(
-                    queue_id,
-                    &text,
-                    crate::app::agent::QueueEntryKind::Prompt,
-                )
-            });
+        requeue_consumed(agent, text, images, chip_elements);
         agent.show_toast("Reconnecting, please wait...");
         return vec![];
     }
@@ -214,16 +202,16 @@ pub(super) fn dispatch_send_prompt_now(
         return vec![];
     };
 
-    agent.record_prompt_in_history(&text);
+    agent.record_prompt_in_history(&text.text);
 
     let prompt_id = uuid::Uuid::new_v4().to_string();
     // Self-originated: the ACP gate must treat this prompt's deltas as ours.
     agent.note_self_originated_prompt(&prompt_id);
     // Expect the shell's send-now cancel so the turn-end handling suppresses its marker
-    super::queue::arm_send_now_and_paint_dispatched(agent, &prompt_id, &text);
+    super::queue::arm_send_now_and_paint_dispatched(agent, &prompt_id, &text.text);
 
     let build = crate::prompt_images::build_content_blocks_with_workspace_report_ref(
-        text.clone(),
+        text.text.clone(),
         &images,
         Some(std::path::Path::new(&agent.session.cwd)),
     );
@@ -237,8 +225,12 @@ pub(super) fn dispatch_send_prompt_now(
     }
     // Kept until the turn starts (Ctrl+C restore, and the sent marks for a block the adoption paints) or the send fails
     // (requeue): the wire blocks alone lose the chips
-    if !images.is_empty() || !chip_elements.is_empty() || !sent_image_numbers.is_empty() {
-        agent.send_now_attachments.insert(
+    if text.is_literal()
+        || !images.is_empty()
+        || !chip_elements.is_empty()
+        || !sent_image_numbers.is_empty()
+    {
+        agent.pending_prompt_payloads.insert(
             prompt_id.clone(),
             crate::app::agent_view::SentPromptAttachments {
                 text: text.clone(),
@@ -250,15 +242,16 @@ pub(super) fn dispatch_send_prompt_now(
     }
     app.pending_image_notices
         .extend(agent.skipped_image_send_notice(&build.skipped_display_numbers));
-    let blocks = build.blocks;
+    let mut blocks = build.blocks;
+    text.stamp(&mut blocks);
 
     // Optimistic queue-pane echo, reconciled by the shell's queue broadcast.
     let sid_str = session_id.0.to_string();
-    super::queue::push_server_queue_echo(app, id, &sid_str, &prompt_id, &text, "prompt");
+    super::queue::push_server_queue_echo(app, id, &sid_str, &prompt_id, text.clone(), "prompt");
     crate::unified_log::info(
         "prompt.send_now",
         Some(&sid_str),
-        Some(serde_json::json!({ "len": text.len(), "prompt_id": prompt_id })),
+        Some(serde_json::json!({ "len": text.text.len(), "prompt_id": prompt_id })),
     );
 
     vec![Effect::SendPromptNow {
@@ -421,7 +414,7 @@ mod tests {
                     ..
                 },
             ] => {
-                assert_eq!(text, "look at [Image #1] please");
+                assert_eq!(text.text, "look at [Image #1] please");
                 assert_eq!(blocks.len(), 2);
                 match &blocks[0] {
                     acp::ContentBlock::Text(tb) => {

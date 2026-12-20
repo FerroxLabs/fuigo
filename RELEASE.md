@@ -69,6 +69,10 @@ default paths assume an internal cross toolchain that is not public.
 | `FUIGO_WIN32_ARM64` | `aarch64-pc-windows-msvc` |
 | `FUIGO_WIN32_X64` | `x86_64-pc-windows-msvc` |
 
+`.cargo/config.toml` pins jemalloc’s `LG_VADDR` to 57 for both GNU/Linux targets.
+Otherwise, jemalloc can detect 48 or 57 bits on x86_64 depending on the runner’s
+CPU, producing different binaries from the same source.
+
 Native build for the host:
 
 ```sh
@@ -85,6 +89,12 @@ platform you probably cannot test from.
 `.github/workflows/release.yml` produces all six and is the supported path.
 Building them by hand is for debugging, not for shipping.
 
+**Every binary you hand to anyone must be built with `FUIGO_VERSION` set.** A build without it trusts every folder and runs
+a project's own commands without asking, yet `--version` looks like a release (1.0.11 and 1.0.12 shipped that way). The
+workflow runs `scripts/release/trust-probe.py <binary>` on every binary right after the smoke test and again after signing,
+and a failure stops the release; an unstamped build also prints `dev build: trusts every folder` as a second line of
+`--version`.
+
 Runner availability was probed 2026-09-01 and is worth knowing before editing
 that matrix: `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-latest`,
 `windows-11-arm` and `macos-14` all schedule. **`macos-13` does not** — the job
@@ -97,6 +107,50 @@ Rosetta 2 on the image means the smoke test still executes the binary.
 ---
 
 ## Assembling and publishing
+
+### Publish a checked trial
+
+After preflight, run **Actions → release → Run workflow** on the candidate
+with `dry_run=true`, `mac_sign=true` and `from_trial_run` empty. Wait for a
+green first attempt. Check the commit, all six platform checks, signing,
+package archives and GitHub Release layout. Record the numeric run ID from
+`/actions/runs/<id>`. The unsigned binaries and their per-platform
+`trial-sha256-*` manifests last 14 days. Debug symbols stay on the trial.
+
+1. **Pushing the matching `v<version>` tag on the trial commit starts a
+   full-build publish. Cancel that run immediately and confirm Actions shows
+   it cancelled before either npm publish step started and before you promote.**
+2. Check that the release version is absent from `fuigo` and all six
+   `@fuigo/*` packages on npm. Promotion stops if any of the seven already exists.
+3. Set `VERSION` without the leading `v` and `TRIAL_ID` to the checked run ID.
+   From the repository root, run
+
+   ```sh
+   gh workflow run release.yml --ref "v$VERSION" -f dry_run=false -f mac_sign=true -f from_trial_run="${TRIAL_ID:?}"
+   ```
+
+Only the `reuse` job uses the workflow token with `actions: read`. A rerun,
+wrong commit, missing trial manifest, expired artifact or digest mismatch stops
+reuse. Start a new trial if the trial was rerun, the commit changed or files
+expired. The publishing run rechecks the verified digests before signing and
+before packaging the Linux binaries. It signs and notarizes the verified inputs
+again, so signatures can change, and compares the signed digests before assembly.
+The npm provenance attestation names the promotion run. The trial run identified
+by that run's `from_trial_run` input built the binaries. Security checks and
+registry verification run as usual. Leaving `from_trial_run` empty builds from
+source. Dry runs always build.
+
+**If promotion published only some packages**, check `npm stage list` and
+the registry for all seven versions. Confirm any staged or published packages
+belong to this release, resolve staging, and wait for accepted versions to become
+visible. Then dispatch a full build on the same tag. It skips versions already
+published and ships newly built binaries for the remaining platforms.
+
+```sh
+gh workflow run release.yml --ref "v$VERSION" -f dry_run=false -f mac_sign=true -f from_trial_run=
+```
+
+### Local assembly
 
 ```sh
 cd crates/codegen/fuigo-pager/npm/fuigo
@@ -172,7 +226,7 @@ gh release download v<version> --repo FerroxLabs/fuigo \
 carried an asset under that name (v1.0.7 to v1.0.11 shipped only the npm
 tarballs), so that path had stopped updating at 1.0.11.
 
-The `github-release` job in `release.yml` runs last, after `verify-published`,
+The `github-release` job in `release.yml` runs after `verify-published`,
 only on a tag ref, and is the only job with `contents: write`. It uses the
 runner's `gh` CLI, no third-party action. `scripts/release/github-release-assets.sh`
 lays out 15 assets:
@@ -200,12 +254,84 @@ it does not return this tag while this tag is the newest stable release, then
 downloads `fuigo-<version>-linux-x86_64` with the installer's command and checks
 it against SHA256SUMS.
 
-**Recovering when `verify-published` fails after npm published.** `github-release`
-needs all six verify jobs, so a failed one leaves npm complete and the release
-missing. Do **not** publish again: `publish` skips versions npm already has, and the
-tag cannot be moved. A "Re-run failed jobs" or a `workflow_dispatch` on the tag runs the
-tag's own copy of the workflow and scripts, so it only helps when the failure was a
-flaky runner, not a script bug. For a script bug, finish by hand from a checkout of the
+### Distribution after verified publication
+
+After `github-release` verifies the published assets, four independent jobs can
+sync the destinations below. A missing environment secret disables its job.
+The run summary reports disabled, unchanged, updated or failed for each
+destination. Failures leave the release published. Use **Re-run jobs** on the
+original verified tag for a missed destination, including after enabling its
+secret. Jobs configured to tolerate errors can appear in a successful run. If a run
+replaced release assets (`replace_release_assets`), every job stops at "same version has
+different bytes": remove or fix that version's recipe in the tap and bucket by hand
+before re-running the jobs.
+
+| Environment | Environment secret | Destination |
+|---|---|---|
+| `gtm-homebrew` | `HOMEBREW_TAP_SSH_KEY` | `FerroxLabs/homebrew-fuigo`, `main` |
+| `gtm-scoop` | `SCOOP_BUCKET_SSH_KEY` | `FerroxLabs/scoop-fuigo`, `main` |
+| `gtm-aur` | `AUR_SSH_KEY` | AUR `fuigo-bin`, `master` |
+| `gtm-review` | `REVIEW_ACTION_SSH_KEY` | `FerroxLabs/fuigo-review-action`, `main` and the exact release tag |
+
+Restrict source `v*` tag creation to release maintainers and protect tags from
+updates and deletion. In each source environment allow only matching tags and
+keep the credential at environment scope. Set up the three GitHub repositories
+as standalone private repos until publish day. Initialize the tap and bucket
+with a short README linking the source, `LICENSE` and `NOTICE` at the package's
+source tag. Leave the review mirror empty with `main` as its default branch.
+Protect its `v*` tags from changes and deletion while allowing creation. Never add
+a tag other than `vX.Y.Z` to the mirror (a tag such as `v1` stops every later sync);
+a release that syncs out of order gets no mirror tag. Use a
+distinct writable Ed25519 deploy key per GitHub repo. Verify the GitHub host pin
+against [GitHub's published SSH fingerprints](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints)
+before enabling writes. Removing a secret disables the next run. Revoke a
+compromised key at its destination as well.
+
+Leave AUR disabled while registration is closed. No public text names an AUR
+package: add the README and user guide entry only after `fuigo-bin` exists under our own account.
+Before enabling it, register
+the maintainer and create the `fuigo-bin` package repository. Review the recipe,
+add a dedicated Ed25519 key at AUR, and add AUR's independently verified
+Ed25519 host key to `scripts/release/gtm_known_hosts`. Set the `gtm-aur`
+environment variable `GTM_ARCH_IMAGE` to the reviewed Arch base-devel image at
+`docker.io/library/archlinux@sha256:<digest>` for `makepkg --printsrcinfo`.
+
+#### Open the WinGet PR
+
+For each stable release, download and extract the `winget-manifests` artifact
+from the verified workflow run. Use the existing FerroxLabs login and its
+public fork of [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs).
+Check upstream and the open PRs for the exact version first. Skip the artifact
+if upstream has a newer version. Reuse an identical merged submission or open
+PR. If a previous attempt left only an identical branch, open the PR from it.
+Investigate competing content, an unrelated branch or a closed unmerged
+submission before proceeding.
+
+Start `fuigo-<version>` from upstream `master`. Commit only the three supplied
+YAML files under `manifests/f/FerroxLabs/Fuigo/<version>/`. Run
+`winget validate --manifest <directory>` and test a local manifest install on
+both Windows architectures. Open the PR against upstream `master` with the
+[contribution template](https://github.com/microsoft/winget-pkgs/blob/master/.github/PULL_REQUEST_TEMPLATE.md)
+and mark only the checks actually performed. Record the PR URL and accept
+Microsoft's contributor agreement as FerroxLabs on publish day if prompted.
+Verify the indexed installation after Microsoft merges the PR.
+
+#### Publish the review Action on Marketplace
+
+On publish day make the mirror public. As a 2FA-enabled FerroxLabs owner, open
+the mirror's root `action.yml`, choose **Draft a release**, and select
+**Publish this Action to the GitHub Marketplace**. Accept the Marketplace
+Developer Agreement as FerroxLabs if prompted. Confirm the name **Fuigo review**
+is accepted and the listing passes validation. Select **Code review** as its
+primary category, use the existing exact mirror tag, title the release
+`Fuigo review v<V>`, add release notes and link the two-job instructions.
+Publish a stable release and verify the listing and both usage examples.
+Repeat the release form for later versions that should appear on the listing.
+
+**Recovering after npm published all seven packages.** If only `verify-published`
+or `github-release` failed, use "Re-run failed jobs" on the publishing run, including
+a promotion run. This starts from the failed job and uses the tag's copy of the
+workflow and scripts. For a script bug, finish by hand from a checkout of the
 fixed scripts whose `crates/codegen/fuigo-pager/npm/fuigo/package.json` version equals
 the release version (the verifier reads its version from that file). Needs node 22,
 npm, `gh` (write access), `jq`, and Linux or macOS for the shell scripts:
@@ -337,6 +463,21 @@ candidate) is the noise floor and is recorded in the lane notes.
 ---
 
 ## Pre-release checklist
+
+- [ ] Before adding any distribution credential, restrict `v*` tag creation to release
+      maintainers, protect tags from updates and deletion, and limit each `gtm-*`
+      environment to matching tags (a key added earlier is readable by anyone who can push a tag).
+- [ ] Before enabling distribution credentials, rehearse with a published stable
+      fixture and disposable environments. Run `brew audit`, install and
+      `brew test` on macOS and Linux, install Scoop on x64 and ARM64, and
+      validate and locally install the WinGet manifests on both Windows
+      architectures. In a clean Arch chroot, verify source hashes, compare
+      `makepkg --printsrcinfo`, build the package, run `namcap` and verify
+      runtime dependencies. Check the command, version, installed hash,
+      upgrade and uninstall for each channel. Repeat on the first live outputs.
+- [ ] A dry dispatch leaves destinations untouched. On the first stable release,
+      confirm all 15 assets, the four destination summaries, the WinGet artifact
+      and PR, and the versions and hashes of each enabled destination.
 
 - [ ] `cargo test --workspace` — see `HANDOFF.md` §11 for the known-inherited
       failures and the required `RUST_MIN_STACK=16777216`

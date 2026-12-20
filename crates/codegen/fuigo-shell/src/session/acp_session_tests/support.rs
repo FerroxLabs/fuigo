@@ -170,7 +170,8 @@ pub(crate) async fn test_agent_from_config_owned(
         parent_scheduler_handle: None,
         skills: vec![],
         session_writer: None,
-        state_path: std::path::PathBuf::from("/tmp/tool_state.json"),
+        // No state file: one shared /tmp file leaked a due /loop task into every test scheduler, stalling it 10 s
+        state_path: std::path::PathBuf::new(),
         memory_backend: None,
         web_search_config: Default::default(),
         web_fetch_config: Default::default(),
@@ -265,6 +266,7 @@ pub(crate) fn spawn_test_chat_state(
             reasoning_effort: None,
             stream_tool_calls: None,
             mtls_cert_dir: None,
+            prompt_cache_ttl: None,
             rate_limit_retry_threshold: None,
             reasoning_summary: None,
         },
@@ -310,7 +312,9 @@ pub(crate) async fn create_test_actor_with_terminal(
         finalization_gate: Default::default(),
         pending_inputs: VecDeque::new(),
         edit_holds: HashMap::new(),
+        withdrawn_ids: Vec::new(),
         pending_notifications: Vec::new(),
+        scheduled_file_reminders: Default::default(),
         notifications_suppressed: false,
         rewindable: false,
         front_message_committed: false,
@@ -338,6 +342,7 @@ pub(crate) async fn create_test_actor_with_terminal(
         )),
         transient_episode_start: std::cell::Cell::new(None),
         status_wake: Default::default(),
+        me: std::sync::Weak::new(),
         session_info: SessionInfo {
             id: acp::SessionId::new(session_id),
             cwd: cwd.as_str().to_string(),
@@ -362,6 +367,7 @@ pub(crate) async fn create_test_actor_with_terminal(
         mcp_strategy: std::cell::Cell::new(McpInitStrategy::Blocking),
         delivery_tools: std::cell::RefCell::new(Vec::new()),
         attach_non_interactive: std::rc::Rc::new(std::cell::Cell::new(false)),
+        commands_on_client: false,
         chat_state_handle,
         unattributed_background_usage: std::sync::atomic::AtomicBool::new(false),
         turn_thought_text_emitted: std::sync::atomic::AtomicBool::new(false),
@@ -382,22 +388,29 @@ pub(crate) async fn create_test_actor_with_terminal(
         file_state_tracker: Arc::new(FileStateTracker::new()),
         rewind_pending_prompt: std::sync::Mutex::new(None),
         startup_hints: StartupHints::default(),
+        permission_mode_order: Default::default(),
         forked_tool_override: None,
         compaction: crate::session::compaction_config::CompactionConfig {
             threshold_percent: std::cell::Cell::new(threshold_percent),
+            threshold_source: std::cell::RefCell::new(threshold_percent.into()),
             force_compact: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             context_window_override: None,
             context_window_selection: Default::default(),
             count: std::sync::atomic::AtomicU64::new(0),
             auto_compact_suppressed: std::sync::atomic::AtomicU8::new(0),
             overflow_compactions_since_response: std::cell::Cell::new(0),
+            ineffective: Default::default(),
+            size_refused: Default::default(),
             previous_model: std::cell::Cell::new(None),
             compaction_mode: fuigo_chat_state::CompactionMode::Transcript,
             verbatim_input: true,
             tool_choice: crate::util::config::CompactionToolChoice::Auto,
             prefire: crate::session::compaction_config::PrefireState::default(),
             prefix_released: std::sync::atomic::AtomicBool::new(false),
-            validation_tokens_before: std::sync::atomic::AtomicU64::new(0),
+            density: Default::default(),
+            flux_cap: Default::default(),
+            cut_notice: Default::default(),
+            idle: Default::default(),
             cancel: Default::default(),
         },
         memory: crate::session::memory_state::SessionMemory {
@@ -506,15 +519,18 @@ pub(crate) async fn create_test_actor_with_terminal(
         head_holder_owed: std::cell::Cell::new(false),
         trust_reply_wait_armed: std::cell::Cell::new(false),
         start_reserved: std::rc::Rc::new(std::cell::Cell::new(false)),
+        plan_restore_holds: std::cell::Cell::new(0),
         owns_permission_manager: true,
         extension_registry: fuigo_agent_lifecycle::LocalExtensionRegistry::default(),
         last_announced_local_date: std::cell::Cell::new(chrono::Local::now().date_naive()),
         prefix_carries_fallback_date: std::cell::Cell::new(false),
         last_search_prompt_index: std::sync::atomic::AtomicI64::new(-1),
         last_api_request_at: std::sync::atomic::AtomicI64::new(0),
+        hook_watch: Default::default(),
         hook_registry: std::cell::RefCell::new(None),
         hook_registry_live: Default::default(),
         plugin_registry_live: Default::default(),
+        mcp_merge: Default::default(),
         scheduler_handle_live: Default::default(),
         turn_report: Default::default(),
         session_start_context: Default::default(),
@@ -538,9 +554,11 @@ pub(crate) async fn create_test_actor_with_terminal(
         title_refresh_task: std::cell::RefCell::new(None),
         title_refresh_generation: std::cell::Cell::new(0),
         next_title_refresh_idx: std::cell::Cell::new(0),
-        turn_summary_enabled: false,
-        title_refresh_enabled: false,
+        turn_summary_enabled: crate::session::post_turn_display::PostTurnGate::Off,
+        title_refresh_enabled: crate::session::post_turn_display::PostTurnGate::Off,
         last_sent_tool_specs: std::cell::RefCell::new(None),
+        code_mode: Default::default(),
+        last_switch_auto: std::cell::Cell::new(false),
         session_turn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         streaming_turn_capture: parking_lot::Mutex::new(StreamingTurnCapture::default()),
         turn_stream_drained: parking_lot::Mutex::new(std::collections::HashMap::new()),
@@ -892,6 +910,11 @@ pub(crate) fn pre_tool_use_spec(
         extra_env: std::collections::HashMap::new(),
         layer: fuigo_hooks::config::HookProvenance::File,
         mcp_tool: None,
+        prompt: None,
+        model: None,
+        continue_on_block: false,
+        source_file: None,
+        folder: None,
     }
 }
 #[cfg(test)]
@@ -1177,4 +1200,86 @@ pub(crate) fn answering_persistence() -> (
         }
     });
     (tx, recorded)
+}
+
+use fuigo_tools::implementations::fuigo_build::task::{
+    backend::ChannelBackend,
+    types::{SubagentEvent, SubagentSpawnRequest, SubagentValidateTypeOutcome},
+};
+
+pub(super) async fn install_fork_skill(
+    actor: &SessionActor,
+) -> tokio::sync::mpsc::UnboundedReceiver<SubagentEvent> {
+    let mut tools = read_and_edit_toolset();
+    tools.extend(
+        [
+            "FuigoBuild:task",
+            "FuigoBuild:get_task_output",
+            "FuigoBuild:kill_task",
+        ]
+        .map(fuigo_tools::registry::types::ToolConfig::from_id),
+    );
+    *actor.agent.borrow_mut() = test_agent_with_tools(tools).await;
+    seed_fork_skill(actor).await
+}
+
+pub(super) async fn seed_fork_skill(
+    actor: &SessionActor,
+) -> tokio::sync::mpsc::UnboundedReceiver<SubagentEvent> {
+    use fuigo_tools::implementations::skills::types::SkillInfo;
+    let bridge = actor.tool_bridge_handle();
+    actor
+        .workspace_ops
+        .bind_local_session(
+            &actor.session_id_string(),
+            actor.tool_context.cwd.to_path_buf(),
+            actor.tool_context.hunk_tracker_handle.clone(),
+            bridge.toolset(),
+            None,
+            actor.tool_context.peer_influence.clone(),
+        )
+        .unwrap();
+    let skill = SkillInfo {
+        name: "check-files".into(),
+        path: "/skills/check-files/SKILL.md".into(),
+        body: Some("Inspect ${ARGUMENTS}".into()),
+        context: Some("fork".into()),
+        ..Default::default()
+    };
+    bridge
+        .seed_skill_discovery(
+            None,
+            None,
+            vec![skill],
+            None,
+            None,
+            None,
+            Default::default(),
+        )
+        .await;
+    bridge
+        .apply_pending_skill_update()
+        .await
+        .expect("startup skill listing");
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    bridge
+        .update_resource(ChannelBackend::new(tx).into_resource())
+        .await;
+    rx
+}
+
+pub(super) async fn next_skill_spawn(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<SubagentEvent>,
+) -> SubagentSpawnRequest {
+    let Some(SubagentEvent::ValidateType(validate)) = rx.recv().await else {
+        panic!("expected validation")
+    };
+    validate
+        .respond_to
+        .send(SubagentValidateTypeOutcome::Ok)
+        .unwrap();
+    let Some(SubagentEvent::Spawn(spawn)) = rx.recv().await else {
+        panic!("expected spawn")
+    };
+    spawn
 }

@@ -4,7 +4,7 @@ use super::*;
 
 use crate::app::agent::AgentState;
 use crate::app::agent_view::test_fixtures::simulate_task_output_wait;
-use crate::views::btw_overlay::BtwOverlayState;
+use crate::views::btw_overlay::{BtwOverlayState, BtwTab};
 
 fn running_turn_app() -> AppView {
     let mut app = test_app_with_agent();
@@ -19,7 +19,7 @@ fn sent_texts(effects: &[Effect]) -> Vec<String> {
     effects
         .iter()
         .filter_map(|e| match e {
-            Effect::SendInterject { text, .. } => Some(text.clone()),
+            Effect::SendInterject { text, .. } => Some(text.text.clone()),
             _ => None,
         })
         .collect()
@@ -58,7 +58,7 @@ fn send_while_waiting_goes_through_when_btw_overlay_is_open() {
             "what were we doing".into(),
             "waiting on the task".into(),
         ));
-        agent.btw_focused = true;
+        agent.active_pane = crate::app::agent_view::AgentPane::Btw;
     }
 
     let effects = dispatch_send_prompt(&mut app, "keep going".into());
@@ -84,10 +84,13 @@ fn btw_response_does_not_flush_an_unrelated_queued_prompt() {
     {
         let agent = app.agents.get_mut(&AgentId(0)).unwrap();
         simulate_task_output_wait(agent, "task-1");
-        agent.btw_state = Some(BtwOverlayState::Loading {
-            question: "status?".into(),
+        agent.btw_tabs.push(BtwTab {
+            request_id: Some(BTW_REQUEST),
+            state: BtwOverlayState::Loading {
+                question: "status?".into(),
+            },
+            unread: false,
         });
-        agent.btw_request_id = Some(BTW_REQUEST);
     }
     enqueue_local(&mut app, AgentId(0), "queued before btw");
 
@@ -114,7 +117,7 @@ fn btw_response_does_not_flush_an_unrelated_queued_prompt() {
     );
     assert!(
         matches!(
-            app.agents[&AgentId(0)].btw_state,
+            app.agents[&AgentId(0)].active_btw_state(),
             Some(BtwOverlayState::Done { .. })
         ),
         "the overlay must still show the answer",

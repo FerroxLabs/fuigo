@@ -145,7 +145,7 @@ impl ListPaneState {
     /// Returns `None` when layout/`vis_map` is stale relative to `items`
     /// (model cleared or shrunk between `prepare_layout` and a key/mouse handler).
     #[inline]
-    fn item_at<'a, T: ListItem>(&self, vi: usize, items: &'a [T]) -> Option<&'a T> {
+    pub(crate) fn item_at<'a, T: ListItem>(&self, vi: usize, items: &'a [T]) -> Option<&'a T> {
         let pi = match &self.vis_map {
             Some(v) => *v.get(vi)?,
             None => vi,
@@ -518,6 +518,19 @@ impl ListPaneState {
     pub fn set_matcher(&mut self, matcher: Option<ListMatcher>) {
         self.matcher = matcher;
         self.filter_dirty = true;
+    }
+
+    /// Rebuild the match indices on the next `prepare_layout`.
+    /// For callers that reorder or replace items without changing their number, which `prepare_layout` does not notice.
+    pub fn invalidate_matches(&mut self) {
+        self.filter_dirty = true;
+    }
+
+    /// Whether an item with this `search_text` is shown: `false` only when an active filter hides it.
+    pub fn shows(&self, search_text: &str) -> bool {
+        self.matcher
+            .as_ref()
+            .is_none_or(|m| m.mode != MatchMode::Filter || m.text.is_match(search_text))
     }
 
     /// Set or clear the filter (backward-compatible).

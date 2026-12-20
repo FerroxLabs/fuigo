@@ -11,7 +11,7 @@ const EACH: usize = 12;
 
 fn spawn_role(home: &Path, role: &str) -> std::process::Child {
     #[allow(clippy::disallowed_methods)] // test fixture; waited for by the caller
-    std::process::Command::new(std::env::current_exe().unwrap())
+    fuigo_test_support::env::child_command()
         .env("FUIGO_HOME", home)
         .env("FUIGO_P72_SHELL_ROLE", role)
         .args([

@@ -16,7 +16,7 @@ use std::time::Duration;
 use fuigo_peer::limits::MAX_FRAME_BYTES;
 use fuigo_peer::{
     Address, BoundedId, DeliveryOutcome, Envelope, Hello, HostId, NoticeKind, Op, ReasonText,
-    Reply, SessionRow,
+    Reply, RosterRow, SessionRow,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
@@ -31,6 +31,8 @@ pub(crate) const EXCHANGE_DEADLINE: Duration = Duration::from_secs(10);
 pub(crate) const REASON_VERSION: &str = "protocol version mismatch";
 /// The fixed `unavailable` reason when the host produced a reply that does not validate.
 pub(crate) const REASON_HOST: &str = "host could not answer";
+/// The fixed `unavailable` reason for `roster` and `stop` when `features.dashboard_registry` is off on the host.
+pub(crate) const REASON_REGISTRY_OFF: &str = "the session registry is off on this host";
 
 const FRAME_CAP: u32 = MAX_FRAME_BYTES as u32;
 
@@ -107,6 +109,15 @@ pub(crate) trait InboxHost {
     ) -> impl Future<Output = DeliveryOutcome> + Send;
     /// Record a delivery notice; the reply carries nothing.
     fn notice(&self, message_id: BoundedId, kind: NoticeKind) -> impl Future<Output = ()> + Send;
+    /// F1 lane A: one page of dashboard rows and whether more follow; `None` (the default) when this host does not serve
+    /// the registry.
+    fn roster(&self, _page: u32) -> impl Future<Output = Option<(Vec<RosterRow>, bool)>> + Send {
+        async { None }
+    }
+    /// F1 lane A: stop the named session's turn; `None` (the default) when this host does not serve the registry.
+    fn stop(&self, _session_ref: BoundedId) -> impl Future<Output = Option<bool>> + Send {
+        async { None }
+    }
     /// Called once with the host id from the peer's hello, before any operation is read (8d: the consistency check
     /// that `envelope.from` names the same host; not a security claim). Default: ignore.
     fn peer_hello(&self, _host: &HostId) {}
@@ -204,6 +215,21 @@ where
             host.notice(message_id, kind).await;
             Reply::Notice {}
         }
+        Op::Roster { page } => match host.roster(page).await {
+            Some((rows, more)) => {
+                let reply = Reply::Roster { rows, more };
+                if reply.validate().is_ok() {
+                    reply
+                } else {
+                    unavailable(REASON_HOST)?
+                }
+            }
+            None => unavailable(REASON_REGISTRY_OFF)?,
+        },
+        Op::Stop { session_ref } => match host.stop(session_ref).await {
+            Some(stopped) => Reply::Stop { stopped },
+            None => unavailable(REASON_REGISTRY_OFF)?,
+        },
     };
     write_msg(wr, &reply).await
 }
@@ -262,6 +288,8 @@ where
             | (Op::List { .. }, Reply::List { .. })
             | (Op::Send { .. }, Reply::Send { .. })
             | (Op::Notice { .. }, Reply::Notice {})
+            | (Op::Roster { .. }, Reply::Roster { .. })
+            | (Op::Stop { .. }, Reply::Stop { .. })
     );
     if kind_ok {
         Ok(reply)

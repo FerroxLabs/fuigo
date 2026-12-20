@@ -295,6 +295,15 @@ struct ReinitOutcome {
     loads: Vec<AgentLoadOutcome>,
 }
 
+fn reconnect_auth_method(init: &acp::InitializeResponse) -> acp::AuthMethodId {
+    if fuigo_shell::auth::is_launch_run()
+        && let Some(method) = crate::acp::parse_default_auth_method_id(init.meta.as_ref())
+    {
+        return method;
+    }
+    acp::AuthMethodId::new(crate::obf::auth::CACHED_TOKEN!())
+}
+
 /// Per-agent `session/load` outcome from the re-init task.
 struct AgentLoadOutcome {
     agent_id: super::agent::AgentId,
@@ -306,6 +315,10 @@ struct AgentLoadOutcome {
     /// A reconnect re-spawns the session actor, which re-pins the fire mode, so the pre-reconnect value can be stale.
     /// Adopt the reloaded one or `/loop` describes a runtime the new actor will not use.
     scheduler_background_loops: Option<bool>,
+    /// R-112 (4): the mode the shell reports the session runs in, when the reconnect load asked for it.
+    reported_permission_mode: Option<super::actions::PermissionModeKind>,
+    /// `fuigo/planReviewRestoring` from the reload response (see `TaskResult::SessionLoaded::plan_review_restoring`).
+    plan_review_restoring: bool,
 }
 
 /// Fields of the reconnect `session/load`, derived from the agent being reloaded.
@@ -350,6 +363,11 @@ fn plan_reconnect_load(
     if let Some(ref cursor) = agent.last_seen_event_id {
         meta["cursor"] = serde_json::Value::String(cursor.clone());
     }
+    // R-112 (4): the reconnect makes a resume still in flight stale, so its report of the session's mode would be lost:
+    // ask the shell again.
+    if agent.mode_report_owed {
+        meta[effects::RESTORE_PERMISSION_MODE_META] = serde_json::Value::Bool(true);
+    }
     Some(ReconnectLoadPlan {
         session_id,
         cwd,
@@ -379,6 +397,106 @@ fn reconnect_restore_outcome(
     let active_restored = init_ok
         && active_agent_id.is_some_and(|aid| pending_agent_ids.contains(&aid) && load_ok(&aid));
     (all_restored, active_restored)
+}
+
+fn finish_reconnect(
+    app: &mut AppView,
+    generation: u64,
+    agent_ids: &[super::agent::AgentId],
+    outcome: ReinitOutcome,
+) -> Vec<super::actions::Effect> {
+    app.reconnect_pending = false;
+    // Finalize the reload windows on the agents the re-init was started for, NOT whatever view is active now
+    // See `SessionReload` for the outcome handling
+    // Each window resolves on ITS load outcome (one broken session must not discard the other tabs' replayed transcripts)
+    // Then a mid-reconnect running turn is adopted, mirroring the `SessionLoaded` adoption in dispatch.rs
+    // R-112 (4): the modes the reconnect loads that asked again were told.
+    let mut reported_modes: std::collections::HashMap<_, _> = outcome
+        .loads
+        .iter()
+        .filter_map(|l| l.reported_permission_mode.map(|mode| (l.agent_id, mode)))
+        .collect();
+    let restoring_reviews: std::collections::HashSet<_> = outcome
+        .loads
+        .iter()
+        .filter(|l| l.success && l.plan_review_restoring)
+        .map(|l| l.agent_id)
+        .collect();
+    let mut loads: std::collections::HashMap<_, _> = outcome
+        .loads
+        .into_iter()
+        .map(|l| {
+            (
+                l.agent_id,
+                (l.success, l.running_prompt_id, l.scheduler_background_loops),
+            )
+        })
+        .collect();
+    // Resolved BEFORE the finalize loop drains `loads` via `remove` (see `reconnect_restore_outcome`)
+    let active_agent_id = match app.active_view {
+        ActiveView::Agent(id) => Some(id),
+        _ => None,
+    };
+    let (restored, active_restored) =
+        reconnect_restore_outcome(outcome.init_ok, agent_ids, &loads, active_agent_id);
+    restore_dashboard_peek_before_reload(&mut app.dashboard, &mut app.agents);
+    for id in agent_ids {
+        let (ok, running_prompt_id, scheduler_background_loops) =
+            loads.remove(id).unwrap_or((false, None, None));
+        let reported_mode = reported_modes.remove(id);
+        let reloaded = if let Some(agent) = app.agents.get_mut(id) {
+            // The reloaded actor re-pinned the fire mode; a failed load leaves the previous value.
+            if let Some(mode) = scheduler_background_loops {
+                agent.scheduler_background_loops = Some(mode);
+            }
+            // As on a first load: the drain below waits for the review the shell re-parks after this reload.
+            if restoring_reviews.contains(id) {
+                agent.hold_for_restoring_plan_review(true);
+            }
+            // The plan turn may still run: the drain below must not send a row ahead of it.
+            agent.rearm_plan_resume_hold(running_prompt_id.as_deref());
+            let reloaded = agent.finalize_reload_and_maybe_adopt(generation, ok, running_prompt_id)
+                && ok
+                && !app.screen_mode.is_minimal();
+            app.pending_effects.append(&mut agent.pending_effects);
+            if reloaded {
+                app.pending_effects
+                    .extend(dispatch::notes::fetch_btw_history_after_load(agent));
+            }
+            reloaded
+        } else {
+            false
+        };
+        if reloaded && Some(*id) != active_agent_id {
+            let effects = dispatch::notes::release_held_btw_after_load(app, *id);
+            app.pending_effects.extend(effects);
+        }
+        // R-112 (4): a reconnect load that asked again applies the report after the reload window, so the
+        // notice survives the replay.
+        if reported_mode.is_some() {
+            dispatch::apply_reported_permission_mode(app, *id, reported_mode);
+        }
+    }
+
+    if agent_ids.is_empty() {
+        // Nothing was reloaded (no open sessions at reconnect).
+        app.show_toast("Reconnected.");
+    } else if restored {
+        app.show_toast("Session restored. In-progress tools and terminals were lost.");
+    } else {
+        app.show_toast("Session restore failed. Kept the existing transcript.");
+    }
+
+    // Re-trigger the queue drain suppressed during the outage
+    // Every normal trigger (PromptResponse, DrainQueue, send-prompt, session-created) early-returns while `reconnect_pending` is set
+    // They defer here, and the agent was just force-idled above
+    // Gate on the active tab's own restore (see `reconnect_restore_outcome`)
+    // A failed active restore suppresses the drain, since sending into an unrestored session would be wrong
+    if active_restored {
+        dispatch::dispatch(Action::DrainQueue, app)
+    } else {
+        vec![]
+    }
 }
 
 /// Compute the folder-trust decision for the session cwd and seed [`AppView::trust_state`] (u35 t1: the one decision,
@@ -591,6 +709,8 @@ fn suspend_for_child(
 struct Presenter {
     dirty: bool,
     force_full_repaint: bool,
+    /// W-TUI-36: the next draw rewrites every cell in place (no clear, no image upload).
+    rewrite_in_place: bool,
     in_flight_target: Option<u64>,
     last_draw_at: Instant,
     draw_scheduled_at: Option<Instant>,
@@ -601,6 +721,7 @@ impl Presenter {
         Self {
             dirty: false,
             force_full_repaint: false,
+            rewrite_in_place: false,
             in_flight_target: None,
             last_draw_at: Instant::now(),
             draw_scheduled_at: None,
@@ -640,6 +761,18 @@ impl Presenter {
         self.force_full_repaint |= force_full_repaint;
     }
 
+    /// W-TUI-36: a tool or a turn ended, and what ran may have written over the screen. Asks for no draw of its own: the
+    /// next one, whatever requests it, rewrites every cell. Several ends before that draw cost one rewrite.
+    fn rewrite_on_next_draw(&mut self) {
+        self.rewrite_in_place = true;
+    }
+
+    /// W-TUI-22: the resize debounce settled. A resize that ends at the size it started from never autoresize-clears, and
+    /// tmux may have moved rows meanwhile, so this draw repaints every cell, once.
+    fn request_after_resize(&mut self) {
+        self.request(true);
+    }
+
     /// Request now when cadence permits; otherwise schedule the earliest draw.
     fn request_throttled(&mut self, now: Instant, min_draw_interval: Duration) -> bool {
         if now.duration_since(self.last_draw_at) < min_draw_interval {
@@ -660,6 +793,7 @@ impl Presenter {
     fn present_if_dirty(&mut self, app: &mut AppView, terminal: &mut PagerTerminal) {
         let sync = terminal.backend_mut().writer_mut().writer_sync().clone();
         let queued_before = sync.queued();
+        let rewrite = self.rewrite_in_place;
         let drew = self.try_present(
             queued_before,
             |force| {
@@ -673,12 +807,15 @@ impl Presenter {
                     // ESC[2J also drops Kitty image data in some terminals (Ghostty):
                     // forget what was transmitted so the next frame re-uploads.
                     app.forget_transmitted_inline_media();
+                } else if rewrite && !iterm_pixels_on_screen(app) {
+                    terminal.invalidate_back_buffer();
                 }
                 app.draw(terminal);
             },
             || sync.queued(),
         );
         if drew {
+            self.rewrite_in_place = false;
             self.mark_drawn(Instant::now());
         }
     }
@@ -692,6 +829,39 @@ impl Presenter {
         self.request(force_full_repaint);
         self.present_if_dirty(app, terminal);
     }
+}
+
+/// iTerm2 images are pixels in the cells, so writing a cell erases them and an in-place rewrite would need a new upload.
+fn iterm_pixels_on_screen(app: &AppView) -> bool {
+    use crate::terminal::image::{GraphicsProtocol, prompt_preview_graphics_protocol};
+    prompt_preview_graphics_protocol() == GraphicsProtocol::ITerm2
+        && (crate::terminal::overlay::has_committed_owner()
+            || app.agents.values().any(|agent| {
+                agent.inline_media_active
+                    || agent
+                        .subagent_views
+                        .values()
+                        .any(|child| child.inline_media_active)
+            }))
+}
+
+/// Handle one ACP message. A tool that ended in what is on screen makes the next draw rewrite the screen (W-TUI-36).
+fn handle_acp(msg: AcpClientMessage, app: &mut AppView, presenter: &mut Presenter) -> bool {
+    let tool_ended = matches!(
+        &msg,
+        AcpClientMessage::SessionNotification(notif) if matches!(
+            &notif.request.update,
+            acp::SessionUpdate::ToolCallUpdate(update) if matches!(
+                update.fields.status,
+                Some(acp::ToolCallStatus::Completed | acp::ToolCallStatus::Failed)
+            )
+        )
+    );
+    let changed = acp_handler::handle(msg, app);
+    if tool_ended && changed {
+        presenter.rewrite_on_next_draw();
+    }
+    changed
 }
 
 fn writer_event_sequence(
@@ -1008,6 +1178,15 @@ fn run_pending_suspends(
     Ok(())
 }
 
+/// The refresh timer's period: set only while a row is drawn.
+pub(crate) fn status_line_refresh_arming(app: &AppView) -> Option<Duration> {
+    if super::status_line::draws_a_row(app.status_line_config()) {
+        app.status_line_refresh_interval()
+    } else {
+        None
+    }
+}
+
 /// Consume a pending in-process switch between `/minimal` and `/fullscreen`.
 /// Returns `true` when the caller must quit (exec fallback armed on `app.relaunch`).
 #[allow(clippy::too_many_arguments)]
@@ -1043,12 +1222,7 @@ fn run_pending_mode_switch(
         crate::app::mode_switch::ModeSwitchOutcome::Switched => {
             crate::app::mode_switch::reseed_screen_mode(app, target);
             // Re-armed so the switch cannot fire a stale deadline.
-            *status_line_refresh_interval =
-                if super::status_line::draws_a_row(&app.current_ui.status_line) {
-                    app.status_line_refresh_interval()
-                } else {
-                    None
-                };
+            *status_line_refresh_interval = status_line_refresh_arming(app);
             *status_line_refresh_at = status_line_refresh_interval.map(|iv| Instant::now() + iv);
             if target.is_minimal() {
                 crate::theme::reset_cursor_color();
@@ -1446,6 +1620,7 @@ pub(crate) async fn run(
         .and_then(fuigo_shell::util::config::permission_mode_from_ui_if_set)
         .is_some();
     app.permission_mode_from_soft_default = !cli_owns_mode && !toml_owns_mode;
+    app.permission_mode_from_cli = cli_owns_mode;
     // Cached pin snapshot gating dispatch's runtime always-approve toggles
     // A mid-session pin change is missed here, but only cosmetically: the agent's permission manager re-clamps yolo authoritatively at decision time
     app.yolo_policy_block = launch_yolo.policy_block;
@@ -1461,13 +1636,20 @@ pub(crate) async fn run(
     app.ask_user = !args.no_ask_user;
     app.chat_mode = args.chat();
     app.restore_code = args.restore_code.then_some(true);
+    let mut broken_profile = None;
     if let Some(ref agent) = args.agent {
         match crate::headless::resolve_agent_arg(agent) {
             crate::headless::ResolvedAgent::FilePath(path) => {
                 match fuigo_shell::agent::config::AgentDefinition::from_file(&path) {
                     Ok(def) => app.agent_override = Some(def.to_json_value()),
-                    Err(e) => {
-                        tracing::warn!("--agent: failed to load agent file: {e}");
+                    Err(_) => {
+                        broken_profile = Some(path);
+                        app.agent_override = Some(
+                            fuigo_shell::session::tool_policy::ToolPolicy::empty(
+                                "unavailable-profile",
+                            )
+                            .to_json_value(),
+                        );
                     }
                 }
             }
@@ -1728,6 +1910,7 @@ pub(crate) async fn run(
             app.escape_writer.clone(),
         );
         if let Some(table) = raw.as_table() {
+            // ConfigLayers has no project layer; the environment overlay excludes [voice].
             // Voice inherits the same resolved endpoints base as chat (config > FUIGO_API_BASE_URL env > default)
             let endpoints_base =
                 fuigo_shell::agent::config::EndpointsConfig::from_config_value(raw)
@@ -1741,6 +1924,8 @@ pub(crate) async fn run(
     // Done unconditionally, so the headers apply even when there is no `[voice]` table (or no config at all)
     app.voice_config.client_identifier = crate::client_identity::HEADLESS_CLIENT_TYPE.to_string();
     app.voice_config.user_agent = crate::client_identity::client_user_agent();
+    // `/voice` is un-hidden for a local STT server, known only now (auth metadata applied the tier gate earlier)
+    app.reapply_tier_restrictions_for_local_stt();
 
     app.zdr_access_enabled = fuigo_shell::util::config::resolve_zdr_access_enabled(
         requirements.as_ref(),
@@ -1931,6 +2116,14 @@ pub(crate) async fn run(
                 .into_iter()
                 .collect(),
         );
+        // W-SEC-13: the stderr lines about sandbox settings are gone once the TUI takes the screen. Before the terminal
+        // banners, so the single banner slot shows a sandbox problem first.
+        app.startup_warnings.splice(
+            0..0,
+            crate::diagnostics::sandbox_config_startup_warnings(
+                fuigo_sandbox::sandbox_config_warnings(),
+            ),
+        );
         // A sandbox profile is set but this platform cannot enforce it (Windows): the pre-TUI stderr line is gone once
         // the TUI takes the screen, so show it loudly on the first screen. First, so it wins the single banner slot.
         if let Some(w) = crate::startup::sandbox_unavailable_startup_warning(
@@ -1938,6 +2131,10 @@ pub(crate) async fn run(
         ) {
             app.startup_warnings.insert(0, w);
         }
+        crate::startup::add_block_outside_warning(
+            &mut app.startup_warnings,
+            fuigo_shell::config::block_outside_without_sandbox_now(&app.cwd).await,
+        );
         // An explicit default that needs Flux Router while only a subscription is connected: say why.
         if let Some(explicit) = fuigo_shell::config::load_agent_config_disk_only()
             .ok()
@@ -1976,6 +2173,17 @@ pub(crate) async fn run(
         }
     }
 
+    if let Some(path) = broken_profile {
+        app.startup_warnings.push(crate::startup::StartupWarning {
+            severity: crate::startup::WarningSeverity::Warning,
+            message: format!(
+                "Could not load agent profile '{}'. Starting without tools.",
+                fuigo_config::config_override::tidy_note_text(&path.to_string_lossy(), 160)
+            ),
+            action: None,
+        });
+    }
+
     // Apply initial config (may come from existing ~/.fuigo/pager.toml).
     let mut initial_config = config_watcher.current().clone();
     // The cache holds the USER compact value; the render value is derived (auto-compact while the startup terminal is short)
@@ -1996,7 +2204,7 @@ pub(crate) async fn run(
     );
     // Here rather than from the row's own update: that runs only once an agent view is on screen
     // A welcome-only session would otherwise be missing from the denominator adoption is measured against
-    crate::app::status_line::metrics::global().report_config(&app.current_ui.status_line);
+    crate::app::status_line::metrics::global().report_config(app.status_line_config());
     // Field-tolerant: a whole-`UiConfig` default (malformed unrelated `[ui]` field) must not wipe a valid `show_timeline`
     // Nor may it leave appearance / cache / `current_ui` disagreeing
     // `/timeline` and the rail all read the same canonical value after this sync and the `prime` below
@@ -2190,7 +2398,12 @@ pub(crate) async fn run(
     // It is true for production CLI builds on macOS/Windows (cpal) and Linux (subprocess recorder)
     // It is false for Bazel builds (no capture in the test sandbox)
     let mut voice_rx = None::<tokio::sync::mpsc::Receiver<fuigo_voice::VoiceEvent>>;
-    let voice_auth_factory = connection.auth_manager.clone();
+    app.voice_auth = Some(crate::voice::build_voice_auth(
+        connection.auth_manager.clone(),
+    ));
+    // Remote control (REM/R3) exists only with a compiled relay, the feature on, `auto_connect` and a paired phone;
+    // otherwise nothing is created and its select arm below never wakes.
+    crate::phone::remote::at_start(&mut app);
 
     // Animation tick: only scheduled when there are running entries.
     let mut tick_interval = tick_interval;
@@ -2214,12 +2427,7 @@ pub(crate) async fn run(
     // Read once, like the section it comes from, so a future config reload must run this arming again
     // Left unset while the config reserves no row
     // Re-derived on a mode switch (`run_pending_mode_switch`).
-    let mut status_line_refresh_interval: Option<Duration> =
-        if super::status_line::draws_a_row(&app.current_ui.status_line) {
-            app.status_line_refresh_interval()
-        } else {
-            None
-        };
+    let mut status_line_refresh_interval: Option<Duration> = status_line_refresh_arming(&app);
     let mut status_line_refresh_at: Option<Instant> =
         status_line_refresh_interval.map(|interval| Instant::now() + interval);
 
@@ -2234,10 +2442,9 @@ pub(crate) async fn run(
         None
     };
 
-    // Leader-mode roster poll (FleetView dashboard)
-    // Only fires while the dashboard is open AND we're connected via a leader
+    // Live dashboard roster poll.
     // Armed to fire immediately at loop start so an already-open dashboard refreshes without waiting a full interval
-    const ROSTER_POLL_INTERVAL: Duration = Duration::from_secs(1);
+    const ROSTER_POLL_INTERVAL: Duration = Duration::from_secs(2);
     let mut roster_poll_at: Option<Instant> = Some(Instant::now());
 
     // Pre-generate the automatic "return-from-away" recap while the terminal is unfocused, so it's already in the scrollback when the user returns
@@ -2289,6 +2496,17 @@ pub(crate) async fn run(
     // Session startup from pre-materialized CLI intent.
     // These actions are dispatched UNCONDITIONALLY: the session-creating chokepoints self-gate until auth and folder trust both resolve
     use crate::app::session_startup::MaterializedStartup;
+    if let Some(project) = args.pinned_local_resume_cwd.as_deref() {
+        let session_id = match &materialized {
+            MaterializedStartup::Resume { session_id, .. } => Some(session_id),
+            MaterializedStartup::Fork {
+                parent_session_id, ..
+            } => Some(parent_session_id),
+            _ => None,
+        };
+        app.pinned_local_resume =
+            session_id.map(|id| (id.clone(), std::path::PathBuf::from(project)));
+    }
     let startup_action = match &materialized {
         MaterializedStartup::Resume {
             session_id,
@@ -2509,9 +2727,41 @@ pub(crate) async fn run(
 
     let mut stall_rollup =
         super::event_loop_stall::StallRollup::new(super::event_loop_stall::STALL_REPORT_WINDOW);
+    let mut previous_direct_owners = std::collections::BTreeMap::<String, bool>::new();
     let loop_entry = std::time::Instant::now();
 
     loop {
+        if connection.direct_machine_peers || connection.machine_owners.is_some() {
+            let current: std::collections::BTreeMap<_, _> = app
+                .agents
+                .values()
+                .filter_map(|agent| agent.session.machine_owner_report())
+                .collect();
+            if let Some(owners) = &connection.machine_owners {
+                owners.send_if_modified(|previous| {
+                    if *previous == current {
+                        return false;
+                    }
+                    *previous = current;
+                    true
+                });
+            } else {
+                for (session, &auto_answer) in &current {
+                    if previous_direct_owners.get(session) != Some(&auto_answer) {
+                        fuigo_shell::leader::report_direct_machine_owner(
+                            session,
+                            Some(auto_answer),
+                        );
+                    }
+                }
+                for session in previous_direct_owners.keys() {
+                    if !current.contains_key(session) {
+                        fuigo_shell::leader::report_direct_machine_owner(session, None);
+                    }
+                }
+                previous_direct_owners = current;
+            }
+        }
         timer_streak.note(std::mem::take(&mut timer_won));
         let timers_enabled = timer_streak.timers_enabled();
         let input_empty_now = input_rx.is_empty();
@@ -2559,7 +2809,8 @@ pub(crate) async fn run(
             break;
         }
 
-        let workspace_effects = super::workspace_sync::drain(&mut app);
+        let mut workspace_effects = app.dashboard_effects();
+        workspace_effects.extend(super::workspace_sync::drain(&mut app));
         if process_effects(workspace_effects, &mut tasks, &mut app, &progress_tx) {
             break;
         }
@@ -2600,19 +2851,20 @@ pub(crate) async fn run(
 
         // Lazy voice pipeline: only after `/voice` or Ctrl+Space while gates allow
         // Consume the queued cold-start, carrying its hold-ownership and bound target forward into the live recording it spawns
-        if let VoiceState::ColdStart { hold, target } = app.voice_state {
-            if app.voice_cmd_tx.is_none() && app.voice_can_start_pipeline() {
-                let voice_auth = crate::voice::build_voice_auth(voice_auth_factory.clone());
+        if let VoiceState::ColdStart { hold, target, .. } = app.voice_state {
+            if app.voice_cmd_tx.is_none()
+                && app.voice_can_start_pipeline()
+                && let Some(voice_auth) = app.voice_auth.clone()
+            {
                 let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(32);
                 let (event_tx, event_rx) = tokio::sync::mpsc::channel(128);
                 let voice_config = app.voice_config.clone();
                 tokio::spawn(fuigo_voice::run_voice_pipeline(
                     voice_config,
-                    voice_auth.clone(),
+                    voice_auth,
                     cmd_rx,
                     event_tx,
                 ));
-                app.voice_auth = Some(voice_auth);
                 app.voice_cmd_tx = Some(cmd_tx);
                 voice_rx = Some(event_rx);
                 tracing::info!("voice pipeline started (/voice or Ctrl+Space)");
@@ -2644,6 +2896,7 @@ pub(crate) async fn run(
 
         // Stop voice if the user has left the recording session (see method).
         app.enforce_voice_session_bound();
+        crate::voice::speak::advance(&mut app);
 
         // Keep the /gboom keyboard layer in sync with whether the game is open
         // WASD then emit releases while it runs and the layer is popped on every close path (Esc, game-over dismiss, session switch)
@@ -2663,15 +2916,11 @@ pub(crate) async fn run(
             app.gboom_release_all_games();
         }
 
-        // Re-arm the dashboard roster poll when the dashboard is open but the poll has gone dormant, i.e. the dashboard was just opened.
-        // The poll arm leaves `roster_poll_at = None` only when it fired with the dashboard closed
-        // So this fires an immediate refresh exactly when the dashboard opens, rather than every iteration
-        // Applies in both modes: leader mode polls the live roster, non-leader mode polls the local on-disk idle-session list
-        if !app.workspace_dashboard_enabled
-            && roster_poll_at.is_none()
-            && matches!(app.active_view, ActiveView::AgentDashboard)
-        {
-            roster_poll_at = Some(Instant::now());
+        // A newly opened dashboard polls immediately. Closing disarms the timer.
+        if app.dashboard_poll_enabled() {
+            roster_poll_at.get_or_insert_with(Instant::now);
+        } else {
+            roster_poll_at = None;
         }
 
         // (Re-)arm the subscription watch when a dormant watch becomes wanted and after each fired tick
@@ -2911,6 +3160,7 @@ pub(crate) async fn run(
                                 if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
                                     break;
                                 }
+                                presenter.rewrite_on_next_draw();
                                 presenter.request(false);
                             } else {
                                 // Wheel stream under continuous input: one processed batch lets the scroll clock advance.
@@ -2929,7 +3179,7 @@ pub(crate) async fn run(
                     // Gated: an overdue deadline must not paint an intermediate size while a resize event waits
                     PriorityWake::ResizeDebounce => {
                         resize_debounce_at = None;
-                        presenter.request(false);
+                        presenter.request_after_resize();
                         schedule_tick(&mut animation_tick_at, &app, tick_interval);
                     }
                     PriorityWake::StatusLineRefresh => {
@@ -2959,7 +3209,7 @@ pub(crate) async fn run(
                     PriorityWake::Acp(msg) => {
                         let Some(msg) = msg else { break };
                         stale_fence.note_processed();
-                        let mut state_changed = acp_handler::handle(msg, &mut app);
+                        let mut state_changed = handle_acp(msg, &mut app, &mut presenter);
                         if !app.pending_effects.is_empty() {
                             let effs = std::mem::take(&mut app.pending_effects);
                             if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
@@ -2979,11 +3229,11 @@ pub(crate) async fn run(
                             let Ok(msg) = acp_rx.try_recv() else { break };
                             drained += 1;
                             stale_fence.note_processed();
-                            state_changed |= acp_handler::handle(msg, &mut app);
+                            state_changed |= handle_acp(msg, &mut app, &mut presenter);
                             if !app.pending_effects.is_empty() {
                                 let effs = std::mem::take(&mut app.pending_effects);
                                 if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
-                                    return Ok(finish_run_with_stall_flush(&mut app, &mut stall_rollup));
+                                    return Ok(finish_loop_run(&mut tasks, &mut app, &mut stall_rollup).await);
                                 }
                             }
                         }
@@ -3030,6 +3280,9 @@ pub(crate) async fn run(
                         ) else {
                             continue;
                         };
+                        if matches!(result, TaskResult::PromptResponse { .. }) {
+                            presenter.rewrite_on_next_draw();
+                        }
                         let effs = dispatch::dispatch(Action::TaskComplete(result), &mut app);
                         if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
                             break;
@@ -3219,18 +3472,9 @@ pub(crate) async fn run(
 
             _ = roster_poll => {
                 roster_poll_at = None;
-                // Only poll while the dashboard is open
-                // When it is not active we deliberately do NOT re-arm, so the loop isn't woken once per second forever
-                // In leader mode we poll the live FleetView roster
-                // Outside leader mode we poll the local on-disk idle-session list so the dashboard still shows idle sessions
-                let dashboard_open = matches!(app.active_view, ActiveView::AgentDashboard);
-                if dashboard_open && !app.workspace_dashboard_enabled {
-                    let eff = if leader_status_rx.is_some() {
-                        Effect::FetchRoster
-                    } else {
-                        Effect::FetchDashboardSessions
-                    };
-                    if process_effects(vec![eff], &mut tasks, &mut app, &progress_tx) {
+                let effects = app.dashboard_poll();
+                if !effects.is_empty() {
+                    if process_effects(effects, &mut tasks, &mut app, &progress_tx) {
                         break;
                     }
                     roster_poll_at = Some(Instant::now() + ROSTER_POLL_INTERVAL);
@@ -3448,15 +3692,22 @@ pub(crate) async fn run(
                                 ).meta(serde_json::json!({
                                         "clientType": PAGER_CLIENT_TYPE,
                                         "clientVersion": PAGER_CLIENT_VERSION,
+                                        (fuigo_shell::session::POST_TURN_DISPLAY_CAPABILITY): true,
                                     }).as_object().cloned());
-                                if let Err(e) = acp_send(init_req, &acp_tx).await {
-                                    tracing::error!(error = %acp_error_text(&e), "reconnect: re-initialize failed");
-                                    return None;
-                                }
+                                let init = match acp_send(init_req, &acp_tx).await {
+                                    Ok(init) => init,
+                                    Err(e) => {
+                                        tracing::error!(error = %acp_error_text(&e), "reconnect: re-initialize failed");
+                                        return None;
+                                    }
+                                };
 
-                                let auth_req = acp::AuthenticateRequest::new(acp::AuthMethodId::new(crate::obf::auth::CACHED_TOKEN!()));
+                                let auth_req = acp::AuthenticateRequest::new(reconnect_auth_method(&init));
                                 if let Err(e) = acp_send(auth_req, &acp_tx).await {
                                     tracing::warn!(error = %acp_error_text(&e), "reconnect: re-authenticate failed");
+                                    if fuigo_shell::auth::is_launch_run() {
+                                        return None;
+                                    }
                                 }
 
                                 let mut loads = Vec::with_capacity(load_plans.len());
@@ -3476,6 +3727,11 @@ pub(crate) async fn run(
                                                     effects::parse_session_scheduler_background_loops(
                                                         resp.meta.as_ref(),
                                                     ),
+                                                reported_permission_mode:
+                                                    effects::reported_permission_mode(resp.meta.as_ref()),
+                                                plan_review_restoring: effects::plan_review_restoring(
+                                                    resp.meta.as_ref(),
+                                                ),
                                             });
                                         }
                                         Err(e) => {
@@ -3486,6 +3742,8 @@ pub(crate) async fn run(
                                                 success: false,
                                                 running_prompt_id: None,
                                                 scheduler_background_loops: None,
+                                                reported_permission_mode: None,
+                                                plan_review_restoring: false,
                                             });
                                         }
                                     }
@@ -3541,8 +3799,6 @@ pub(crate) async fn run(
                     continue;
                 };
                 reconnect_abort_handle = None;
-                app.reconnect_pending = false;
-
                 let outcome = match result {
                     Ok(outcome) => outcome,
                     Err(_) => {
@@ -3551,67 +3807,9 @@ pub(crate) async fn run(
                     }
                 };
 
-                // Finalize the reload windows on the agents the re-init was started for, NOT whatever view is active now
-                // See `SessionReload` for the outcome handling
-                // Each window resolves on ITS load outcome (one broken session must not discard the other tabs' replayed transcripts)
-                // Then a mid-reconnect running turn is adopted, mirroring the `SessionLoaded` adoption in dispatch.rs
-                let mut loads: std::collections::HashMap<_, _> = outcome
-                    .loads
-                    .into_iter()
-                    .map(|l| {
-                        (
-                            l.agent_id,
-                            (l.success, l.running_prompt_id, l.scheduler_background_loops),
-                        )
-                    })
-                    .collect();
-                // Resolved BEFORE the finalize loop drains `loads` via `remove` (see `reconnect_restore_outcome`)
-                let active_agent_id = match app.active_view {
-                    ActiveView::Agent(id) => Some(id),
-                    _ => None,
-                };
-                let (restored, active_restored) = reconnect_restore_outcome(
-                    outcome.init_ok,
-                    &pending.agent_ids,
-                    &loads,
-                    active_agent_id,
-                );
-                restore_dashboard_peek_before_reload(&mut app.dashboard, &mut app.agents);
-                for id in &pending.agent_ids {
-                    let (ok, running_prompt_id, scheduler_background_loops) =
-                        loads.remove(id).unwrap_or((false, None, None));
-                    if let Some(agent) = app.agents.get_mut(id) {
-                        // The reloaded actor re-pinned the fire mode; a failed load leaves the previous value rather than guessing
-                        if let Some(mode) = scheduler_background_loops {
-                            agent.scheduler_background_loops = Some(mode);
-                        }
-                        agent.finalize_reload_and_maybe_adopt(
-                            pending.generation,
-                            ok,
-                            running_prompt_id,
-                        );
-                    }
-                }
-
-                if pending.agent_ids.is_empty() {
-                    // Nothing was reloaded (no open sessions at reconnect).
-                    app.show_toast("Reconnected.");
-                } else if restored {
-                    app.show_toast("Session restored. In-progress tools and terminals were lost.");
-                } else {
-                    app.show_toast("Session restore failed. Kept the existing transcript.");
-                }
-
-                // Re-trigger the queue drain suppressed during the outage
-                // Every normal trigger (PromptResponse, DrainQueue, send-prompt, session-created) early-returns while `reconnect_pending` is set
-                // They defer here, and the agent was just force-idled above
-                // Gate on the active tab's own restore (see `reconnect_restore_outcome`)
-                // A failed active restore suppresses the drain, since sending into an unrestored session would be wrong
-                if active_restored {
-                    let drain_effects = dispatch::dispatch(Action::DrainQueue, &mut app);
-                    if process_effects(drain_effects, &mut tasks, &mut app, &progress_tx) {
-                        return Ok(finish_run_with_stall_flush(&mut app, &mut stall_rollup));
-                    }
+                let effects = finish_reconnect(&mut app, pending.generation, &pending.agent_ids, outcome);
+                if process_effects(effects, &mut tasks, &mut app, &progress_tx) {
+                    return Ok(finish_loop_run(&mut tasks, &mut app, &mut stall_rollup).await);
                 }
 
                 presenter.request(false);
@@ -3620,6 +3818,17 @@ pub(crate) async fn run(
             // P196 round 3: lowest-priority always-ready arm, enabled only on the pass after `TimerStreak::MAX` timer
             // wins. Everything above it (ACP, tasks, input) had its chance; if none was ready the loop restarts with the timers back on.
             _ = std::future::ready(()), if !timers_enabled => {}
+
+            event = app.speaker.next_event() => {
+                crate::voice::speak::handle_event(&mut app, event);
+                presenter.request(false);
+            }
+
+            // Remote control: a pending future with no waker while Remote is absent (remote off costs nothing here).
+            wake = crate::phone::remote::next(&mut app.phone) => {
+                crate::phone::remote::on_wake(&mut app, wake);
+                presenter.request(false);
+            }
 
             // Voice STT: DELIBERATELY THE LAST (lowest-priority) arm
             // In a biased select, an arm that is ready on most iterations masks every arm below it
@@ -3688,11 +3897,9 @@ pub(crate) async fn run(
         schedule_tick(&mut animation_tick_at, &app, tick_interval);
     }
 
-    flush_pending_stall(&mut stall_rollup);
-
     app.notification_service.shutdown();
 
-    Ok(finish_run(&mut app))
+    Ok(finish_loop_run(&mut tasks, &mut app, &mut stall_rollup).await)
 }
 
 /// `[ui]` as it was on disk at startup, or the default if it could not be read.
@@ -3862,11 +4069,71 @@ fn flush_pending_stall(stall_rollup: &mut super::event_loop_stall::StallRollup) 
     }
 }
 
-fn finish_run_with_stall_flush(
+/// How long quit waits for permission mode saves that already started.
+const QUIT_MODE_SAVE_WAIT: Duration = Duration::from_secs(2);
+
+/// R-154: on quit, a loosening that already began to write `config.toml` finishes (dropping its task would not stop the
+/// commit), and is put back when its window default no longer applies (its tab closed meanwhile). Returns at once when no
+/// such save is running; past [`QUIT_MODE_SAVE_WAIT`] the rest is left as it is.
+pub(crate) async fn settle_started_mode_saves(tasks: &mut JoinSet<TaskResult>, app: &mut AppView) {
+    use super::actions::{ModeSaves, PermissionModeResult};
+    let saves = app.confirmed_modes.saves();
+    let deadline = Instant::now() + QUIT_MODE_SAVE_WAIT;
+    while ModeSaves::lock(&saves).any_started() {
+        let Ok(Some(joined)) = tokio::time::timeout_at(deadline, tasks.join_next()).await else {
+            tracing::warn!("quit before a permission mode save ended");
+            return;
+        };
+        let Ok(TaskResult::PermissionModeResolved {
+            tab,
+            canonical,
+            request,
+            loosening,
+            result,
+            ..
+        }) = joined
+        else {
+            continue;
+        };
+        ModeSaves::lock(&saves).settle(request);
+        if !loosening || !matches!(result, PermissionModeResult::Saved { .. }) {
+            continue;
+        }
+        for effect in dispatch::put_back_unapplied_save(app, tab, request, canonical) {
+            if let Effect::PersistPermissionMode {
+                canonical,
+                session_id,
+                persist,
+                before,
+            } = effect
+            {
+                let tx = app.acp_tx.clone();
+                let put_back = effects::persist_permission_mode_tracked(
+                    canonical, session_id, persist, before, tx,
+                );
+                // Its own bound: the save it undoes may have used up the first one.
+                let _ = tokio::time::timeout(QUIT_MODE_SAVE_WAIT, put_back).await;
+            }
+        }
+    }
+}
+
+/// Every normal exit of the main loop: flushes the stall window, stops a sign-in hidden by Esc, settles started mode
+/// saves, then [`finish_run`].
+pub(super) async fn finish_loop_run(
+    tasks: &mut JoinSet<TaskResult>,
     app: &mut AppView,
     stall_rollup: &mut super::event_loop_stall::StallRollup,
 ) -> RunResult {
     flush_pending_stall(stall_rollup);
+    if let Some(left) = app.cancelled_sign_in.take()
+        && let Some(provider) = left.provider
+        && let Ok(store) = fuigo_shell::auth::subscription::default_store()
+    {
+        // Aborting the task is not enough: an approved code may already be in its exchange (R-197)
+        store.supersede_sign_ins(provider);
+    }
+    settle_started_mode_saves(tasks, app).await;
     finish_run(app)
 }
 
@@ -3927,6 +4194,18 @@ struct RoutedInputEvent {
     /// started, so the OS modifier state sampled *now* says nothing about the
     /// modifiers held when the key was actually typed.
     is_startup_replay: bool,
+}
+
+fn model_picker_open(app: &AppView) -> bool {
+    use crate::slash::commands::model::suggesting_models;
+    match app.active_view {
+        ActiveView::Agent(_) => app.active_agent().is_some_and(|agent| {
+            matches!(&agent.active_modal, Some(crate::views::modal::ActiveModal::ArgPicker { command, .. })
+                if matches!(command.as_str(), "model" | "m")) || suggesting_models(&agent.prompt)
+        }),
+        ActiveView::Welcome => suggesting_models(&app.welcome_prompt),
+        ActiveView::AgentDashboard => app.dashboard.as_ref().is_some_and(|dash| suggesting_models(&dash.dispatch)),
+    }
 }
 
 fn tty_suspend_armed(app: &AppView) -> bool {
@@ -4190,6 +4469,7 @@ async fn drain_and_process(
         let _rescue_guard = routed
             .is_startup_replay
             .then(crate::input::suppress_os_modifier_rescue);
+        let picker_open = model_picker_open(app);
         match app.handle_input_at_with_paste_provenance(
             ev,
             routed.arrived_at,
@@ -4246,6 +4526,14 @@ async fn drain_and_process(
                 had_non_resize_change = true;
             }
             InputOutcome::Unchanged => {}
+        }
+        if !picker_open && model_picker_open(app) {
+            process_effects(
+                vec![Effect::RefreshModels { force: false }],
+                tasks,
+                app,
+                progress_tx,
+            );
         }
         suspend_armed_after_event.set(tty_suspend_armed(app));
         Ok(false)
@@ -4718,28 +5006,44 @@ pub(crate) fn retarget_suppress_code_restore(app: &mut AppView, from: &str, to: 
 
 /// Shared [`SessionFlags`] builder (interactive loop and leader-cluster).
 ///
-/// Permission seeds come from the global mirrors (`default_yolo`, `current_ui.permission_mode`).
+/// Permission seeds come from the window default (`default_yolo`, `current_ui.permission_mode`), or for a load from the
+/// loading tab's own mode.
 /// Pre-session `CycleMode` / `SetPermissionMode` update those synchronously, and `ActionThenForward` batches mode dispatch before this runs.
 /// Create meta therefore sees the post-mode values without effect-shape sniffing.
 pub(crate) fn session_flags_for_effects(
     app: &mut AppView,
     effs: &[super::actions::Effect],
 ) -> effects::SessionFlags {
+    // R-124 (1): a load runs the loading tab's own mode (a new tab was seeded from the window default); only a new
+    // session takes the window default.
+    let loading_tab = effs.iter().find_map(|e| match e {
+        super::actions::Effect::LoadSession { agent_id, .. }
+        | super::actions::Effect::RestoreAndLoadSession { agent_id, .. } => {
+            app.agents.get(agent_id)
+        }
+        _ => None,
+    });
+    let (yolo_mode, auto) = match loading_tab {
+        Some(agent) => (agent.session.is_yolo(), agent.session.is_auto()),
+        None => (
+            app.default_yolo,
+            matches!(app.current_ui.permission_mode.as_deref(), Some("auto")),
+        ),
+    };
     effects::SessionFlags {
         plan_mode: app.plan_mode,
         subagents: app.subagents,
         ask_user: app.ask_user,
         restore_code: take_load_restore_code(app, effs),
         agent_override: app.agent_override.clone(),
-        yolo_mode: app.default_yolo,
-        auto_mode: super::dispatch::effective_auto(
-            app.default_yolo,
-            matches!(app.current_ui.permission_mode.as_deref(), Some("auto")),
-        ),
+        yolo_mode,
+        auto_mode: super::dispatch::effective_auto(yolo_mode, auto),
         chat_mode: app.chat_mode,
         screen_mode_label: Some(app.screen_mode.meta_label()),
         is_api_key_auth: app.is_api_key_auth,
         resume_local_miss: app.resume_local_miss.clone(),
+        pinned_local_resume: app.pinned_local_resume.clone(),
+        permission_mode_from_cli: app.permission_mode_from_cli,
     }
 }
 
@@ -4769,7 +5073,7 @@ pub(crate) fn dispatch_then_forward(
 }
 
 /// Spawn effects into the task set. Returns `true` if the app should quit.
-fn process_effects(
+pub(crate) fn process_effects(
     effs: Vec<super::actions::Effect>,
     tasks: &mut JoinSet<TaskResult>,
     app: &mut AppView,
@@ -4777,6 +5081,97 @@ fn process_effects(
 ) -> bool {
     let flags = session_flags_for_effects(app, &effs);
     for eff in effs {
+        let clear = matches!(eff, Effect::ClearSetting { .. });
+        if let Effect::PersistSetting {
+            key,
+            value: after,
+            rollback_value: before,
+        }
+        | Effect::ClearSetting {
+            key,
+            live_value: after,
+            rollback_value: before,
+        } = eff
+        {
+            let value = if clear {
+                crate::settings::SettingValue::String(String::new())
+            } else {
+                after.clone()
+            };
+            let saves = app.setting_saves.entry(key).or_default();
+            let edit = saves.first + saves.pending.len();
+            saves.pending.push_back(super::app_view::SettingEdit {
+                before,
+                after,
+                result: None,
+            });
+            let done = effects::queue_config_write(effects::persist_setting(key, value));
+            tasks.spawn(async move {
+                TaskResult::SettingWritten {
+                    key,
+                    edit,
+                    result: done.await,
+                }
+            });
+            continue;
+        }
+        if let super::actions::Effect::PersistPermissionMode {
+            canonical,
+            session_id,
+            persist,
+            before,
+        } = eff
+        {
+            // R-146 (1): one mode change in flight per tab; a later one starts (owner check, save, send, restore) only
+            // once the one before it has ended.
+            let (ended_tx, ended) = tokio::sync::oneshot::channel::<()>();
+            let earlier = app.mode_change_chain.insert(before.tab, ended);
+            // R-152 (Fable R7 M3): the tab's newest change; an older loosening still queued or checking does nothing.
+            let latest = app
+                .mode_change_latest
+                .entry(before.tab)
+                .or_default()
+                .clone();
+            if !matches!(persist, super::actions::PermissionModePersist::Restore(_)) {
+                latest.store(before.request, std::sync::atomic::Ordering::SeqCst);
+            }
+            // R-154: what voids this change's write before it happens: a later window default, or the tab closed or
+            // bound to another session (swept after each dispatch).
+            let window = app.confirmed_modes.window_guard();
+            let void = session_id.as_ref().map(|sid| {
+                let bound = app
+                    .mode_change_bound
+                    .entry(before.tab)
+                    .or_insert_with(|| (sid.clone(), Default::default()));
+                if &bound.0 != sid {
+                    *bound = (sid.clone(), Default::default());
+                }
+                bound.1.clone()
+            });
+            let saves = app.confirmed_modes.saves();
+            if matches!(persist, super::actions::PermissionModePersist::Restore(_)) {
+                super::actions::ModeSaves::lock(&saves).start(before.request);
+            }
+            let tx = app.acp_tx.clone();
+            tasks.spawn(async move {
+                if let Some(earlier) = earlier {
+                    let _ = earlier.await;
+                }
+                let result = effects::persist_permission_mode_latest(
+                    canonical,
+                    session_id,
+                    persist,
+                    before,
+                    tx,
+                    Some(latest),
+                    Some((window, void, saves)),
+                )
+                .await;
+                drop(ended_tx);
+                result
+            });
+            continue;
+        }
         if matches!(eff, super::actions::Effect::ResetMouseReporting) {
             // Capture may have been turned off between the request and here; re-check
             if crate::app::MOUSE_CAPTURE_ENABLED.load(std::sync::atomic::Ordering::Acquire) {
@@ -4822,6 +5217,16 @@ fn process_effects(
 mod tests {
     use super::*;
     use crossterm::event::{KeyEvent, KeyEventState};
+
+    #[test]
+    fn k1_flagless_reconnect_keeps_cached_token() {
+        let init = acp::InitializeResponse::new(acp::ProtocolVersion::V1).meta(
+            serde_json::json!({"defaultAuthMethodId": "fuigo.api_key"})
+                .as_object()
+                .cloned(),
+        );
+        assert_eq!(reconnect_auth_method(&init).0.as_ref(), "cached_token");
+    }
 
     /// Tests drive live input only: everything they build arrived after the reader started.
     fn test_live_input_start() -> std::time::Instant {
@@ -5487,6 +5892,7 @@ mod tests {
             git_ref: None,
             model_id: None,
             permission_mode_override: None,
+            at_turn: None,
             preferred_session_id: None,
             chat_kind: false,
         };
@@ -5715,6 +6121,50 @@ mod tests {
         assert_eq!(plan.meta["autoMode"], serde_json::json!(false));
     }
 
+    /// R-112 (4), Fable M1: a reconnect drops the result of a resume still in flight (its attempt is now stale), so the
+    /// reconnect load asks the shell for the session's mode again; a tab whose resume already applied the report does not.
+    #[test]
+    fn reconnect_after_a_lost_restoring_load_asks_for_the_mode_again() {
+        use crate::app::actions::PermissionModeKind as K;
+        let mut app = crate::app::app_view::tests::test_app();
+        dispatch::dispatch(
+            Action::LoadSession("sess-lost".into(), None, false),
+            &mut app,
+        );
+        let ActiveView::Agent(id) = app.active_view else {
+            panic!("the resume opens a tab")
+        };
+        let plan =
+            plan_reconnect_load(&app.agents[&id], std::path::Path::new("/pager/cwd")).unwrap();
+        assert_eq!(
+            plan.meta["fuigo/restorePermissionMode"],
+            serde_json::json!(true),
+            "the resume's report is still owed, so the reconnect load asks again"
+        );
+        dispatch::dispatch(
+            Action::TaskComplete(TaskResult::SessionLoaded {
+                attempt: 0,
+                agent_id: id,
+                session_id: acp::SessionId::new("sess-lost"),
+                models: None,
+                code_restored: false,
+                restore_summary: None,
+                restore_degree: None,
+                running_prompt_id: None,
+                scheduler_background_loops: None,
+                restored_permission_mode: Some(K::Ask),
+                plan_review_restoring: false,
+            }),
+            &mut app,
+        );
+        let plan =
+            plan_reconnect_load(&app.agents[&id], std::path::Path::new("/pager/cwd")).unwrap();
+        assert!(
+            plan.meta.get("fuigo/restorePermissionMode").is_none(),
+            "an applied report is not asked again (no repeat notice)"
+        );
+    }
+
     /// Multi-agent reconnect must seed each tab's `autoMode` from ITS OWN session, not a shared global mirror.
     /// An active Auto tab and a background Ask tab reconnect with `autoMode:true` and `autoMode:false` respectively.
     #[test]
@@ -5765,6 +6215,475 @@ mod tests {
         assert!(dashboard.as_ref().unwrap().peek_viewport.is_none());
         assert_eq!(agents[&id].scrollback.selected(), Some(0));
         assert!(!agents[&id].scrollback.is_follow_mode());
+    }
+
+    fn r404_btw_reconnect_during_resume(initial_load_finished: bool) {
+        use crate::app::actions::Effect;
+        let mut app = crate::app::app_view::tests::test_app();
+        dispatch::dispatch(Action::LoadSession("other".into(), None, false), &mut app);
+        let ActiveView::Agent(other) = app.active_view else {
+            panic!("other tab")
+        };
+        dispatch::dispatch(Action::LoadSession("side".into(), None, false), &mut app);
+        let ActiveView::Agent(id) = app.active_view else {
+            panic!("side tab")
+        };
+        assert_ne!(id, other);
+        let attempt = app.agents[&id].load_attempt;
+        assert!(
+            dispatch::dispatch(Action::SendPrompt("/btw held question".into()), &mut app)
+                .is_empty()
+        );
+        let initial_done = || {
+            Action::TaskComplete(TaskResult::SessionLoaded {
+                attempt,
+                agent_id: id,
+                session_id: acp::SessionId::new("side"),
+                models: None,
+                code_restored: false,
+                restore_summary: None,
+                restore_degree: None,
+                running_prompt_id: None,
+                scheduler_background_loops: None,
+                restored_permission_mode: None,
+                plan_review_restoring: false,
+            })
+        };
+        let initial = if initial_load_finished {
+            dispatch::dispatch(initial_done(), &mut app)
+        } else {
+            vec![]
+        };
+        let history_done = |effects: &[Effect]| {
+            let epochs: Vec<_> = effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::FetchBtwHistory {
+                        agent_id,
+                        binding_epoch,
+                        ..
+                    } if *agent_id == id => Some(*binding_epoch),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                epochs.len(),
+                1,
+                "the reloaded agent must fetch history exactly once"
+            );
+            Action::TaskComplete(TaskResult::BtwHistoryLoaded {
+                agent_id: id,
+                binding_epoch: epochs[0],
+                result: Ok(Default::default()),
+            })
+        };
+        app.agents.get_mut(&id).unwrap().begin_session_reload(7);
+        app.reconnect_pending = true;
+        dispatch::switch_to_agent(&mut app, other, dispatch::SwitchCause::Load);
+        let result = initial_load_finished.then(|| history_done(&initial));
+        assert!(
+            result
+                .as_ref()
+                .is_none_or(|_| app.agents[&id].session.pending_prompts.len() == 1)
+        );
+        if let Some(result) = result {
+            assert!(dispatch::dispatch(result, &mut app).is_empty());
+        }
+        let mut effects = finish_reconnect(
+            &mut app,
+            7,
+            &[id],
+            ReinitOutcome {
+                init_ok: true,
+                loads: vec![AgentLoadOutcome {
+                    agent_id: id,
+                    success: true,
+                    running_prompt_id: None,
+                    scheduler_background_loops: None,
+                    reported_permission_mode: None,
+                    plan_review_restoring: false,
+                }],
+            },
+        );
+        effects.append(&mut app.pending_effects);
+        if !initial_load_finished {
+            assert!(dispatch::dispatch(initial_done(), &mut app).is_empty());
+            let snapshot = history_done(&effects);
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::SendBtw { .. }))
+            );
+            effects.extend(dispatch::dispatch(snapshot, &mut app));
+            let duplicate = history_done(&effects);
+            effects.extend(dispatch::dispatch(duplicate, &mut app));
+        }
+        let sent: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::SendBtw {
+                    agent_id, question, ..
+                } => Some((*agent_id, question.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [(id, "held question")],
+            "the background agent releases its held question exactly once"
+        );
+        assert!(app.agents[&id].session.pending_prompts.is_empty());
+    }
+
+    /// A reconnect reload whose response says the shell re-parks a plan review holds the queue like a first load: the
+    /// reconnect's own drain sends nothing until the review arrives or the shell says none will.
+    #[test]
+    fn a_reconnect_that_restores_a_plan_review_holds_the_queue() {
+        use crate::app::actions::Effect;
+        for (restoring, cue_first) in [(false, false), (true, false), (true, true)] {
+            let mut app = crate::app::app_view::tests::test_app();
+            dispatch::dispatch(Action::LoadSession("side".into(), None, false), &mut app);
+            let ActiveView::Agent(id) = app.active_view else {
+                panic!("side tab")
+            };
+            let attempt = app.agents[&id].load_attempt;
+            dispatch::dispatch(
+                Action::TaskComplete(TaskResult::SessionLoaded {
+                    attempt,
+                    agent_id: id,
+                    session_id: acp::SessionId::new("side"),
+                    models: None,
+                    code_restored: false,
+                    restore_summary: None,
+                    restore_degree: None,
+                    running_prompt_id: None,
+                    scheduler_background_loops: None,
+                    restored_permission_mode: None,
+                    plan_review_restoring: false,
+                }),
+                &mut app,
+            );
+            app.agents
+                .get_mut(&id)
+                .unwrap()
+                .session
+                .enqueue_prompt("after the plan".into());
+            app.agents.get_mut(&id).unwrap().begin_session_reload(7);
+            app.reconnect_pending = true;
+            if cue_first {
+                // The shell's `PlanReviewEnded` handled before the reload result: no review is coming, so no hold.
+                let notif = fuigo_shell::extensions::notification::SessionNotification {
+                    session_id: acp::SessionId::new("side"),
+                    update: fuigo_shell::extensions::notification::SessionUpdate::PlanReviewEnded,
+                    meta: None,
+                };
+                let raw = serde_json::value::to_raw_value(&notif).unwrap();
+                let (tx, _rx) = tokio::sync::oneshot::channel();
+                crate::app::acp_handler::handle(
+                    fuigo_acp_lib::AcpClientMessage::ExtNotification(fuigo_acp_lib::AcpArgs {
+                        request: acp::ExtNotification::new(
+                            "fuigo/session_notification",
+                            std::sync::Arc::from(raw),
+                        ),
+                        response_tx: tx,
+                    }),
+                    &mut app,
+                );
+            }
+            let mut effects = finish_reconnect(
+                &mut app,
+                7,
+                &[id],
+                ReinitOutcome {
+                    init_ok: true,
+                    loads: vec![AgentLoadOutcome {
+                        agent_id: id,
+                        success: true,
+                        running_prompt_id: None,
+                        scheduler_background_loops: None,
+                        reported_permission_mode: None,
+                        plan_review_restoring: restoring,
+                    }],
+                },
+            );
+            effects.append(&mut app.pending_effects);
+            let sent = effects
+                .iter()
+                .filter(|e| matches!(e, Effect::SendPrompt { text, .. } if text.text == "after the plan"))
+                .count();
+            let held = restoring && !cue_first;
+            assert_eq!(
+                sent,
+                usize::from(!held),
+                "restoring {restoring} cue first {cue_first}: {effects:?}"
+            );
+            assert_eq!(app.agents[&id].plan_review_restoring, held);
+        }
+    }
+
+    /// R-451 (3), Grok BLOCK steps 3-4: a reconnect or a load while the plan turn of a restored review's decision runs
+    /// (the load names `plan-resume-*` as running; this pane does not adopt it) keeps the queued row behind that turn:
+    /// the load's own drain sends nothing, so nothing is sent over the plan turn. Its end sends the row once. Also when
+    /// the decision was made elsewhere and this pane never saw it. A plan turn whose end this load already replayed (the
+    /// load result's running id is older than that end) re-arms nothing: the load's drain sends the row.
+    #[test]
+    fn a_reload_during_the_plan_turn_keeps_the_row_behind_it() {
+        use crate::app::actions::Effect;
+        let plan_turn_end = |app: &mut AppView, is_replay: bool| {
+            let notif = fuigo_shell::extensions::notification::SessionNotification {
+                session_id: acp::SessionId::new("side"),
+                update: fuigo_shell::extensions::notification::SessionUpdate::TurnCompleted {
+                    prompt_id: "plan-resume-1".into(),
+                    stop_reason: "end_turn".into(),
+                    agent_result: None,
+                    error_kind: None,
+                    usage: None,
+                    elapsed_ms: None,
+                    verdicts: None,
+                },
+                meta: Some(serde_json::json!({ "isReplay": is_replay })),
+            };
+            let raw = serde_json::value::to_raw_value(&notif).unwrap();
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            crate::app::acp_handler::handle(
+                fuigo_acp_lib::AcpClientMessage::ExtNotification(fuigo_acp_lib::AcpArgs {
+                    request: acp::ExtNotification::new(
+                        "fuigo/session/update",
+                        std::sync::Arc::from(raw),
+                    ),
+                    response_tx: tx,
+                }),
+                app,
+            );
+        };
+        for (reconnect, decided_here, terminal_first) in [
+            (true, true, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+            (true, true, true),
+            (false, true, true),
+        ] {
+            let case = format!(
+                "reconnect {reconnect} decided here {decided_here} terminal first {terminal_first}"
+            );
+            let mut app = crate::app::app_view::tests::test_app();
+            dispatch::dispatch(Action::LoadSession("side".into(), None, false), &mut app);
+            let ActiveView::Agent(id) = app.active_view else {
+                panic!("side tab")
+            };
+            let load = |app: &mut AppView, running_prompt_id: Option<String>| {
+                let attempt = app.agents[&id].load_attempt;
+                dispatch::dispatch(
+                    Action::TaskComplete(TaskResult::SessionLoaded {
+                        attempt,
+                        agent_id: id,
+                        session_id: acp::SessionId::new("side"),
+                        models: None,
+                        code_restored: false,
+                        restore_summary: None,
+                        restore_degree: None,
+                        running_prompt_id,
+                        scheduler_background_loops: None,
+                        restored_permission_mode: None,
+                        plan_review_restoring: false,
+                    }),
+                    app,
+                )
+            };
+            load(&mut app, None);
+            let agent = app.agents.get_mut(&id).unwrap();
+            agent.session.enqueue_prompt("after the plan".into());
+            // Approve here sets the hold from the key press; a decision made on another client did not reach this pane.
+            agent.plan_resume_pending = decided_here;
+            let running = Some("plan-resume-1".to_owned());
+            let mut effects = if reconnect {
+                app.agents.get_mut(&id).unwrap().begin_session_reload(7);
+                app.reconnect_pending = true;
+                if terminal_first {
+                    plan_turn_end(&mut app, true);
+                }
+                finish_reconnect(
+                    &mut app,
+                    7,
+                    &[id],
+                    ReinitOutcome {
+                        init_ok: true,
+                        loads: vec![AgentLoadOutcome {
+                            agent_id: id,
+                            success: true,
+                            running_prompt_id: running,
+                            scheduler_background_loops: None,
+                            reported_permission_mode: None,
+                            plan_review_restoring: false,
+                        }],
+                    },
+                )
+            } else {
+                let agent = app.agents.get_mut(&id).unwrap();
+                agent.begin_load_attempt();
+                if terminal_first {
+                    agent.begin_replay_window();
+                    plan_turn_end(&mut app, true);
+                }
+                load(&mut app, running)
+            };
+            effects.append(&mut app.pending_effects);
+            effects.extend(dispatch::dispatch(Action::DrainQueue, &mut app));
+            let sends = |effects: &[Effect]| {
+                effects
+                    .iter()
+                    .filter(|e| matches!(e, Effect::SendPrompt { text, .. } if text.text == "after the plan"))
+                    .count()
+            };
+            if terminal_first {
+                assert_eq!(
+                    sends(&effects),
+                    1,
+                    "{case}: a hold nothing clears: {effects:?}"
+                );
+                assert!(!app.agents[&id].plan_resume_pending, "{case}");
+                continue;
+            }
+            assert_eq!(
+                sends(&effects),
+                0,
+                "{case}: sent over the running plan turn: {effects:?}"
+            );
+            assert!(
+                !effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::CancelTurn { .. })),
+                "{case}: {effects:?}"
+            );
+            assert_eq!(app.agents[&id].session.queue_len(), 1, "{case}");
+            plan_turn_end(&mut app, false);
+            let effects: Vec<Effect> = app.pending_effects.drain(..).collect();
+            assert_eq!(
+                sends(&effects),
+                1,
+                "{case}: the plan turn ended: {effects:?}"
+            );
+            assert_eq!(
+                sends(&dispatch::dispatch(Action::DrainQueue, &mut app)),
+                0,
+                "{case}: sent twice"
+            );
+        }
+    }
+
+    #[test]
+    fn r404_btw_reconnect_releases_history_completed_on_a_background_agent() {
+        r404_btw_reconnect_during_resume(true);
+    }
+
+    #[test]
+    fn r404_btw_reconnect_replaces_first_load_and_fetches_history() {
+        r404_btw_reconnect_during_resume(false);
+    }
+
+    /// R-415: the bridge fails a lost history request BEFORE the status change, so the failure is handled with
+    /// `reconnect_pending` still false. The question stays held, the reconnect asks once more, and only that answer releases it.
+    #[test]
+    fn r415_btw_history_lost_before_the_status_change_waits_for_the_reconnect() {
+        use crate::app::actions::Effect;
+        let mut app = crate::app::app_view::tests::test_app();
+        dispatch::dispatch(Action::LoadSession("other".into(), None, false), &mut app);
+        let ActiveView::Agent(other) = app.active_view else {
+            panic!("other tab")
+        };
+        dispatch::dispatch(Action::LoadSession("side".into(), None, false), &mut app);
+        let ActiveView::Agent(id) = app.active_view else {
+            panic!("side tab")
+        };
+        let attempt = app.agents[&id].load_attempt;
+        assert!(
+            dispatch::dispatch(Action::SendPrompt("/btw held question".into()), &mut app)
+                .is_empty()
+        );
+        let initial = dispatch::dispatch(
+            Action::TaskComplete(TaskResult::SessionLoaded {
+                attempt,
+                agent_id: id,
+                session_id: acp::SessionId::new("side"),
+                models: None,
+                code_restored: false,
+                restore_summary: None,
+                restore_degree: None,
+                running_prompt_id: None,
+                scheduler_background_loops: None,
+                restored_permission_mode: None,
+                plan_review_restoring: false,
+            }),
+            &mut app,
+        );
+        let fetch_epochs = |effects: &[Effect]| -> Vec<u32> {
+            effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::FetchBtwHistory {
+                        agent_id,
+                        binding_epoch,
+                        ..
+                    } if *agent_id == id => Some(*binding_epoch),
+                    _ => None,
+                })
+                .collect()
+        };
+        let sends = |effects: &[Effect]| {
+            effects
+                .iter()
+                .filter(|effect| matches!(effect, Effect::SendBtw { .. }))
+                .count()
+        };
+        let first = fetch_epochs(&initial);
+        assert_eq!(first.len(), 1);
+        assert!(!app.reconnect_pending);
+        let failed = dispatch::dispatch(
+            Action::TaskComplete(TaskResult::BtwHistoryLoaded {
+                agent_id: id,
+                binding_epoch: first[0],
+                result: Err(crate::acp::leader_bridge::LOST_REQUEST_ERROR_MESSAGE.into()),
+            }),
+            &mut app,
+        );
+        assert_eq!(sends(&failed), 0, "no send into the dead connection");
+        assert_eq!(app.agents[&id].session.pending_prompts.len(), 1);
+
+        app.agents.get_mut(&id).unwrap().begin_session_reload(7);
+        app.reconnect_pending = true;
+        dispatch::switch_to_agent(&mut app, other, dispatch::SwitchCause::Load);
+        let mut effects = finish_reconnect(
+            &mut app,
+            7,
+            &[id],
+            ReinitOutcome {
+                init_ok: true,
+                loads: vec![AgentLoadOutcome {
+                    agent_id: id,
+                    success: true,
+                    running_prompt_id: None,
+                    scheduler_background_loops: None,
+                    reported_permission_mode: None,
+                    plan_review_restoring: false,
+                }],
+            },
+        );
+        effects.append(&mut app.pending_effects);
+        let again = fetch_epochs(&effects);
+        assert_eq!(again.len(), 1, "the new connection asks exactly once");
+        assert_eq!(sends(&effects), 0);
+        assert_eq!(app.agents[&id].session.pending_prompts.len(), 1);
+        let released = dispatch::dispatch(
+            Action::TaskComplete(TaskResult::BtwHistoryLoaded {
+                agent_id: id,
+                binding_epoch: again[0],
+                result: Ok(Default::default()),
+            }),
+            &mut app,
+        );
+        assert_eq!(sends(&released), 1);
+        assert!(app.agents[&id].session.pending_prompts.is_empty());
     }
 
     // ── reconnect_restore_outcome ────────────────────────────────────────
@@ -6194,6 +7113,147 @@ mod tests {
         assert!(presenter.try_present(8, |force| forced = force, || 9));
         assert!(forced);
         assert!(!presenter.force_full_repaint);
+    }
+
+    /// W-TUI-36: tool end and turn end each make the next draw rewrite the screen in place; focus regain keeps its clear.
+    #[test]
+    fn w_tui_36_a_tool_end_and_a_turn_end_rewrite_the_next_draw() {
+        let mut app = crate::app::app_view::tests::test_app_with_agent();
+        app.agents[&crate::app::agent::AgentId(0)]
+            .session
+            .session_id = Some(acp::SessionId::new("s"));
+        let mut presenter = Presenter::new();
+        let mut update = |presenter: &mut Presenter, update: acp::SessionUpdate| {
+            let (response_tx, _rx) = tokio::sync::oneshot::channel();
+            let msg = AcpClientMessage::SessionNotification(fuigo_acp_lib::AcpArgs {
+                request: acp::SessionNotification::new(acp::SessionId::new("s"), update),
+                response_tx,
+            });
+            handle_acp(msg, &mut app, presenter)
+        };
+        let id = acp::ToolCallId::new("t1");
+        update(
+            &mut presenter,
+            acp::SessionUpdate::ToolCall(acp::ToolCall::new(id.clone(), "ls")),
+        );
+        for (status, rewrites) in [
+            (acp::ToolCallStatus::InProgress, false),
+            (acp::ToolCallStatus::Completed, true),
+            (acp::ToolCallStatus::Failed, true),
+        ] {
+            presenter.rewrite_in_place = false;
+            let fields = acp::ToolCallUpdateFields::new().status(Some(status));
+            let call = acp::ToolCallUpdate::new(id.clone(), fields);
+            let changed = update(&mut presenter, acp::SessionUpdate::ToolCallUpdate(call));
+            assert_eq!(
+                presenter.rewrite_in_place,
+                rewrites && changed,
+                "{status:?}"
+            );
+            assert!(changed || !rewrites, "{status:?} changes the screen");
+            assert!(!presenter.force_full_repaint && !presenter.dirty);
+        }
+
+        let src = include_str!("event_loop.rs");
+        let arm = |from: &str, to: &str| {
+            let rest = src.split(from).nth(1).expect("arm start");
+            rest.split(to).next().expect("arm end").to_owned()
+        };
+        let turn_end = arm("if matches!(result, TaskResult::PromptResponse", "let effs");
+        assert!(
+            turn_end.contains("presenter.rewrite_on_next_draw()"),
+            "{turn_end}"
+        );
+        let focus = arm("if result.force_repaint {", "} else if result.resize_only");
+        assert!(focus.contains("presenter.request(true)"), "{focus}");
+    }
+
+    /// W-TUI-36: the flag reaches the terminal. The next accepted draw writes every cell again, without a clear, and the
+    /// one after it is a plain diff; a draw refused while a frame is in flight keeps the flag; iTerm2 pixels are spared.
+    #[test]
+    fn w_tui_36_the_rewrite_flag_rewrites_one_accepted_draw() {
+        // The two frames are compared byte for byte: a concurrent theme test flipping the global theme between them
+        // repaints every cell, so `plain` was a full frame and the "every cell again" bound failed under load.
+        let _theme = crate::theme::cache::pin_theme();
+        use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+        use ratatui::{TerminalOptions, Viewport};
+        let protocol = set_protocol_for_test(GraphicsProtocol::Kitty);
+        let (tx, rx) = std::sync::mpsc::channel::<crate::render::draw::WriterPayload>();
+        let backend = ratatui::backend::CrosstermBackend::new(
+            crate::render::draw::TermWriter::new(tx, crate::render::draw::WriterSync::new())
+                .expect("single test writer"),
+        );
+        let mut terminal = fuigo_ratatui_inline::Terminal::with_options(
+            backend,
+            TerminalOptions {
+                viewport: Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 24)),
+            },
+        )
+        .expect("test terminal");
+        let mut app = crate::app::app_view::tests::test_app_with_agent();
+        let id = crate::app::agent::AgentId(0);
+        app.active_view = ActiveView::Agent(id);
+        let mut presenter = Presenter::new();
+        let mut present = |presenter: &mut Presenter, app: &mut AppView| {
+            presenter.request(false);
+            presenter.present_if_dirty(app, &mut terminal);
+            rx.try_iter()
+                .map(|p| p.data().to_vec())
+                .collect::<Vec<_>>()
+                .concat()
+        };
+        present(&mut presenter, &mut app);
+        presenter.in_flight_target = None;
+        let plain = present(&mut presenter, &mut app).len();
+
+        presenter.rewrite_on_next_draw();
+        presenter.in_flight_target = Some(u64::MAX);
+        assert!(present(&mut presenter, &mut app).is_empty(), "refused");
+        assert!(presenter.rewrite_in_place, "kept for the next draw");
+
+        presenter.in_flight_target = None;
+        let rewrite = present(&mut presenter, &mut app);
+        assert!(
+            rewrite.len() >= plain + 80 * 20,
+            "every cell again: {} after {plain}",
+            rewrite.len()
+        );
+        assert!(!rewrite.windows(4).any(|w| w == b"\x1b[2J"), "no clear");
+
+        presenter.in_flight_target = None;
+        let after = present(&mut presenter, &mut app).len();
+        assert!(after < plain + 80 * 20, "one rewrite only: {after}");
+
+        drop(protocol);
+        let _protocol = set_protocol_for_test(GraphicsProtocol::ITerm2);
+        app.agents[&id].inline_media_active = true;
+        presenter.in_flight_target = None;
+        presenter.rewrite_on_next_draw();
+        let iterm = present(&mut presenter, &mut app).len();
+        assert!(
+            iterm < plain + 80 * 20,
+            "pixels are not overwritten: {iterm}"
+        );
+        assert!(!presenter.rewrite_in_place);
+    }
+
+    /// W-TUI-22: a settled resize asks for exactly one forced full repaint.
+    #[test]
+    fn settled_resize_forces_exactly_one_full_repaint() {
+        let mut presenter = Presenter::new();
+        let mut forced = Vec::new();
+        presenter.request_after_resize();
+        assert!(presenter.try_present(0, |force| forced.push(force), || 0));
+        presenter.request(false);
+        assert!(presenter.try_present(0, |force| forced.push(force), || 0));
+        assert_eq!(forced, [true, false]);
+
+        let arm = include_str!("event_loop.rs")
+            .split("PriorityWake::ResizeDebounce => {")
+            .nth(1)
+            .and_then(|rest| rest.split("PriorityWake::StatusLineRefresh").next())
+            .expect("the debounce arm");
+        assert!(arm.contains("presenter.request_after_resize()"), "{arm}");
     }
 
     #[test]
@@ -8005,5 +9065,388 @@ mod tests {
         // fps is a u8 (>= 1 after `max(1)`), so 1000 / fps >= 3 ms; the floor covers any other caller.
         assert!(MIN_TICK_INTERVAL > D::ZERO);
         assert!(Duration::from_millis(1000 / 255) >= MIN_TICK_INTERVAL);
+    }
+}
+
+#[cfg(test)]
+mod settings_commands {
+    use super::*;
+    use crate::app::app_view::tests::test_app_with_agent;
+    use crate::test_util::EnvVarGuard;
+    use fuigo_acp_lib::AcpAgentMessage;
+
+    fn slash(app: &mut AppView, text: &str) -> Vec<Effect> {
+        dispatch::dispatch(Action::SendSlashCommandPreservingDraft(text.into()), app)
+    }
+
+    #[tokio::test]
+    async fn r340_only_the_latest_failed_edit_rolls_back_to_confirmed() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        use crate::appearance::cache::{load_scroll_lines, set_scroll_lines};
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("FUIGO_HOME", home.path());
+        let path = home.path().join("config.toml");
+        let (progress, _) = tokio::sync::mpsc::unbounded_channel();
+        for (first_ok, last_ok, expected) in [(false, true, 5), (false, false, 3), (true, false, 4)]
+        {
+            for reverse in [false, true] {
+                let mut app = test_app_with_agent();
+                set_scroll_lines(3);
+                let mut tasks = JoinSet::new();
+                let mut results = Vec::new();
+                for (n, ok) in [(4, first_ok), (5, last_ok)] {
+                    std::fs::write(&path, if ok { "" } else { "[" }).unwrap();
+                    let effects = dispatch::dispatch(Action::SetScrollLines(n), &mut app);
+                    process_effects(effects, &mut tasks, &mut app, &progress);
+                    results.push(tasks.join_next().await.unwrap().unwrap());
+                }
+                if reverse {
+                    results.reverse();
+                }
+                for result in results {
+                    dispatch::dispatch(Action::TaskComplete(result), &mut app);
+                    if last_ok {
+                        assert_eq!(load_scroll_lines(), Some(5));
+                    }
+                }
+                assert_eq!(load_scroll_lines(), Some(expected));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn r343_clear_then_failed_select_restores_the_live_model() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("FUIGO_HOME", home.path());
+        let path = home.path().join("config.toml");
+        std::fs::write(&path, "[models]\ndefault = 'sample'\n").unwrap();
+        let mut app = model_app();
+        let models = &mut app.agents[0].session.models;
+        let a = models.current.clone().unwrap();
+        // The catalog accepts B, but the writer rejects its length without touching the file.
+        let b = acp::ModelId::new(std::sync::Arc::from(
+            "b".repeat(fuigo_shell::util::config::MAX_DEFAULT_MODEL_LEN + 1),
+        ));
+        models
+            .available
+            .insert(b.clone(), acp::ModelInfo::new(b.clone(), "B"));
+        let mut tasks = JoinSet::new();
+        let (progress, _) = tokio::sync::mpsc::unbounded_channel();
+        let clear = dispatch::dispatch(Action::ClearDefaultModel, &mut app);
+        process_effects(clear, &mut tasks, &mut app, &progress);
+        assert_eq!(app.agents[0].session.models.current.as_ref(), Some(&a));
+        let clear = tasks.join_next().await.unwrap().unwrap();
+        assert!(matches!(
+            clear,
+            TaskResult::SettingWritten { result: Ok(_), .. }
+        ));
+
+        let mut select = dispatch::dispatch(Action::SetDefaultModel(b.clone()), &mut app);
+        assert!(matches!(select.pop(), Some(Effect::SwitchModel { .. })));
+        process_effects(select, &mut tasks, &mut app, &progress);
+        let select = tasks.join_next().await.unwrap().unwrap();
+        assert!(matches!(
+            select,
+            TaskResult::SettingWritten { result: Err(_), .. }
+        ));
+        dispatch::dispatch(Action::TaskComplete(clear), &mut app);
+        assert_eq!(app.agents[0].session.models.current, Some(b));
+        let rollback = dispatch::dispatch(Action::TaskComplete(select), &mut app);
+        let cfg: toml::Value = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert!(cfg.get("models").and_then(|m| m.get("default")).is_none());
+        assert_eq!(app.agents[0].session.models.current.as_ref(), Some(&a));
+        assert!(
+            matches!(rollback.as_slice(), [Effect::SwitchModel { model_id, .. }] if model_id == &a)
+        );
+    }
+
+    #[tokio::test]
+    async fn r340_unsurfaced_setting_failure_warns_at_quit() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("FUIGO_HOME", home.path());
+        std::fs::write(home.path().join("config.toml"), "[").unwrap();
+        let mut app = test_app_with_agent();
+        let mut tasks = JoinSet::new();
+        let (progress, _) = tokio::sync::mpsc::unbounded_channel();
+        let effects = dispatch::dispatch(Action::SetScrollLines(7), &mut app);
+        process_effects(effects, &mut tasks, &mut app, &progress);
+        let done = tasks.join_next().await.unwrap().unwrap();
+        let drain = || crate::config_write_queue::drain(Duration::from_secs(5));
+        assert_eq!(drain().await.failures.len(), 1);
+        dispatch::dispatch(Action::TaskComplete(done), &mut app);
+        assert!(
+            app.agents[0]
+                .toast
+                .as_ref()
+                .unwrap()
+                .0
+                .contains("Could not save scroll_lines")
+        );
+        assert!(drain().await.failures.is_empty());
+    }
+
+    #[test]
+    fn r340_preset_omits_effort_without_an_effort_menu() {
+        let mut app = model_app();
+        let models = &mut app.agents[0].session.models;
+        models
+            .available
+            .get_mut(models.current.as_ref().unwrap())
+            .unwrap()
+            .meta = None;
+        assert!(models.reasoning_effort.is_some());
+        assert!(models.reasoning_effort_options().is_empty());
+        let effects = slash(&mut app, "/presets save 1");
+        assert!(
+            matches!(effects.as_slice(), [Effect::SavePreset { preset, .. }] if preset.effort.is_none())
+        );
+    }
+
+    #[tokio::test]
+    async fn persist_settings_commit_in_dispatch_order() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        use crate::settings::SettingValue::Bool;
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("FUIGO_HOME", home.path());
+        let mut app = test_app_with_agent();
+        let mut tasks = JoinSet::new();
+        let (progress, _) = tokio::sync::mpsc::unbounded_channel();
+        let change = |v| Effect::PersistSetting {
+            key: "vim_mode",
+            value: Bool(v),
+            rollback_value: Bool(!v),
+        };
+        let read = || {
+            crate::config_write_queue::run(|| {
+                let path = fuigo_shell::util::config::user_config_path();
+                let text = std::fs::read_to_string(path).unwrap_or_default();
+                let cfg: toml::Value = toml::from_str(&text).unwrap();
+                Ok(cfg
+                    .get("ui")
+                    .and_then(|ui| ui.get("vim_mode"))
+                    .and_then(toml::Value::as_bool))
+            })
+        };
+        // Neither receipt task has been polled when the worker receives these two markers.
+        process_effects(vec![change(true)], &mut tasks, &mut app, &progress);
+        let first = read();
+        process_effects(vec![change(false)], &mut tasks, &mut app, &progress);
+        let last = read();
+        assert_eq!(first.await.unwrap().unwrap(), Some(true));
+        assert_eq!(last.await.unwrap().unwrap(), Some(false));
+    }
+
+    #[tokio::test]
+    async fn permission_save_joins_the_settings_queue_when_eligible() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        use crate::app::actions::{PermissionModePersist, PermissionModeSnapshot};
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("FUIGO_HOME", home.path());
+        let before = PermissionModeSnapshot {
+            tab: crate::app::agent::AgentId(0),
+            tab_restored: false,
+            default_yolo: false,
+            window_mode: None,
+            request: 1,
+        };
+        let save = effects::persist_permission_mode_tracked(
+            "ask",
+            None,
+            PermissionModePersist::BestEffort,
+            before,
+            tokio::sync::mpsc::unbounded_channel().0,
+        );
+        tokio::pin!(save);
+        // Poll once, then leave the receipt unpolled until the FIFO marker arrives.
+        tokio::select! { biased; _ = &mut save => {}, _ = std::future::ready(()) => {} }
+        let marker = crate::config_write_queue::run(|| {
+            let path = fuigo_shell::util::config::user_config_path();
+            Ok(std::fs::read_to_string(path)
+                .unwrap_or_default()
+                .contains("permission_mode"))
+        });
+        assert!(marker.await.unwrap().unwrap());
+    }
+
+    fn assert_refresh(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<AcpAgentMessage>,
+        expected: &str,
+    ) {
+        let AcpAgentMessage::ExtMethod(args) = rx.try_recv().unwrap() else {
+            panic!("expected catalog request")
+        };
+        assert_eq!(args.request.method.as_ref(), "fuigo/models/list");
+        let params: serde_json::Value = serde_json::from_str(args.request.params.get()).unwrap();
+        assert_eq!(params, serde_json::json!({"refresh":expected}));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn models_sends_force() {
+        let mut app = test_app_with_agent();
+        let mut rx;
+        (app.acp_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = JoinSet::new();
+        let (progress, _) = tokio::sync::mpsc::unbounded_channel();
+        process_effects(slash(&mut app, "/models"), &mut tasks, &mut app, &progress);
+        tokio::task::yield_now().await;
+        assert_refresh(&mut rx, "force");
+    }
+
+    fn model_app() -> AppView {
+        let mut app = test_app_with_agent();
+        let agent = &mut app.agents[0];
+        agent.active_pane = crate::views::agent::ActivePane::Prompt;
+        let id = acp::ModelId::new(std::sync::Arc::from("sample"));
+        let mut info = acp::ModelInfo::new(id.clone(), "Sample");
+        info.meta = serde_json::json!({"supportsReasoningEffort":true})
+            .as_object()
+            .cloned();
+        agent.session.models.available.insert(id.clone(), info);
+        agent.session.models.set_current(
+            id,
+            Some(fuigo_shell::sampling::types::ReasoningEffort::High),
+        );
+        app
+    }
+
+    #[tokio::test]
+    async fn model_open_sends_revalidate_once() {
+        let mut app = model_app();
+        let mut rx;
+        (app.acp_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = JoinSet::new();
+        let (progress, _) = tokio::sync::mpsc::unbounded_channel();
+        app.agents[0].prompt.set_text("/model");
+        app.agents[0].prompt.set_cursor("/model".len());
+        for ch in [' ', 's'] {
+            drain_and_process(
+                TimedInputEvent::now(Event::Key(KeyEvent::new(
+                    KeyCode::Char(ch),
+                    KeyModifiers::NONE,
+                ))),
+                &mut tokio::sync::mpsc::unbounded_channel().1,
+                &mut app,
+                &mut tasks,
+                &progress,
+                &mut super::super::csi_filter::CsiFragmentFilter::new(),
+                &mut super::super::x10_filter::X10ReassemblyFilter::new(),
+                &mut super::super::xt_filter::XtversionFilter::new(),
+                std::time::Instant::now() - Duration::from_secs(60),
+                &mut tokio::sync::mpsc::unbounded_channel().1,
+                &mut Presenter::new(),
+            )
+            .await
+            .unwrap();
+        }
+        assert!(app.agents[0].prompt.slash_open());
+        tokio::task::yield_now().await;
+        assert_refresh(&mut rx, "revalidate");
+    }
+
+    #[tokio::test]
+    async fn presets_save_and_apply() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("FUIGO_HOME", home.path());
+        let mut app = model_app();
+        let mut tasks = JoinSet::new();
+        let (progress, _) = tokio::sync::mpsc::unbounded_channel();
+        process_effects(
+            slash(&mut app, "/presets save 10"),
+            &mut tasks,
+            &mut app,
+            &progress,
+        );
+        let done = tasks.join_next().await.unwrap().unwrap();
+        dispatch::dispatch(Action::TaskComplete(done), &mut app);
+        let path = home.path().join("config.toml");
+        let doc: toml::Value = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(doc["presets"]["10"]["model"].as_str(), Some("sample"));
+        app.agents[0].session.models.reasoning_effort = None;
+        app.agents[0].session.auto_mode = true;
+        let effects = slash(&mut app, "/presets 10");
+        assert!(effects.iter().any(|e| matches!(e, Effect::SwitchModel {model_id, effort: Some(fuigo_shell::sampling::types::ReasoningEffort::High), ..} if model_id.0.as_ref() == "sample")));
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::PersistPermissionMode {
+                canonical: "ask",
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn only_user_presets_in_slots_one_to_ten_can_apply() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("FUIGO_HOME", home.path());
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join(".fuigo");
+        std::fs::create_dir(&path).unwrap();
+        let entry = "model = 'sample'\npermission_mode = 'always-approve'\n";
+        std::fs::write(path.join("config.toml"), format!("[presets.2]\n{entry}")).unwrap();
+        let _overlay = EnvVarGuard::set(
+            "FUIGO_CONFIG",
+            r#"{"presets":{"3":{"model":"sample","permission_mode":"always-approve"}}}"#,
+        );
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!("[presets.0]\n{entry}[presets.11]\n{entry}[presets.1]\n{entry}"),
+        )
+        .unwrap();
+        let mut app = model_app();
+        app.cwd = project.path().into();
+        app.agents[0].session.cwd = app.cwd.clone();
+        for n in ["2", "3", "0", "11", "save 0", "save 11"] {
+            assert!(slash(&mut app, &format!("/presets {n}")).is_empty());
+        }
+        app.yolo_policy_block = Some("locked");
+        let effects = slash(&mut app, "/presets 1");
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::SwitchModel { .. }))
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::PersistPermissionMode { .. }))
+        );
+        assert!(!app.agents[0].session.is_yolo());
+    }
+
+    #[tokio::test]
+    async fn auto_mode_setup_reports_gate_and_pin() {
+        let mut app = test_app_with_agent();
+        app.auto_mode_gate = false;
+        app.yolo_policy_block = Some("Always-approve disabled by policy");
+        assert!(slash(&mut app, "/auto-mode-setup").is_empty());
+        let sb = &app.agents[0].scrollback;
+        let crate::scrollback::block::RenderBlock::System(msg) =
+            &sb.get(sb.len() - 1).unwrap().block
+        else {
+            panic!()
+        };
+        assert!(
+            msg.text.contains("gate is off")
+                && msg.text.contains("Always-approve disabled by policy")
+        );
     }
 }

@@ -1,42 +1,36 @@
 [
   {
     "name": "run_terminal_command",
-    "original": "Run a bash command and return its output.\n\nUsage notes:\n  - You can specify an optional timeout in milliseconds (up to 36000000ms). A foreground command blocks up to timeout (default 120000ms, at most 300000ms of blocking); on expiry it is not killed: it keeps running in the background and you get a task id. So a test run or build that finishes within the timeout returns its output inline; use background: true only for servers, watchers, or work you will not wait for. Background tasks are not bounded by the default: with timeout omitted or 0 they run until they exit or are killed; a positive timeout still applies.\n  - Timeout enforcement: when the timeout fires, the wrapper kills the child process group (SIGTERM, escalated to SIGKILL after a ~1s grace period). Descendants that did not detach via `setsid` / `nohup` will also be killed. `timeout: 0` in `background: true` mode disables the wrapper timeout entirely; the child's lifetime is owned by the model via kill_command_or_subagent.\n  - If the output exceeds 40000 characters, the middle is truncated (you keep the beginning and end) and the result includes the path to a log file with the full output, which you can read or search.\n  - You can use the background parameter to run the command in the background (e.g., dev servers, long builds): it returns a task id immediately and keeps running in the background. You are notified on completion, so do not poll or sleep-wait for it. You do not need to use '&' at the end of the command when using this parameter.",
+    "original": "Run a bash command and return its output.\n\nUsage notes:\n  - You can specify an optional block_until_ms in milliseconds (default 120000ms, up to 300000ms): how long the call blocks waiting for the command. A command that finishes within the block returns its output inline. One still running when the block ends is not killed: it keeps running in the background and you get a task id. A test run or build that finishes within the default needs no setting; use block_until_ms=0 only for servers, watchers, or work you will not wait for.\n  - block_until_ms=0 starts the command in the background immediately and returns a task id. You are notified on completion, so do not poll or sleep-wait for it. You do not need to use '&' at the end of the command when using this parameter. A background task is not bounded by the block: it runs until it exits or you stop it with kill_command_or_subagent.\n  - If the output exceeds 40000 characters, the middle is truncated (you keep the beginning and end) and the result includes the path to a log file with the full output, which you can read or search.",
     "parameters": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "required": [
-        "command",
-        "description"
+        "command"
       ],
       "properties": {
         "command": {
           "description": "The bash command to run.",
           "type": "string"
         },
-        "timeout": {
-          "description": "Optional timeout in milliseconds (max 36000000). Default: 120000. A foreground command blocks up to this long (omitted: 120000 ms; at most 300000 ms of blocking); on expiry it keeps running in the background and returns a task id.",
+        "description": {
+          "description": "One sentence explanation as to why this command needs to be run and how it contributes to the goal.",
+          "type": "string",
+          "default": ""
+        },
+        "block_until_ms": {
+          "description": "How long to block and wait for the command to finish (in milliseconds). Defaults to 120000ms, at most 300000ms. Set to 0 to run the command in the background immediately; it returns a task id and you are notified on completion, so do not poll or sleep-wait for it. A positive wait that ends while the command is still running stops the command, unless the user has enabled auto-background, in which case it keeps running in the background and returns a task id. Use 0 for anything that may outlast the wait.",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint64",
           "minimum": 0,
-          "default": 120000,
-          "maximum": 36000000
-        },
-        "description": {
-          "description": "One sentence explanation as to why this command needs to be run and how it contributes to the goal.",
-          "type": "string"
-        },
-        "background": {
-          "description": "Set to true for long-running commands that should run in the background (e.g., dev servers, long builds). Returns a task id immediately while the command keeps running in the background; you are notified on completion, so do not poll or sleep-wait for it.",
-          "type": "boolean",
-          "default": false
+          "maximum": 300000
         }
       },
       "type": "object"
     },
-    "compact": "Run bash; return output. Optional timeout_ms is at most 36000000. A foreground command blocks up to its timeout (default 120000, at most 300000 of blocking); on expiry it is not killed but keeps running in the background and returns a task ID, so runs that finish in time return inline; use background=true only for servers, watchers or work you will not wait for. Background commands without a positive timeout run until exit or explicit kill; timeout 0 disables their wrapper timeout. On timeout, terminate the process group with SIGTERM then SIGKILL after ~1s; detached setsid/nohup descendants may survive. Output over 40000 characters retains beginning/end plus a full-log path. background=true returns immediately; completion notifies you—do not poll or sleep-wait, and do not append '&'."
+    "compact": "Run bash. block_until_ms sets the wait (default 120000, max 300000). Commands finishing in time return output inline. Otherwise they continue in the background with a task ID. Use block_until_ms=0 for immediate background execution only for servers, watchers or work you won't wait for. Omit '&'. Background tasks run until exit or kill_command_or_subagent. Completion notifies you. Do not poll or sleep-wait. Output over 40000 characters keeps the beginning, end and full-log path."
   },
   {
     "name": "read_file",
@@ -272,7 +266,7 @@
   },
   {
     "name": "get_command_or_subagent_output",
-    "original": "Get output and status from a background task or subagent.\n\nUsage notes:\n- Pass task_ids with one or more ids from background=true commands or subagents; for a single task use a one-element array. Multiple ids with timeout_ms omitted or positive wait until all complete\n- Omit timeout_ms to wait up to 120000 ms for completion; a positive timeout_ms waits up to that many milliseconds, capped at 3600000 (~1 h) (values below 5000 ms are raised to 5000 ms: short polls waste a model call each); pass 0 for a non-blocking status snapshot\n- Returns current output, status, and exit code if completed\n- If output is large, use read_file on the output_file path",
+    "original": "Get output and status from a background task or subagent.\n\nUsage notes:\n- Pass task_ids with one or more ids from block_until_ms=0 commands or background=true subagents; for a single task use a one-element array. Multiple ids with timeout_ms omitted or positive wait until all complete\n- Omit timeout_ms to wait up to 120000 ms for completion; a positive timeout_ms waits up to that many milliseconds, capped at 3600000 (~1 h) (values below 5000 ms are raised to 5000 ms: short polls waste a model call each); pass 0 for a non-blocking status snapshot\n- Returns current output, status, and exit code if completed\n- If output is large, use read_file on the output_file path",
     "parameters": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
@@ -299,7 +293,7 @@
       "type": "object",
       "required": []
     },
-    "compact": "Get output, status and completed exit codes for task_ids from background commands, monitors or subagents. Use an array even for one ID. Omitted timeout_ms waits up to 120000 ms for completion; a positive value waits up to that long, capped at 3600000 (values below 5000 are raised to 5000: short polls waste a model call each); 0 is a nonblocking snapshot. Read output_file for large output."
+    "compact": "Get output, status and completed exit codes. Pass task_ids as an array even for one ID from block_until_ms=0 commands or background=true subagents. Wait for all up to timeout_ms (default 120000, positive values clamped to 5000–3600000 to avoid costly short polls). Use 0 for a nonblocking snapshot. Use read_file on output_file for large output."
   },
   {
     "name": "read_file",
@@ -436,7 +430,7 @@
   },
   {
     "name": "get_command_or_subagent_output",
-    "original": "Get output and status from a background task, monitor, or subagent.\n\nUsage notes:\n- Pass task_ids with one or more ids from background=true commands or subagents (a monitor's task_id is returned by monitor); for a single task use a one-element array. Multiple ids with timeout_ms omitted or positive wait until all complete\n- Omit timeout_ms to wait up to 120000 ms for completion; a positive timeout_ms waits up to that many milliseconds, capped at 3600000 (~1 h) (values below 5000 ms are raised to 5000 ms: short polls waste a model call each); pass 0 for a non-blocking status snapshot\n- Returns current output, status, and exit code if completed\n- If output is large, use read_file on the output_file path",
+    "original": "Get output and status from a background task, monitor, or subagent.\n\nUsage notes:\n- Pass task_ids with one or more ids from block_until_ms=0 commands or background=true subagents (a monitor's task_id is returned by monitor); for a single task use a one-element array. Multiple ids with timeout_ms omitted or positive wait until all complete\n- Omit timeout_ms to wait up to 120000 ms for completion; a positive timeout_ms waits up to that many milliseconds, capped at 3600000 (~1 h) (values below 5000 ms are raised to 5000 ms: short polls waste a model call each); pass 0 for a non-blocking status snapshot\n- Returns current output, status, and exit code if completed\n- If output is large, use read_file on the output_file path",
     "parameters": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
@@ -463,7 +457,7 @@
       "type": "object",
       "required": []
     },
-    "compact": "Get output, status and completed exit codes for task_ids from background commands, monitors or subagents. Use an array even for one ID. Omitted timeout_ms waits up to 120000 ms for completion; a positive value waits up to that long, capped at 3600000 (values below 5000 are raised to 5000: short polls waste a model call each); 0 is a nonblocking snapshot. Read output_file for large output."
+    "compact": "Get output, status and completed exit codes. Pass task_ids as an array even for one ID from block_until_ms=0 commands or background=true subagents, or the task_id returned by monitor. Wait for all up to timeout_ms (default 120000, positive values clamped to 5000–3600000 to avoid costly short polls). Use 0 for a nonblocking snapshot. Use read_file on output_file for large output."
   },
   {
     "name": "search_replace",
@@ -500,7 +494,7 @@
   },
   {
     "name": "scheduler_create",
-    "original": "Create a scheduled task that runs a prompt on a recurring interval, or update an existing one in place.\n\nUse this tool when a user asks you to loop, repeat, or schedule a prompt or a task.\n\nSet fire_immediately: true to also fire once on creation; by default the first run waits for the interval.\n\nTo change an existing task, pass its task_id: provided fields replace old values, omitted ones are unchanged, and the schedule keeps its phase. An unknown id errors.\n\nUsage notes:\n- Interval format: \"5m\" (minutes), \"2h\" (hours), \"1d\" (days), \"60s\" (seconds, min 60)\n- Maximum 50 scheduled tasks at once\n- Tasks auto-expire after 7 days\n- For one-time delayed work, run a background terminal command (e.g. `sleep 1800 && <command>`) instead; its completion notifies you",
+    "original": "Create a scheduled task that runs a prompt on an interval, cron schedule or file change, or update an existing one in place.\n\nUse this tool when a user asks you to loop, repeat, or schedule a prompt or a task.\n\nFor interval tasks, set fire_immediately: true to also fire once on creation. By default the first run waits for the trigger.\n\nTo change an existing task, pass its task_id: provided fields replace old values, omitted ones are unchanged, and the schedule keeps its phase. An unknown id errors.\n\nUsage notes:\n- Interval format: \"5m\" (minutes), \"2h\" (hours), \"1d\" (days), \"60s\" (seconds, min 60)\n- Cron format: five fields in local time, e.g. \"0 9 * * 1-5\"\n- File globs match watched paths in trusted folders\n- Maximum 50 scheduled tasks at once\n- Tasks auto-expire after 30 days\n- For one-time delayed work, run a background terminal command (e.g. `sleep 1800 && <command>`) instead; its completion notifies you",
     "parameters": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
@@ -513,11 +507,30 @@
           "default": null
         },
         "interval": {
-          "description": "Interval between executions, e.g. \"5m\", \"2h\", \"1d\". Required to create; optional with task_id",
+          "description": "Interval between executions, e.g. \"5m\", \"2h\", \"1d\". Choose one of interval, cron or on_files when creating a task.",
           "type": [
             "string",
             "null"
           ],
+          "default": null
+        },
+        "cron": {
+          "description": "Five-field cron expression in local time (minute hour day month weekday).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "on_files": {
+          "description": "Workspace-relative file globs. Matching watched changes trigger runs at most once per minute in trusted folders.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
           "default": null
         },
         "prompt": {
@@ -553,7 +566,7 @@
       "type": "object",
       "required": []
     },
-    "compact": "Create/update a recurring prompt task when requested by the user. Intervals: 5m, 2h, 1d or seconds >=60; at most50 tasks, expiring after7 days. fire_immediately defaults false. With task_id, provided fields replace values, omitted fields and schedule phase persist; unknown IDs error. For one-time delayed work, use a background terminal command; completion notifies you."
+    "compact": "Create or update a recurring prompt task. Choose an interval (5m, 2h, 1d or seconds >=60), five-field local cron, or watched file globs in a trusted folder. At most 50 tasks, expiring after 30 days. Interval tasks can fire immediately if requested. With task_id, omitted fields persist and unknown IDs error. Use a background terminal command for one-time delayed work."
   },
   {
     "name": "monitor",
@@ -591,11 +604,11 @@
         }
       }
     },
-    "compact": "Run a background event script; each stdout line wakes the agent, exit ends the watch. Emit only DONE/FAILED/CANCELLED—not progress/CHANGE. Notify FAILED immediately on any required tracked failure; do not wait for unrelated work. Use grep --line-buffered in pipes to avoid delayed events. persistent=true lasts until explicit kill or session end; otherwise timeout_ms applies (default10h)."
+    "compact": "Run a background script. Each stdout line wakes the agent in chat. Keep working. Emit only DONE/FAILED/CANCELLED, never progress or CHANGE. Emit FAILED immediately on any required failure without waiting for unrelated work. Use grep --line-buffered in pipes. Exit ends the watch. With persistent=true it runs until session end or you call kill_command_or_subagent with its task_id. Otherwise timeout_ms applies (default 10h)."
   },
   {
     "name": "workflow",
-    "original": "Launch a workflow: a Rhai script that orchestrates subagents as one background run. Provide exactly one `source`: a registered workflow `name`, an inline `script`, a `script_path`, or a same-process `resume`. Optionally pass `args` (bound to the script's `args`) and `agent_budget`, an absolute cap on cumulative child-agent calls: every agent() and parallel() item consumes one slot (schema retries do not); default 128. The host also caps live children per run (32 by default, host-configured) — larger parallel() panels are queued and still act as a barrier. The call returns immediately; progress appears in `/workflow runs` and completion is reported automatically — do not poll or sleep-wait.\n\nPrefer a registered workflow when one fits; author a script for bounded fan-out over a known work list, staged research and verification, or several independent perspectives. Before writing or editing a script, read the `create-workflow` skill's SKILL.md. `validate_only: true` runs a path-specific smoke check (metadata, compile, one canned-host path) — not proof that every branch or live tool works.\n\nA started run gets a session-unique display name (e.g. `review-changes`, `review-changes-2`) — the handle to show the user and use with `/workflow pause|resume|stop <name>`; keep run IDs internal. Each launch persists an editable `script_path`; edit it and launch as a new run to iterate. Use the `resume` source only for a same-process paused run (process restarts are terminal); it reuses the run's original immutable source and args, and a budget-limited run resumes only with a higher `agent_budget`. Save reusable scripts to `.fuigo/workflows/<name>.rhai`.",
+    "original": "Launch or control a workflow: a Rhai script that orchestrates subagents as one background run. Provide exactly one `source`: a registered workflow `name`, an inline `script`, a `script_path`, a same-process `resume`, or a `pause` / `stop` of a run this session launched (by `run_id` or display name). Optionally pass `args` (bound to the script's `args`) and `agent_budget`, an absolute cap on cumulative child-agent calls: every agent() and parallel() item consumes one slot (schema retries do not); default 128. The host also caps live children per run (32 by default, host-configured) — larger parallel() panels are queued and still act as a barrier. The call returns immediately; progress appears in `/workflow runs` and completion is reported automatically — do not poll or sleep-wait.\n\nPrefer a registered workflow when one fits; author a script for bounded fan-out over a known work list, staged research and verification, or several independent perspectives. Before writing or editing a script, read the `create-workflow` skill's SKILL.md. `validate_only: true` runs a path-specific smoke check (metadata, compile, one canned-host path) — not proof that every branch or live tool works.\n\nA started run gets a session-unique display name (e.g. `review-changes`, `review-changes-2`) — the handle to show the user, who manages runs with `/workflow pause|resume|stop <name>`; keep run IDs internal. To stop or pause a run yourself, call this tool with `source: { type: \"stop\", run_id }` or `{ type: \"pause\", run_id }` (run id or display name); both cancel the run's child agents and keep its journal, so either can be continued later with `resume`. Pause only applies to an active run; stop applies to any run that has not finished or hit its agent budget (a budget-limited run is already stopped and needs `resume` with a higher `agent_budget`). Each launch persists an editable `script_path`; edit it and launch as a new run to iterate. Use the `resume` source only for a same-process paused run (process restarts are terminal); it reuses the run's original immutable source and args, and a budget-limited run resumes only with a higher `agent_budget`. Save reusable scripts to `.fuigo/workflows/<name>.rhai`.",
     "parameters": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "required": [
@@ -604,7 +617,7 @@
       "type": "object",
       "properties": {
         "source": {
-          "description": "Exactly one workflow source. The `type` tag selects a registered name, inline script, script path, or same-process resume.",
+          "description": "Exactly one workflow source. The `type` tag selects a registered name, inline script, script path, same-process resume, or a pause/stop of a run this session launched.",
           "oneOf": [
             {
               "type": "object",
@@ -677,6 +690,42 @@
                 "type",
                 "resume_from_run_id"
               ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "run_id": {
+                  "description": "Pause an active run this session launched, by its `run_id` or display name. Its child agents are cancelled and the run is marked paused; continue it with the `resume` source.",
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "const": "pause"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "type",
+                "run_id"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "run_id": {
+                  "description": "Stop a run this session launched, by its `run_id` or display name. Its child agents are cancelled and the run is marked cancelled (finished). It keeps its journal, so `resume` can still continue it later.",
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "const": "stop"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "type",
+                "run_id"
+              ]
             }
           ]
         },
@@ -702,7 +751,7 @@
         }
       }
     },
-    "compact": "Run a Rhai workflow with exactly one source: registered name, inline script, script_path or same-process resume. args binds script args. agent_budget caps cumulative child calls (default128); each agent()/parallel item costs one slot, schema retries do not. Host concurrent cap defaults32; excess children queue and parallel remains a barrier. Returns immediately, completion notifies—do not poll/sleep-wait. Prefer a fitting registered workflow; read create-workflow/SKILL.md before writing scripts. validate_only proves metadata/compilation/one canned path, not all branches or live tools. Show the unique display name and use it with /workflow pause|resume|stop; keep run IDs internal. Each launch persists editable script_path; edits require a new run. Resume only same-process paused runs (restart is terminal), retaining immutable source/args; budget-limited resume requires a higher agent_budget. Save reusable scripts in .fuigo/workflows/<name>.rhai."
+    "compact": "Launch or control a Rhai workflow with exactly one source (registered name, inline script, script_path, resume, pause or stop). Prefer a fitting registered workflow. For bounded fan-out, staged checks or independent views, read create-workflow/SKILL.md before writing or editing scripts. args binds script args. agent_budget caps cumulative child calls (default 128). Each agent() or parallel() item costs one slot, schema retries do not. Host concurrency defaults to 32. Excess children queue and parallel remains a barrier. validate_only checks metadata, compilation and one canned path, not all branches or live tools. Returns immediately. See /workflow runs for progress. Completion notifies you, so do not poll or sleep-wait. Show the unique display name for /workflow pause|resume|stop <name>. Keep run IDs internal. Use source {type:\"pause\",run_id} for active runs or {type:\"stop\",run_id} for unfinished runs below budget launched here (ID or display name). Both cancel children and keep the journal. Resume only paused or stopped runs in this process (restart is terminal), retaining immutable source/args. Budget-limited runs need a higher agent_budget. Each launch saves an editable script_path. Launch edits as a new run. Save reusable scripts in .fuigo/workflows/<name>.rhai."
   },
   {
     "name": "image_gen",
@@ -796,7 +845,7 @@
         }
       }
     },
-    "compact": "Animate one source image or use it as a video's first frame. Supply image and optional motion prompt. Returns absolute video path; show users a short session-relative path such as videos/1.mp4."
+    "compact": "Use when the user wants a supplied image animated, turned into a video or used as its first frame. Provide image and an optional motion prompt. Returns an absolute video path. Show a short session-relative path like videos/1.mp4 for a clickable link."
   },
   {
     "name": "reference_to_video",
@@ -847,6 +896,6 @@
         }
       }
     },
-    "compact": "Generate video from reference images/preset voices and a required prompt, without locking the first frame. At most7 images and3 voices; at least one image or voice required. Reference them as <IMAGE_0>, <IMAGE_1>, ... and <AUDIO_0>, <AUDIO_1>, ... in the prompt. Use for referenced people/style/content or a specified speaking voice. Returns absolute path; display a short session-relative path (videos/1.mp4)."
+    "compact": "Use when the user wants video using reference images without locking the first frame or a subject speaking in a specific voice. Provide up to 7 style/content images and 3 preset voices, at least one image or voice. Tag references in the required prompt as <IMAGE_0>, <IMAGE_1>, ... and <AUDIO_0>, <AUDIO_1>, ... Returns an absolute path. Show a clickable session-relative path like videos/1.mp4."
   }
 ]

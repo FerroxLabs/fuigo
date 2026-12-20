@@ -106,6 +106,19 @@ pub enum McpCommand {
         /// Server name to check
         name: Option<String>,
     },
+    /// Start an MCP server and list its tools with their arguments (`?` marks an optional one); also fills its tool cache
+    ListTools {
+        /// Server name
+        name: String,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign in to an HTTP or SSE MCP server; the sign-in URL is also printed, in case no browser opens
+    Login {
+        /// Server name
+        name: String,
+    },
 }
 
 #[derive(Debug, Subcommand, Clone)]
@@ -215,6 +228,8 @@ pub async fn run(mcp_args: McpArgs) -> Result<()> {
             action: McpApprovalsCommand::Reset,
         } => run_approvals_reset(),
         McpCommand::Doctor { json, name } => run_doctor(json, name).await,
+        McpCommand::ListTools { name, json } => run_list_tools(&name, json).await,
+        McpCommand::Login { name } => run_login(&name).await,
     }
 }
 
@@ -420,6 +435,8 @@ async fn run_add(args: AddArgs) -> Result<()> {
         tool_timeout_sec: None,
         tool_timeouts: None,
         expose_image_base64: None,
+        lazy: None,
+        share: None,
         untrusted_source: false,
         campaign_source: false,
     };
@@ -590,6 +607,7 @@ fn resolve_add(args: &AddArgs) -> Result<ResolvedAdd> {
                     transport_type: (transport == McpTransport::Sse).then(|| "sse".to_string()),
                     bearer_token_env_var: None,
                     bearer_token_file: None,
+                    headers_helper: None,
                     headers: (!headers.is_empty()).then_some(headers),
                     oauth_client_id: None,
                     oauth_client_secret_env_var: None,
@@ -822,7 +840,7 @@ async fn run_set_enabled(name: &str, enabled: bool) -> Result<()> {
         fuigo_shell::util::config::CampaignApproval::Clear
     };
 
-    let modified = fuigo_shell::util::config::save_mcp_server_enabled_in(
+    let modified = fuigo_shell::util::config::save_mcp_server_enabled_cli(
         name,
         enabled,
         &cwd,
@@ -947,6 +965,7 @@ async fn run_remove(name: &str, requested_scope: Option<McpScope>) -> Result<()>
         );
         std::process::exit(1);
     }
+    fuigo_shell::mcp_doctor::forget_cached_tools(&path, name);
 
     fuigo_tty_utils::cli_println!(
         "Removed MCP server '{}' from {} config",
@@ -970,6 +989,68 @@ async fn run_remove(name: &str, requested_scope: Option<McpScope>) -> Result<()>
         );
     }
 
+    Ok(())
+}
+
+/// A refused or failed standalone start as one error line plus its hint.
+fn check_error(name: &str, check: fuigo_shell::mcp_doctor::Check) -> anyhow::Error {
+    let mut text = format!("MCP server '{name}': {}", check.label);
+    if let Some(detail) = check.detail.filter(|d| !d.is_empty()) {
+        text.push_str(&format!(" ({detail})"));
+    }
+    if let Some(hint) = check.hint {
+        text.push_str(&format!("\n{hint}"));
+    }
+    anyhow::anyhow!("{}", fuigo_tty_utils::untrusted(text))
+}
+
+async fn run_list_tools(name: &str, json: bool) -> Result<()> {
+    let listed = fuigo_shell::mcp_doctor::list_tools(&current_dir_or_exit(), name)
+        .await
+        .map_err(|check| check_error(name, check))?;
+    if json {
+        fuigo_tty_utils::cli_println!("{}", serde_json::to_string_pretty(&listed)?);
+        return Ok(());
+    }
+    if listed.tools.is_empty() {
+        fuigo_tty_utils::cli_println!(
+            "MCP server '{}' has no tools.",
+            fuigo_tty_utils::untrusted(name)
+        );
+    }
+    for (signature, description) in listed.summaries() {
+        fuigo_tty_utils::cli_println!("{}", fuigo_tty_utils::untrusted(signature));
+        if !description.is_empty() {
+            fuigo_tty_utils::cli_println!("    {}", fuigo_tty_utils::untrusted(description));
+        }
+    }
+    Ok(())
+}
+
+/// The URL is server-supplied and copied by hand: escaped, not scrubbed, and never cut as `untrusted` would.
+fn sign_in_text(url: &str) -> String {
+    format!(
+        "Opening your browser to sign in. If it does not open, visit:\n{}",
+        fuigo_tty_utils::escape_unsafe_display(url)
+    )
+}
+
+async fn run_login(name: &str) -> Result<()> {
+    use fuigo_shell::mcp_doctor::{McpLogin, login};
+
+    let show_url = Box::new(|url: &str| {
+        fuigo_tty_utils::cli_eprintln!("{}", sign_in_text(url));
+    });
+    let how = login(&current_dir_or_exit(), name, show_url)
+        .await
+        .map_err(|check| check_error(name, check))?;
+    let name = fuigo_tty_utils::untrusted(name);
+    match how {
+        McpLogin::OAuth => fuigo_tty_utils::cli_println!("Signed in to MCP server '{name}'."),
+        McpLogin::HeadersHelper => fuigo_tty_utils::cli_println!(
+            "MCP server '{name}' signs in with its headers helper; the helper ran and the server connected."
+        ),
+    }
     Ok(())
 }
 
@@ -1055,6 +1136,133 @@ mod tests {
         // Back to the printed definition: approved, so not held.
         std::fs::write(&path, text).unwrap();
         assert!(fuigo_shell::util::config::held_mcp_definition(cwd.path(), "notes").is_none());
+    }
+
+    fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    #[test]
+    fn list_tools_and_login_parse() {
+        let parse = |argv: &[&str]| match crate::app::cli::PagerArgs::try_parse_from(argv)
+            .unwrap()
+            .command
+        {
+            Some(crate::app::cli::Command::Mcp(args)) => args.command,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(
+            parse(&["fuigo", "mcp", "list-tools", "gh", "--json"]),
+            McpCommand::ListTools { name, json: true } if name == "gh"
+        ));
+        assert!(matches!(
+            parse(&["fuigo", "mcp", "login", "gh"]),
+            McpCommand::Login { name } if name == "gh"
+        ));
+    }
+
+    /// MC-03: neither command starts a held definition, and both say how to approve it.
+    #[test]
+    fn list_tools_and_login_refuse_a_held_definition() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = fuigo_test_support::FuigoHome::new();
+        let cwd = tempfile::tempdir().unwrap();
+        held_notes_fixture(home.path());
+        let (listed, login) = block_on(async {
+            (
+                fuigo_shell::mcp_doctor::list_tools(cwd.path(), "notes").await,
+                fuigo_shell::mcp_doctor::login(cwd.path(), "notes", Box::new(|_: &str| {})).await,
+            )
+        });
+        for refusal in [listed.unwrap_err(), login.unwrap_err()] {
+            let text = check_error("notes", refusal).to_string();
+            assert!(text.contains("held"), "{text}");
+            assert!(text.contains("fuigo mcp enable notes"), "{text}");
+        }
+    }
+
+    /// R-180 (4): the URL is copied by hand when no browser opens, so it is whole, and a control character shows.
+    #[test]
+    fn the_sign_in_url_is_never_cut_and_shows_control_characters() {
+        let long = format!("https://as.example/authorize?scope={}", "a".repeat(5000));
+        let text = sign_in_text(&format!("{long}&x=\x1b[2K\u{202e}&state=end"));
+        let shown = format!("\n{long}&x=%1B[2K%E2%80%AE&state=end");
+        assert!(text.ends_with(&shown), "{text}");
+    }
+
+    /// R-131 (5): `fuigo mcp list-tools` fills the tool cache, and `fuigo mcp remove` deletes it with the server.
+    #[cfg(unix)]
+    #[test]
+    fn remove_deletes_the_tool_cache_list_tools_filled() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        const SERVER: &str = r#"
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" in m:
+        r = {"tools": [{"name": "t", "inputSchema": {"type": "object"}}]}
+        if m["method"] == "initialize":
+            r = {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "s", "version": "0"}}
+        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#;
+        let home = fuigo_test_support::FuigoHome::new();
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!(
+                "[mcp_servers.s]\ncommand = \"/usr/bin/python3\"\nargs = [\"-c\", '''{SERVER}''']\n"
+            ),
+        )
+        .unwrap();
+        let cached = || {
+            std::fs::read_dir(home.path().join("mcp").join("tool-cache"))
+                .map_or(0, |entries| entries.count())
+        };
+        block_on(run_list_tools("s", true)).unwrap();
+        assert_eq!(cached(), 1);
+        block_on(run_remove("s", None)).unwrap();
+        assert_eq!(cached(), 0);
+    }
+
+    /// L-314: the command the untrusted-folder hint quotes parses with the real definition, records trust when run,
+    /// and then the hint is gone.
+    #[cfg(unix)]
+    #[test]
+    fn the_untrusted_folder_hint_quotes_a_command_that_grants_trust() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = fuigo_test_support::FuigoHome::new();
+        let _release = fuigo_test_support::EnvGuard::set(fuigo_version::TEST_VERSION_ENV, "1.0.50");
+        let _trust = fuigo_test_support::EnvGuard::unset("FUIGO_FOLDER_TRUST");
+        let _ = home.path();
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir(cwd.path().join(".git")).unwrap();
+        std::fs::create_dir(cwd.path().join(".fuigo")).unwrap();
+        std::fs::write(
+            cwd.path().join(".fuigo").join("config.toml"),
+            "[mcp_servers.repo]\ncommand = \"/bin/false\"\n",
+        )
+        .unwrap();
+        let refusal =
+            || block_on(fuigo_shell::mcp_doctor::list_tools(cwd.path(), "repo")).unwrap_err();
+        let untrusted = refusal();
+        assert_eq!(untrusted.label, "folder untrusted");
+        let hint = untrusted.hint.unwrap();
+        let quoted = hint.split('`').nth(1).expect("a quoted command");
+        let args = crate::app::cli::PagerArgs::try_parse_from(quoted.split(' '))
+            .expect("the quoted command parses");
+        // The launch paths that grant (`app::run`, `headless::run`) need the flag and no subcommand.
+        assert!(args.trust && args.command.is_none(), "{quoted}");
+        fuigo_workspace::folder_trust::grant_folder_trust(cwd.path());
+        assert_ne!(refusal().label, "folder untrusted");
     }
 
     #[test]

@@ -89,6 +89,7 @@ pub(super) fn make_subagent_info(child_sid: &str) -> SubagentInfo {
         workflow_run_id: None,
         context_normalized: false,
         parent_prompt_id: None,
+        parent_subagent_id: None,
         started_at: Instant::now(),
         last_progress_at: Instant::now(),
         finished: false,
@@ -676,6 +677,7 @@ pub(super) fn make_created_ext_notif(
             prompt: prompt.into(),
             human_schedule: human_schedule.into(),
             next_fire_at: next_fire_at.map(str::to_string),
+            paused: false,
         },
         meta: None,
     };
@@ -1517,8 +1519,11 @@ pub(super) fn test_subagent_spawned_for_workflow(
     workflow_run_id: Option<String>,
 ) -> FuigoSessionUpdate {
     FuigoSessionUpdate::SubagentSpawned {
+        background: false,
+        worktree_path: None,
         subagent_id: child_sid.into(),
         parent_session_id: parent_sid.into(),
+        spawned_by: None,
         parent_prompt_id: None,
         child_session_id: child_sid.into(),
         subagent_type: "explore".into(),
@@ -1527,6 +1532,7 @@ pub(super) fn test_subagent_spawned_for_workflow(
         context_normalized: false,
         capability_mode: None,
         workflow_run_id,
+        tool_call_id: None,
         persona: None,
         role: None,
         model: None,
@@ -1923,6 +1929,15 @@ pub(super) fn interaction_resolved_ext(
     let raw = serde_json::value::to_raw_value(&notif).unwrap();
     acp::ExtNotification::new("fuigo/session_notification", std::sync::Arc::from(raw))
 }
+pub(super) fn plan_review_ended_ext(session_id: &str) -> acp::ExtNotification {
+    let notif = SessionNotification {
+        session_id: acp::SessionId::new(session_id),
+        update: FuigoSessionUpdate::PlanReviewEnded,
+        meta: None,
+    };
+    let raw = serde_json::value::to_raw_value(&notif).unwrap();
+    acp::ExtNotification::new("fuigo/session_notification", std::sync::Arc::from(raw))
+}
 pub(super) fn make_git_head_changed_notif(
     session_id: &str,
     branch: Option<&str>,
@@ -2028,6 +2043,7 @@ pub(super) fn send_late_bg_detection(app: &mut AppView, tc_id: &str) {
         output_file: String::new(),
         total_bytes: 11,
         output_delta: None,
+        cwd_after: None,
         was_bare_echo: false,
     };
     let update = agent_client_protocol::SessionUpdate::ToolCallUpdate(
@@ -2307,6 +2323,7 @@ pub(super) fn seed_owner_agent_with_open_modal(app: &mut AppView) {
             source: "local".into(),
             wire_source: McpWireSource::Local,
             plugin_name: None,
+            share_note: None,
             is_managed_gateway: false,
             held_digest: None,
         }],
@@ -2332,6 +2349,9 @@ pub(super) fn make_server_status_notif(
         reason: McpServerStatusReason::Initialized,
         detail: None,
         failure_kind: None,
+        auth_url: None,
+        request_id: None,
+        deferred: false,
         tools,
     };
     let raw = serde_json::value::to_raw_value(&payload).unwrap();

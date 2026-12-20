@@ -140,6 +140,22 @@ fn scrub_unsafe_display_drops_hidden_and_replaces_row_breaks() {
 }
 
 #[test]
+fn scrub_removes_whole_sequences_and_preserves_text_after_lone_escape() {
+    for s in [
+        "\x1b[31mred\x1b[0m",
+        "\u{9b}31mred\u{9b}0m",
+        "\x1b]8;;url\x07red\x1b]8;;\x1b\\",
+    ] {
+        assert_eq!(scrub_unsafe_display(s, Some(' ')), "red");
+        assert_eq!(scrub_unsafe_title(s), "red");
+    }
+    assert_eq!(
+        scrub_unsafe_display("\x1bred\nblue", Some(' ')),
+        " red blue"
+    );
+}
+
+#[test]
 fn scrub_unsafe_display_borrows_clean_text() {
     assert!(matches!(
         scrub_unsafe_display("plain \u{1f600} \u{fe0f}", Some(' ')),
@@ -189,7 +205,7 @@ fn scrub_unsafe_title_keeps_zwj_emoji_and_flags_but_drops_loose_tags() {
     assert_eq!(scrub_unsafe_title(SCOTLAND), SCOTLAND);
     assert_eq!(
         scrub_unsafe_title("a\u{e0041}b\u{00ad}c\u{2028}d\x07\x1b]0;x\x07e\u{202e}f"),
-        "abcd]0;xef"
+        "abcdef"
     );
 }
 
@@ -426,14 +442,14 @@ fn untrusted_fields_cannot_erase_conceal_restyle_or_forge_a_line() {
         );
         assert_eq!(line.matches('\n').count(), 0, "{line:?}");
     }
-    assert_eq!(format!("{}", untrusted("a\r\x1b[Kb\nc")), "a  [Kb c");
+    assert_eq!(format!("{}", untrusted("a\r\x1b[Kb\nc")), "a b c");
     assert_eq!(format!("[{:<6}]", untrusted("a\x1bb")), "[a b   ]");
     assert_eq!(
         format!(
             "{}",
             untrusted(std::path::Path::new("/p/\x1b[8mx").display())
         ),
-        "/p/ [8mx"
+        "/p/x"
     );
 }
 

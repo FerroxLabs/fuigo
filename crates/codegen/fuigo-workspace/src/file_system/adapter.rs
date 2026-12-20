@@ -143,4 +143,30 @@ mod tests {
         drop(adapter);
         client.abort();
     }
+
+    /// R-55: the client's file system is on another machine, so a write through it reports its identity as
+    /// unavailable, never a look at this machine's disk (which may hold an unrelated file at that path).
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test code: a fixture file in a test-owned temp dir"
+    )]
+    #[tokio::test]
+    async fn a_client_write_reports_its_identity_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.txt");
+        std::fs::write(&path, b"a file on the agent host").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let adapter = AcpFsAdapter::new(GatewaySender::new(tx), acp::SessionId::new("r55"));
+        let client = tokio::spawn(async move {
+            while let Some(message) = rx.recv().await {
+                if let fuigo_acp_lib::AcpClientMessage::WriteTextFile(args) = message {
+                    let _ = args.response_tx.send(Ok(acp::WriteTextFileResponse::new()));
+                }
+            }
+        });
+        let identity = adapter.write_file_identity(&path, b"x").await.unwrap();
+        assert_eq!(format!("{identity:?}"), "Some(Unavailable)");
+        drop(adapter);
+        client.abort();
+    }
 }

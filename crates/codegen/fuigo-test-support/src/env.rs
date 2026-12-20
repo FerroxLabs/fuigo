@@ -37,15 +37,12 @@ pub fn fresh_process_home(test_name: &str) -> Option<PathBuf> {
     }
     let home = tempfile::tempdir().expect("isolated test home");
     std::fs::write(home.path().join(FIXTURE), test_name).unwrap();
-    let output = Command::new(std::env::current_exe().expect("test executable"))
+    let output = child_command()
         .args(["--exact", test_name, "--nocapture"])
         .env("FUIGO_HOME", home.path())
         .env(CASE, test_name)
         // Alone in its process, so it may redirect the own-process keys.
         .env(OWN_PROCESS, test_name)
-        .env_remove("FUIGO_CONFIG")
-        .env_remove("FUIGO_CONFIG_PATH")
-        .env_remove("FUIGO_CAMPAIGNS_OVERRIDE")
         .stdin(std::process::Stdio::null())
         // Captured, not inherited: the child's own `running 1 test` / `test result:`
         // lines would otherwise land in the parent's cargo log and can close an
@@ -89,8 +86,13 @@ pub const OWN_PROCESS_KEYS: &[&str] = &[
     "USERPROFILE",
     "FUIGO_CLI_CHAT_PROXY_BASE_URL",
     "FUIGO_API_BASE_URL",
+    // Each changes the folder-trust verdict of every folder, for every test running at that moment.
+    "FUIGO_TEST_VERSION",
+    "FUIGO_FOLDER_TRUST",
     "FUIGO_MODELS_BASE_URL",
     "FUIGO_MODELS_LIST_URL",
+    "FUIGO_AUTO_COMPACT_THRESHOLD_PERCENT",
+    "FUIGO_AUTO_COMPACT_MAX_TOKENS",
     "FUIGO_FEEDBACK_BASE_URL",
     "FUIGO_TRACE_UPLOAD_URL",
     "FUIGO_TRACE_UPLOAD_BUCKET",
@@ -109,6 +111,52 @@ pub const OWN_PROCESS_KEYS: &[&str] = &[
     "OTEL_TRACES_EXPORT_INTERVAL",
     "OTEL_EXPORTER_OTLP_TIMEOUT",
 ];
+
+/// The environment as it was before `main`, captured once by a constructor.
+/// A test that sets a variable for a moment (`FUIGO_CAMPAIGNS=0`, a Flux key, ...) must not hand it to a child that another test spawns meanwhile:
+/// `#[serial]` does not stop a spawn, and a child that inherited one read the wrong settings (a campaign test with an empty set of campaigns)
+/// or routed a helper-model call to the real service (`Unauthorized (401) from https://api.fluxrouter.ai/v1/responses`).
+static PRE_MAIN_ENV: std::sync::OnceLock<Vec<(OsString, OsString)>> = std::sync::OnceLock::new();
+
+#[ctor::ctor]
+fn capture_pre_main_env() {
+    let _ = PRE_MAIN_ENV.set(std::env::vars_os().collect());
+}
+
+/// The Flux key variables (`FLUX_KEY_ENV_VARS` in `fuigo-shell`). A child never starts with one, even when the launching shell
+/// exported it: a prompt hook that finds a key calls the real service (`Unauthorized (401) from https://api.fluxrouter.ai/v1/responses`).
+/// A test that wants one sets it with an explicit edit, which is applied after this.
+const FLUX_KEY_VARS: &[&str] = &["FUIGO_API_KEY", "FUIGO_CODE_API_KEY", "FLUX_API_KEY"];
+
+/// A command for a child of this test binary. It starts from the pre-main environment, never from the parent's current one,
+/// without the Flux keys; what the helper or an explicit edit sets goes on top.
+pub fn child_command() -> Command {
+    clean_command(std::env::current_exe().expect("test executable"))
+}
+
+/// [`child_command`] for any program: a Fuigo binary, or a tool that runs this test binary (`bwrap`). Starts from the
+/// pre-main environment without the Flux keys, so a variable another test sets for a moment never reaches it.
+/// A test that needs a variable in the child sets it with an explicit `.env(...)` on the returned command.
+pub fn clean_command(program: impl AsRef<OsStr>) -> Command {
+    build_child_command(
+        program,
+        PRE_MAIN_ENV
+            .get()
+            .expect("the pre-main environment was not captured (the constructor did not run)"),
+    )
+}
+
+fn build_child_command(program: impl AsRef<OsStr>, base: &[(OsString, OsString)]) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear();
+    for (key, value) in base {
+        command.env(key, value);
+    }
+    for var in FLUX_KEY_VARS {
+        command.env_remove(var);
+    }
+    command
+}
 
 /// Set in a child started by [`rerun_in_own_process`] (or [`fresh_process_home`])
 /// to the name of the one test it runs.
@@ -155,7 +203,7 @@ fn in_own_process(name: &str) -> bool {
 ///
 /// Required for every test that writes one of [`OWN_PROCESS_KEYS`]; inside the
 /// `fuigo-shell` lib test binary an [`EnvGuard`] over one of them panics
-/// otherwise. The child inherits the parent's environment and runs with
+/// otherwise. The child starts from the environment as it was before `main` (not the parent's current one) and runs with
 /// `--include-ignored --test-threads=1`; its output is captured and shown only
 /// if it fails.
 ///
@@ -189,7 +237,7 @@ pub fn rerun_in_own_process() -> bool {
     };
     let marker = tempfile::tempdir().expect("own-process marker dir");
     let entered = marker.path().join("entered");
-    let output = Command::new(std::env::current_exe().expect("test executable"))
+    let output = child_command()
         .args(["--exact", &name, "--include-ignored", "--test-threads=1"])
         .env(OWN_PROCESS, &name)
         .env(OWN_PROCESS_ENTERED, &entered)
@@ -808,6 +856,123 @@ mod local_binary_tests {
             stdout.contains(&format!("({head12})")),
             "stale fuigo-pager: built from another source tree (tree {head12}): {}",
             stdout.trim()
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod child_environment_tests {
+    use super::*;
+
+    /// The Flux key variables a test may set for a moment; a child must never see the value the parent set.
+    pub(crate) const FLUX_KEYS: [&str; 3] = ["FUIGO_API_KEY", "FUIGO_CODE_API_KEY", "FLUX_API_KEY"];
+
+    fn assert_no_parent_flux_keys() {
+        for key in FLUX_KEYS {
+            assert_ne!(
+                std::env::var(key).as_deref(),
+                Ok("parent-only-value"),
+                "the child inherited {key}"
+            );
+        }
+    }
+
+    /// Settings a test changed in the parent after start-up must not reach a child started by the helpers:
+    /// the child starts from the environment as it was before `main`.
+    #[test]
+    fn rerun_in_own_process_does_not_pass_on_a_variable_set_in_the_parent() {
+        const VAR: &str = "FUIGO_TEST_SUPPORT_PARENT_ONLY_RERUN";
+        let _set = std::env::var_os(OWN_PROCESS).is_none().then(|| {
+            (
+                EnvGuard::set(VAR, "1"),
+                FLUX_KEYS.map(|key| EnvGuard::set(key, "parent-only-value")),
+            )
+        });
+        if rerun_in_own_process() {
+            return;
+        }
+        assert!(std::env::var_os(VAR).is_none(), "the child inherited {VAR}");
+        assert_no_parent_flux_keys();
+        assert!(
+            std::env::var_os("PATH").is_some(),
+            "the pre-main PATH is kept"
+        );
+    }
+
+    #[test]
+    fn fresh_process_home_does_not_pass_on_a_variable_set_in_the_parent() {
+        const VAR: &str = "FUIGO_TEST_SUPPORT_PARENT_ONLY_HOME";
+        let name = current_test_name().expect("a named test thread");
+        let in_child = std::env::var_os("FUIGO_TEST_FRESH_HOME_CASE").is_some();
+        let _set = (!in_child).then(|| {
+            (
+                EnvGuard::set(VAR, "1"),
+                FLUX_KEYS.map(|key| EnvGuard::set(key, "parent-only-value")),
+            )
+        });
+        if fresh_process_home(&name).is_none() {
+            return;
+        }
+        assert!(std::env::var_os(VAR).is_none(), "the child inherited {VAR}");
+        assert_no_parent_flux_keys();
+        assert!(
+            std::env::var_os("PATH").is_some(),
+            "the pre-main PATH is kept"
+        );
+    }
+
+    /// A variable another test sets for a moment (here the guard's own) is in the live environment, never in a clean child's.
+    #[test]
+    fn a_clean_command_does_not_see_a_neighbours_live_variable() {
+        const VAR: &str = "FUIGO_TEST_CLEAN_COMMAND_PROBE";
+        let _set = EnvGuard::set(VAR, "neighbour");
+        let out = clean_command("sh")
+            .args([
+                "-c",
+                "echo \"probe=${FUIGO_TEST_CLEAN_COMMAND_PROBE-unset} path=${PATH:+kept}\"",
+            ])
+            .output()
+            .expect("run sh");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "probe=unset path=kept"
+        );
+        let out = clean_command("sh")
+            .args(["-c", "echo \"${FUIGO_TEST_CLEAN_COMMAND_PROBE-unset}\""])
+            .env(VAR, "explicit")
+            .output()
+            .expect("run sh");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "explicit");
+    }
+
+    /// A key exported in the launching shell is in the pre-main environment; the child still starts without it, and an explicit edit puts it back.
+    #[test]
+    fn a_flux_key_in_the_pre_main_environment_is_dropped_unless_set_explicitly() {
+        let base = [
+            (OsString::from("FLUX_API_KEY"), OsString::from("ambient")),
+            (OsString::from("FUIGO_API_KEY"), OsString::from("ambient")),
+            (OsString::from("PATH"), OsString::from("/bin")),
+        ];
+        let mut command = build_child_command(PathBuf::from("x"), &base);
+        let envs = |c: &Command| {
+            c.get_envs()
+                .map(|(k, v)| (k.to_owned(), v.map(OsStr::to_owned)))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let got = envs(&command);
+        assert!(!matches!(
+            got.get(OsStr::new("FLUX_API_KEY")),
+            Some(Some(_))
+        ));
+        assert!(!matches!(
+            got.get(OsStr::new("FUIGO_API_KEY")),
+            Some(Some(_))
+        ));
+        assert_eq!(got[OsStr::new("PATH")].as_deref(), Some(OsStr::new("/bin")));
+        command.env("FLUX_API_KEY", "explicit");
+        assert_eq!(
+            envs(&command)[OsStr::new("FLUX_API_KEY")].as_deref(),
+            Some(OsStr::new("explicit"))
         );
     }
 }

@@ -62,7 +62,7 @@ impl Home {
     ) -> Start<'_> {
         match list {
             List::AtOnce => self.server.clear_startup_fetch_stall(),
-            List::Late => self.server.hold_startup_fetch(),
+            List::Late => self.server.set_hang(true),
             List::Never => self.server.set_hang(true),
         }
         let asked = || {
@@ -247,6 +247,8 @@ async fn a_fallback_without_the_list_is_not_saved() {
             !ran.contains(&LISTED.to_owned()),
             "precondition: the fallback ran: {ran:?}"
         );
+        // The answer names the model that ran (R-234).
+        assert_eq!(ran, [lost.current.clone()], "{text}");
         drop(lost);
         assert_eq!(home.saved(&sid), [json!(LISTED), json!("high")], "{text}");
     }
@@ -269,7 +271,42 @@ async fn a_fallback_from_a_hidden_model_is_not_saved() {
     forget_list(&home);
     let load = Some((sid.as_str(), json!({})));
     let mut lost = home.start(&[], false, List::Never, load).await;
+    // The answer names the model the session runs (R-234).
+    assert_eq!(lost.current, HIDDEN);
+    // `prompt` leaves the hidden model out, so an empty list means every request ran on it: the session keeps its pick (R-479).
+    let ran = lost.prompt("PROMPT-HELD").await;
+    assert!(ran.is_empty(), "the load fell back and ran on {ran:?}");
+    let said = lost.client.transcript();
+    let update = said
+        .iter()
+        .find(|l| l.contains("models/update") && l.contains(AUTO));
+    assert!(update.is_none(), "{update:?}");
+    drop(lost);
+    assert_eq!(home.saved(&sid)[0], HIDDEN);
+}
+
+/// A session already on the hidden model, loaded again by the same process while the list is still missing, stays on it
+/// (R-478 (1)).
+#[tokio::test(flavor = "current_thread")]
+async fn a_hidden_model_loaded_again_without_the_list_is_kept() {
+    let home = Home::new().await;
+    let mut first = home.start(&["-m", HIDDEN], false, List::AtOnce, None).await;
+    first.prompt("PROMPT-FIRST").await;
+    let sid = first.sid.clone();
+    drop(first);
+
+    forget_list(&home);
+    let load = Some((sid.as_str(), json!({})));
+    let mut lost = home.start(&[], false, List::Never, load).await;
     lost.prompt("PROMPT-HELD").await;
+    let cwd = home.dir.path().join("work");
+    let again = json!({ "cwd": cwd, "mcpServers": [], "sessionId": sid });
+    let reply = lost.call("session/load", again).await;
+    assert_eq!(
+        reply["result"]["models"]["currentModelId"], HIDDEN,
+        "{reply}"
+    );
+    lost.prompt("PROMPT-AGAIN").await;
     drop(lost);
     assert_eq!(home.saved(&sid)[0], HIDDEN);
 }

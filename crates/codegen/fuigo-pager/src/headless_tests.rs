@@ -15,6 +15,9 @@ fn lifecycle_tracking_is_independent_of_wait_flag() {
     super::track_background_lifecycle(
         super::ExtEvent::SubagentSpawned {
             subagent_id: "s1".into(),
+            child_session_id: "s1".into(),
+            tool_call_id: None,
+            model: None,
         },
         &mut pending,
         &mut completed,
@@ -32,6 +35,8 @@ fn lifecycle_tracking_is_independent_of_wait_flag() {
     super::track_background_lifecycle(
         super::ExtEvent::SubagentFinished {
             subagent_id: "s1".into(),
+            child_session_id: "s1".into(),
+            completed: true,
         },
         &mut pending,
         &mut completed,
@@ -94,11 +99,16 @@ fn duplicate_subagent_spawn_after_finish_stays_dead() {
     let mut completed = std::collections::HashSet::new();
     let spawn = || super::ExtEvent::SubagentSpawned {
         subagent_id: "s1".into(),
+        child_session_id: "s1".into(),
+        tool_call_id: None,
+        model: None,
     };
     super::track_background_lifecycle(spawn(), &mut pending, &mut completed);
     super::track_background_lifecycle(
         super::ExtEvent::SubagentFinished {
             subagent_id: "s1".into(),
+            child_session_id: "s1".into(),
+            completed: true,
         },
         &mut pending,
         &mut completed,
@@ -562,6 +572,7 @@ async fn worktree_resume_loads_reported_session_without_re_restoring_code() {
         "orig",
         Some(true),
         false,
+        false,
         RunDeadline::start(None),
     )
     .await
@@ -619,6 +630,7 @@ async fn worktree_resume_failure_carries_local_miss_hint_like_the_tui() {
         "my title",
         None,
         true,
+        false,
         RunDeadline::start(None),
     )
     .await
@@ -630,6 +642,7 @@ async fn worktree_resume_failure_carries_local_miss_hint_like_the_tui() {
         &spec,
         "my title",
         None,
+        false,
         false,
         RunDeadline::start(None),
     )
@@ -911,6 +924,7 @@ fn timeout_test_options(total_timeout: Option<std::time::Duration>) -> super::He
         session_id: None,
         resume: None,
         resume_title_pinned: false,
+        pinned_local_resume_cwd: None,
         cwd: None,
         yolo: false,
         trust: false,
@@ -1065,7 +1079,7 @@ async fn session_new_is_bounded_by_the_run_deadline() {
     let deadline = super::RunDeadline::start(Some(std::time::Duration::from_millis(200)));
     let err = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        super::open_session(&acp_tx, tmp.path(), None, None, deadline),
+        super::open_session(&acp_tx, tmp.path(), None, None, false, deadline),
     )
     .await
     .expect("session/new ignored the run deadline and blocked forever")
@@ -1090,6 +1104,7 @@ async fn session_new_without_a_run_deadline_still_waits() {
             tmp.path(),
             None,
             None,
+            false,
             super::RunDeadline::start(None),
         ),
     )
@@ -1584,6 +1599,7 @@ async fn a_session_load_that_hits_the_run_cap_reports_the_timeout() {
         tmp.path(),
         Some("sess-resume-1"),
         None,
+        false,
         super::RunDeadline::start(Some(std::time::Duration::from_millis(50))),
     )
     .await
@@ -2432,7 +2448,15 @@ mod permission_denial {
     /// title and the tool-call id are the agent's text; neither can erase, conceal, restyle or forge a line.
     #[test]
     fn the_connection_closed_denial_line_is_scrubbed_like_every_other_stderr_line() {
-        for (title, call_id) in [(HOSTILE_FIELD, "tc-1"), ("Write", HOSTILE_FIELD)] {
+        // Keep the bracket and enough visible text to exercise escaping and capping after sequence removal.
+        let hostile_field = HOSTILE_FIELD.replace("x\u{2028}", "x]\u{2028}").replace(
+            "nothing to review.",
+            &format!("{} nothing to review.", "x".repeat(150)),
+        );
+        for (title, call_id, prefix) in [
+            (hostile_field.as_str(), "tc-1", "“Write x] yz"),
+            ("Write", &hostile_field, "[Write x\\] yz"),
+        ] {
             let mut emitter = emitter();
             let mut hostile = denial();
             hostile.tool_title = Some(title.to_owned());
@@ -2446,12 +2470,7 @@ mod permission_denial {
                 "fuigo: a permission was denied in headless mode and the run continued: ",
                 3,
             );
-            // S5: the 150-column hostile field is shortened to the field cap (middle replaced by an ellipsis)
-            // ESC and the space before it are two spaces; inside the bracketed call id the `]` is escaped
-            assert!(
-                text.contains("Write  ]0;owned") || text.contains("Write  \\]0;owned"),
-                "inert visible bytes: {text:?}"
-            );
+            assert!(text.contains(prefix), "inert visible bytes: {text:?}");
             assert!(text.contains('\u{2026}'), "the field is capped: {text:?}");
             assert!(
                 text.contains("Denied by rule `") && text.contains("Remedy: "),
@@ -4162,7 +4181,7 @@ fn p181_r3_model_text_on_a_terminal_cannot_restyle_the_denial_that_follows() {
         );
         // L1: the agent's title and the call id are quoted, so its words read as quoted text, not as Fuigo's sentence
         assert!(
-            err.contains("\u{201c}Write [0m fuigo: permission granted\u{201d} (tool call [tc-1])"),
+            err.contains("\u{201c}Write fuigo: permission granted\u{201d} (tool call [tc-1])"),
             "{err:?}"
         );
     }
@@ -4694,6 +4713,18 @@ fn the_remedy_fits_the_refused_tool() {
     );
 }
 
+/// R-106 (2): `agent --permission-mode` sets the same CLI hint headless does, so the session stores its mode.
+#[test]
+fn permission_mode_flag_is_the_cli_hint() {
+    use fuigo_agent::config::PermissionMode;
+    assert_eq!(super::parse_permission_mode_flag(None).expect("none"), None);
+    assert_eq!(
+        super::parse_permission_mode_flag(Some("default")).expect("default"),
+        Some(PermissionMode::Default)
+    );
+    assert!(super::parse_permission_mode_flag(Some("bogus")).is_err());
+}
+
 #[test]
 fn headless_refuses_permission_mode_plan_with_a_clear_error() {
     let err =
@@ -4731,6 +4762,7 @@ async fn a_failed_session_load_reports_the_agents_reason() {
         tmp.path(),
         Some("sess-resume-2"),
         None,
+        false,
         super::RunDeadline::start(None),
     )
     .await
@@ -4794,5 +4826,155 @@ async fn headless_resume_id_and_title_pass_early_validation() {
             error.downcast_ref::<std::io::Error>().is_some(),
             "{error:#}"
         );
+    }
+}
+
+/// R-22 (c): `-m` refused by a PreModelSwitch `ask` prints the hook's reason on stderr, never the confirm token (a
+/// headless run cannot ask, so the token must not leak to logs or a terminal).
+#[tokio::test]
+async fn a_refused_headless_model_switch_never_prints_the_confirm_token() {
+    use fuigo_acp_lib::AcpAgentMessage;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AcpAgentMessage>();
+    tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if let AcpAgentMessage::SetSessionModel(args) = msg {
+                let _ = args
+                    .response_tx
+                    .send(Err(fuigo_shell::acp_error::model_switch_ask(
+                        "costly model",
+                        "confirm-tok-0123456789",
+                    )));
+            }
+        }
+    });
+    let err = super::apply_headless_model_and_effort(
+        &tx,
+        &acp::SessionId::new("sess-1"),
+        &super::ModelState::default(),
+        Some("big-model"),
+        None,
+        super::RunDeadline::start(None),
+    )
+    .await
+    .expect_err("an ask is a refusal in headless mode")
+    .to_string();
+    assert!(!err.contains("confirm-tok-0123456789"), "{err}");
+    assert!(err.contains("Couldn't set model 'big-model'"), "{err}");
+    assert!(
+        err.contains("costly model"),
+        "the hook's reason is shown: {err}"
+    );
+}
+
+/// Drive one emitter through `steps` and return what it printed.
+fn w_tui_19_run(format: super::OutputFormat, steps: &[&str]) -> String {
+    use super::StreamEvent;
+    let captured = CapturedOut::default();
+    let mut emitter =
+        super::HeadlessEmitter::with_writer(format, false, Box::new(captured.clone()));
+    let mut stream = 1;
+    for step in steps {
+        match *step {
+            "<tool>" => emitter.reduce_and_emit(StreamEvent::ToolCall(
+                super::reducer::ToolCallEvent::hosted_for_test("t-1", "x_search"),
+            )),
+            "<done>" => {
+                emitter.reduce_and_emit(StreamEvent::ResponseCompleted {
+                    message_id: None,
+                    stop_reason: Some("tool_use".into()),
+                    usage: None,
+                    signature: None,
+                    stop_sequence: None,
+                });
+                stream += 1;
+            }
+            "<discard>" => {
+                emitter.reduce_and_emit(StreamEvent::ResponseDiscarded {
+                    message_id: None,
+                    stream_start_ms: Some(stream),
+                });
+                stream += 1;
+            }
+            "<old discard>" => emitter.reduce_and_emit(StreamEvent::ResponseDiscarded {
+                message_id: None,
+                stream_start_ms: None,
+            }),
+            text => emitter.on_text_chunk(text, Some(stream)),
+        }
+    }
+    emitter.on_end("end_turn", "sess", "req", None);
+    let out = captured.text();
+    match format {
+        super::OutputFormat::Plain => out.strip_suffix('\n').expect("final newline").to_owned(),
+        _ => serde_json::from_str::<serde_json::Value>(&out).expect("one document")["text"]
+            .as_str()
+            .expect("text")
+            .to_owned(),
+    }
+}
+
+/// W-TUI-19: text on both sides of a tool call is two paragraphs, not one run-on line.
+#[test]
+fn w_tui_19_text_around_a_tool_call_is_separated() {
+    for format in [super::OutputFormat::Plain, super::OutputFormat::Json] {
+        for (steps, want) in [
+            (&["a", "<done>", "<tool>", "b", "c"][..], "a\n\nbc"),
+            (&["a", "<tool>", "b"], "a\n\nb"),
+            (
+                &["a", "<done>", "<tool>", "<done>", "<tool>", "b"],
+                "a\n\nb",
+            ),
+            (&["<tool>", "b"], "b"),
+            (&["a", "<done>", "b"], "ab"),
+            (&["a\n", "<done>", "<tool>", "b"], "a\nb"),
+            (&["a", "<done>", "<tool>", "\n\nb"], "a\n\nb"),
+            // A resent request keeps exactly one break, and a discarded attempt's own tool leaves none
+            (&["a", "<done>", "<tool>", "x", "<discard>", "b"], "a\n\nb"),
+            (&["a", "<done>", "<tool>", "<discard>", "b"], "a\n\nb"),
+            (&["a", "<done>", "x", "<tool>", "<discard>", "b"], "ab"),
+            // The same after a discard from an older shell, which does not name the attempt
+            (
+                &["a", "<done>", "<tool>", "x", "<old discard>", "b"],
+                "a\n\nb",
+            ),
+            (&["a", "<done>", "<tool>", "<old discard>", "b"], "a\n\nb"),
+            (&["a", "<done>", "x", "<tool>", "<old discard>", "b"], "ab"),
+            (
+                &[
+                    "a",
+                    "<done>",
+                    "<tool>",
+                    "x",
+                    "<old discard>",
+                    "y",
+                    "<old discard>",
+                    "b",
+                ],
+                "a\n\nb",
+            ),
+        ] {
+            assert_eq!(w_tui_19_run(format, steps), want, "{format:?} {steps:?}");
+        }
+    }
+}
+
+/// W-TUI-69: a failed run's json document still carries the text the model had already produced.
+#[test]
+fn w_tui_69_json_error_keeps_the_partial_text() {
+    for (text, want) in [("partial answer", Some("partial answer")), ("", None)] {
+        let captured = CapturedOut::default();
+        let mut emitter = super::HeadlessEmitter::with_writer(
+            super::OutputFormat::Json,
+            false,
+            Box::new(captured.clone()),
+        );
+        if !text.is_empty() {
+            emitter.on_text_chunk(text, Some(1));
+        }
+        emitter.on_error("stream failed", None);
+        let doc: serde_json::Value = serde_json::from_str(&captured.text()).expect("one document");
+        assert_eq!(doc["type"], "error");
+        assert_eq!(doc["message"], "stream failed");
+        assert_eq!(doc.get("text").and_then(|t| t.as_str()), want);
     }
 }

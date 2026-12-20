@@ -5,7 +5,7 @@
 //! The only rewriting ever performed is stripping one trailing recursive glob down to the directory the user plainly meant.
 //! Everything else either passes through byte-for-byte or is rejected, never widened.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::deny::is_glob;
 
@@ -21,7 +21,10 @@ use crate::deny::is_glob;
 /// Entries still glob-shaped after the single strip ([`is_glob`]) cannot be expressed as a directory grant.
 /// They are skipped with a warning rather than widened.
 /// `deny` entries are not affected; globs there are real kernel-enforced patterns.
-pub(crate) fn normalize_allow_path(raw: &str) -> Option<PathBuf> {
+///
+/// A leading `~` or `~/` means `home` (W-SEC-12). Callers pass `None` for a project profile, so a repository cannot
+/// ship a home grant; such an entry is skipped with a warning, never kept as a relative `./~`. `~user` is unchanged.
+pub(crate) fn normalize_allow_path(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
     if raw.is_empty() {
         return None;
     }
@@ -64,7 +67,22 @@ pub(crate) fn normalize_allow_path(raw: &str) -> Option<PathBuf> {
             "stripped trailing glob from sandbox allow path"
         );
     }
-    Some(PathBuf::from(s))
+    let path = PathBuf::from(s);
+    if !path.starts_with("~") {
+        return Some(path);
+    }
+    let expanded = home.map(|home| crate::deny::expand_home(&path, Some(home)));
+    match expanded {
+        Some(expanded) if !expanded.starts_with("~") => Some(expanded),
+        _ => {
+            tracing::warn!(
+                path = %raw,
+                "sandbox allow path starts with `~` but no home applies (project profiles cannot grant the home); \
+                 skipping"
+            );
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -103,10 +121,30 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(
-                normalize_allow_path(raw),
+                normalize_allow_path(raw, None),
                 expected.map(PathBuf::from),
                 "normalize_allow_path({raw:?})"
             );
         }
+    }
+
+    #[test]
+    fn w_sec_12_tilde_expands_only_with_a_home() {
+        let home = Path::new("/home/u");
+        for (raw, expected) in [
+            ("~/x", Some("/home/u/x")),
+            ("~", Some("/home/u")),
+            ("~/cache/**", Some("/home/u/cache")),
+            ("~user/x", Some("~user/x")),
+        ] {
+            assert_eq!(
+                normalize_allow_path(raw, Some(home)),
+                expected.map(PathBuf::from),
+                "{raw:?}"
+            );
+        }
+        // A project profile has no home: skipped, never a relative `./~`.
+        assert_eq!(normalize_allow_path("~/x", None), None);
+        assert_eq!(normalize_allow_path("~", None), None);
     }
 }

@@ -10,6 +10,112 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
+pub(crate) struct LimitPrompt {
+    hit: fuigo_shell::sampling::LimitHit,
+    pub(crate) failover: Option<String>,
+    pub(crate) pending: Option<uuid::Uuid>,
+}
+
+impl LimitPrompt {
+    fn new(hit: fuigo_shell::sampling::LimitHit, failover: Option<String>) -> Self {
+        Self {
+            hit,
+            failover,
+            pending: None,
+        }
+    }
+
+    fn text(&self) -> String {
+        let kind = match self.hit.kind {
+            fuigo_shell::sampling::LimitKind::Usage => "Usage",
+            fuigo_shell::sampling::LimitKind::Rate => "Rate",
+        };
+        let mut text = format!("{kind} limit on {}", self.hit.model_id);
+        if let Some(reset) = self.hit.reset_at {
+            let time = reset
+                .with_timezone(&chrono::Local)
+                .format("%H:%M")
+                .to_string();
+            text.push_str(&format!(" until {time}"));
+            text.push_str(&format!("\nF6  continue at {time} (quitting cancels)"));
+        }
+        if let Some(target) = &self.failover {
+            text.push_str(&format!("\nF7  switch to {target} and continue"));
+        }
+        text
+    }
+}
+
+impl AgentView {
+    pub(crate) fn show_limit(&mut self, meta: &serde_json::Value) {
+        let Some(hit) = meta
+            .get("limit")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+        else {
+            return;
+        };
+        let target = meta
+            .get("failoverModel")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        self.limit_prompt = Some(LimitPrompt::new(hit, target));
+    }
+
+    pub(crate) fn choose_limit(
+        &mut self,
+        switch: bool,
+        confirm_token: Option<super::actions::SecretKey>,
+    ) -> Option<super::actions::Effect> {
+        let limit = self.limit_prompt.as_mut()?;
+        if limit.pending.is_some()
+            || self.session.model_switch_pending
+            || !self.session.state.is_idle()
+        {
+            return None;
+        }
+        let session_id = self.session.session_id.clone()?;
+        let (model, delay) = if switch {
+            (Some(limit.failover.clone()?), std::time::Duration::ZERO)
+        } else {
+            (
+                None,
+                (limit.hit.reset_at? - chrono::Utc::now())
+                    .to_std()
+                    .unwrap_or_default(),
+            )
+        };
+        self.session.model_switch_pending = switch;
+        let ticket = uuid::Uuid::new_v4();
+        limit.pending = Some(ticket);
+        Some(super::actions::Effect::ResumeLimit {
+            session_id,
+            model,
+            delay,
+            ticket,
+            confirm_token,
+        })
+    }
+
+    pub(super) fn limit_banner(&self) -> Option<String> {
+        let limit = self.limit_prompt.as_ref()?;
+        if limit.pending.is_some() {
+            return Some(if self.session.model_switch_pending {
+                "Switching model…".into()
+            } else {
+                format!(
+                    "Continuing at {}. Quitting cancels.",
+                    limit
+                        .hit
+                        .reset_at?
+                        .with_timezone(&chrono::Local)
+                        .format("%H:%M")
+                )
+            });
+        }
+        Some(limit.text())
+    }
+}
+
 impl AgentView {
     /// Refresh the gate for the predicted-next-prompt ghost (tab autocomplete): it only shows on an idle session's normal prompt.
     /// Called before key dispatch and before each draw so a turn starting or an input-mode switch hides the ghost immediately.
@@ -103,6 +209,19 @@ impl AgentView {
     /// No-op (clears rects) when the phase is `Hidden` or `area` doesn't fit.
     /// Spinner phases (`Installing`/`AwaitingReload`/`AwaitingMcps`) and the brief `Installed` confirmation render status text without buttons.
     pub(super) fn draw_plugin_cta(&mut self, buf: &mut Buffer, area: Rect, theme: &Theme) {
+        if let Some(text) = self.limit_banner() {
+            self.plugin_cta.hit_connect.clear();
+            self.plugin_cta.hit_dismiss.clear();
+            for (y, line) in (area.y..area.bottom()).zip(text.lines()) {
+                buf.set_line_safe(
+                    area.x,
+                    y,
+                    &Line::from(Span::styled(line, Style::default().fg(theme.warning))),
+                    area.width,
+                );
+            }
+            return;
+        }
         let tick = self.scrollback.animation_tick();
         let spinner = {
             let frames = crate::glyphs::braille_spinner_frames();
@@ -1186,4 +1305,22 @@ mod plugin_cta_notify_tests {
         assert!(agent.plugin_cta.dismissed.contains("figma"));
         assert!(matches!(agent.plugin_cta.phase, CtaPhase::Hidden));
     }
+}
+
+#[test]
+fn limit_choices_require_a_reset_or_a_different_provider() {
+    let mut limit = fuigo_shell::sampling::LimitHit {
+        reset_at: None,
+        model_id: "original".into(),
+        provider_id: "provider".into(),
+        kind: fuigo_shell::sampling::LimitKind::Usage,
+    };
+    let prompt = LimitPrompt::new(limit.clone(), Some("alternate".into()));
+    assert!(prompt.text().contains("switch to alternate"));
+    assert!(!prompt.text().contains("continue at"));
+    limit.reset_at = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+    let prompt = LimitPrompt::new(limit, None);
+    assert!(prompt.text().contains("continue at"));
+    assert!(prompt.text().contains("quit"));
+    assert!(!prompt.text().contains("switch to"));
 }

@@ -8,6 +8,7 @@ pub(crate) async fn apply(
     agent: &MvpAgent,
     args: acp::SetSessionConfigOptionRequest,
 ) -> Result<acp::SetSessionConfigOptionResponse, acp::Error> {
+    let connection = crate::agent::mvp_agent::leader_connection_id(args.meta.as_ref());
     let acp::SetSessionConfigOptionRequest {
         session_id,
         config_id,
@@ -24,7 +25,7 @@ pub(crate) async fn apply(
                 session_id.clone(),
                 acp::ModelId::new(value_id.0.clone()),
             );
-            agent.set_model_gated(request).await?;
+            agent.set_model_gated(request, connection).await?;
         }
         CONFIG_ID_REASONING_EFFORT => {
             let value_id = value.as_value_id().ok_or_else(|| {

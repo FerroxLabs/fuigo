@@ -48,9 +48,8 @@ pub fn bootstrap(
     fuigo_telemetry::id::prefetch_agent_id();
     fuigo_telemetry::startup::enter(fuigo_telemetry::startup::StartupPhase::Bootstrap);
     let mut cfg = cfg.clone();
-    // Before the first startup fetch and the catalog cache, so a saved key starts like one in the environment. Not once a
-    // fetch has begun (a sign-in, a deployment key): the key is part of the cache identity, and that fetch has fixed its own.
-    if !cfg!(test) && auth_manager.current_or_expired().is_none() && !startup_prefetch::begun() {
+    if !cfg!(test) {
+        // The prefetch loads it too, unless it had nothing to fetch. The catalog's fetch kind is chosen below.
         crate::agent::auth_method::load_saved_api_key(
             &crate::util::fuigo_home::fuigo_home(),
             cfg.fuigo_com_config.api_key_auth_disabled(),

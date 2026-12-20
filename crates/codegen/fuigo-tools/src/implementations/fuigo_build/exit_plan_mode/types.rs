@@ -22,6 +22,10 @@ pub struct ExitPlanModeExtResponse {
     /// Only present on `"cancelled"` when the user typed feedback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feedback: Option<String>,
+    /// `true` on a `"cancelled"` the user chose (revise), so an empty revise is told apart from an automatic cancel
+    /// (turn end, dismissal), which a client sends without it. Absent on old clients.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revise: bool,
 }
 
 #[cfg(test)]
@@ -79,6 +83,7 @@ mod tests {
         let resp = ExitPlanModeExtResponse {
             outcome: "approved".into(),
             feedback: None,
+            revise: false,
         };
         let json = serde_json::to_string(&resp).unwrap();
         let back: ExitPlanModeExtResponse = serde_json::from_str(&json).unwrap();
@@ -91,6 +96,7 @@ mod tests {
         let resp = ExitPlanModeExtResponse {
             outcome: "cancelled".into(),
             feedback: Some("Please add error handling".into()),
+            revise: false,
         };
         let json = serde_json::to_string(&resp).unwrap();
         let back: ExitPlanModeExtResponse = serde_json::from_str(&json).unwrap();
@@ -103,6 +109,7 @@ mod tests {
         let resp = ExitPlanModeExtResponse {
             outcome: "approved".into(),
             feedback: None,
+            revise: false,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert!(json.get("feedback").is_none());
@@ -113,6 +120,7 @@ mod tests {
         let resp = ExitPlanModeExtResponse {
             outcome: "abandoned".into(),
             feedback: None,
+            revise: false,
         };
         let json = serde_json::to_string(&resp).unwrap();
         let back: ExitPlanModeExtResponse = serde_json::from_str(&json).unwrap();

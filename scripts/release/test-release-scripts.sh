@@ -69,7 +69,9 @@ case "\$cmd" in
     while [ "\$#" -gt 0 ]; do [ "\$1" = --pack-destination ] && dest=\$2; shift; done
     [ -f "$2/\$base.tgz" ] || { echo "E404 \$spec" >&2; exit 1; }
     cp "$2/\$base.tgz" "\$dest/"
-    printf '[{"name":"%s","version":"%s","filename":"%s.tgz"}]\n' "\$name" "\$version" "\$base"
+    rec=\$(printf '{"name":"%s","version":"%s","filename":"%s.tgz"}' "\$name" "\$version" "\$base")
+    # Platform packages answer in npm 12's shape, the meta package in npm 10's, so one run covers both.
+    case "\$name" in @fuigo/*) printf '{"%s":%s}\n' "\$name" "\$rec" ;; *) printf '[%s]\n' "\$rec" ;; esac
     ;;
   *) echo "fake npm: unsupported \$cmd" >&2; exit 1 ;;
 esac
@@ -200,6 +202,16 @@ refuses "rejects a binary stamped with the full 40-hex tree id" "binary identity
 # shellcheck disable=SC2016
 refuses "rejects a binary stamped with the commit id" "binary identity mismatch" \
   sh -c 'cd "$1" && "$2" "$3"' _ "$ROOT" "$HERE/smoke-version.sh" "$WORK/smoke-commit"
+
+echo "distribution from the same release layout"
+# The publish job sets this: a distribution test must never stop an npm publish. Pull requests and preflight run it.
+if [ -n "${SKIP_DISTRIBUTION_TESTS:-}" ]; then
+  echo "  skip distribution tests (SKIP_DISTRIBUTION_TESTS)"
+elif node "$HERE/test-gtm.js" "$WORK/ok/release" "$VERSION" "$WORK"; then
+  ok "distribution renders and writes only verified outputs"
+else
+  bad "distribution renders and writes only verified outputs"
+fi
 
 echo "lint"
 if command -v shellcheck >/dev/null; then

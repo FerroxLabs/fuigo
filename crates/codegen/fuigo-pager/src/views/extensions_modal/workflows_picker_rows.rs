@@ -7,6 +7,7 @@ pub(super) const WORKFLOWS_EMPTY_PLACEHOLDER: &str =
 /// One picker row for the Workflows tab (flat, browse-only catalog).
 #[derive(Debug)]
 pub(super) struct WorkflowRow {
+    pub(super) path_index: Option<usize>,
     pub(super) label: String,
     pub(super) right_label: String,
     pub(super) desc_lines: Vec<String>,
@@ -18,6 +19,7 @@ impl WorkflowRow {
     /// Dimmed single-label row (empty catalog or fetch error).
     fn notice(label: String) -> Self {
         Self {
+            path_index: None,
             label,
             right_label: String::new(),
             desc_lines: Vec::new(),
@@ -42,14 +44,15 @@ pub(super) fn build_workflows_picker_rows(
     if workflows.is_empty() {
         return vec![WorkflowRow::notice(WORKFLOWS_EMPTY_PLACEHOLDER.to_string())];
     }
-    let mut visible: Vec<&WorkflowInfo> = workflows
+    let mut visible: Vec<_> = workflows
         .iter()
-        .filter(|w| fuzzy_matches(&w.name, query) || fuzzy_matches(&w.description, query))
+        .enumerate()
+        .filter(|(_, w)| fuzzy_matches(&w.name, query) || fuzzy_matches(&w.description, query))
         .collect();
-    visible.sort_by(|a, b| cmp_str_ci(&a.name, &b.name));
+    visible.sort_by(|(_, a), (_, b)| cmp_str_ci(&a.name, &b.name));
     visible
         .into_iter()
-        .map(|wf| {
+        .map(|(index, wf)| {
             let mut fields = Vec::new();
             if let Some(ref p) = wf.path {
                 fields.push(("path".to_string(), p.clone()));
@@ -58,6 +61,7 @@ pub(super) fn build_workflows_picker_rows(
                 fields.push(("when to use".to_string(), w.clone()));
             }
             WorkflowRow {
+                path_index: wf.path.as_ref().map(|_| index),
                 label: wf.name.clone(),
                 right_label: format!("({})", wf.source),
                 desc_lines: if wf.description.is_empty() {

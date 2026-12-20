@@ -61,6 +61,54 @@ pub enum CompactionCommitError {
     Committed(std::io::Error),
 }
 
+/// A compaction commit refused because the history changed after the candidate's snapshot: nothing was written.
+/// Its text is the one every refused commit has always shown.
+#[derive(Debug)]
+pub struct StaleCompactionCandidate;
+
+impl std::fmt::Display for StaleCompactionCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stale or cancelled compaction candidate")
+    }
+}
+
+impl std::error::Error for StaleCompactionCandidate {}
+
+impl StaleCompactionCandidate {
+    /// The commit `error` was refused only because the history moved on.
+    pub fn is(error: &std::io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
+/// A rewind's write refused because the history changed after the snapshot it was planned from: nothing was written.
+#[derive(Debug)]
+pub struct HistoryMovedOn;
+
+impl std::fmt::Display for HistoryMovedOn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the conversation changed after the rewind was planned")
+    }
+}
+
+impl std::error::Error for HistoryMovedOn {}
+
+impl HistoryMovedOn {
+    /// The write `error` was refused only because the history moved on.
+    pub fn is(error: &std::io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
+/// What a rewind leaves: the conversation, the prompt index (the prompt texts are cut to it) and, when a replay across a
+/// compaction recomputed it, the compaction marker (`None` keeps the current one).
+#[derive(Debug, Clone)]
+pub struct RewoundConversation {
+    pub items: Vec<ConversationItem>,
+    pub prompt_index: usize,
+    pub compaction_marker: Option<Option<usize>>,
+}
+
 pub enum ChatStateCommand {
     /// Immutable input and mutation epoch captured by the state owner.
     GetCompactionSnapshot {
@@ -183,6 +231,16 @@ pub enum ChatStateCommand {
     /// is replied.
     ReplaceConversationPersisted {
         items: Vec<ConversationItem>,
+        reply: oneshot::Sender<std::io::Result<()>>,
+    },
+
+    /// A rewind's write, planned from the snapshot taken at mutation epoch `epoch` ([`Self::SnapshotWithEpoch`]).
+    /// Refused with [`HistoryMovedOn`] when any mutation (a compaction commit included) came in between; otherwise stored
+    /// first (disk acknowledged), then applied in memory together with the prompt index, the prompt texts and the
+    /// compaction marker, in this one step.
+    ReplaceConversationForRewind {
+        epoch: u64,
+        rewound: RewoundConversation,
         reply: oneshot::Sender<std::io::Result<()>>,
     },
 
@@ -342,6 +400,12 @@ pub enum ChatStateCommand {
     /// Snapshot state for forking or rewind.
     Snapshot {
         reply: oneshot::Sender<ChatStateSnapshot>,
+    },
+
+    /// [`Self::Snapshot`] with the mutation epoch it was taken at, for a write that must be refused when the history
+    /// changed after it ([`Self::ReplaceConversationForRewind`]).
+    SnapshotWithEpoch {
+        reply: oneshot::Sender<(u64, ChatStateSnapshot)>,
     },
 
     /// Truncate conversation to a target prompt index (for rewind).
@@ -505,6 +569,7 @@ mod tests {
                 reasoning_effort: None,
                 stream_tool_calls: None,
                 mtls_cert_dir: None,
+                prompt_cache_ttl: None,
                 rate_limit_retry_threshold: None,
                 reasoning_summary: None,
             }),

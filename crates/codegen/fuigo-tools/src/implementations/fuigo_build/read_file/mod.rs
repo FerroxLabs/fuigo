@@ -12,7 +12,6 @@ use crate::implementations::read_file::{
 use crate::types::context::TruncationConfig;
 use crate::types::output::{FileContent, ReadFileOutput};
 use crate::types::requirements::{Expr, ToolRequirement};
-use crate::types::resources::Params;
 #[allow(unused_imports)]
 use crate::types::resources::{
     Cwd, DisplayCwd, FileSystem, GitignoreFilter, PathNotFoundHints, RespectGitignore,
@@ -28,6 +27,7 @@ use crate::types::schema::FuigoIntegerSchema;
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadFileParams {
+    /// Unused since touch-activated instructions replaced it; kept so a saved config that sets it still parses.
     #[serde(default)]
     pub cursor_rules_on_read: bool,
 }
@@ -283,11 +283,6 @@ pub struct ReadFileInput {
         description = "Output format for PDF files. 'image' (default) renders pages as images. 'text' extracts text content. Ignored for non-PDF files."
     )]
     pub format: Option<String>,
-}
-async fn cursor_rules_on_read_enabled(resources: &SharedResources) -> bool {
-    let res = resources.lock().await;
-    res.get::<Params<ReadFileParams>>()
-        .is_some_and(|p| p.0.cursor_rules_on_read)
 }
 /// Harness-compatible negative offset resolution (1-indexed start line).
 ///
@@ -870,20 +865,7 @@ async fn run_read_one(
         .unwrap_or("")
         .to_lowercase();
     if is_pdf_file(&file_bytes, &extension) {
-        let mut output =
-            handle_pdf(file_bytes, &path, input.pages, input.format.as_deref()).await?;
-        if let ReadFileOutput::FileContent(ref mut fc) = output {
-            crate::implementations::cursor_rules_on_read::append_cursor_rules_for_read(
-                cursor_rules_on_read_enabled(&resources).await,
-                resources.clone(),
-                &cwd,
-                &path,
-                &mut fc.content,
-                &mut fc.content_concise,
-            )
-            .await;
-        }
-        return Ok(output);
+        return handle_pdf(file_bytes, &path, input.pages, input.format.as_deref()).await;
     }
     if extension == "pptx" {
         return handle_pptx(file_bytes, &path).await;
@@ -1020,15 +1002,6 @@ async fn run_read_one(
             concise.push_str(&hint);
         }
     }
-    crate::implementations::cursor_rules_on_read::append_cursor_rules_for_read(
-        cursor_rules_on_read_enabled(&resources).await,
-        resources.clone(),
-        &cwd,
-        &path,
-        &mut content,
-        &mut content_concise,
-    )
-    .await;
     Ok(ReadFileOutput::FileContent(FileContent {
         content,
         content_concise,

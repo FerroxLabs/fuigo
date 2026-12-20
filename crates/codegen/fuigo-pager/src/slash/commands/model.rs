@@ -11,6 +11,60 @@ use crate::slash::command::{
 };
 use crate::slash::commands::effort_levels::build_effort_arg_items;
 
+pub(crate) fn suggesting_models(prompt: &crate::views::prompt_widget::PromptWidget) -> bool {
+    // An empty catalog or a filter with no matches still needs the upcoming broadcast.
+    let mut active = false;
+    prompt.slash_state.update(|s| {
+        active = s.command_recognized
+            && s.args_range.is_some()
+            && matches!(s.query.as_str(), "model" | "m");
+    });
+    active
+}
+
+pub(crate) fn refresh_picker(agent: &mut crate::app::agent_view::AgentView) {
+    let models = &agent.session.models;
+    if suggesting_models(&agent.prompt) {
+        agent.prompt.refresh_slash(models);
+    }
+    let Some(crate::views::modal::ActiveModal::ArgPicker {
+        command,
+        args_query,
+        items,
+        original_items,
+        state,
+        ..
+    }) = &mut agent.active_modal
+    else {
+        return;
+    };
+    if !matches!(command.as_str(), "model" | "m") {
+        return;
+    }
+    let selected = items
+        .get(state.selected)
+        .map(|item| item.insert_text.clone());
+    let ctx = agent.prompt.slash_controller.app_ctx(models);
+    *original_items = ModelCommand
+        .suggest_args(&ctx, args_query)
+        .unwrap_or_default();
+    let q = state.query().to_lowercase();
+    *items = original_items
+        .iter()
+        .filter(|item| {
+            q.is_empty()
+                || [&item.match_text, &item.display, &item.description]
+                    .iter()
+                    .any(|text| text.to_lowercase().contains(&q))
+        })
+        .cloned()
+        .collect();
+    state.selected = items
+        .iter()
+        .position(|item| Some(&item.insert_text) == selected.as_ref())
+        .unwrap_or_else(|| state.selected.min(items.len().saturating_sub(1)));
+}
+
 /// Switch the active model (and optionally its reasoning effort).
 pub struct ModelCommand;
 

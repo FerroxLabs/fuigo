@@ -86,3 +86,57 @@ async fn a_writer_that_is_not_held_opens_no_snapshot_lock() {
         "snapshot.lock was created by path without the writer's hold"
     );
 }
+
+/// F3-SNAP-04 (L-197) repro: window A holds the source (`session_writer.lock`); window B's fork of it, whose lock sidecars
+/// exist, goes through `open_source_sidecar` and succeeds. No new copy mode, no lock bypass.
+#[tokio::test]
+async fn snap04_a_fork_of_a_source_held_elsewhere_with_its_sidecars_succeeds() {
+    use crate::session::info::Info;
+    use crate::session::persistence::default_model_id;
+    use crate::session::storage::{CopySessionOptions, JsonlStorageAdapter, StorageAdapter};
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let source = Info {
+        id: agent_client_protocol::SessionId::new(format!("snap04-src-{}", std::process::id())),
+        cwd: "/tmp/snap04-fork".into(),
+    };
+    {
+        let maker = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+        maker
+            .init_session(&source, default_model_id())
+            .await
+            .unwrap();
+    }
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    let source_dir = adapter.session_dir(&source);
+    for name in [
+        "snapshot.lock",
+        "chat_history.jsonl.lock",
+        "updates.jsonl.lock",
+    ] {
+        assert!(
+            source_dir.join(name).is_file(),
+            "{name} is made with the session"
+        );
+    }
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test fixture: window A holding the session as another process would"
+    )]
+    let other_process = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(source_dir.join(fuigo_session_writer::lock::SESSION_WRITER_LOCK_FILE))
+        .unwrap();
+    other_process.try_lock().expect("window A holds the source");
+    let target = Info {
+        id: agent_client_protocol::SessionId::new(format!("snap04-dst-{}", std::process::id())),
+        cwd: source.cwd.clone(),
+    };
+    let result = adapter
+        .copy_session_data(&source, &target, CopySessionOptions::default())
+        .await;
+    other_process.unlock().unwrap();
+    result.expect("a fork of a held source whose sidecars exist copies");
+}

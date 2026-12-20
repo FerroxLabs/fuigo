@@ -16,6 +16,24 @@ pub struct DiffLine {
 
 pub type DiffHunk = Vec<DiffLine>;
 
+/// Keep the unified patch verbatim, including file headers and hunk coordinates.
+pub fn patch_lines(patch: &str) -> impl Iterator<Item = (&str, ChangeTag)> {
+    let mut in_hunk = false;
+    patch.lines().map(move |line| {
+        if line.starts_with("diff ") {
+            in_hunk = false;
+        } else if line.starts_with("@@ ") {
+            in_hunk = true;
+        }
+        let tag = match line.as_bytes().first() {
+            Some(b'+') if in_hunk => ChangeTag::Insert,
+            Some(b'-') if in_hunk => ChangeTag::Delete,
+            _ => ChangeTag::Equal,
+        };
+        (line, tag)
+    })
+}
+
 pub fn build_diff_hunks(details: &[SearchReplaceEditDetail]) -> Vec<DiffHunk> {
     const MAX_CONTEXT: usize = 3;
     let mut hunks: Vec<DiffHunk> = Vec::new();

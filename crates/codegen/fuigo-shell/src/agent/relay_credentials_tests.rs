@@ -437,6 +437,10 @@ fn hook_frames() -> Vec<(&'static str, String, String)> {
         pinned: false,
         removable: true,
         health: Default::default(),
+        source_file: None,
+        prompt_preview: None,
+        model: None,
+        handler_kind: None,
     };
     let hooks = vec![
         hook(

@@ -24,6 +24,14 @@ pub enum SwitchModelError {
         /// Used to roll back `models.current` when the user declines to start a new session.
         prev_model_id: Option<acp::ModelId>,
     },
+    /// A `PreModelSwitch` hook asks the user to confirm (F4 B4). Resending the switch with `confirm_token` confirms it once.
+    HookAsk {
+        reason: String,
+        /// Shell-minted, single use; never shown, and redacted from `{:?}`.
+        confirm_token: SecretKey,
+        /// The original request's `fuigo/modelSwitchSource` label, kept for the resend.
+        source: &'static str,
+    },
     /// Any other failure (network, auth, server error, etc.).
     Other(String),
 }
@@ -40,6 +48,7 @@ pub enum SwitchModelError {
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretKey(pub String);
 
+use fuigo_shell::extensions::prompt_meta::PromptText;
 impl std::fmt::Debug for SecretKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Length is safe and occasionally useful; the bytes are not.
@@ -83,6 +92,22 @@ mod secret_key_tests {
         };
         let rendered = format!("{e:?}");
         assert!(!rendered.contains("SENSITIVE"), "{rendered}");
+    }
+
+    /// F4 B4: a `PreModelSwitch` confirm token is redacted the same way.
+    #[test]
+    fn debug_of_a_model_switch_confirm_never_prints_the_token() {
+        let e = super::Effect::SwitchModel {
+            agent_id: crate::app::agent::AgentId(0),
+            session_id: agent_client_protocol::SessionId::new("s"),
+            model_id: agent_client_protocol::ModelId::new("m"),
+            effort: None,
+            prev_model_id: None,
+            source: "picker",
+            confirm_token: Some(SecretKey("TOKEN-1234-SECRET".into())),
+        };
+        let rendered = format!("{e:?}");
+        assert!(!rendered.contains("TOKEN-1234"), "{rendered}");
     }
 
     #[test]
@@ -244,6 +269,11 @@ pub enum Action {
     },
     /// Send the current prompt text to the agent.
     SendPrompt(String),
+    /// Resume a composer submission after its pasted attachments are ready.
+    ResumePromptAfterPaste(PromptText),
+    ChooseLimit {
+        switch: bool,
+    },
     /// Submit a clicked follow-up suggestion chip as a LITERAL model prompt.
     /// The suggestion text is server/model-controlled, so it must bypass slash-command and exit-alias resolution.
     /// A `/always-approve` or `/quit` chip must never execute as a command.
@@ -253,10 +283,12 @@ pub enum Action {
     /// Used by modal-driven slash dispatchers (command palette, ArgPicker) where the user's draft text in the prompt should survive the command.
     /// Behaves identically to `SendPrompt` (same registry resolution, same effect outputs) but skips the `prompt.set_text("")` calls.
     SendSlashCommandPreservingDraft(String),
+    /// Close the tab of a session forked from the current one (`x` on a Forks row in the tasks pane).
+    CloseForkTab(AgentId),
     /// Send a mid-turn interjection without canceling the running turn.
     /// Reserved for text that answers the running turn (plan-review comments, permission follow-ups); user send-now takes [`Self::SendPromptNow`].
     Interject {
-        text: String,
+        text: PromptText,
         /// Pasted images riding along with the interjection.
         /// Empty for producers that carry plain text (plan-review comments, etc.).
         images: Vec<crate::prompt_images::PastedImage>,
@@ -264,7 +296,7 @@ pub enum Action {
     /// Cancel-and-send: cancel the running turn (background tasks and queued rows survive shell-side) and run this text as the next prompt turn.
     /// The send-now chord, empty-composer Enter on a queued local row, and the deferred-paste re-issue produce this.
     SendPromptNow {
-        text: String,
+        text: PromptText,
         /// Pasted images riding along with the prompt.
         images: Vec<crate::prompt_images::PastedImage>,
         /// Chips (image, paste block, @-file) over `text`, so a cancel or a failed send restores them.
@@ -279,9 +311,17 @@ pub enum Action {
     /// Toggle capture (`/voice`, Ctrl+Space, Esc while listening, recording-row `[stop]`, and Ctrl+Space on terminals without key releases).
     /// Stops if recording, otherwise starts.
     VoiceToggle,
+    /// A typed /voice command, with or without the talk argument.
+    VoiceSlash {
+        talk: bool,
+    },
     /// Stop capture unconditionally (Ctrl+Space hold-to-talk key release).
     /// Clears any pending cold-start so a release during pipeline spawn can't leave a hot mic.
     VoiceStop,
+    /// `/remote` and `/rc` with their arguments (REM/R3).
+    Remote {
+        args: String,
+    },
     /// Send a direct bash command (bypasses agent loop).
     SendBashCommand(String),
     /// The user wiped a substantial prompt draft: show the seen-gated "ctrl+z to undo" ephemeral tip on the active agent.
@@ -317,7 +357,7 @@ pub enum Action {
     /// Last write wins via the session actor's serialized mailbox; no client-side conflict resolution.
     QueueEditShared {
         id: String,
-        new_text: String,
+        new_text: PromptText,
     },
     /// Hold a server-authoritative row out of combine-on-promote while editing.
     QueueHoldEditShared {
@@ -338,7 +378,7 @@ pub enum Action {
         /// Locally-edited replacement text (the edit-interject key while in `PromptMode::EditingQueued`).
         /// Without it the agent would interject the original server-side text, not the edit.
         /// Atomicity is documented on [`Effect::QueueInterject`].
-        new_text: Option<String>,
+        new_text: Option<PromptText>,
     },
     /// A queued-row edit whose saved text is a complete pager builtin invocation: drop the row and run the command through the normal slash dispatch.
     /// The view only classifies; dispatch stays the sole execution owner.
@@ -449,6 +489,7 @@ pub enum Action {
     OpenBlockViewer,
     /// Open the extensions modal dialog on a specific tab.
     OpenExtensionsModal {
+        query: String,
         tab: crate::views::extensions_modal::ExtensionsTab,
         trigger: fuigo_telemetry::events::ExtensionsModalTrigger,
     },
@@ -500,6 +541,14 @@ pub enum Action {
         tool_name: String,
         enabled: bool,
     },
+    RefreshModels,
+    AutoModeSetup,
+    SavePreset(String),
+    ApplyPreset {
+        model_id: acp::ModelId,
+        effort: Option<ReasoningEffort>,
+        mode: PermissionModeKind,
+    },
     /// Cycle to next model.
     NextModel,
     /// Switch active model.
@@ -521,6 +570,7 @@ pub enum Action {
     /// Kill (cancel) a subagent by subagent_id.
     KillSubagent(String),
     CancelScheduledTask(String),
+    ControlScheduler(fuigo_shell::extensions::task::SchedulerControl),
     /// Demote the currently running execute tool to a background task.
     DemoteToBackground,
     /// Request current bundle cache status via `fuigo/bundle/status`.
@@ -547,6 +597,8 @@ pub enum Action {
     /// Set the permission mode by canonical kind (`always-approve` / `ask` / `default`).
     /// Typed wrapper over [`Action::SetYoloMode`] that preserves the `default` canonical (the `bool` variant collapses `default` to `ask`).
     SetPermissionMode(PermissionModeKind),
+    /// W-TUI-115: "Approve, clear context and implement" on the open plan review: a new tab implements the plan.
+    ImplementPlanInNewTab,
     /// Toggle multiline input mode (swap Enter and Shift+Enter behavior).
     ToggleMultiline,
     /// Set multiline input mode (swap Enter and Shift+Enter behavior).
@@ -822,6 +874,7 @@ pub enum Action {
     ShowContextInfo,
     /// `/usage`: session token/cost, plus consumer credits when visible.
     ShowUsage,
+    ShowWorkingDiff,
     /// `/usage manage`: open consumer billing (a no-op when billing is hidden).
     ManageBilling,
     /// Commit a read-only list of the queued prompts as a system block (`/queue`).
@@ -904,6 +957,8 @@ pub enum Action {
     ForkAnswered {
         worktree: bool,
         directive: Option<String>,
+        /// `/fork --at N`, carried across the worktree question.
+        at_turn: Option<usize>,
         /// When `Some`, also persist this worktree mode preference so future `/fork` invocations skip the popup.
         persist_mode: Option<crate::app::app_view::WorktreeMode>,
     },
@@ -921,6 +976,14 @@ pub enum Action {
         start_new: bool,
         model_id: acp::ModelId,
         effort: Option<ReasoningEffort>,
+    },
+    /// Answer from the `PreModelSwitch` confirm dialog: `confirmed` resends the switch with the hook's token.
+    ModelSwitchConfirmAnswered {
+        confirmed: bool,
+        model_id: acp::ModelId,
+        effort: Option<ReasoningEffort>,
+        confirm_token: SecretKey,
+        source: &'static str,
     },
     DoctorFixConfirmed {
         target: DoctorFixTarget,
@@ -968,6 +1031,8 @@ pub enum Action {
     /// Top-level: cancels a running turn on a busy row, else double-press permanently deletes an idle row.
     /// Subagent: kills the subagent.
     DashboardStop,
+    DashboardRemoteStop,
+    DashboardSearchPast,
     /// Confirm permanent delete of the armed dashboard row.
     DashboardDelete,
     /// Cycle the dispatch input's mode for the next spawned agent: Normal, Plan, Auto, Always-Approve, then back around.
@@ -985,9 +1050,13 @@ pub enum Action {
     DashboardSelectNext,
     /// Move selection cursor one row up.
     DashboardSelectPrev,
-    /// Reorder the selected row one slot up (Shift+↑).
+    /// Move the dashboard cursor to the next / previous group (Shift+↓ / Shift+↑).
+    DashboardSelectGroup {
+        next: bool,
+    },
+    /// Reorder the selected row one slot up (Alt+Shift+↑).
     DashboardReorderUp,
-    /// Reorder the selected row one slot down (Shift+↓).
+    /// Reorder the selected row one slot down (Alt+Shift+↓).
     DashboardReorderDown,
     /// Exit the dashboard's session-overlay (the bordered `[Prev] [Next] [✗]` chrome wrapped around an attached agent view).
     /// Returns to the dashboard with the cursor on the previously attached row.
@@ -1051,6 +1120,7 @@ pub enum Action {
     /// Carries `request_id` captured at peek-toggle time so a stale answer can be detected and dropped instead of popping the wrong permission.
     /// Stale means the front-of-queue changed between the snapshot and the number-key press.
     DashboardPermissionSelect {
+        input: (crossterm::event::KeyEvent, std::time::Instant),
         row: crate::views::dashboard::DashboardRowId,
         request_id: usize,
         option_id: acp::PermissionOptionId,
@@ -1141,6 +1211,307 @@ pub enum PermissionModePersist {
     /// Shift+Tab on an existing session: a failed save is handled like `BestEffort`, but a change the leader refuses for the
     /// session (this window does not own it) puts the window back in this canonical mode.
     Cycle(&'static str),
+    /// R-152 (Fable R7 M1): put the saved default back to the effect's canonical, only while the file still holds this
+    /// (looser) value a confirm did not apply. Not a mode change: it supersedes nothing and writes no window request.
+    Restore(&'static str),
+}
+/// F3-SNAP-14 (R-112): the state a permission mode change replaced, taken before its optimistic apply. The window's
+/// default for `/new` and a tab's own mode are separate values: a refused or unsaved change restores the default only from
+/// here and the tab only from its own rollback, whichever tab is in view, and never derives one from the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionModeSnapshot {
+    /// The tab the change was made on.
+    pub tab: AgentId,
+    /// Whether that tab ran a mode restored from its session (its own, not the window's).
+    pub tab_restored: bool,
+    /// The window default: `default_yolo` and the canonical `ui.permission_mode` mirror.
+    pub default_yolo: bool,
+    pub window_mode: Option<&'static str>,
+    /// R-146 (1): the mode change this snapshot was taken for; its result settles only this request.
+    pub request: u64,
+}
+impl PermissionModeSnapshot {
+    /// The window default as one canonical mode (`default_yolo` wins).
+    pub fn window_canonical(&self) -> &'static str {
+        if self.default_yolo {
+            "always-approve"
+        } else {
+            self.window_mode.unwrap_or("ask")
+        }
+    }
+}
+/// R-124 (2): every way a permission mode save can end. Only `Saved` (saved as the default and sent to the session)
+/// confirms the change; each other result goes back to the last confirmed state.
+#[derive(Debug)]
+pub enum PermissionModeResult {
+    Saved {
+        value: &'static str,
+    },
+    Refused {
+        session_id: acp::SessionId,
+        rollback: &'static str,
+        before: PermissionModeSnapshot,
+        error: String,
+    },
+    SaveFailed {
+        rollback: &'static str,
+        before: PermissionModeSnapshot,
+        error: crate::config_write_queue::WriteFailure,
+    },
+    NotSavedOldLeader {
+        rollback: &'static str,
+        before: PermissionModeSnapshot,
+    },
+    /// R-140 (Astra R5 H2): the session was not told, so the change is not confirmed (R-154: a loosening is then not
+    /// saved either; a tightening already was).
+    NotNotified {
+        rollback: &'static str,
+        before: PermissionModeSnapshot,
+        error: crate::config_write_queue::WriteFailure,
+    },
+    /// A pre-session (best-effort) save failed: the optimistic mode stays. Never counted in flight.
+    BestEffortSaveFailed {
+        error: crate::config_write_queue::WriteFailure,
+    },
+    /// R-152 (Fable R7 M3): a later change on the tab was asked for first, so this loosening was neither saved nor sent.
+    Superseded,
+}
+impl PermissionModeResult {
+    /// The `TaskResult` whose arm shows (and, for a failure, settles) this outcome.
+    pub fn into_task_result(self) -> TaskResult {
+        match self {
+            Self::Saved { value } => TaskResult::SettingPersisted {
+                key: "permission_mode",
+                value: crate::settings::SettingValue::Enum(value),
+            },
+            Self::Refused {
+                session_id,
+                rollback,
+                before,
+                error,
+            } => TaskResult::PermissionModeRefused {
+                session_id,
+                rollback,
+                before,
+                error,
+            },
+            Self::SaveFailed {
+                rollback,
+                before,
+                error,
+            } => TaskResult::PermissionModeSaveFailed {
+                rollback,
+                before,
+                error,
+            },
+            Self::NotSavedOldLeader { rollback, before } => {
+                TaskResult::PermissionModeNotSavedOldLeader { rollback, before }
+            }
+            Self::NotNotified {
+                rollback,
+                before,
+                mut error,
+            } => {
+                error.message = format!("the session was not told: {}", error.message);
+                TaskResult::PermissionModeSaveFailed {
+                    rollback,
+                    before,
+                    error,
+                }
+            }
+            Self::BestEffortSaveFailed { error } => TaskResult::SettingPersistFailedBestEffort {
+                key: "permission_mode",
+                error,
+            },
+            // Settled in the resolved arm and never forwarded; nothing was saved, so nothing to show.
+            Self::Superseded => TaskResult::SettingPersisted {
+                key: "permission_mode",
+                value: crate::settings::SettingValue::Enum("superseded"),
+            },
+        }
+    }
+}
+/// R-117: the LAST CONFIRMED mode state while permission mode changes are in flight. A change that was refused or could
+/// not be saved goes back to what the leader last acknowledged, never to the optimistic state another in-flight change
+/// left behind. Changes are counted when their effect leaves `dispatch` and settled by the result the save task returns.
+#[derive(Debug, Default)]
+pub struct ConfirmedModes {
+    inflight: u32,
+    needs_restore: bool,
+    /// The window default (`default_yolo`, `ui.permission_mode` mirror).
+    window: Option<(bool, Option<&'static str>)>,
+    /// Each tab with a change in flight: its confirmed mode and restore provenance.
+    tabs: std::collections::HashMap<AgentId, (&'static str, bool)>,
+    /// R-150 (5), Fable R6 M3: the latest request whose window default applied (at once, or on its confirm).
+    /// R-154: shared with the save tasks, which check it inside the config edit.
+    window_request: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// R-154: shared with the save tasks.
+    saves: SharedModeSaves,
+}
+/// [`ModeSaves`], shared with the save tasks.
+pub type SharedModeSaves = std::sync::Arc<std::sync::Mutex<ModeSaves>>;
+/// R-154: what the event loop and the permission mode save tasks tell each other.
+#[derive(Debug, Default)]
+pub struct ModeSaves {
+    /// The window default as last tightened with no save, and the request id asked before which it counts.
+    tightened: Option<(u64, &'static str)>,
+    /// The saves that loosen and began to write, and the put-backs, until their result is settled (quit waits for them).
+    started: std::collections::HashSet<u64>,
+    /// The latest request whose tightening was saved (noted inside its config edit).
+    tightening_saved: u64,
+}
+impl ModeSaves {
+    pub fn lock(shared: &std::sync::Mutex<Self>) -> std::sync::MutexGuard<'_, Self> {
+        shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// The window default was tightened to `mode` with no save, after every request below `before`.
+    pub fn note_tightened(&mut self, before: u64, mode: &'static str) {
+        self.tightened = Some((before, mode));
+    }
+    /// The window default, when it was tightened with no save since `request` was asked.
+    pub fn tightened_since(&self, request: u64) -> Option<&'static str> {
+        self.tightened
+            .filter(|(before, _)| *before > request)
+            .map(|(_, mode)| mode)
+    }
+    pub fn note_tightening_saved(&mut self, request: u64) {
+        self.tightening_saved = self.tightening_saved.max(request);
+    }
+    /// Whether a tightening asked for after `request` was saved.
+    pub fn tightening_saved_after(&self, request: u64) -> bool {
+        self.tightening_saved > request
+    }
+    pub fn start(&mut self, request: u64) {
+        self.started.insert(request);
+    }
+    pub fn settle(&mut self, request: u64) {
+        self.started.remove(&request);
+    }
+    pub fn any_started(&self) -> bool {
+        !self.started.is_empty()
+    }
+}
+impl ConfirmedModes {
+    /// R-154: the state shared with the save tasks.
+    pub fn saves(&self) -> SharedModeSaves {
+        self.saves.clone()
+    }
+    /// R-150 (5): change `request` wrote the window default.
+    pub fn note_window_request(&mut self, request: u64) {
+        self.window_request
+            .fetch_max(request, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// R-150 (5): whether a change asked after `request` has written the window default (even to the same rank).
+    pub fn window_written_after(&self, request: u64) -> bool {
+        self.window_request
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > request
+    }
+    /// R-154: the guard behind [`Self::window_written_after`], for a save task to check right before it writes.
+    pub fn window_guard(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        self.window_request.clone()
+    }
+    /// A refusable change left for the leader; `before` and `tab_mode` are what it replaced.
+    pub fn begin(&mut self, before: PermissionModeSnapshot, tab_mode: &'static str) {
+        if self.inflight == 0 {
+            self.window = Some((before.default_yolo, before.window_mode));
+        }
+        self.tabs
+            .entry(before.tab)
+            .or_insert((tab_mode, before.tab_restored));
+        self.inflight += 1;
+    }
+    /// Whether any change is in flight (a result with none counted falls back to its own snapshot).
+    pub fn tracking(&self) -> bool {
+        self.inflight > 0
+    }
+    /// R-124 (2): the shell reported the mode `tab` runs in (a load or a reconnect); while changes are in flight, that is
+    /// the tab's confirmed mode. The window default is not the shell's to report.
+    pub fn report(&mut self, tab: AgentId, mode: &'static str, restored: bool) {
+        if self.inflight > 0 {
+            self.tabs.insert(tab, (mode, restored));
+        }
+    }
+    /// Fable R5 Low 1: a change no leader can refuse (Shift+Tab before the session exists) wrote the window default; while
+    /// changes are in flight, that is the confirmed window default.
+    pub fn note_window(&mut self, default_yolo: bool, window_mode: Option<&'static str>) {
+        if self.inflight > 0 {
+            self.window = Some((default_yolo, window_mode));
+        }
+    }
+    /// A change on `tab` to `canonical` was saved and sent (`ok`), or failed. Once any change has failed, returns what to
+    /// restore: each tab's confirmed mode, with the confirmed window default.
+    pub fn settle(
+        &mut self,
+        tab: AgentId,
+        canonical: &'static str,
+        ok: bool,
+    ) -> Vec<(&'static str, PermissionModeSnapshot)> {
+        if !ok {
+            self.needs_restore = true;
+            return self.finish();
+        }
+        self.confirm(tab, canonical, true)
+    }
+    /// R-140: `tab` now confirmed in `canonical`; the window default too only when `window` (a loosening's confirm skips a
+    /// window default that was tightened since, and a tightening kept after a failed save leaves a waiting window part).
+    pub fn confirm(
+        &mut self,
+        tab: AgentId,
+        canonical: &'static str,
+        window: bool,
+    ) -> Vec<(&'static str, PermissionModeSnapshot)> {
+        self.tabs.insert(tab, (canonical, false));
+        if window {
+            self.window = Some((canonical == "always-approve", Some(canonical)));
+        }
+        self.finish()
+    }
+    /// R-140: a loosening that failed (or was superseded) applied nothing, so it confirms nothing and restores nothing of
+    /// its own; an earlier failure's restore still runs once nothing is in flight.
+    pub fn abandon(&mut self) -> Vec<(&'static str, PermissionModeSnapshot)> {
+        self.finish()
+    }
+    fn finish(&mut self) -> Vec<(&'static str, PermissionModeSnapshot)> {
+        self.inflight = self.inflight.saturating_sub(1);
+        let done = self.inflight == 0;
+        if !self.needs_restore {
+            if done {
+                self.tabs.clear();
+                self.window = None;
+            }
+            return vec![];
+        }
+        // Once a change failed, every settle puts back the confirmed state, so a refusal never waits on another answer.
+        let window = if done {
+            self.window.take()
+        } else {
+            self.window
+        };
+        let (default_yolo, window_mode) = window.unwrap_or((false, None));
+        let tabs = if done {
+            self.needs_restore = false;
+            std::mem::take(&mut self.tabs)
+        } else {
+            self.tabs.clone()
+        };
+        tabs.into_iter()
+            .map(|(tab, (mode, tab_restored))| {
+                (
+                    mode,
+                    PermissionModeSnapshot {
+                        tab,
+                        tab_restored,
+                        default_yolo,
+                        window_mode,
+                        request: 0,
+                    },
+                )
+            })
+            .collect()
+    }
 }
 /// Canonical permission-mode state for the `permission_mode` setting.
 ///
@@ -1218,6 +1589,25 @@ impl PermissionModeKind {
             _ => None,
         }
     }
+    /// R-140: how much a mode approves without asking, ask < accept-edits < auto < always-approve (`default` asks, like
+    /// `ask`; the pager has no accept-edits, which would rank 1). A change up this order waits for its result.
+    pub fn approval_rank(self) -> u8 {
+        match self {
+            Self::Default | Self::Ask => 0,
+            Self::Auto => 2,
+            Self::AlwaysApprove => 3,
+        }
+    }
+}
+/// R-140: [`PermissionModeKind::approval_rank`] of a canonical string (an unknown one ranks as asking).
+pub fn approval_rank(canonical: &str) -> u8 {
+    PermissionModeKind::from_canonical(canonical).map_or(0, PermissionModeKind::approval_rank)
+}
+/// R-140: whether a change to `canonical` loosens tab `before.tab` (in `tab_mode`) or the window default; a loosening is
+/// applied only once it is confirmed, never optimistically.
+pub fn loosens(canonical: &str, tab_mode: &str, before: &PermissionModeSnapshot) -> bool {
+    let rank = approval_rank(canonical);
+    rank > approval_rank(tab_mode) || rank > approval_rank(before.window_canonical())
 }
 #[cfg(test)]
 mod permission_mode_kind_tests {
@@ -1565,7 +1955,9 @@ pub enum Effect {
         chat_kind: bool,
     },
     /// Change the process working directory (dashboard location picker, `/cd`).
-    SetWorkingDir { path: std::path::PathBuf },
+    SetWorkingDir {
+        path: std::path::PathBuf,
+    },
     /// Create a git worktree and then create or load an ACP session in it.
     /// When `load_session_id` is `Some`, loads that session in the new worktree instead of creating a fresh one (`--resume` with `--worktree`).
     CreateWorktreeSession {
@@ -1579,6 +1971,8 @@ pub enum Effect {
         model_id: Option<acp::ModelId>,
         /// Per-create permission mode for a fresh worktree session. Ignored when resuming an existing session.
         permission_mode_override: Option<PermissionModeKind>,
+        /// `/fork --at N` (1-based): keep turns 1..=N when resuming `load_session_id` into the worktree. `None` otherwise.
+        at_turn: Option<usize>,
         /// Client-chosen session ID (`--session-id` with `--worktree`) used as the worktree/session id and `meta.sessionId` on fresh create.
         /// Ignored when `load_session_id` is set (resume path owns the id).
         preferred_session_id: Option<String>,
@@ -1672,8 +2066,53 @@ pub enum Effect {
     /// This is the non-leader fallback for the FleetView roster.
     /// Issued while the dashboard is open and NOT in leader mode so the dashboard shows idle sessions instead of being empty.
     FetchDashboardSessions,
+    /// Poll the peer registry while the non-leader dashboard is open.
+    FetchDashboardRegistry,
+    /// Stop a turn on the host that advertised it.
+    StopRemote {
+        host: fuigo_peer::HostId,
+        session_id: String,
+    },
+    /// Read the selected session’s last 40 items from disk.
+    RemoteTail {
+        address: fuigo_peer::Address,
+        change: i64,
+        cwd: String,
+    },
+    /// A phone's `peek` of another process's row: its last 40 items read from disk off the UI thread (REM/R3).
+    PhonePeek {
+        device: [u8; 16],
+        ticket: u64,
+        session: String,
+        cwd: String,
+    },
+    /// `/remote revoke`: remove these (account, device id) rows under the device lock, off the UI thread (REM/R3).
+    PhoneRevoke {
+        home: std::path::PathBuf,
+        rows: Vec<(uuid::Uuid, String)>,
+    },
+    /// `/remote revoke --peer` and the Machines delivery choice: one write to `peers.json` under the store lock, off the
+    /// UI thread (REM/R3 extension, W-XPEER §§2.2, 2.4).
+    PhoneMachines {
+        home: std::path::PathBuf,
+        write: crate::phone::remote::MachineWrite,
+    },
+    /// Resolve repository keys for local working directories.
+    DashboardRepos(Vec<String>),
+    /// Save pending dashboard changes and reload read markers.
+    SyncDashboardSeen {
+        store: Option<fuigo_dashboard_store::WorkspaceStore>,
+        marks: std::collections::HashMap<String, i64>,
+        grouping: Option<crate::views::dashboard::Grouping>,
+    },
+    /// Ask who has an on-disk session open, for a delete the user has armed on the dashboard (not in leader mode).
+    CheckSessionOwner {
+        session_id: String,
+    },
     /// Lazily open dashboard v2's process-owned SQLite store and read its initial snapshot off the event-loop thread.
-    LoadWorkspaceSnapshot { db_path: std::path::PathBuf },
+    LoadWorkspaceSnapshot {
+        db_path: std::path::PathBuf,
+    },
     /// Apply one coalesced dashboard-v2 adoption/metadata batch through the process-owned store connection.
     UpsertWorkspaceMembers {
         store: fuigo_dashboard_store::WorkspaceStore,
@@ -1702,7 +2141,7 @@ pub enum Effect {
     SendPrompt {
         agent_id: AgentId,
         session_id: acp::SessionId,
-        text: String,
+        text: PromptText,
         /// Client-generated UUID echoed back on every notification and the PromptResponse so the client can correlate them to this prompt.
         prompt_id: String,
         /// Recognized slash-token byte ranges into `text`.
@@ -1748,6 +2187,10 @@ pub enum Effect {
         session_id: acp::SessionId,
         subagent_id: String,
     },
+    ControlScheduler {
+        agent_id: AgentId,
+        request: fuigo_shell::extensions::task::SchedulerControlRequest,
+    },
     DeleteScheduledTask {
         session_id: acp::SessionId,
         task_id: String,
@@ -1767,6 +2210,10 @@ pub enum Effect {
         /// `None` for `Action::SwitchModel` (no optimistic update).
         /// Threaded through to `SwitchModelComplete` so `IncompatibleAgent` can roll back.
         prev_model_id: Option<acp::ModelId>,
+        /// `fuigo/modelSwitchSource`: `"command"` (a slash command) or `"picker"`; a label for switch hooks only.
+        source: &'static str,
+        /// `fuigo/modelSwitchConfirm`: the token of a `PreModelSwitch` ask the user confirmed.
+        confirm_token: Option<SecretKey>,
     },
     /// Ask the session to use one of the model's context windows.
     SetContextWindow {
@@ -1787,7 +2234,9 @@ pub enum Effect {
         changed: std::collections::BTreeSet<String>,
     },
     /// Persist `[privacy].privacy_banner_acked` (RFC 3339 dismiss time).
-    PersistPrivacyBannerAcked { acked_at: String },
+    PersistPrivacyBannerAcked {
+        acked_at: String,
+    },
     /// Persist the consent answer to `[consent]` in config.toml.
     PersistConsentAnswer {
         account: Option<String>,
@@ -1796,9 +2245,14 @@ pub enum Effect {
         acked: bool,
     },
     /// Files the acceptance server side; the local marker is what stops the re-prompt if it fails.
-    RecordConsentUpstream { notice_id: String, version: i32 },
+    RecordConsentUpstream {
+        notice_id: String,
+        version: i32,
+    },
     /// Persist memory modal fullscreen preference to `[hints]` in config.toml.
-    PersistMemoryFullscreen { fullscreen: bool },
+    PersistMemoryFullscreen {
+        fullscreen: bool,
+    },
     /// Persist the dashboard's `[dashboard]` configuration to `~/.fuigo/config.toml`.
     /// Multi-pager safe via `config_toml_edit::read_config_document_for_edit`, which loads, modifies, then writes the whole document.
     /// Concurrent pagers may produce last-writer-wins behaviour but never corrupt the file.
@@ -1815,13 +2269,28 @@ pub enum Effect {
         agent_id: Option<AgentId>,
         write: crate::views::agents_modal::AgentsConfigWrite,
     },
+    RefreshModels {
+        force: bool,
+    },
+    SavePreset {
+        path: std::path::PathBuf,
+        slot: String,
+        preset: fuigo_shell::agent::config::Preset,
+    },
     /// Blocking `/provider` write; reports back as [`TaskResult::ProviderConfigWritten`].
     WriteProviderConfig {
         request: crate::slash::commands::provider::ProviderWriteRequest,
         report_to: ConfigWriteReport,
     },
+    /// Ask provider `id` for its model list; the list reports back as a [`TaskResult::ProviderConfigWritten`].
+    OfferProviderModels {
+        id: String,
+        report_to: ConfigWriteReport,
+    },
     /// Persist `[keys].vim` (`"off"`, `"nav"` or `"all"`) to config.toml.
-    PersistKeysVim { value: &'static str },
+    PersistKeysVim {
+        value: &'static str,
+    },
     /// Persist a per-command worktree mode preference to `[hints]` in config.toml.
     /// `config_key` is the TOML key under `[hints]` (`"new_session_worktree_mode"` or `"fork_worktree_mode"`).
     PersistWorktreeMode {
@@ -1840,12 +2309,19 @@ pub enum Effect {
         canonical: &'static str,
         session_id: Option<acp::SessionId>,
         persist: PermissionModePersist,
+        /// What a refused or unsaved change goes back to (R-112).
+        before: PermissionModeSnapshot,
     },
-    /// Persist a typed setting to `~/.fuigo/config.toml`. On failure,
-    /// rolls the in-memory cache back to `rollback_value`.
+    /// The new live value is also the value to write.
     PersistSetting {
         key: crate::settings::SettingKey,
         value: crate::settings::SettingValue,
+        rollback_value: crate::settings::SettingValue,
+    },
+    /// Clear a string override on disk. Both values describe live state.
+    ClearSetting {
+        key: crate::settings::SettingKey,
+        live_value: crate::settings::SettingValue,
         rollback_value: crate::settings::SettingValue,
     },
     /// Send structured prompt blocks to the agent.
@@ -1868,7 +2344,9 @@ pub enum Effect {
         prompt_id: String,
     },
     /// Toggle plan mode: fire-and-forget signal to the shell.
-    TogglePlanMode { session_id: acp::SessionId },
+    TogglePlanMode {
+        session_id: acp::SessionId,
+    },
     /// Remove a server-owned queued prompt: fire-and-forget `fuigo/queue/remove`.
     /// The agent re-broadcasts the authoritative queue.
     QueueRemove {
@@ -1882,14 +2360,16 @@ pub enum Effect {
         ordered_ids: Vec<String>,
     },
     /// Clear the caller's server-owned queued prompts: fire-and-forget `fuigo/queue/clear`.
-    QueueClear { session_id: acp::SessionId },
+    QueueClear {
+        session_id: acp::SessionId,
+    },
     /// Replace the text of a server-owned queued prompt in place: fire-and-forget `fuigo/queue/edit`.
     /// The session actor's serialized mailbox makes this last-writer-wins for concurrent edits.
     /// The rebroadcast of `fuigo/queue/changed` is the truth signal.
     QueueEdit {
         session_id: acp::SessionId,
         id: String,
-        new_text: String,
+        new_text: PromptText,
     },
     /// Hold a server-owned row out of combine-on-promote while the composer edits it: fire-and-forget `fuigo/queue/hold_edit`.
     QueueHoldEdit {
@@ -1912,7 +2392,7 @@ pub enum Effect {
         session_id: acp::SessionId,
         id: String,
         expected_version: u64,
-        new_text: Option<String>,
+        new_text: Option<PromptText>,
     },
     /// Set the session mode via ACP `session/set_mode`.
     SetSessionMode {
@@ -1925,7 +2405,7 @@ pub enum Effect {
         session_id: acp::SessionId,
         mode_id: acp::SessionModeId,
         agent_id: AgentId,
-        text: String,
+        text: PromptText,
         prompt_id: String,
         /// See [`Effect::SendPrompt::skill_token_ranges`].
         skill_token_ranges: Vec<std::ops::Range<usize>>,
@@ -1951,9 +2431,14 @@ pub enum Effect {
         force_interactive: bool,
     },
     /// Poll for auth URL from the agent (ext request).
-    PollAuthUrl { request_seq: u64 },
+    PollAuthUrl {
+        request_seq: u64,
+    },
     /// Submit a manually-pasted auth code (ext request).
-    SubmitAuthCode { request_seq: u64, code: String },
+    SubmitAuthCode {
+        request_seq: u64,
+        code: String,
+    },
     /// Sign in to a subscription in the background: bind the callback listener, publish the URL
     /// for [`Effect::PollSubscriptionUrl`], wait for the browser (or a pasted code), then rebuild
     /// the model list and authenticate. Aborting the task cancels the attempt.
@@ -1966,13 +2451,21 @@ pub enum Effect {
         provider: fuigo_shell::auth::subscription::SubscriptionProvider,
     },
     /// Read the URL [`Effect::SubscriptionSignIn`] published.
-    PollSubscriptionUrl { request_seq: u64 },
+    PollSubscriptionUrl {
+        request_seq: u64,
+    },
     /// Hand a pasted xAI code to the sign-in in progress.
-    SubscriptionCode { request_seq: u64, code: SecretKey },
+    SubscriptionCode {
+        request_seq: u64,
+        code: SecretKey,
+    },
     /// Persist an API key through the agent (`fuigo/setApiKey`).
     /// The agent owns `auth.json`, so the key is never written from the TUI
     /// process — in leader mode they are not even the same process.
-    SubmitApiKey { request_seq: u64, key: SecretKey },
+    SubmitApiKey {
+        request_seq: u64,
+        key: SecretKey,
+    },
     /// Fetch MCP server list from the shell (fuigo/mcp/list).
     FetchMcpsList {
         agent_id: AgentId,
@@ -1982,11 +2475,13 @@ pub enum Effect {
     /// Trigger MCP OAuth for a server (fuigo/mcp/auth_trigger).
     McpAuthTrigger {
         agent_id: AgentId,
+        request_id: uuid::Uuid,
         session_id: acp::SessionId,
         server_name: String,
     },
     McpSetupSubmit {
         agent_id: AgentId,
+        request_id: uuid::Uuid,
         session_id: acp::SessionId,
         server_name: String,
         values: std::collections::HashMap<String, String>,
@@ -2038,6 +2533,11 @@ pub enum Effect {
         agent_id: AgentId,
         session_id: acp::SessionId,
     },
+    FetchRecentlyBlocked {
+        agent_id: AgentId,
+        session_id: acp::SessionId,
+        request_id: uuid::Uuid,
+    },
     FetchWorkflowsList {
         agent_id: AgentId,
         session_id: acp::SessionId,
@@ -2069,6 +2569,10 @@ pub enum Effect {
         session_id: acp::SessionId,
         plugin_name: String,
     },
+    FetchWorkingDiff {
+        agent_view_id: AgentId,
+        session_id: acp::SessionId,
+    },
     /// Read the MCP server list after a CTA install via `fuigo/mcp/list`, reported back via `TaskResult::PluginCtaMcpsLoaded`.
     /// Modal-independent.
     FetchPluginCtaMcps {
@@ -2082,6 +2586,13 @@ pub enum Effect {
         agent_id: AgentId,
         session_id: acp::SessionId,
         plugin_name: String,
+    },
+    ResumeLimit {
+        ticket: uuid::Uuid,
+        session_id: acp::SessionId,
+        model: Option<String>,
+        confirm_token: Option<SecretKey>,
+        delay: std::time::Duration,
     },
     /// Auto-dismiss the CTA's brief "installed" confirmation after a delay, reported back via `TaskResult::CtaInstalledDismissTimeout`.
     DismissCtaInstalled {
@@ -2142,7 +2653,10 @@ pub enum Effect {
     /// Fetch current bundle cache status via `fuigo/bundle/status`.
     FetchBundleStatus,
     /// Fetch a bundled entry's raw content via `fuigo/bundle/entry/get`.
-    FetchCatalogEntry { kind: String, name: String },
+    FetchCatalogEntry {
+        kind: String,
+        name: String,
+    },
     /// Send feedback about the current session (fire-and-forget POST).
     SendFeedback {
         agent_id: AgentId,
@@ -2208,7 +2722,7 @@ pub enum Effect {
     SendInterject {
         agent_id: AgentId,
         session_id: acp::SessionId,
-        text: String,
+        text: PromptText,
         /// Client-minted id echoed back on the `fuigo/session/interjection` broadcast so the originator can dedup its optimistic local block.
         interjection_id: String,
         /// Structured text and image content blocks.
@@ -2220,18 +2734,26 @@ pub enum Effect {
     /// Cancel an in-flight interactive auth on the shell (`fuigo/auth/cancel`).
     /// Used when the user abandons mid-session `/login` so the device-code poll stops instead of running until the code expires.
     /// `request_seq` scopes the cancel so a delayed RPC cannot tear down a successor login.
-    CancelAuth { request_seq: u64 },
+    CancelAuth {
+        request_seq: u64,
+    },
     /// Re-check subscription status via `fuigo/auth/check_subscription`.
     /// `verify` scopes the result to a deferred-gate verification (see [`crate::app::subscription`]); `None` for generic checks.
-    CheckSubscription { verify: Option<u64> },
+    CheckSubscription {
+        verify: Option<u64>,
+    },
     /// One-shot subscription re-check triggered by a credit-limit 403.
     /// If the tier changed, the stashed prompt is retried instead of showing the upsell modal.
-    CreditLimitRecheck { agent_id: AgentId },
+    CreditLimitRecheck {
+        agent_id: AgentId,
+    },
     /// Schedule a 5s timer that fires `TaskResult::PaywallCheckTick`.
     SchedulePaywallCheck,
     /// Schedule `TaskResult::GateVerifyTimeout { generation }` after
     /// [`crate::app::subscription::GATE_VERIFY_TIMEOUT`].
-    ScheduleGateVerifyTimeout { generation: u64 },
+    ScheduleGateVerifyTimeout {
+        generation: u64,
+    },
     /// Log out then authenticate sequentially in one task.
     SwitchAccount {
         request_seq: u64,
@@ -2239,7 +2761,9 @@ pub enum Effect {
         use_oauth: bool,
     },
     /// Clear the auth copy feedback after a delay if its generation is still current.
-    ScheduleClearAuthCopyFeedback { generation: u64 },
+    ScheduleClearAuthCopyFeedback {
+        generation: u64,
+    },
     /// Register the current session in the active-sessions crash-recovery
     /// registry (`~/.fuigo/active_sessions.json`).
     RegisterActiveSession {
@@ -2247,7 +2771,9 @@ pub enum Effect {
         cwd: String,
     },
     /// Unregister a session from the active-sessions registry (clean exit).
-    UnregisterActiveSession { session_id: acp::SessionId },
+    UnregisterActiveSession {
+        session_id: acp::SessionId,
+    },
     /// Quit the application.
     Quit,
     /// Reset a wedged xterm.js mouse tracker by toggling mouse reporting off and on.
@@ -2313,6 +2839,8 @@ pub enum Effect {
         parent_is_worktree: bool,
         /// Optional client-chosen ID for the forked session (`--session-id` with `--fork-session`).
         new_session_id: Option<String>,
+        /// `/fork --at N` (1-based): keep turns 1..=N. `None` forks the whole session.
+        at_turn: Option<usize>,
     },
     /// Read session display fields from local `summary.json` after load/resume.
     /// Those are the title (and `/rename` manual-ness) plus the last-turn summary for the dashboard secondary line.
@@ -2362,9 +2890,15 @@ pub enum Effect {
     RefreshGate,
     /// Spawn a debounce sleep task for shell suggestions.
     /// `agent_id` rides to the expiry so the fetch is built from the arming agent, not whatever view is active when the timer fires.
-    DebounceSuggestions { agent_id: AgentId, generation: u64 },
+    DebounceSuggestions {
+        agent_id: AgentId,
+        generation: u64,
+    },
     /// Spawn a debounce sleep task for plugin-CTA keyword matching.
-    DebouncePluginCta { agent_id: AgentId, generation: u64 },
+    DebouncePluginCta {
+        agent_id: AgentId,
+        generation: u64,
+    },
     /// Send an ACP `fuigo/suggest` request to the shell.
     /// `agent_id` is echoed on the result so the response routes to the agent that fetched, not whatever view is active when it lands.
     FetchShellSuggestions {
@@ -2403,6 +2937,12 @@ pub enum Effect {
     PreparePromptImagePreview {
         preparation: crate::prompt_images::PromptImagePreviewPreparation,
     },
+    /// Write an already attached prompt image into the session's `images/` directory off the event-loop thread.
+    PersistPromptImage {
+        agent_id: AgentId,
+        image: crate::prompt_images::PastedImage,
+        images_dir: std::path::PathBuf,
+    },
     PlanDoctorFix {
         target: DoctorFixTarget,
         report: Box<crate::diagnostics::DiagnosticReport>,
@@ -2412,6 +2952,11 @@ pub enum Effect {
     ApplyDoctorFix {
         target: DoctorFixTarget,
         plan: Box<crate::diagnostics::FixPlan>,
+    },
+    FetchBtwHistory {
+        agent_id: AgentId,
+        session_id: acp::SessionId,
+        binding_epoch: u32,
     },
 }
 /// Wire params for `fuigo/session/rename`.
@@ -2511,6 +3056,14 @@ pub enum ConfigWriteReport {
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum TaskResult {
+    ModelsRefreshed {
+        force: bool,
+        success: bool,
+    },
+    PresetSaved {
+        slot: String,
+        result: Result<(), crate::config_write_queue::WriteFailure>,
+    },
     /// Packet 12b: the answer to an [`Effect::PeerRpc`].
     PeerRpcDone {
         agent_id: AgentId,
@@ -2589,6 +3142,10 @@ pub enum TaskResult {
         scheduler_background_loops: Option<bool>,
         /// The load attempt that produced this result; a result of a superseded attempt is ignored.
         attempt: u64,
+        /// F3-SNAP-14 (R-87): the stored approval mode this load applied (`None`: the default or a CLI flag applied).
+        restored_permission_mode: Option<PermissionModeKind>,
+        /// The shell re-parks a plan review after this load (`_meta["fuigo/planReviewRestoring"]`): hold queued prompts.
+        plan_review_restoring: bool,
     },
     /// A load whose response says a folder-trust reload is still owed (`_meta["fuigo/folderTrustReload"].owed`).
     FolderTrustReloadOwed {
@@ -2600,12 +3157,12 @@ pub enum TaskResult {
         session_id: acp::SessionId,
         outcome: Result<String, String>,
     },
-    /// [`Effect::FolderTrustLoad`] finished.
+    /// [`Effect::FolderTrustLoad`] finished: `Ok(plan_review_restoring)` (as on `SessionLoaded`), or the error.
     FolderTrustLoaded {
         agent_id: AgentId,
         session_id: acp::SessionId,
         generation: u64,
-        result: Result<(), String>,
+        result: Result<bool, String>,
     },
     /// Session load (resume) failed.
     SessionLoadFailed {
@@ -2698,6 +3255,29 @@ pub enum TaskResult {
     DashboardSessionsLoaded {
         sessions: Vec<crate::app::roster::RosterEntry>,
     },
+    DashboardRegistry(crate::app::roster::Registry),
+    RemoteStopped(bool),
+    RemoteTail(fuigo_peer::Address, i64, Vec<String>),
+    PhonePeek {
+        device: [u8; 16],
+        ticket: u64,
+        session: String,
+        tail: Vec<String>,
+    },
+    /// Answer to [`Effect::PhoneRevoke`]: how many rows went, or why none could.
+    PhoneRevoked(Result<usize, String>),
+    /// Answer to [`Effect::PhoneMachines`]: the write that was saved, or why it was not.
+    PhoneMachines(Result<crate::phone::remote::MachineWrite, String>),
+    DashboardRepos(std::collections::HashMap<String, Option<(String, String)>>),
+    DashboardSeen {
+        store: Option<fuigo_dashboard_store::WorkspaceStore>,
+        seen: Result<std::collections::HashMap<String, i64>, String>,
+    },
+    /// Answer to [`Effect::CheckSessionOwner`].
+    SessionOwnerChecked {
+        session_id: String,
+        owner: crate::app::roster::SessionOwner,
+    },
     /// Dashboard v2's process-owned store and initial consistent view.
     WorkspaceSnapshotLoaded {
         store: fuigo_dashboard_store::WorkspaceStore,
@@ -2775,6 +3355,11 @@ pub enum TaskResult {
         prompt_id: String,
         error: String,
         blocks: Vec<acp::ContentBlock>,
+    },
+    SchedulerControlComplete {
+        agent_id: AgentId,
+        session_id: acp::SessionId,
+        message: String,
     },
     /// Cancel notification was sent (fire-and-forget).
     /// The real turn end comes via PromptResponse.
@@ -2886,11 +3471,13 @@ pub enum TaskResult {
     /// MCP auth trigger completed.
     McpAuthTriggerDone {
         agent_id: AgentId,
+        request_id: uuid::Uuid,
         server_name: String,
         result: Result<McpAuthTriggerOutcome, String>,
     },
     McpSetupSubmitDone {
         agent_id: AgentId,
+        request_id: uuid::Uuid,
         server_name: String,
         result: Result<(), String>,
     },
@@ -2929,6 +3516,12 @@ pub enum TaskResult {
         agent_id: AgentId,
         result: Result<Vec<fuigo_tools::implementations::skills::types::SkillInfo>, String>,
     },
+    RecentlyBlockedLoaded {
+        agent_id: AgentId,
+        session_id: acp::SessionId,
+        request_id: uuid::Uuid,
+        rows: Vec<String>,
+    },
     WorkflowsListLoaded {
         agent_id: AgentId,
         session_id: acp::SessionId,
@@ -2966,6 +3559,11 @@ pub enum TaskResult {
         plugin_name: String,
         result: Result<fuigo_hooks_plugins_types::ActionOutcome, String>,
     },
+    WorkingDiffLoaded {
+        agent_view_id: AgentId,
+        session_id: acp::SessionId,
+        result: Result<String, String>,
+    },
     /// Post-CTA-install MCP server list loaded (modal-independent).
     PluginCtaMcpsLoaded {
         agent_id: AgentId,
@@ -2973,6 +3571,12 @@ pub enum TaskResult {
         result: Result<Vec<crate::views::mcps_modal::McpServerInfo>, String>,
     },
     /// The CTA "installed" confirmation auto-dismiss timer fired.
+    LimitReady {
+        ticket: uuid::Uuid,
+        session_id: acp::SessionId,
+        switched: bool,
+        result: Result<(), SwitchModelError>,
+    },
     CtaInstalledDismissTimeout {
         agent_id: AgentId,
         plugin_name: String,
@@ -3166,7 +3770,7 @@ pub enum TaskResult {
     InterjectFailed {
         agent_id: AgentId,
         error: String,
-        text: String,
+        text: PromptText,
         blocks: Option<Vec<agent_client_protocol::ContentBlock>>,
     },
     /// Available commands refreshed from the shell.
@@ -3309,7 +3913,13 @@ pub enum TaskResult {
         suggestion: Option<String>,
         generation: u64,
     },
-    /// Setting persisted successfully. No reconciliation needed today.
+    /// A queued setting write, numbered within this setting's pending edits.
+    SettingWritten {
+        key: crate::settings::SettingKey,
+        edit: usize,
+        result: Result<(), crate::config_write_queue::WriteFailure>,
+    },
+    /// Setting persisted successfully.
     SettingPersisted {
         key: crate::settings::SettingKey,
         value: crate::settings::SettingValue,
@@ -3334,21 +3944,47 @@ pub enum TaskResult {
     ProviderConfigWritten {
         report_to: ConfigWriteReport,
         result: Result<String, crate::config_write_queue::WriteFailure>,
+        /// The provider to ask for its models once this result is on screen.
+        offer: Option<String>,
     },
     SettingPersistFailedBestEffort {
         key: crate::settings::SettingKey,
-        error: String,
+        error: crate::config_write_queue::WriteFailure,
     },
     /// The leader refused a permission mode change for `session_id` (this window does not own it): nothing was saved or
     /// sent, and the window goes back to `rollback`, the mode it was in.
     PermissionModeRefused {
         session_id: acp::SessionId,
         rollback: &'static str,
+        before: PermissionModeSnapshot,
         error: String,
     },
+    /// A permission mode change with a rollback could not be saved: the window goes back to `rollback` and `before`, the
+    /// same way as a refusal.
+    PermissionModeSaveFailed {
+        rollback: &'static str,
+        before: PermissionModeSnapshot,
+        error: crate::config_write_queue::WriteFailure,
+    },
     /// The shared leader predates `fuigo/session/owner_check` (an older version kept running): it cannot say whether this
-    /// window owns the session, so the mode was not saved as the default for new windows.
-    PermissionModeNotSavedOldLeader,
+    /// window owns the session, so the mode was neither saved nor sent, and the change goes back like a refusal (R-124).
+    PermissionModeNotSavedOldLeader {
+        rollback: &'static str,
+        before: PermissionModeSnapshot,
+    },
+    /// A permission mode save task finished: `result` is how it ended, and `tab`'s change to `canonical` is settled
+    /// (R-117, R-124 (2)).
+    PermissionModeResolved {
+        tab: AgentId,
+        canonical: &'static str,
+        /// R-146 (1): the request this result settles ([`PermissionModeSnapshot::request`]).
+        request: u64,
+        /// R-140: the change loosened the tab or the window default, so that part was not applied yet.
+        loosening: bool,
+        /// R-140: the change loosened the tab itself (else the tab took it at once).
+        tab_waits: bool,
+        result: PermissionModeResult,
+    },
     /// `session/set_mode` failed (refused for a window that does not own the session): the optimistic plan state goes back
     /// to the confirmed one.
     SessionModeChangeFailed {
@@ -3365,6 +4001,11 @@ pub enum TaskResult {
     },
     /// Shared prompt-image preview state was resolved off-thread.
     PromptImagePreviewPrepared,
+    /// A prompt image was written into the session directory; `image` is the persisted copy.
+    PromptImagePersisted {
+        agent_id: AgentId,
+        image: crate::prompt_images::PastedImage,
+    },
     DoctorFixPlanned {
         target: DoctorFixTarget,
         result: Result<DoctorPlanningOutcome, String>,
@@ -3372,6 +4013,11 @@ pub enum TaskResult {
     DoctorFixApplied {
         target: DoctorFixTarget,
         result: Result<crate::diagnostics::FixOutcome, String>,
+    },
+    BtwHistoryLoaded {
+        agent_id: AgentId,
+        binding_epoch: u32,
+        result: Result<crate::views::btw_overlay::BtwSavedHistory, String>,
     },
 }
 #[cfg(test)]

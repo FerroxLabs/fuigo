@@ -2,6 +2,7 @@
 
 use super::session::lifecycle::dispatch_new_session;
 use crate::app::actions::Effect;
+use crate::app::agent::AgentId;
 use crate::app::app_view::{ActiveView, AppView, VoiceState, VoiceTarget};
 
 /// End the dictation that a submit implies, promoting any live interim into the
@@ -128,7 +129,11 @@ pub(super) fn dispatch_enable_voice_mode(app: &mut AppView, from_hold: bool) -> 
     // Tier gate: free / X Basic personal users can't use voice (the server zero-limits these tiers)
     // The Ctrl+Space / F8 keybinding bypasses the slash registry, so this is the enforcement point for it
     // Show the unavailable notice instead of starting a doomed session (`/voice` itself is separately hidden via the deny list)
-    if app.is_voice_tier_restricted() {
+    // Lifted for `[voice].local_stt_url` (D4): that dictation never reaches the cloud, so the tier costs nothing
+    if !app.speaker.enabled()
+        && app.is_voice_tier_restricted()
+        && app.voice_config.local_stt_url.is_none()
+    {
         return open_voice_tier_upsell(app);
     }
     // The session-less welcome screen (first launch) has no prompt box, so create a session there, letting voice dictate into it from a cold start
@@ -145,7 +150,19 @@ pub(super) fn dispatch_enable_voice_mode(app: &mut AppView, from_hold: bool) -> 
         return effects;
     };
 
+    if !app.voice_listening() {
+        if let VoiceTarget::Agent(id) = target {
+            let prompt = app
+                .agents
+                .get(&id)
+                .and_then(|agent| agent.session.current_prompt_id.as_deref());
+            app.speaker.recording_started(id, prompt);
+        } else {
+            app.speaker.interrupt();
+        }
+    }
     app.voice_ui_active = true;
+    show_local_stt_notice_once(app, target);
     if app.voice_cmd_tx.is_some() {
         // Pipeline already up. Start a new recording now; if one is already live leave it (and its hold-ownership) untouched.
         // A press over an existing session doesn't take it over
@@ -160,9 +177,33 @@ pub(super) fn dispatch_enable_voice_mode(app: &mut AppView, from_hold: bool) -> 
         app.voice_state = VoiceState::ColdStart {
             hold: from_hold,
             target,
+            submit_snapshot: app.voice_submit_snapshot(target),
         };
     }
     effects
+}
+
+/// D4: once per process, on first use, say where `[voice].local_stt_url` dictation goes.
+/// A toast is one line, so the full text goes to the target's scrollback, as voice hints do.
+fn show_local_stt_notice_once(app: &mut AppView, target: VoiceTarget) {
+    static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(url) = app.voice_config.local_stt_url.clone() else {
+        return;
+    };
+    if SHOWN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    app.show_toast(&format!("Voice: dictation goes to {url} on this machine."));
+    if let VoiceTarget::Agent(id) | VoiceTarget::DashboardPeekReply(id) = target
+        && let Some(agent) = app.agents.get_mut(&id)
+    {
+        agent
+            .scrollback
+            .push_block(crate::scrollback::block::RenderBlock::system(format!(
+                "Dictation is going to {url} on this machine. Any local program listening \
+                 there receives your audio. Its text waits for Enter, also in voice mode."
+            )));
+    }
 }
 
 /// Toggle mic capture: `Ctrl+Space`, Esc (while listening), the recording-row `[stop]`, and `Ctrl+Space` on terminals without key-release events.
@@ -185,4 +226,42 @@ pub(super) fn dispatch_voice_toggle(app: &mut AppView) -> Vec<Effect> {
 pub(super) fn dispatch_voice_stop(app: &mut AppView) -> Vec<Effect> {
     app.voice_hold_release();
     vec![]
+}
+
+pub(super) fn dispatch_voice_slash(app: &mut AppView, talk: bool) -> Vec<Effect> {
+    if talk {
+        dispatch_voice_talk(app, fuigo_shell::util::clipboard::is_remote_session());
+        vec![]
+    } else {
+        app.disable_voice_talk();
+        dispatch_voice_toggle(app)
+    }
+}
+
+pub(in crate::app::dispatch) fn dispatch_voice_talk(app: &mut AppView, remote: bool) {
+    if app.speaker.enabled() || app.speaker.checking() {
+        app.disable_voice_talk();
+        app.show_toast("Voice mode off.");
+    } else if !app.voice_can_start_pipeline() {
+        app.show_toast("Voice mode is unavailable.");
+    } else if remote {
+        app.show_toast("Voice mode needs local audio.");
+    } else if let Some(auth) = app.voice_auth.clone() {
+        if let Err(message) = app.speaker.check(&app.voice_config, auth) {
+            app.show_toast(&message);
+        }
+    } else {
+        app.show_toast(crate::voice::speak::NEEDS_KEY);
+    }
+}
+
+pub(crate) fn submit_voice_turn(app: &mut AppView, id: AgentId) {
+    let text = app.agents[&id].prompt.text().to_owned();
+    let effects = super::prompt::dispatch_send_prompt_inner(
+        app,
+        fuigo_shell::extensions::prompt_meta::PromptText::dictated(text),
+        true,
+        false,
+    );
+    app.pending_effects.extend(effects);
 }

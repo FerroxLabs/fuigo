@@ -1,7 +1,7 @@
 //! Presentation policy for the model-facing `model` argument of the task tool.
 //!
 //! A session can lock its subagents to the parent model ([`TaskModelSelection::Inherited`]). The schema then leaves
-//! the `model` argument out, the description stops offering model slugs, and a call that names a model anyway is
+//! the `model` argument out, the description stops explaining it, and a call that names a model anyway is
 //! refused with [`hidden_selection_message`] before any child work starts.
 
 use crate::types::definition::ToolDefinition;
@@ -24,6 +24,9 @@ pub enum TaskModelSelection {
 pub struct TaskParams {
     #[serde(default)]
     pub model_selection: TaskModelSelection,
+    /// The spawning subagent's own capability mode: none of its children gets more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_mode: Option<fuigo_tool_types::SubagentCapabilityMode>,
 }
 
 crate::register_resource!("fuigo_build", "TaskParams", TaskParams);

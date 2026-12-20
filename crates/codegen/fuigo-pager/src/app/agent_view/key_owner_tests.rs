@@ -744,6 +744,29 @@ fn anything_parked_in_the_overlay_keeps_an_esc_route_to_the_dashboard() {
     }
 }
 
+/// R-415: a saved side tab must not turn the parked card's Esc and Left into a dead end.
+#[test]
+fn r415_a_saved_side_tab_keeps_the_parked_card_esc_route_to_the_dashboard() {
+    for (label, setup) in [
+        ("permission", open_permission as fn(&mut AgentView)),
+        ("question", open_question as fn(&mut AgentView)),
+    ] {
+        let mut agent = make_agent();
+        agent.in_dashboard_overlay = true;
+        setup(&mut agent);
+        agent.btw_tabs.push(crate::views::btw_overlay::BtwTab {
+            request_id: None,
+            state: crate::views::btw_overlay::BtwOverlayState::done("q".into(), "a".into()),
+            unread: false,
+        });
+        agent.set_active_pane(AgentPane::Scrollback, true);
+        assert!(
+            agent.overlay_esc_backs_out(),
+            "{label}: with a saved tab, the Esc after parking still leaves the overlay"
+        );
+    }
+}
+
 /// The new rung is for views the keyboard has left behind.
 /// It must not turn a plain scrollback `Esc` into a detach, which still belongs to the turn-cancel / rewind policy.
 #[test]
@@ -1610,4 +1633,120 @@ fn regression_lost_queued_row_under_question_keeps_composer_draft() {
     assert_eq!(agent.prompt.text(), "question freeform");
     agent.submit_question_answers(true);
     assert_eq!(agent.prompt.text(), "my composer draft");
+}
+
+/// W-TUI-41: with a plan approval parked behind the scrollback, `Tab` goes back to it even when the dock or the Tasks pane could take the key.
+/// Space and `i` no longer hand the keyboard back.
+#[test]
+fn a_parked_plan_approval_is_reached_by_tab_before_the_tasks_pane() {
+    let registry = ActionRegistry::defaults();
+    let mut agent = make_agent();
+    open_plan(&mut agent);
+    agent.tasks.overlay.visible = true;
+    agent.dock_shown = true;
+    agent.dock_hidden = false;
+    agent.set_active_pane(AgentPane::Scrollback, true);
+    assert!(agent.parked_plan_approval());
+
+    let out =
+        agent.handle_scrollback_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &registry);
+    assert!(
+        matches!(out, crate::app::app_view::InputOutcome::Changed),
+        "{out:?}"
+    );
+    assert_eq!(
+        agent.active_pane,
+        AgentPane::Prompt,
+        "Tab returns to the plan approval, not the dock or the Tasks pane"
+    );
+    assert_eq!(agent.key_owner(), KeyOwner::PlanApproval);
+}
+
+/// Through the whole input path: an `ActionThenForward` would hand the keyboard to the card and then press the key there.
+#[test]
+fn only_tab_takes_the_keyboard_back_from_a_parked_card_or_plan() {
+    use crossterm::event::Event;
+    let registry = ActionRegistry::defaults();
+    for open in [
+        open_plan as fn(&mut AgentView),
+        open_permission,
+        open_question,
+    ] {
+        for vim in [false, true] {
+            // `y` stands for any letter typed to the composer
+            for code in [KeyCode::Char(' '), KeyCode::Char('i'), KeyCode::Char('y')] {
+                let mut agent = make_agent();
+                agent.vim_mode = vim;
+                open(&mut agent);
+                agent.set_active_pane(AgentPane::Scrollback, true);
+                let out = agent.handle_input(
+                    &Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                    &registry,
+                );
+                use crate::app::app_view::InputOutcome;
+                assert!(
+                    !matches!(
+                        out,
+                        InputOutcome::ActionThenForward(_)
+                            | InputOutcome::Action(crate::app::actions::Action::FocusPrompt)
+                    ),
+                    "{code:?} (vim {vim}) must not return the keyboard: {out:?}"
+                );
+                assert_eq!(
+                    agent.active_pane,
+                    AgentPane::Scrollback,
+                    "{code:?} (vim {vim})"
+                );
+                assert_eq!(agent.prompt.text(), "", "{code:?} (vim {vim})");
+            }
+        }
+    }
+    // A goal puts a shortcut on `g`; a letter that was held back must not reach it
+    for open in [
+        open_plan as fn(&mut AgentView),
+        open_permission,
+        open_question,
+    ] {
+        let mut agent = make_agent();
+        agent.vim_mode = false;
+        agent.goal_state = Some(crate::app::agent::GoalDisplayState::test_stub());
+        open(&mut agent);
+        agent.set_active_pane(AgentPane::Scrollback, true);
+        let out = agent.handle_input(
+            &Event::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)),
+            &registry,
+        );
+        assert!(
+            matches!(out, crate::app::app_view::InputOutcome::Changed),
+            "{out:?}"
+        );
+        assert_eq!(agent.active_pane, AgentPane::Scrollback);
+    }
+    for card in [
+        BlockingCard::Permission,
+        BlockingCard::CancelTurn,
+        BlockingCard::Question,
+        BlockingCard::McpElicitation,
+    ] {
+        let hint = card.focus_hint();
+        assert_eq!(hint.keys, vec![crate::key!(Tab)], "{card:?}");
+        assert_eq!(hint.custom_display, None, "{card:?}");
+    }
+    // With nothing parked, typing still goes on to the composer
+    let mut agent = make_agent();
+    agent.vim_mode = false;
+    agent.set_active_pane(AgentPane::Scrollback, true);
+    let out = agent.handle_input(
+        &Event::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE)),
+        &registry,
+    );
+    assert!(
+        matches!(
+            out,
+            crate::app::app_view::InputOutcome::ActionThenForward(
+                crate::app::actions::Action::FocusPrompt
+            )
+        ),
+        "{out:?}"
+    );
 }

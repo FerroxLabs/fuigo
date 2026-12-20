@@ -45,6 +45,7 @@ fn agent_with_scrollable_plan() -> AgentView {
         crate::views::plan_approval_view::PlanApprovalViewState::new(
             request,
             crate::views::prompt_widget::StashedPrompt {
+                dictated: Default::default(),
                 text: String::new(),
                 cursor: 0,
                 images: Vec::new(),
@@ -853,4 +854,27 @@ fn a_in_the_preview_approves_once_the_review_has_seen_a_key() {
         agent.plan_approval_view.is_none(),
         "`a` approves after the first key"
     );
+}
+
+/// W-TUI-115: a click on the button asks for the same action as the key; a plan-less review offers no button.
+#[test]
+fn clear_context_button_click_asks_for_the_new_tab() {
+    let mut agent = agent_with_scrollable_plan();
+    let plan = agent.line_viewer.as_mut().unwrap().plan_mut();
+    assert!(plan.clear_context, "the review has a plan");
+    plan.clear_context_button_area = Some(Rect::new(10, 11, 24, 1));
+    let outcome = agent.handle_input(
+        &mouse(MouseEventKind::Down(MouseButton::Left), 12, 11),
+        &ActionRegistry::defaults(),
+    );
+    assert!(matches!(
+        outcome,
+        crate::app::app_view::InputOutcome::Action(
+            crate::app::actions::Action::ImplementPlanInNewTab
+        )
+    ));
+    let pav = agent.plan_approval_view.as_mut().unwrap();
+    (pav.plan_content, pav.has_plan) = (None, false);
+    agent.show_plan_preview();
+    assert!(!agent.line_viewer.as_mut().unwrap().plan_mut().clear_context);
 }

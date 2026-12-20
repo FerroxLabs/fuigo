@@ -416,6 +416,10 @@ zstd = "0.13"
 incremental = true
 panic = "abort"
 
+# Match release-dist for nono so its generated manifest path cannot change LLVM symbol suffixes across target dirs.
+[profile.release.package.nono]
+codegen-units = 1
+
 # Hardened release profile for shipping to end users (alpha + stable).
 # Use `cargo build --profile release-dist` for distribution builds.
 # Not used by default `--release` to avoid slowing down local dev builds. Measured on linux-x64 (stripped, same load):

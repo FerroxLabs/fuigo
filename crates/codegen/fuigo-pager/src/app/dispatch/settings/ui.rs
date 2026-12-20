@@ -20,7 +20,6 @@ use super::setters::{
 use crate::app::actions::{Action, Effect};
 use crate::app::app_view::{ActiveView, AppView};
 use crate::app::dispatch::ctx::with_active_agent;
-use crate::app::dispatch::modes::{set_yolo_mode_inner, sync_active_auto_flag};
 use crate::app::dispatch::router::dispatch;
 use crate::app::dispatch::turn::apply_cancel_subagents_preference_global;
 use crate::scrollback::block::RenderBlock;
@@ -98,6 +97,7 @@ pub(crate) fn refresh_open_settings_modals(app: &mut AppView) {
                 scheduler_background_loops: agent
                     .scheduler_background_loops
                     .unwrap_or(scheduler_background_loops_seed),
+                scheduled_task_ids: Some(Vec::new()),
             };
         }
     }
@@ -246,6 +246,7 @@ pub(in crate::app::dispatch) fn dispatch_open_settings(
         scheduler_background_loops: agent
             .scheduler_background_loops
             .unwrap_or(scheduler_background_loops_seed),
+        scheduled_task_ids: Some(Vec::new()),
     };
     let mut state = Box::new(SettingsModalState::new(
         registry,
@@ -708,6 +709,7 @@ pub(crate) fn build_pager_snapshot(app: &AppView) -> crate::settings::PagerLocal
         subagent_model_inheritance: app.subagent_model_inheritance,
         voice_stt_language: app.voice_config.language.clone(),
         scheduler_background_loops: agent_scheduler_background_loops(app),
+        scheduled_task_ids: Some(Vec::new()),
     }
 }
 
@@ -992,28 +994,8 @@ pub(in crate::app::dispatch) fn apply_setting_rollback(
         }
         ("auto_dark_theme", SettingValue::Enum(s)) => set_auto_dark_theme_inner(app, s),
         ("auto_light_theme", SettingValue::Enum(s)) => set_auto_light_theme_inner(app, s),
-        // permission_mode rollback: recover the kind from the canonical, run the inner, then restore the canonical the inner collapsed
-        ("permission_mode", SettingValue::Enum(s)) => {
-            use crate::app::actions::PermissionModeKind;
-            let kind = match PermissionModeKind::from_canonical(s) {
-                Some(k) => k,
-                None => {
-                    tracing::warn!(
-                        target: "settings",
-                        key = "permission_mode",
-                        value = *s,
-                        "rollback received unknown canonical — defaulting to `ask`",
-                    );
-                    PermissionModeKind::Ask
-                }
-            };
-            set_yolo_mode_inner(app, kind.is_always_approve());
-            // Restore the canonical (meaningful for `Default`)
-            app.current_ui.permission_mode = Some(kind.as_canonical().to_string());
-            // Sync the per-session auto flag only for a permission_mode rollback
-            // Other rollback arms must not clobber it from the global canonical
-            sync_active_auto_flag(app);
-        }
+        // permission_mode never rolls back here: a refused or unsaved change goes through
+        // `modes::roll_back_permission_mode` with its snapshot (R-112), never re-deriving the window default from a tab.
         // default_model: best-effort rollback. If the prior model no longer resolves, leave the optimistic value and log.
         ("default_model", SettingValue::String(s)) => {
             if s.is_empty() {
@@ -1054,6 +1036,8 @@ pub(in crate::app::dispatch) fn apply_setting_rollback(
                                 model_id: id,
                                 effort: None,
                                 prev_model_id: None,
+                                source: "picker",
+                                confirm_token: None,
                             });
                         }
                     }

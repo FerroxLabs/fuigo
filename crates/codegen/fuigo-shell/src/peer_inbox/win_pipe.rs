@@ -49,7 +49,6 @@ use super::win_policy::{
     win_server_verdict,
 };
 use crate::leader::peer_auth::win as auth;
-use crate::session::peer_message::peer_messaging_enabled;
 
 /// Concurrent connections served at once (same as the unix inbox, S5.5).
 pub(crate) const MAX_CONNECTIONS: usize = 32;
@@ -420,7 +419,7 @@ impl WinPeerInbox {
         Self::start_with(
             home,
             StartOptions {
-                enabled: peer_messaging_enabled(),
+                enabled: super::host::host_runs(),
                 evidence_open_acl: false,
             },
         )

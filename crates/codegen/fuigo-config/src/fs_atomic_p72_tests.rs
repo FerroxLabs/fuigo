@@ -21,7 +21,7 @@ fn names_in(dir: &Path) -> Vec<String> {
 /// Re-run this test binary as a child in `role` (see [`p72_child_role`]).
 fn spawn_role(role: &str) -> std::process::Child {
     #[allow(clippy::disallowed_methods)] // test fixture; waited for by the caller
-    std::process::Command::new(std::env::current_exe().unwrap())
+    fuigo_test_support::env::child_command()
         .env("FUIGO_P72_ROLE", role)
         .args([
             "--ignored",

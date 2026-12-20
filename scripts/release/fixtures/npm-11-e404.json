@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "E404",
+    "summary": "No match found for version 0.0.0-nope",
+    "detail": ""
+  }
+}

@@ -218,12 +218,13 @@ mod tests {
 
         let expires_at = Utc::now() + ttl;
 
-        // We must explicitly set oidc_issuer to a first-party Ferrox Labs issuer.
-        // Only OIDC tokens against https://auth.x.ai (or the local-dev equivalent) return true from is_fuigo_auth()
+        // is_fuigo_auth() trusts only the installation-configured issuer (or the local-dev one), so
+        // install the test issuer first; first write wins and every test uses GROK_OAUTH2_ISSUER.
+        crate::auth::set_test_oauth2_issuer(crate::auth::GROK_OAUTH2_ISSUER);
         // The share tests need that to exercise the happy path through require_fuigo_auth_for_share
         let auth = FuigoAuth {
             auth_mode: AuthMode::Oidc,
-            oidc_issuer: Some("https://auth.x.ai".to_string()),
+            oidc_issuer: Some(crate::auth::GROK_OAUTH2_ISSUER.to_string()),
             key: "test-key".into(),
             expires_at: Some(expires_at),
             create_time: Utc::now() - Duration::hours(1),

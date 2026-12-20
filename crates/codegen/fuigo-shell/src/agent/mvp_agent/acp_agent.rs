@@ -63,6 +63,13 @@ pub(crate) fn fuigo_capabilities() -> serde_json::Value {
         // the client already received. A client resets on `discardEmitted` only when this key is present.
         "retryDiscard": { "version": 1 },
     });
+    if let Some(launch) = crate::auth::launch_credential() {
+        if launch.api_key.is_some() {
+            caps["authenticateApiKey"]["persistOptIn"] = false.into();
+        } else if let Some(object) = caps.as_object_mut() {
+            object.remove("authenticateApiKey");
+        }
+    }
     // P190: `interject` and `queue` (each `{version, ..}`); P189 adds `sessionPark` in `init_flags`
     caps.as_object_mut()
         .expect("capabilities is an object")
@@ -131,6 +138,7 @@ pub(crate) const EXT_METHODS: &[&str] = &[
     "fuigo/billing",
     "fuigo/btw",
     "fuigo/btw/cancel",
+    "fuigo/btw/history",
     "fuigo/bundle/",
     "fuigo/cloud/env/create",
     "fuigo/cloud/env/delete",
@@ -176,6 +184,7 @@ pub(crate) const EXT_METHODS: &[&str] = &[
     "fuigo/session/list",
     "fuigo/session/load_history",
     "fuigo/session/park",
+    "fuigo/session/recently_blocked",
     "fuigo/session/rehydrate",
     "fuigo/session/rename",
     "fuigo/session/repair",
@@ -202,6 +211,33 @@ pub(crate) const EXT_METHODS: &[&str] = &[
     crate::leader::protocol::SESSION_OWNER_CHECK_METHOD,
 ];
 
+impl MvpAgent {
+    fn launch_auth_method(
+        &self,
+        launch: &crate::auth::LaunchCredential,
+    ) -> acp::Result<acp::AuthMethod> {
+        use crate::auth::PreferredAuthMethod::{ApiKey, Oidc};
+        let cfg = self.cfg.borrow();
+        let config = &cfg.fuigo_com_config;
+        if launch.api_key.is_some() {
+            if config.api_key_auth_disabled() {
+                return Err(crate::acp_error::internal_error("API-key auth is disabled by your administrator."));
+            }
+            if config.preferred_method == Some(Oidc) {
+                return Err(crate::acp_error::internal_error("preferred_method=oidc; API-key auth is not allowed."));
+            }
+            Ok(auth_method::fuigo_api_key_auth_method())
+        } else {
+            if config.preferred_method == Some(ApiKey) {
+                return Err(crate::acp_error::internal_error(auth_method::PREFERRED_API_KEY_UNAVAILABLE));
+            }
+            self.auth_manager.check_launch_token()
+                .map_err(|e| crate::acp_error::internal_error(e.to_string()))?;
+            Ok(auth_method::cached_token_auth_method())
+        }
+    }
+}
+
 #[async_trait::async_trait(?Send)]
 impl acp::Agent for MvpAgent {
     /// The response meta carries `model_state` so the client can display the available models and the default model.
@@ -216,6 +252,9 @@ impl acp::Agent for MvpAgent {
         &self,
         arguments: acp::InitializeRequest,
     ) -> Result<acp::InitializeResponse, acp::Error> {
+        let launch_method = crate::auth::launch_credential()
+            .map(|launch| self.launch_auth_method(launch))
+            .transpose()?;
         tracing::debug!(target: "sampling_log", "Received initialize request");
         fuigo_telemetry::unified_log::info("agent initialized", None, None);
         fuigo_telemetry::startup::mark_agent_serving();
@@ -351,6 +390,22 @@ impl acp::Agent for MvpAgent {
             .unwrap_or(None);
         tracing::info!(?buffering_settings, "Buffering settings from init");
         *self.buffering_settings.borrow_mut() = buffering_settings;
+        let displays_post_turn = [
+            arguments.meta.as_ref(),
+            arguments.client_capabilities.meta.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|m| {
+            m.get(crate::session::POST_TURN_DISPLAY_CAPABILITY)
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        });
+        self.display_clients.borrow_mut().initialized(
+            super::session_setup::leader_connection_id(arguments.meta.as_ref()),
+            displays_post_turn,
+        );
+        let supports_terminal_auth = arguments.client_capabilities.auth.terminal;
         if self.initialize_request.set(arguments).is_err() {
             tracing::info!("Initialize called on reconnect (already initialized)");
         }
@@ -404,7 +459,7 @@ impl acp::Agent for MvpAgent {
             self.cfg.borrow().fuigo_com_config.api_key_auth_disabled(),
         ) {
             tracing::info!("auth: loaded API key from auth.json (fuigo::api_key scope)");
-            // The key arrived after the catalogue's fetch credential was chosen (at bootstrap): fetch the live
+            // The key was saved after the catalogue's fetch credential was chosen (at bootstrap): fetch the live
             // catalogue with it now, in the background, so a saved key lists the same models as `FUIGO_API_KEY`.
             let models_manager = self.models_manager.clone();
             tokio::task::spawn_local(async move { models_manager.refresh_if_fetch_credential_changed().await });
@@ -443,7 +498,7 @@ impl acp::Agent for MvpAgent {
             .models()
             .values()
             .any(crate::agent::config::ModelEntry::has_own_credentials);
-        let first_party_env_ok = if crate::auth::should_probe_first_party_env_key(
+        let first_party_env_ok = if launch_method.is_none() && crate::auth::should_probe_first_party_env_key(
             disable_api_key_auth,
             has_byok,
             auth_method::has_fuigo_api_key_env(),
@@ -520,15 +575,23 @@ impl acp::Agent for MvpAgent {
             );
         }
         let preferred_method = preferred_method_early;
-        let has_external_api_key = match preferred_method {
-            Some(crate::auth::PreferredAuthMethod::Oidc) => false,
-            _ => has_external_api_key,
+        let has_external_api_key = match (launch_method.as_ref(), preferred_method) {
+            (Some(method), _) => method.id().0.as_ref() == auth_method::FUIGO_API_KEY_METHOD_ID,
+            (None, Some(crate::auth::PreferredAuthMethod::Oidc)) => false,
+            (None, _) => has_external_api_key,
         };
-        let has_cached_token = match preferred_method {
-            Some(crate::auth::PreferredAuthMethod::ApiKey) => false,
-            _ => has_cached_token,
+        let has_cached_token = match (launch_method.as_ref(), preferred_method) {
+            (Some(method), _) => method.id().0.as_ref() == auth_method::CACHED_TOKEN_AUTH_METHOD_ID,
+            (None, Some(crate::auth::PreferredAuthMethod::ApiKey)) => false,
+            (None, _) => has_cached_token,
         };
-        let built = auth_method::build_auth_methods(auth_method::AuthMethodsBuildInputs {
+        let built = if let Some(method) = launch_method {
+            auth_method::BuiltAuthMethods {
+                default_auth_method_id: Some(method.id().clone()),
+                methods: vec![method],
+            }
+        } else {
+            auth_method::build_auth_methods(auth_method::AuthMethodsBuildInputs {
             has_external_api_key,
             has_cached_token,
             has_enterprise_oidc,
@@ -536,8 +599,18 @@ impl acp::Agent for MvpAgent {
             login_label: login_label.as_deref(),
             has_auth_provider_command: has_auth_provider,
             preferred_method,
-        });
-        let auth_methods = built.methods;
+            })
+        };
+        let mut auth_methods = built.methods;
+        if supports_terminal_auth && auth_methods.is_empty() {
+            let config = self.cfg.borrow();
+            if config.acp_registry && config.fuigo_com_config.allows_acp_terminal_login() {
+                auth_methods.push(acp::AuthMethod::Terminal(
+                    acp::AuthMethodTerminal::new("fuigo.terminal", "Sign in to Flux Router in a terminal")
+                        .args(vec!["login".to_owned(), "--acp-terminal".to_owned()]),
+                ));
+            }
+        }
         fuigo_telemetry::unified_log::info(
             "auth: initialize() built auth_methods for ACP response",
             None,
@@ -673,6 +746,38 @@ impl acp::Agent for MvpAgent {
         &self,
         arguments: acp::AuthenticateRequest,
     ) -> Result<AuthenticateResponse, acp::Error> {
+        if let Some(launch) = crate::auth::launch_credential() {
+            let expected = if launch.api_key.is_some() {
+                auth_method::FUIGO_API_KEY_METHOD_ID
+            } else {
+                auth_method::CACHED_TOKEN_AUTH_METHOD_ID
+            };
+            let interactive = ["force_interactive", "reauth"].iter().any(|field| {
+                arguments.meta.as_ref().and_then(|meta| meta.get(*field)).and_then(serde_json::Value::as_bool) == Some(true)
+            });
+            if arguments.method_id.0.as_ref() != expected || interactive {
+                return Err(crate::acp_error::internal_error(crate::auth::launch_auth_refusal()));
+            }
+            let request = auth_method::parse_runtime_api_key_meta(arguments.meta.as_ref());
+            let explicitly_null = arguments.meta.as_ref()
+                .and_then(|meta| meta.get(auth_method::RUNTIME_API_KEY_META))
+                .and_then(|meta| meta.get("key"))
+                .is_some_and(serde_json::Value::is_null);
+            if explicitly_null || !request.is_ok_and(|request| request.key.as_ref().is_none_or(|key| launch.api_key.as_ref() == Some(key))) {
+                return Err(crate::agent::credential_scrub::launch_key_conflict());
+            }
+            self.launch_auth_method(launch)?;
+            self.set_auth_method(arguments.method_id);
+            return if launch.api_key.is_none() {
+                Ok(self.auth_response_with_meta())
+            } else if arguments.meta.as_ref().is_some_and(|meta| meta.contains_key(auth_method::RUNTIME_API_KEY_META)) {
+                Ok(AuthenticateResponse::new().meta(
+                    serde_json::json!({ (auth_method::RUNTIME_API_KEY_META): { "persisted": false } }).as_object().cloned(),
+                ))
+            } else {
+                Ok(Default::default())
+            };
+        }
         tracing::info!(method = %arguments.method_id.0, "auth: authenticate request");
         fuigo_telemetry::unified_log::info(
             "auth started",
@@ -1261,6 +1366,14 @@ impl acp::Agent for MvpAgent {
                 .await;
             return Ok(acp::PromptResponse::new(acp::StopReason::EndTurn));
         }
+        let cancels = self.prompt_cancels.subscribe();
+        let pick = self.model_pick(&arguments.session_id);
+        let dispatch_lock = self.dispatch_lock(&arguments.session_id);
+        let dispatch_guard = dispatch_lock.lock().await;
+        let pick = self.model_pick(&arguments.session_id).or(pick);
+        if !self.model_pick_settled(&arguments.session_id, pick, cancels).await {
+            return Ok(acp::PromptResponse::new(acp::StopReason::Cancelled));
+        }
         let latched_model = self
             .session_registry
             .unavailable_model(&arguments.session_id);
@@ -1298,6 +1411,7 @@ impl acp::Agent for MvpAgent {
                         crate::agent::handlers::model_switch::SwitchEffort::Preserve,
                         crate::agent::handlers::model_switch::SwitchContextWindow::Preserve,
                         crate::agent::handlers::model_switch::ConfigNotice::Send,
+                        Some(crate::session::ModelSwitchOrigin::Restore { auto: None }),
                     )
                     .await
                 {
@@ -1326,19 +1440,26 @@ impl acp::Agent for MvpAgent {
                     }),
                     ),
                 );
+                let notice = if self.session_model_pinned(&arguments.session_id) {
+                    format!(
+                        "Model \"{}\" is no longer available; choose a model.",
+                        unavailable_model.0
+                    )
+                } else {
+                    "Your previous model is no longer available and could not \
+                     be switched to a compatible model. Please start a new session."
+                        .to_string()
+                };
                 self.send_model_auto_switched(
                         &arguments.session_id,
                         &acp::ModelId::new(String::new()),
                         &acp::ModelId::new(String::new()),
-                        "Your previous model is no longer available and could not \
-                     be switched to a compatible model. Please start a new session.",
+                        &notice,
                     )
                     .await;
                 return Ok(acp::PromptResponse::new(acp::StopReason::EndTurn));
             }
         }
-        let dispatch_lock = self.dispatch_lock(&arguments.session_id);
-        let dispatch_guard = dispatch_lock.lock().await;
         let meta_prompt_mode = arguments
             .meta
             .as_ref()
@@ -1570,6 +1691,9 @@ impl acp::Agent for MvpAgent {
         // The id is client-chosen, so it carries no authority: every client prompt is `User`, except a cron fire that
         // redeems a single-use ticket this shell issued (`session::cron_fire_tickets`).
         // The ticket is also bound to the prompt text: the blocks must be exactly the text the shell announced.
+        let peer_terminal = self.leader_mode.then(|| {
+            arguments.meta.as_ref()?.get(crate::leader::protocol::LEADER_MACHINE_OWNER_KEY)?.as_u64()
+        }).flatten();
         let prompt_origin = crate::session::cron_fire_tickets::client_prompt_origin(
             arguments.session_id.0.as_ref(),
             &prompt_id,
@@ -1596,6 +1720,7 @@ impl acp::Agent for MvpAgent {
                     send_now: true,
                     admission: None,
                     origin: prompt_origin,
+                    peer_terminal,
                     tool_overrides_update,
                     respond_to: tx,
                     prompt_admitted: None,
@@ -1621,6 +1746,7 @@ impl acp::Agent for MvpAgent {
                     json_schema,
                     tool_overrides_update,
                     origin: prompt_origin,
+                    terminal: peer_terminal,
                     respond_to: tx,
                     parsed_prompt_tx,
                 },
@@ -2423,6 +2549,7 @@ impl acp::Agent for MvpAgent {
     }
     async fn cancel(&self, args: acp::CancelNotification) -> Result<(), acp::Error> {
         tracing::info!("Received cancel request {args:?}");
+        let _ = self.prompt_cancels.send(args.session_id.clone());
         let handle = self.session_handle_waiting_for_load(&args.session_id).await;
         let cancel_trigger = args
             .meta
@@ -2519,7 +2646,8 @@ impl acp::Agent for MvpAgent {
         self.wait_for_in_flight_session_load(&args.session_id).await;
         self.wait_for_own_session_loads(&args.session_id, super::session_setup::leader_connection_id(args.meta.as_ref())).await;
         self.ensure_session_owner(args.meta.as_ref(), "set_model")?;
-        self.set_model_gated(args).await
+        let connection = super::session_setup::leader_connection_id(args.meta.as_ref());
+        self.set_model_gated(args, connection).await
     }
     async fn set_session_config_option(&self, args: acp::SetSessionConfigOptionRequest) -> Result<acp::SetSessionConfigOptionResponse, acp::Error> {
         self.wait_for_in_flight_session_load(&args.session_id).await;
@@ -2560,6 +2688,23 @@ impl acp::Agent for MvpAgent {
             self.ensure_owner_ext(args.params.get(), false, args.method.as_ref())?;
             return crate::extensions::to_raw_response(&serde_json::json!({}));
         }
+        // R-259: these run on the session's model beside its turns, so they wait for the pick a prompt waits for.
+        // `fuigo/btw` waits in its handler, where it can be cancelled.
+        if matches!(
+            args.method.as_ref(),
+            "fuigo/recap"
+                | "fuigo/suggest"
+                | "fuigo/suggestPrompt"
+                | "fuigo/compact_conversation"
+                | "fuigo/memory/flush"
+                | "fuigo/memory/rewrite"
+        ) {
+            let params = serde_json::from_str::<serde_json::Value>(args.params.get()).unwrap_or_default();
+            let id = params.get("sessionId").or_else(|| params.get("session_id"));
+            if let Some(id) = id.and_then(|id| id.as_str()) {
+                self.side_call_pick_settled(&acp::SessionId::new(id)).await;
+            }
+        }
         #[allow(unused_mut)]
         let mut backend_no_bridge_err: Option<acp::Error> = None;
         let method = args.method.clone();
@@ -2568,6 +2713,7 @@ impl acp::Agent for MvpAgent {
                 crate::extensions::auth::handle(self, &args).await
             }
             "fuigo/session/info" | "fuigo/session/close" | "fuigo/session/list"
+            | "fuigo/session/recently_blocked"
             | "fuigo/sessions/list" => {
                 crate::agent::handlers::session::handle(self, &args).await
             }
@@ -2622,7 +2768,7 @@ impl acp::Agent for MvpAgent {
                 crate::extensions::session_park::handle_unpark(self, &args).await
             }
             "fuigo/feedback" | "fuigo/feedback/dismiss" | "fuigo/feedback/upload-trace"
-            | "fuigo/btw" | "fuigo/btw/cancel" => crate::extensions::feedback::handle(self, &args).await,
+            | "fuigo/btw" | "fuigo/btw/cancel" | "fuigo/btw/history" => crate::extensions::feedback::handle(self, &args).await,
             "fuigo/recap" => crate::extensions::recap::handle(self, &args).await,
             "fuigo/cloud/terminate" => {
                 crate::extensions::auth_gate::require_fuigo_auth(
@@ -2961,6 +3107,11 @@ impl acp::Agent for MvpAgent {
             } else {
                 crate::upload::turn::SenderScope::Product(sender_id)
             };
+            // R-150 (3): a notice naming a session (a pager tab's change) changes only that session, within the scope.
+            let target = params.get("sessionId").and_then(|v| v.as_str());
+            let scope_and_target = |sid: &str, h: &crate::session::SessionHandle| -> bool {
+                target.is_none_or(|t| t == sid) && scope.matches(sid, h)
+            };
             let permission_mode = params
                 .get("permission_mode")
                 .and_then(|v| v.as_str())
@@ -2970,6 +3121,9 @@ impl acp::Agent for MvpAgent {
                 let mut updated_sessions = 0;
                 self.session_registry
                     .for_each_resident_mut(|sid, handle| {
+                        if target.is_some_and(|t| t != sid.0.as_ref()) {
+                            return;
+                        }
                         updated_sessions
                             += apply_yolo_mode_to_matching_sessions(
                                 std::iter::once((sid.0.as_ref(), handle)),
@@ -2994,14 +3148,11 @@ impl acp::Agent for MvpAgent {
             let enable_auto = want_auto && yolo_signal != Some(true);
             if enable_auto || clear_auto {
                 let enabled = enable_auto;
-                let matches_sender = |sid: &str, h: &crate::session::SessionHandle| -> bool {
-                    scope.matches(sid, h)
-                };
                 let total_sessions = self.resident_count();
                 let mut updated = 0;
                 self.session_registry
                     .for_each_resident_mut(|sid, h| {
-                        if !matches_sender(sid.0.as_ref(), h) {
+                        if !scope_and_target(sid.0.as_ref(), h) {
                             return;
                         }
                         if h
@@ -3066,6 +3217,25 @@ impl acp::Agent for MvpAgent {
         }
         if args.method.as_ref() == InternalMethod::EvictSessions.name() {
             self.handle_evict_sessions(&args.params).await;
+        }
+        if args.method.as_ref() == InternalMethod::ClientGone.name()
+            && let Ok(params) = serde_json::from_str::<serde_json::Value>(args.params.get())
+            && let Some(connection) = params.get("connectionId").and_then(|v| v.as_u64())
+        {
+            self.display_clients.borrow_mut().gone(Some(connection));
+            self.drop_model_picks_of(connection);
+            // R-449: the leader names the sessions no remaining client draws MCP thumbnails for; they stop saving.
+            for sid in params
+                .get("previewsOff")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+            {
+                if let Some(handle) = self.resident_handle(&acp::SessionId::new(sid)) {
+                    handle.set_inline_image_previews_wanted(false);
+                }
+            }
         }
         // P148: a dedicated stdio process's config watcher injects its reloads as notifications, so no reply to them
         // reaches the client's stdout.
@@ -3376,36 +3546,400 @@ fn resolve_switch_window(
         })?;
     Ok(SwitchContextWindow::Set(Some(window)))
 }
+/// How a [`ModelPick`] ended.
+#[derive(Clone)]
+enum PickEnd {
+    Landed(acp::SetSessionModelResponse),
+    Refused(acp::Error),
+    /// A later pick took its place.
+    Replaced(Rc<ModelPick>),
+    /// The session was closed, or every client that asked is gone.
+    Closed,
+}
+/// A model asked for by name (`session/set_model`, `_meta.modelId`, the user's own default, a saved session) and not the
+/// session's model yet. A session has at most one; it keeps how it ended for whoever waits for it.
+pub(crate) struct ModelPick {
+    model_id: acp::ModelId,
+    /// The leader connections that asked.
+    connections: RefCell<Vec<Option<u64>>>,
+    /// The user named the model for this session, so landing pins it.
+    pin: std::cell::Cell<bool>,
+    /// The client was told that the model is not used.
+    pub(super) announced: std::cell::Cell<bool>,
+    /// An effort the user chose meanwhile.
+    effort: std::cell::Cell<Option<fuigo_sampling_types::ReasoningEffort>>,
+    end: tokio::sync::watch::Sender<Option<PickEnd>>,
+}
+impl ModelPick {
+    /// The first end stands.
+    fn end(&self, end: PickEnd) {
+        self.end.send_if_modified(|now| {
+            let first = now.is_none();
+            now.get_or_insert(end);
+            first
+        });
+    }
+    async fn ended(&self) -> PickEnd {
+        let mut end = self.end.subscribe();
+        let end = end.wait_for(|end| end.is_some()).await;
+        end.ok().and_then(|end| end.clone()).unwrap_or(PickEnd::Closed)
+    }
+    /// The error of a pick that already ended without landing.
+    pub(crate) fn still_wanted(&self) -> Result<(), acp::Error> {
+        match &*self.end.borrow() {
+            None | Some(PickEnd::Landed(_)) => Ok(()),
+            Some(end) => end.clone().answer().map(drop),
+        }
+    }
+}
+impl PickEnd {
+    /// What `session/set_model` answers; `-32800` when a later pick, a close or the client leaving ended the pick.
+    fn answer(self) -> Result<acp::SetSessionModelResponse, acp::Error> {
+        match self {
+            Self::Landed(response) => Ok(response),
+            Self::Refused(error) => Err(error),
+            Self::Replaced(_) | Self::Closed => Err(crate::acp_error::typed(
+                acp::Error::request_cancelled(),
+                crate::acp_error::AcpErrorKind::Sampling(
+                    crate::sampling::error::SamplingErrorKind::Cancelled,
+                ),
+                "the model change was dropped: the session was closed, its client left, or a later model change replaced it",
+            )),
+        }
+    }
+}
+/// Runs a pick; dropping it ends the pick.
+struct ModelPickRun<'a> {
+    agent: &'a MvpAgent,
+    session_id: acp::SessionId,
+    pick: Rc<ModelPick>,
+}
+impl Drop for ModelPickRun<'_> {
+    fn drop(&mut self) {
+        self.pick.end(PickEnd::Closed);
+        let mut picks = self.agent.model_picks.borrow_mut();
+        if picks.get(&self.session_id).is_some_and(|now| Rc::ptr_eq(now, &self.pick)) {
+            picks.remove(&self.session_id);
+        }
+    }
+}
+/// What a pick that no request waits for does once the lists are in.
+pub(super) enum StartPick {
+    /// `session/new`: switch to the model, at this effort.
+    New(Option<fuigo_sampling_types::ReasoningEffort>),
+    /// A cold `session/load`: the usual restore of the saved model, at this effort.
+    Saved(Box<crate::session::persistence::Summary>, Option<fuigo_sampling_types::ReasoningEffort>),
+}
 impl MvpAgent {
-    pub(crate) async fn set_model_gated(
+    pub(crate) fn recent_network_denials(&self, id: &str) -> Vec<(chrono::DateTime<chrono::Utc>, String)> {
+        self.workspace_ops.borrow().as_ref()
+            .and_then(|ops| ops.workspace_handle())
+            .and_then(|handle| handle.sandbox())
+            .map(|sandbox| sandbox.recent_network_denials(id))
+            .unwrap_or_default()
+    }
+
+    /// Make a pick of `model_id` the session's only one.
+    pub(super) fn register_model_pick(
         &self,
-        args: acp::SetSessionModelRequest,
-    ) -> Result<acp::SetSessionModelResponse, acp::Error> {
-        let model = match self.resolve_model_id(&args.model_id) {
-            Ok(model) => model,
-            Err(_) => {
-                self.models_manager.wait_for_first_catalog().await;
-                self.resolve_model_id(&args.model_id)?
+        session_id: &acp::SessionId,
+        model_id: &acp::ModelId,
+        connection: Option<u64>,
+        pin: bool,
+    ) -> Rc<ModelPick> {
+        let pick = Rc::new(ModelPick {
+            model_id: model_id.clone(),
+            connections: RefCell::new(vec![connection]),
+            pin: std::cell::Cell::new(pin),
+            announced: std::cell::Cell::new(false),
+            effort: std::cell::Cell::new(None),
+            end: tokio::sync::watch::channel(None).0,
+        });
+        let earlier = self.model_picks.borrow_mut().insert(session_id.clone(), pick.clone());
+        if let Some(earlier) = earlier {
+            earlier.end(PickEnd::Replaced(pick.clone()));
+        }
+        pick
+    }
+    fn model_pick(&self, session_id: &acp::SessionId) -> Option<Rc<ModelPick>> {
+        self.model_picks.borrow().get(session_id).cloned()
+    }
+    /// The model asked for and not confirmed yet.
+    pub(crate) fn pending_model(&self, session_id: &acp::SessionId) -> Option<acp::ModelId> {
+        self.model_pick(session_id).map(|pick| pick.model_id.clone())
+    }
+    /// Whether the session runs a model that stands in for the saved one.
+    pub(crate) fn stands_in(&self, session_id: &acp::SessionId) -> bool {
+        self.stand_in_sessions.borrow().contains(session_id)
+    }
+    pub(crate) fn set_stands_in(&self, session_id: &acp::SessionId, stands_in: bool) {
+        let mut sessions = self.stand_in_sessions.borrow_mut();
+        if stands_in {
+            sessions.insert(session_id.clone());
+        } else {
+            sessions.remove(session_id);
+        }
+    }
+    pub(crate) fn set_pending_effort(&self, session_id: &acp::SessionId, effort: fuigo_sampling_types::ReasoningEffort) {
+        if let Some(pick) = self.model_pick(session_id) {
+            pick.effort.set(Some(effort));
+        }
+    }
+    /// The session is closing: its pick ends, and the prompts waiting for it.
+    pub(super) fn close_model_pick(&self, session_id: &acp::SessionId) {
+        if let Some(pick) = self.model_picks.borrow_mut().remove(session_id) {
+            pick.end(PickEnd::Closed);
+        }
+    }
+    /// A leader client is gone: so are the picks only it asked for.
+    fn drop_model_picks_of(&self, connection: u64) {
+        self.model_picks.borrow_mut().retain(|_, pick| {
+            let mut asked = pick.connections.borrow_mut();
+            asked.retain(|by| *by != Some(connection));
+            if asked.is_empty() {
+                pick.end(PickEnd::Closed);
             }
-        };
+            !asked.is_empty()
+        });
+    }
+    /// The model of `id` if a user may run it here.
+    fn usable_model(&self, id: &acp::ModelId) -> Result<ModelEntry, acp::Error> {
+        let model = self.resolve_asked_model(id)?;
         if !model.info.user_selectable {
             return Err(crate::acp_error::invalid_params(
                 crate::agent::models::allowlist_denied_message(&self.cfg.borrow()),
             ));
         }
+        Ok(model)
+    }
+    /// [`Self::usable_model`], once the model lists that may name it are in
+    /// ([`crate::agent::models::ModelsManager::wait_for_model`]).
+    async fn picked_model(&self, pick: &ModelPick) -> Result<ModelEntry, acp::Error> {
+        if self.resolve_asked_model(&pick.model_id).is_err() {
+            tokio::select! {
+                _ = pick.ended() => {}
+                _ = self.models_manager.wait_for_model(pick.model_id.0.as_ref()) => {}
+            }
+            pick.still_wanted()?;
+        }
+        // The lists had their time: another model that sends this very name at one of its efforts will do.
+        match self.models_manager.effort_variant(&pick.model_id.0) {
+            Some((parent, _)) => self.usable_model(&parent),
+            None => self.usable_model(&pick.model_id),
+        }
+    }
+    /// The check just before a prompt goes to the session's model: a pick under way is waited for, and one that did not
+    /// land is announced. `false`: the prompt is not to run, it was cancelled or the session closed.
+    async fn model_pick_settled(
+        &self,
+        session_id: &acp::SessionId,
+        pick: Option<Rc<ModelPick>>,
+        mut cancels: tokio::sync::broadcast::Receiver<acp::SessionId>,
+    ) -> bool {
+        let Some(mut pick) = pick else { return true };
+        let cancelled = async {
+            while !matches!(cancels.recv().await, Ok(cancelled) if cancelled == *session_id) {}
+        };
+        tokio::pin!(cancelled);
+        loop {
+            let end = tokio::select! {
+                biased;
+                end = pick.ended() => end,
+                _ = &mut cancelled => return false,
+            };
+            match end {
+                PickEnd::Landed(_) => return true,
+                PickEnd::Closed => return false,
+                PickEnd::Replaced(next) => pick = next,
+                PickEnd::Refused(error) => {
+                    self.announce_refused_pick(session_id, &pick, &error).await;
+                    return true;
+                }
+            }
+        }
+    }
+    /// Wait until no pick of the session is under way.
+    pub(crate) async fn side_call_pick_settled(&self, session_id: &acp::SessionId) {
+        while let Some(pick) = self.model_pick(session_id) {
+            if !matches!(pick.ended().await, PickEnd::Replaced(_)) {
+                return;
+            }
+        }
+    }
+    /// Tell the client once that the session runs another model than the one asked for.
+    async fn announce_refused_pick(&self, session_id: &acp::SessionId, pick: &ModelPick, error: &acp::Error) {
+        let Some(used) = self.resident_handle(session_id).map(|handle| handle.model_id) else {
+            return;
+        };
+        if used == pick.model_id || pick.announced.replace(true) {
+            return;
+        }
+        let why = error
+            .data
+            .as_ref()
+            .and_then(|data| data.get("message"))
+            .and_then(|message| message.as_str())
+            .unwrap_or("it could not be selected");
+        let reason = format!(
+            "Model \"{}\" is not used ({why}). This session uses \"{}\".",
+            pick.model_id.0, used.0
+        );
+        self.send_model_auto_switched(session_id, &pick.model_id, &used, &reason)
+            .await;
+    }
+    /// Carry out a registered pick that no request waits for. Call it last, so what it sends comes after the answer.
+    pub(super) fn run_start_pick(
+        &self,
+        session_id: acp::SessionId,
+        pick: Rc<ModelPick>,
+        start: StartPick,
+    ) {
+        self.spawn_bound(move |agent_ref| {
+            Box::pin(async move {
+                let agent = agent_ref.get();
+                let run = ModelPickRun { agent, session_id, pick };
+                let (session_id, pick) = (&run.session_id, &*run.pick);
+                let landed = match start {
+                    StartPick::New(effort) => agent.land_start_pick(session_id, pick, effort).await,
+                    StartPick::Saved(summary, effort) => {
+                        agent.land_saved_pick(session_id, pick, &summary, effort).await
+                    }
+                };
+                match landed {
+                    // A pick that ended otherwise meanwhile speaks for itself.
+                    _ if pick.end.borrow().is_some() => {}
+                    Ok(response) => {
+                        if pick.pin.get() {
+                            agent.pin_session_model(session_id).await;
+                        }
+                        pick.end(PickEnd::Landed(response));
+                    }
+                    Err(error) => {
+                        agent.announce_refused_pick(session_id, pick, &error).await;
+                        pick.end(PickEnd::Refused(error));
+                    }
+                }
+            })
+        });
+    }
+    async fn land_start_pick(
+        &self,
+        session_id: &acp::SessionId,
+        pick: &ModelPick,
+        effort: Option<fuigo_sampling_types::ReasoningEffort>,
+    ) -> Result<acp::SetSessionModelResponse, acp::Error> {
+        let model = self.picked_model(pick).await?;
+        if !pick.pin.get() && self.models_manager.default_not_offered(&model) {
+            return Err(crate::acp_error::invalid_params("this login is not offered it"));
+        }
+        crate::agent::handlers::model_switch::apply_pick(
+            self,
+            acp::SetSessionModelRequest::new(session_id.clone(), pick.model_id.clone()),
+            crate::agent::handlers::model_switch::SwitchEffort::Set(pick.effort.get().or(effort)),
+            crate::agent::handlers::model_switch::SwitchContextWindow::Preserve,
+            crate::agent::handlers::model_switch::ConfigNotice::Send,
+            None,
+            Some(pick),
+        )
+        .await
+    }
+    async fn land_saved_pick(
+        &self,
+        session_id: &acp::SessionId,
+        pick: &ModelPick,
+        summary: &crate::session::persistence::Summary,
+        effort: Option<fuigo_sampling_types::ReasoningEffort>,
+    ) -> Result<acp::SetSessionModelResponse, acp::Error> {
+        let known = self.picked_model(pick).await;
+        pick.still_wanted()?;
+        // Also when no list names it: the restore then moves the session as a warm load does, and says so.
+        let effort = pick.effort.get().or(effort);
+        let restored = self.restore_saved_model(session_id, summary, effort, Some(pick)).await;
+        known.and(restored)
+    }
+    pub(crate) async fn set_model_gated(
+        &self,
+        args: acp::SetSessionModelRequest,
+        connection: Option<u64>,
+    ) -> Result<acp::SetSessionModelResponse, acp::Error> {
+        // A model that is refused at once does not end the pick under way.
+        if let Err(error) = self.usable_model(&args.model_id)
+            && (self.models_manager.names_model(&args.model_id.0)
+                || !self.models_manager.model_lists_incomplete(&args.model_id.0))
+        {
+            return Err(error);
+        }
+        if args.meta.as_ref()
+            .and_then(|meta| meta.get("fuigo/limitFailover"))
+            .and_then(serde_json::Value::as_bool) == Some(true)
+        {
+            let target = self.resident_handle(&args.session_id).and_then(|handle| {
+                let current = &handle.model_id.0;
+                let provider = self.models_manager.catalog_provider(current)?;
+                self.models_manager.failover_model(current, &provider)
+            });
+            if target.as_deref() != Some(args.model_id.0.as_ref()) {
+                return Err(crate::acp_error::invalid_request("The configured failover model is unavailable."));
+            }
+        }
+        let plain = !args.meta.as_ref().is_some_and(|meta| {
+            [
+                "fuigo/limitFailover",
+                REASONING_EFFORT_META_KEY,
+                fuigo_sampling_types::CONTEXT_WINDOW_META_KEY,
+                crate::acp_error::MODEL_SWITCH_CONFIRM_META_KEY,
+            ]
+            .iter()
+            .any(|key| meta.contains_key(*key))
+        });
+        if plain
+            && let Some(pick) = self.model_pick(&args.session_id)
+            && pick.model_id == args.model_id
+        {
+            pick.connections.borrow_mut().push(connection);
+            pick.pin.set(true);
+            return pick.ended().await.answer();
+        }
+        let run = ModelPickRun {
+            agent: self,
+            session_id: args.session_id.clone(),
+            pick: self.register_model_pick(&args.session_id, &args.model_id, connection, false),
+        };
+        let set = self.set_picked_model(args, &run.pick).await;
+        run.pick.end(match &set {
+            Ok(response) => PickEnd::Landed(response.clone()),
+            Err(error) => PickEnd::Refused(error.clone()),
+        });
+        set
+    }
+    async fn set_picked_model(
+        &self,
+        args: acp::SetSessionModelRequest,
+        pick: &ModelPick,
+    ) -> Result<acp::SetSessionModelResponse, acp::Error> {
+        let model = self.picked_model(pick).await?;
         let session_id = args.session_id.clone();
+        // F4 B4: the switch hooks' label and confirm token, taken out of `_meta` so the token never reaches a log.
+        let mut args = args;
+        let hooks = crate::session::ModelSwitchOrigin::from_client_meta(args.meta.as_ref());
+        if let Some(meta) = args.meta.as_mut() {
+            meta.remove(crate::acp_error::MODEL_SWITCH_SOURCE_META_KEY);
+            meta.remove(crate::acp_error::MODEL_SWITCH_CONFIRM_META_KEY);
+        }
         let effort_override = match parse_reasoning_effort_meta(args.meta.as_ref()) {
  Some(effort) => crate::agent::handlers::model_switch::SwitchEffort::Set(Some(effort)),
  None => crate::agent::handlers::model_switch::SwitchEffort::Preserve,
  };
         let switch_window =
             resolve_switch_window(args.meta.as_ref(), &model.info, &args.model_id)?;
-        let res = crate::agent::handlers::model_switch::apply(
+        let res = crate::agent::handlers::model_switch::apply_pick(
                 self,
                 args,
                 effort_override,
                 switch_window,
                 crate::agent::handlers::model_switch::ConfigNotice::Send,
+                Some(hooks),
+                Some(pick),
             )
             .await;
         if res.is_ok()

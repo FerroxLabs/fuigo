@@ -16,9 +16,11 @@ pub(crate) mod peer_integrity;
 pub(crate) mod peer_message;
 pub(crate) mod peer_watch;
 pub mod pending_interaction;
+pub(crate) mod post_turn_display;
 pub mod prompt_queue;
 pub(crate) mod quiesce;
 pub(crate) mod ship_guard;
+pub mod tool_policy;
 pub mod two_pass;
 pub mod user_echo;
 pub mod visibility;
@@ -33,7 +35,9 @@ pub use self::persistence::{
 };
 pub use self::result::{Empty, ExtMethodResult};
 pub use self::share::{ShareSessionRequest, ShareSessionResponse};
-pub use self::user_echo::{CLIENT_USER_MESSAGE_ECHO_META, USER_MESSAGE_ECHO_CAPABILITY};
+pub use self::user_echo::{
+    CLIENT_USER_MESSAGE_ECHO_META, POST_TURN_DISPLAY_CAPABILITY, USER_MESSAGE_ECHO_CAPABILITY,
+};
 pub use fuigo_fsnotify::{
     FsConfig, FsEvent, FsEventKind, FsEventSource, FsNotifyError, GitMetaKind,
 };
@@ -112,6 +116,10 @@ pub enum PromptOrigin {
     SubagentCompleted {
         /// The subagent ID (without the `subagent-completed-` prefix).
         subagent_id: String,
+        /// The client prompt whose work finished, saved when the completion is queued: a wake rebinds the subagent's own
+        /// scope, and every completion of one subagent has the same prompt id. Not stored: a held wake never starts a turn.
+        #[serde(skip)]
+        origin_prompt_id: Option<String>,
     },
     /// Model-authored context sent by the owning root session.
     ParentAgentMessage {
@@ -158,6 +166,11 @@ pub enum PromptOrigin {
     /// task it still goes through the `UserPromptSubmit` gate with a Block enforced. Never derivable from an id by
     /// `from_prompt_id`; only `cron_fire_tickets::client_prompt_origin` produces it.
     UnverifiedScheduled,
+}
+/// The tool call id of the plan review a restore re-parks (`exit_plan_mode` after a resume). Clients compare it to tell
+/// that review's `InteractionResolved` from any other card's.
+pub fn plan_resume_tool_call_id(session_id: &str) -> String {
+    format!("exit-plan-mode-resume-{session_id}")
 }
 impl PromptOrigin {
     /// The origin of a prompt whose id arrived from OUTSIDE the shell (an ACP `session/prompt` `meta.promptId`, or any
@@ -252,6 +265,7 @@ impl PromptOrigin {
         } else if let Some(subagent_id) = prompt_id.strip_prefix("subagent-completed-") {
             Self::SubagentCompleted {
                 subagent_id: subagent_id.to_string(),
+                origin_prompt_id: None,
             }
         } else if let Some(parent_message_id) = prompt_id.strip_prefix("parent-message-") {
             Self::ParentAgentMessage {
@@ -386,7 +400,7 @@ impl PromptOrigin {
     pub fn completion_id(&self) -> Option<&str> {
         match self {
             Self::TaskCompleted { task_id } => Some(task_id),
-            Self::SubagentCompleted { subagent_id } => Some(subagent_id),
+            Self::SubagentCompleted { subagent_id, .. } => Some(subagent_id),
             Self::WorkflowCompleted { completion_id } => Some(completion_id),
             Self::User
             | Self::ParentAgentMessage { .. }
@@ -414,6 +428,7 @@ mod tests {
             },
             PromptOrigin::SubagentCompleted {
                 subagent_id: String::new(),
+                origin_prompt_id: None,
             },
             PromptOrigin::ParentAgentMessage {
                 message_id: String::new(),
@@ -548,7 +563,8 @@ mod tests {
         assert_eq!(
             origin,
             PromptOrigin::SubagentCompleted {
-                subagent_id: "xyz-789".into()
+                subagent_id: "xyz-789".into(),
+                origin_prompt_id: None
             }
         );
         assert!(origin.is_synthetic());
@@ -655,6 +671,7 @@ mod tests {
             (
                 PromptOrigin::SubagentCompleted {
                     subagent_id: "s".into(),
+                    origin_prompt_id: None,
                 },
                 QueuePolicy::Hidden,
             ),
@@ -798,11 +815,13 @@ pub(crate) mod mcp_dispatcher;
 #[cfg(test)]
 mod mcp_dispatcher_e2e_tests;
 pub(crate) mod mcp_elicitation;
+pub(crate) mod mcp_oauth;
 pub(crate) mod mcp_restart;
 pub mod mcp_servers;
 pub mod memory;
 pub(crate) mod memory_observation;
 pub(crate) mod normalize_cache;
+pub(crate) mod output_schema;
 pub mod persistence;
 pub(crate) mod read_dedupe;
 pub mod session_writer_lock;
@@ -824,7 +843,9 @@ pub mod signals;
 pub(crate) mod slash_authority;
 pub(crate) mod slash_commands;
 pub mod usage_file;
-pub use slash_commands::PAGER_COMMAND_KEYS;
+pub use slash_commands::{
+    PAGER_COMMAND_KEYS, REMOTE_COMMAND_KEYS, pager_command_keys, pager_command_keys_with,
+};
 pub(crate) mod repo_status_prefix;
 pub mod storage;
 pub(crate) mod streaming_capture;
@@ -839,6 +860,7 @@ pub mod unified_list;
 pub(crate) mod user_message;
 pub(crate) mod wire_tags;
 pub(crate) mod workflow;
+pub use workflow::registry::read_workflow_preview;
 pub mod worktree;
 pub(crate) mod worktree_cleanup;
 pub mod worktree_pool;

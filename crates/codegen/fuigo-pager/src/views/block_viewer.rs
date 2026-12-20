@@ -726,6 +726,34 @@ impl BlockViewerPane {
         }
     }
 
+    pub(crate) fn for_patch(patch: &str) -> Self {
+        use similar::ChangeTag;
+        let mut viewer = Self::for_plain_text("Working tree changes", "");
+        let theme = Theme::current();
+        viewer
+            .items
+            .extend(
+                fuigo_pager_diff::patch_lines(patch)
+                    .enumerate()
+                    .map(|(i, (line, tag))| {
+                        let (fg, bg) = match tag {
+                            ChangeTag::Insert => (theme.diff_insert_fg, Some(theme.diff_insert_bg)),
+                            ChangeTag::Delete => (theme.diff_delete_fg, Some(theme.diff_delete_bg)),
+                            ChangeTag::Equal => (theme.diff_equal_fg, None),
+                        };
+                        let plain_text =
+                            fuigo_tty_utils::scrub_unsafe_display(line, Some(' ')).into_owned();
+                        ContentLine {
+                            content: Line::styled(plain_text.clone(), Style::default().fg(fg)),
+                            plain_text,
+                            id: i as u64,
+                            bg,
+                        }
+                    }),
+            );
+        viewer
+    }
+
     /// Create a viewer for plain text content (e.g., catalog entry).
     pub fn for_plain_text(title: &str, text: &str) -> Self {
         let config = ListPaneConfig {

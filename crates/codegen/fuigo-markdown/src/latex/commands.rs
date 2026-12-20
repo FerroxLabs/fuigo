@@ -202,7 +202,7 @@ fn render_command(cursor: &mut Cursor<'_>, out: &mut MathBox, depth: usize, mode
             // Stray \end without matching \begin: drop its argument.
             let _ = take_brace_arg(cursor);
         }
-        "left" | "right" => {
+        "left" | "middle" | "right" => {
             // Keep the delimiter that follows; `.` means "no delimiter".
             cursor.skip_ws();
             match cursor.peek() {

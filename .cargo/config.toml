@@ -94,6 +94,11 @@ AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = "16"
 AARCH64_UNKNOWN_LINUX_MUSL_JEMALLOC_SYS_WITH_LG_PAGE = "16"
 AARCH64_UNKNOWN_LINUX_MUSL_JEMALLOC_SYS_WITH_BACKGROUND_THREADS = "0"
 
+# Keep Linux release binaries reproducible across runners with different address widths: jemalloc probes the CPU on
+# x86_64 only (48 or 57 bits), so x86_64 is pinned. On aarch64 it never probes and uses 48; 48 here keeps 1.0.52's layout.
+X86_64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_VADDR = "57"
+AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_VADDR = "48"
+
 # insta: bake the workspace root into the test binaries at compile time (`option_env!("INSTA_WORKSPACE_ROOT")`).
 # Without it insta runs `cargo metadata` at test time to find the root, and when that fails (a test binary run directly, with no cargo on PATH,
 # or from a moved checkout) it falls back to the crate dir and writes `.snap.new` files into the source tree under a doubled path

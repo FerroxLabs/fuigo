@@ -50,6 +50,9 @@ pub struct SamplerConfig {
     /// Resolved local directory for this model's mTLS client identity.
     #[serde(default)]
     pub mtls_cert_dir: Option<PathBuf>,
+    /// Prompt-cache lifetime of this model entry, sent on every request this configuration makes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_ttl: Option<fuigo_sampling_types::PromptCacheTtl>,
     pub model: String,
     pub max_completion_tokens: Option<u32>,
     pub temperature: Option<f32>,
@@ -152,6 +155,7 @@ impl std::fmt::Debug for SamplerConfig {
             base_url,
             flux_base_url,
             mtls_cert_dir,
+            prompt_cache_ttl,
             model,
             max_completion_tokens,
             temperature,
@@ -199,6 +203,7 @@ impl std::fmt::Debug for SamplerConfig {
                 &flux_base_url.as_deref().map(fuigo_auth::redact_url),
             )
             .field("mtls_cert_dir", mtls_cert_dir)
+            .field("prompt_cache_ttl", prompt_cache_ttl)
             .field("model", model)
             .field("max_completion_tokens", max_completion_tokens)
             .field("temperature", temperature)
@@ -267,6 +272,7 @@ impl Default for SamplerConfig {
             base_url: String::new(),
             flux_base_url: None,
             mtls_cert_dir: None,
+            prompt_cache_ttl: None,
             model: String::new(),
             max_completion_tokens: None,
             temperature: None,

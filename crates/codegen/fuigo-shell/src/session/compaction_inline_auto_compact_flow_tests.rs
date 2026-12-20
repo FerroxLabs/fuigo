@@ -121,6 +121,8 @@ async fn fork_reload_second_compaction_preserves_authority() {
                 )
                 .unwrap();
                 let permission = actor.permissions.is_yolo_mode();
+                let mut settings = actor.compaction_sampling_snapshot().await.unwrap();
+                settings.key.window = if release { 1 } else { 200_000 };
                 let (projection, released) = actor.resolve_forked_compacted_history(
                     &full,
                     vec![
@@ -129,7 +131,8 @@ async fn fork_reload_second_compaction_preserves_authority() {
                     ],
                     3,
                     100,
-                    if release { 1 } else { 200_000 },
+                    &settings,
+                    &[],
                     None,
                 );
                 assert_eq!(released, release);
@@ -144,6 +147,7 @@ async fn fork_reload_second_compaction_preserves_authority() {
                         false,
                         tokio_util::sync::CancellationToken::new(),
                         if release { 0 } else { 3 },
+                        None,
                     )
                     .await
                     .unwrap();
@@ -218,7 +222,15 @@ async fn fork_reload_second_compaction_preserves_authority() {
                 let (second, _) = if release {
                     (summary, true)
                 } else {
-                    actor.resolve_forked_compacted_history(&full, summary, 3, 100, 200_000, None)
+                    actor.resolve_forked_compacted_history(
+                        &full,
+                        summary,
+                        3,
+                        100,
+                        &settings,
+                        &[],
+                        None,
+                    )
                 };
                 let (epoch, _, _) = actor.chat_state_handle.compaction_snapshot().await.unwrap();
                 actor
@@ -231,6 +243,7 @@ async fn fork_reload_second_compaction_preserves_authority() {
                         false,
                         tokio_util::sync::CancellationToken::new(),
                         if release { 0 } else { 3 },
+                        None,
                     )
                     .await
                     .unwrap();
@@ -294,7 +307,7 @@ async fn fork_reload_second_compaction_preserves_authority() {
         .await;
 }
 
-async fn await_fixture_observations(actor: &SessionActor) {
+pub(in crate::session::acp_session) async fn await_fixture_observations(actor: &SessionActor) {
     let (respond_to, acknowledgment) = tokio::sync::oneshot::channel();
     actor
         .notifications
@@ -308,7 +321,7 @@ async fn await_fixture_observations(actor: &SessionActor) {
         .expect("fixture barrier failed");
 }
 
-async fn create_test_actor(
+pub(in crate::session::acp_session) async fn create_test_actor(
     total_tokens: u64,
     context_window: u64,
     threshold_percent: u8,
@@ -334,7 +347,9 @@ async fn create_test_actor(
         finalization_gate: Default::default(),
         pending_inputs: VecDeque::new(),
         edit_holds: HashMap::new(),
+        withdrawn_ids: Vec::new(),
         pending_notifications: Vec::new(),
+        scheduled_file_reminders: Default::default(),
         notifications_suppressed: false,
         rewindable: false,
         front_message_committed: false,
@@ -363,6 +378,7 @@ async fn create_test_actor(
             reasoning_effort: None,
             stream_tool_calls: None,
             mtls_cert_dir: None,
+            prompt_cache_ttl: None,
             rate_limit_retry_threshold: None,
             reasoning_summary: None,
         },
@@ -386,6 +402,7 @@ async fn create_test_actor(
         )),
         transient_episode_start: std::cell::Cell::new(None),
         status_wake: Default::default(),
+        me: std::sync::Weak::new(),
         unattributed_background_usage: std::sync::atomic::AtomicBool::new(false),
         turn_thought_text_emitted: std::sync::atomic::AtomicBool::new(false),
         unaccepted_output: Default::default(),
@@ -413,6 +430,7 @@ async fn create_test_actor(
         mcp_strategy: std::cell::Cell::new(McpInitStrategy::Blocking),
         delivery_tools: std::cell::RefCell::new(Vec::new()),
         attach_non_interactive: std::rc::Rc::new(std::cell::Cell::new(false)),
+        commands_on_client: false,
         chat_state_handle,
         current_prompt_id: std::sync::Arc::new(std::sync::Mutex::new(None)),
         pending_interactions: std::sync::Arc::new(std::sync::Mutex::new(
@@ -430,22 +448,29 @@ async fn create_test_actor(
         file_state_tracker: Arc::new(FileStateTracker::new()),
         rewind_pending_prompt: std::sync::Mutex::new(None),
         startup_hints: StartupHints::default(),
+        permission_mode_order: Default::default(),
         forked_tool_override: None,
         compaction: crate::session::compaction_config::CompactionConfig {
             threshold_percent: std::cell::Cell::new(threshold_percent),
+            threshold_source: std::cell::RefCell::new(threshold_percent.into()),
             force_compact: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             context_window_override: None,
             context_window_selection: Default::default(),
             count: std::sync::atomic::AtomicU64::new(0),
             auto_compact_suppressed: std::sync::atomic::AtomicU8::new(0),
             overflow_compactions_since_response: std::cell::Cell::new(0),
+            ineffective: Default::default(),
+            size_refused: Default::default(),
             previous_model: std::cell::Cell::new(None),
             compaction_mode: fuigo_chat_state::CompactionMode::Transcript,
             verbatim_input: true,
             tool_choice: crate::util::config::CompactionToolChoice::Auto,
             prefire: crate::session::compaction_config::PrefireState::default(),
             prefix_released: std::sync::atomic::AtomicBool::new(false),
-            validation_tokens_before: std::sync::atomic::AtomicU64::new(0),
+            density: Default::default(),
+            flux_cap: Default::default(),
+            cut_notice: Default::default(),
+            idle: Default::default(),
             cancel: Default::default(),
         },
         memory: crate::session::memory_state::SessionMemory {
@@ -554,15 +579,18 @@ async fn create_test_actor(
         head_holder_owed: std::cell::Cell::new(false),
         trust_reply_wait_armed: std::cell::Cell::new(false),
         start_reserved: std::rc::Rc::new(std::cell::Cell::new(false)),
+        plan_restore_holds: std::cell::Cell::new(0),
         owns_permission_manager: true,
         extension_registry: fuigo_agent_lifecycle::LocalExtensionRegistry::default(),
         last_announced_local_date: std::cell::Cell::new(chrono::Local::now().date_naive()),
         prefix_carries_fallback_date: std::cell::Cell::new(false),
         last_search_prompt_index: std::sync::atomic::AtomicI64::new(-1),
         last_api_request_at: std::sync::atomic::AtomicI64::new(0),
+        hook_watch: Default::default(),
         hook_registry: std::cell::RefCell::new(None),
         hook_registry_live: Default::default(),
         plugin_registry_live: Default::default(),
+        mcp_merge: Default::default(),
         scheduler_handle_live: Default::default(),
         turn_report: Default::default(),
         session_start_context: Default::default(),
@@ -586,9 +614,11 @@ async fn create_test_actor(
         title_refresh_task: std::cell::RefCell::new(None),
         title_refresh_generation: std::cell::Cell::new(0),
         next_title_refresh_idx: std::cell::Cell::new(0),
-        turn_summary_enabled: false,
-        title_refresh_enabled: false,
+        turn_summary_enabled: crate::session::post_turn_display::PostTurnGate::Off,
+        title_refresh_enabled: crate::session::post_turn_display::PostTurnGate::Off,
         last_sent_tool_specs: std::cell::RefCell::new(None),
+        code_mode: Default::default(),
+        last_switch_auto: std::cell::Cell::new(false),
         session_turn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         streaming_turn_capture: parking_lot::Mutex::new(
             crate::session::acp_session::StreamingTurnCapture::default(),
@@ -1218,7 +1248,7 @@ async fn family_switch_compacts_lossy_with_new_model() {
                     true,
                     false,
                     true,
-                    85,
+                    85.into(),
                     Default::default(),
                 )
                 .await
@@ -1282,6 +1312,7 @@ async fn e2e_auto_compact_401_suppresses_auth_and_surfaces_reauth() {
                         tokens_used: 180_000,
                         context_window: 200_000,
                         percentage: 90,
+                        idle: false,
                     },
                     false,
                 )
@@ -1393,6 +1424,7 @@ async fn e2e_auto_compact_413_steps_ladder_then_sticky_size_suppress() {
                         tokens_used: 180_000,
                         context_window: 200_000,
                         percentage: 90,
+                        idle: false,
                     },
                     false,
                 )
@@ -1654,6 +1686,7 @@ async fn bare_manual_compact_failure_does_not_suppress_auto() {
                         tokens_used: 180_000,
                         context_window: 200_000,
                         percentage: 90,
+                        idle: false,
                     },
                     false,
                 )
@@ -1698,6 +1731,7 @@ async fn transient_auto_compact_failure_notifies_with_real_error() {
                         tokens_used: 180_000,
                         context_window: 200_000,
                         percentage: 90,
+                        idle: false,
                     },
                     false,
                 )
@@ -1802,7 +1836,7 @@ async fn forked_prefix_released_under_pressure_and_stays_released() {
         return;
     }
     let _home = fuigo_test_support::FuigoHome::new();
-    use crate::session::compaction_config::SUPPRESS_VALIDATING;
+    use crate::session::compaction_config::SUPPRESS_NONE;
     use fuigo_test_support::MockInferenceServer;
     let local = tokio::task::LocalSet::new();
     local
@@ -1832,7 +1866,11 @@ async fn forked_prefix_released_under_pressure_and_stays_released() {
                 before > threshold_tokens,
                 "seed must exceed threshold: {before} <= {threshold_tokens}"
             );
-            let result = actor.run_compact(None).await;
+            let trigger = actor
+                .check_auto_compact_needed()
+                .await
+                .expect("over threshold");
+            let result = actor.run_auto_compaction(trigger, false).await;
             assert!(result.is_ok(), "compaction should succeed: {result:?}");
             assert!(
                 actor.compaction.prefix_released.load(Relaxed),
@@ -1849,8 +1887,8 @@ async fn forked_prefix_released_under_pressure_and_stays_released() {
             );
             assert_eq!(
                 actor.compaction.auto_compact_suppressed.load(Relaxed),
-                SUPPRESS_VALIDATING,
-                "static reduction awaits the next provider usage observation"
+                SUPPRESS_NONE,
+                "a smaller history is validated by the request estimator immediately"
             );
             let result = actor.run_compact(None).await;
             assert!(
@@ -1871,37 +1909,42 @@ async fn forked_prefix_released_under_pressure_and_stays_released() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn compaction_validation_requires_observed_pressure_reduction() {
+async fn compaction_validation_requires_estimated_pressure_reduction() {
     if fuigo_test_support::env::rerun_in_own_process() {
         return;
     }
     let _home = fuigo_test_support::FuigoHome::new();
-    use crate::session::compaction_config::{SUPPRESS_NONE, SUPPRESS_STICKY, SUPPRESS_VALIDATING};
+    use crate::session::compaction_config::{SUPPRESS_NONE, SUPPRESS_STICKY};
     tokio::task::LocalSet::new()
         .run_until(async {
-            let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
-            let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
-            let actor = create_test_actor(90_000, 100_000, 85, gateway_tx, persistence_tx).await;
-            for (usage, expected) in [
-                (None, SUPPRESS_STICKY),
-                (Some(91_000), SUPPRESS_STICKY),
-                (Some(86_000), SUPPRESS_STICKY),
-                (Some(40_000), SUPPRESS_NONE),
+            let (gateway, _gateway_rx) = mpsc::unbounded_channel();
+            let (persistence, _persistence_rx) = mpsc::unbounded_channel();
+            let actor = create_test_actor(90_000, 100_000, 85, gateway, persistence).await;
+            let settings = actor.compaction_sampling_snapshot().await.unwrap();
+            let state = || actor.compaction.auto_compact_suppressed.load(Relaxed);
+            for (estimate, expected) in [
+                (91_000, SUPPRESS_STICKY),
+                (86_000, SUPPRESS_STICKY),
+                (40_000, SUPPRESS_NONE),
             ] {
-                actor
-                    .compaction
-                    .validation_tokens_before
-                    .store(90_000, Relaxed);
-                actor
-                    .compaction
-                    .auto_compact_suppressed
-                    .store(SUPPRESS_VALIDATING, Relaxed);
-                actor.observe_compaction_validation(usage).await;
-                assert_eq!(
-                    actor.compaction.auto_compact_suppressed.load(Relaxed),
-                    expected
-                );
+                actor.clear_sticky_compaction_suppression();
+                actor.validate_compaction(&settings, 90_000, estimate);
+                assert_eq!(state(), expected);
             }
+            actor.clear_sticky_compaction_suppression();
+            actor.validate_compaction(&settings, 40_000, 40_000);
+            assert_eq!(
+                state(),
+                SUPPRESS_STICKY,
+                "unchanged pressure must suppress even below threshold"
+            );
+            actor.set_compaction_threshold(100_000, 95.into());
+            actor.compaction_pressure().await.unwrap();
+            assert_eq!(
+                state(),
+                SUPPRESS_NONE,
+                "a threshold change rearms compaction"
+            );
         })
         .await;
 }
@@ -1944,7 +1987,8 @@ async fn forked_release_still_over_threshold_suppresses_auto() {
                 before > threshold_tokens,
                 "seed must exceed threshold: {before}"
             );
-            let result = actor.run_compact(None).await;
+            let trigger = actor.check_auto_compact_needed().await.expect("over threshold");
+            let result = actor.run_auto_compaction(trigger, false).await;
             assert!(result.is_ok(), "compaction should succeed: {result:?}");
             assert!(
                 actor.compaction.prefix_released.load(Relaxed),
@@ -1971,6 +2015,8 @@ async fn forked_release_still_over_threshold_suppresses_auto() {
                 !saw_failure,
                 "successful compaction must not emit AutoCompactFailed"
             );
+            actor.run_compact(None).await.unwrap();
+            assert!(!actor.compaction.is_suppressed(), "manual compaction clears suppression");
         })
         .await;
 }
@@ -2288,6 +2334,7 @@ async fn test_pre_sampling_uses_estimated_tokens() {
             actor.chat_state_handle.record_token_usage(90_000);
             let result = actor.check_auto_compact_needed().await;
             assert!(result.is_some(), "90% should trigger");
+            let result = result.map(|attempt| attempt.trigger);
             assert_eq!(result.unwrap().percentage, 90);
         })
         .await;
@@ -2318,7 +2365,11 @@ async fn test_model_switch_compaction_triggers_on_downgrade() {
             let cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
             assert!(prev.context_window > cfg.context_window.get());
             let total = actor.chat_state_handle.get_estimated_total_tokens().await;
-            let trigger = actor.should_auto_compact(total, cfg.context_window);
+            let trigger = SessionActor::should_auto_compact(
+                total,
+                cfg.context_window,
+                actor.compaction.threshold(),
+            );
             assert!(trigger.is_some(), "86% > 85% threshold, should trigger");
             actor.compaction.previous_model.set(Some(
                 crate::session::compaction_config::PreviousModelInfo {
@@ -2463,6 +2514,7 @@ async fn an_auto_compaction_refused_for_the_backup_shows_its_note_once() {
                 tokens_used: 180_000,
                 context_window: 200_000,
                 percentage: 90,
+                idle: false,
             };
             for _ in 0..3 {
                 let error = actor
@@ -2576,7 +2628,7 @@ async fn actor_with_prepared_client() -> (
             false,
             false,
             true,
-            85,
+            85.into(),
             Default::default(),
         )
         .await
@@ -2716,7 +2768,12 @@ async fn prefire_pass1_dispatched_before_a_park_makes_no_model_call_while_parked
             let parked = park_session(&session_id);
             let run = tokio::task::spawn_local({
                 let actor = actor.clone();
-                async move { actor.run_prefire_pass1().await }
+                async move {
+                    let settings = actor.compaction_sampling_snapshot().await.unwrap();
+                    actor
+                        .run_prefire_pass1(&settings, actor.compaction.tool_choice, false)
+                        .await;
+                }
             });
             tokio::time::sleep(std::time::Duration::from_millis(600)).await;
             assert_eq!(
@@ -2883,4 +2940,1412 @@ async fn large_post_tool_use_hook_note_triggers_compaction_before_the_next_reque
             );
         })
         .await;
+}
+
+const FLUX: &str = "http://api.fluxrouter.ai/v1";
+
+/// A catalog of one known row per `(wire name, window)`. `user` is the threshold of the user's `[session]` table.
+fn manager_with(
+    rows: &[(&str, u64)],
+    user: Option<u8>,
+    edit: impl Fn(&mut crate::agent::config::ModelInfo),
+) -> crate::agent::models::ModelsManager {
+    let mut cfg = crate::agent::config::Config::default();
+    cfg.session.auto_compact_threshold_percent = user;
+    let models = rows
+        .iter()
+        .map(|(name, window)| {
+            let mut entry = crate::agent::config::ModelEntry::fallback(name, &cfg.endpoints);
+            entry.info.base_url = FLUX.to_owned();
+            entry.info.context_window = std::num::NonZeroU64::new(*window).unwrap();
+            edit(&mut entry.info);
+            (name.to_string(), entry)
+        })
+        .collect();
+    let auth = Arc::new(crate::auth::AuthManager::new(
+        &crate::util::fuigo_home::fuigo_home(),
+        crate::auth::FuigoComConfig::default(),
+    ));
+    crate::agent::models::ModelsManager::new(None, models, acp::ModelId::new("default"), auth, cfg)
+}
+
+/// One compaction against a provider that refuses every summary request.
+struct Compaction {
+    base_url: Option<&'static str>,
+    model: &'static str,
+    window: u64,
+    /// Messages of 1,001 estimated tokens each, marked `<000>`, `<001>`, ...
+    messages: usize,
+    images: usize,
+    /// Estimated tokens of the system prompt, which no rung can shorten.
+    system: usize,
+    /// The last answered request: its model, its estimate and the provider's count of it.
+    density: Option<(&'static str, u64, u64)>,
+}
+const ON_FLUX: Compaction = Compaction {
+    base_url: Some(FLUX),
+    model: "kimi-k2-6",
+    window: 100_000,
+    messages: 95,
+    images: 0,
+    system: 1,
+    density: None,
+};
+
+static MOCK: tokio::sync::OnceCell<(String, Arc<std::sync::Mutex<Vec<String>>>)> =
+    tokio::sync::OnceCell::const_new();
+
+#[tokio::test(flavor = "current_thread")]
+async fn flux_forwarder_limits_summary_size_and_starts_early_only_when_declared() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = fuigo_test_support::FuigoHome::new();
+    let _env = fuigo_test_support::EnvGuard::unset("FUIGO_AUTO_COMPACT_THRESHOLD_PERCENT");
+    for enabled in [false, true] {
+        let local = Compaction {
+            base_url: None,
+            ..ON_FLUX
+        };
+        let (bodies, told) = local.run().await;
+        assert!(!bodies.is_empty());
+        assert_eq!(told, enabled);
+        if enabled {
+            assert!(bodies.iter().all(|body| (50..80).contains(&kept(body))));
+        } else {
+            assert_eq!(kept(&bodies[0]), 95);
+        }
+        let base = &MOCK.get().unwrap().0;
+        let manager = manager_with(&[(ON_FLUX.model, ON_FLUX.window)], None, |info| {
+            info.base_url.clone_from(base);
+        });
+        let trigger = tokio::task::LocalSet::new()
+            .run_until(threshold(base, ON_FLUX.model, manager))
+            .await;
+        assert_eq!(trigger, if enabled { (75, true) } else { (85, false) });
+        if !enabled {
+            std::fs::write(
+                home.path().join("config.toml"),
+                format!("flux_forwarder = '{base}'"),
+            )
+            .unwrap();
+            crate::agent::config::install_system_proxy();
+        }
+    }
+}
+
+impl Compaction {
+    /// The bodies the provider got, and whether the user was told that the oldest part is left out.
+    async fn run(self) -> (Vec<String>, bool) {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+                let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
+                let used = self.window * 95 / 100;
+                let mut actor =
+                    create_test_actor(used, self.window, 75, gateway_tx, persistence_tx).await;
+                // One mock per process: the sampler shares one HTTP client, which reads its proxy when it is built.
+                let (server, requests) = MOCK
+                    .get_or_init(|| {
+                        spawn_capturing_status_body_server(
+                            413,
+                            r#"{"error":{"type":"request_error","message":"Request failed."}}"#,
+                        )
+                    })
+                    .await
+                    .clone();
+                requests.lock().unwrap().clear();
+                // Flux is an exact host, so its requests reach the mock through a proxy. Nothing leaves the machine.
+                let _proxies: Vec<_> = ["HTTP_PROXY", "http_proxy"]
+                    .map(|key| fuigo_test_support::EnvGuard::set(key, &server))
+                    .into();
+                let _no_proxy: Vec<_> = ["NO_PROXY", "no_proxy"]
+                    .map(fuigo_test_support::EnvGuard::unset)
+                    .into();
+                let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+                cfg.base_url = self.base_url.map_or(server, str::to_owned);
+                // Keep the catalog pair known so a mismatched endpoint cannot mask the route decision.
+                actor.models_manager = manager_with(&[(self.model, self.window)], None, |info| {
+                    info.base_url.clone_from(&cfg.base_url);
+                });
+                let actor = Arc::new(actor);
+                cfg.model = self.model.to_owned();
+                actor.chat_state_handle.update_sampling_config(cfg);
+                let mut history = vec![ConversationItem::system("sys ".repeat(self.system))];
+                history.extend(messages(self.messages));
+                if self.images > 0 {
+                    history.push(ConversationItem::assistant_tool_calls(vec![
+                        fuigo_sampling_types::ToolCall {
+                            id: Arc::<str>::from("shots"),
+                            name: "run_terminal_command".to_string(),
+                            arguments: Arc::<str>::from("{}"),
+                        },
+                    ]));
+                    let image = fuigo_sampling_types::ContentPart::Image {
+                        url: Arc::<str>::from("data:image/png;base64,AAAA"),
+                    };
+                    history.push(ConversationItem::ToolResult(
+                        fuigo_sampling_types::ToolResultItem {
+                            tool_call_id: "shots".to_string(),
+                            content: Arc::<str>::from("screenshots"),
+                            images: vec![image; self.images],
+                        },
+                    ));
+                }
+                actor.chat_state_handle.replace_conversation(history);
+                actor.chat_state_handle.record_token_usage(used);
+                actor.compaction.density.replace(
+                    self.density
+                        .map(|(model, sent, counted)| (model.to_owned(), sent, counted)),
+                );
+                actor
+                    .run_compact_only(
+                        AutoCompactTriggerInfo {
+                            tokens_used: used,
+                            context_window: self.window,
+                            percentage: 95,
+                            idle: false,
+                        },
+                        false,
+                    )
+                    .await
+                    .expect_err("the mock refuses every summary request");
+                let bodies = requests.lock().unwrap().clone();
+                (bodies, actor.compaction.cut_notice.get())
+            })
+            .await
+    }
+}
+fn messages(count: usize) -> Vec<ConversationItem> {
+    (0..count)
+        .map(|i| {
+            let text = format!("<{i:03}>{}", "word ".repeat(800));
+            if i % 2 == 0 {
+                ConversationItem::user(&text)
+            } else {
+                ConversationItem::assistant(&text)
+            }
+        })
+        .collect()
+}
+/// How many of the marked messages a body still has. The limit covers the messages, the prompt, the tools and the
+/// images, not the JSON around them, so the tests count messages.
+fn kept(body: &str) -> u64 {
+    (0..200)
+        .filter(|i| body.contains(&format!("<{i:03}>")))
+        .count() as u64
+}
+
+/// A turn that jumped to 95%: on Flux no rung of the summary ladder is over 80% of the window, and the user is told.
+#[tokio::test(flavor = "current_thread")]
+async fn fluxfit_no_summary_request_is_over_80_percent_of_the_window() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let (bodies, told) = ON_FLUX.run().await;
+    assert_eq!(bodies.len(), 2, "fitted, then lossy");
+    for body in &bodies {
+        assert!((50..80).contains(&kept(body)), "{}", kept(body));
+        assert!(body.contains("<094>"), "the newest message is kept");
+    }
+    assert!(told);
+}
+
+/// Dense text and a trimmed turn (Astra H3): the last request was 30K by our estimate and 60K by the provider's count,
+/// the untrimmed history is 90K by our estimate. The limit is 80K of the provider's tokens, so 40K of ours.
+#[tokio::test(flavor = "current_thread")]
+async fn fluxfit_the_limit_follows_the_provider_count_of_the_request_that_was_sent() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let (bodies, _) = Compaction {
+        messages: 90,
+        density: Some(("kimi-k2-6", 30_000, 60_000)),
+        ..ON_FLUX
+    }
+    .run()
+    .await;
+    assert!(!bodies.is_empty());
+    for body in &bodies {
+        assert!((25..=40).contains(&kept(body)), "{}", kept(body));
+    }
+    // Another model's count says nothing about this one, and a count below the estimate never loosens the limit.
+    for density in [("old-model", 30_000, 60_000), ("kimi-k2-6", 60_000, 30_000)] {
+        let (bodies, _) = Compaction {
+            messages: 90,
+            density: Some(density),
+            ..ON_FLUX
+        }
+        .run()
+        .await;
+        assert!((50..80).contains(&kept(&bodies[0])), "{density:?}");
+    }
+}
+
+/// Everything fits under 80%: the first request has the whole history, and nothing is said.
+#[tokio::test(flavor = "current_thread")]
+async fn fluxfit_a_history_that_fits_is_sent_whole() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let (bodies, told) = Compaction {
+        messages: 60,
+        ..ON_FLUX
+    }
+    .run()
+    .await;
+    assert_eq!(bodies.len(), 3, "verbatim, fitted, lossy");
+    assert_eq!(kept(&bodies[0]), 60);
+    assert!(!told);
+}
+
+/// Elsewhere, and for `flux-auto` and a Flux tier at its floor, a history over 80% is sent whole first, as before.
+#[tokio::test(flavor = "current_thread")]
+async fn fluxfit_other_endpoints_and_flux_auto_are_not_limited() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    for (base_url, model) in [
+        (None, "kimi-k2-6"),
+        (Some(FLUX), "flux-auto"),
+        (Some(FLUX), "flux-standard"),
+    ] {
+        let (bodies, told) = Compaction {
+            base_url,
+            model,
+            messages: 85,
+            density: Some((model, 30_000, 60_000)),
+            ..ON_FLUX
+        }
+        .run()
+        .await;
+        assert_eq!(bodies.len(), 3, "verbatim, fitted, lossy");
+        assert_eq!(kept(&bodies[0]), 85);
+        assert!(!told);
+    }
+}
+
+/// R-268 (3), every provider: the history does not fit the window, so the first request is already the fitted one.
+#[tokio::test(flavor = "current_thread")]
+async fn fluxfit_a_history_over_the_window_starts_at_the_fitted_rung() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let (bodies, told) = Compaction {
+        base_url: None,
+        messages: 130,
+        ..ON_FLUX
+    }
+    .run()
+    .await;
+    assert_eq!(bodies.len(), 2, "fitted, then lossy");
+    assert!((50..100).contains(&kept(&bodies[0])) && bodies[0].contains("<129>"));
+    assert!(!told, "the notice is about Flux");
+}
+
+/// The verbatim rung keeps the images inside tool results, and the limit counts them: 70 messages and 20 images.
+#[tokio::test(flavor = "current_thread")]
+async fn fluxfit_the_limit_counts_the_images_inside_tool_results() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let (bodies, _) = Compaction {
+        messages: 70,
+        images: 20,
+        ..ON_FLUX
+    }
+    .run()
+    .await;
+    assert_eq!(bodies[0].matches("base64,AAAA").count(), 20);
+    let size = kept(&bodies[0]) * 1_001 + fuigo_token_estimation::estimate_image_tokens(20);
+    assert!((50_000..=80_000).contains(&size), "{size}");
+}
+
+/// The reserve of 32,768 tokens is larger than a 16K window (Astra H2). Most of the history has to survive the fit.
+#[tokio::test(flavor = "current_thread")]
+async fn fluxfit_a_16k_window_keeps_a_useful_part_of_its_history() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    for base_url in [Some(FLUX), None] {
+        let (bodies, _) = Compaction {
+            base_url,
+            window: 16_384,
+            messages: 18,
+            ..ON_FLUX
+        }
+        .run()
+        .await;
+        assert!((8..=13).contains(&kept(&bodies[0])), "{}", kept(&bodies[0]));
+        assert!(bodies[0].contains("<017>"));
+    }
+}
+
+/// The system prompt alone is over the limit, so no rung fits. The smallest request goes out once and the user is told:
+/// no session may end up without any summary.
+#[tokio::test(flavor = "current_thread")]
+async fn fluxfit_the_last_rung_is_sent_even_when_nothing_fits() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let (bodies, told) = Compaction {
+        messages: 10,
+        system: 90_000,
+        ..ON_FLUX
+    }
+    .run()
+    .await;
+    assert_eq!(bodies.len(), 1, "only the last rung");
+    assert!(told);
+}
+
+/// Both passes of the two-pass path go through the same check (Astra H1): a tail of 90K is not sent, a small one is.
+#[tokio::test(flavor = "current_thread")]
+async fn fluxfit_a_two_pass_request_over_the_limit_is_not_sent() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+            let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
+            let mut actor =
+                create_test_actor(95_000, 100_000, 75, gateway_tx, persistence_tx).await;
+            actor.models_manager = manager_with(&[("kimi-k2-6", 100_000)], None, |_| {});
+            let (server, requests) = spawn_capturing_status_body_server(413, "{}").await;
+            let _proxies: Vec<_> = ["HTTP_PROXY", "http_proxy"]
+                .map(|key| fuigo_test_support::EnvGuard::set(key, &server))
+                .into();
+            let _no_proxy: Vec<_> = ["NO_PROXY", "no_proxy"]
+                .map(fuigo_test_support::EnvGuard::unset)
+                .into();
+            let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            cfg.base_url = FLUX.to_owned();
+            cfg.model = "kimi-k2-6".to_owned();
+            actor.chat_state_handle.update_sampling_config(cfg);
+            assert!(actor.two_pass_sample(messages(90)).await.is_none());
+            assert!(requests.lock().unwrap().is_empty(), "90K is not sent");
+            assert!(actor.two_pass_sample(messages(50)).await.is_none());
+            assert_eq!(requests.lock().unwrap().len(), 1, "50K is sent");
+        })
+        .await;
+}
+
+/// The threshold in force and whether a session at 80% of its window compacts, after the session's own checks.
+async fn threshold(
+    base_url: &str,
+    wire: &str,
+    manager: crate::agent::models::ModelsManager,
+) -> (u8, bool) {
+    threshold_at(100_000, base_url, wire, manager).await
+}
+async fn threshold_at(
+    window: u64,
+    base_url: &str,
+    wire: &str,
+    manager: crate::agent::models::ModelsManager,
+) -> (u8, bool) {
+    let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+    let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
+    let used = window * 80 / 100;
+    let mut actor = create_test_actor(used, window, 85, gateway_tx, persistence_tx).await;
+    actor.models_manager = manager;
+    let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+    cfg.base_url = base_url.to_owned();
+    cfg.model = wire.to_owned();
+    actor.chat_state_handle.update_sampling_config(cfg);
+    let compacts = actor.check_auto_compact_needed().await.is_some();
+    (actor.compaction.threshold(), compacts)
+}
+
+/// Trigger and limit have one answer, from the name on the wire.
+#[tokio::test(flavor = "current_thread")]
+async fn fluxfit_the_trigger_is_75_where_flux_cuts_unless_the_user_set_a_number() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let _env = fuigo_test_support::EnvGuard::unset("FUIGO_AUTO_COMPACT_THRESHOLD_PERCENT");
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let rows = [("flux-auto", 100_000), ("kimi-k2-6", 100_000)];
+            let known = |user| manager_with(&rows, user, |_| {});
+            assert_eq!(threshold(FLUX, "flux-auto", known(None)).await, (85, false));
+            assert_eq!(threshold(FLUX, "kimi-k2-6", known(None)).await, (75, true));
+            // The user's number stays. (The actor holds 85 here, which is what the resolver gave it.)
+            assert_eq!(
+                threshold(FLUX, "kimi-k2-6", known(Some(85))).await,
+                (85, false)
+            );
+            // A guessed window is nothing to go by, a name outside the catalog neither.
+            let guessed = manager_with(&rows, None, |info| info.window_unknown = true);
+            assert_eq!(threshold(FLUX, "kimi-k2-6", guessed).await, (85, false));
+            assert_eq!(
+                threshold(FLUX, "not-listed", known(None)).await,
+                (85, false)
+            );
+            for other in [
+                "https://api.openai.com/v1",
+                "https://api.fluxrouter.ai.evil.example/v1",
+            ] {
+                assert_eq!(
+                    threshold(other, "kimi-k2-6", known(None)).await,
+                    (85, false)
+                );
+            }
+        })
+        .await;
+}
+
+/// R-311: we hold Flux's own tiers at 129,024 and Flux allows them far more, so nothing is cut there. Above the floor,
+/// where only the user's own window can put them, the rule applies.
+#[tokio::test(flavor = "current_thread")]
+async fn fluxfit_a_router_tier_counts_only_above_its_floor() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let _env = fuigo_test_support::EnvGuard::unset("FUIGO_AUTO_COMPACT_THRESHOLD_PERCENT");
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            // Each tier's floor: standard 129,024, reasoning 500,000 (its own variant window).
+            for (tier, above) in [("flux-standard", 200_000), ("flux-reasoning", 600_000)] {
+                for (window, expected) in [(128_000, (85, false)), (above, (75, true))] {
+                    let manager = manager_with(&[(tier, window)], None, |_| {});
+                    assert_eq!(
+                        threshold_at(window, FLUX, tier, manager).await,
+                        expected,
+                        "{tier} {window}"
+                    );
+                }
+            }
+        })
+        .await;
+}
+
+/// The turn's own recovery (compact and resend) uses the structured code first.
+#[test]
+fn fluxfit_the_turn_recovers_from_overflow_bodies_only() {
+    for (status, body, overflow) in [
+        // Flux, Chat Completions, measured on staging 2026-12-11.
+        (
+            413,
+            r#"{"error":{"message":"context_window_exceeded","type":"None","param":"None","code":"413","provider_specific_fields":{"error":"context_window_exceeded","reason":"Request needs ~524111 tokens (input + output headroom) but exceeds the context window of every model eligible for this tier.","required_tokens":524111}}}"#,
+            true,
+        ),
+        (
+            413,
+            r#"{"error":{"error":"context_window_exceeded","reason":"r","required_tokens":9}}"#,
+            true,
+        ),
+        (
+            400,
+            r#"{"error":{"message":"m","type":"t","code":"context_window_exceeded"}}"#,
+            true,
+        ),
+        (
+            413,
+            r#"{"error":{"error":"context_window_unknown","reason":"r"}}"#,
+            false,
+        ),
+        (
+            413,
+            r#"{"error":{"message":"m","type":"t","code":"context_window_unknown"}}"#,
+            false,
+        ),
+        (
+            429,
+            r#"{"error":{"message":"Request too large","type":"tokens","code":"rate_limit_exceeded"}}"#,
+            false,
+        ),
+    ] {
+        let status = reqwest::StatusCode::from_u16(status).unwrap();
+        let err =
+            fuigo_sampler::SamplingErrorInfo::from(&fuigo_sampling_types::SamplingError::Api {
+                status,
+                message: fuigo_sampling_types::user_facing_api_error_message(
+                    status,
+                    body.as_bytes(),
+                ),
+                model_metadata: None,
+                retry_after_secs: None,
+                should_retry: None,
+                error_code: fuigo_sampling_types::parse_error_code(body.as_bytes()),
+                upstream_state: None,
+                upstream_type: None,
+                upstream_details: Default::default(),
+            });
+        assert_eq!(
+            super::error_names_context_overflow(&err),
+            overflow,
+            "{body}"
+        );
+    }
+}
+
+/// The cap is applied when the threshold is read: back on `flux-auto`, the session has its own number again.
+#[tokio::test(flavor = "current_thread")]
+async fn fluxfit_back_on_flux_auto_the_resolved_threshold_is_in_force_again() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let _env = fuigo_test_support::EnvGuard::unset("FUIGO_AUTO_COMPACT_THRESHOLD_PERCENT");
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+            let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
+            let mut actor =
+                create_test_actor(80_000, 100_000, 85, gateway_tx, persistence_tx).await;
+            let rows = [("flux-auto", 100_000), ("kimi-k2-6", 100_000)];
+            actor.models_manager = manager_with(&rows, None, |_| {});
+            for (wire, percent) in [("flux-auto", 85), ("kimi-k2-6", 75), ("flux-auto", 85)] {
+                let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+                cfg.base_url = FLUX.to_owned();
+                cfg.model = wire.to_owned();
+                actor.chat_state_handle.update_sampling_config(cfg);
+                let compacts = actor.check_auto_compact_needed().await.is_some();
+                assert_eq!(
+                    (actor.compaction.threshold(), compacts),
+                    (percent, percent == 75)
+                );
+            }
+        })
+        .await;
+}
+
+/// What the provider counted for a model is forgotten when the session leaves it, also when it comes back (Astra R3).
+#[tokio::test(flavor = "current_thread")]
+async fn fluxfit_a_model_switch_there_and_back_forgets_the_density() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+            let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
+            let actor =
+                Arc::new(create_test_actor(1_000, 100_000, 85, gateway_tx, persistence_tx).await);
+            actor
+                .compaction
+                .density
+                .replace(Some(("model-a".to_owned(), 30_000, 60_000)));
+            for model in ["model-b", "model-a"] {
+                actor
+                    .handle_set_session_model(
+                        switch_target_config(model, fuigo_test_support::refused_loopback_url()),
+                        false,
+                        false,
+                        false,
+                        true,
+                        85.into(),
+                        Default::default(),
+                    )
+                    .await
+                    .expect("switch");
+            }
+            assert!(actor.compaction.density.borrow().is_none());
+        })
+        .await;
+}
+
+pub(in crate::session::acp_session) async fn with_compaction_test(
+    test: impl std::future::Future<Output = ()>,
+) {
+    if !fuigo_test_support::env::rerun_in_own_process() {
+        let _home = fuigo_test_support::FuigoHome::new();
+        tokio::task::LocalSet::new().run_until(test).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r368_lossy_auto_compaction_keeps_the_unconsumed_tool_pair() {
+    with_compaction_test(async {
+        let (actor, _server, _observed) = compaction_actor(
+            2_000_000,
+            20,
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("read the notes"),
+                tool_calls(&["call_consumed"]),
+                ConversationItem::tool_result("call_consumed", "old tool output"),
+                ConversationItem::assistant("I will read another file"),
+                tool_calls(&["call_pending"]),
+            ],
+        )
+        .await;
+        assert!(!actor.two_pass_active());
+        let chat = &actor.chat_state_handle;
+        chat.record_token_usage(399_000);
+        assert!(actor.check_auto_compact_needed().await.is_none());
+        let output = "unconsumed tool output\n".repeat(500);
+        chat.push_tool_result(ConversationItem::tool_result(
+            "call_pending",
+            output.clone(),
+        ));
+        let trigger = actor
+            .check_auto_compact_needed()
+            .await
+            .expect("tool result crossed 400K");
+        chat.push_user_message(ConversationItem::user("Continue with the tool result"));
+        actor.run_auto_compaction(trigger, false).await.unwrap();
+        let history = chat.get_conversation().await;
+        let ids: Vec<_> = history
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::Assistant(assistant) => Some(assistant),
+                _ => None,
+            })
+            .flat_map(|item| item.tool_calls.iter().map(|call| call.id.as_ref()))
+            .collect();
+        let results: Vec<_> = history
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::ToolResult(result) => {
+                    Some((result.tool_call_id.as_str(), result.content.as_ref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["call_pending"]);
+        assert_eq!(results, [("call_pending", output.as_str())]);
+    })
+    .await;
+}
+
+async fn compaction_actor(
+    window: u64,
+    threshold: u8,
+    history: Vec<ConversationItem>,
+) -> (
+    Arc<SessionActor>,
+    fuigo_test_support::MockInferenceServer,
+    mpsc::UnboundedReceiver<PersistenceMsg>,
+) {
+    let (gateway, _) = mpsc::unbounded_channel();
+    let (persistence, observed) = mpsc::unbounded_channel();
+    let mut actor = create_test_actor(0, window, threshold, gateway, persistence).await;
+    actor.compaction.verbatim_input = false;
+    let server = fuigo_test_support::MockInferenceServer::start()
+        .await
+        .unwrap();
+    server.set_response("Summary of prior work. ".repeat(30));
+    let chat = &actor.chat_state_handle;
+    let mut config = chat.get_sampling_config().await.unwrap();
+    config.base_url = server.url();
+    chat.update_sampling_config(config);
+    chat.replace_conversation(history);
+    (Arc::new(actor), server, observed)
+}
+
+fn tool_calls(ids: &[&str]) -> ConversationItem {
+    ConversationItem::assistant_tool_calls(
+        ids.iter()
+            .map(|&id| fuigo_sampling_types::ToolCall {
+                id: id.into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            })
+            .collect(),
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r381_same_model_window_switch_rejects_stale_compaction() {
+    with_compaction_test(async {
+        let (mut actor, server, mut observed) = compaction_actor(
+            256_000,
+            20,
+            vec![
+                ConversationItem::system("Keep working"),
+                ConversationItem::user("read the notes"),
+                ConversationItem::assistant("x".repeat(240_000)),
+                tool_calls(&["pending"]),
+                ConversationItem::tool_result("pending", "y".repeat(180_000)),
+            ],
+        )
+        .await;
+        Arc::get_mut(&mut actor).unwrap().compaction.compaction_mode = Default::default();
+        let chat = &actor.chat_state_handle;
+        let old_history = serde_json::to_value(chat.get_conversation().await).unwrap();
+        let trigger = actor.check_auto_compact_needed().await.unwrap();
+        let mut reply = server.expect_response_blocked(
+            "summary under the old window",
+            fuigo_test_support::InferenceRequestMatcher::auxiliary(
+                fuigo_test_support::InferenceEndpoint::ChatCompletions,
+            ),
+            fuigo_test_support::ScriptedResponse::sse(
+                fuigo_test_support::sse::chat_completion_script_exact(
+                    &"Summary of prior work. ".repeat(30),
+                    "test-model",
+                ),
+            ),
+        );
+        let mut config = actor.chat_state_handle.get_sampling_config().await.unwrap();
+        let (result, ()) = tokio::join!(actor.run_auto_compaction(trigger, false), async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), reply.wait_blocked())
+                .await
+                .unwrap();
+            config.context_window = std::num::NonZeroU64::new(32_000).unwrap();
+            chat.update_sampling_config(config);
+            reply.release();
+        });
+        let error = result.expect_err("the chat-state epoch rejects the stale candidate");
+        assert!(
+            crate::sampling::error::acp_error_message(&error)
+                .contains("stale or cancelled compaction candidate")
+        );
+        reply.assert_satisfied();
+        assert_eq!(
+            serde_json::to_value(chat.get_conversation().await).unwrap(),
+            old_history
+        );
+        await_fixture_observations(&actor).await;
+        while let Ok(message) = observed.try_recv() {
+            assert!(!matches!(
+                message,
+                PersistenceMsg::CompactionCheckpoint(_)
+                    | PersistenceMsg::CompactionRequest(_)
+                    | PersistenceMsg::CompactionSegment(_)
+                    | PersistenceMsg::ReplaceChatHistory(_)
+            ));
+        }
+        assert!(
+            !actor.compaction.is_suppressed(),
+            "a superseded attempt must not suppress auto-compaction"
+        );
+        let next = actor.check_auto_compact_needed().await.unwrap();
+        assert_eq!(next.trigger.context_window, 32_000);
+        actor.run_auto_compaction(next, false).await.unwrap();
+        await_fixture_observations(&actor).await;
+        assert!(
+            std::iter::from_fn(|| observed.try_recv().ok())
+                .any(|message| matches!(message, PersistenceMsg::CompactionSegment(_)))
+        );
+        assert!(
+            fuigo_chat_state::estimate_request_tokens(&chat.get_conversation().await, &[])
+                <= 32_000
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r381_pending_results_count_on_both_sides_of_validation() {
+    with_compaction_test(async {
+        let (actor, server, _observed) = compaction_actor(100_000, 25, vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("read the notes"),
+            ConversationItem::assistant("x".repeat(72_000)),
+            tool_calls(&["pending"]),
+        ]).await;
+        let chat = &actor.chat_state_handle;
+        server.set_response("Summary of prior work. ".repeat(1500));
+        chat.record_token_usage(18_000);
+        chat.push_tool_result(ConversationItem::tool_result("pending", "y".repeat(48_000)));
+        let trigger = actor.check_auto_compact_needed().await.unwrap();
+        actor.run_auto_compaction(trigger, false).await.unwrap();
+        assert!(chat.get_conversation().await.iter().any(|item| matches!(
+            item, ConversationItem::ToolResult(r) if r.tool_call_id == "pending" && r.content.len() == 48_000
+        )));
+        let after = fuigo_chat_state::estimate_request_tokens(&chat.get_conversation().await, &[]);
+        assert!((18_001..25_000).contains(&after), "retained request measures {after} tokens");
+        assert!(!actor.compaction.is_suppressed(), "30K to about 21K is effective even though the previous report was 18K");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r381_retained_tool_results_fit_the_request() {
+    use crate::session::goal_tracker::GoalTracker;
+    with_compaction_test(async {
+        let goal_dir = tempfile::tempdir().unwrap();
+        for active_goal in [false, true] {
+            let (actor, _server, _observed) = compaction_actor(16_000, 80, vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("read both files"),
+                ConversationItem::assistant("I'll read them now."),
+                tool_calls(&["first", "second"]),
+            ]).await;
+            if active_goal {
+                actor.goal_harness_enabled.store(true, Relaxed);
+                let mut tracker = GoalTracker::new(goal_dir.path().to_path_buf());
+                tracker.create_goal(
+                    "goal-fit".into(), "Review both files".into(), None, 0,
+                    "2026-12-14T00:00:00Z".into(), None,
+                );
+                *actor.goal_tracker.lock() = tracker;
+            }
+            let chat = &actor.chat_state_handle;
+            for id in ["first", "second"] {
+                chat.push_tool_result(ConversationItem::tool_result(id, "y".repeat(48_000)));
+            }
+            let trigger = actor.check_auto_compact_needed().await.unwrap();
+            chat.push_user_message(ConversationItem::user("Keep this request verbatim"));
+            actor.run_auto_compaction(trigger, false).await.unwrap();
+            let history = chat.get_conversation().await;
+            if active_goal {
+                assert!(history.iter().any(|item| matches!(item, ConversationItem::User(user)
+                    if user.synthetic_reason == Some(fuigo_sampling_types::SyntheticReason::GoalSummary))));
+            } else {
+                assert!(history.iter().any(|item| item.text_content().contains("Keep this request verbatim")));
+            }
+            let estimated = fuigo_chat_state::estimate_request_tokens(&history, &[]);
+            assert!(estimated <= 16_000, "retained exchange requires {estimated} tokens in a 16K window");
+            assert!(history.windows(3).any(|run| matches!(run,
+                [ConversationItem::Assistant(a), ConversationItem::ToolResult(first), ConversationItem::ToolResult(second)]
+                    if a.tool_calls.iter().map(|call| call.id.as_ref()).eq(["first", "second"])
+                        && first.tool_call_id == "first" && second.tool_call_id == "second"
+                        && [first, second].iter().all(|r| r.content.contains("bytes to fit the compaction window"))
+            )), "both shortened results must follow their owner in a contiguous run");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r381_growth_rearms_ineffective_compaction() {
+    with_compaction_test(async {
+        let (actor, _server, _observed) = compaction_actor(
+            40_000,
+            80,
+            vec![
+                ConversationItem::system("x".repeat(132_000)),
+                ConversationItem::user("read the notes"),
+                ConversationItem::assistant("summary"),
+            ],
+        )
+        .await;
+        let trigger = actor.check_auto_compact_needed().await.unwrap();
+        actor.run_auto_compaction(trigger, false).await.unwrap();
+        assert!(
+            actor.compaction.is_suppressed(),
+            "over-threshold output must suppress immediate retries"
+        );
+        assert!(actor.check_auto_compact_needed().await.is_none());
+        actor
+            .chat_state_handle
+            .push_user_message(ConversationItem::user("z".repeat(16_000)));
+        let trigger = actor
+            .check_auto_compact_needed()
+            .await
+            .expect("growth must rearm compaction in the same prompt");
+        actor.run_auto_compaction(trigger, false).await.unwrap();
+    })
+    .await;
+}
+
+/// R-414: everything after the last sampled assistant turn that the model has not read, as `unseen` builds it.
+async fn r414_compact(
+    window: u64,
+    unseen: impl FnOnce(&fuigo_chat_state::ChatStateHandle),
+    lossy_input: bool,
+) -> (
+    Arc<SessionActor>,
+    mpsc::UnboundedReceiver<PersistenceMsg>,
+    Result<(), acp::Error>,
+) {
+    let (actor, _server, observed) = compaction_actor(
+        window,
+        20,
+        vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("edit the files"),
+            tool_calls(&["pending"]),
+        ],
+    )
+    .await;
+    unseen(&actor.chat_state_handle);
+    let trigger = actor
+        .check_auto_compact_needed()
+        .await
+        .expect("the batch crossed the threshold");
+    let result = actor.run_auto_compaction(trigger, lossy_input).await;
+    (actor, observed, result)
+}
+
+fn r414_json(item: &ConversationItem) -> serde_json::Value {
+    serde_json::to_value(item).unwrap()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r414_drained_interjection_survives_auto_compaction() {
+    with_compaction_test(async {
+        for image in [false, true] {
+            let mut correction = ConversationItem::interjection("<user_query>Stop editing, review only</user_query>");
+            if image {
+                correction.add_image("data:image/png;base64,AAAA");
+            }
+            let (actor, _observed, result) = r414_compact(100_000, |chat| {
+                chat.push_tool_result(ConversationItem::tool_result("pending", "y".repeat(100_000)));
+                chat.try_push_user_messages_batch(vec![correction.clone()]).unwrap();
+            }, false).await;
+            result.unwrap();
+            let history = actor.chat_state_handle.get_conversation().await;
+            let result_at = history.iter().position(|item| matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id == "pending"));
+            let correction_at = history.iter().position(|item| r414_json(item) == r414_json(&correction));
+            assert!(result_at.is_some() && correction_at > result_at, "image {image}: the correction follows its batch");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r414_extracted_tool_image_keeps_its_carrier() {
+    with_compaction_test(async {
+        let mut carrier = ConversationItem::system_reminder("[Image extracted from tool result above]");
+        carrier.add_image("data:image/png;base64,AAAA");
+        let (actor, _observed, result) = r414_compact(100_000, |chat| {
+            let text = format!("{}\n[image content will be provided separately]", "y".repeat(100_000));
+            chat.push_tool_result(ConversationItem::tool_result("pending", text));
+            chat.push_user_message(carrier.clone());
+        }, false).await;
+        result.unwrap();
+        let history = actor.chat_state_handle.get_conversation().await;
+        assert!(history.windows(2).any(|run| matches!(&run[0], ConversationItem::ToolResult(r) if r.tool_call_id == "pending")
+            && r414_json(&run[1]) == r414_json(&carrier)), "the separate image follows the result that promised it");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r414_message_too_large_to_fit_aborts_with_history_unchanged() {
+    with_compaction_test(async {
+        let (actor, mut observed, result) = r414_compact(16_000, |chat| {
+            chat.push_tool_result(ConversationItem::tool_result("pending", "y".repeat(48_000)));
+            chat.push_user_message(ConversationItem::interjection("z".repeat(56_000)));
+        }, false).await;
+        let history = actor.chat_state_handle.get_conversation().await;
+        result.expect_err("the correction cannot fit beside the summary");
+        assert!(history.iter().any(|item| matches!(item, ConversationItem::User(u)
+            if u.synthetic_reason == Some(fuigo_sampling_types::SyntheticReason::Interjection) && item.text_content().len() == 56_000)));
+        assert!(history.iter().any(|item| matches!(item, ConversationItem::ToolResult(r) if r.content.len() == 48_000)));
+        assert_eq!(history.len(), 5, "nothing was replaced");
+        await_fixture_observations(&actor).await;
+        while let Ok(message) = observed.try_recv() {
+            assert!(!matches!(message, PersistenceMsg::CompactionCheckpoint(_) | PersistenceMsg::ReplaceChatHistory(_)));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r414_lossy_input_still_carries_the_unseen_correction() {
+    with_compaction_test(async {
+        let correction =
+            ConversationItem::interjection("<user_query>Stop editing, review only</user_query>");
+        let (actor, _observed, result) = r414_compact(
+            100_000,
+            |chat| {
+                chat.push_tool_result(ConversationItem::tool_result(
+                    "pending",
+                    "y".repeat(100_000),
+                ));
+                chat.push_user_message(correction.clone());
+            },
+            true,
+        )
+        .await;
+        result.unwrap();
+        let history = actor.chat_state_handle.get_conversation().await;
+        assert!(
+            history
+                .iter()
+                .any(|item| r414_json(item) == r414_json(&correction))
+        );
+        assert!(
+            !history
+                .iter()
+                .any(|item| matches!(item, ConversationItem::ToolResult(_))),
+            "tool output stays out"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r414_peer_message_in_the_tail_keeps_the_markers_last() {
+    with_compaction_test(async {
+        let peer =
+            ConversationItem::peer_message("<peer_message>please check the logs</peer_message>");
+        let (actor, _observed, result) = r414_compact(
+            100_000,
+            |chat| {
+                chat.push_tool_result(ConversationItem::tool_result(
+                    "pending",
+                    "y".repeat(100_000),
+                ));
+                chat.push_user_message(peer.clone());
+                chat.push_user_message(ConversationItem::peer_influence_marker(false));
+            },
+            false,
+        )
+        .await;
+        result.unwrap();
+        let history = actor.chat_state_handle.get_conversation().await;
+        let peer_at = history
+            .iter()
+            .position(|item| r414_json(item) == r414_json(&peer))
+            .expect("the peer message is kept");
+        assert!(
+            history[peer_at + 1..]
+                .iter()
+                .all(ConversationItem::is_peer_influence_marker),
+            "markers come last"
+        );
+        assert!(
+            !fuigo_sampling_types::history_is_peer_influenced(&history),
+            "the cleared state survives"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r414_credential_change_makes_a_failed_summary_stale() {
+    with_compaction_test(async {
+        let (actor, server, mut observed) = compaction_actor(
+            100_000,
+            20,
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("edit the files"),
+                tool_calls(&["pending"]),
+                ConversationItem::tool_result("pending", "y".repeat(100_000)),
+            ],
+        )
+        .await;
+        let chat = &actor.chat_state_handle;
+        let trigger = actor.check_auto_compact_needed().await.unwrap();
+        let mut reply = server.expect_response_blocked(
+            "summary refused after a credential change",
+            fuigo_test_support::InferenceRequestMatcher::auxiliary(
+                fuigo_test_support::InferenceEndpoint::ChatCompletions,
+            ),
+            fuigo_test_support::ScriptedResponse::json(
+                400,
+                serde_json::json!({"error": {"message": "invalid request"}}),
+            ),
+        );
+        let (result, ()) = tokio::join!(actor.run_auto_compaction(trigger, false), async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), reply.wait_blocked())
+                .await
+                .unwrap();
+            let mut credentials = chat.get_credentials().await;
+            credentials.api_key = Some("rotated-test-key".into());
+            chat.update_credentials(credentials);
+            reply.release();
+        });
+        result.expect_err("the summary failed");
+        assert!(
+            !actor.compaction.is_suppressed(),
+            "a stale failure must not suppress auto-compaction"
+        );
+        await_fixture_observations(&actor).await;
+        while let Ok(message) = observed.try_recv() {
+            assert!(
+                !matches!(message, PersistenceMsg::CompactionRequest(_)),
+                "a stale failure saves no request"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r414_trimming_route_shortens_results_below_the_trim_limit() {
+    const WINDOW: u64 = 500_000;
+    const MODEL: &str = "kimi-k2-6";
+    with_compaction_test(async {
+        let _env = fuigo_test_support::EnvGuard::unset("FUIGO_AUTO_COMPACT_THRESHOLD_PERCENT");
+        let (gateway, _) = mpsc::unbounded_channel();
+        let (persistence, _observed) = mpsc::unbounded_channel();
+        let mut actor = create_test_actor(0, WINDOW, 80, gateway, persistence).await;
+        actor.compaction.verbatim_input = false;
+        let server = fuigo_test_support::MockInferenceServer::start()
+            .await
+            .unwrap();
+        server.set_response("Summary of prior work. ".repeat(30));
+        assert!(fuigo_extra_ca::fluxrouter::set_flux_forwarder(
+            &server.url()
+        ));
+        actor.models_manager = manager_with(&[(MODEL, WINDOW)], None, |info| {
+            info.base_url = server.url()
+        });
+        let chat = &actor.chat_state_handle;
+        let mut config = chat.get_sampling_config().await.unwrap();
+        config.base_url = server.url();
+        config.model = MODEL.into();
+        chat.update_sampling_config(config);
+        chat.replace_conversation(vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("read both logs"),
+            tool_calls(&["first", "second"]),
+        ]);
+        let actor = Arc::new(actor);
+        let chat = &actor.chat_state_handle;
+        // 430K tokens of results.
+        for id in ["first", "second"] {
+            chat.push_tool_result(ConversationItem::tool_result(id, "y".repeat(860_000)));
+        }
+        let settings = actor.compaction_sampling_snapshot().await.unwrap();
+        assert!(settings.flux_trims, "the route trims above 85%");
+        let trigger = actor.check_auto_compact_needed().await.unwrap();
+        actor.run_auto_compaction(trigger, false).await.unwrap();
+        let history = chat.get_conversation_for_model().await;
+        let estimated = fuigo_chat_state::estimate_request_tokens(&history, &[]);
+        assert!(
+            estimated < WINDOW * 85 / 100,
+            "the request measures {estimated} tokens, above the trim limit"
+        );
+        assert!(
+            history
+                .iter()
+                .filter(|item| matches!(item, ConversationItem::ToolResult(r)
+            if r.content.contains("bytes to fit the compaction window")))
+                .count()
+                == 2
+        );
+    })
+    .await;
+}
+
+/// R-436 (6): the size refusal holds only until the history or the window changes. More unread text keeps it (it
+/// still cannot fit); a rewind that removes the oversized message lifts it, and automatic compaction works again.
+#[tokio::test(flavor = "current_thread")]
+async fn r436_size_refusal_lifts_after_a_rewind_removes_the_oversized_message() {
+    use crate::session::compaction_config::SUPPRESS_STICKY;
+    with_compaction_test(async {
+        let (actor, server, _observed) = compaction_actor(
+            16_000,
+            20,
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("edit the files"),
+                tool_calls(&["read"]),
+                ConversationItem::tool_result("read", "y".repeat(48_000)),
+                ConversationItem::assistant("read it"),
+            ],
+        )
+        .await;
+        let chat = &actor.chat_state_handle;
+        while chat.get_prompt_index().await < 1 {
+            chat.increment_prompt_index();
+        }
+        // A message the model has not read, too large to fit beside any summary.
+        chat.push_user_message(ConversationItem::interjection("z".repeat(56_000)));
+        chat.increment_prompt_index();
+        let trigger = actor
+            .check_auto_compact_needed()
+            .await
+            .expect("the message crossed the threshold");
+        actor
+            .run_auto_compaction(trigger, false)
+            .await
+            .expect_err("the message cannot fit beside a summary");
+        assert_eq!(server.request_count(), 0, "no summary was paid for");
+        assert_eq!(
+            actor.compaction.auto_compact_suppressed.load(Relaxed),
+            SUPPRESS_STICKY
+        );
+        // More unread text cannot make it fit: still refused, nothing paid.
+        chat.push_user_message(ConversationItem::interjection("w".repeat(4_000)));
+        assert!(actor.check_auto_compact_needed().await.is_none());
+        assert_eq!(server.request_count(), 0);
+        // The user rewinds to before the message.
+        chat.truncate_to_prompt_index(1).await;
+        assert!(
+            !chat
+                .get_conversation()
+                .await
+                .iter()
+                .any(|item| item.text_content().contains("zzzz")),
+            "the rewind removed the message"
+        );
+        let trigger = actor
+            .check_auto_compact_needed()
+            .await
+            .expect("automatic compaction works again after the rewind");
+        assert!(!actor.compaction.is_suppressed());
+        actor
+            .run_auto_compaction(trigger, false)
+            .await
+            .expect("the history compacts");
+        assert!(server.request_count() > 0);
+    })
+    .await;
+}
+
+/// R-414 NOTEs 2 and 3: message text that cannot fit stops the attempt before any summary is paid for, with a suppression
+/// that promises no retry; the turn goes on with the history unchanged, and the overflow path ends it without compacting.
+#[tokio::test(flavor = "current_thread")]
+async fn r414_message_too_large_stops_before_the_summary_and_the_overflow_path_ends_the_turn() {
+    use crate::session::compaction_config::SUPPRESS_STICKY;
+    with_compaction_test(async {
+        let (actor, server, _observed) = compaction_actor(
+            16_000,
+            20,
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("edit the files"),
+                tool_calls(&["pending"]),
+            ],
+        )
+        .await;
+        let chat = &actor.chat_state_handle;
+        chat.push_tool_result(ConversationItem::tool_result("pending", "y".repeat(48_000)));
+        chat.push_user_message(ConversationItem::interjection("z".repeat(56_000)));
+        let before = serde_json::to_value(chat.get_conversation_for_model().await).unwrap();
+        let trigger = actor
+            .check_auto_compact_needed()
+            .await
+            .expect("the batch crossed the threshold");
+        actor
+            .run_auto_compaction(trigger, false)
+            .await
+            .expect_err("the correction cannot fit beside a summary");
+        assert_eq!(server.request_count(), 0, "no summary was paid for");
+        assert_eq!(
+            actor.compaction.auto_compact_suppressed.load(Relaxed),
+            SUPPRESS_STICKY,
+            "a retry on the next prompt cannot work, so none is set up"
+        );
+        let sent = serde_json::to_value(chat.get_conversation_for_model().await).unwrap();
+        assert_eq!(
+            sent, before,
+            "the request goes out with the history unchanged"
+        );
+        let result = actor
+            .handle_sampling_failure(
+                context_length_error_without_metadata(),
+                0,
+                transient_state(0, true),
+                false,
+                TurnParkState::Fresh,
+            )
+            .await;
+        assert!(result.is_err(), "the overflow path ends the turn");
+        assert_eq!(server.request_count(), 0, "and does not compact again");
+        let after = serde_json::to_value(chat.get_conversation_for_model().await).unwrap();
+        assert_eq!(after, before);
+    })
+    .await;
+}
+
+/// REVIEW-2 (13): the message text alone fits beside the summary, but with the truncation marker every tool result keeps
+/// it does not. The check before the summary uses the fitter's own minimum, so nothing is paid for and the history stays.
+#[tokio::test(flavor = "current_thread")]
+async fn the_fitters_minimum_is_checked_before_the_summary_is_paid() {
+    use crate::session::compaction_config::SUPPRESS_STICKY;
+    with_compaction_test(async {
+        let ids: Vec<String> = (0..60).map(|i| format!("call{i}")).collect();
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let (actor, server, _observed) = compaction_actor(
+            16_000,
+            20,
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("edit the files"),
+                tool_calls(&id_refs),
+            ],
+        )
+        .await;
+        let (settings, _) = actor.compaction_pressure().await.expect("a model");
+        let room =
+            settings.request_limit.min(settings.summary_limit) - super::POST_FIT_HEADROOM_TOKENS;
+        let chat = &actor.chat_state_handle;
+        for id in &ids {
+            chat.push_tool_result(ConversationItem::tool_result(id, "y".repeat(400)));
+        }
+        // 400 tokens under the room as text; the 60 markers alone need about 1,200 more.
+        let text_tokens = room - 400;
+        let correction = ConversationItem::interjection(
+            "z".repeat((text_tokens * fuigo_token_estimation::BYTES_PER_TOKEN) as usize),
+        );
+        chat.push_user_message(correction);
+        let tail = fuigo_chat_state::compaction_utils::unseen_tail(
+            &chat.get_conversation().await,
+            false,
+            None,
+        );
+        assert!(
+            fuigo_chat_state::compaction_utils::unseen_tail_min_tokens(&tail) > room,
+            "premise: the fitter's minimum is over the room"
+        );
+        let before = serde_json::to_value(chat.get_conversation_for_model().await).unwrap();
+        let trigger = actor
+            .check_auto_compact_needed()
+            .await
+            .expect("the batch crossed the threshold");
+        actor
+            .run_auto_compaction(trigger, false)
+            .await
+            .expect_err("the tail cannot fit beside a summary");
+        assert_eq!(server.request_count(), 0, "no summary was paid for");
+        assert_eq!(
+            actor.compaction.auto_compact_suppressed.load(Relaxed),
+            SUPPRESS_STICKY
+        );
+        let after = serde_json::to_value(chat.get_conversation_for_model().await).unwrap();
+        assert_eq!(after, before, "the history is unchanged");
+    })
+    .await;
+}
+
+/// R-436 (Grok review, item 13): the room before the paid second pass counts the system message the compacted history
+/// will carry, as the fit after it does, so a tail that the fit would refuse for the system message alone is refused
+/// before anything is paid.
+#[tokio::test(flavor = "current_thread")]
+async fn the_room_before_the_summary_counts_the_system_message() {
+    use crate::session::compaction_config::SUPPRESS_STICKY;
+    with_compaction_test(async {
+        // About 3,000 tokens of system message.
+        let system = "s".repeat(3_000 * fuigo_token_estimation::BYTES_PER_TOKEN as usize);
+        let (actor, server, _observed) = compaction_actor(
+            16_000,
+            20,
+            vec![
+                ConversationItem::system(system),
+                ConversationItem::user("edit the files"),
+                ConversationItem::assistant("done"),
+            ],
+        )
+        .await;
+        let (settings, _) = actor.compaction_pressure().await.expect("a model");
+        let room =
+            settings.request_limit.min(settings.summary_limit) - super::POST_FIT_HEADROOM_TOKENS;
+        let chat = &actor.chat_state_handle;
+        // Under the room without the system message, over it with the system message.
+        let text_tokens = room - 1_500;
+        chat.push_user_message(ConversationItem::interjection(
+            "z".repeat((text_tokens * fuigo_token_estimation::BYTES_PER_TOKEN) as usize),
+        ));
+        let before = serde_json::to_value(chat.get_conversation_for_model().await).unwrap();
+        let trigger = actor
+            .check_auto_compact_needed()
+            .await
+            .expect("the history crossed the threshold");
+        actor
+            .run_auto_compaction(trigger, false)
+            .await
+            .expect_err("the tail cannot fit beside the system message and a summary");
+        assert_eq!(server.request_count(), 0, "no summary was paid for");
+        assert_eq!(
+            actor.compaction.auto_compact_suppressed.load(Relaxed),
+            SUPPRESS_STICKY
+        );
+        let after = serde_json::to_value(chat.get_conversation_for_model().await).unwrap();
+        assert_eq!(after, before, "the history is unchanged");
+    })
+    .await;
 }

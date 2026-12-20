@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/remote.css">
+  <title>Fuigo Remote</title>
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+<main hidden>
+  <header><h1>Fuigo Remote</h1><p id="build"></p></header>
+  <p id="status" role="status"></p>
+  <form id="login" hidden>
+    <label>Member email <input id="email" type="email" autocomplete="email" maxlength="320" required></label>
+    <button>Send code</button>
+    <button type="button" id="cancel-login">Cancel</button>
+  </form>
+  <form id="verify" hidden>
+    <p>Type the code, do not tap the link.</p>
+    <label>Email code <input id="otp" type="password" inputmode="numeric" autocomplete="one-time-code" maxlength="12" required></label>
+    <button>Verify code</button>
+    <button type="button" id="resend">Resend</button>
+    <button type="button" id="cancel-code">Cancel</button>
+  </form>
+  <section id="signed-in" hidden>
+    <nav aria-label="Remote">
+      <button id="machines-nav">Machines</button>
+      <button id="devices-nav">Devices</button>
+    </nav>
+    <section id="machines" aria-label="Machines">
+      <p>Run <code>/remote</code> in Fuigo to pair. On iOS, open this app from the Home Screen first.</p>
+      <button id="scan">Scan pairing QR</button>
+      <button id="stop-scan" hidden>Close camera</button>
+      <video id="video" playsinline muted hidden></video>
+      <output id="pairing-code" aria-live="polite"></output>
+      <div id="rows"></div>
+    </section>
+    <section id="session" aria-label="Session" hidden>
+      <button id="back">Back to machines</button>
+      <h2 id="session-title"></h2>
+      <button id="older" hidden>Earlier messages</button>
+      <div id="transcript" aria-live="polite"></div>
+      <div id="pending" aria-label="Pending input"></div>
+      <div id="undelivered" aria-live="polite"></div>
+      <form id="composer" hidden>
+        <label>Message <textarea id="prompt"></textarea></label>
+        <label>Images <input id="images" type="file" accept="image/png,image/jpeg" multiple></label>
+        <button>Send prompt</button>
+        <button id="cancel-turn" type="button">Cancel turn</button>
+        <button id="stop-turn" type="button">Stop session</button>
+        <button id="new-session" type="button">New session here</button>
+      </form>
+    </section>
+    <section id="devices" aria-label="Devices" hidden>
+      <h2>Paired machines</h2>
+      <div id="paired"></div>
+      <button id="enable-push">Enable notifications</button>
+      <h2>Remote sessions</h2>
+      <button id="list-sessions">Refresh sessions</button>
+      <div id="sessions"></div>
+      <button id="unpair">Unpair all phones</button>
+      <button id="unpair-machines" hidden>Unpair all machines</button>
+      <button id="signout">Sign out</button>
+      <button id="global-signout">Sign out everywhere</button>
+    </section>
+  </section>
+</main>
+</body>
+</html>

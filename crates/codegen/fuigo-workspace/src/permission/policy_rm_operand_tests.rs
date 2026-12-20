@@ -705,10 +705,11 @@ fn u50_rm2_wildcard_free_rules_keep_the_prefix_match() {
     let up = "../".repeat(cwd.components().count());
     let root = policy(&[("Bash(rm -rf /)", RuleAction::Deny)]);
     assert!(rejected(&root, &format!("rm -rf {up}etc"), &cwd));
-    symlink("/etc", cwd.join("link")).unwrap();
-    let etc = policy(&[("Bash(rm -rf /etc)", RuleAction::Deny)]);
-    assert!(rejected(&etc, "rm -rf link/ssl", &cwd));
-    assert!(rejected(&etc, &format!("rm -rf {up}etc/ssl"), &cwd));
+    // `/usr`, not `/etc`: on macOS `/etc` is itself a link, so `link/ssl` resolves below `/private/etc`.
+    symlink("/usr", cwd.join("link")).unwrap();
+    let usr = policy(&[("Bash(rm -rf /usr)", RuleAction::Deny)]);
+    assert!(rejected(&usr, "rm -rf link/ssl", &cwd));
+    assert!(rejected(&usr, &format!("rm -rf {up}usr/ssl"), &cwd));
     let secret = policy(&[("Bash(rm secret)", RuleAction::Deny)]);
     assert!(rejected(&secret, "rm ./secrets.txt", &cwd));
 }
@@ -934,10 +935,11 @@ fn u50_rm2_tilde_rule_ends_at_a_path_boundary() {
 }
 
 /// Round-3 R3-1: repeated options are one option set every operand shares, so `rm` + N `-f` + N distinct operands is
-/// linear: 4N costs less than 8x N, for the gate and for the whole decision.
+/// linear: 4N costs less than 8x N, for the gate and for the whole decision. Counted work (the gate's own counters) sees
+/// only the gate, so on Linux each half is also bound by this thread's CPU time, which covers everything the decision
+/// does around the gate (parsing, splitting, policy matching).
 #[test]
 fn repeated_options_before_many_operands_stay_linear() {
-    use std::time::Instant;
     let dir = tempfile::tempdir().unwrap();
     let cwd = dunce::canonicalize(dir.path()).unwrap();
     let deny = policy(&[("Bash(rm *secret*)", RuleAction::Deny)]);
@@ -947,28 +949,39 @@ fn repeated_options_before_many_operands_stay_linear() {
         words.extend((0..n).map(|i| format!("public{i}")));
         words
     };
-    // N and 4N timed alternately, five rounds, fastest of each: a loaded host slows both alike.
-    let ratio = |what: &str, time: &dyn Fn(&[String]) -> std::time::Duration| {
-        let (small_words, large_words) = (words(2_500), words(10_000));
-        let (mut small, mut large) = (std::time::Duration::MAX, std::time::Duration::MAX);
-        for _ in 0..5 {
-            small = small.min(time(&small_words));
-            large = large.min(time(&large_words));
-        }
-        eprintln!("{what}: N {small:?}, 4N {large:?}");
-        assert!(large < small * 8, "{what}: N {small:?}, 4N {large:?}");
+    // Work, not time: new-form loop iterations plus form bytes (the gate's own counters), and this thread's CPU time, so
+    // host load cannot decide it. N and 4N must differ by well under the 16x a quadratic decision costs.
+    let ratio = |what: &str, run: &dyn Fn(&[String])| {
+        use super::rm_operands::{FORM_BYTES_TOTAL, TICKS};
+        let work = |words: Vec<String>| {
+            TICKS.with(|ticks| ticks.set(0));
+            FORM_BYTES_TOTAL.with(|total| total.set(0));
+            let cpu = thread_time();
+            run(&words);
+            let cpu = thread_time() - cpu;
+            let work =
+                TICKS.with(std::cell::Cell::get) + FORM_BYTES_TOTAL.with(std::cell::Cell::get);
+            (work, cpu)
+        };
+        let ((small, small_cpu), (large, large_cpu)) = (work(words(2_500)), work(words(10_000)));
+        eprintln!("{what}: N {small}, 4N {large}; CPU N {small_cpu:?}, 4N {large_cpu:?}");
+        assert!(
+            small > 0 && large < small * 8,
+            "{what}: N {small}, 4N {large}"
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            large_cpu < small_cpu * 8 + std::time::Duration::from_millis(100),
+            "{what}: CPU N {small_cpu:?}, 4N {large_cpu:?}"
+        );
+        #[cfg(not(target_os = "linux"))]
+        let _ = (small_cpu, large_cpu);
     };
     ratio("gate", &|words| {
-        let started = Instant::now();
         assert!(super::rm_operands::rm_operand_gate(&deny, words, None, &cwd, &[]).is_none());
-        started.elapsed()
     });
-    // The whole decision scales the same way; alone it takes about 0.35 s for 10,000 of each in a debug build.
     ratio("decide", &|words| {
-        let cmd = words.join(" ");
-        let started = Instant::now();
-        assert_eq!(decide(&deny, &cmd, &cwd), None);
-        started.elapsed()
+        assert_eq!(decide(&deny, &words.join(" "), &cwd), None);
     });
     let cmd = words(10_000).join(" ");
     // The option set is still read: a denied operand among them is denied.
@@ -1195,9 +1208,15 @@ fn u50_rm2_after_a_timeout_the_next_decision_returns_fast() {
     // A first decision in each cwd learns its device.
     assert!(rejected(&deny, "rm -f ./secret", &cwd));
     assert!(rejected(&deny, "rm -f ./secret", &slow));
+    // A backoff starts only when the job waited at least 90% of the budget. The wait is what the decision's deadline has
+    // left when the job starts, so a 300 ms budget was lost by a host that took 30 ms to get there: give the decision
+    // 500 ms and the budget 1 ms, and the wait stays far above 90% of it however loaded the host is.
     super::rm_operands::TEST_FS_BUDGET
-        .with(|budget| budget.set(Some(std::time::Duration::from_millis(300))));
+        .with(|budget| budget.set(Some(std::time::Duration::from_millis(1))));
+    super::rm_operands::TEST_FS_LEFT
+        .with(|left| left.set(Some(std::time::Duration::from_millis(500))));
     assert_eq!(decide(&deny, "rm -f ./secret", &hung), None);
+    super::rm_operands::TEST_FS_LEFT.with(|left| left.set(None));
     super::rm_operands::TEST_FS_BUDGET.with(|budget| budget.set(None));
     // No job ran: it would have denied the new form within the 60 s budget.
     assert_eq!(decide(&deny, "rm -f ./secret", &slow), None);

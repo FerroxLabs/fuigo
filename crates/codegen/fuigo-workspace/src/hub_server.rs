@@ -15,7 +15,6 @@ use fuigo_tool_runtime::{
 use fuigo_tool_types::ToolDescription;
 use fuigo_tools::computer::types::KillOutcome;
 use fuigo_tools::computer::types::TaskKind;
-use fuigo_tools::implementations::fuigo_build::scheduler::interval::interval_to_human;
 use fuigo_tools::implementations::fuigo_build::scheduler::types::{
     SchedulerCommand, SchedulerHandle,
 };
@@ -336,8 +335,10 @@ async fn tasks_snapshot(toolset: &FinalizedToolset) -> TasksSnapshotResponse {
                 .map(|t| ScheduledTaskSnapshotWire {
                     task_id: t.id.clone(),
                     prompt: t.prompt.clone(),
-                    human_schedule: interval_to_human(t.interval_secs),
-                    next_fire_at: t.next_fire_at().to_rfc3339(),
+                    human_schedule: t.human_schedule(),
+                    next_fire_at: t
+                        .next_fire_at()
+                        .map_or_else(String::new, |next| next.to_rfc3339()),
                     recurring: t.recurring,
                     created_at: t.created_at.to_rfc3339(),
                 })

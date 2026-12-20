@@ -56,6 +56,8 @@ struct SessionBoard {
     config: HashMap<String, String>,
     /// Hook name to the error of its most recent failed run. Cleared by the next successful run.
     runtime: HashMap<String, String>,
+    /// Load notes (unsupported events and handlers) already shown in this session's notice.
+    load_noted: std::collections::HashSet<String>,
 }
 
 /// Sessions are small and short-lived; the cap only stops a pathological process from growing the map without bound.
@@ -112,9 +114,11 @@ pub(crate) fn note_result(session_id: &str, hook_name: &str, result: &HookRunner
         HookRunnerResult::Failed(error) if is_config_failure(error) => {
             record_config_failure(session_id, hook_name, config_failure_detail(error));
         }
-        HookRunnerResult::Failed(error) => with_session(session_id, |b| {
-            b.runtime.insert(hook_name.to_string(), error.clone());
-        }),
+        HookRunnerResult::Failed(error) | HookRunnerResult::TimedOut(error) => {
+            with_session(session_id, |b| {
+                b.runtime.insert(hook_name.to_string(), error.clone());
+            })
+        }
         _ => with_session(session_id, |b| {
             b.runtime.remove(hook_name);
         }),
@@ -251,6 +255,109 @@ pub fn grouped_notice(problems: &[ConfigProblem]) -> Option<String> {
     Some(format!("{n} {noun} run: {list}. /hooks for details."))
 }
 
+/// The one session notice for imported hooks that won't run or never fire (F4 B3), built from the session's load
+/// errors as text (the markers in [`crate::error`] survive the `String` form). Each note is noticed once per session,
+/// like [`record_config_failure`]; `None` when nothing new.
+/// "2 imported hooks won't run: TaskCreated, ConfigChange would have blocked actions; Fuigo has no such event. /hooks
+/// for details."
+pub fn load_notice(session_id: &str, load_errors: &[String]) -> Option<String> {
+    use crate::error::{
+        IGNORED_SETTING_MARK, NEVER_FIRES_MARK, UNSUPPORTED_EVENT_MARK, UNSUPPORTED_GATE_MARK,
+        UNSUPPORTED_HANDLER_MARK,
+    };
+    let new: Vec<&String> = with_session(session_id, |b| {
+        load_errors
+            .iter()
+            .filter(|e| {
+                [
+                    UNSUPPORTED_GATE_MARK,
+                    UNSUPPORTED_EVENT_MARK,
+                    NEVER_FIRES_MARK,
+                    UNSUPPORTED_HANDLER_MARK,
+                    IGNORED_SETTING_MARK,
+                ]
+                .iter()
+                .any(|m| e.contains(m))
+                    && b.load_noted.insert((*e).clone())
+            })
+            .collect()
+    });
+    let named = |mark: &str| -> Vec<&str> {
+        new.iter()
+            .filter_map(|e| e.rsplit_once(mark).map(|(_, name)| name))
+            .collect()
+    };
+    let hooks = |n: usize| if n == 1 { "hook" } else { "hooks" };
+    let mut parts = Vec::new();
+    let gates = named(UNSUPPORTED_GATE_MARK);
+    if !gates.is_empty() {
+        parts.push(format!(
+            "{} imported {} won't run: {} would have blocked actions; Fuigo has no such event.",
+            gates.len(),
+            hooks(gates.len()),
+            gates.join(", ")
+        ));
+    }
+    let handlers = named(UNSUPPORTED_HANDLER_MARK);
+    if !handlers.is_empty() {
+        parts.push(format!(
+            "{} imported {} won't run: {} (that event takes no prompt or agent hooks).",
+            handlers.len(),
+            hooks(handlers.len()),
+            handlers.join(", ")
+        ));
+    }
+    let never = named(NEVER_FIRES_MARK);
+    if !never.is_empty() {
+        parts.push(format!(
+            "{} imported {} never {}: {} (Fuigo skills run no injected shell lines; your PreToolUse hooks still see shell tool calls).",
+            never.len(),
+            hooks(never.len()),
+            if never.len() == 1 { "fires" } else { "fire" },
+            never.join(", ")
+        ));
+    }
+    let observers = named(UNSUPPORTED_EVENT_MARK);
+    if !observers.is_empty() {
+        parts.push(format!(
+            "{} imported {} never {}: {} (Fuigo has no such event).",
+            observers.len(),
+            hooks(observers.len()),
+            if observers.len() == 1 {
+                "fires"
+            } else {
+                "fire"
+            },
+            observers.join(", ")
+        ));
+    }
+    // One count and the settings' names, not a line per hook: a plugin can set `async` on every hook it has.
+    let settings = named(IGNORED_SETTING_MARK);
+    if !settings.is_empty() {
+        let mut names: Vec<&str> = Vec::new();
+        for name in settings
+            .iter()
+            .filter_map(|detail| detail.split('"').nth(1))
+        {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        parts.push(format!(
+            "{} imported {} {} with settings Fuigo ignores or reads differently: {}.",
+            settings.len(),
+            hooks(settings.len()),
+            if settings.len() == 1 { "runs" } else { "run" },
+            names.join(", ")
+        ));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.push("/hooks for details.".to_string());
+    Some(parts.join(" "))
+}
+
 /// Whether a hook can run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagState {
@@ -299,6 +406,12 @@ pub fn diagnose(
             return skipped(
                 why.to_string(),
                 "Managed policy decides this; ask your administrator.".to_string(),
+            );
+        }
+        Some(HookSkipReason::FolderUntrusted) => {
+            return skipped(
+                "its folder is not trusted".to_string(),
+                "Trust the folder again with /trust.".to_string(),
             );
         }
         None => {}
@@ -429,5 +542,76 @@ mod tests {
 
         reset_session(session);
         assert!(config_failure_for(session, "plugin/p/a").is_none());
+    }
+
+    #[test]
+    fn load_notice_groups_unsupported_events_once_per_session() {
+        use crate::error::HookError;
+        let path = std::path::Path::new("/h/settings.json");
+        let errors: Vec<String> = [
+            HookError::unsupported_event(path, "TaskCreated"),
+            HookError::unsupported_event(path, "ConfigChange"),
+            HookError::unsupported_event(path, "InstructionsLoaded"),
+            HookError::unsupported_event(path, "PreSkillShellCommand"),
+            HookError::UnsupportedHandler {
+                path: path.into(),
+                event: "Notification".into(),
+                handler: "prompt".into(),
+            },
+            HookError::ParseFile {
+                path: path.into(),
+                detail: "bad".into(),
+            },
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let session = "health-load-notice-unit";
+        let notice = load_notice(session, &errors).expect("a notice");
+        assert_eq!(
+            notice,
+            "2 imported hooks won't run: TaskCreated, ConfigChange would have blocked actions; Fuigo has no such event. \
+             1 imported hook won't run: prompt on Notification (that event takes no prompt or agent hooks). \
+             1 imported hook never fires: PreSkillShellCommand (Fuigo skills run no injected shell lines; your PreToolUse hooks still see shell tool calls). \
+             1 imported hook never fires: InstructionsLoaded (Fuigo has no such event). /hooks for details."
+        );
+        assert_eq!(
+            load_notice(session, &errors),
+            None,
+            "shown once per session"
+        );
+        reset_session(session);
+        assert!(
+            load_notice(session, &errors).is_some(),
+            "a reload may show it again"
+        );
+        assert_eq!(load_notice("health-load-notice-empty", &errors[5..]), None);
+    }
+
+    /// R-17 (g) (h): notes on hooks that still run are counted in the notice, grouped by setting; a gate event Fuigo
+    /// lacks is the loud kind whatever its case.
+    #[test]
+    fn load_notice_counts_settings_that_still_run() {
+        use crate::error::HookError;
+        let path = std::path::Path::new("/h/settings.json");
+        let note = |name: &str, detail: &str| {
+            HookError::IgnoredSetting {
+                name: name.into(),
+                path: path.into(),
+                detail: detail.into(),
+            }
+            .to_string()
+        };
+        let errors = vec![
+            note("a", "\"async\" is not supported; it runs before the action"),
+            note("b", "\"async\" is not supported; it runs before the action"),
+            note("c", "\"if\" is not supported; it runs on every call"),
+            HookError::unsupported_event(path, "taskCreated").to_string(),
+        ];
+        assert_eq!(
+            load_notice("health-load-notice-settings", &errors).expect("a notice"),
+            "1 imported hook won't run: taskCreated would have blocked actions; Fuigo has no such event. \
+             3 imported hooks run with settings Fuigo ignores or reads differently: async, if. /hooks for details."
+        );
     }
 }

@@ -6,7 +6,7 @@ use super::test_fixtures;
 use super::{
     AgentPane, AgentView, BlockingCard, CtaPhase, InputMode, KeyOwner, MULTI_CLICK_TIMEOUT_MS,
     PromptInputMode, active_contexts_for_pane, format_key_for_log, is_link_modifier_for_key,
-    is_mouse_reporting_toggle_chord, resolve_action,
+    is_link_modifier_held, is_mouse_reporting_toggle_chord, resolve_action,
 };
 use crate::actions::{ActionId, ActionRegistry, When};
 use crate::app::actions::Action;
@@ -15,7 +15,7 @@ use crate::key;
 use crate::views::modal::ActiveModal;
 use crate::views::plan_approval_view::PlanApprovalFocus;
 use crossterm::event::{
-    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use std::time::Instant;
 /// External-editor access to the ordinary composer.
@@ -43,7 +43,7 @@ impl AgentView {
             || self.gboom.is_some()
             || self.stoke.is_some()
             || self.show_goal_detail
-            || self.btw_focused
+            || self.active_pane == AgentPane::Btw
             || self.blocking_card().is_some()
             || self.plan_approval_view.is_some()
             || self.casual_commenting_range.is_some()
@@ -75,10 +75,15 @@ impl AgentView {
             && self.extensions_modal.is_none()
             && self.agents_modal.is_none()
             && self.persona_detail.is_none()
-            && self.btw_state.is_none()
+            && !self.btw_panel_owns_keys()
             && self.scrollback_search.is_none()
     }
     /// Whether no input-demanding overlay (a [`BlockingCard`] or the plan approval) is awaiting a response.
+    /// The side-question panel takes the keys only while no blocking card or plan overlay is pending; under one it is a
+    /// bystander, so it must not hide the parked scrollback from the Esc and Left back-out to the dashboard.
+    pub(crate) fn btw_panel_owns_keys(&self) -> bool {
+        self.active_btw_state().is_some() && self.no_input_overlay_pending()
+    }
     pub(crate) fn no_input_overlay_pending(&self) -> bool {
         self.blocking_card().is_none() && self.plan_approval_view.is_none()
     }
@@ -126,6 +131,11 @@ impl AgentView {
             && !self.modal_owns_input()
             && self.jump_state.is_none()
     }
+    pub(crate) fn btw_tabs_focused(&self) -> bool {
+        self.active_pane == AgentPane::Btw
+            && !self.btw_tabs.is_empty()
+            && !self.prompt.any_dropdown_open()
+    }
     pub(crate) fn workflow_runs_newest_first(
         &self,
     ) -> Vec<&crate::views::workflows::WorkflowRunSnapshot> {
@@ -140,7 +150,7 @@ impl AgentView {
             && !self.show_goal_detail
             && !self.show_workflows
             && self.rewind_state.is_none()
-            && self.btw_state.is_none()
+            && !self.btw_panel_owns_keys()
             && self.jump_state.is_none()
     }
     /// Effective screen mode of this process, injected per agent at session creation.
@@ -180,7 +190,7 @@ impl AgentView {
         if !self.in_dashboard_overlay {
             return false;
         }
-        if self.modal_owns_input() {
+        if self.modal_owns_input() || self.btw_panel_owns_keys() {
             return false;
         }
         if !self.no_input_overlay_pending()
@@ -230,7 +240,7 @@ impl AgentView {
         if !self.in_dashboard_overlay {
             return false;
         }
-        if self.modal_owns_input() {
+        if self.modal_owns_input() || self.btw_panel_owns_keys() {
             return false;
         }
         if let Some(pav) = self.plan_approval_view.as_ref() {
@@ -310,45 +320,116 @@ impl AgentView {
         {
             return Handled(Box::new(self.dismiss_btw_panel()));
         }
-        if self.active_pane != AgentPane::Prompt
-            || !self.btw_focused
+        if let Event::Key(key) = ev
+            && let Some(outcome) = self.handle_btw_scroll_key(key)
+        {
+            return Handled(Box::new(outcome));
+        }
+        Delegate
+    }
+
+    fn handle_btw_scroll_key(&mut self, key: &KeyEvent) -> Option<InputOutcome> {
+        if self.active_pane != AgentPane::Btw
+            || key.kind == KeyEventKind::Release
+            || !key.modifiers.is_empty()
             || !crate::minimal_api::minimal_btw_geometry_is_paintable(self.last_btw_area)
         {
-            return Delegate;
+            return None;
         }
-        let Some(btw_scroll_max) = self.btw_state.as_ref().and_then(|btw| {
-            matches!(btw, crate::views::btw_overlay::BtwOverlayState::Done { .. }).then(|| {
-                let content_width = self.last_btw_area.width.saturating_sub(4) as usize;
-                let max_body = self.last_btw_area.height.saturating_sub(2) as usize;
-                btw.max_scroll_offset(content_width, max_body)
-            })
-        }) else {
-            return Delegate;
+        let max_body = self.last_btw_area.height.saturating_sub(2) as usize;
+        let (down, lines) = match key.code {
+            KeyCode::Up => (false, 1),
+            KeyCode::Down => (true, 1),
+            KeyCode::PageUp => (false, max_body),
+            KeyCode::PageDown => (true, max_body),
+            _ => return None,
         };
-        if btw_scroll_max == 0 {
-            return Delegate;
+        let content_width = self.last_btw_area.width.saturating_sub(4) as usize;
+        let btw = self.active_btw_state_mut()?;
+        let max_offset = btw.max_scroll_offset(content_width, max_body);
+        if max_offset == 0 {
+            return None;
         }
-        let Event::Key(key) = ev else {
-            return Delegate;
-        };
-        if key.kind == KeyEventKind::Release || !key.modifiers.is_empty() {
-            return Delegate;
-        }
-        let page = self.last_btw_area.height.saturating_sub(2).max(1) as usize;
-        let Some(btw) = self.btw_state.as_mut() else {
-            return Delegate;
-        };
-        match key.code {
-            KeyCode::Up => btw.scroll_up(1),
-            KeyCode::Down => btw.scroll_down(1, btw_scroll_max),
-            KeyCode::PageUp => btw.scroll_up(page),
-            KeyCode::PageDown => btw.scroll_down(page, btw_scroll_max),
-            _ => return Delegate,
+        if down {
+            btw.scroll_down(lines, max_offset);
+        } else {
+            btw.scroll_up(lines);
         }
         self.clear_btw_drag_state();
-        Handled(Box::new(InputOutcome::Changed))
+        Some(InputOutcome::Changed)
     }
+
+    fn handle_btw_panel_input(&mut self, ev: &Event) -> Option<InputOutcome> {
+        if !self.no_input_overlay_pending() || self.prompt.any_dropdown_open() {
+            return None;
+        }
+        self.active_btw_state()?;
+        match ev {
+            Event::Mouse(mouse)
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && self.hit_btw_close.contains(mouse.column, mouse.row) =>
+            {
+                Some(self.dismiss_btw_panel())
+            }
+            Event::Mouse(mouse)
+                if mouse.kind == MouseEventKind::Moved
+                    && self.hit_btw_close.update_hover(mouse.column, mouse.row) =>
+            {
+                Some(InputOutcome::Changed)
+            }
+            Event::Key(key) if key.kind != KeyEventKind::Release && key.modifiers.is_empty() => {
+                match key.code {
+                    KeyCode::Esc => Some(self.dismiss_btw_panel()),
+                    KeyCode::F(4)
+                        if !self.btw_tabs.is_empty()
+                            && self.set_active_pane(AgentPane::Btw, false) =>
+                    {
+                        Some(InputOutcome::Changed)
+                    }
+                    KeyCode::Char('x') if self.btw_tabs_focused() => Some(self.dismiss_btw_panel()),
+                    KeyCode::Left if self.btw_tabs_focused() => {
+                        self.show_btw_tab(self.active_btw_tab.saturating_sub(1));
+                        Some(InputOutcome::Changed)
+                    }
+                    KeyCode::Right
+                        if self.btw_tabs_focused() && !self.prompt.prompt_suggestion_visible() =>
+                    {
+                        self.show_btw_tab((self.active_btw_tab + 1).min(self.btw_tabs.len() - 1));
+                        Some(InputOutcome::Changed)
+                    }
+                    _ => self.handle_btw_scroll_key(key),
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn handle_input_inner(
+        &mut self,
+        ev: &Event,
+        registry: &ActionRegistry,
+        prompt_paging: bool,
+    ) -> InputOutcome {
+        let card_open = self.blocking_card().is_some();
+        let permission_open = !self.permission_queue.is_empty();
+        let digit = matches!(ev, Event::Key(key) if matches!(key.code, KeyCode::Char(_)));
+        let outcome = if self.holds_early_card_input(ev) {
+            self.show_card_held_notice();
+            InputOutcome::Changed
+        } else {
+            let outcome = self.route_input(ev, registry, prompt_paging);
+            self.check_permission_answer(ev, outcome, digit)
+        };
+        self.note_typing(ev, card_open, permission_open);
+        if let (Some(perm), Some(edit)) = (
+            self.permission_queue.front_mut(),
+            &self.permission_pattern_edit,
+        ) {
+            perm.pattern.clone_from(&edit.buffer);
+        }
+        outcome
+    }
+    fn route_input(
         &mut self,
         ev: &Event,
         registry: &ActionRegistry,
@@ -357,7 +438,6 @@ impl AgentView {
         if let Some(outcome) = self.peer_input(ev) {
             return outcome;
         }
-        self.note_composer_key(ev);
         if self.scrollback_drag_latched() {
             match ev {
                 Event::Mouse(MouseEvent {
@@ -580,70 +660,6 @@ impl AgentView {
                 return InputOutcome::Changed;
             }
         }
-        if self.btw_state.is_some()
-            && let Event::Key(key) = ev
-            && key.kind != KeyEventKind::Release
-            && key.code == KeyCode::Esc
-            && key.modifiers.is_empty()
-        {
-            return self.dismiss_btw_panel();
-        }
-        if self.btw_state.is_some()
-            && let Event::Mouse(mouse) = ev
-            && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-            && self.hit_btw_close.contains(mouse.column, mouse.row)
-        {
-            return self.dismiss_btw_panel();
-        }
-        if self.btw_state.is_some()
-            && let Event::Mouse(mouse) = ev
-            && matches!(mouse.kind, MouseEventKind::Moved)
-            && self.hit_btw_close.update_hover(mouse.column, mouse.row)
-        {
-            return InputOutcome::Changed;
-        }
-        let btw_scroll_max = if self.active_pane == AgentPane::Prompt
-            && self.btw_focused
-            && let Some(btw) = self.btw_state.as_ref()
-            && matches!(btw, crate::views::btw_overlay::BtwOverlayState::Done { .. })
-        {
-            let content_width = self.last_btw_area.width.saturating_sub(4) as usize;
-            let max_body = self.last_btw_area.height.saturating_sub(2) as usize;
-            btw.max_scroll_offset(content_width, max_body)
-        } else {
-            0
-        };
-        if btw_scroll_max > 0
-            && let Event::Key(key) = ev
-            && key.kind != KeyEventKind::Release
-            && key.modifiers.is_empty()
-            && let Some(btw) = self.btw_state.as_mut()
-        {
-            let page = self.last_btw_area.height.saturating_sub(2).max(1) as usize;
-            match key.code {
-                KeyCode::Up => {
-                    btw.scroll_up(1);
-                    self.clear_btw_drag_state();
-                    return InputOutcome::Changed;
-                }
-                KeyCode::Down => {
-                    btw.scroll_down(1, btw_scroll_max);
-                    self.clear_btw_drag_state();
-                    return InputOutcome::Changed;
-                }
-                KeyCode::PageUp => {
-                    btw.scroll_up(page);
-                    self.clear_btw_drag_state();
-                    return InputOutcome::Changed;
-                }
-                KeyCode::PageDown => {
-                    btw.scroll_down(page, btw_scroll_max);
-                    self.clear_btw_drag_state();
-                    return InputOutcome::Changed;
-                }
-                _ => {}
-            }
-        }
         if self.active_modal.is_some() {
             return match ev {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
@@ -806,6 +822,30 @@ impl AgentView {
                 }
                 Event::Mouse(mouse) => {
                     self.scrollbar_dragging = false;
+                    // W-TUI-30: the link modifier and a click off the card opens the link there, and nothing else
+                    let off_card = !self
+                        .pane_areas
+                        .prompt
+                        .contains((mouse.column, mouse.row).into());
+                    match mouse.kind {
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            self.pending_link_click = None;
+                            if off_card
+                                && is_link_modifier_held(mouse.modifiers)
+                                && self.try_arm_link_click(mouse.column, mouse.row)
+                            {
+                                return InputOutcome::Changed;
+                            }
+                        }
+                        MouseEventKind::Up(MouseButton::Left) => {
+                            if let Some((col, row, target)) = self.pending_link_click.take()
+                                && (col, row) == (mouse.column, mouse.row)
+                            {
+                                return InputOutcome::Action(Action::OpenLink(target));
+                            }
+                        }
+                        _ => {}
+                    }
                     let in_followup = self.permission_queue.front().is_some_and(|p| {
                         p.focus == crate::views::permission_view::PermissionFocus::FollowupInput
                     });
@@ -825,7 +865,7 @@ impl AgentView {
                                 return outcome;
                             }
                             if let Some(idx) = self.permission_item_at(mouse.column, mouse.row) {
-                                let now = Instant::now();
+                                let now = self.arrived();
                                 let is_double_click =
                                     self.last_permission_click.is_some_and(|(t, prev_idx)| {
                                         prev_idx == idx
@@ -834,6 +874,7 @@ impl AgentView {
                                     });
                                 // P152 (Astra r2 #4): a click is deliberate selection; it ends a typing burst.
                                 self.permission_typed_at = None;
+                                self.typed_at = None;
                                 if let Some(perm) = self.permission_queue.front_mut() {
                                     perm.active_idx = idx;
                                     perm.focus =
@@ -866,6 +907,9 @@ impl AgentView {
                     }
                 }
                 Event::Paste(text) => {
+                    if self.e_typing_paste(text) {
+                        return InputOutcome::Changed;
+                    }
                     let front_focus = self.permission_queue.front().map(|p| p.focus);
                     match front_focus {
                         Some(crate::views::permission_view::PermissionFocus::FollowupInput) => {
@@ -967,6 +1011,14 @@ impl AgentView {
                         .unwrap_or(false);
                     if in_input {
                         self.route_question_paste(text)
+                    } else if self
+                        .question_view
+                        .as_ref()
+                        .is_some_and(|qv| !qv.no_freeform)
+                    {
+                        // W-TUI-54: a paste on the answer rows is a typed answer
+                        self.open_typed_answer();
+                        self.route_question_paste(text)
                     } else {
                         InputOutcome::Changed
                     }
@@ -1005,8 +1057,7 @@ impl AgentView {
                     if key!('q', CONTROL).matches(key) {
                         return InputOutcome::Unchanged;
                     }
-                    if registry.matches_id(ActionId::CancelTurn, key)
-                        && (self.stoppable_activity_running() || self.any_cancel_pending())
+                    if registry.matches_id(ActionId::CancelTurn, key) && self.cancel_turn_applies()
                     {
                         self.dismiss_jump_picker();
                         return self
@@ -1046,9 +1097,19 @@ impl AgentView {
         {
             return InputOutcome::Action(Action::AcceptWordSelectTip);
         }
+        if let Some(outcome) = self.handle_btw_panel_input(ev) {
+            return outcome;
+        }
+        if matches!(ev, Event::Paste(_))
+            || matches!(ev, Event::Key(key) if key.kind != KeyEventKind::Release)
+        {
+            self.return_btw_focus_to_prompt();
+        }
         let outcome = match ev {
             Event::Key(key) if key.kind != KeyEventKind::Release => match self.active_pane {
-                AgentPane::Prompt => self.handle_prompt_key(key, registry, prompt_paging),
+                AgentPane::Prompt | AgentPane::Btw => {
+                    self.handle_prompt_key(key, registry, prompt_paging)
+                }
                 AgentPane::Scrollback => self.handle_scrollback_key(key, registry),
                 AgentPane::Todo => self.handle_todo_key(key, registry),
                 AgentPane::Queue => self.handle_queue_key(key, registry),
@@ -1071,7 +1132,6 @@ impl AgentView {
                 if self.active_pane == AgentPane::Prompt {
                     self.ephemeral_tip
                         .clear(crate::tips::clipboard_focus::CLIPBOARD_IMAGE_TIP_KEY);
-                    self.btw_focused = false;
                     if let Some((outcome, _)) = self.try_handle_dropped_paths_paste(text) {
                         return outcome;
                     }
@@ -1084,7 +1144,10 @@ impl AgentView {
                         AgentPane::Tasks => self.tasks.handle_paste(text),
                         AgentPane::Catalog => self.catalog.handle_paste(text),
                         AgentPane::Queue => self.queue.handle_paste(text),
-                        AgentPane::Prompt | AgentPane::Scrollback | AgentPane::Dock => false,
+                        AgentPane::Prompt
+                        | AgentPane::Scrollback
+                        | AgentPane::Dock
+                        | AgentPane::Btw => false,
                     };
                     if consumed {
                         InputOutcome::Changed
@@ -1171,6 +1234,7 @@ impl AgentView {
             );
             return InputOutcome::Action(Action::OpenExtensionsModal {
                 tab: crate::views::extensions_modal::ExtensionsTab::Plugins,
+                query: String::new(),
                 trigger: fuigo_telemetry::events::ExtensionsModalTrigger::KeyboardShortcut,
             });
         }
@@ -1285,6 +1349,8 @@ impl AgentView {
             _ => None,
         }
     }
+    /// How soon after a Ctrl+C that cancelled the turn another one offers to quit (W-TUI-12).
+    const CTRL_C_QUIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
     /// Handle an agent-level action (from registry lookup with `When::AgentScreen`).
     pub(super) fn handle_agent_action_with_registry(
         &mut self,
@@ -1294,6 +1360,18 @@ impl AgentView {
         match action_id {
             ActionId::CancelTurn => {
                 if self.stoppable_activity_running() {
+                    let again = self
+                        .last_ctrl_c_at
+                        .replace(Instant::now())
+                        .is_some_and(|t| t.elapsed() < Self::CTRL_C_QUIT_WINDOW);
+                    if again {
+                        // A held key is not a second press (R-319 (4)): only the app can tell
+                        return if self.ctrl_c_held {
+                            InputOutcome::Changed
+                        } else {
+                            InputOutcome::Action(Action::Quit)
+                        };
+                    }
                     self.cancel_trigger_hint = Some(crate::app::actions::CancelTrigger::CtrlC);
                     return InputOutcome::Action(Action::CancelTurn);
                 }
@@ -1430,6 +1508,7 @@ impl AgentView {
     pub(crate) fn set_active_pane(&mut self, target: AgentPane, force: bool) -> bool {
         if target != AgentPane::Scrollback {
             self.scrollback_search = None;
+            self.keyboard_selection = None;
         }
         if force {
             if target != AgentPane::Todo {
@@ -1469,7 +1548,7 @@ impl AgentView {
         self.input_mode = mode;
         if mode == InputMode::Vim
             && self.prompt.text().trim().is_empty()
-            && self.active_pane == AgentPane::Prompt
+            && matches!(self.active_pane, AgentPane::Prompt | AgentPane::Btw)
         {
             let _switched = self.set_active_pane(AgentPane::Scrollback, false);
         }
@@ -1502,6 +1581,87 @@ mod background_and_tasks_shortcut_tests {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     fn ctrl(c: char) -> Event {
         Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+    }
+    /// W-TUI-43: rows that arrive while the pane is hidden move the selected one; a key pressed before the next paint still acts on it.
+    #[test]
+    fn keys_after_reopening_the_tasks_pane_act_on_the_selected_agent() {
+        fn add(agent: &mut super::super::AgentView, sid: &str, kind: &str) {
+            let mut info = super::super::test_fixtures::running_subagent_info(sid);
+            info.subagent_id = std::sync::Arc::from(sid);
+            info.subagent_type = std::sync::Arc::from(kind);
+            agent.subagent_sessions.insert(sid.to_string(), info);
+        }
+        fn paint(agent: &mut super::super::AgentView) {
+            let area = ratatui::layout::Rect::new(0, 0, 80, 8);
+            agent.tasks.sync(
+                &agent.session.bg_tasks,
+                &agent.subagent_sessions,
+                &agent.session.scheduled_tasks,
+                None,
+                &std::collections::HashSet::new(),
+                &agent.workflow_runs,
+            );
+            if agent.tasks.is_visible() {
+                agent.tasks.render(
+                    area,
+                    &mut ratatui::buffer::Buffer::empty(area),
+                    true,
+                    &crate::appearance::LayoutConfig::default(),
+                    &agent.session.bg_tasks,
+                    &agent.subagent_sessions,
+                    &agent.session.scheduled_tasks,
+                );
+            }
+        }
+        fn press(agent: &mut super::super::AgentView, code: KeyCode) -> InputOutcome {
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            agent.handle_input(&Event::Key(key), &ActionRegistry::defaults())
+        }
+        // `first` sorts before the two agents that are already there
+        for (moves, expected) in [(0, "agent-b"), (1, "agent-c")] {
+            let mut agent = make_agent();
+            add(&mut agent, "agent-a", "m1");
+            add(&mut agent, "agent-b", "m2");
+            add(&mut agent, "agent-c", "m3");
+            agent.tasks.overlay.visible = true;
+            agent.tasks.overlay.focused = true;
+            agent.set_active_pane(AgentPane::Tasks, true);
+            paint(&mut agent);
+            press(&mut agent, KeyCode::Down);
+            press(&mut agent, KeyCode::Down);
+            assert_eq!(agent.tasks.selected_subagent_id(), Some("agent-b"));
+
+            press(&mut agent, KeyCode::Esc);
+            assert!(!agent.tasks.is_visible());
+            add(&mut agent, "first", "a0");
+            paint(&mut agent);
+            // Reopened, and the keys come in before anything is drawn
+            let _ = agent.handle_input(&ctrl('g'), &ActionRegistry::defaults());
+            assert!(agent.tasks.is_visible());
+            for _ in 0..moves {
+                press(&mut agent, KeyCode::Down);
+            }
+            let out = press(&mut agent, KeyCode::Char('x'));
+            assert!(
+                matches!(&out, InputOutcome::Action(Action::KillSubagent(id)) if id == expected),
+                "after {moves} moves: {out:?}"
+            );
+        }
+        // The selected agent ended meanwhile: `x` does not fall back to a row the user never saw highlighted
+        let mut agent = make_agent();
+        add(&mut agent, "agent-a", "m1");
+        agent.tasks.overlay.visible = true;
+        agent.tasks.overlay.focused = true;
+        agent.set_active_pane(AgentPane::Tasks, true);
+        paint(&mut agent);
+        press(&mut agent, KeyCode::Down);
+        press(&mut agent, KeyCode::Esc);
+        agent.subagent_sessions.remove("agent-a");
+        add(&mut agent, "first", "a0");
+        paint(&mut agent);
+        let _ = agent.handle_input(&ctrl('g'), &ActionRegistry::defaults());
+        let out = press(&mut agent, KeyCode::Char('x'));
+        assert!(!matches!(out, InputOutcome::Action(_)), "{out:?}");
     }
     fn assert_demotes(outcome: InputOutcome) {
         assert!(matches!(
@@ -1827,11 +1987,177 @@ mod btw_focus_tests {
         );
     }
     #[test]
+    fn r404_btw_focus_exits_leave_the_loading_tab_alive() {
+        use crate::app::actions::Action;
+        use crate::views::btw_overlay::BtwTab;
+
+        let reg = ActionRegistry::defaults();
+        let scrollback_click = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 20,
+            modifiers: KeyModifiers::NONE,
+        });
+        let prompt_click = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 29,
+            modifiers: KeyModifiers::NONE,
+        });
+        #[derive(Debug)]
+        enum Exit {
+            Input(Event),
+            Pane(AgentPane),
+        }
+        let exits = [
+            Exit::Input(scrollback_click),
+            Exit::Input(prompt_click),
+            Exit::Input(key(KeyCode::Char('a'))),
+            Exit::Input(Event::Paste("a".into())),
+            Exit::Input(key(KeyCode::Tab)),
+            Exit::Pane(AgentPane::Prompt),
+            Exit::Pane(AgentPane::Scrollback),
+            Exit::Pane(AgentPane::Todo),
+            Exit::Pane(AgentPane::Queue),
+            Exit::Pane(AgentPane::Tasks),
+            Exit::Pane(AgentPane::Catalog),
+            Exit::Pane(AgentPane::Dock),
+        ];
+        for exit in exits {
+            let mut agent = prompt_focused_agent();
+            agent.vim_mode = false;
+            agent.bind_session_id(agent_client_protocol::SessionId::new("btw-focus"));
+            agent.pane_areas.scrollback = Rect::new(0, 14, 80, 14);
+            agent.pane_areas.prompt = Rect::new(0, 28, 80, 3);
+            agent.btw_tabs.push(BtwTab {
+                state: BtwOverlayState::Loading {
+                    question: "q".into(),
+                },
+                request_id: Some(uuid::Uuid::nil()),
+                unread: false,
+            });
+            assert!(matches!(
+                agent.handle_input(&key(KeyCode::F(4)), &reg),
+                InputOutcome::Changed
+            ));
+            assert!(agent.btw_tabs_focused());
+            match &exit {
+                Exit::Input(event) => {
+                    let outcome = agent.handle_input(event, &reg);
+                    if matches!(outcome, InputOutcome::Action(Action::FocusScrollback)) {
+                        agent.set_active_pane(AgentPane::Scrollback, false);
+                    }
+                }
+                Exit::Pane(pane) => {
+                    assert!(agent.set_active_pane(*pane, false));
+                    if *pane != AgentPane::Scrollback {
+                        agent.set_active_pane(AgentPane::Prompt, false);
+                    }
+                }
+            }
+            let x = key(KeyCode::Char('x'));
+            if matches!(
+                agent.handle_input(&x, &reg),
+                InputOutcome::ActionThenForward(Action::FocusPrompt)
+            ) {
+                agent.set_active_pane(AgentPane::Prompt, false);
+                agent.handle_input(&x, &reg);
+            }
+            assert!(
+                agent.prompt.text().ends_with('x'),
+                "{exit:?} lost the letter"
+            );
+            assert!(
+                matches!(
+                    agent.active_btw_state(),
+                    Some(BtwOverlayState::Loading { .. })
+                ),
+                "{exit:?} closed the tab"
+            );
+            assert!(
+                !agent
+                    .pending_effects
+                    .iter()
+                    .any(|effect| matches!(effect, crate::app::actions::Effect::CancelBtw { .. })),
+                "{exit:?} cancelled the request"
+            );
+            assert!(!agent.btw_tabs_focused(), "{exit:?} left the panel focused");
+        }
+    }
+
+    #[test]
+    fn r404_btw_covering_surfaces_own_panel_input() {
+        use super::paste_key_tests::make_question_view_state_in_input_mode;
+        use crate::views::btw_overlay::BtwTab;
+
+        let reg = ActionRegistry::defaults();
+        for question_card in [false, true] {
+            let mut agent = prompt_focused_agent();
+            for question in ["first", "second"] {
+                agent.btw_tabs.push(BtwTab {
+                    state: BtwOverlayState::done(question.into(), long_btw_answer()),
+                    request_id: None,
+                    unread: false,
+                });
+            }
+            agent.show_btw_tab(1);
+            agent.handle_input(&key(KeyCode::F(4)), &reg);
+            if question_card {
+                agent.question_view = Some(make_question_view_state_in_input_mode());
+            } else {
+                agent.block_viewer =
+                    Some(crate::views::block_viewer::BlockViewerPane::for_plain_text(
+                        "viewer",
+                        "overlay content",
+                    ));
+            }
+            agent.hit_btw_close.set(Some(Rect::new(5, 5, 5, 1)));
+            agent.handle_input(&key(KeyCode::Left), &reg);
+            agent.handle_input(&key(KeyCode::Down), &reg);
+            agent.handle_input(&Event::Paste("answer".into()), &reg);
+            if question_card {
+                assert_eq!(agent.prompt.text(), "answer");
+            } else {
+                assert!(agent.prompt.text().is_empty());
+            }
+            agent.handle_scroll(3, 5, 5);
+            agent.handle_input(
+                &Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 5,
+                    row: 5,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &reg,
+            );
+            agent.handle_input(&key(KeyCode::Esc), &reg);
+            assert_eq!(agent.btw_tabs.len(), 2);
+            assert_eq!(agent.active_btw_tab, 1);
+            assert_eq!(agent.active_btw_state().unwrap().scroll_offset(), 0);
+
+            if question_card {
+                assert!(agent.question_view.is_some());
+                agent.set_active_pane(AgentPane::Scrollback, true);
+            } else {
+                assert!(agent.block_viewer.is_none());
+                agent.set_active_pane(AgentPane::Scrollback, true);
+                agent.block_viewer =
+                    Some(crate::views::block_viewer::BlockViewerPane::for_plain_text(
+                        "viewer",
+                        "overlay content",
+                    ));
+            }
+            agent.handle_input(&key(KeyCode::F(4)), &reg);
+            assert_eq!(agent.active_pane, AgentPane::Scrollback);
+        }
+    }
+
+    #[test]
     fn focused_panel_scrolls_with_arrows() {
         let mut agent = prompt_focused_agent();
         let reg = ActionRegistry::defaults();
         agent.btw_state = Some(BtwOverlayState::done("q".into(), long_btw_answer()));
-        agent.btw_focused = true;
+        agent.set_active_pane(AgentPane::Btw, true);
         assert!(matches!(
             agent.handle_input(&key(KeyCode::Down), &reg),
             InputOutcome::Changed
@@ -1841,14 +2167,14 @@ mod btw_focus_tests {
         assert_eq!(done_scroll_offset(&agent), 2);
         agent.handle_input(&key(KeyCode::Up), &reg);
         assert_eq!(done_scroll_offset(&agent), 1);
-        assert!(agent.btw_focused);
+        assert!(agent.active_pane == AgentPane::Btw);
     }
     #[test]
     fn focused_panel_owns_page_keys_before_prompt_paging() {
         let mut agent = prompt_focused_agent();
         let reg = ActionRegistry::defaults();
         agent.btw_state = Some(BtwOverlayState::done("q".into(), long_btw_answer()));
-        agent.btw_focused = true;
+        agent.set_active_pane(AgentPane::Btw, true);
         let outcome = agent.handle_input_with_prompt_paging(&key(KeyCode::PageDown), &reg);
         assert!(matches!(outcome, InputOutcome::Changed));
         let after_down = done_scroll_offset(&agent);
@@ -1856,14 +2182,13 @@ mod btw_focus_tests {
         let outcome = agent.handle_input_with_prompt_paging(&key(KeyCode::PageUp), &reg);
         assert!(matches!(outcome, InputOutcome::Changed));
         assert!(done_scroll_offset(&agent) < after_down);
-        assert!(agent.btw_focused);
+        assert!(agent.active_pane == AgentPane::Btw);
     }
     #[test]
     fn visible_unfocused_panel_allows_prompt_paging() {
         let mut agent = prompt_focused_agent();
         let reg = ActionRegistry::defaults();
         agent.btw_state = Some(BtwOverlayState::done("q".into(), long_btw_answer()));
-        agent.btw_focused = false;
         let outcome = agent.handle_input_with_prompt_paging(&key(KeyCode::PageDown), &reg);
         assert!(
             matches!(
@@ -1879,10 +2204,10 @@ mod btw_focus_tests {
         let mut agent = prompt_focused_agent();
         let reg = ActionRegistry::defaults();
         agent.btw_state = Some(BtwOverlayState::done("q".into(), long_btw_answer()));
-        agent.btw_focused = true;
+        agent.set_active_pane(AgentPane::Btw, true);
         agent.handle_input(&key(KeyCode::Char('h')), &reg);
         assert!(
-            !agent.btw_focused,
+            agent.active_pane != AgentPane::Btw,
             "typing should return focus to the prompt"
         );
         assert_eq!(done_scroll_offset(&agent), 0);
@@ -1895,7 +2220,6 @@ mod btw_focus_tests {
         agent.prompt.set_text("line one\nline two");
         agent.prompt.set_cursor(0);
         agent.btw_state = Some(BtwOverlayState::done("q".into(), long_btw_answer()));
-        agent.btw_focused = false;
         let out = agent.handle_input(&key(KeyCode::Down), &reg);
         assert!(matches!(out, InputOutcome::Changed));
         assert!(
@@ -1915,10 +2239,10 @@ mod btw_focus_tests {
         agent.prompt.set_text("hello");
         agent.prompt.set_cursor(0);
         agent.btw_state = Some(BtwOverlayState::done("q".into(), "short".into()));
-        agent.btw_focused = true;
+        agent.set_active_pane(AgentPane::Btw, true);
         agent.handle_input(&key(KeyCode::Down), &reg);
         assert!(
-            !agent.btw_focused,
+            agent.active_pane != AgentPane::Btw,
             "a non-scrollable panel hands the arrows back to the prompt"
         );
         assert_eq!(done_scroll_offset(&agent), 0);
@@ -1927,9 +2251,9 @@ mod btw_focus_tests {
     fn scrollback_pane_does_not_capture_arrows() {
         let mut agent = prompt_focused_agent();
         let reg = ActionRegistry::defaults();
-        agent.set_active_pane(AgentPane::Scrollback, true);
         agent.btw_state = Some(BtwOverlayState::done("q".into(), long_btw_answer()));
-        agent.btw_focused = true;
+        agent.set_active_pane(AgentPane::Btw, true);
+        agent.set_active_pane(AgentPane::Scrollback, true);
         agent.handle_input(&key(KeyCode::Down), &reg);
         assert_eq!(
             done_scroll_offset(&agent),
@@ -1942,10 +2266,13 @@ mod btw_focus_tests {
         let mut agent = prompt_focused_agent();
         let reg = ActionRegistry::defaults();
         agent.btw_state = Some(BtwOverlayState::done("q".into(), long_btw_answer()));
-        agent.btw_focused = true;
+        agent.set_active_pane(AgentPane::Btw, true);
         agent.handle_input(&key(KeyCode::Esc), &reg);
         assert!(agent.btw_state.is_none(), "Esc dismisses the /btw panel");
-        assert!(!agent.btw_focused, "dismissing the panel clears its focus");
+        assert!(
+            agent.active_pane != AgentPane::Btw,
+            "dismissing the panel clears its focus"
+        );
     }
     #[test]
     fn minimal_permission_owns_esc_over_hidden_btw() {
@@ -2024,7 +2351,7 @@ mod btw_focus_tests {
         assert!(!crate::minimal_api::minimal_btw_surface_available(&agent));
     }
     #[test]
-    fn fullscreen_keeps_btw_first_esc_precedence() {
+    fn fullscreen_permission_owns_esc_over_btw() {
         let mut agent = prompt_focused_agent();
         let reg = ActionRegistry::defaults();
         agent.btw_state = Some(BtwOverlayState::done("q".into(), long_btw_answer()));
@@ -2032,15 +2359,18 @@ mod btw_focus_tests {
             .permission_queue
             .push_back(super::test_fixtures::make_followup_permission_state());
         agent.handle_input(&key(KeyCode::Esc), &reg);
-        assert!(agent.btw_state.is_none());
-        assert!(!agent.permission_queue.is_empty());
+        assert!(agent.btw_state.is_some());
+        assert_eq!(
+            agent.permission_queue.front().unwrap().focus,
+            crate::views::permission_view::PermissionFocus::Options,
+        );
     }
     #[test]
     fn minimal_does_not_scroll_unpainted_btw_geometry() {
         let mut agent = prompt_focused_agent();
         let reg = ActionRegistry::defaults();
         agent.btw_state = Some(BtwOverlayState::done("q".into(), long_btw_answer()));
-        agent.btw_focused = true;
+        agent.set_active_pane(AgentPane::Btw, true);
         agent.last_btw_area = Rect::default();
         agent.handle_minimal_input(&key(KeyCode::Down), &reg);
         assert_eq!(done_scroll_offset(&agent), 0);
@@ -2081,7 +2411,6 @@ mod btw_focus_tests {
         let mut agent = prompt_focused_agent();
         let reg = ActionRegistry::defaults();
         agent.btw_state = Some(BtwOverlayState::done("q".into(), long_btw_answer()));
-        agent.btw_focused = false;
         agent.set_active_pane(AgentPane::Scrollback, true);
         let click = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -2090,8 +2419,11 @@ mod btw_focus_tests {
             modifiers: KeyModifiers::NONE,
         };
         agent.handle_mouse(&click);
-        assert!(agent.btw_focused, "clicking the panel refocuses it");
-        assert_eq!(agent.active_pane, AgentPane::Prompt);
+        assert!(
+            agent.active_pane == AgentPane::Btw,
+            "clicking the panel refocuses it"
+        );
+        assert_eq!(agent.active_pane, AgentPane::Btw);
         agent.handle_input(&key(KeyCode::Down), &reg);
         assert_eq!(done_scroll_offset(&agent), 1);
     }
@@ -2100,9 +2432,12 @@ mod btw_focus_tests {
         let mut agent = prompt_focused_agent();
         let reg = ActionRegistry::defaults();
         agent.btw_state = Some(BtwOverlayState::done("q".into(), long_btw_answer()));
-        agent.btw_focused = true;
+        agent.set_active_pane(AgentPane::Btw, true);
         agent.handle_input(&Event::Paste("a".repeat(5000)), &reg);
-        assert!(!agent.btw_focused, "pasting into the prompt returns focus");
+        assert!(
+            agent.active_pane != AgentPane::Btw,
+            "pasting into the prompt returns focus"
+        );
     }
 }
 #[cfg(test)]

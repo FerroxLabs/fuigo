@@ -758,6 +758,7 @@ fn tool_update_in_progress(id: &str, output_bytes: &[u8]) -> acp::SessionUpdate 
         output_file: String::new(),
         total_bytes: output_bytes.len(),
         output_delta: None,
+        cwd_after: None,
         was_bare_echo: false,
     };
     acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
@@ -788,6 +789,7 @@ fn tool_update_completed_bash(id: &str, output_bytes: &[u8], exit_code: i32) -> 
         output_file: String::new(),
         total_bytes: output_bytes.len(),
         output_delta: None,
+        cwd_after: None,
         was_bare_echo: false,
     };
     acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
@@ -992,6 +994,7 @@ fn tool_output_bash_serde_roundtrip() {
         output_file: String::new(),
         total_bytes: 12,
         output_delta: None,
+        cwd_after: None,
         was_bare_echo: false,
     };
     let value = serde_json::to_value(ToolOutput::Bash(bash)).unwrap();
@@ -1054,6 +1057,7 @@ fn production_execute_sequence() {
         output_file: String::new(),
         total_bytes: 19,
         output_delta: None,
+        cwd_after: None,
         was_bare_echo: false,
     });
     let in_progress = acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
@@ -1091,6 +1095,7 @@ fn production_execute_sequence() {
         output_file: String::new(),
         total_bytes: 40,
         output_delta: None,
+        cwd_after: None,
         was_bare_echo: false,
     });
     let in_progress2 = acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
@@ -1124,6 +1129,7 @@ fn production_execute_sequence() {
         output_file: String::new(),
         total_bytes: 46,
         output_delta: None,
+        cwd_after: None,
         was_bare_echo: false,
     });
     let completed = acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
@@ -2335,6 +2341,7 @@ fn cancelled_execute_names_the_command_that_stopped() {
         output_file: String::new(),
         total_bytes: 0,
         output_delta: None,
+        cwd_after: None,
         was_bare_echo: false,
     };
     let call = |signal: &str, command: &str| {
@@ -3928,6 +3935,7 @@ fn tool_update_in_progress_bg(id: &str, output_bytes: &[u8]) -> acp::SessionUpda
         output_file: String::new(),
         total_bytes: output_bytes.len(),
         output_delta: None,
+        cwd_after: None,
         was_bare_echo: false,
     };
     acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
@@ -4170,6 +4178,7 @@ fn completed_other_function_name_preserves_bash_output() {
         output_file: String::new(),
         total_bytes: 14,
         output_delta: None,
+        cwd_after: None,
         was_bare_echo: false,
     };
     let tc = acp::ToolCall::new(
@@ -4972,6 +4981,7 @@ fn bash_mode_execute_block_keeps_every_output_line_it_is_given() {
         output_file: String::new(),
         total_bytes: full.len(),
         output_delta: None,
+        cwd_after: None,
         was_bare_echo: false,
     };
     let mut sb = ScrollbackState::new();
@@ -5066,6 +5076,7 @@ fn bash_mode_output(
         output_file: String::new(),
         total_bytes: output.len(),
         output_delta: None,
+        cwd_after: None,
         was_bare_echo: false,
     }
 }
@@ -5577,4 +5588,347 @@ fn replayed_image_block_marks_its_placeholder_sent() {
     };
     assert_eq!(block.sent_image_numbers, vec![1]);
     assert_eq!(block.unsent_image_ranges(), vec![19..29]);
+}
+
+/// L-276: prompts stored as [text, image] replay as one row each; each image block marks ITS OWN prompt, not the previous one.
+#[test]
+fn replayed_image_blocks_stay_with_their_own_prompt() {
+    let mut sb = ScrollbackState::new();
+    let mut tracker = AcpUpdateTracker::new();
+    let replay = NotificationMeta {
+        is_replay: true,
+        ..NotificationMeta::default()
+    };
+    tracker.handle_update(user_message("one [Image #1]"), &replay, &mut sb);
+    tracker.handle_update(user_image(Some(1)), &replay, &mut sb);
+    tracker.handle_update(agent_chunk("seen"), &replay, &mut sb);
+    tracker.handle_update(user_message("two [Image #1] [Image #2]"), &replay, &mut sb);
+    tracker.handle_update(user_image(Some(1)), &replay, &mut sb);
+    let prompts: Vec<_> = (0..sb.len())
+        .filter_map(|i| match &sb.get(i).unwrap().block {
+            RenderBlock::UserPrompt(b) => Some(b.sent_image_numbers.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts, vec![vec![1], vec![1]]);
+}
+
+#[test]
+fn origin_survives_history_only_with_runtime_provenance() {
+    let _on = crate::peer_ui::force_peer_ui_for_test(true);
+    let pair = "09090909090909090909090909090909";
+    let text = format!(
+        "<cross-session-message from=\"fuigo-peer:remote/{pair}/0123456789abcdef0123456789abcdef/sender/1\" from-name=\"claimed\" from-ref=\"ref\" message-id=\"fixture\">\nmessage\n</cross-session-message>"
+    );
+    let meta = NotificationMeta {
+        prompt_id: Some("peer-message-fixture".into()),
+        ..NotificationMeta::default()
+    };
+    for genuine in [false, true] {
+        let mut scrollback = ScrollbackState::new();
+        let mut tracker = AcpUpdateTracker::new();
+        let update = acp::SessionUpdate::UserMessageChunk(
+            acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(text.clone())))
+                .meta(Some(
+                    serde_json::json!({"automaticTurn":genuine})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                )),
+        );
+        assert!(tracker.handle_update(update, &meta, &mut scrollback));
+        let formatted = format!("{:?}", scrollback.get(0).unwrap().block);
+        assert_eq!(
+            formatted.contains(&format!("Remote peer [{pair}]")),
+            genuine
+        );
+    }
+}
+/// R-449: an MCP result whose raw output carries an `image/png` placeholder per image.
+fn mcp_image_tool_call(images: usize) -> acp::ToolCall {
+    let placeholder = fuigo_tools::util::base64_images::IMAGE_CONTENT_PLACEHOLDER;
+    let text = std::iter::once("Took a screenshot".to_string())
+        .chain(std::iter::repeat_n(placeholder.to_string(), images))
+        .collect::<Vec<_>>()
+        .join("\n");
+    acp::ToolCall::new(
+        acp::ToolCallId::new(Arc::from("mcp-img")),
+        "playwright__browser_take_screenshot",
+    )
+    .kind(acp::ToolKind::Other)
+    .status(acp::ToolCallStatus::Completed)
+    .content(vec![])
+    .raw_input(Some(serde_json::json!(
+        { "variant" : "UseTool", "tool_name" : "playwright__browser_take_screenshot",
+        "tool_input" : {} }
+    )))
+    .raw_output(Some(mcp_raw_output(text)))
+    .locations(vec![])
+}
+fn mcp_raw_output(text: String) -> serde_json::Value {
+    let mcp = fuigo_tools::types::output::MCPOutput::okay_output(
+        "browser_take_screenshot".into(),
+        "playwright".into(),
+        text,
+    );
+    serde_json::to_value(fuigo_tools::types::output::ToolOutput::MCP(mcp)).unwrap()
+}
+/// A direct MCP call (the model called `server__tool` itself): raw input is the bare arguments, and the
+/// text still carries every data URI.
+fn direct_mcp_image_call(images: usize) -> acp::ToolCall {
+    let text = std::iter::once("Took a screenshot".to_string())
+        .chain(std::iter::repeat_n(
+            format!("data:image/png;base64,{}", "A".repeat(2048)),
+            images,
+        ))
+        .collect::<Vec<_>>()
+        .join("\n");
+    acp::ToolCall::new(
+        acp::ToolCallId::new(Arc::from("mcp-direct")),
+        "playwright__browser_take_screenshot",
+    )
+    .kind(acp::ToolKind::Other)
+    .status(acp::ToolCallStatus::Completed)
+    .content(vec![])
+    .raw_input(Some(serde_json::json!({ "fullPage": false })))
+    .raw_output(Some(mcp_raw_output(text)))
+    .locations(vec![])
+}
+/// A session `images/` folder holding the agent's saved preview for `tc` (`<call id>.mcp.png`).
+fn saved_preview_for(tc: &acp::ToolCall) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir
+        .path()
+        .join(fuigo_tools::util::mcp_truncate::mcp_preview_file_name(
+            &tc.tool_call_id.0,
+        ));
+    mcp_test_png(&path);
+    (dir, path)
+}
+/// The block's lines in `mode`, as plain text.
+fn mcp_row_text(block: &OtherToolCallBlock, mode: crate::scrollback::types::DisplayMode) -> String {
+    use crate::scrollback::block::BlockContent;
+    let ctx = crate::scrollback::types::BlockContext {
+        mode,
+        is_running: false,
+        width: 200,
+        raw: false,
+        max_lines: None,
+        appearance: crate::appearance::AppearanceConfig::default(),
+        is_selected: false,
+        cwd: None,
+    };
+    block
+        .output(&ctx)
+        .lines
+        .iter()
+        .map(|l| format!("{:?}", l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+fn direct_block(tc: &acp::ToolCall, previews: Option<&std::path::Path>) -> OtherToolCallBlock {
+    let RenderBlock::ToolCall(ToolCallBlock::Other(block)) =
+        tool_call_to_block_with(tc, None, previews)
+    else {
+        panic!("expected an Other block");
+    };
+    block
+}
+/// R-449 note 5: a direct MCP call's saved screenshot is a thumbnail under the tool's own text row (as use_tool
+/// does), with `+N more`; never the generated-image header plus the file's absolute path.
+#[test]
+fn direct_mcp_image_call_keeps_its_text_and_adds_a_thumbnail() {
+    use crate::scrollback::block::BlockContent;
+    let _modes = crate::theme::cache::pin_theme();
+    let tc = direct_mcp_image_call(3);
+    let (dir, path) = saved_preview_for(&tc);
+    {
+        let _kitty = crate::terminal::image::set_protocol_for_test(
+            crate::terminal::image::GraphicsProtocol::Kitty,
+        );
+        let block = direct_block(&tc, Some(dir.path()));
+        assert_eq!(block.inline_media().expect("thumbnail").path, path);
+        assert!(block.mcp_preview.is_some());
+        assert_eq!(block.summary, "+2 more images");
+        let expanded = mcp_row_text(&block, crate::scrollback::types::DisplayMode::Expanded);
+        assert!(expanded.contains("Took a screenshot"), "{expanded}");
+        assert!(
+            !expanded.contains("base64"),
+            "data URIs never shown: {expanded}"
+        );
+        let dir_str = dir.path().display().to_string();
+        for mode in [
+            crate::scrollback::types::DisplayMode::Collapsed,
+            crate::scrollback::types::DisplayMode::Expanded,
+        ] {
+            let text = mcp_row_text(&block, mode);
+            assert!(!text.contains(&dir_str), "no absolute path row: {text}");
+        }
+    }
+    {
+        let _none = crate::terminal::image::set_protocol_for_test(
+            crate::terminal::image::GraphicsProtocol::None,
+        );
+        let block = direct_block(&tc, Some(dir.path()));
+        assert!(block.inline_media().is_none(), "no graphics: today's row");
+        assert!(block.inline_open_button().is_none());
+        assert!(block.mcp_preview.is_none());
+        assert!(block.summary.is_empty());
+    }
+}
+/// R-449 (b): a session saved by a client that does not draw thumbnails has no preview files; resumed in Ghostty,
+/// its MCP image calls keep the rows a pager without thumbnails shows, with no error and no path.
+#[test]
+fn a_session_saved_without_previews_resumes_as_text_rows() {
+    use crate::scrollback::block::BlockContent;
+    let _modes = crate::theme::cache::pin_theme();
+    let _kitty = crate::terminal::image::set_protocol_for_test(
+        crate::terminal::image::GraphicsProtocol::Kitty,
+    );
+    let images = tempfile::tempdir().unwrap();
+    let block = use_tool_block_in(&mcp_image_tool_call(2), Some(images.path()));
+    assert!(block.inline_media().is_none());
+    assert_eq!(block.more_images, 0);
+    assert!(
+        block
+            .output
+            .as_deref()
+            .unwrap()
+            .contains("Took a screenshot")
+    );
+    let tc = direct_mcp_image_call(1);
+    let direct = direct_block(&tc, Some(images.path()));
+    assert!(direct.inline_media().is_none() && direct.mcp_preview.is_none());
+    let plain = direct_block(&tc, None);
+    assert_eq!(
+        (direct.summary.as_str(), direct.output.as_deref()),
+        (plain.summary.as_str(), plain.output.as_deref()),
+        "the direct row is the row a pager without thumbnails shows"
+    );
+    assert!(direct.error.is_none());
+}
+fn mcp_test_png(path: &std::path::Path) {
+    let img = image::RgbaImage::from_pixel(64, 32, image::Rgba([10, 20, 30, 255]));
+    img.save_with_format(path, image::ImageFormat::Png).unwrap();
+}
+fn use_tool_block_in(
+    tc: &acp::ToolCall,
+    previews: Option<&std::path::Path>,
+) -> crate::scrollback::blocks::tool::UseToolCallBlock {
+    let RenderBlock::ToolCall(ToolCallBlock::UseTool(ut)) =
+        tool_call_to_block_with(tc, None, previews)
+    else {
+        panic!("expected UseTool block");
+    };
+    ut
+}
+/// R-449: an MCP screenshot's saved preview becomes the block's inline media, like a generated image.
+#[test]
+fn mcp_image_result_gets_an_inline_thumbnail() {
+    use crate::scrollback::block::BlockContent;
+    // The overlay check reads the process-wide minimal-mode switch; hold the lock its tests flip it under.
+    let _modes = crate::theme::cache::pin_theme();
+    let _kitty = crate::terminal::image::set_protocol_for_test(
+        crate::terminal::image::GraphicsProtocol::Kitty,
+    );
+    let tc = mcp_image_tool_call(1);
+    let (dir, path) = saved_preview_for(&tc);
+    let block = use_tool_block_in(&tc, Some(dir.path()));
+    let media = block.inline_media().expect("MCP image shows inline");
+    assert_eq!(media.path, path);
+    assert_eq!((media.width, media.height), (64, 32));
+    assert!(!media.is_video);
+    assert_eq!(block.more_images, 0);
+}
+/// R-449 caps: one thumbnail per call; the rest are counted for the `+N more` line.
+#[test]
+fn mcp_result_with_many_images_shows_one_thumbnail_and_counts_the_rest() {
+    use crate::scrollback::block::BlockContent;
+    // The overlay check reads the process-wide minimal-mode switch; hold the lock its tests flip it under.
+    let _modes = crate::theme::cache::pin_theme();
+    let _kitty = crate::terminal::image::set_protocol_for_test(
+        crate::terminal::image::GraphicsProtocol::Kitty,
+    );
+    let tc = mcp_image_tool_call(4);
+    let (dir, path) = saved_preview_for(&tc);
+    let block = use_tool_block_in(&tc, Some(dir.path()));
+    assert_eq!(block.inline_media().unwrap().path, path);
+    assert_eq!(block.more_images, 3);
+}
+/// R-449 review (F2): `+N more` counts only images the extractor took: one under its size floor and the ones past
+/// its five-image cap are never saved or sent, so neither a use_tool nor a direct call counts them.
+#[test]
+fn more_images_counts_only_extracted_images() {
+    let _modes = crate::theme::cache::pin_theme();
+    let _kitty = crate::terminal::image::set_protocol_for_test(
+        crate::terminal::image::GraphicsProtocol::Kitty,
+    );
+    let real = format!("data:image/png;base64,{}", "A".repeat(2048));
+    let raw = std::iter::once("Took a screenshot".to_string())
+        .chain(std::iter::once("data:image/png;base64,AAAA".to_string()))
+        .chain(std::iter::repeat_n(real, 7))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let extracted = fuigo_tools::util::base64_images::extract_base64_images(raw.clone());
+    assert_eq!(extracted.images.len(), 5, "the extractor's cap");
+    let mut use_tool = mcp_image_tool_call(0);
+    use_tool.raw_output = Some(mcp_raw_output(extracted.text));
+    let (dir, _) = saved_preview_for(&use_tool);
+    assert_eq!(
+        use_tool_block_in(&use_tool, Some(dir.path())).more_images,
+        4
+    );
+    let mut direct = direct_mcp_image_call(0);
+    direct.raw_output = Some(mcp_raw_output(raw));
+    let (dir, _) = saved_preview_for(&direct);
+    assert_eq!(
+        direct_block(&direct, Some(dir.path())).summary,
+        "+4 more images"
+    );
+}
+/// R-449 caps: a preview file at the 64 MiB inline-media limit is refused without being read whole.
+#[cfg(unix)]
+#[test]
+fn mcp_oversized_preview_is_refused() {
+    use crate::scrollback::block::BlockContent;
+    // The overlay check reads the process-wide minimal-mode switch; hold the lock its tests flip it under.
+    let _modes = crate::theme::cache::pin_theme();
+    let _kitty = crate::terminal::image::set_protocol_for_test(
+        crate::terminal::image::GraphicsProtocol::Kitty,
+    );
+    let tc = mcp_image_tool_call(1);
+    let (dir, path) = saved_preview_for(&tc);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(64 * 1024 * 1024)
+        .unwrap();
+    let block = use_tool_block_in(&tc, Some(dir.path()));
+    assert!(block.inline_media().is_none());
+    assert_eq!(block.more_images, 0);
+}
+/// R-449: a pager that does not draw thumbnails has no preview folder and never looks for a file, even when the
+/// agent saved one for another client on the session; the text fallback is unchanged.
+#[test]
+fn mcp_image_result_without_a_preview_folder_stays_text_only() {
+    use crate::scrollback::block::BlockContent;
+    // The overlay check reads the process-wide minimal-mode switch; hold the lock its tests flip it under.
+    let _modes = crate::theme::cache::pin_theme();
+    let _kitty = crate::terminal::image::set_protocol_for_test(
+        crate::terminal::image::GraphicsProtocol::Kitty,
+    );
+    let tc = mcp_image_tool_call(2);
+    let (_dir, _path) = saved_preview_for(&tc);
+    let block = use_tool_block_in(&tc, None);
+    assert!(block.inline_media().is_none());
+    assert_eq!(block.more_images, 0);
+    assert!(
+        block
+            .output
+            .as_deref()
+            .unwrap()
+            .contains(fuigo_tools::util::base64_images::IMAGE_CONTENT_PLACEHOLDER),
+        "the text fallback is unchanged"
+    );
 }

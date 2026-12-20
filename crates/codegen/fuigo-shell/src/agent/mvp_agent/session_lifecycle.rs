@@ -12,6 +12,9 @@
     )
 )]
 use super::*;
+
+/// How long the registry pump reuses the on-disk summaries (titles, change times) between dashboard polls.
+const REGISTRY_DISK_REFRESH: std::time::Duration = std::time::Duration::from_secs(10);
 /// Bound on close's wait for a prompt still in intake.
 pub(super) const CLOSE_INTAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Bound on close's wait for an in-flight attach.
@@ -71,10 +74,22 @@ impl MvpAgent {
                 .send(SessionCommand::Shutdown(ShutdownKind::Graceful));
         }
     }
-    /// ACP `session/close` and its pre-ACP spelling.
+    /// ACP `session/close` and its pre-ACP spelling, from the client whose request carried `meta`.
+    pub(crate) async fn close_session_for(
+        &self,
+        id: &acp::SessionId,
+        meta: Option<&acp::Meta>,
+    ) -> CloseOutcome {
+        // Before the close waits: a load this client sends next attaches it again.
+        self.display_clients
+            .borrow_mut()
+            .detached(super::session_setup::leader_connection_id(meta), &id.0);
+        self.close_active_session(id).await
+    }
     /// Close waits its turn behind prompt intake; every wait spends from [`CLOSE_TOTAL_BUDGET`].
     pub(crate) async fn close_active_session(&self, id: &acp::SessionId) -> CloseOutcome {
         let deadline = tokio::time::Instant::now() + CLOSE_TOTAL_BUDGET;
+        self.close_model_pick(id);
         self.wait_for_load_to_settle(id, stage_budget(deadline, CLOSE_ATTACH_SETTLE_WAIT))
             .await;
         let Some(target) = self.resident_handle(id).map(|h| h.cmd_tx.clone()) else {
@@ -205,9 +220,13 @@ impl MvpAgent {
         id: &acp::SessionId,
         handle: SessionHandle,
     ) -> Option<SessionHandle> {
-        // Peer messaging: offer the main session (a replaced one gets a new incarnation). No-op unless the host armed
-        // the inbox and `features.peer_messaging` is on.
+        // Peer host: offer the main session (a replaced one gets a new incarnation). No-op unless the host is armed and
+        // `features.peer_messaging` or `features.dashboard_registry` is on. The registry row's repository is looked up
+        // now, off this thread, never on a roster request.
         crate::peer_inbox::host::session_started(id.0.as_ref(), handle.message_delivery());
+        crate::peer_inbox::host::note_session_cwd(
+            handle.display_cwd.as_deref().unwrap_or(&handle.info.cwd),
+        );
         self.session_registry.put_resident(id, handle)
     }
     pub(crate) fn resident_count(&self) -> usize {
@@ -240,6 +259,7 @@ impl MvpAgent {
         let handle = self.session_registry.take_resident(id);
         if handle.is_some() {
             crate::peer_inbox::host::session_ended(id.0.as_ref());
+            self.display_clients.borrow_mut().session_ended(&id.0);
         }
         if let Some(handle) = &handle
             && let Some(scope) = &handle.tool_context.process_scope
@@ -375,6 +395,13 @@ impl MvpAgent {
         if self.session_registry.is_headless(id) {
             return None;
         }
+        self.any_resident_roster_entry(id)
+    }
+    /// [`Self::resident_roster_entry`] for headless sessions too: the cross-process registry lists every main session.
+    fn any_resident_roster_entry(
+        &self,
+        id: &acp::SessionId,
+    ) -> Option<crate::agent::roster::RosterEntry> {
         let session_id = id.0.to_string();
         let (cwd, is_worktree, model_id, reasoning_effort, yolo) = {
             let h = self.resident_handle(id)?;
@@ -423,6 +450,113 @@ impl MvpAgent {
         let entries = crate::agent::roster::merge_roster(resident, summaries);
         self.cache_resident_titles(&entries);
         entries
+    }
+    /// F1 lane A: serve this agent's resident main sessions to same-user dashboards (`roster`, `stop` on the peer socket).
+    /// A no-op when the peer host never runs (`features.dashboard_registry` and `features.peer_messaging` both off). Call it
+    /// once, after the construction-time setters, on the agent's `LocalSet`; the pump is bound to the agent and ends with it.
+    pub fn serve_session_registry(&self) {
+        let Some(mut requests) = crate::peer_inbox::host::registry_port() else {
+            return;
+        };
+        self.spawn_bound(move |agent_ref| Box::pin(async move {
+            // Titles, summaries and stable change times come from each session's on-disk summary, headless ones included
+            // (`merge_roster` drops those); activity and pending state are read from memory on every request.
+            let mut from_disk: Option<(std::time::Instant, HashMap<String, crate::session::persistence::Summary>)> =
+                None;
+            while let Some(request) = requests.recv().await {
+                let agent = agent_ref.get();
+                match request {
+                    crate::peer_inbox::host::RegistryRequest::Rows(reply) => {
+                        if from_disk
+                            .as_ref()
+                            .is_none_or(|(at, _)| at.elapsed() >= REGISTRY_DISK_REFRESH)
+                        {
+                            let mut known: HashMap<String, crate::session::persistence::Summary> =
+                                crate::session::persistence::list_recent_summaries(200)
+                                    .await
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|s| (s.info.id.0.to_string(), s))
+                                    .collect();
+                            // The recent listing leaves headless sessions out: read each resident one directly.
+                            let headless: Vec<String> = agent
+                                .resident_ids()
+                                .iter()
+                                .filter(|id| agent.session_registry.is_headless(id))
+                                .map(|id| id.0.to_string())
+                                .filter(|id| !known.contains_key(id))
+                                .collect();
+                            if !headless.is_empty() {
+                                let found = tokio::task::spawn_blocking(move || {
+                                    headless
+                                        .into_iter()
+                                        .filter_map(|id| {
+                                            crate::session::persistence::find_summary_by_session_id(&id)
+                                                .map(|s| (id, s))
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .await
+                                .unwrap_or_default();
+                                known.extend(found);
+                            }
+                            from_disk = Some((std::time::Instant::now(), known));
+                        }
+                        let known = from_disk.as_ref().map(|(_, m)| m);
+                        let _ = reply.send(agent.registry_entries(known));
+                    }
+                    crate::peer_inbox::host::RegistryRequest::Stop(session_id, reply) => {
+                        let id = acp::SessionId::new(session_id);
+                        let resident = agent.is_resident(&id);
+                        if resident {
+                            // The Esc path: the session's own actor cancels the turn and its foreground children.
+                            let _ = acp::Agent::cancel(agent, acp::CancelNotification::new(id)).await;
+                        }
+                        let _ = reply.send(resident);
+                    }
+                }
+            }
+        }));
+    }
+    /// Every resident main session (headless included) as a registry row. `known` (the on-disk summaries, hidden ones
+    /// excluded) supplies the title, summary and last-change time; a `Working` row, or one with no summary yet, says
+    /// "now". `pending` is the open request's question or permission title (else its kind), capped and escaped.
+    pub(super) fn registry_entries(
+        &self,
+        known: Option<&HashMap<String, crate::session::persistence::Summary>>,
+    ) -> Vec<crate::peer_inbox::host::RegistryEntry> {
+        use crate::session::pending_interaction::PendingKind;
+        self.resident_ids()
+            .iter()
+            .filter_map(|id| {
+                let mut entry = self.any_resident_roster_entry(id)?;
+                if let Some(disk) = known.and_then(|m| m.get(&entry.session_id)) {
+                    entry.title = disk.display_title_opt().or(entry.title);
+                    entry.last_turn_summary = disk.last_turn_summary.clone();
+                    if entry.activity != crate::agent::roster::RosterActivity::Working {
+                        entry.last_change_unix_ms = disk.last_change_unix_ms();
+                    }
+                }
+                let pending = self.resident_handle(id).and_then(|h| {
+                    let open = h.pending_interactions.lock().ok()?;
+                    let (kind, title) = open.values().next()?;
+                    let text = title
+                        .as_deref()
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or(match kind {
+                            PendingKind::Permission => "permission request",
+                            PendingKind::Question => "question",
+                            PendingKind::PlanApproval => "plan approval",
+                            PendingKind::McpElicitation => "MCP server request",
+                        });
+                    Some(fuigo_peer::roster_text(
+                        text,
+                        fuigo_peer::wire::ROSTER_PENDING_BYTES,
+                    ))
+                });
+                Some(crate::peer_inbox::host::RegistryEntry { entry, pending })
+            })
+            .collect()
     }
     /// Refresh `resident_roster_titles` from the freshly-built roster.
     pub(super) fn cache_resident_titles(&self, entries: &[crate::agent::roster::RosterEntry]) {

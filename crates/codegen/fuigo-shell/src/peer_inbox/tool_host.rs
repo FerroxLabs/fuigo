@@ -190,7 +190,7 @@ fn status_of(s: super::host::PeerInboxStatus) -> PeerInboxStatus {
 
 /// Other hosts' rows from the locator (display data only), minus ours.
 #[cfg(unix)]
-async fn other_hosts(inbox: &super::PeerInbox) -> Vec<fuigo_peer::HostRow> {
+async fn other_hosts(inbox: &super::PeerInbox, cap: usize) -> Vec<fuigo_peer::HostRow> {
     let dir = inbox.peers_dir().clone();
     let bytes = tokio::task::spawn_blocking(move || {
         super::locator::read_locator(&dir, super::reap::LOCATOR_NAME)
@@ -201,13 +201,13 @@ async fn other_hosts(inbox: &super::PeerInbox) -> Vec<fuigo_peer::HostRow> {
     .flatten();
     let mut rows = super::reap::decode_rows(bytes.as_deref());
     rows.retain(|r| &r.host_id != inbox.host_id());
-    rows.truncate(MAX_REMOTE_HOSTS);
+    rows.truncate(cap);
     rows
 }
 
 #[cfg(windows)]
-async fn other_hosts(inbox: &super::PeerInbox) -> Vec<fuigo_peer::HostRow> {
-    inbox.other_hosts(MAX_REMOTE_HOSTS).await
+async fn other_hosts(inbox: &super::PeerInbox, cap: usize) -> Vec<fuigo_peer::HostRow> {
+    inbox.other_hosts(cap).await
 }
 
 /// One operation against the host a row names: the socket dial on unix, the pipe dial on Windows. A failure is `Err(())`
@@ -241,7 +241,7 @@ async fn dial_row(
 #[cfg(any(unix, windows))]
 async fn remote_rows(inbox: &super::PeerInbox) -> Vec<PeerRow> {
     use fuigo_peer::{Op, Reply};
-    let hosts = other_hosts(inbox).await;
+    let hosts = other_hosts(inbox, MAX_REMOTE_HOSTS).await;
     let mut out: Vec<PeerRow> = Vec::new();
     // Bounded in total: on the deadline whatever was gathered stays and the rest is skipped.
     let _ = tokio::time::timeout(REMOTE_LIST_TOTAL, async {
@@ -254,6 +254,7 @@ async fn remote_rows(inbox: &super::PeerInbox) -> Vec<PeerRow> {
                     name: r.name,
                     session_ref: r.session_ref,
                     relation: Relation::Peer,
+                    remote: None,
                 }));
             }
         }
@@ -279,7 +280,7 @@ async fn remote_send(
         reason: RejectReason::Unavailable,
     };
     let target = HostId::of(&to);
-    let Some(row) = other_hosts(inbox)
+    let Some(row) = other_hosts(inbox, MAX_REMOTE_HOSTS)
         .await
         .into_iter()
         .find(|r| r.host_id == target)
@@ -354,12 +355,88 @@ impl PeerHost for SessionPeerHost {
                     name: r.name,
                     session_ref: r.session_ref,
                     relation: Relation::SameHost,
+                    remote: None,
                 })
                 .collect();
             if page == 0 {
                 out = merge_rows(out, remote_rows(&inbox).await);
             }
-            Ok(PeerPage { rows: out, more })
+            Ok(PeerPage {
+                rows: out,
+                more,
+                partial: false,
+            })
+        })
+    }
+
+    fn list_agents(&self, page: u32) -> HostFuture<'_, Result<PeerPage, PeerHostError>> {
+        Box::pin(async move {
+            use fuigo_peer::limits::{LIST_PAGE_ROWS, MAX_LIST_HOSTS, MAX_LIST_ROWS};
+            let Some(inbox) = super::host::global().inbox() else {
+                return self.list(page).await;
+            };
+            let dir = inbox.directory();
+            let mut routes = dir.machine_routes.routes();
+            if routes.is_empty()
+                || self
+                    .this_session()
+                    .is_none_or(|me| dir.machine_handle(&me.address).is_none())
+            {
+                return self.list(page).await;
+            }
+            routes.sort_by(|a, b| {
+                (&a.origin.pair, a.origin.host.as_str())
+                    .cmp(&(&b.origin.pair, b.origin.host.as_str()))
+            });
+            let mut partial = routes.len() > MAX_LIST_HOSTS;
+            routes.truncate(MAX_LIST_HOSTS);
+            let deadline = tokio::time::Instant::now() + REMOTE_LIST_TOTAL;
+            let mut rows = Vec::new();
+            for local_page in 0..fuigo_peer::wire::MAX_LIST_PAGES {
+                let Ok(local) = tokio::time::timeout_at(deadline, self.list(local_page)).await
+                else {
+                    partial = true;
+                    break;
+                };
+                let local = local?;
+                rows.extend(local.rows);
+                if !local.more {
+                    break;
+                }
+            }
+            use futures_util::{StreamExt, stream};
+            let mut results = stream::iter(routes.into_iter().map(|route| async move {
+                tokio::time::timeout(REMOTE_ONE, machine_rows(dir, route))
+                    .await
+                    .ok()
+                    .flatten()
+            }))
+            .buffered(8);
+            let complete = tokio::time::timeout_at(deadline, async {
+                while let Some(result) = results.next().await {
+                    match result {
+                        Some((mut found, truncated)) => {
+                            rows.append(&mut found);
+                            partial |= truncated;
+                        }
+                        None => partial = true,
+                    }
+                    if rows.len() > MAX_LIST_ROWS {
+                        partial = true;
+                        break;
+                    }
+                }
+            })
+            .await
+            .is_ok();
+            rows.truncate(MAX_LIST_ROWS);
+            let offset = page as usize * LIST_PAGE_ROWS;
+            let more = rows.len() > offset + LIST_PAGE_ROWS;
+            Ok(PeerPage {
+                rows: rows.into_iter().skip(offset).take(LIST_PAGE_ROWS).collect(),
+                more,
+                partial: partial || !complete,
+            })
         })
     }
 
@@ -376,7 +453,7 @@ impl PeerHost for SessionPeerHost {
                 self_info(&inbox, &self.session_id).ok_or_else(|| {
                     PeerHostError::Unavailable("this session has no address yet".to_owned())
                 })?;
-            if request.to == from {
+            if request.pair.is_none() && request.to == from {
                 return Ok(DeliveryOutcome::Rejected {
                     reason: fuigo_peer::RejectReason::Unavailable,
                 });
@@ -393,6 +470,17 @@ impl PeerHost for SessionPeerHost {
             );
             if envelope.validate().is_err() {
                 return Err(PeerHostError::Failed);
+            }
+            if let Some(pair) = request.pair {
+                return send_machine(
+                    inbox.directory(),
+                    &self.session_id,
+                    pair,
+                    request.to,
+                    envelope,
+                    request.watch,
+                )
+                .await;
             }
             // Recorded before the send, so a notice that races the reply still finds this session (and, with a watch, the watch).
             let watch = request.watch;
@@ -418,6 +506,140 @@ impl PeerHost for SessionPeerHost {
     }
 }
 
+pub(super) async fn machine_rows(
+    dir: &super::directory::PeerDirectory,
+    route: Arc<super::xpeer::Route>,
+) -> Option<(Vec<PeerRow>, bool)> {
+    use crate::agent::roster::RosterOrigin;
+    use fuigo_peer::{HostId, Op, Reply};
+
+    if !dir
+        .machine_routes
+        .exact(route.origin.pair, &route.origin.host)
+        .is_some_and(|current| Arc::ptr_eq(&route, &current))
+    {
+        return None;
+    }
+    let display = route.current(&route.origin)?.display;
+    let origin = RosterOrigin::Remote {
+        host: display.heading(),
+    };
+    let mut found = Vec::new();
+    let mut truncated = true;
+    for page in 0..fuigo_peer::wire::MAX_LIST_PAGES {
+        let reply = route.exchange(Op::List { page }).await?;
+        reply.validate().ok()?;
+        let Reply::List { rows, more } = reply else {
+            return None;
+        };
+        for row in rows {
+            if HostId::of(&row.address) != route.origin.host {
+                return None;
+            }
+            found.push((origin.clone(), row));
+        }
+        if !more {
+            truncated = false;
+            break;
+        }
+    }
+    found.sort_by_key(|(_, row)| row.address.to_string());
+    if found.windows(2).any(|adjacent| {
+        adjacent[0].1.address == adjacent[1].1.address && adjacent[0].1 != adjacent[1].1
+    }) {
+        return None;
+    }
+    found.dedup_by(|a, b| a.1.address == b.1.address);
+    route.current(&route.origin)?;
+    let rows = found
+        .into_iter()
+        .filter_map(|(origin, row)| {
+            let RosterOrigin::Remote { .. } = origin else {
+                return None;
+            };
+            Some(PeerRow {
+                address: row.address,
+                name: row.name,
+                session_ref: row.session_ref,
+                relation: Relation::Peer,
+                remote: Some(display.clone()),
+            })
+        })
+        .collect();
+    Some((rows, truncated))
+}
+
+pub(super) async fn send_machine(
+    dir: &super::directory::PeerDirectory,
+    session: &str,
+    pair: fuigo_peer::host::PairRef,
+    to: Address,
+    envelope: Envelope,
+    watch: bool,
+) -> Result<DeliveryOutcome, PeerHostError> {
+    use fuigo_peer::{BoundedId, HostId, Op, RejectReason, Reply};
+    let unavailable = Ok(DeliveryOutcome::Rejected {
+        reason: RejectReason::Unavailable,
+    });
+    if watch || envelope.body.is_empty() || dir.machine_handle(&envelope.from).is_none() {
+        return unavailable;
+    }
+    let Some(route) = dir.machine_routes.exact(pair, &HostId::of(&to)) else {
+        return unavailable;
+    };
+    if !matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            super::xpeer::exact_target(&route, &to)
+        )
+        .await,
+        Ok(true)
+    ) {
+        return unavailable;
+    }
+    let Ok(id) = BoundedId::new(&envelope.message_id) else {
+        return unavailable;
+    };
+    // R-460 (3): the pin reread now, so a local revoke blocks this very send (no await from here to the Send).
+    if route.rechecked(&route.origin).is_none() {
+        return unavailable;
+    }
+    if !dir.note_machine_sent(session, Arc::clone(&route), id.clone(), to.clone()) {
+        return unavailable;
+    }
+    let (outcome, reason) = match tokio::time::timeout(
+        REMOTE_SEND,
+        route.exchange(Op::Send {
+            to,
+            envelope,
+            watch: false,
+        }),
+    )
+    .await
+    {
+        Ok(Some(Reply::Send { outcome }))
+            if route.current(&route.origin).is_some()
+                && !matches!(outcome, DeliveryOutcome::Watching {}) =>
+        {
+            (outcome, None)
+        }
+        // R-457 (1): a definite refusal with its (locally fixed) reason, e.g. the update guidance; never "may have
+        // been delivered".
+        Ok(Some(Reply::Unavailable { reason })) => (
+            DeliveryOutcome::Rejected {
+                reason: RejectReason::Unavailable,
+            },
+            Some(reason),
+        ),
+        _ => (DeliveryOutcome::Unknown {}, None),
+    };
+    dir.finish_machine_send(session, &route, &id, &outcome);
+    match reason {
+        Some(reason) => Err(PeerHostError::Unavailable(reason.as_str().to_owned())),
+        None => Ok(outcome),
+    }
+}
+
 /// `/peers list` and `/peers status` (human). Same data as the tools, escaped the same way.
 pub(crate) async fn peers_command(args: &str, host: &dyn PeerHost) -> String {
     match (args, host.status()) {
@@ -432,7 +654,7 @@ pub(crate) async fn peers_command(args: &str, host: &dyn PeerHost) -> String {
             let Some(me) = host.this_session() else {
                 return "Peer messaging is unavailable: this session has no address yet".to_owned();
             };
-            match host.list(0).await {
+            match host.list_agents(0).await {
                 Ok(page) => render_list(&me, 0, &page),
                 Err(PeerHostError::Unavailable(r)) => {
                     format!("Peer messaging is unavailable: {}", display_escape(&r, 200))
@@ -442,4 +664,123 @@ pub(crate) async fn peers_command(args: &str, host: &dyn PeerHost) -> String {
         }
         _ => "Usage: /peers list | status | clear-influence".to_owned(),
     }
+}
+
+// ---- F1 lane A: the dashboard's side of the registry ----------------------------------------------------------------------
+//
+// Read by the dashboard UI only, never by a model tool (`fuigo-peer/src/tools.rs` pins the tool set). Rows are display claims
+// of a same-user process: every one is validated (caps, no control or bidi characters) on decode, and a stop goes only to the
+// host that served the row.
+
+/// What one other host answered a dashboard.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HostRoster {
+    /// A host with the registry: its rows, every page up to the list cap.
+    Rows(Vec<fuigo_peer::RosterRow>),
+    /// An older (1.0.50) host that answers only `list`: names only, and no stop.
+    Legacy(Vec<fuigo_peer::SessionRow>),
+}
+
+/// One host's answer, for paging and the `list` fallback. `None`: unreachable, or the registry is off there (hidden).
+#[cfg(any(unix, windows))]
+async fn host_roster(inbox: &super::PeerInbox, row: &fuigo_peer::HostRow) -> Option<HostRoster> {
+    use fuigo_peer::{Op, Reply};
+    let mut rows = Vec::new();
+    for page in 0..fuigo_peer::wire::MAX_LIST_PAGES {
+        match tokio::time::timeout(REMOTE_ONE, dial_row(inbox, row, Op::Roster { page })).await {
+            Ok(Ok(Reply::Roster {
+                rows: mut got,
+                more,
+            })) => {
+                // A host speaks only for its own sessions: a row naming another host is dropped, so a Stop built from a
+                // row can never be aimed elsewhere.
+                got.retain(|r| r.address.host_id() == row.host_id.as_str());
+                rows.extend(got);
+                if !more {
+                    break;
+                }
+            }
+            // A host with the registry off answers `unavailable`: it asked to be hidden, so no `list` fallback.
+            Ok(Ok(_)) if page == 0 => return None,
+            // A 1.0.50 host cannot decode `roster` and closes: ask again with `list` on a fresh connection.
+            Ok(Err(())) if page == 0 => {
+                let legacy =
+                    tokio::time::timeout(REMOTE_ONE, dial_row(inbox, row, Op::List { page: 0 }))
+                        .await;
+                return match legacy {
+                    Ok(Ok(Reply::List { rows, .. })) => Some(HostRoster::Legacy(rows)),
+                    _ => None,
+                };
+            }
+            Err(_) if page == 0 => return None,
+            // A later page failed: keep what arrived.
+            _ => break,
+        }
+    }
+    Some(HostRoster::Rows(rows))
+}
+
+/// Why this process cannot dial other hosts: its own peer inbox is not running.
+#[cfg(any(unix, windows))]
+fn registry_not_running() -> String {
+    if !super::host::host_runs() {
+        return "the dashboard registry and peer messaging are both off".to_owned();
+    }
+    match status_of(super::host::global().status()) {
+        PeerInboxStatus::Unavailable(reason) => reason,
+        PeerInboxStatus::Ready => NOT_STARTED.to_owned(),
+    }
+}
+
+/// Every other running Fuigo of this user (from the locator, at most 64) with what it answered. A host that answered
+/// nothing is left out. Bounded in total. `Err(reason)` when this process's own peer inbox is not running.
+#[cfg(any(unix, windows))]
+pub async fn registry_rosters() -> Result<Vec<(fuigo_peer::HostId, HostRoster)>, String> {
+    let Some(inbox) = super::host::global().inbox() else {
+        return Err(registry_not_running());
+    };
+    let hosts = other_hosts(&inbox, fuigo_peer::limits::MAX_LIST_HOSTS).await;
+    // Hosts are asked side by side; each is bounded, so one slow host costs only its own rows.
+    let asks = hosts.iter().map(|h| async {
+        let roster = tokio::time::timeout(REMOTE_LIST_TOTAL, host_roster(&inbox, h)).await;
+        roster.ok().flatten().map(|r| (h.host_id.clone(), r))
+    });
+    Ok(futures::future::join_all(asks)
+        .await
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+/// Ask `host` to stop `session_ref`'s turn (the Esc path). True only when that host answered that it did.
+#[cfg(any(unix, windows))]
+pub async fn registry_stop(host: &fuigo_peer::HostId, session_ref: &str) -> Result<bool, String> {
+    let Some(inbox) = super::host::global().inbox() else {
+        return Err(registry_not_running());
+    };
+    let Ok(session_ref) = fuigo_peer::BoundedId::new(session_ref) else {
+        return Ok(false);
+    };
+    let Some(row) = other_hosts(&inbox, fuigo_peer::limits::MAX_LIST_HOSTS)
+        .await
+        .into_iter()
+        .find(|r| &r.host_id == host)
+    else {
+        return Ok(false);
+    };
+    let op = fuigo_peer::Op::Stop { session_ref };
+    Ok(matches!(
+        tokio::time::timeout(REMOTE_ONE, dial_row(&inbox, &row, op)).await,
+        Ok(Ok(fuigo_peer::Reply::Stop { stopped: true }))
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub async fn registry_rosters() -> Result<Vec<(fuigo_peer::HostId, HostRoster)>, String> {
+    Err("peer messaging is not supported on this platform".to_owned())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub async fn registry_stop(_host: &fuigo_peer::HostId, _session_ref: &str) -> Result<bool, String> {
+    Err("peer messaging is not supported on this platform".to_owned())
 }

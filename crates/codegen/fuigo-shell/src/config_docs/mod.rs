@@ -182,7 +182,7 @@ fn by_key(rows: &[Row]) -> BTreeMap<&str, &Row> {
 
 fn unmirrored_requirements(key: &str) -> &'static str {
     match key {
-        "remote_fetch" | "zdr_access_enabled" => "pin",
+        "image_edit" | "remote_fetch" | "zdr_access_enabled" => "pin",
         "campaigns" => "yes",
         "remember_mode" => "—",
         other => {
@@ -343,19 +343,13 @@ mod tests {
     }
 
     #[test]
-    fn requirements_only_keys_are_table_rows() {
+    fn image_edit_accepts_config_and_requirements_but_fail_closed_is_requirements_only() {
         let (config, req, _) = page();
-        let config_keys: BTreeSet<_> = config.iter().map(|r| r.key.as_str()).collect();
-        for key in ["fail_closed", "features.image_edit"] {
-            assert!(
-                req.iter().any(|r| r.key == key),
-                "missing requirements-only row {key}"
-            );
-            assert!(
-                !config_keys.contains(key),
-                "{key} must stay out of the config.toml table"
-            );
-        }
+        let config = by_key(&config);
+        assert_eq!(config["features.image_edit"].requirements, "pin");
+        assert!(!req.iter().any(|r| r.key == "features.image_edit"));
+        assert!(req.iter().any(|r| r.key == "fail_closed"));
+        assert!(!config.contains_key("fail_closed"));
     }
 
     #[test]
@@ -367,7 +361,6 @@ mod tests {
                 "features.remote_fetch"
                     | "features.managed_config"
                     | "features.zdr_access_enabled"
-                    | "features.image_edit"
                     | "ui.disable_bypass_permissions_mode"
             ) {
                 assert!(
@@ -376,6 +369,20 @@ mod tests {
                     row.key
                 );
             }
+        }
+    }
+
+    /// R-46(8): the SEC/PERM keys have rows; fuigo-workspace reads them from every layer, requirements included.
+    #[test]
+    fn sec_perm_keys_have_rows() {
+        let (config, _, _) = page();
+        let map = by_key(&config);
+        for key in [
+            "permission.block_writes_outside_working_directories",
+            "auto_mode.ask_tools",
+        ] {
+            let row = map.get(key).unwrap_or_else(|| panic!("missing row {key}"));
+            assert_eq!(row.requirements, "yes", "{key}");
         }
     }
 

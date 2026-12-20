@@ -178,6 +178,10 @@ fn assert_hermetic(sandbox: &TestSandbox, child_pid: Option<u32>) {
             .collect()
     };
     for (key, path) in expected {
+        // Fuigo keeps only the names other programs recognise it by in its start environment.
+        if cfg!(target_os = "linux") && key == "TMPDIR" {
+            continue;
+        }
         let got = observed
             .iter()
             .find(|(k, _)| k == key)
@@ -1062,6 +1066,179 @@ async fn injected_fuigo_api_key_authenticates() {
     assert_hermetic(m.sandbox(), m.child_pid());
 }
 
+const REGISTRY_TERMINAL: &str = "fuigo.terminal";
+
+fn registry_auth_method() -> Value {
+    json!({
+        "id": REGISTRY_TERMINAL,
+        "name": "Sign in to Flux Router in a terminal",
+        "type": "terminal",
+        "args": ["login", "--acp-terminal"],
+    })
+}
+
+#[allow(clippy::disallowed_methods, reason = "test-owned config fixture")]
+#[tokio::test(flavor = "current_thread")]
+async fn registry_terminal_requires_both_launch_and_capability() {
+    for flagged in [false, true] {
+        for (caps, supports_auth) in [
+            (json!({}), false),
+            (json!({"terminal": true}), false),
+            (json!({"auth": {"terminal": false}}), false),
+            (json!({"auth": {"terminal": true}}), true),
+        ] {
+            let mut agent = Murage::spawn(
+                AgentSpawnSpec {
+                    leading_args: if flagged { &[] } else { GLOBAL_DEFAULT },
+                    agent_args: if flagged {
+                        &["--acp-registry"]
+                    } else {
+                        AGENT_MURAGE
+                    },
+                    remove_env: NO_ENV_KEY,
+                    ..AgentSpawnSpec::default()
+                },
+                |sandbox| {
+                    if flagged {
+                        std::fs::write(
+                            sandbox.fuigo_home().join("config.toml"),
+                            "[cli]\nuse_leader = true\n",
+                        )
+                        .expect("write config");
+                    }
+                },
+            )
+            .await;
+            agent.init_params["clientCapabilities"] = caps;
+            let init = agent.initialize().await;
+            assert_eq!(
+                init["result"]["authMethods"],
+                if flagged && supports_auth {
+                    json!([registry_auth_method()])
+                } else {
+                    json!([])
+                },
+                "flagged={flagged}, supports_auth={supports_auth}"
+            );
+            assert_eq!(
+                init["result"]["_meta"].get("defaultAuthMethodId"),
+                Some(&Value::Null)
+            );
+            if !flagged && supports_auth {
+                let cwd = agent.workspace.clone();
+                let new = agent
+                    .call("session/new", json!({"cwd": cwd, "mcpServers": []}), refuse)
+                    .await;
+                assert_eq!(new["error"]["code"], -32000);
+                assert_eq!(new["error"]["message"], "Authentication required");
+                assert!(
+                    new["error"]["data"]["message"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                );
+            }
+        }
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test-owned config and auth fixtures"
+)]
+#[tokio::test(flavor = "current_thread")]
+async fn registry_terminal_respects_auth_policy_and_existing_methods() {
+    for (policy, cached, injected, expected) in [
+        ("disable_api_key_auth = true", false, false, None),
+        ("force_login_team_uuid = \"a-team\"", false, false, None),
+        ("preferred_method = \"oidc\"", false, false, None),
+        ("", true, false, Some("cached_token")),
+        ("", false, true, Some("fuigo.api_key")),
+    ] {
+        let mut agent = Murage::spawn(
+            AgentSpawnSpec {
+                agent_args: &["--acp-registry"],
+                extra_env: if injected {
+                    &[("FUIGO_API_KEY", INJECTED_KEY)]
+                } else {
+                    &[]
+                },
+                remove_env: if injected { &[] } else { NO_ENV_KEY },
+                ..AgentSpawnSpec::default()
+            },
+            |sandbox| {
+                std::fs::write(
+                    sandbox.fuigo_home().join("config.toml"),
+                    format!("[fuigo_com_config]\n{policy}\n"),
+                )
+                .expect("write config");
+                if cached {
+                    let token = json!({
+                        "https://accounts.x.ai/sign-in": fuigo_shell::auth::FuigoAuth {
+                            key: "registry-cached-test-token".into(),
+                            auth_mode: fuigo_shell::auth::AuthMode::External,
+                            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                            ..Default::default()
+                        }
+                    });
+                    std::fs::write(sandbox.fuigo_home().join("auth.json"), token.to_string())
+                        .expect("seed cached credential");
+                }
+            },
+        )
+        .await;
+        agent.init_params["clientCapabilities"]["auth"] = json!({"terminal": true});
+        let init = agent.initialize().await;
+        let methods = init["result"]["authMethods"].as_array().expect("methods");
+        assert_eq!(methods.len(), usize::from(expected.is_some()), "{policy}");
+        assert_eq!(methods.first().and_then(|m| m["id"].as_str()), expected);
+        assert_eq!(
+            init["result"]["_meta"]["defaultAuthMethodId"],
+            json!(expected)
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn registry_terminal_id_is_unsupported_in_authenticate() {
+    let mut agent = Murage::spawn(
+        AgentSpawnSpec {
+            agent_args: &["--acp-registry"],
+            remove_env: NO_ENV_KEY,
+            ..AgentSpawnSpec::default()
+        },
+        |_| {},
+    )
+    .await;
+    agent.init_params["clientCapabilities"]["auth"] = json!({"terminal": true});
+    assert_eq!(
+        agent.initialize().await["result"]["authMethods"],
+        json!([registry_auth_method()])
+    );
+    let reply = agent
+        .call(
+            "authenticate",
+            json!({
+                "methodId": REGISTRY_TERMINAL,
+                "_meta": {"fuigo/apiKey": {"key": INJECTED_KEY, "persist": true}},
+            }),
+            refuse,
+        )
+        .await;
+    assert_eq!(reply["error"]["code"], -32602);
+    assert_eq!(
+        reply["error"]["data"]["message"],
+        "unsupported auth method: fuigo.terminal"
+    );
+    assert!(!agent.sandbox().fuigo_home().join("auth.json").exists());
+    assert!(
+        agent
+            .client
+            .transcript()
+            .iter()
+            .all(|line| !line.contains(INJECTED_KEY))
+    );
+}
+
 /// E.3: `fuigo.api_key` is advertised, is FIRST (Murage falls back to `ids[0]`), and is the
 /// `_meta.defaultAuthMethodId`.
 #[tokio::test(flavor = "current_thread")]
@@ -1091,6 +1268,41 @@ async fn initialize_advertises_fuigo_api_key_and_names_it_default() {
         result.get("meta").is_none(),
         "`meta` (no underscore) on the wire: {result}"
     );
+}
+
+/// W-DIST-01: the "Embedding Fuigo" section of the agent-mode guide names the E.3/E.4 contract, and every
+/// `fuigo/*` extension method its table lists is one the agent dispatches.
+#[test]
+fn embedding_docs_match_the_contract_and_the_dispatch_table() {
+    let doc = include_str!("../../fuigo-pager/docs/user-guide/15-agent-mode.md");
+    let agent = include_str!("../src/agent/mvp_agent/acp_agent.rs");
+    let sec = doc
+        .split("### Embedding Fuigo")
+        .nth(1)
+        .expect("15-agent-mode.md has an `Embedding Fuigo` section")
+        .split("\n---\n")
+        .next()
+        .unwrap();
+    assert!(sec.contains("fuigo.api_key"), "section names fuigo.api_key");
+    assert!(
+        sec.contains("protocolVersion: 1"),
+        "section sends protocolVersion: 1"
+    );
+    let methods: Vec<&str> = sec
+        .lines()
+        .filter(|l| l.starts_with("| `fuigo/") && l.contains("extension method"))
+        .filter_map(|l| l.split('`').nth(1))
+        .collect();
+    assert!(
+        methods.len() >= 5,
+        "table lists extension methods: {methods:?}"
+    );
+    for m in methods {
+        assert!(
+            agent.contains(&format!("\"{m}\",")),
+            "{m} is not in EXT_METHODS"
+        );
+    }
 }
 
 /// E.3: with no credential reachable at all, `authMethods` is empty and both `session/new` (Murage's
@@ -3876,10 +4088,15 @@ async fn u36_unset_wire() -> Value {
             new_result.get("sessionId").is_some(),
             "{name}: session/new: {new}"
         );
+        // `peerMessaging` (on by default since 1.0.51) is additive, not part of the policy surface this golden pins.
+        let mut caps = result["agentCapabilities"]["_meta"]["fuigo/capabilities"].clone();
+        if let Some(obj) = caps.as_object_mut() {
+            obj.remove("peerMessaging");
+        }
         wire.insert(
             name.to_owned(),
             json!({
-                "capabilities": result["agentCapabilities"]["_meta"]["fuigo/capabilities"],
+                "capabilities": caps,
                 // `fuigo/promptScope` (1.0.48) is additive, not part of the policy surface this golden pins.
                 "agentCapabilitiesMetaKeys": sorted_keys(&result["agentCapabilities"]["_meta"])
                     .into_iter()

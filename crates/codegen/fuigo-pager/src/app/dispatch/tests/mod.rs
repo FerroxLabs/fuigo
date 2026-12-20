@@ -8,6 +8,7 @@ mod mid_text_btw;
 mod modes;
 mod notes;
 mod permissions;
+mod phone;
 mod prompt;
 mod queue_release;
 mod rewind;
@@ -97,6 +98,10 @@ fn test_app() -> AppView {
         scratch: crate::scrollback::render::ScratchBuffer::new(),
         cursor: crate::render::draw::CursorState::new(),
         pending_action: None,
+        last_ctrl_c: None,
+        ctrl_c_held: false,
+        ctrl_c_released: false,
+        key_releases_reported: false,
         exit_session_pending: None,
         scroll_state: crate::input::mouse::MouseScrollState::default(),
         scroll_config: crate::input::mouse::ScrollConfig::default(),
@@ -127,6 +132,13 @@ fn test_app() -> AppView {
         default_yolo: false,
         launch_plan_mode: false,
         permission_mode_from_soft_default: true,
+        permission_mode_from_cli: false,
+        mode_from_session: Default::default(),
+        setting_saves: Default::default(),
+        confirmed_modes: Default::default(),
+        mode_change_chain: Default::default(),
+        mode_change_latest: Default::default(),
+        mode_change_bound: Default::default(),
         out_of_date_leader_mode_notice_shown: false,
         auto_mode_gate: true,
         yolo_policy_block: None,
@@ -152,6 +164,7 @@ fn test_app() -> AppView {
         restore_code: None,
         suppress_code_restore_once: None,
         resume_local_miss: None,
+        pinned_local_resume: None,
         agent_override: None,
         bootstrap_acp_commands: Vec::new(),
         auth_methods: vec![acp::AuthMethod::Agent(acp::AuthMethodAgent::new(
@@ -178,6 +191,7 @@ fn test_app() -> AppView {
         pick_make_default: false,
         session_only_model: None,
         subscription_signin: None,
+        cancelled_sign_in: None,
         sign_in_notice: None,
         login_method_id: None,
         auth_start_mode: AuthMode::Pending,
@@ -308,6 +322,8 @@ fn test_app() -> AppView {
         auto_topup: None,
         billing_poll_wanted: false,
         leader_roster: Vec::new(),
+        phone_peeks: Default::default(),
+        phone: Default::default(),
         dashboard_local_sessions: Vec::new(),
         dashboard_sessions_loading: false,
         workspace_store: None,
@@ -338,6 +354,7 @@ fn test_app() -> AppView {
         voice_ui_active: false,
         voice_config: fuigo_voice::VoiceConfig::default(),
         voice_auth: None,
+        speaker: Default::default(),
         voice_cmd_tx: None,
         voice_state: VoiceState::Idle,
         voice_next_session: 1,
@@ -445,6 +462,7 @@ fn make_test_subagent(child_sid: &str, sa_id: &str) -> crate::app::subagent::Sub
         workflow_run_id: None,
         context_normalized: false,
         parent_prompt_id: None,
+        parent_subagent_id: None,
         started_at: std::time::Instant::now(),
         last_progress_at: std::time::Instant::now(),
         finished: false,
@@ -531,6 +549,7 @@ fn cta_mcp_server(
             .unwrap_or_else(|| "local".into()),
         wire_source: McpWireSource::Local,
         plugin_name: plugin.map(str::to_string),
+        share_note: None,
         is_managed_gateway: false,
         held_digest: None,
     }
@@ -576,6 +595,7 @@ fn arm_reconcile_with_meta(
             cancellation_context: None,
             error_kind: None,
             verdicts: None,
+            tokens: None,
             received_at: std::time::Instant::now() - age,
         });
 }
@@ -682,12 +702,12 @@ fn local_slash_command_keeps_hook_block_hold() {
         .unwrap()
         .session
         .hook_block_hold = true;
-    let _ = dispatch_send_prompt_inner(&mut app, "/help".into(), true, false, false);
+    let _ = dispatch_send_prompt_inner(&mut app, "/help".into(), true, false);
     assert!(
         app.agents.get(&AgentId(0)).unwrap().session.hook_block_hold,
         "a local-UI slash command is not re-engagement and must keep the hold"
     );
-    let _ = dispatch_send_prompt_inner(&mut app, "a real prompt".into(), true, false, false);
+    let _ = dispatch_send_prompt_inner(&mut app, "a real prompt".into(), true, false);
     assert!(
         !app.agents.get(&AgentId(0)).unwrap().session.hook_block_hold,
         "a plain prompt submission releases the hold"
@@ -698,6 +718,7 @@ fn fork_args(worktree_override: Option<bool>, directive: Option<&str>) -> ForkAr
     ForkArgs {
         worktree_override,
         directive: directive.map(String::from),
+        ..Default::default()
     }
 }
 /// Build a single-agent app for the `/fork` dispatcher tests.
@@ -992,7 +1013,9 @@ fn enqueue_permission_with_enable_always_approve(
         args_expanded: false,
         desc_scroll: 0,
         subagent_label: None,
-        options_area_height: 0,
+        auto_review: None,
+        painted_rows: vec![],
+        pattern: String::new(),
         options_scroll_offset: 0,
     });
     response_rx
@@ -1128,7 +1151,9 @@ fn push_synthetic_permission(
         args_expanded: false,
         desc_scroll: 0,
         subagent_label: None,
-        options_area_height: 0,
+        auto_review: None,
+        painted_rows: vec![],
+        pattern: String::new(),
         options_scroll_offset: 0,
     };
     agent.permission_queue.push_back(state);
@@ -1154,4 +1179,64 @@ fn test_bal(usage_pct: f64) -> crate::views::credit_bar::CreditBalance {
         period_type: None,
         is_unified_billing_user: None,
     }
+}
+
+/// R-140: confirm (saved, and told to the session) every permission mode change `effects` asks for, as an accepting leader
+/// would; a change to more approval applies only then.
+pub(super) fn confirm_mode_changes(app: &mut AppView, effects: &[Effect]) {
+    dispatch_saved(app, effects);
+}
+
+/// R-146: dispatch a `Saved` result for every refusable permission mode change in `effects`; returns the effects those
+/// results asked for.
+pub(super) fn dispatch_saved(app: &mut AppView, effects: &[Effect]) -> Vec<Effect> {
+    use crate::app::actions::PermissionModePersist as P;
+    let mut out = vec![];
+    for effect in effects {
+        if let Effect::PersistPermissionMode {
+            before,
+            canonical,
+            persist: P::WithRollback(tab_mode) | P::Cycle(tab_mode),
+            ..
+        } = effect
+        {
+            let result = TaskResult::PermissionModeResolved {
+                tab: before.tab,
+                canonical,
+                request: before.request,
+                loosening: crate::app::actions::loosens(canonical, tab_mode, before),
+                tab_waits: crate::app::actions::approval_rank(canonical)
+                    > crate::app::actions::approval_rank(tab_mode),
+                result: crate::app::actions::PermissionModeResult::Saved { value: canonical },
+            };
+            out.extend(dispatch(Action::TaskComplete(result), app));
+        }
+    }
+    out
+}
+
+/// R-140: [`dispatch`] `action`, then confirm the permission mode changes it asked for; returns its effects.
+pub(super) fn dispatch_confirmed(action: Action, app: &mut AppView) -> Vec<Effect> {
+    let effects = dispatch(action, app);
+    confirm_mode_changes(app, &effects);
+    effects
+}
+
+/// R-112: the failed save of the mode change `effects` asked for, as the effect runner reports it.
+pub(super) fn mode_save_failed(effects: &[Effect], error: &str) -> TaskResult {
+    effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::PersistPermissionMode {
+                persist: crate::app::actions::PermissionModePersist::WithRollback(rollback),
+                before,
+                ..
+            } => Some(TaskResult::PermissionModeSaveFailed {
+                rollback,
+                before: *before,
+                error: crate::config_write_queue::WriteFailure::unqueued(error),
+            }),
+            _ => None,
+        })
+        .expect("a mode change with a rollback")
 }

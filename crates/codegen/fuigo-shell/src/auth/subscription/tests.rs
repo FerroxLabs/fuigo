@@ -2049,6 +2049,34 @@ async fn paste_prompt_is_silent_before_it_is_shown_and_flushes_through_the_excha
     }
 }
 
+/// Only entering the paste prompt discards waiting input: a code pasted after the prompt appeared, already queued when
+/// the reader starts, is the answer.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_code_pasted_after_the_paste_prompt_appears_is_read_even_before_the_reader_starts() {
+    use paste_pty::*;
+    let mut pty = pty();
+    let original = lflag(&pty.monitor);
+    let prompt = super::manual::Prompt::on(pty.slave);
+    write(&mut pty.master, b"fake-manual-code\n");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while queued(&pty.monitor) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let code = tokio::time::timeout(Duration::from_secs(5), prompt.code()).await;
+    assert_eq!(
+        code.ok().and_then(Result::ok).as_deref(),
+        Some("fake-manual-code")
+    );
+    drop(prompt);
+    assert!(echoed(&mut pty.master).is_empty(), "paste was echoed");
+    assert_eq!(queued(&pty.monitor), 0, "unread input left for the shell");
+    assert_eq!(lflag(&pty.monitor), original);
+}
+
 fn id_token(claims: serde_json::Value) -> String {
     format!(
         "h.{}.s",
@@ -2136,4 +2164,143 @@ async fn the_exchange_returns_the_display_identity_from_the_id_token_and_stores_
             None
         );
     }
+}
+
+/// Like [`server`], but each answer waits until a permit is added.
+async fn held_server(
+    provider: SubscriptionProvider,
+    account: &'static str,
+) -> (Server, Arc<tokio::sync::Semaphore>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (captured, held) = (requests.clone(), gate.clone());
+    let app = Router::new().route(
+        "/token",
+        post(move |Form(form): Form<HashMap<String, String>>| {
+            let (captured, held) = (captured.clone(), held.clone());
+            async move {
+                captured.lock().unwrap().push(form);
+                held.acquire().await.unwrap().forget();
+                axum::Json(response(provider, account))
+            }
+        }),
+    );
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let server = Server {
+        endpoint,
+        requests,
+        task,
+    };
+    (server, gate)
+}
+
+/// Sign in to `provider` as the TUI does, with a pasted code, against `endpoint`.
+async fn tui_sign_in(store: &SubscriptionStore, provider: SubscriptionProvider, endpoint: String) {
+    let attempt = LoginAttempt::start_superseding(store, provider, 0, Duration::ZERO)
+        .await
+        .unwrap()
+        .with_endpoint(endpoint);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send("fake-pasted-code".to_string()).unwrap();
+    flow::finish_for_tui(attempt, store, rx, false)
+        .await
+        .unwrap();
+}
+
+/// W-TUI-77: the exchange of an approved sign-in outlives its caller, so its save can come after a sign-out or a newer
+/// sign-in. Those supersede it. Esc alone does not, nor does anything done with the other provider: the token is kept.
+#[tokio::test]
+async fn w_tui_77_an_approved_sign_in_is_never_saved_after_a_sign_out_or_over_a_newer_one() {
+    let (mine, other) = (SubscriptionProvider::Xai, SubscriptionProvider::Chatgpt);
+    for (then, want) in [
+        ("esc", Some("late")),
+        ("sign out of the other provider", Some("late")),
+        ("sign in to the other provider", Some("late")),
+        ("sign out", None),
+        ("sign out of everything", None),
+        ("/logout or switch account", None),
+        ("sign in again", Some("newer")),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SubscriptionStore::new(temp.path());
+        let (server, gate) = held_server(mine, "late").await;
+        let caller = tokio::spawn({
+            let (store, endpoint) = (store.clone(), server.endpoint.clone());
+            async move { tui_sign_in(&store, mine, endpoint).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.requests.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        match then {
+            "esc" => {}
+            "sign out of the other provider" => store.logout(other, None).await.unwrap(),
+            "sign in to the other provider" => {
+                let newer = super::tests::server(move |_| response(other, "theirs")).await;
+                tui_sign_in(&store, other, newer.endpoint.clone()).await;
+            }
+            "sign out" => store.logout(mine, None).await.unwrap(),
+            "sign out of everything" => store.logout_all().await.unwrap(),
+            "/logout or switch account" => _ = store.supersede_sign_ins(mine),
+            "sign in again" => {
+                let newer = super::tests::server(move |_| response(mine, "newer")).await;
+                tui_sign_in(&store, mine, newer.endpoint.clone()).await;
+            }
+            other => panic!("{other}"),
+        }
+        gate.add_permits(1);
+        // The detached exchange holds the only other clone of the store: gone means saved or refused
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&store.write_faults) > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{then}: the exchange never ended"));
+        let saved = store.status(mine).await.unwrap();
+        let accounts: Vec<_> = saved
+            .iter()
+            .map(|s| (s.account.as_str(), s.selected))
+            .collect();
+        let want: Vec<_> = want.map(|account| (account, true)).into_iter().collect();
+        assert_eq!(accounts, want, "{then}");
+    }
+}
+
+/// R-197: a new sign-in supersedes the old one before it needs the callback port, then waits for that port, not forever.
+#[tokio::test]
+async fn a_new_sign_in_supersedes_the_old_one_first_then_waits_for_its_port() {
+    let provider = SubscriptionProvider::Chatgpt;
+    let temp = tempfile::tempdir().unwrap();
+    let store = SubscriptionStore::new(temp.path());
+    let old = LoginAttempt::start_superseding(&store, provider, 0, Duration::ZERO)
+        .await
+        .unwrap();
+    let port = attempt_parts(&old).0;
+    let before = store.sign_in_generation(provider);
+    let wait = Duration::from_millis(100);
+    let refused = LoginAttempt::start_superseding(&store, provider, port, wait).await;
+    assert!(matches!(refused, Err(SubscriptionError::Listener)));
+    assert_eq!(store.sign_in_generation(provider), before + 1);
+
+    let next = tokio::spawn({
+        let store = store.clone();
+        async move {
+            LoginAttempt::start_superseding(&store, provider, port, Duration::from_secs(10)).await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(store.sign_in_generation(provider), before + 2);
+    assert!(!next.is_finished(), "the old attempt holds the port");
+    drop(old);
+    assert_eq!(attempt_parts(&next.await.unwrap().unwrap()).0, port);
 }

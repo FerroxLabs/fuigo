@@ -352,7 +352,11 @@ pub(crate) fn apply_prompt_text(app: &mut AppView, agent_id: AgentId, text: Stri
         return;
     };
     agent.prompt.history_search.deactivate();
-    agent.prompt.set_text(&text);
+    if agent.prompt.dictated() && !text.trim().is_empty() {
+        agent.prompt.set_dictated_text(&text);
+    } else {
+        agent.prompt.set_text(&text);
+    }
     agent.prompt.clear_history();
     agent.prompt.set_cursor(text.len());
     agent.prompt.refresh_slash(&agent.session.models);
@@ -511,6 +515,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         app.voice_cmd_tx = Some(tx);
         app.voice_state = crate::app::app_view::VoiceState::Recording {
+            submit_snapshot: None,
             session: 1,
             hold: false,
             target: crate::app::app_view::VoiceTarget::Agent(id),
@@ -532,6 +537,7 @@ mod tests {
         app.voice_state = crate::app::app_view::VoiceState::ColdStart {
             hold: false,
             target: crate::app::app_view::VoiceTarget::Agent(id),
+            submit_snapshot: None,
         };
         assert!(prepare(&mut app, request).unwrap().is_none());
         assert!(

@@ -14,7 +14,7 @@ use super::queue::{
     retire_optimistic_echo,
 };
 use super::router::dispatch;
-use super::voice::{merge_prompt_with_voice_interim, voice_stop_on_submit};
+use super::voice::voice_stop_on_submit;
 use crate::app::actions::{Action, DoctorFixTarget, Effect};
 use crate::app::agent::{AgentCommand, AgentId, AgentState};
 use crate::app::agent_view::AgentView;
@@ -25,6 +25,7 @@ use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::SessionEvent;
 use crate::slash::command::DoctorRequest;
 use agent_client_protocol as acp;
+use fuigo_shell::extensions::prompt_meta::PromptText;
 use fuigo_telemetry::session_ctx::log_event;
 
 /// Shared by every submit guard that refuses while the session reconnects.
@@ -192,16 +193,78 @@ pub(super) fn refuse_on_failed_tab(agent: &mut AgentView, minimal: bool) -> bool
     true
 }
 
-pub(super) fn dispatch_send_prompt(app: &mut AppView, text: String) -> Vec<Effect> {
-    crate::unified_log::info(
-        "prompt.enqueue",
-        None,
-        Some(serde_json::json!({"len": text.len()})),
+pub(crate) fn runs_locally(text: &str) -> bool {
+    let text = text.trim();
+    text.starts_with('/') || crate::slash::commands::exit::is_exit_alias(text)
+}
+
+fn unknown_slash_hint(agent: &mut AgentView, text: &str) -> Option<String> {
+    let token = crate::slash::parse_invocation(text.trim())?.token;
+    let controller = &mut agent.prompt.slash_controller;
+    let registry = controller.registry();
+    if !registry.acp_catalog_seen
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-'))
+        || registry.knows(token)
+    {
+        return None;
+    }
+
+    // Rank just the command with the normal menu's visibility rules, leaving the live dropdown alone.
+    let query = format!("/{token}");
+    let suggestions = crate::slash::SlashState::default();
+    controller.refresh(&suggestions, &query, query.len(), &agent.session.models);
+    let mut hint = format!("Unknown command {query}.");
+    if let Some(row) = suggestions.snapshot().matches.first() {
+        hint.push_str(&format!(
+            " Did you mean {}?",
+            fuigo_tty_utils::untrusted(&row.display)
+        ));
+    }
+    hint.push_str(" Press Enter again to send it as text.");
+    Some(hint)
+}
+
+pub(in crate::app) fn confirm_unknown_slash(
+    agent: &mut AgentView,
+    text: String,
+    minimal: bool,
+) -> Option<PromptText> {
+    let dictated = agent.prompt.dictated() && agent.prompt.text().trim() == text.trim();
+    if dictated && !agent.prompt.dictated_after_typed_slash() {
+        return Some(PromptText::dictated(text));
+    }
+    if agent.prompt.take_unknown_slash_confirmation(&text) {
+        return Some(if dictated {
+            PromptText::dictated(text)
+        } else {
+            PromptText::literal(text)
+        });
+    }
+    if let Some(hint) = unknown_slash_hint(agent, &text) {
+        if minimal {
+            agent.scrollback.push_block(RenderBlock::system(hint));
+        } else {
+            agent.show_toast(&hint);
+        }
+        agent.prompt.arm_unknown_slash(text);
+        return None;
+    }
+    Some(if dictated {
+        PromptText::dictated(text)
+    } else {
+        text.into()
+    })
+}
+
+pub(super) fn dispatch_send_prompt(app: &mut AppView, prompt: PromptText) -> Vec<Effect> {
+    super::router::set_switch_source(Some("command"));
+    let effects = dispatch_send_prompt_inner(
+        app, prompt, /* consume_input */ true, /* is_follow_up */ false,
     );
-    dispatch_send_prompt_inner(
-        app, text, /* consume_input */ true, /* literal */ false,
-        /* is_follow_up */ false,
-    )
+    super::router::set_switch_source(None);
+    effects
 }
 
 /// Clear the active prompt into the stash (Esc Esc).
@@ -473,13 +536,12 @@ fn queued_text_rows(text: &str) -> String {
 /// `consume_input = false` (command palette or ArgPicker dispatch) preserves the draft, leaves images attached, and skips the history insert.
 /// The slash-registry resolution and the downstream `Effect`s are identical in both cases.
 ///
-/// `literal = true` (follow-up chip click) submits `text` straight to the model.
+/// A literal prompt (follow-up chip or confirmed unknown command) goes straight to the model.
 /// The slash-command and exit-alias branches are skipped so server- or model-controlled chip text can never execute a command.
 pub(super) fn dispatch_send_prompt_inner(
     app: &mut AppView,
-    text: String,
+    mut prompt: PromptText,
     consume_input: bool,
-    literal: bool,
     is_follow_up: bool,
 ) -> Vec<Effect> {
     // Submitting is a fresh intent that retires any pending double-press
@@ -488,13 +550,37 @@ pub(super) fn dispatch_send_prompt_inner(
     // E.g. a stale idle-Esc `ClearPrompt` shadows the next Esc, firing ClearPrompt|Rewind instead of the mid-turn Esc policy until TTL.
     // Cleared in the common funnel so every submit path is covered, before any early-return guard below
     app.pending_action = None;
-    // Promote the interim and hard-reset; merge only when consuming the composer
+    // Confirm the exact text that will be sent, including any promoted dictation.
     let interim = voice_stop_on_submit(app);
-    let text = if consume_input {
-        merge_prompt_with_voice_interim(text, interim)
-    } else {
-        text
-    };
+    if consume_input {
+        if let Some(interim) = interim {
+            let text = crate::voice::combine_prompt_with_voice_text(prompt.as_str(), &interim);
+            prompt = prompt.edited(text);
+        }
+        if !prompt.is_literal()
+            && let ActiveView::Agent(id) = app.active_view
+            && let Some(agent) = app.agents.get_mut(&id)
+        {
+            let Some(confirmed) =
+                confirm_unknown_slash(agent, prompt.text, app.screen_mode.is_minimal())
+            else {
+                return vec![];
+            };
+            prompt = confirmed;
+        }
+        crate::unified_log::info(
+            "prompt.enqueue",
+            None,
+            Some(serde_json::json!({"len": prompt.text.len()})),
+        );
+    }
+    if let ActiveView::Agent(id) = app.active_view
+        && let Some(agent) = app.agents.get_mut(&id)
+    {
+        agent.prompt.disarm_unknown_slash();
+    }
+    let literal = prompt.is_literal();
+    let text = &prompt.text;
 
     if app.reconnect_pending {
         app.show_toast(RECONNECTING_NOTICE);
@@ -509,9 +595,7 @@ pub(super) fn dispatch_send_prompt_inner(
         return vec![];
     };
     // A slash command is refused below only if it would queue, so `/new`, `/resume`, and `exit` still run
-    let runs_locally = !literal
-        && (text.trim().starts_with('/')
-            || crate::slash::commands::exit::is_exit_alias(text.trim()));
+    let runs_locally = !literal && runs_locally(text);
     if !runs_locally && refuse_if_load_failed(app, id) {
         return vec![];
     }
@@ -539,7 +623,9 @@ pub(super) fn dispatch_send_prompt_inner(
     // Scoped to `consume_input` sends: only those clear the draft, so only they can drop a not-yet-attached image
     // Draft-preserving sends (follow-up chip, slash-preserving) keep it in the draft for the next real send
     if consume_input && agent.paste_probe_in_flight > 0 {
-        agent.deferred_send = Some(crate::app::agent_view::AgentDeferredSend::SendPrompt);
+        agent.deferred_send = Some(crate::app::agent_view::AgentDeferredSend::SendPrompt(
+            prompt,
+        ));
         return vec![];
     }
 
@@ -547,7 +633,7 @@ pub(super) fn dispatch_send_prompt_inner(
     agent.ephemeral_tip.clear_on_submit();
 
     // Image chips are composer chrome: `[Image #1] explain /btw q` must ask `explain q`, not carry the marker to the model.
-    let slash_input = agent.prompt.submitted_text_without_image_chips(&text);
+    let slash_input = agent.prompt.submitted_text_without_image_chips(text);
     // The raw text decides command-ness, like the slash branch below; a stripped ` /btw q` hoists.
     let hoisted = if literal || text.trim().starts_with('/') {
         None
@@ -565,7 +651,10 @@ pub(super) fn dispatch_send_prompt_inner(
         // Up-arrow history recalls the message as typed, not the hoisted `/command` rewrite.
         agent.record_prompt_in_history(text.trim());
     }
-    let text = hoisted.unwrap_or(text);
+    if let Some(hoisted) = hoisted {
+        prompt.text = hoisted;
+    }
+    let text = &prompt.text;
     let trimmed = text.trim();
 
     let mut effects = Vec::new();
@@ -577,6 +666,7 @@ pub(super) fn dispatch_send_prompt_inner(
     if !literal
         && trimmed.starts_with('/')
         && let Some(invocation) = crate::slash::parse_invocation(trimmed)
+        && !crate::slash::commands::voice::is_talk(invocation.token, invocation.args)
         && agent
             .prompt
             .slash_controller
@@ -594,6 +684,9 @@ pub(super) fn dispatch_send_prompt_inner(
                 super::billing::open_restricted_command_upsell(agent, login_method_id_from_app);
             debug_assert!(opened, "no modal was open, so the upsell must open");
         }
+        if invocation.token.eq_ignore_ascii_case("voice") {
+            app.disable_voice_talk();
+        }
         return vec![];
     }
 
@@ -601,7 +694,7 @@ pub(super) fn dispatch_send_prompt_inner(
     // If the text starts with `/`, run it through the slash registry.
     // The registry resolves builtins, ACP-advertised commands, and unknown commands uniformly
     // Dispatch is the SOLE execution owner
-    // `literal` (chip click) skips this so chip text is never a command.
+    // Confirmed text and follow-up chips bypass pager slash execution.
     if !literal && trimmed.starts_with('/') {
         use crate::slash::command::{CommandExecCtx, CommandResult};
         use crate::slash::parse_invocation;
@@ -645,6 +738,9 @@ pub(super) fn dispatch_send_prompt_inner(
                     scheduler_background_loops: agent
                         .scheduler_background_loops
                         .unwrap_or(scheduler_background_loops_seed),
+                    scheduled_task_ids: Some(
+                        agent.session.scheduled_tasks.keys().cloned().collect(),
+                    ),
                 },
             };
 
@@ -653,7 +749,13 @@ pub(super) fn dispatch_send_prompt_inner(
                     let reg = agent.prompt.slash_controller.registry();
                     let is_builtin = reg.is_builtin(invocation.token);
                     // Bypasses only the menu-only hide (hard gates still return `None`); see `CommandRegistry::get_for_dispatch`
-                    let command = reg.get_for_dispatch(invocation.token).cloned();
+                    let command = reg.get_for_dispatch(invocation.token).cloned().or_else(|| {
+                        crate::slash::commands::voice::is_talk(invocation.token, invocation.args)
+                            .then(|| {
+                                std::sync::Arc::new(crate::slash::commands::voice::VoiceCommand)
+                                    as std::sync::Arc<dyn crate::slash::command::SlashCommand>
+                            })
+                    });
                     (is_builtin, command)
                 };
                 {
@@ -837,6 +939,7 @@ pub(super) fn dispatch_send_prompt_inner(
                             human_schedule: preview.human_schedule,
                             created_at: std::time::Instant::now(),
                             next_fire_at: preview.next_fire_at,
+                            paused: false,
                             tag: preview.tag,
                             last_subagent_id: None,
                         },
@@ -851,7 +954,7 @@ pub(super) fn dispatch_send_prompt_inner(
                     .recognized_token_ranges(&pass_text, &agent.session.models);
                 agent
                     .session
-                    .enqueue_prompt_with_skill_tokens(pass_text, skill_token_ranges);
+                    .enqueue_prompt_with_skill_tokens(pass_text.into(), skill_token_ranges);
             }
         }
         // Reaching here means the command queued or passed text through, a real submission
@@ -872,6 +975,11 @@ pub(super) fn dispatch_send_prompt_inner(
         }
         return dispatch(Action::Quit, app);
     } else {
+        // Nothing to send: no text and no image (a dictation preview that landed nothing can leave the box blank). A blank row would
+        // otherwise be queued, or sent to the model.
+        if trimmed.is_empty() && agent.prompt.images.is_empty() {
+            return effects;
+        }
         // ── Server-authoritative immediate send (plain prompt only) ──
         // A plain prompt typed while a turn is RUNNING is sent to the agent immediately instead of being held in the local drip-feed queue
         // The agent appends it to its authoritative `pending_inputs` (turn starts never overlap) and drives the drain via `fuigo/queue/changed`
@@ -906,7 +1014,7 @@ pub(super) fn dispatch_send_prompt_inner(
         let skill_token_ranges = agent
             .prompt
             .slash_controller
-            .recognized_token_ranges(&text, &agent.session.models);
+            .recognized_token_ranges(text, &agent.session.models);
 
         let immediate_server_send =
             immediate_server_send_eligible(agent, leader_mode) && agent.prompt.images.is_empty();
@@ -943,7 +1051,7 @@ pub(super) fn dispatch_send_prompt_inner(
             };
             let (drained_text, images, chips) = agent.prompt.drain_send_now_payload();
             // Chip ranges fit the composer text; keep them only when that is the text being sent
-            let chip_elements = if drained_text == text {
+            let chip_elements = if drained_text == *text {
                 chips
             } else {
                 Vec::new()
@@ -956,7 +1064,7 @@ pub(super) fn dispatch_send_prompt_inner(
             agent.clear_follow_ups();
             return interject::dispatch_send_prompt_now(
                 app,
-                text,
+                prompt,
                 images,
                 chip_elements,
                 image_notice,
@@ -974,6 +1082,15 @@ pub(super) fn dispatch_send_prompt_inner(
             // Self-originated: when this prompt becomes the running turn, the ACP gate must treat its deltas as ours, not another client's
             // Adoption happens via the `running_prompt_id` broadcast and the turn-start shim
             agent.note_self_originated_prompt(&prompt_id);
+            if prompt.is_literal() {
+                agent.pending_prompt_payloads.insert(
+                    prompt_id.clone(),
+                    crate::app::agent_view::SentPromptAttachments {
+                        text: prompt.clone(),
+                        ..Default::default()
+                    },
+                );
+            }
             // Plain image-free sends set no send-now cancel expectation: shell queue state and cancelTrigger decide the outcome
 
             if consume_input {
@@ -983,7 +1100,7 @@ pub(super) fn dispatch_send_prompt_inner(
                 // Clear the textarea and record up-arrow history (same as the local path's history insert)
                 agent.prompt.set_text("");
                 agent.note_draft_consumed();
-                agent.record_prompt_in_history(&text);
+                agent.record_prompt_in_history(text);
             }
 
             // A new prompt is taking over: the previous response's follow-up chips must not linger into it
@@ -995,7 +1112,14 @@ pub(super) fn dispatch_send_prompt_inner(
 
             // `agent` borrow ends here; push the optimistic echo via `app`.
             let sid_str = session_id.0.to_string();
-            push_server_queue_echo(app, agent_id, &sid_str, &prompt_id, &text, "prompt");
+            push_server_queue_echo(
+                app,
+                agent_id,
+                &sid_str,
+                &prompt_id,
+                prompt.clone(),
+                "prompt",
+            );
             crate::unified_log::info(
                 "prompt.send_server_authoritative",
                 Some(&sid_str),
@@ -1011,7 +1135,7 @@ pub(super) fn dispatch_send_prompt_inner(
             return vec![Effect::SendPrompt {
                 agent_id,
                 session_id,
-                text,
+                text: prompt,
                 prompt_id,
                 skill_token_ranges,
             }];
@@ -1019,7 +1143,7 @@ pub(super) fn dispatch_send_prompt_inner(
 
         agent
             .session
-            .enqueue_prompt_with_skill_tokens(text.clone(), skill_token_ranges);
+            .enqueue_prompt_with_skill_tokens(prompt.clone(), skill_token_ranges);
         agent.credit_limit_stashed_prompt = None;
         if consume_input {
             app.pending_image_notices
@@ -1052,7 +1176,7 @@ pub(super) fn dispatch_send_prompt_inner(
         // Skipped for modal-driven dispatch: the user didn't type these commands and shouldn't see them in up-arrow history.
         // `PassThrough`, `QueueCommand` and `InjectSkill` reach here, so a command recorded above would land twice.
         if consume_input && !recorded_as_command {
-            agent.record_prompt_in_history(&text);
+            agent.record_prompt_in_history(text);
         }
         maybe_drain_queue(agent, &mut app.pending_image_notices)
     };
@@ -1134,7 +1258,14 @@ pub(super) fn dispatch_send_bash_command(app: &mut AppView, command: String) -> 
         agent.note_draft_consumed();
 
         let sid_str = session_id.0.to_string();
-        push_server_queue_echo(app, agent_id, &sid_str, &prompt_id, &command, "bash");
+        push_server_queue_echo(
+            app,
+            agent_id,
+            &sid_str,
+            &prompt_id,
+            command.clone().into(),
+            "bash",
+        );
         crate::unified_log::info(
             "prompt.send_server_authoritative",
             Some(&sid_str),
@@ -1338,7 +1469,8 @@ pub(super) fn handle_prompt_response(
                 return vec![];
             }
         }
-        let was_cancelling = agent.session.state.is_cancelling()
+        let cancel_requested = agent.session.state.is_cancelling();
+        let was_cancelling = cancel_requested
             || matches!(
                 &result,
                 Ok(pr) if pr.stop_reason == acp::StopReason::Cancelled
@@ -1366,6 +1498,15 @@ pub(super) fn handle_prompt_response(
                 .as_str()
                 .map(str::to_string)
         });
+        // W-TUI-14 (R-428): a user's Stop, never a send-now, a policy end or a cancel only the wire names
+        let user_cancel = was_cancelling
+            && !send_now_cancel
+            && match wire_cancel_trigger.as_deref() {
+                Some(trigger) => {
+                    fuigo_shell::session::commands::CancelTrigger::is_user_gesture_name(trigger)
+                }
+                None => cancel_requested && wire_cancellation_category.is_none(),
+            };
         let wire_cancellation_context = result.as_ref().ok().and_then(|pr| {
             pr.meta
                 .as_ref()?
@@ -1504,7 +1645,7 @@ pub(super) fn handle_prompt_response(
         agent.session.finish_turn(&mut agent.scrollback);
 
         // Insert the session event message (skip TurnCompleted for bash-mode, which has no agent turn)
-        let event = match (&result, was_cancelling) {
+        let mut event = match (&result, was_cancelling) {
             (Ok(_), false) if agent.bash_turn => None,
             (Err(_), _) if dedicated_ux_shown => None,
             // `err` is already banner-formatted by `format_acp_error` at the producer, the single formatting owner
@@ -1535,6 +1676,18 @@ pub(super) fn handle_prompt_response(
                 )
             }
         };
+        // W-TUI-78: the turn's tokens, input plus output over every model call, from the reply's whole-prompt `_meta.usage`
+        if let Some(SessionEvent::TurnCompleted { tokens, .. }) = &mut event {
+            *tokens = result
+                .as_ref()
+                .ok()
+                .and_then(|r| r.meta.as_ref()?.get("usage").cloned())
+                .and_then(|u| {
+                    serde_json::from_value::<fuigo_shell::extensions::notification::PromptUsage>(u)
+                        .ok()
+                })
+                .and_then(|u| crate::app::turn_completion::usage_tokens(&u));
+        }
         crate::app::turn_completion::push_turn_terminal_marker(agent, event);
 
         let notification = match (&result, was_cancelling) {
@@ -1562,13 +1715,7 @@ pub(super) fn handle_prompt_response(
         drain_permission_queue_at_turn_end(agent);
 
         // Dismiss any active plan approval or review: the turn that produced it has completed, so the state is stale
-        agent.drop_parked_plan_request();
-        if let Some(mut pav) = agent.plan_approval_view.take() {
-            pav.send_stale_cancel();
-            agent.plan_next_comment_id = pav.next_comment_id;
-            agent.prompt.restore(pav.stashed_prompt);
-            agent.line_viewer = None;
-        }
+        agent.dismiss_turn_plan_review();
 
         agent.cancel_turn_view = None;
         agent.cancel_turn_buttons.clear();
@@ -1623,6 +1770,15 @@ pub(super) fn handle_prompt_response(
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| "Fuigo".into());
 
+                // REM/R5: a long turn's end also goes to a paired phone (W-REMOTE 3.5).
+                if kind == NotificationEventKind::TurnComplete
+                    && elapsed.is_some_and(|d| d >= crate::phone::push::LONG_TURN)
+                    && let Some(session) = &session_id
+                {
+                    app.phone
+                        .turn_done(session, agent.generated_session_title.as_deref());
+                }
+
                 app.deferred_notification = Some((
                     NotificationEvent {
                         kind,
@@ -1643,6 +1799,26 @@ pub(super) fn handle_prompt_response(
         // This must run before the reconnect and credit-limit early returns below, which skip the fetch gate entirely
         // A prior ghost would otherwise survive those paths
         agent.prompt.prompt_suggestion.clear();
+
+        // W-TUI-14 (R-428): the user stopped this turn, so a `/compact` queued behind it no longer runs; prompts still drain
+        // Any other end (completed, failed, policy) keeps the row, and it runs as before
+        if user_cancel {
+            let compacts: Vec<u64> = agent
+                .session
+                .pending_prompts
+                .iter()
+                .filter(|p| p.kind == crate::app::agent::QueueEntryKind::Command)
+                .map(|p| p.id)
+                .collect();
+            for id in &compacts {
+                agent.remove_local_queue_row(*id);
+            }
+            if !compacts.is_empty() {
+                agent.scrollback.push_block(RenderBlock::system(
+                    "Queued /compact removed: the turn was cancelled.".to_string(),
+                ));
+            }
+        }
 
         // Cancelled turns resume queue processing one item at a time through the same drain path as normal completions
         // `maybe_drain_queue` keeps the idle-only and editing-front guards so we do not send from under the user

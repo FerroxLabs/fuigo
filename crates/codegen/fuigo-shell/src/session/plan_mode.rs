@@ -325,6 +325,18 @@ impl PlanModeTracker {
         }
     }
 }
+/// How a plan-mode turn ends. Without `exit_plan_mode` (`[toolset] disabled`, `--disallowed-tools`) the user still leaves
+/// plan mode with Shift+Tab or the client's mode switch, so the model is told to hand the plan over in its reply.
+macro_rules! plan_turn_end {
+    () => {
+        "${%- if tools.by_kind.exit_plan %}\n\n\
+Your turn should only end with${%- if tools.by_kind.ask_user %} either ${{ tools.by_kind.ask_user }} to clarify \
+requirements or${%- endif %} ${{ tools.by_kind.exit_plan }} to present your plan to the user.\
+${%- else %}\n\n\
+End your turn with your plan. The user leaves plan mode when they want you to carry it out.\
+${%- endif %}"
+    };
+}
 /// Full plan mode reminder template (plan-file write rules and turn-ending tools).
 ///
 /// Returns a MiniJinja template string with `${{ tools.by_kind.X }}` and `${{ plan_path }}` / `${{ plan_has_content }}` placeholders.
@@ -337,7 +349,8 @@ impl PlanModeTracker {
 /// Tool name placeholders (`${{ tools.by_kind.edit }}`, etc.) are resolved automatically.
 /// The names come from the registry's map of `ToolKind` to client-facing name.
 pub(crate) fn plan_mode_reminder_full_template() -> &'static str {
-    "\
+    concat!(
+        "\
 Plan mode is active. Do not make any edits or writes to the system.
 
 ## Plan File:
@@ -350,10 +363,9 @@ using the ${{ tools.by_kind.edit }} tool.
 ${%- endif %}
 
 You should build your plan by writing to or editing this file. \
-Note that this is the only file you are allowed to edit.
-
-Your turn should only end with either ${{ tools.by_kind.ask_user }} to clarify \
-requirements or ${{ tools.by_kind.exit_plan }} to present your plan to the user."
+Note that this is the only file you are allowed to edit.",
+        plan_turn_end!()
+    )
 }
 /// Static string for alternating turns (when `reminder_count` is odd) to save tokens.
 /// No MiniJinja placeholders: plan path and tool names are only in the full reminder.
@@ -363,13 +375,14 @@ pub(crate) fn plan_mode_reminder_sparse_template() -> &'static str {
 /// Returns a MiniJinja template string injected when entering plan mode for the second or later time in the same session.
 /// Render via `TemplateRenderer::render_with_extra()` with `{ "plan_path": "..." }`.
 pub(crate) fn plan_mode_reentry_reminder_template() -> &'static str {
-    "\
+    concat!(
+        "\
 ## Returning to Plan Mode
 
 You are entering plan mode again after having previously exited it. \
-A plan file exists at ${{ plan_path }} from your previous planning session.
-
-Your turn should only end with either ${{ tools.by_kind.ask_user }} to clarify requirements or ${{ tools.by_kind.exit_plan }} to present your plan to the user."
+A plan file exists at ${{ plan_path }} from your previous planning session.",
+        plan_turn_end!()
+    )
 }
 /// Rejection message for an edit outside the plan file while plan mode is active.
 /// Returned as the tool result so the model knows the only editable path.
@@ -715,6 +728,36 @@ mod tests {
         assert!(!text.contains("AskUser"));
         assert!(!text.contains("FinishPlan"));
         assert!(!text.contains("${{"));
+    }
+    /// With the plan tools or the question tool removed, the reminders name neither, and still say how to end a turn.
+    #[test]
+    fn reminders_without_the_exit_or_question_tool() {
+        let only = |kinds: &[(ToolKind, &str)]| {
+            let tools = kinds.iter().map(|(k, n)| (*k, (*n).to_owned())).collect();
+            TemplateRenderer::new(tools, HashMap::new())
+        };
+        for template in [
+            plan_mode_reminder_full_template(),
+            plan_mode_reentry_reminder_template(),
+        ] {
+            let end = |r: &TemplateRenderer| {
+                let text = render(r, template, "/tmp/plan.md", true);
+                text.rsplit_once("\n\n").unwrap().1.to_owned()
+            };
+            assert_eq!(
+                end(&test_renderer()),
+                "Your turn should only end with either ask_user_question to clarify requirements or exit_plan_mode \
+                 to present your plan to the user."
+            );
+            assert_eq!(
+                end(&only(&[(ToolKind::ExitPlan, "exit_plan_mode")])),
+                "Your turn should only end with exit_plan_mode to present your plan to the user."
+            );
+            assert_eq!(
+                end(&only(&[(ToolKind::AskUser, "ask_user_question")])),
+                "End your turn with your plan. The user leaves plan mode when they want you to carry it out."
+            );
+        }
     }
     #[test]
     fn reentry_reminder_renders() {

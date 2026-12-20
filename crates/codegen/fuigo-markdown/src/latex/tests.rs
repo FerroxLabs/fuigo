@@ -151,6 +151,17 @@ fn left_right_and_spacing() {
     assert_eq!(inline("a \\quad b"), "a   b");
 }
 
+/// W-TUI-61: `\middle`, `\lvert`/`\rvert`/`\lVert`/`\rVert`, and a paired bare `|x|`.
+#[test]
+fn w_tui_61_middle_and_vert_delimiters() {
+    assert_eq!(inline("|x|"), "|x|");
+    assert_eq!(inline("\\left| x \\right|"), "| x |");
+    assert_eq!(inline("\\lvert x \\rvert"), "| x |");
+    assert_eq!(inline("\\lVert v \\rVert"), "‖ v ‖");
+    assert_eq!(inline("\\left( a \\middle| b \\right)"), "( a | b )");
+    assert_eq!(inline("\\left\\{ a \\middle\\| b \\right\\}"), "{ a ‖ b }");
+}
+
 #[test]
 fn named_function_operators() {
     assert_eq!(inline("\\sin(x) + \\cos(y)"), "sin(x) + cos(y)");

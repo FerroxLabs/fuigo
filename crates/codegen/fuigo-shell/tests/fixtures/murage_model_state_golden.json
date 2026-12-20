@@ -1,6 +1,6 @@
 {
   "name": "murage_model_state_golden",
-  "description": "Contract E.7 pin: the initialize response's _meta.modelState exactly as the live wire carried it. Captured (not hand-written) from the raw stdout of `fuigo --permission-mode default --no-memory agent --no-leader -m murage-model-b --reasoning-effort high stdio` at the commit before the conformance suite landed, served the two-model MockInferenceServer catalog that murage_conformance_acp.rs configures. The reference embedder reads _meta.modelState.currentModelId. Compared as serde_json::Value, so key order is irrelevant; any added, removed or renamed key is a contract change.",
+  "description": "Contract E.7 pin: the initialize response's _meta.modelState exactly as the live wire carried it. Captured (not hand-written) from the raw stdout of `fuigo --permission-mode default --no-memory agent --no-leader -m murage-model-b --reasoning-effort high stdio` at the commit before the conformance suite landed, served the two-model MockInferenceServer catalog that murage_conformance_acp.rs configures. The reference embedder reads _meta.modelState.currentModelId. Compared as serde_json::Value, so key order is irrelevant; any added, removed or renamed key is a contract change. totalContextTokens is 200000 (the R-54 unknown-window default), was 256000.",
   "modelState": {
     "currentModelId": "murage-model-b",
     "availableModels": [
@@ -8,7 +8,7 @@
         "modelId": "murage-model-a",
         "name": "murage-model-a",
         "_meta": {
-          "totalContextTokens": 256000,
+          "totalContextTokens": 200000,
           "agentType": "fuigo-build-plan",
           "supportsReasoningEffort": true,
           "reasoningEffort": "high",
@@ -34,7 +34,7 @@
         "modelId": "murage-model-b",
         "name": "murage-model-b",
         "_meta": {
-          "totalContextTokens": 256000,
+          "totalContextTokens": 200000,
           "agentType": "fuigo-build-plan"
         }
       }

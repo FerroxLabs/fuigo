@@ -38,6 +38,8 @@ pub struct LogEntry {
     pub method: String,
     pub path: String,
     pub body: Option<Value>,
+    /// The original chat-completions request bytes.
+    pub raw_body: Option<axum::body::Bytes>,
     pub authorization: Option<String>,
     /// Lowercase names in arrival order. Empty for the GET endpoints.
     pub headers: Vec<(String, String)>,
@@ -82,6 +84,18 @@ impl RequestLog {
         authorization: Option<&str>,
         headers: Vec<(String, String)>,
     ) {
+        self.record_with_raw(method, path, body, authorization, headers, None);
+    }
+
+    fn record_with_raw(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        authorization: Option<&str>,
+        headers: Vec<(String, String)>,
+        raw_body: Option<axum::body::Bytes>,
+    ) {
         self.count.fetch_add(1, Ordering::SeqCst);
         if !self.keep_entries.load(Ordering::SeqCst) {
             return;
@@ -94,6 +108,7 @@ impl RequestLog {
             method: method.to_string(),
             path: path.to_string(),
             body: body.cloned(),
+            raw_body,
             authorization: authorization.map(String::from),
             headers,
             at: std::time::SystemTime::now(),
@@ -257,7 +272,6 @@ enum StartupFetchStall {
     None,
     Delay(Duration),
     Hang,
-    Held,
 }
 
 pub struct MockInferenceServer {
@@ -445,7 +459,7 @@ impl MockInferenceServer {
         self.set_settings(json!({ "allow_access": true }));
     }
 
-    /// Stand in for a black-holed backend.
+    /// Stand in for a black-holed backend, until the stall is changed or cleared.
     pub fn set_hang(&self, hang: bool) {
         *self.startup_fetch_stall.write().unwrap() = if hang {
             StartupFetchStall::Hang
@@ -456,14 +470,6 @@ impl MockInferenceServer {
 
     pub fn set_startup_fetch_delay(&self, delay: Duration) {
         *self.startup_fetch_stall.write().unwrap() = StartupFetchStall::Delay(delay);
-    }
-
-    /// Like [`Self::set_hang`], but [`Self::clear_startup_fetch_stall`] then answers the requests that are waiting.
-    pub fn hold_startup_fetch(&self) {
-        *self
-            .startup_fetch_stall
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = StartupFetchStall::Held;
     }
 
     pub fn clear_startup_fetch_stall(&self) {
@@ -711,25 +717,19 @@ impl MockInferenceServer {
     }
 
     async fn apply_startup_fetch_stall(
-        stall: StartupFetchStall,
-        now: &std::sync::RwLock<StartupFetchStall>,
-    ) {
-        match stall {
+        stall: &std::sync::RwLock<StartupFetchStall>,
+    ) -> StartupFetchStall {
+        let now = *stall.read().unwrap();
+        match now {
             StartupFetchStall::None => {}
             StartupFetchStall::Delay(delay) => tokio::time::sleep(delay).await,
-            StartupFetchStall::Hang => std::future::pending().await,
-            StartupFetchStall::Held => {
-                let held = || {
-                    let now = now
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    matches!(*now, StartupFetchStall::Held)
-                };
-                while held() {
+            StartupFetchStall::Hang => {
+                while matches!(*stall.read().unwrap(), StartupFetchStall::Hang) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }
         }
+        now
     }
 
     fn build_router(
@@ -774,20 +774,25 @@ impl MockInferenceServer {
         Router::new()
             .route(
                 "/v1/chat/completions",
-                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                post(move |headers: HeaderMap, raw: axum::body::Bytes| {
                     let log = log_cc.clone();
                     let mode = mode_cc.clone();
                     let overrides = overrides_cc.clone();
                     let agent_turns = agent_turns_cc.clone();
                     let delay = delay_cc.clone();
                     async move {
+                        let body = match Json::<Value>::from_bytes(&raw) {
+                            Ok(Json(body)) => body,
+                            Err(error) => return error.into_response(),
+                        };
                         let auth = Self::extract_auth(&headers);
-                        log.record(
+                        log.record_with_raw(
                             "POST",
                             "/v1/chat/completions",
                             Some(&body),
                             auth.as_deref(),
                             Self::headers_vec(&headers),
+                            Some(raw),
                         );
 
                         let request =
@@ -1013,9 +1018,7 @@ impl MockInferenceServer {
                         let served = served_models.clone();
                         async move {
                             log.record("GET", "/v1/models", None, None, Vec::new());
-                            let now = stall;
-                            let stall = *now.read().unwrap();
-                            Self::apply_startup_fetch_stall(stall, &now).await;
+                            let stall = Self::apply_startup_fetch_stall(&stall).await;
                             if !matches!(stall, StartupFetchStall::None) {
                                 served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
@@ -1042,9 +1045,7 @@ impl MockInferenceServer {
                         let served = served_settings.clone();
                         async move {
                             log.record("GET", "/v1/settings", None, None, Vec::new());
-                            let now = stall;
-                            let stall = *now.read().unwrap();
-                            Self::apply_startup_fetch_stall(stall, &now).await;
+                            let stall = Self::apply_startup_fetch_stall(&stall).await;
                             if !matches!(stall, StartupFetchStall::None) {
                                 served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }

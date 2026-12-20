@@ -449,6 +449,8 @@ You configure flush under `[compaction]`, not `[memory]`, because it is a compac
 
 You configure pruning under `[compaction]`, not `[memory]`, because it is a compaction behavior.
 
+Once the conversation, with the tool descriptions and images sent along, fills more than half of the model's context window, Fuigo shortens older tool results in what it sends: a result longer than 4,000 characters keeps only its first and last 1,500, and a result more than about ten turns old is replaced by a short note. The newest three turns are always sent whole. This stays on until the conversation is compacted or gets smaller, and the set of shortened results changes only once every five turns, so the provider's prompt cache keeps working.
+
 | Key | Default | Description |
 |-----|---------|-------------|
 | `enabled` | `true` | Enable tool-result pruning |
@@ -456,7 +458,7 @@ You configure pruning under `[compaction]`, not `[memory]`, because it is a comp
 | `soft_trim_threshold` | `4000` | Character threshold above which old tool results are soft-trimmed |
 | `soft_trim_head` | `1500` | Characters kept from the start of a soft-trimmed result |
 | `soft_trim_tail` | `1500` | Characters kept from the end of a soft-trimmed result |
-| `hard_clear_age_turns` | `10` | Turn age after which tool results are replaced with a placeholder |
+| `hard_clear_age_turns` | `10` | Turn age after which tool results are replaced with a placeholder, whatever the size of the conversation. Happens every fifth turn, so up to four turns later |
 
 ---
 
@@ -508,3 +510,10 @@ $EDITOR ~/.fuigo/memory/MEMORY.md
 RUST_LOG=debug FUIGO_LOG_FILE=/tmp/fuigo.log fuigo
 grep "memory" /tmp/fuigo.log
 ```
+
+
+## Importing Claude Code Memory Notes
+
+If you used Claude Code in the same folder, `/import-claude` also offers its memory notes. It reads the Markdown files in `~/.claude/projects/<folder>/memory/` (the `MEMORY.md` index is skipped; nothing is changed there) and lists each as a row under "Memory notes" in the import window. Each selected note is appended to this workspace's `MEMORY.md` under the heading `## Imported from Claude: <file name>`, through the same atomic, owner-only write as `/remember`. Running the import again skips notes already imported.
+
+A note that looks like it holds a credential, or an instruction override, starts unselected and is marked in the list; the memory store refuses such a note even if you select it. `CLAUDE.md` is not imported: Fuigo already reads it as project instructions.

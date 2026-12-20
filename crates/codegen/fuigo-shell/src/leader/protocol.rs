@@ -1,3 +1,8 @@
+#[cfg(feature = "test-support")]
+pub use crate::peer_inbox::xpeer::test_support;
+pub use crate::peer_inbox::xpeer::{LeaderService, MachineGrant, ServingDirectory, VerifiedOrigin};
+pub use fuigo_peer::host::{PairRef, RemoteDisplay, parse_remote_target};
+
 use std::io;
 use std::path::PathBuf;
 
@@ -188,6 +193,7 @@ pub const LEADER_OWNER_TOKEN_METHOD: &str = "_fuigo/leader/owner_token";
 /// (somebody else does, or a departed owner's grace window is open) or `"none"` (nobody does). Typed session requests carry
 /// it in `_meta`, extension requests and notifications in `params`. Only the leader writes it: every client-supplied value
 /// is stripped first, and the agent trusts nothing else in leader mode.
+pub(crate) const LEADER_MACHINE_OWNER_KEY: &str = "fuigo/leaderMachineOwner";
 pub const LEADER_OWNER_STATE_KEY: &str = "fuigo/leaderOwnerState";
 /// On `fuigo/yolo_mode_changed`: the ids of the sessions the sender owns (the only ones the change may touch).
 /// Client to agent extension request `{ "sessionId": .. }`: succeeds when the caller may change the session (its owner in
@@ -294,6 +300,12 @@ pub struct ClientCapabilities {
     /// When true, the leader injects `clientUserMessageEcho: true` so the answer travels with the session.
     #[serde(default)]
     pub user_message_echo: bool,
+
+    /// R-449: whether this client draws MCP image thumbnails (`fuigo/inlineImagePreviews`). When true the leader injects
+    /// `clientInlineImagePreviews: true` so the session saves previews only for a client that shows them.
+    /// Not written when false, so the frozen unpaired wire bytes of a client that does not draw are unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inline_image_previews: bool,
 
     /// P142: whether this client shows the leader's one-off process notices ([`LEADER_NOTICE_METHOD`]). The leader
     /// runs the agent, so a notice the agent prints (an old memory folder it did not move, uploads it withheld) goes
@@ -439,6 +451,107 @@ pub enum ControlPayload {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClientXpeer {
+    OfferService {
+        generation: u64,
+    },
+    Withdraw {
+        generation: u64,
+    },
+    Owner {
+        generation: u64,
+        session: String,
+        on: bool,
+        auto_answer: bool,
+    },
+    Invalidate {
+        generation: u64,
+        origin: VerifiedOrigin,
+    },
+    Route {
+        generation: u64,
+        origin: VerifiedOrigin,
+    },
+    Checked {
+        generation: u64,
+        id: u64,
+        grant: Option<MachineGrant>,
+    },
+    Inbound {
+        generation: u64,
+        id: u64,
+        origin: VerifiedOrigin,
+        op: Box<fuigo_peer::Op>,
+    },
+    Result {
+        generation: u64,
+        id: u64,
+        reply: fuigo_peer::Reply,
+    },
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ServerXpeer {
+    Ready {
+        generation: u64,
+        host: fuigo_peer::HostId,
+    },
+    Serve {
+        generation: u64,
+        host: fuigo_peer::HostId,
+    },
+    StopServing {
+        generation: u64,
+    },
+    Check {
+        generation: u64,
+        id: u64,
+        origin: VerifiedOrigin,
+    },
+    Outbound {
+        generation: u64,
+        id: u64,
+        origin: VerifiedOrigin,
+        op: Box<fuigo_peer::Op>,
+    },
+    Result {
+        generation: u64,
+        id: u64,
+        reply: fuigo_peer::Reply,
+    },
+}
+
+impl ClientXpeer {
+    pub(crate) fn generation(&self) -> u64 {
+        match self {
+            Self::OfferService { generation, .. }
+            | Self::Withdraw { generation, .. }
+            | Self::Owner { generation, .. }
+            | Self::Invalidate { generation, .. }
+            | Self::Route { generation, .. }
+            | Self::Checked { generation, .. }
+            | Self::Inbound { generation, .. }
+            | Self::Result { generation, .. } => *generation,
+        }
+    }
+}
+
+impl ServerXpeer {
+    pub(crate) fn generation(&self) -> u64 {
+        match self {
+            Self::Ready { generation, .. }
+            | Self::Serve { generation, .. }
+            | Self::StopServing { generation, .. }
+            | Self::Check { generation, .. }
+            | Self::Outbound { generation, .. }
+            | Self::Result { generation, .. } => *generation,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
     Register {
@@ -454,7 +567,11 @@ pub enum ClientMessage {
         request_id: String,
         command: ControlCommand,
     },
-    Ping,
+    Ping {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        xpeer_v1: bool,
+    },
+    Xpeer(ClientXpeer),
     Disconnect,
 }
 
@@ -514,6 +631,7 @@ pub enum ServerMessage {
         result: Result<ControlPayload, ControlError>,
     },
     Pong,
+    Xpeer(ServerXpeer),
     Error {
         code: i32,
         message: String,
@@ -541,6 +659,7 @@ pub enum ServerMessage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumIter)]
 pub(crate) enum InternalMethod {
     AuthCleared,
+    ClientGone,
     EvictSessions,
     ReloadAllMcpServers,
     ReloadModels,
@@ -554,6 +673,7 @@ impl InternalMethod {
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::AuthCleared => "fuigo/internal/auth_cleared",
+            Self::ClientGone => "fuigo/internal/client_gone",
             Self::EvictSessions => "fuigo/internal/evict_sessions",
             Self::ReloadAllMcpServers => "fuigo/internal/reload_all_mcp_servers",
             Self::ReloadModels => "fuigo/internal/reload_models",
@@ -678,7 +798,7 @@ mod tests {
             () = tokio::time::sleep(Duration::from_millis(10)) => {}
         }
         client.write_all(tail).await.unwrap();
-        write_message(&mut client, &ClientMessage::Ping)
+        write_message(&mut client, &ClientMessage::Ping { xpeer_v1: false })
             .await
             .unwrap();
 
@@ -696,7 +816,10 @@ mod tests {
             reader.read_message::<ClientMessage>(),
         )
         .await;
-        assert!(matches!(got, Ok(Ok(ClientMessage::Ping))), "got {got:?}");
+        assert!(
+            matches!(got, Ok(Ok(ClientMessage::Ping { xpeer_v1: false }))),
+            "got {got:?}"
+        );
     }
 
     /// Frames that arrive in one write are all delivered, in order, even when one read pulls in several.
@@ -893,6 +1016,54 @@ mod tests {
             let received = read_frame(&mut server).await.unwrap();
             assert_eq!(received, format!("message {}", i).as_bytes());
         }
+    }
+
+    #[tokio::test]
+    async fn unpaired_bytes() {
+        let client = ClientCapabilities::default();
+        let leader = LeaderCapabilities {
+            control_v1: true,
+            runtime_cpu_profile: true,
+            profile_formats: vec![ProfileArtifactFormat::Svg],
+            workspace_exposure: true,
+            relaunch_v1: true,
+            downgrade_stop_v1: true,
+        };
+        let mut bytes = Vec::new();
+        write_message(
+            &mut bytes,
+            &ClientMessage::Register {
+                client_type: "pager".into(),
+                mode: ClientMode::Stdio,
+                capabilities: client.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        write_message(
+            &mut bytes,
+            &ServerMessage::Registered {
+                client_id: 7,
+                ready: true,
+                leader_protocol_version: Some(LEADER_PROTOCOL_VERSION),
+                leader_binary_version: Some("1.2.3".into()),
+                leader_capabilities: Some(leader.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        write_message(&mut bytes, &client).await.unwrap();
+        write_message(&mut bytes, &leader).await.unwrap();
+        write_message(&mut bytes, &ClientMessage::Ping { xpeer_v1: false })
+            .await
+            .unwrap();
+        write_message(&mut bytes, &ServerMessage::Pong)
+            .await
+            .unwrap();
+        crate::assert_g0(
+            bytes,
+            "90a3d65e8fe44d4ae525c6166ef5700015a9cf8f1a265cc0f29ddef49a8b84ad",
+        );
     }
 
     #[test]
@@ -1144,4 +1315,24 @@ mod tests {
         let parsed: ShutdownReason = serde_json::from_str("\"auto_update\"").unwrap();
         assert_eq!(parsed, ShutdownReason::AutoUpdate);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn owner_and_server_differ_legacy_ping_ignores_optional_negotiation() {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum OldClient {
+        Ping,
+    }
+    let request = ClientMessage::Ping { xpeer_v1: true };
+    let encoded = serde_json::to_string(&request).unwrap();
+    assert!(matches!(
+        serde_json::from_str::<OldClient>(&encoded),
+        Ok(OldClient::Ping)
+    ));
+    assert!(matches!(
+        serde_json::from_str::<ClientMessage>(r#"{"type":"ping"}"#),
+        Ok(ClientMessage::Ping { xpeer_v1: false })
+    ));
 }

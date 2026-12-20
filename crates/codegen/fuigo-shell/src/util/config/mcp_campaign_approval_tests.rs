@@ -450,3 +450,159 @@ fn the_approval_notice_is_cleaned_and_capped() {
         notice.chars().count()
     );
 }
+
+/// R-115 (c): the macOS Seatbelt denial (EPERM) counts as a sandbox denial, like the Linux bwrap errors.
+#[test]
+fn r115_sandbox_denial_matcher_takes_seatbelt_eperm() {
+    for text in [
+        "Operation not permitted (os error 1)",
+        "Permission denied (os error 13)",
+        "Read-only file system (os error 30)",
+        "Device or resource busy (os error 16)",
+    ] {
+        assert!(denial_text(text), "{text}");
+    }
+    assert!(!denial_text("No space left on device (os error 28)"));
+}
+
+/// R-130 (4), Fable R3 M5: the denial is judged on the io error's kind where the chain carries one, whatever its text;
+/// the text match is only the fallback for a chain with no io error.
+#[test]
+fn r130_sandbox_denial_is_matched_on_the_io_error_kind() {
+    use std::io::{Error, ErrorKind};
+    for kind in [
+        ErrorKind::PermissionDenied,
+        ErrorKind::ReadOnlyFilesystem,
+        ErrorKind::ResourceBusy,
+    ] {
+        let error = anyhow::Error::new(Error::new(kind, "refused")).context("saving config.toml");
+        assert!(denied_write(&error), "{kind:?}");
+    }
+    let eperm = anyhow::Error::new(Error::from_raw_os_error(1));
+    assert!(denied_write(&eperm), "EPERM");
+    let not_found =
+        anyhow::Error::new(Error::new(ErrorKind::NotFound, "Permission denied")).context("saving");
+    assert!(
+        !denied_write(&not_found),
+        "a kind other than a denial is not one"
+    );
+    assert!(denied_write(&anyhow::anyhow!(
+        "rename: Operation not permitted"
+    )));
+    assert!(!denied_write(&anyhow::anyhow!("No space left on device")));
+}
+
+const SANDBOXED_ENABLE_CHILD: &str = "FUIGO_TEST_SANDBOXED_CAMPAIGN_ENABLE";
+
+#[test]
+fn r115_sandboxed_enable_child() {
+    let Some(mode) = std::env::var_os(SANDBOXED_ENABLE_CHILD) else {
+        return;
+    };
+    fuigo_sandbox::set_configured_profile("workspace");
+    let cwd = tempfile::tempdir().unwrap();
+    let (approval, _) = campaign_approval_shown("fresh", cwd.path());
+    assert!(disabled_mcp_server_names(cwd.path()).contains("fresh"));
+    // R-123 (3): the session's enable path sends its notices to the session; the CLI's prints them on stderr
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let saved = if mode == "cli" {
+        block_on(save_mcp_server_enabled_cli(
+            "fresh",
+            true,
+            cwd.path(),
+            approval,
+        ))
+    } else {
+        block_on(crate::extensions::mcp::save_enabled_notifying(
+            &tx,
+            "fresh",
+            cwd.path(),
+            approval,
+        ))
+    };
+    if let Err(error) = saved {
+        println!("ENABLE-FAILED: {error:#}");
+        return;
+    }
+    assert!(!disabled_mcp_server_names(cwd.path()).contains("fresh"));
+    println!("ENABLED-FOR-SESSION");
+    while let Ok(cmd) = rx.try_recv() {
+        if let crate::session::SessionCommand::NotifyConfigNotice { notice } = cmd {
+            println!("NOTICE: {notice}");
+        }
+    }
+}
+
+/// R-115 (2): in a sandboxed Linux session a write denial on config.toml keeps the enable and the campaign fingerprint for
+/// this process, shows the session-only notice, and never raises the error; the file stays as it was.
+#[cfg(target_os = "linux")]
+#[test]
+fn r115_campaign_enable_under_a_config_write_denial_is_kept_for_the_session() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    if !std::process::Command::new("bwrap")
+        .args(["--bind", "/", "/", "--", "true"])
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        assert!(
+            std::env::var_os("SANDBOX_E2E_REQUIRE_ENFORCEMENT").is_none(),
+            "bubblewrap required for the write-denied config"
+        );
+        return;
+    }
+    for mode in ["session", "cli"] {
+        sandboxed_enable_in_a_bwrap_child(mode);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sandboxed_enable_in_a_bwrap_child(mode: &str) {
+    let home = fuigo_test_support::FuigoHome::new();
+    let config = home.path().join("config.toml");
+    let body = user_config("\"--a\"");
+    std::fs::write(&config, &body).unwrap();
+    let output = fuigo_test_support::env::clean_command("bwrap")
+        .args([
+            "--bind",
+            "/",
+            "/",
+            "--dev-bind",
+            "/dev",
+            "/dev",
+            "--ro-bind",
+        ])
+        .arg(&config)
+        .arg(&config)
+        .arg("--")
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "util::config::mcp::campaign_approval_tests::r115_sandboxed_enable_child",
+            "--nocapture",
+        ])
+        .env("FUIGO_HOME", home.path())
+        .env(SANDBOXED_ENABLE_CHILD, mode)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("ENABLED-FOR-SESSION"), "{stdout}\n{stderr}");
+    // R-123 (3): the notice reaches the session's notice UI (a `NotifyConfigNotice` the client is sent), and a CLI
+    // enable with no session keeps its stderr line
+    let line = "MCP server `fresh`: approved for this session; not saved (sandbox)";
+    if mode == "cli" {
+        assert!(
+            stderr.contains(&format!("warning: {line}")),
+            "{stdout}\n{stderr}"
+        );
+    } else {
+        assert!(
+            stdout.contains(&format!("NOTICE: {line}")),
+            "{stdout}\n{stderr}"
+        );
+    }
+    assert_eq!(body, std::fs::read_to_string(&config).unwrap());
+}

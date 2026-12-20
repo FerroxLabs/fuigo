@@ -68,8 +68,11 @@ pub fn spawn_agent_local_with_config(agent_config: AgentConfig) -> AgentPipes {
 
     let auth_manager = Arc::new(agent_config.create_auth_manager());
     let (gw_tx, gw_rx) = tokio::sync::mpsc::unbounded_channel();
-    let agent = MvpAgent::new(GatewaySender::new(gw_tx), &agent_config, auth_manager, None)
+    let mut agent = MvpAgent::new(GatewaySender::new(gw_tx), &agent_config, auth_manager, None)
         .expect("valid config");
+    if let Some(memory) = agent_config.memory_config.clone() {
+        agent.set_memory_config(memory);
+    }
 
     // The production wiring (`agent_side_connection`), so a test sees what a client of the real binary sees.
     let (agent_conn, agent_io) = fuigo_shell::agent::credential_scrub::agent_side_connection(
@@ -124,6 +127,19 @@ pub async fn connect_client_with_meta<C>(
 where
     C: acp::Client + 'static,
 {
+    connect_client_with_terminal(client, client_type, pipes, extra_meta, false).await
+}
+
+pub async fn connect_client_with_terminal<C>(
+    client: C,
+    client_type: &str,
+    pipes: AgentPipes,
+    extra_meta: serde_json::Map<String, serde_json::Value>,
+    terminal: bool,
+) -> (acp::ClientSideConnection, acp::InitializeResponse)
+where
+    C: acp::Client + 'static,
+{
     let AgentPipes {
         to_agent,
         from_agent,
@@ -142,7 +158,7 @@ where
                 .client_capabilities(
                     acp::ClientCapabilities::new()
                         .fs(acp::FileSystemCapabilities::new())
-                        .terminal(false),
+                        .terminal(terminal),
                 )
                 .meta(
                     json!({

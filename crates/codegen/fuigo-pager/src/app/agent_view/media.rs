@@ -599,9 +599,14 @@ impl AgentView {
             self.inline_media_hits
                 .mermaid_sources
                 .push(button.text.clone());
+            let kind = if button.label == crate::scrollback::blocks::copy_rows::COPY_AS_TSV {
+                AffordanceKind::CopyHtml
+            } else {
+                AffordanceKind::CopyText
+            };
             self.inline_media_hits
                 .mermaid_buttons
-                .push((hit, AffordanceKind::CopyText, idx));
+                .push((hit, kind, idx));
         }
     }
 
@@ -895,6 +900,16 @@ impl AgentView {
                     );
                 }
             }
+            AffordanceKind::CopyHtml => {
+                // The TSV keeps one row per line and one cell per tab (copy_rows strips both from cells)
+                let rows: Vec<Vec<String>> = source
+                    .split('\n')
+                    .map(|row| row.split('\t').map(str::to_owned).collect())
+                    .collect();
+                let html = fuigo_pager_render::clipboard::table_html(&rows);
+                let delivery = fuigo_pager_render::clipboard::try_set_html(&html, &source);
+                self.show_toast_ticks(delivery.toast_message().as_ref(), delivery.toast_ticks());
+            }
             AffordanceKind::Open | AffordanceKind::CopyPath => {
                 let action = if matches!(kind, AffordanceKind::Open) {
                     crate::app::mermaid_worker::MermaidClickAction::Open
@@ -995,6 +1010,64 @@ mod tests {
             fps: 1.0,
             finished: false,
         }
+    }
+
+    /// W-TUI-97: the table's existing block copy (`[Copy as TSV]`) sets an HTML table of escaped cell text through
+    /// `try_set_html`, with the TSV as the plain flavour; a cell's markup or link never becomes a tag.
+    #[test]
+    fn w_tui_97_table_block_copy_sets_escaped_html_and_text() {
+        use crate::scrollback::blocks::markdown_content::MarkdownContent;
+        use crate::scrollback::blocks::mermaid_content::copy_row_button_cols;
+        use crate::scrollback::render::DiagramAffordancePlacement;
+        use fuigo_pager_render::clipboard::test_support::{capture_html_copies, take_html_copies};
+        let _theme = crate::theme::cache::pin_theme();
+        let content = MarkdownContent::new(
+            "| name | note |\n| --- | --- |\n| a < b & \"c\" | [t](https://x.example) |\n",
+        );
+        let (_, copy) = content
+            .copy_row_specs()
+            .into_iter()
+            .next()
+            .expect("the table has a copy row");
+        let button = copy
+            .buttons
+            .iter()
+            .position(|b| b.label == "[Copy as TSV]")
+            .expect("a [Copy as TSV] button");
+        let button_count = copy.buttons.len();
+        let tsv = copy.buttons[button].text.clone();
+        let col = copy_row_button_cols(&copy)[button];
+        let mut agent = make_agent();
+        let rect = ratatui::layout::Rect::new(0, 0, 120, 1);
+        let mut buf = ratatui::buffer::Buffer::empty(rect);
+        agent.paint_diagram_affordances(
+            &mut buf,
+            vec![DiagramAffordancePlacement {
+                screen_rect: rect,
+                source: String::new(),
+                copy: Some(copy),
+            }],
+            &crate::theme::Theme::current(),
+        );
+        capture_html_copies();
+        let _ = agent.handle_inline_media_click(col, 0);
+        let copies = take_html_copies();
+        assert_eq!(copies.len(), 1, "one HTML copy");
+        let (html, text) = &copies[0];
+        assert_eq!(text, &tsv, "the plain flavour is the TSV");
+        assert!(
+            html.contains("<td>a &lt; b &amp; &quot;c&quot;</td><td>t</td>"),
+            "html = {html}"
+        );
+        assert!(
+            html.starts_with("<table><tr><th>name</th>"),
+            "html = {html}"
+        );
+        assert!(
+            !html.contains("<a") && !html.contains("href"),
+            "html = {html}"
+        );
+        assert_eq!(button_count, 2, "no third [Copy as HTML] button");
     }
 
     // -- Negative-cache identity ---------------------------------------------
@@ -1401,5 +1474,44 @@ mod tests {
             before + 1,
             "closing the image viewer must purge after the image drops"
         );
+    }
+
+    /// R-449: the MCP thumbnail goes through the same inline-media path as generated images: Kitty
+    /// transmit + place escapes on a Kitty-protocol terminal, nothing on a terminal without graphics.
+    #[test]
+    fn mcp_image_thumbnail_emits_kitty_escapes_and_nothing_without_graphics() {
+        use crate::scrollback::block::BlockContent;
+        use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1.mcp.png");
+        image::RgbaImage::from_pixel(40, 20, image::Rgba([1, 2, 3, 255]))
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap();
+        let mut block = crate::scrollback::blocks::tool::UseToolCallBlock::new("pw__shot");
+        block.image_ref = crate::prompt_images::ScrollbackImageRef::from_path(&path);
+        // The overlay check reads the process-wide minimal-mode switch; hold the lock its tests flip it under.
+        let _modes = crate::theme::cache::pin_theme();
+        let kitty = set_protocol_for_test(GraphicsProtocol::Kitty);
+        let placement = crate::scrollback::render::InlineMediaPlacement {
+            info: block.inline_media().expect("thumbnail"),
+            screen_rect: ratatui::layout::Rect::new(0, 0, 20, 6),
+            full_rows: 6,
+            top_crop_rows: 0,
+            filepath_screen_rect: None,
+            open_button_screen_rect: None,
+            has_button_row: true,
+        };
+        {
+            let mut agent = make_agent();
+            let esc = agent.build_inline_media_escapes(&placement).unwrap();
+            assert!(esc.contains("a=t"), "transmits: {esc:?}");
+            assert!(esc.contains("a=p"), "places: {esc:?}");
+        }
+        drop(kitty);
+        {
+            let _g = set_protocol_for_test(GraphicsProtocol::None);
+            let mut agent = make_agent();
+            assert!(agent.build_inline_media_escapes(&placement).is_none());
+        }
     }
 }

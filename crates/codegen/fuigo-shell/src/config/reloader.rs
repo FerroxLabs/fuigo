@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
-use crate::auth::{FuigoAuth, read_auth_json};
+use crate::auth::FuigoAuth;
 
 use super::watcher::ConfigChangeEvent;
 
@@ -260,8 +260,9 @@ impl ConfigReloader {
     pub(crate) fn reload_auth(&mut self) -> anyhow::Result<()> {
         let auth_path = self.auth_path();
         let store = match &self.auth_manager {
-            Some(manager) => manager.read_store()?,
-            None => read_auth_json(&auth_path)?,
+            // Strict: a blank file is a read failure, never a sign-out.
+            Some(manager) => manager.read_store_strict()?,
+            None => crate::auth::read_auth_json_strict(&auth_path)?,
         };
 
         match crate::auth::lookup_auth(&store, &self.auth_scope) {
@@ -381,13 +382,10 @@ impl ConfigReloader {
                 .send(ConfigUpdate::Compat(Box::new(new_compat)));
         }
 
-        // Models: compare [model] (BYOK entries) and [models] (default, surprise) tables
-        // Use toml::Value comparison (covers all fields including nested model entries).
-        let old_model_table = self.last_global_config.get("model");
-        let new_model_table = new_global.get("model");
-        let old_models_table = self.last_global_config.get("models");
-        let new_models_table = new_global.get("models");
-        if old_model_table != new_model_table || old_models_table != new_models_table {
+        if ["model", "models", "model_providers", "auth_provider"]
+            .into_iter()
+            .any(|name| self.last_global_config.get(name) != new_global.get(name))
+        {
             info!("model config change detected");
             let _ = self.config_update_tx.send(ConfigUpdate::ModelsChanged);
         }
@@ -738,6 +736,34 @@ mod tests {
         );
     }
 
+    /// R-96 follow-up: a blank `auth.json` is a read failure, never an `AuthCleared`.
+    #[tokio::test]
+    async fn reloader_keeps_the_login_on_a_blank_auth_json() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _auth_env = fuigo_test_support::EnvGuard::unset("FUIGO_AUTH_PATH");
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("auth.json"), b"").unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let empty_config = toml::Value::Table(toml::map::Map::new());
+        let mut reloader = ConfigReloader::new(
+            tmp.path().to_path_buf(),
+            hash_auth_key("held-key"),
+            empty_config,
+            "https://test.example.com".to_string(),
+            None,
+            tx,
+            None,
+        );
+
+        assert!(reloader.reload_auth().is_err());
+        assert!(
+            rx.try_recv().is_err(),
+            "a blank file must not send AuthCleared"
+        );
+    }
+
     #[tokio::test]
     async fn reloader_handles_missing_auth_json() {
         // Reads `<home>/auth.json`: an inherited FUIGO_AUTH_PATH would redirect the reloader (P180 Astra r1)
@@ -1054,6 +1080,36 @@ fork_secondary_model = "grok-4.5"
         let a: toml::Value = toml::from_str("[ui]\nyolo = false").unwrap();
         let b: toml::Value = toml::from_str("[ui]\nyolo = true").unwrap();
         assert_ne!(extract_ui_fields(&a), extract_ui_fields(&b));
+    }
+
+    #[test]
+    fn provider_only_edits_trigger_model_reload() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = fuigo_test_support::FuigoHome::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut reloader = ConfigReloader::new(
+            home.path().to_owned(),
+            0,
+            toml::Value::Table(Default::default()),
+            String::new(),
+            None,
+            tx,
+            None,
+        );
+        let mut config = String::new();
+        for entry in [
+            "[model_providers.gateway]\nbase_url = 'https://gateway.example/v1'\n",
+            "[auth_provider.gateway]\ncommand = 'gateway-auth'\n",
+        ] {
+            config.push_str(entry);
+            std::fs::write(home.path().join("config.toml"), &config).unwrap();
+            reloader.reload_config().unwrap();
+            assert!(matches!(rx.try_recv(), Ok(ConfigUpdate::ModelsChanged)));
+            reloader.reload_config().unwrap();
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]

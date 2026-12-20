@@ -1,4 +1,5 @@
 use super::*;
+use fuigo_config::global_hook_sources::GlobalHookSourceKind;
 
 fn config(base: &str, setting: &str) -> SandboxConfig {
     toml::from_str(&format!(
@@ -289,38 +290,61 @@ fn seatbelt_workspace_protects_ancestors_through_overlapping_grants() {
 
 #[test]
 fn legacy_minimal_selection_preserves_custom_policy() {
+    // Own home: sandbox starts in this binary create `remote/` in the shared one (`prepare_hook_write_deny`), and the
+    // Remote slot is a write-deny source only once it exists, so a start between the two resolutions split them.
+    let Some(home) = fuigo_test_support::env::fresh_process_home(
+        "workspace_write::tests::legacy_minimal_selection_preserves_custom_policy",
+    ) else {
+        return;
+    };
     let workspace = std::env::current_dir().unwrap();
-    for base in ["workspace", "devbox", "strict", "read-only"] {
-        for setting in ["", "workspace_write = true", "workspace_write = false"] {
-            let mut config = config(base, setting);
-            let definition = config.profiles["review"].clone();
-            config.profiles.insert("minimal".into(), definition);
-            let selected = ProfileName::Minimal
-                .resolve_profile(&workspace, &config)
-                .unwrap();
-            let custom = ProfileName::Custom("review".into());
-            let expected = custom.resolve_profile(&workspace, &config).unwrap();
-            assert_eq!(selected.read_only, expected.read_only, "{base} {setting}");
-            assert_eq!(selected.read_write, expected.read_write, "{base} {setting}");
-            assert_eq!(selected.deny, expected.deny, "{base} {setting}");
-            assert_eq!(selected.write_deny, expected.write_deny, "{base} {setting}");
-            assert_eq!(
-                selected.default_read, expected.default_read,
-                "{base} {setting}"
-            );
-            assert_eq!(
-                selected.restrict_network, expected.restrict_network,
-                "{base} {setting}"
-            );
-            assert_eq!(
-                ProfileName::Minimal.denies_workspace_write(&config),
-                custom.denies_workspace_write(&config)
-            );
-            #[cfg(target_os = "linux")]
-            assert_eq!(
-                crate::is_devbox_based(&ProfileName::Minimal, &config),
-                base == "devbox"
-            );
+    let remote = home.join(fuigo_config::REMOTE_PAIRING_DIR);
+    // Both slot states, each the same for both resolutions.
+    for remote_present in [false, true] {
+        if remote_present {
+            std::fs::create_dir(&remote).unwrap();
+        }
+        for base in ["workspace", "devbox", "strict", "read-only"] {
+            for setting in ["", "workspace_write = true", "workspace_write = false"] {
+                let mut config = config(base, setting);
+                let definition = config.profiles["review"].clone();
+                config.profiles.insert("minimal".into(), definition);
+                let selected = ProfileName::Minimal
+                    .resolve_profile(&workspace, &config)
+                    .unwrap();
+                let custom = ProfileName::Custom("review".into());
+                let expected = custom.resolve_profile(&workspace, &config).unwrap();
+                assert_eq!(selected.read_only, expected.read_only, "{base} {setting}");
+                assert_eq!(selected.read_write, expected.read_write, "{base} {setting}");
+                assert_eq!(selected.deny, expected.deny, "{base} {setting}");
+                assert_eq!(selected.write_deny, expected.write_deny, "{base} {setting}");
+                assert_eq!(
+                    expected
+                        .write_deny
+                        .iter()
+                        .any(|source| source.path == remote
+                            && source.kind == GlobalHookSourceKind::TrustBoundaryDir),
+                    remote_present && base != "devbox",
+                    "{base} {setting} remote_present={remote_present}"
+                );
+                assert_eq!(
+                    selected.default_read, expected.default_read,
+                    "{base} {setting}"
+                );
+                assert_eq!(
+                    selected.restrict_network, expected.restrict_network,
+                    "{base} {setting}"
+                );
+                assert_eq!(
+                    ProfileName::Minimal.denies_workspace_write(&config),
+                    custom.denies_workspace_write(&config)
+                );
+                #[cfg(target_os = "linux")]
+                assert_eq!(
+                    crate::is_devbox_based(&ProfileName::Minimal, &config),
+                    base == "devbox"
+                );
+            }
         }
     }
 }

@@ -141,6 +141,8 @@ pub struct McpsServerEntry {
 #[serde(rename_all = "camelCase")]
 pub struct McpsServerSession {
     pub enabled: bool,
+    #[serde(default)]
+    pub deferred: bool,
     pub status: Option<String>,
     #[serde(default)]
     pub tools: Vec<serde_json::Value>,
@@ -154,6 +156,9 @@ pub struct McpsServerSession {
     /// Recorded cause of a failed start or handshake (P152).
     #[serde(default)]
     pub unavailable_reason: Option<String>,
+    /// F2-SHARE: whether an opted-in server is shared or runs privately and why; absent for every other server.
+    #[serde(default)]
+    pub share: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -190,6 +195,29 @@ pub struct McpToolDetail {
     pub enabled: bool,
 }
 
+/// Consent URLs live only in the requesting modal and never in a debug dump or list cache.
+pub struct McpSignIn {
+    pub server: String,
+    pub request_id: uuid::Uuid,
+    pub url: Option<String>,
+}
+
+impl McpSignIn {
+    pub fn new(server: String) -> Self {
+        Self {
+            server,
+            request_id: uuid::Uuid::new_v4(),
+            url: None,
+        }
+    }
+
+    pub(crate) fn copy_url(&self, key: crossterm::event::KeyCode) -> Option<&str> {
+        self.url
+            .as_deref()
+            .filter(|_| key == crossterm::event::KeyCode::Char('c'))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct McpServerInfo {
     pub name: String,
@@ -219,11 +247,14 @@ pub struct McpServerInfo {
     pub is_managed_gateway: bool,
     /// `heldDigest` from `mcp/list`: the held definition this row shows; the toggle sends it so only that one is approved.
     pub held_digest: Option<String>,
+    /// F2-SHARE: "Shared …" or "Private — reason" for a server the user opted into sharing; `None` otherwise.
+    pub share_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum McpServerDisplayStatus {
     Ready,
+    Deferred,
     NeedsAuth,
     SetupRequired,
     Unavailable,
@@ -234,7 +265,7 @@ impl McpServerDisplayStatus {
     /// Theme-aware status color for badge rendering.
     pub(crate) fn theme_color(&self, theme: &crate::theme::Theme) -> ratatui::style::Color {
         match self {
-            Self::Ready => theme.accent_success,
+            Self::Ready | Self::Deferred => theme.accent_success,
             Self::NeedsAuth => theme.warning,
             Self::SetupRequired => theme.warning,
             Self::Unavailable => theme.accent_error,
@@ -246,6 +277,7 @@ impl McpServerDisplayStatus {
     pub(crate) fn label(&self) -> &'static str {
         match self {
             Self::Ready => "ready",
+            Self::Deferred => "idle (starts on first use)",
             Self::NeedsAuth => "needs auth",
             Self::SetupRequired => "setup required",
             Self::Unavailable => "unavailable",
@@ -278,6 +310,7 @@ pub fn convert_list_response(resp: McpsListResponse) -> Vec<McpServerInfo> {
                         (McpServerDisplayStatus::Unavailable, 0, vec![], false, false)
                     } else {
                         let st = match session.status.as_deref() {
+                            Some("ready") if session.deferred => McpServerDisplayStatus::Deferred,
                             Some("ready") => McpServerDisplayStatus::Ready,
                             Some("initializing") => McpServerDisplayStatus::Initializing,
                             Some("setuprequired") => McpServerDisplayStatus::SetupRequired,
@@ -342,6 +375,12 @@ pub fn convert_list_response(resp: McpsListResponse) -> Vec<McpServerInfo> {
             // The reason is text from a server or its auth flow: scrub it before it can reach a terminal cell
             .map(|reason| fuigo_tty_utils::untrusted(&reason).to_string());
             let held_digest = entry.held_digest;
+            let share_note = entry
+                .session
+                .as_ref()
+                .and_then(|session| session.share.as_deref())
+                .filter(|note| !note.trim().is_empty())
+                .map(|note| fuigo_tty_utils::untrusted(note).to_string());
             McpServerInfo {
                 name: entry.name,
                 display_name: entry.display_name,
@@ -362,6 +401,7 @@ pub fn convert_list_response(resp: McpsListResponse) -> Vec<McpServerInfo> {
                 source,
                 wire_source,
                 plugin_name,
+                share_note,
                 is_managed_gateway,
                 held_digest,
             }
@@ -410,6 +450,12 @@ pub fn patch_server_row(
         return false;
     };
     row.status = new_status;
+    if matches!(
+        new_status,
+        McpServerDisplayStatus::Ready | McpServerDisplayStatus::Deferred
+    ) {
+        row.status_reason = None;
+    }
     if let Some(tools) = new_tools {
         row.tool_count = tools.len();
         row.tools = tools;
@@ -438,6 +484,7 @@ mod tests {
             source: "local".to_string(),
             wire_source: McpWireSource::Local,
             plugin_name: None,
+            share_note: None,
             is_managed_gateway: false,
             held_digest: None,
         }
@@ -468,12 +515,14 @@ mod tests {
                 setup_values: None,
                 session: Some(McpsServerSession {
                     enabled: true,
+                    deferred: false,
                     status: Some("ready".into()),
                     tools: vec![],
                     auth_required: false,
                     setup_required: false,
                     blocked_reason: None,
                     unavailable_reason: None,
+                    share: None,
                 }),
                 held_digest: None,
             }],
@@ -645,12 +694,14 @@ mod tests {
                 setup_values: None,
                 session: Some(McpsServerSession {
                     enabled: true,
+                    deferred: false,
                     status: Some("ready".to_string()),
                     tools: vec![],
                     auth_required: false,
                     setup_required: false,
                     blocked_reason: None,
                     unavailable_reason: None,
+                    share: None,
                 }),
                 held_digest: None,
             }
@@ -692,12 +743,14 @@ mod tests {
                 setup_values: None,
                 session: Some(McpsServerSession {
                     enabled: true,
+                    deferred: false,
                     status: Some("setuprequired".into()),
                     tools: vec![],
                     auth_required: true,
                     setup_required: true,
                     blocked_reason: None,
                     unavailable_reason: None,
+                    share: None,
                 }),
                 held_digest: None,
             }],
@@ -723,12 +776,14 @@ mod tests {
             setup_values: None,
             session: Some(McpsServerSession {
                 enabled: true,
+                deferred: false,
                 status: None,
                 tools: vec![],
                 auth_required: true,
                 setup_required: false,
                 blocked_reason: None,
                 unavailable_reason: reason.map(str::to_string),
+                share: None,
             }),
             held_digest: None,
         };
@@ -767,12 +822,14 @@ mod tests {
             setup_values: None,
             session: Some(McpsServerSession {
                 enabled: true,
+                deferred: false,
                 status: None,
                 tools: vec![],
                 auth_required: true,
                 setup_required: false,
                 blocked_reason: None,
                 unavailable_reason: Some(reason.to_string()),
+                share: None,
             }),
             held_digest: None,
         };
@@ -786,6 +843,32 @@ mod tests {
             !reason.chars().any(|c| c.is_control() || c == '\u{202e}'),
             "control or bidi char survived: {reason:?}"
         );
+    }
+
+    /// F2-SHARE slice 4: the share text of an opted-in server reaches the row; a server without one has none.
+    #[test]
+    fn share_text_reaches_the_row_only_when_the_shell_sends_it() {
+        let wire = serde_json::json!({ "servers": [
+            { "name": "shared", "type": "stdio", "session": {
+                "enabled": true, "status": "ready", "tools": [{ "name": "echo" }],
+                "share": "Shared on this host" } },
+            { "name": "private", "type": "stdio", "session": {
+                "enabled": true, "status": "ready", "share": "Private — Unknown account\u{1b}[2J" } },
+            { "name": "plain", "type": "stdio", "session": { "enabled": true, "status": "ready" } },
+        ] });
+        let servers = convert_list_response(serde_json::from_value(wire).unwrap());
+        let row = |name: &str| servers.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(
+            row("shared").share_note.as_deref(),
+            Some("Shared on this host")
+        );
+        assert_eq!(row("shared").status, McpServerDisplayStatus::Ready);
+        assert_eq!(row("shared").tool_count, 1);
+        let private = row("private").share_note.as_deref().unwrap();
+        assert!(private.starts_with("Private — Unknown account"));
+        assert!(!private.chars().any(char::is_control), "{private:?}");
+        assert_eq!(row("plain").share_note, None);
+        assert_eq!(row("plain").status_reason, None);
     }
 
     #[test]
@@ -861,6 +944,7 @@ mod tests {
             source: "local".into(),
             wire_source: McpWireSource::Local,
             plugin_name: None,
+            share_note: None,
             is_managed_gateway: false,
             held_digest: None,
         }];

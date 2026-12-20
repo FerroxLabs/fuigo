@@ -38,6 +38,8 @@ impl From<bool> for HookTrust {
 pub(crate) struct HookSourcePaths {
     pub global: Vec<PathBuf>,
     pub project: Vec<PathBuf>,
+    /// The folder whose trust admits `project`: the session's, or the repository root where no session is involved.
+    pub folder: Option<PathBuf>,
 }
 
 impl HookSourcePaths {
@@ -115,6 +117,7 @@ fn discover_hook_source_paths_in(
 /// subfolder keeps project hooks besides the root's. Empty when `cwd` is the root or is not inside it.
 pub(crate) fn project_hook_subdirs(cwd: &Path, git_root: &Path) -> Vec<PathBuf> {
     let canon = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canon = |p: &Path| fuigo_paths::system_name(p).unwrap_or_else(|| canon(p));
     let (cwd, root) = (canon(cwd), canon(git_root));
     let Ok(relative) = cwd.strip_prefix(&root) else {
         return Vec::new();
@@ -196,7 +199,11 @@ fn discover_hook_source_paths_with_dirs(
         }
     }
 
-    HookSourcePaths { global, project }
+    HookSourcePaths {
+        global,
+        project,
+        folder: git_root.map(Path::to_path_buf),
+    }
 }
 
 /// Single load entry point: build compat-aware sources, gate project sources on trust, then load.
@@ -226,13 +233,14 @@ pub(crate) fn discover_hooks_for_cwd(
         .map(|root| project_hook_subdirs(cwd, root))
         .unwrap_or_default();
     let config_layers = fuigo_config::hook_config_layers();
-    let sources = discover_hook_source_paths_with_dirs(
+    let mut sources = discover_hook_source_paths_with_dirs(
         fuigo_config::user_fuigo_home().as_deref(),
         fuigo_dirs::home_dir().as_deref(),
         git_root.as_deref(),
         &subdirs,
         compat,
     );
+    sources.folder = Some(cwd.to_path_buf());
     if !trusted.user || !trusted.folder {
         note_hooks_skipped_untrusted(cwd, trusted, &config_layers, &sources);
     }
@@ -308,8 +316,11 @@ fn assemble_hooks_from_sources(
     let (mut specs, mut errors) = fuigo_hooks::config::parse_hooks_from_config_layers(&admitted);
 
     let (global_sources, project_sources) = source_paths.as_sources(trusted);
-    let (file_specs, file_errors) =
-        fuigo_hooks::discovery::collect_specs_from_sources(&global_sources, &project_sources);
+    let (file_specs, file_errors) = fuigo_hooks::discovery::collect_specs_from_sources(
+        &global_sources,
+        &project_sources,
+        source_paths.folder.as_deref().unwrap_or(Path::new("")),
+    );
     specs.extend(file_specs);
     errors.extend(file_errors);
 

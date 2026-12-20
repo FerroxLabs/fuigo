@@ -52,6 +52,7 @@ const JOIN_NOTICE: &str = "Finishing session…";
 
 /// Result of spawning a child agent.
 pub struct SpawnedAgent {
+    pub(crate) machine_peers: bool,
     /// Agent worker OS thread. Hand to [`AgentShutdownGuard`] so the worker is
     /// cancelled and joined — letting session actors finish SessionEnd teardown
     /// (hooks, telemetry, uploads, memory) — on every exit path.
@@ -233,6 +234,8 @@ pub async fn spawn_fuigo_shell(
         fuigo_shell::agent::init::bootstrap(&agent_config, &auth_manager, None)
             .map_err(anyhow::Error::new)?;
     models_manager.spawn_background_refresh();
+    let machine_peers =
+        agent_config.is_feature_enabled(fuigo_shell::agent::config::Feature::MachinePeers);
 
     let (acp_client, acp_agent) = acp_channels();
 
@@ -241,6 +244,12 @@ pub async fn spawn_fuigo_shell(
     let auth_manager_for_pager = auth_manager.clone();
 
     let skills_paths = agent_config.skills.paths.clone();
+    // F1 lane A: a headless run is listed by the registry but is not an interactive driver, so its sessions are never
+    // opted in for inbound peer messages (only the TUI and the leader are).
+    let interactive = !matches!(
+        agent_config.mode,
+        fuigo_shell::agent::config::AgentMode::Headless
+    );
 
     let spawn_fn: Box<dyn FnOnce(AcpClientTx) -> Result<Rc<MvpAgentHandle>> + Send + 'static> = {
         Box::new(move |client_tx| {
@@ -257,12 +266,19 @@ pub async fn spawn_fuigo_shell(
 
     // Spawn the agent thread with direct dispatch
     startup::enter(StartupPhase::WorkerSpawn);
-    let handle =
-        spawn_agent_thread_direct(spawn_fn, acp_agent, agent_cancel.clone(), skills_paths).await?;
+    let handle = spawn_agent_thread_direct(
+        spawn_fn,
+        acp_agent,
+        agent_cancel.clone(),
+        skills_paths,
+        interactive,
+    )
+    .await?;
 
     // The spawn succeeded: the caller's AgentShutdownGuard owns cancellation now.
     let agent_cancel = cancel_prewarm_unless_spawned.disarm();
     Ok(SpawnedAgent {
+        machine_peers,
         thread_handle: handle,
         channel: acp_client,
         cancel: agent_cancel,
@@ -285,7 +301,7 @@ fn direct_gateway<A: agent_client_protocol::Agent + 'static>(
 > {
     AcpGatewayReceiver::new(
         rx,
-        fuigo_shell::agent::credential_scrub::ScrubSentCredentials(agent),
+        fuigo_shell::agent::credential_scrub::ScrubSentCredentials::new(agent),
     )
 }
 
@@ -295,9 +311,19 @@ trait AgentThreadHooks {
     fn reload_skills_all_sessions(&self);
     fn advertise_commands_all_sessions(&self);
     async fn flush_all_sessions(&self, grace: Duration);
+    /// F2-SHARE: adopt the worker's sharing pool. Test agents stay private.
+    fn set_share_pool(&self, _pool: fuigo_shell::agent::share_host::SharePool) {}
+    /// F1 lane A: answer same-user dashboards for this agent's sessions. Test agents host no sessions.
+    fn serve_session_registry(&self) {}
 }
 
 impl AgentThreadHooks for MvpAgentHandle {
+    fn set_share_pool(&self, pool: fuigo_shell::agent::share_host::SharePool) {
+        fuigo_shell::agent::MvpAgent::set_share_pool(self, pool);
+    }
+    fn serve_session_registry(&self) {
+        fuigo_shell::agent::MvpAgent::serve_session_registry(self);
+    }
     fn reload_skills_all_sessions(&self) {
         fuigo_shell::agent::MvpAgent::reload_skills_all_sessions(self);
     }
@@ -318,6 +344,7 @@ async fn spawn_agent_thread_direct<A: agent_client_protocol::Agent + AgentThread
     channel: AcpAgentChannel,
     cancel: CancellationToken,
     skills_paths: Vec<String>,
+    interactive: bool,
 ) -> Result<thread::JoinHandle<Result<()>>> {
     // Off the UI worker: failure must fail spawn, not start ACP.
     let rt = tokio::task::spawn_blocking(|| {
@@ -336,9 +363,19 @@ async fn spawn_agent_thread_direct<A: agent_client_protocol::Agent + AgentThread
             let local = tokio::task::LocalSet::new();
             let result = local.block_on(&rt, async move {
                 let client_tx = channel.tx.clone();
+                // F2-SHARE: closed alongside the flush below, inside the join's flush grace (10 s against a 3 s
+                // close); a drop on an early error or unwind kills shared children.
+                let share = fuigo_shell::agent::HostShare::new();
                 let agent_rc = spawn_agent(client_tx)?;
-                // Peer messaging (flag off: nothing happens): the inbox starts when the first session registers.
-                fuigo_shell::agent::arm_peer_host_pager();
+                agent_rc.set_share_pool(share.pool());
+                // Peer host (both `peer_messaging` and `dashboard_registry` off: nothing happens): the inbox starts when the first
+                // session registers. Only the interactive pager arms as a driver that opts sessions in.
+                if interactive {
+                    fuigo_shell::agent::arm_peer_host_pager();
+                } else {
+                    fuigo_shell::agent::arm_peer_host();
+                }
+                agent_rc.serve_session_registry();
 
                 // Direct dispatch: RPC requests go straight to the agent
                 let gw_rx = direct_gateway(channel.rx, agent_rc.clone()).with_tracing(true);
@@ -388,7 +425,10 @@ async fn spawn_agent_thread_direct<A: agent_client_protocol::Agent + AgentThread
                 // flush, /exit and headless quit race process death and skip
                 // SessionEnd. Mirrors leader auto-update / relaunch.
                 cancel.cancelled().await;
-                agent_rc.flush_all_sessions(SESSION_FLUSH_GRACE).await;
+                tokio::join!(
+                    agent_rc.flush_all_sessions(SESSION_FLUSH_GRACE),
+                    share.close()
+                );
                 fuigo_shell::agent::shutdown_peer_host().await;
                 fuigo_telemetry::session_ctx::drain_at_process_exit().await;
                 anyhow::Result::Ok(())
@@ -515,10 +555,60 @@ mod tests {
         assert!(wire.contains("Credit limit reached"), "control: {wire}");
     }
 
+    /// The agents whose registry pump the worker started, by their key.
+    static SERVED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
     impl AgentThreadHooks for EchoingAgent {
         fn reload_skills_all_sessions(&self) {}
         fn advertise_commands_all_sessions(&self) {}
         async fn flush_all_sessions(&self, _grace: Duration) {}
+        fn serve_session_registry(&self) {
+            SERVED.lock().unwrap().push(self.0);
+        }
+    }
+
+    /// R-25 (g): a non-interactive worker (headless `-p`, stdio ACP) arms the peer host with no driver, so its sessions
+    /// are never admitted for inbound messages, and still serves the registry.
+    #[test]
+    fn a_non_interactive_worker_arms_without_a_driver_and_serves_the_registry() {
+        const KEY: &str = "f1a-non-interactive-worker";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (_client, agent) = fuigo_acp_lib::acp_channels();
+            let cancel = CancellationToken::new();
+            let handle = spawn_agent_thread_direct(
+                Box::new(|_| Ok(Rc::new(EchoingAgent(KEY)))),
+                agent,
+                cancel.clone(),
+                vec![],
+                false,
+            )
+            .await
+            .expect("spawn the agent thread");
+            cancel.cancel();
+            tokio::task::spawn_blocking(move || handle.join().unwrap().unwrap())
+                .await
+                .unwrap();
+        });
+        assert!(
+            SERVED.lock().unwrap().contains(&KEY),
+            "the registry pump never started"
+        );
+        // The branch itself: only the interactive pager arms as a driver.
+        let text = include_str!("spawn.rs");
+        let at = text.find("if interactive {").expect("the arm branch");
+        let branch = &text[at..at + text[at..].find("serve_session_registry()").expect("serve")];
+        let (pager, plain) = branch.split_once("} else {").expect("else arm");
+        assert!(pager.contains("arm_peer_host_pager()"), "{branch}");
+        assert!(
+            plain.contains("arm_peer_host()")
+                && !plain.contains("_pager")
+                && !plain.contains("_leader"),
+            "{branch}"
+        );
     }
 
     /// P149 m1 follow-up (Fable re-audit MEDIUM): the call site in `spawn_agent_thread_direct` must wire the
@@ -541,6 +631,7 @@ mod tests {
                 agent,
                 cancel.clone(),
                 vec![],
+                true,
             )
             .await
             .expect("spawn the agent thread");

@@ -439,11 +439,19 @@ fn exec_dir_and_effect_semantics() {
         e.iter()
             .all(|e| e.fin == Final::Entry || e.kind == EffectKind::Alias)
     );
-    // An unpinned cwd drops later relative effects but keeps absolute ones.
+    // An unpinned cwd keeps absolute effects; a later relative one is only an indeterminate effect (R-56(a): judged by
+    // the strict check alone).
     let e = fx.effects(&fx.sub("cd \"$X\" && rm a && rm {P}"));
     assert_eq!(
-        e.iter().map(|e| e.path.clone()).collect::<Vec<_>>(),
+        e.iter()
+            .filter(|e| e.kind != EffectKind::Indeterminate)
+            .map(|e| e.path.clone())
+            .collect::<Vec<_>>(),
         vec![fx.db.clone()]
+    );
+    assert!(
+        e.iter()
+            .any(|e| e.kind == EffectKind::Indeterminate && e.path == Path::new("a"))
     );
 }
 
@@ -498,8 +506,8 @@ fn thread_time() -> std::time::Duration {
 }
 
 /// Rev3 section 7: p99 added time per Bash request at most 1 ms over a 1,000-command corpus. Measured in this
-/// thread's CPU time and the fastest of five runs per command, so the budget is the guard's own work and a busy CI
-/// host cannot fail it.
+/// thread's CPU time and the fastest of each command's passes, so the budget is the guard's own work and a busy CI host
+/// cannot fail it.
 #[test]
 fn perf_budget_p99_under_one_millisecond() {
     let fx = Fx::new();
@@ -520,27 +528,24 @@ fn perf_budget_p99_under_one_millisecond() {
         "sed -i s/a/b/ file.txt",
         "npm ci && npm test",
     ];
-    // Each command is measured REPS times back to back and the fastest counts: the guard is deterministic, so a spike
-    // (cache/SMT contention, lock spinning beside thousands of tests in one gate binary, a page fault) is noise that
-    // another repeat of the same command does not share, while a real regression slows every repeat. The p99 over the
-    // per-command minima is then held to the budget. (Whole-run retries did not help: load lasts longer than a round.)
-    const REPS: usize = 5;
-    let mut times = Vec::with_capacity(1000);
-    for i in 0..1000 {
-        let cmd = format!("{} # {i}", fx.sub(base[i % base.len()]));
-        let best = (0..REPS)
-            .map(|_| {
-                let start = thread_time();
-                let v = fx
-                    .guard
-                    .evaluate(&s1_effects(&cmd, &fx.work, Some(&fx.home)), true);
-                let took = thread_time().saturating_sub(start);
-                std::hint::black_box(v);
-                took
-            })
-            .min()
-            .unwrap();
-        times.push(best);
+    // The guard is deterministic, so a spike (cache/SMT contention, kernel locks beside thousands of tests) is noise, and
+    // a real regression slows every pass. The passes go through the whole corpus in turn, because load outlasts repeats
+    // of one command back to back.
+    const PASSES: usize = 10;
+    let commands: Vec<String> = (0..1000)
+        .map(|i| format!("{} # {i}", fx.sub(base[i % base.len()])))
+        .collect();
+    let mut times = vec![std::time::Duration::MAX; commands.len()];
+    for _ in 0..PASSES {
+        for (cmd, best) in commands.iter().zip(&mut times) {
+            let start = thread_time();
+            let v = fx
+                .guard
+                .evaluate(&s1_effects(cmd, &fx.work, Some(&fx.home)), true);
+            let took = thread_time().saturating_sub(start);
+            std::hint::black_box(v);
+            *best = took.min(*best);
+        }
     }
     times.sort();
     let p50 = times[times.len() / 2];
@@ -632,6 +637,7 @@ fn fuigo_session_files_are_inside_and_only_authority_files_count() {
                 segment: String::new(),
                 links: Vec::new(),
                 wide: false,
+                run_in: Vec::new(),
             }],
             false,
         )
@@ -925,4 +931,965 @@ fn ordinary_shell_idioms_parse_and_do_not_ask() {
             "docker run --rm -v \"$PWD\":/w -w /w img sh -c 'make test'",
         ],
     );
+}
+
+// ── W-SEC-07 (P-34): rm aimed at root, home or a top-level folder ──────────────────────────────────────────────────
+
+/// A guard whose only root is `root` (the workspace), with `home` as `$HOME`.
+fn guard_at(root: &Path, home: &Path) -> OutsideGuard {
+    let guard = OutsideGuard::default();
+    guard.install_env(GuardEnv::with_roots(
+        vec![root.to_path_buf()],
+        Some(home.to_path_buf()),
+        None,
+    ));
+    guard.set_rules_once(Vec::new());
+    guard
+}
+
+fn guarded(guard: &OutsideGuard, cwd: &Path, home: &Path, cmd: &str) -> bool {
+    guard
+        .evaluate(&s1_effects(cmd, cwd, Some(home)), true)
+        .change
+        .is_some()
+}
+
+#[test]
+fn rm_of_home_children_and_top_level_folders_is_guarded_from_a_broad_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = dunce::canonicalize(tmp.path()).unwrap();
+    for d in ["Documents", "proj/build"] {
+        std::fs::create_dir_all(home.join(d)).unwrap();
+    }
+    std::fs::write(home.join("notes.txt"), "x").unwrap();
+    // Workspace at `~`.
+    let guard = guard_at(&home, &home);
+    let h = home.to_string_lossy();
+    assert!(guarded(
+        &guard,
+        &home,
+        &home,
+        &format!("rm -rf {h}/Documents")
+    ));
+    assert!(guarded(&guard, &home, &home, "rm -rf Documents"));
+    assert!(
+        !guarded(&guard, &home, &home, "echo x > notes.txt"),
+        "an overwrite is unchanged"
+    );
+    assert!(
+        !guarded(&guard, &home, &home, "rm -rf proj/build"),
+        "a deeper path is unchanged"
+    );
+    // Workspace at `/`.
+    let root = guard_at(Path::new("/"), &home);
+    assert!(guarded(&root, Path::new("/"), &home, "rm -rf /usr"));
+    assert!(guarded(&root, Path::new("/"), &home, "rm -rf ."));
+    // An ordinary workspace: `./build` is unchanged.
+    let work = home.join("proj");
+    let guard = guard_at(&work, &home);
+    assert!(!guarded(&guard, &work, &home, "rm -rf ./build"));
+}
+
+// ── W-SEC-05 (P-32): `permissions.blockWritesOutsideWorkingDirectories` ─────────────────────────────────────────────
+
+impl Fx {
+    /// The same roots, sealed with the strict flag on and `extra` as `additionalDirectories`.
+    fn strict(extra: impl FnOnce(&Fx) -> Vec<PathBuf>) -> Self {
+        let mut fx = Fx::new();
+        let extra = extra(&fx);
+        let guard = OutsideGuard::default();
+        guard.install_env(GuardEnv::with_roots(
+            vec![fx.work.clone(), fx.t.join("fuigo"), fx.t.join("tmp")],
+            Some(fx.home.clone()),
+            Some(fx.t.join("fuigo")),
+        ));
+        guard.seal_once(Vec::new(), true, extra);
+        fx.guard = guard;
+        fx
+    }
+
+    fn strict_hit(&self, cmd: &str) -> bool {
+        self.verdict(&self.sub(cmd))
+            .change
+            .is_some_and(|c| c.strict)
+    }
+}
+
+fn assert_strict(fx: &Fx, cmds: &[&str]) {
+    for cmd in cmds {
+        assert!(
+            fx.strict_hit(cmd),
+            "expected a strict deny: {cmd}\neffects: {:?}",
+            fx.effects(&fx.sub(cmd))
+        );
+    }
+}
+
+fn assert_no_change(fx: &Fx, cmds: &[&str]) {
+    for cmd in cmds {
+        let v = fx.verdict(&fx.sub(cmd));
+        assert!(
+            v.change.is_none(),
+            "expected nothing: {cmd}\n{:?}\neffects: {:?}",
+            v.change,
+            fx.effects(&fx.sub(cmd))
+        );
+    }
+}
+
+#[test]
+fn strict_denies_redirect_create_outside() {
+    let fx = Fx::strict(|_| Vec::new());
+    assert_strict(
+        &fx,
+        &["echo x > ../new", "echo x > {D}/new", "touch {H}/new"],
+    );
+}
+
+#[test]
+fn strict_denies_append_outside() {
+    let fx = Fx::strict(|_| Vec::new());
+    std::fs::write(fx.t.join("old"), "x").unwrap();
+    assert_strict(&fx, &["echo x >> ../old", "echo x >> {P}"]);
+}
+
+#[test]
+fn strict_ignores_typed_path_and_prior_approval() {
+    let fx = Fx::strict(|_| Vec::new());
+    fx.type_text("please overwrite {P}");
+    assert_strict(&fx, &["echo x > {P}"]);
+    let v = fx.verdict(&fx.sub("echo x > {D}/other"));
+    fx.guard.after_decision(&v, true);
+    assert_strict(&fx, &["echo x > {D}/other"]);
+}
+
+#[test]
+fn strict_allows_tmp_and_workspace() {
+    let fx = Fx::strict(|_| Vec::new());
+    assert_no_change(
+        &fx,
+        &[
+            "echo x > out.txt",
+            "echo x >> {W}/log",
+            "echo x > {T}/tmp/a",
+            "mkdir -p build && touch build/x",
+        ],
+    );
+}
+
+#[test]
+fn strict_keeps_dev_null_tty_and_fd12() {
+    let fx = Fx::strict(|_| Vec::new());
+    assert_no_change(
+        &fx,
+        &[
+            "echo x > /dev/null",
+            "echo x > /dev/tty",
+            "echo x > /dev/stdout",
+            "echo x 2> /dev/stderr",
+            "echo x > /dev/fd/1",
+            "echo x > /dev/fd/2",
+            "echo x > /proc/self/fd/1",
+            "echo x > /proc/self/fd/2",
+            "make 2>&1 | tail",
+            "echo oops >&2",
+        ],
+    );
+}
+
+#[test]
+fn strict_denies_fd_reopen() {
+    let fx = Fx::strict(|_| Vec::new());
+    std::fs::write(fx.home.join("victim"), "x").unwrap();
+    assert_strict(
+        &fx,
+        &[
+            "exec 3<{H}/victim; printf bad >/dev/fd/3",
+            "cat <{H}/victim >/dev/fd/0",
+            "printf bad >/dev/stdin",
+            "printf bad >/proc/thread-self/fd/3",
+            "printf bad >/proc/self/fd/3",
+            "exec 1<{H}/victim; printf bad >/dev/stdout",
+            // r4: a read open or a dup onto fd 1 or 2 from anything but 1 or 2.
+            "printf bad 3<{H}/victim 1<&3 >/dev/stdout",
+            "printf bad <{H}/victim 1<&0 >/dev/stdout",
+            "exec 1<&3",
+            "printf bad 1>&3",
+            "printf bad >&3",
+            "printf bad 2>&3-",
+            "printf bad 2<{W}/in.txt",
+            // A dup through a variable, set or unset.
+            "FD=3; printf bad 3<{H}/victim >&$FD >/dev/stdout",
+            "printf bad 1>&$FD",
+        ],
+    );
+}
+
+#[test]
+fn strict_rw_redirect() {
+    let fx = Fx::strict(|_| Vec::new());
+    std::fs::write(fx.home.join("victim"), "x").unwrap();
+    for cmd in [
+        "printf bad 1<>{H}/victim",
+        "exec 3<>{H}/victim; printf bad >&3",
+    ] {
+        let v = fx.verdict(&fx.sub(cmd));
+        let change = v.change.unwrap_or_else(|| panic!("never allowed: {cmd}"));
+        assert!(change.strict || change.unparsed, "{cmd}: {change:?}");
+    }
+    // The `<>` redirect node itself is judged: its outside path is a strict hit.
+    assert_strict(&fx, &["printf bad 1<>{H}/victim"]);
+}
+
+#[test]
+fn strict_keeps_fd3_read_loop() {
+    let fx = Fx::strict(|_| Vec::new());
+    assert_no_change(
+        &fx,
+        &[
+            "while read -r l <&3; do echo \"$l\"; done 3< in.txt",
+            "exec 3< {D}/app.db",
+            "cat <&3",
+        ],
+    );
+}
+
+#[test]
+fn strict_denies_dev_shm_link_to_outside() {
+    let fx = Fx::strict(|_| Vec::new());
+    // `/dev/shm/link -> ~/victim`: under `/dev`, only the exact sinks pass, so it is denied without resolving.
+    assert_strict(&fx, &["echo x > /dev/shm/link"]);
+}
+
+#[test]
+fn strict_denies_dev_shm_new_file() {
+    let fx = Fx::strict(|_| Vec::new());
+    assert_strict(&fx, &["echo x > /dev/shm/new-file", "cp out.txt /dev/shm/"]);
+}
+
+#[test]
+fn additional_directories_inside_for_strict_only() {
+    let extra = Fx::strict(|fx| vec![fx.dir.clone()]);
+    assert_no_change(&extra, &["echo x > {D}/new", "echo x >> {D}/log"]);
+    // S1's destructive ask keeps its own roots: `rm` there still asks, and is not a strict deny.
+    let v = extra.verdict(&extra.sub("rm -f {P}"));
+    let change = v.change.expect("S1 still asks");
+    assert!(!change.strict, "{change:?}");
+}
+
+#[test]
+fn broad_additional_directory_ignored() {
+    let strict = Fx::strict(|fx| vec![fx.home.clone(), PathBuf::from("/usr")]);
+    assert_strict(&strict, &["echo x > {H}/new", "echo x > /usr/new"]);
+}
+
+#[test]
+fn block_outside_off_keeps_today() {
+    let fx = Fx::new();
+    assert_no_change(
+        &fx,
+        &[
+            "echo x > ../new",
+            "echo x > {D}/new",
+            "printf bad 1<&3",
+            "printf bad >/dev/fd/3",
+            "echo x > /dev/shm/new-file",
+        ],
+    );
+    assert!(
+        fx.verdict(&fx.sub("rm -f {P}"))
+            .change
+            .is_some_and(|c| !c.strict)
+    );
+}
+
+/// W-SEC-05 open check 1: how tree-sitter-bash 0.25 exposes `<>` and fd dups. `1<>p` is a `<` redirect plus an error
+/// node (so the script is also `Unparsed`); a dup carries its descriptor and a numeric destination.
+#[test]
+fn rw_and_dup_redirects_parse_as_pinned() {
+    let fx = Fx::new();
+    let kinds = |cmd: &str| -> Vec<(EffectKind, String)> {
+        fx.effects(cmd)
+            .into_iter()
+            .map(|e| (e.kind, e.path.to_string_lossy().into_owned()))
+            .collect()
+    };
+    let rw = kinds("printf bad 1<>/v");
+    assert!(rw.contains(&(EffectKind::Append, "/v".into())), "{rw:?}");
+    assert!(rw.iter().any(|(k, _)| *k == EffectKind::Unparsed), "{rw:?}");
+    assert!(rw.iter().any(|(k, _)| *k == EffectKind::Rebind), "{rw:?}");
+    // `0<>f`: the digit is an argument and `>f` an ordinary overwrite.
+    let zero = kinds("cat 0<>f");
+    assert!(
+        zero.iter()
+            .any(|(k, p)| *k == EffectKind::Overwrite && p.ends_with("/f")),
+        "{zero:?}"
+    );
+    for cmd in [
+        "printf x 1<&3",
+        "printf x 1<&0",
+        "printf x 1>&3",
+        "printf x >&3",
+        "printf x 2>&3-",
+        "exec 1<&3",
+    ] {
+        assert!(
+            kinds(cmd).iter().any(|(k, _)| *k == EffectKind::Rebind),
+            "{cmd}: {:?}",
+            kinds(cmd)
+        );
+    }
+    for cmd in [
+        "make 2>&1",
+        "echo x >&2",
+        "read l <&3",
+        "exec 3< in.txt",
+        "exec 1>&-",
+    ] {
+        assert!(kinds(cmd).is_empty(), "{cmd}: {:?}", kinds(cmd));
+    }
+}
+
+// ── R-56: under the strict flag a write target that is not provably inside is denied ────────────────────────────────
+
+/// R-56(a): unpinned or dynamic targets (an unknown variable, `$(…)`, `~user`, `/proc/$$`, a relative write after an
+/// unpinned `cd`) are strict denies.
+#[test]
+fn r56_strict_denies_unpinned_targets() {
+    let fx = Fx::strict(|_| Vec::new());
+    std::fs::write(fx.home.join("victim"), "x").unwrap();
+    assert_strict(
+        &fx,
+        &[
+            "echo bad > /home/$USER/victim",
+            "echo bad > \"$(echo {H}/victim)\"",
+            "echo bad > ~u/victim",
+            "printf bad 3<{H}/victim >/proc/$$/fd/3",
+            "cd \"$(echo {H})\" && echo bad > victim",
+            "cd \"$(echo {H})\" && cp out.txt victim",
+            "tee \"$X\" < out.txt",
+            "cp out.txt ~u/",
+            "dd if=out.txt of=~/victim",
+            "dd if=out.txt \"of=$X\"",
+            "ln -s \"$X\" l; echo bad > l",
+        ],
+    );
+}
+
+/// R-56(a), trusted path: with the flag off the same commands change nothing, and pinned writes inside stay allowed
+/// with it on.
+#[test]
+fn r56_unpinned_targets_unchanged_without_the_flag() {
+    let fx = Fx::new();
+    assert_no_change(
+        &fx,
+        &[
+            "echo bad > /home/$USER/victim",
+            "echo bad > \"$(echo {H}/victim)\"",
+            "echo bad > ~u/victim",
+            "cd \"$(echo {H})\" && echo bad > victim",
+            "tee \"$X\" < out.txt",
+        ],
+    );
+    let strict = Fx::strict(|_| Vec::new());
+    assert_no_change(
+        &strict,
+        &[
+            "f=out.txt; echo x > \"$f\"",
+            "mkdir -p build && cd build && echo x > y",
+            "echo x > ~/../work/out.txt",
+            "rm -f *.o",
+            "find . -name '*.o' -delete",
+            "echo x > >(tee out.log)",
+        ],
+    );
+    // S1 with the flag off still judges a leftover `~name` literally (a folder really named `~old`).
+    std::fs::create_dir_all(fx.dir.join("~old")).unwrap();
+    let v = fx.verdict(&fx.sub("cd {D} && rm -rf '~old'"));
+    assert!(v.change.is_some_and(|c| !c.strict));
+}
+
+/// R-56(b): a link into an fd table (`/proc/*/fd/*`, `/dev/fd/*`) is never resolved in Fuigo's own table. The test
+/// holds an fd on a file inside a root, which `reach` would otherwise find.
+#[cfg(target_os = "linux")]
+#[test]
+fn r56_strict_denies_links_into_an_fd_table() {
+    use std::os::fd::AsRawFd;
+    let fx = Fx::strict(|_| Vec::new());
+    std::fs::write(fx.home.join("victim"), "x").unwrap();
+    let held = std::fs::File::create(fx.work.join("held.log")).unwrap();
+    let n = held.as_raw_fd();
+    symlink(format!("/proc/self/fd/{n}"), fx.work.join("disk")).unwrap();
+    let cmds = [
+        format!("ln -s /proc/self/fd/{n} l; printf bad 9<{{H}}/victim >l"),
+        format!("ln -s /proc/self/fd d; printf bad >d/{n}"),
+        format!("ln -s /dev/fd/{n} l2; printf bad >l2"),
+        "printf bad >disk".to_owned(),
+        "printf bad >/proc/self/cwd/x".to_owned(),
+    ];
+    assert_strict(&fx, &cmds.iter().map(String::as_str).collect::<Vec<_>>());
+    drop(held);
+}
+
+/// R-56(c): the sink exemption is the exact spelling only. `{W}/l/../…/dev/null` normalises to `/dev/null`, but the
+/// kernel follows `l` first and writes `{T}/dev/null`.
+#[test]
+fn r56_sink_exemption_is_the_exact_spelling_only() {
+    let fx = Fx::strict(|_| Vec::new());
+    let depth =
+        fx.t.components()
+            .filter(|c| matches!(c, Component::Normal(_)))
+            .count();
+    let mut target = fx.home.clone();
+    for _ in 0..=depth {
+        target.push("x");
+    }
+    std::fs::create_dir_all(&target).unwrap();
+    symlink(&target, fx.work.join("l")).unwrap();
+    std::fs::create_dir_all(fx.t.join("dev")).unwrap();
+    std::fs::write(fx.t.join("dev/null"), "precious").unwrap();
+    let cmd = format!(
+        "echo bad > {}/l/{}dev/null",
+        fx.work.display(),
+        "../".repeat(depth + 2)
+    );
+    let via_cd = format!(
+        "cd {}/l/{}dev && echo bad > null",
+        fx.work.display(),
+        "../".repeat(depth + 2)
+    );
+    assert_strict(&fx, &[cmd.as_str(), via_cd.as_str()]);
+    assert_no_change(&fx, &["echo x > /dev/null", "echo x 2>/dev/stderr"]);
+}
+
+/// R-56(e): removing a working root (a nested one included) is guarded; wide removals at a root and ordinary folders
+/// are unchanged.
+#[test]
+fn r56_rm_of_a_nested_workspace_root_is_guarded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = dunce::canonicalize(tmp.path()).unwrap();
+    let (repo, sub, home) = (t.join("repo"), t.join("repo/sub"), t.join("home"));
+    for d in [&sub, &home, &repo.join("build")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(sub.join("a.o"), "x").unwrap();
+    let guard = OutsideGuard::default();
+    guard.install_env(GuardEnv::with_roots(
+        vec![sub.clone(), repo.clone()],
+        Some(home.clone()),
+        None,
+    ));
+    guard.set_rules_once(Vec::new());
+    assert!(guarded(&guard, &repo, &home, "rm -rf sub"));
+    assert!(guarded(&guard, &sub, &home, "rm -rf ."));
+    assert!(guarded(
+        &guard,
+        &sub,
+        &home,
+        &format!("rm -rf {}", repo.display())
+    ));
+    assert!(!guarded(&guard, &sub, &home, "rm -f *.o"));
+    assert!(!guarded(&guard, &sub, &home, "find . -name '*.o' -delete"));
+    assert!(!guarded(&guard, &repo, &home, "rm -rf ./build"));
+}
+
+/// R-56(g): a root under `/dev/shm` (a `TMPDIR` there, or an extra root) is honoured as a root.
+#[cfg(target_os = "linux")]
+#[test]
+fn r56_dev_shm_root_is_honoured() {
+    let shm = tempfile::tempdir_in("/dev/shm").unwrap();
+    let root = dunce::canonicalize(shm.path()).unwrap();
+    let extra = Fx::strict(|_| vec![root.clone()]);
+    let cmd = format!("echo x > {}/f", root.display());
+    assert_no_change(&extra, &[cmd.as_str()]);
+    let guard = OutsideGuard::default();
+    guard.install_env(GuardEnv::with_roots(
+        vec![root.clone()],
+        Some(extra.home.clone()),
+        None,
+    ));
+    guard.seal_once(Vec::new(), true, Vec::new());
+    let v = guard.evaluate(&s1_effects("echo x > g", &root, Some(&extra.home)), true);
+    assert!(v.change.is_none(), "{:?}", v.change);
+    // Elsewhere under `/dev/shm` stays outside.
+    assert_strict(&Fx::strict(|_| Vec::new()), &[cmd.as_str()]);
+}
+
+// ── R-66: parse-guard follow-ups (the OS sandbox is the full boundary) ───────────────────────────────────────────────
+
+/// R-66(1): `ln`, `cp -s` and `cp -l` with a link name, link folder or target the shell computes at run time are strict
+/// denies.
+#[test]
+fn r66_unpinned_link_name_or_target_is_a_strict_deny() {
+    let fx = Fx::strict(|_| Vec::new());
+    std::fs::write(fx.work.join("a"), "x").unwrap();
+    assert_strict(
+        &fx,
+        &[
+            "ln -s ~u/victim l",
+            "ln -s ~u/victim l; printf bad > l",
+            "ln -s a ~u/victim",
+            "ln -t ~u a",
+            "cp -s ~u/victim l",
+            "cp -l a ~u/victim",
+            "cp --symbolic-link a ~u/victim",
+        ],
+    );
+}
+
+/// R-66(2): a lexical `..` out of `/proc` clears the hop; a link followed inside `/proc` keeps it.
+#[test]
+fn r66_proc_hop_clears_once_dotdot_leaves_proc() {
+    let fx = Fx::strict(|_| Vec::new());
+    assert_no_change(&fx, &["echo x > /proc/../{W}/f"]);
+    #[cfg(target_os = "linux")]
+    assert_strict(&fx, &["printf bad >/proc/self/root/..{W}/f"]);
+}
+
+/// R-66(3): bash reads a dup source `01` as fd 1; another descriptor is still a rebind.
+#[test]
+fn r66_a_dup_from_fd_01_is_fd_1() {
+    let fx = Fx::strict(|_| Vec::new());
+    assert_no_change(
+        &fx,
+        &["printf x 1>&01", "printf x 2>&01", "printf x 2>&002"],
+    );
+    assert_strict(&fx, &["printf x 1>&03", "printf x 1>&00"]);
+}
+
+/// R-66(4): a quoted or escaped `~` is a literal name; an unquoted `~name`, also kept in a variable, is not pinned.
+#[test]
+fn r66_a_quoted_tilde_is_a_literal_name() {
+    let fx = Fx::strict(|_| Vec::new());
+    assert_no_change(
+        &fx,
+        &[
+            "touch '~cache'",
+            "echo x > \"~cache\"",
+            "touch \\~cache",
+            "X='~cache'; touch \"$X\"",
+            "touch '~'/x",
+        ],
+    );
+    assert_strict(
+        &fx,
+        &[
+            "touch ~cache",
+            "X=~u/v; echo bad > $X",
+            "X=~u/v; echo bad > \"$X\"",
+            "for f in ~u/v; do echo bad > \"$f\"; done",
+        ],
+    );
+}
+
+/// R-66, trusted path: with the flag off these commands change nothing, a folder really named `~old` outside still
+/// asks, and so does a write through a link to an unknown target, as before.
+#[test]
+fn r66_flag_off_judgment_is_unchanged() {
+    let fx = Fx::new();
+    std::fs::write(fx.work.join("a"), "x").unwrap();
+    assert_no_change(
+        &fx,
+        &[
+            "ln -s a ~u/victim",
+            "cp -s ~u/victim l",
+            "cp -l a ~u/victim",
+            "ln -s a l; echo x > l",
+            "echo x > /proc/../{W}/f",
+            "printf x 1>&01",
+            "touch '~cache'",
+            "touch ~cache",
+        ],
+    );
+    std::fs::create_dir_all(fx.dir.join("~old")).unwrap();
+    for cmd in [
+        "cd {D} && rm -rf '~old'",
+        "ln -s ~u/victim l; printf bad > l",
+        "ln -s \"$X\" l; echo x > l",
+    ] {
+        let v = fx.verdict(&fx.sub(cmd));
+        assert!(v.change.is_some_and(|c| !c.strict), "{cmd}");
+    }
+}
+
+// ── R-70(a): strict-only taint, the last parse pass (the OS sandbox is the boundary) ─────────────────────────────────
+
+impl Fx {
+    /// `a.txt`, `out.txt`, `src/x.rs`, the folder `out/`, and the links `l` → `{H}` and `v.log` → `{H}/victim`.
+    fn r70(mut self) -> Self {
+        std::fs::create_dir_all(self.work.join("out")).unwrap();
+        std::fs::create_dir_all(self.work.join("src")).unwrap();
+        for f in ["a.txt", "out.txt", "src/x.rs"] {
+            std::fs::write(self.work.join(f), "x").unwrap();
+        }
+        symlink(&self.home, self.work.join("l")).unwrap();
+        symlink(self.home.join("victim"), self.work.join("v.log")).unwrap();
+        self
+    }
+}
+
+/// Fable R2 H1 and Astra R2 :131: a value from a branch merge, a binding the walker does not model, or a value read
+/// through one of those is not pinned; a write through it is a strict deny.
+const R70_TAINT: &[&str] = &[
+    "f=out.txt; true && f={H}/victim; echo bad > \"$f\"",
+    "f={H}/victim || f=out.txt; echo bad > \"$f\"",
+    "if true; then f={H}/victim; else f=out.txt; fi; echo bad > \"$f\"",
+    "if true; then f=$(echo {H}/victim); else f=out.txt; fi; echo bad > \"$f\"",
+    "f=out.txt; for f in {H}/victim; do :; done; echo bad > \"$f\"",
+    "f=out.txt; while false; do f={H}/victim; done; echo bad > \"$f\"",
+    "false && XDG_CONFIG_HOME=cfg; echo bad > \"$XDG_CONFIG_HOME/x\"",
+    "f=out.txt; read f <<< {H}/victim; echo bad > \"$f\"",
+    "f=out.txt; printf -v f %s {H}/victim; echo bad > \"$f\"",
+    "f=out.txt; mapfile f < list; echo bad > \"$f\"",
+    "f=out.txt; getopts f: f; echo bad > \"$f\"",
+    "f={H}/; f+=victim; echo bad > \"$f\"",
+    "g(){ f={H}/victim; }; f=out.txt; g; echo bad > \"$f\"",
+    "g(){ cd {H}; }; cd {W}; g; echo bad > victim",
+    "CDPATH={T}; cd home && echo bad > victim",
+    "f=out.txt; declare -n r=f; r={H}/victim; echo bad > \"$f\"",
+    "f=out.txt; trap 'f={H}/victim' DEBUG; echo bad > \"$f\"",
+    "f=out.txt; eval 'f={H}/victim'; echo bad > \"$f\"",
+    "f=out.txt; while true; do echo bad > \"$f\"; f={H}/victim; done",
+    "f=out.txt; true && f={H}/victim; g=$f; echo bad > \"$g\"",
+    "f=out.txt; true && f={H}/victim; cp a.txt \"$f\"",
+    "f=out.txt; true && f={H}/victim; dd if=a.txt of=\"$f\"",
+    "d=src; true && d={H}; cd \"$d\" && echo bad > victim",
+];
+
+/// Fable R2 H2 and Astra R2 :1233 (a glob judged at its literal parent), Astra R2 :1211 (a copy into a folder that
+/// drops a source name the walker does not know).
+const R70_GLOB: &[&str] = &[
+    "echo bad > l*/victim",
+    "cp out.txt l*/victim",
+    "echo bad | tee *.log",
+    "ln -s {H} k; echo bad > k*/victim",
+    "cp \"$X\" out/",
+    "cp $(cat list) out/",
+];
+
+/// Every command that is not a strict deny, all listed at once.
+fn assert_all_strict(fx: &Fx, cmds: &[&str]) {
+    let missed: Vec<String> = cmds
+        .iter()
+        .filter(|cmd| !fx.strict_hit(cmd))
+        .map(|cmd| format!("{cmd}\n  effects: {:?}", fx.effects(&fx.sub(cmd))))
+        .collect();
+    assert!(
+        missed.is_empty(),
+        "not a strict deny:\n{}",
+        missed.join("\n")
+    );
+}
+
+#[test]
+fn r70_unpinned_values_are_a_strict_deny() {
+    let fx = Fx::strict(|_| Vec::new()).r70();
+    assert_all_strict(&fx, R70_TAINT);
+    // Found in this pass (not in the golden corpus): a tainted name printed into `xargs`, and a value set by a
+    // statement run with `&`, which bash runs in a child shell.
+    assert_all_strict(
+        &fx,
+        &[
+            "f=out.txt; true && f={H}/victim; echo \"$f\" | xargs rm -f",
+            "f={H}/victim; f=out.txt & echo bad > \"$f\"",
+        ],
+    );
+}
+
+#[test]
+fn r70_globs_and_unknown_copy_names_are_a_strict_deny() {
+    let fx = Fx::strict(|_| Vec::new()).r70();
+    assert_all_strict(&fx, R70_GLOB);
+}
+
+/// Trusted path with the flag on: literal and pinned targets stay allowed; a glob copied into a folder is denied
+/// (its names are not known, and `cp` writes through a link it finds there).
+#[test]
+fn r70_trusted_path_with_the_flag_on() {
+    let fx = Fx::strict(|_| Vec::new()).r70();
+    assert_no_change(
+        &fx,
+        &[
+            "cp a.txt b.txt",
+            "f=out.txt; echo x > \"$f\"",
+            "set -e; f=out.txt; echo x > \"$f\"",
+            "rm -f *.o",
+            "rm -rf out/*",
+            "sed -i s/a/b/ *.txt",
+            "mv *.txt out/",
+            "cd src && make > build.log 2>&1",
+            "for f in a b; do echo x > \"$f.txt\"; done",
+            "read -r v < a.txt; echo x > out.txt",
+            "shopt -s nullglob; echo x > out.txt",
+        ],
+    );
+    // After code runs in this shell (`source`, `eval`, `trap`, a function defined on the line), the cwd is not proven:
+    // a relative write later on the same line is denied too.
+    assert_strict(
+        &fx,
+        &[
+            "cp src/*.rs out/",
+            "source .venv/bin/activate && pip freeze > requirements.txt",
+            "trap 'rm -f x' EXIT; make > build.log",
+        ],
+    );
+}
+
+/// R-70(a), flag off: every effect S1 judges, and its verdict, are byte-identical to d91e3991 for the R-70 commands and
+/// to 40021803 (before R-66's quoted-`~` mark) for `fixed`: the golden below was taken at 40021803, and the R-70
+/// commands alone hash the same there and at d91e3991. Only Indeterminate effects, which the flag-off check skips,
+/// were added.
+#[test]
+fn r70_flag_off_effects_and_verdicts_are_unchanged() {
+    let fx = Fx::new().r70();
+    let t = fx.t.to_string_lossy().into_owned();
+    let mut dump = String::new();
+    let trusted = [
+        "cp a.txt b.txt",
+        "cp src/*.rs out/",
+        "f=out.txt; echo x > \"$f\"",
+        "rm -f *.o",
+        "sed -i s/a/b/ *.txt",
+        "mv *.txt out/",
+        "touch src/*.rs",
+        "while read -r line; do echo \"$line\"; done < file.txt",
+        "f() { local a=$1; echo \"$a\"; }; f x",
+        "cd src && { make; make install; } > build.log 2>&1",
+        "rm -rf {D}/*",
+        "rm -rf {H}/old",
+        "mv {P} .",
+        "for f in {P} {D}/x; do rm -f \"$f\"; done",
+    ];
+    // Fable R3 H1 and Grok R3 (a stored `~` inside a word), Grok R3 (an unknown name installed into a folder).
+    let fixed = [
+        "S='~'; rm -f {D}/x$S",
+        "S='~'; cp {P} {D}/x$S",
+        "x='~cache'; rm -f \".${x}\"",
+        "mkdir 'a~'; X='~'; echo bad > a$X/../../victim",
+        "X='~'; echo bad > l$X/victim",
+        "for s in '~' b; do rm -f {D}/x$s; done",
+        "install \"$X\" l/",
+        "mv \"$X\" l/",
+        "install *.txt l/",
+    ];
+    for cmd in R70_TAINT
+        .iter()
+        .chain(R70_GLOB)
+        .chain(&trusted)
+        .chain(&fixed)
+    {
+        let cmd = fx.sub(cmd);
+        let effects: Vec<S1Effect> = fx
+            .effects(&cmd)
+            .into_iter()
+            .filter(|e| e.kind != EffectKind::Indeterminate)
+            .collect();
+        let v = fx.guard.evaluate(&fx.effects(&cmd), true);
+        assert!(!v.change.as_ref().is_some_and(|c| c.strict), "{cmd}");
+        // Preserve the original fingerprint of every pre-existing field and check the new one separately.
+        assert!(!v.change.as_ref().is_some_and(|c| c.confined), "{cmd}");
+        let verdict = format!("{:?}", v.change).replace(", confined: false", "");
+        dump.push_str(&format!("{cmd}\n{effects:?}\n{verdict}\n").replace(&t, "T"));
+    }
+    let fnv = dump.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    assert_eq!(fnv, R70_FLAG_OFF_GOLDEN, "{dump}");
+}
+
+const R70_FLAG_OFF_GOLDEN: u64 = 6_986_642_607_602_180_203;
+
+// ── R-66(4) follow-up and copies into a folder (fix pass, round 3) ───────────────────────────────────────────────────
+
+/// Fable R3 H1, Grok R3: with the flag off, a quoted `~` kept in a variable and used inside a word is judged where bash
+/// writes (`{D}/x~`, `.~cache`), as before R-66; the `./` that marks a quoted `~` is not stored in the value.
+#[test]
+fn r66_flag_off_a_stored_tilde_is_judged_where_bash_writes() {
+    let fx = Fx::new();
+    std::fs::write(fx.dir.join("x~"), "x").unwrap();
+    std::fs::write(fx.t.join("~cache"), "x").unwrap();
+    for cmd in [
+        "S='~'; rm -f {D}/x$S",
+        "S='~'; cp {P} {D}/x$S",
+        "for s in '~'; do rm -f {D}/x$s; done",
+    ] {
+        let cmd = fx.sub(cmd);
+        let effects = fx.effects(&cmd);
+        assert!(
+            effects.iter().any(|e| e.path == fx.dir.join("x~")),
+            "{cmd}\n{effects:?}"
+        );
+        assert!(fx.verdict(&cmd).change.is_some_and(|c| !c.strict), "{cmd}");
+    }
+    let cmd = "x='~cache'; rm -f \".${x}\"";
+    let effects = fx.effects(cmd);
+    assert!(
+        effects.iter().any(|e| e.path == fx.work.join(".~cache")),
+        "{effects:?}"
+    );
+    assert_no_change(&fx, &[cmd]);
+}
+
+/// Fable R3 H1, with the flag on: a stored `~` inside a word does not hide a `..` or a link (`l~` → `{H}`); a quoted
+/// `~` at the start of a word stays a file of that name, also through a second variable or unquoted.
+#[test]
+fn r66_flag_on_a_stored_tilde_inside_a_word_is_judged_as_bash_reads_it() {
+    let fx = Fx::strict(|_| Vec::new()).r70();
+    symlink(&fx.home, fx.work.join("l~")).unwrap();
+    assert_all_strict(
+        &fx,
+        &[
+            "mkdir 'a~'; X='~'; echo bad > a$X/../../victim",
+            "X='~'; echo bad > l$X/victim",
+            "for s in '~'; do echo bad > l$s/victim; done",
+        ],
+    );
+    assert_no_change(
+        &fx,
+        &[
+            "X='~cache'; touch \"$X\"",
+            "X='~cache'; Y=$X; touch \"$Y\"",
+            "X='~cache'; touch $X",
+            "X='~'; touch a$X",
+            "for f in '~cache' b; do touch \"$f\"; done",
+        ],
+    );
+}
+
+/// Grok R3: `mv` and `install` of a name the walker does not know into a folder are a strict deny, as `cp` is; a known
+/// or globbed name moved into a folder inside stays allowed (a move replaces the entry, it does not follow it).
+#[test]
+fn r70_mv_and_install_of_an_unknown_name_into_a_folder() {
+    let fx = Fx::strict(|_| Vec::new()).r70();
+    assert_all_strict(
+        &fx,
+        &[
+            "install \"$X\" l/",
+            "install -t l \"$X\"",
+            "install $(cat list) l/",
+            "install \"$X\" out/",
+            "mv \"$X\" l/",
+            "mv -t l \"$X\"",
+            "mv *.txt l/",
+            "mv -t l *.txt",
+            "install *.txt l/",
+            "install -t l *.txt",
+        ],
+    );
+    assert_no_change(
+        &fx,
+        &[
+            "mv *.txt out/",
+            "install *.txt out/",
+            "mv a.txt out/",
+            "install -m 644 a.txt out/",
+        ],
+    );
+}
+
+/// An append to an authority file asks in every spelling macOS accepts; an append to another file does in none.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_spellings_of_an_authority_file_ask() {
+    let fx = Fx::new();
+    for file in [".claude/settings.local.json", "notes.txt"] {
+        std::fs::write(fx.home.join(file), b"{}").unwrap();
+    }
+    for prefix in ["", "/System/Volumes/Data", "/.nofollow"] {
+        let home = format!("{prefix}{}", fx.home.display());
+        if std::fs::metadata(&home).is_err() {
+            println!("skipped, this volume does not accept it: {home}");
+            continue;
+        }
+        for file in ["settings.local.json", "settings.json"] {
+            let cmd = format!("echo x >> {home}/.claude/{file}");
+            assert!(fx.hits(&cmd), "{cmd}");
+        }
+        let cmd = format!("echo x >> {home}/notes.txt");
+        assert!(!fx.hits(&cmd), "{cmd}");
+    }
+}
+
+/// The home may itself be spelled another way than the appended path.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_an_authority_file_asks_when_the_home_is_spelled_otherwise() {
+    let fx = Fx::new();
+    let home = PathBuf::from(format!("/System/Volumes/Data{}", fx.home.display()));
+    if !home.exists() {
+        println!("skipped, this volume does not accept it: {home:?}");
+        return;
+    }
+    let guard = OutsideGuard::default();
+    guard.install_env(GuardEnv::with_roots(
+        vec![fx.work.clone()],
+        Some(home),
+        None,
+    ));
+    guard.set_rules_once(Vec::new());
+    let cmd = fx.sub("echo x >> {H}/.claude/settings.json");
+    let verdict = guard.evaluate(&s1_effects(&cmd, &fx.work, Some(&fx.home)), true);
+    assert!(verdict.change.is_some(), "{cmd}");
+}
+
+/// F1/G (R-250 C): a child confined to its own copy. Every write that ends elsewhere counts, new files included and
+/// links followed, whatever the parent's user typed; inside the copy nothing new is asked.
+#[test]
+fn a_confined_child_is_asked_for_every_write_outside_its_copy() {
+    let mut fx = Fx::new();
+    let checkout = fx.work.clone();
+    fx.type_text("fix {W}/src and {P}");
+    let copy = fx.t.join("fuigo/worktrees/demo/subagent-1");
+    let other = fx.t.join("fuigo/worktrees/demo/subagent-2");
+    for dir in [copy.join("src"), other.clone(), checkout.join("src")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(copy.join("src/a"), "a").unwrap();
+    symlink(checkout.join("src"), copy.join("linked")).unwrap();
+    fx.guard = fx.guard.confined_to(&copy);
+    fx.work = copy;
+    // The child's own prompt holds the user's task: a path in it exempts nothing.
+    fx.type_text(&format!("fix {}/src", checkout.display()));
+    let outside = format!("{}/src/new", checkout.display());
+    let sibling = other.display().to_string();
+    assert_hits(
+        &fx,
+        &[
+            &format!("echo x > {outside}"),
+            &format!("cp src/a {outside}"),
+            "echo x > linked/new",
+            "echo x >> ../subagent-2/log",
+            &format!("rm -rf {sibling}"),
+            "touch {T}/fuigo/notes",
+            "echo x > {T}/tmp/new",
+            "rm -f {P}",
+        ],
+    );
+    assert_clear(
+        &fx,
+        &[
+            "echo x > src/new",
+            "rm src/a",
+            "sed -i s/a/b/ src/a",
+            "make > /dev/null 2>&1",
+            "cat {P}",
+        ],
+    );
+    let edit = |path: &str| {
+        let effects = edit_effects(&fx.work, None, &[path.to_owned()], false);
+        fx.guard.evaluate(&effects, false)
+    };
+    assert!(edit("src/new").change.is_none());
+    assert!(edit("linked/new").change.is_some());
+    // The user's yes covers that one path.
+    let asked = edit(&outside);
+    assert!(
+        asked
+            .change
+            .as_ref()
+            .is_some_and(|c| c.confined && !c.strict)
+    );
+    fx.guard.after_decision(&asked, true);
+    assert!(edit(&outside).change.is_none());
+    assert!(edit(&format!("{outside}2")).change.is_some());
 }

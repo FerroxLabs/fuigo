@@ -19,6 +19,10 @@ pub trait DispatchGate: Send + Sync {
     fn on_refusal(&self, _error: &crate::SamplingError) -> bool {
         false
     }
+    /// Whether the session this gate belongs to is a subagent (the `fuigo-agent` tag, R-160).
+    fn is_subagent(&self) -> bool {
+        false
+    }
     /// Resolves when a request may be dispatched.
     fn wait_open(&self) -> DispatchGateFuture<'_>;
 }

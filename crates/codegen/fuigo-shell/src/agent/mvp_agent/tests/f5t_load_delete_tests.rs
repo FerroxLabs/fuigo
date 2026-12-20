@@ -110,3 +110,33 @@ fn f5t_delete_answers_still_closing_within_its_budget_and_touches_nothing() {
         assert!(!dir.exists(), "the delete left the session folder");
     });
 }
+
+#[test]
+#[serial_test::serial]
+#[allow(clippy::disallowed_methods, reason = "test-owned writer lock fixture")]
+fn r270_confirmation_allows_unlockable_but_never_contended_delete() {
+    const TEST: &str =
+        "agent::mvp_agent::tests::f5t_load_delete_tests::r270_confirmation_allows_unlockable_but_never_contended_delete";
+    with_agent_env(TEST, async |workdir| {
+        let agent = make_agent(false).await;
+        let id = "confirm-delete";
+        let dir = seed(id, workdir).await;
+        let lock = dir.join(fuigo_session_writer::lock::SESSION_WRITER_LOCK_FILE);
+        let mut params = json!({ "sessionId": id, "cwd": workdir.to_string_lossy() });
+        let owner = std::fs::File::create(&lock).unwrap();
+        owner.try_lock().unwrap();
+        let method = "fuigo/session/delete";
+        params["confirmed"] = json!(true);
+        let error = admin_call(&agent, method, params.clone()).await.unwrap_err();
+        assert!(format!("{error:?}").contains("another Fuigo window") && dir.exists());
+        drop(owner);
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(lock).unwrap();
+        params["confirmed"] = json!(false);
+        let error = admin_call(&agent, method, params.clone()).await.unwrap_err();
+        assert!(format!("{error:?}").contains('?') && dir.exists());
+        params["confirmed"] = json!(true);
+        admin_call(&agent, method, params).await.expect("confirmed unlockable delete");
+        assert!(!dir.exists());
+    });
+}

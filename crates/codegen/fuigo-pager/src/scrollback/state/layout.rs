@@ -1125,6 +1125,10 @@ impl ScrollbackState {
         {
             self.virtual_y_rebuilds += 1;
         }
+        let entry_area_width = self
+            .layout_cache
+            .as_ref()
+            .map(|c| self.entry_area_width(c.width));
         let Some(cache) = self.layout_cache.as_mut() else {
             return;
         };
@@ -1134,12 +1138,47 @@ impl ScrollbackState {
 
         // Re-apply verb-group folding and group truncation after gap recomputation
         let max_visible = self.appearance.scrollback.display.group_max_visible as usize;
+        let folded_before: Vec<usize> = cache
+            .groups
+            .iter()
+            .filter(|s| !s.expanded && matches!(s.kind, groups::GroupKind::VerbRun { .. }))
+            .flat_map(|s| s.range.clone())
+            .collect();
         cache.groups = groups::apply(
             &self.entries,
             &mut cache.entries,
             max_visible,
             &self.expanded_groups,
         );
+
+        // R-102: a run that opened on its own (a member failed) shows rows its fold had set to 1 and 0
+        // Re-estimate them and leave them unmeasured, so the viewport pass measures them as a full rebuild would
+        let show_thinking = crate::appearance::cache::load_show_thinking_blocks();
+        let theme = (!folded_before.is_empty()).then(Theme::current);
+        for idx in folded_before {
+            let reopened = groups::span_containing(&cache.groups, idx)
+                .is_some_and(|s| s.expanded && matches!(s.kind, groups::GroupKind::VerbRun { .. }));
+            let Some((_, entry)) = self.entries.get_index(idx) else {
+                continue;
+            };
+            if !reopened
+                || !matches!(
+                    run_step(entry, show_thinking),
+                    RunStep::Member(_) | RunStep::ThoughtMember
+                )
+            {
+                continue;
+            }
+            let (Some(width), Some(theme)) = (entry_area_width, theme.as_ref()) else {
+                continue;
+            };
+            let estimate = EntryRenderer::new(entry, theme)
+                .with_appearance_ref(&self.appearance)
+                .with_cwd(self.cwd.as_deref())
+                .estimate_height(width);
+            cache.entries[idx].height = cache.entries[idx].with_verb_header_row(estimate);
+            cache.measured[idx] = false;
+        }
 
         cache.virtual_y.clear();
         cache.prompt_descriptors.clear();
@@ -1593,20 +1632,38 @@ impl ScrollbackState {
         let show_thinking = crate::appearance::cache::load_show_thinking_blocks();
         // An unclaimable `idx` has no range, even when its neighbors form a run
         let (_, entry) = self.entries.get_index(idx)?;
-        match run_step(entry, show_thinking) {
-            RunStep::Member(_) | RunStep::ThoughtMember => {}
+        // Runs never mix action and read-like members (W-TUI-120); a thought takes the class of the members before it
+        let mut action = match run_step(entry, show_thinking) {
+            RunStep::Member(kind) => Some(kind.is_action()),
+            RunStep::ThoughtMember => None,
             RunStep::Transparent | RunStep::Break => return None,
-        }
+        };
 
         // The backward half only finds the run's start; the shared forward scan from `start` then measures the whole run in one pass
+        // `earliest` is the earliest member or thought seen; thoughts become the start only when a separator (or the top) precedes them,
+        // since thoughts after an other-class member trail that member's run
         let mut start = idx;
+        let mut earliest = idx;
         let mut scan = idx;
-        while scan > 0 {
+        loop {
+            if scan == 0 {
+                start = earliest;
+                break;
+            }
             let (_, e) = self.entries.get_index(scan - 1)?;
             match run_step(e, show_thinking) {
-                RunStep::Member(_) | RunStep::ThoughtMember => start = scan - 1,
+                RunStep::Member(kind) if action.is_some_and(|a| a != kind.is_action()) => break,
+                RunStep::Member(kind) => {
+                    action = Some(kind.is_action());
+                    start = scan - 1;
+                    earliest = start;
+                }
+                RunStep::ThoughtMember => earliest = scan - 1,
                 RunStep::Transparent => {}
-                RunStep::Break => break,
+                RunStep::Break => {
+                    start = earliest;
+                    break;
+                }
             }
             scan -= 1;
         }

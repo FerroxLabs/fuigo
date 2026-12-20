@@ -259,8 +259,10 @@ fn wedged_child_handle() -> (
         permission_handle: fuigo_workspace::permission::PermissionHandle::allow_all(),
         attribution_callback: None,
         agent_name: "fuigo-build".to_string(),
+        agent_tools: Default::default(),
         managed_mcp_proxy_base_url: String::new(),
         session_default_agent_profile: None,
+        restricted_profile: false,
         allowed_subagent_types: None,
         hook_registry: Default::default(),
         plugin_registry: Default::default(),
@@ -855,6 +857,68 @@ fn auto_wake_test_request(id: &str) -> SubagentRequest {
         cancel_token: CancellationToken::new(),
         tool_call_id: None,
     }
+}
+/// The commands the parent session gets when a background run of child `id` completes: its finish notice, then its completion prompt.
+pub(crate) fn commands_of_completed_run(
+    parent_session_id: &str,
+    id: &str,
+    parent_prompt_id: Option<&str>,
+    origin_prompt_id: Option<&str>,
+) -> Vec<SessionCommand> {
+    let (gateway, _gateway_rx) = test_gateway_with_receiver();
+    let (parent_cmd_tx, mut parent_cmd_rx) = mpsc::unbounded_channel();
+    let mut request = auto_wake_test_request(id);
+    request.parent_session_id = parent_session_id.into();
+    request.parent_prompt_id = parent_prompt_id.map(str::to_owned);
+    request.runtime_overrides.origin_prompt_id = origin_prompt_id.map(str::to_owned);
+    let completion = ChildCompletion {
+        request,
+        result: SubagentResult {
+            success: true,
+            subagent_id: id.into(),
+            child_session_id: id.into(),
+            ..Default::default()
+        },
+        completion_data: ShellCompletionData {
+            parent_cmd_tx: Some(parent_cmd_tx),
+            task_output_tool_name: "get_command_or_subagent_output".into(),
+            ..Default::default()
+        },
+        disposition: CompletionDisposition {
+            foreground_delivered: false,
+            backgrounded: true,
+            waiter_delivered: false,
+            explicitly_killed: false,
+            should_surface: true,
+        },
+    };
+    present_child_completion(completion, &gateway, true);
+    std::iter::from_fn(|| parent_cmd_rx.try_recv().ok()).collect()
+}
+/// R-177: a completion is presented on the worker pool, so a wake can rebind the child first. The finish notice still names
+/// the run that finished.
+#[test]
+fn a_finish_notice_sent_after_a_wake_names_the_run_that_finished() {
+    use crate::session::prompt_scope as ps;
+    let registry = std::sync::Arc::new(ps::PromptScopeRegistry::default());
+    ps::register_session("r177-notice", &registry);
+    ps::bind_subagent("r177-notice", Some("p1"), Some("p1"), "sub");
+    ps::bind_subagent("r177-notice", None, Some("p2"), "sub");
+    let notice_meta = |parent: Option<&str>, origin: &str| {
+        commands_of_completed_run("r177-notice", "sub", parent, Some(origin))
+            .into_iter()
+            .find_map(|c| match c {
+                SessionCommand::FuigoSessionNotification { notification } => notification.meta,
+                _ => None,
+            })
+            .expect("a finish notice with _meta")
+    };
+    let first = notice_meta(Some("p1"), "p1");
+    assert_eq!(first[ps::META_ORIGIN_PROMPT_ID], "p1");
+    assert_eq!(first[ps::META_PROMPT_ID], "p1");
+    let woken = notice_meta(None, "p2");
+    assert_eq!(woken[ps::META_ORIGIN_PROMPT_ID], "p2");
+    assert!(woken[ps::META_PROMPT_ID].is_null());
 }
 #[test]
 fn completed_followup_wakes_parent_with_exactly_one_prompt() {
@@ -1731,6 +1795,7 @@ async fn bootstrap_no_fork_is_new() {
             &child,
             Path::new("/tmp"), None,
             "m",
+            false,
             super::resume_window::ResumeWindowPolicy {
                 context_window: 128_000,
                 auto_compact_threshold_percent: 85,
@@ -1783,6 +1848,7 @@ async fn bootstrap_same_session_resume_reads_transcript_in_place_without_copying
         worktree_path: None,
         snapshot_ref: None,
         child_session_id: "child-boot-wake".into(),
+capability_mode: None,
     };
     let out = bootstrap_initial_context(
         &req,
@@ -1791,6 +1857,7 @@ async fn bootstrap_same_session_resume_reads_transcript_in_place_without_copying
         &child,
         dir.path(), None,
         "m",
+            false,
         super::resume_window::ResumeWindowPolicy {
             context_window: 128_000,
             auto_compact_threshold_percent: 85,
@@ -1830,6 +1897,7 @@ async fn bootstrap_fork_without_parent_fails_open() {
             &child,
             Path::new("/tmp"), None,
             "m",
+            false,
             super::resume_window::ResumeWindowPolicy {
                 context_window: 128_000,
                 auto_compact_threshold_percent: 85,
@@ -1873,6 +1941,7 @@ async fn bootstrap_fork_live_parent_chat_state_is_forked_with_marker() {
             &child,
             Path::new("/tmp"), None,
             "m",
+            false,
             super::resume_window::ResumeWindowPolicy {
                 context_window: 128_000,
                 auto_compact_threshold_percent: 85,
@@ -2530,7 +2599,7 @@ async fn startup_admission_timeout_is_failed_not_cancelled() {
     }
     assert_eq!(live, 1);
 }
-fn test_model_entry(model_id: &str) -> crate::agent::config::ModelEntry {
+pub(super) fn test_model_entry(model_id: &str) -> crate::agent::config::ModelEntry {
     crate::agent::config::ModelEntry {
         info: crate::agent::config::ModelInfo {
             user_selectable: true,
@@ -2573,6 +2642,8 @@ fn test_model_entry(model_id: &str) -> crate::agent::config::ModelEntry {
             price: None,
             stream_tool_calls: None,
             laziness_detector: crate::agent::config::LazinessDetectorPerModelConfig::default(),
+            window_unknown: false,
+            window_user: false,
             variants: Vec::new(),
             rate_limit_retry_threshold: None,
             reasoning_summary: None,
@@ -2582,6 +2653,7 @@ fn test_model_entry(model_id: &str) -> crate::agent::config::ModelEntry {
         auth_provider: None,
         api_base_url: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
     }
 }
 fn byok_model_entry(model_id: &str) -> crate::agent::config::ModelEntry {
@@ -2804,6 +2876,7 @@ fn test_sampling_config(model_slug: &str) -> fuigo_sampling_types::SamplingConfi
         reasoning_effort: None,
         stream_tool_calls: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
         rate_limit_retry_threshold: None,
         reasoning_summary: None,
     }
@@ -2894,6 +2967,62 @@ fn subagent_completed_prompt_carries_an_explicit_origin() {
     };
     assert_eq!(
         origin,
-        crate::session::PromptOrigin::SubagentCompleted { subagent_id: "sa-origin".into() }
+        crate::session::PromptOrigin::SubagentCompleted { subagent_id: "sa-origin".into(), origin_prompt_id: None }
     );
+}
+
+#[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "temporary worktree fixtures")]
+async fn killed_pending_child_keeps_a_hook_worktree() {
+    if fuigo_test_support::env::rerun_in_own_process() { return; }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let ctx = ctx_with_toggle(HashMap::new());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let tree = tempfile::tempdir().unwrap();
+    let meta = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("sentinel"), "keep").unwrap();
+    session::worktree::open_db().unwrap().register_hook_path(tree.path(), meta.path(), None).unwrap();
+    let result = cancel_pending_shell_child(
+        &tx, SessionThread::from_handle(std::thread::spawn(|| {})), &ctx.workspace_ops, "pending",
+        &acp::SessionId::new("pending"), &SubagentRecords::fixture(meta.path()), Some(tree.path()), true,
+        42, &test_gcs_context(&ctx), UNPROMOTED_SESSION_THREAD_EXIT_TIMEOUT, UnpromotedChildDisposition::Cancelled,
+    ).await;
+    assert!(result.cancelled);
+    assert!(tree.path().join("sentinel").exists());
+}
+
+#[tokio::test]
+async fn subagent_threshold_uses_its_own_model_window_for_cap() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _percent = fuigo_test_support::EnvGuard::unset("FUIGO_AUTO_COMPACT_THRESHOLD_PERCENT");
+    let mut ctx = ctx_with_toggle(HashMap::new());
+    ctx.sampling_config.context_window = 256_000;
+    let mut cfg = crate::agent::config::Config::default();
+    cfg.session.auto_compact_max_tokens = Some(300_000);
+    ctx.auto_compact_threshold_tiers = AutoCompactThresholdTiers::capture(&cfg);
+    let threshold = ctx.resolve_auto_compact_threshold("child");
+    let policy = resume_window::ResumeWindowPolicy::new(1_000_000, &threshold, ctx.parent_non_interactive);
+    assert_eq!(policy.token_limit(), 300_000);
+    assert!(!policy.fits(300_001));
+    assert_eq!(policy.plan_force_compact(300_000, false), resume_window::ResumeForceCompact::Arm);
+}
+
+#[tokio::test]
+async fn subagent_of_non_interactive_parent_gets_no_default_cap() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _percent = fuigo_test_support::EnvGuard::unset("FUIGO_AUTO_COMPACT_THRESHOLD_PERCENT");
+    let mut ctx = ctx_with_toggle(HashMap::new());
+    ctx.parent_non_interactive = true;
+    ctx.remote_settings = Some(crate::util::config::RemoteSettings {
+        auto_compact_threshold_percent: Some(85),
+        ..Default::default()
+    });
+    let threshold = ctx.resolve_auto_compact_threshold("child");
+    let policy = resume_window::ResumeWindowPolicy::new(1_000_000, &threshold, ctx.parent_non_interactive);
+    assert_eq!(policy.token_limit(), 850_000);
+    assert_eq!(threshold.effective(1_000_000, false), 40);
 }

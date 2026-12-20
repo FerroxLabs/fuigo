@@ -27,6 +27,7 @@ impl PeerHost for Double {
             Ok(PeerPage {
                 rows: self.rows.clone(),
                 more: false,
+                partial: false,
             })
         })
     }
@@ -44,6 +45,7 @@ fn row(sid: &str, name: &str, r: &str, rel: Relation) -> PeerRow {
         name: name.into(),
         session_ref: r.into(),
         relation: rel,
+        remote: None,
     }
 }
 
@@ -293,4 +295,96 @@ async fn p11_unavailable_with_a_watch_says_an_older_receiver_cannot_watch() {
         .unwrap()
         .text;
     assert_eq!(out, "Refused by the receiver: unavailable.");
+}
+
+/// R-14: the three peer tool descriptions cost every session, so they stay within 400 tokens (about 4 characters each),
+/// and the untrusted-data rule is stated once, in `send_message`.
+#[test]
+fn r14_peer_tool_descriptions_fit_400_tokens() {
+    use crate::types::tool_metadata::ToolMetadata;
+    let d = [
+        ListAgentsTool.description_template().to_string(),
+        SendMessageTool.description_template().to_string(),
+        RefusePeerMessageTool.description_template().to_string(),
+    ];
+    let chars: usize = d.iter().map(String::len).sum();
+    assert!(chars <= 400 * 4, "{chars} chars is over the 400-token cap");
+    assert!(d[1].contains("untrusted DATA") && d[1].contains("refuse_peer_message"));
+    assert_eq!(d.iter().filter(|x| x.contains("untrusted DATA")).count(), 1);
+}
+
+#[tokio::test]
+async fn unpaired_bytes() {
+    use fuigo_tool_runtime::{ListToolsContext, Tool};
+
+    fn schema<T: Tool>(tool: T) -> serde_json::Value {
+        serde_json::json!([
+            tool.id().as_str(),
+            tool.description(&ListToolsContext::default()),
+            crate::registry::types::generate_schema_cached::<T::Args>(),
+        ])
+    }
+
+    let (_, host) = double(false, PeerInboxStatus::Ready);
+    let list = run_list_agents(&host, &ListAgentsInput { page: None })
+        .await
+        .unwrap();
+    let send = run_send_message(&host, &send("peer-one", "hi"))
+        .await
+        .unwrap();
+    let mut bytes = serde_json::to_vec(&serde_json::json!([
+        schema(ListAgentsTool),
+        schema(SendMessageTool),
+        schema(RefusePeerMessageTool),
+        list,
+        send,
+    ]))
+    .unwrap();
+    let expected = "97e43647a63c53a68231c851e4ede70496d098f9f8e19ef60af6d725e96044dc";
+    assert_eq!(fuigo_file_utils::sha256_hex(&bytes), expected);
+    bytes[0] ^= 1;
+    assert_ne!(fuigo_file_utils::sha256_hex(&bytes), expected);
+}
+
+#[tokio::test]
+async fn exact_remote_only() {
+    let (double, host) = double(false, PeerInboxStatus::Ready);
+    let pair = PairRef([1; 16]);
+    let target = remote_target(pair, &double.rows[0].address);
+    for msg in ["", "body"] {
+        let input = watch_input(
+            serde_json::json!({"to": target, "message": msg, "notify_when_idle": true}),
+        );
+        assert!(run_send_message(&host, &input).await.is_err());
+    }
+    assert!(double.sent.lock().unwrap().is_empty());
+    run_send_message(&host, &send(&target, "body"))
+        .await
+        .unwrap();
+    let sent = double.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].pair, Some(pair));
+    assert_eq!(sent[0].to, double.rows[0].address);
+}
+
+#[tokio::test]
+async fn origin_survives_unknown_remote_outcome_without_resend() {
+    let (base, _) = double(false, PeerInboxStatus::Ready);
+    let host = Arc::new(Double {
+        status: PeerInboxStatus::Ready,
+        me: base.me.clone(),
+        rows: base.rows.clone(),
+        outcome: DeliveryOutcome::Unknown {},
+        sent: Mutex::default(),
+    });
+    let target = remote_target(PairRef([1; 16]), &host.rows[0].address);
+    let output = run_send_message(&PeerHostHandle(host.clone()), &send(&target, "body"))
+        .await
+        .unwrap();
+    assert!(
+        output
+            .text
+            .contains("may have been delivered; do not resend without checking")
+    );
+    assert_eq!(host.sent.lock().unwrap().len(), 1);
 }

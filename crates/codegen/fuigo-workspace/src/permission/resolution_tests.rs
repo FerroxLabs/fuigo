@@ -2420,6 +2420,7 @@ fn inputs_trusted(
         policy_block,
         managed: DEFAULT_MANAGED.get_or_init(ManagedSettings::default),
         managed_config_rules: Vec::new(),
+        overlay_rules: Vec::new(),
         project_trusted,
         launch_rules: Vec::new(),
     }
@@ -2434,6 +2435,7 @@ fn inputs_with_managed<'a>(
         policy_block,
         managed,
         managed_config_rules: Vec::new(),
+        overlay_rules: Vec::new(),
         project_trusted: true,
         launch_rules: Vec::new(),
     }
@@ -4346,4 +4348,337 @@ async fn launch_policy_rules_merge_and_stay_isolated() {
         .unwrap();
     assert!(unset.config.launch_rules.is_empty());
     assert!(!CompiledPolicy::new(unset.config).has_launch_policy());
+}
+
+// ── W-SEC-06 (P-33): `permissions.denyInsteadOfPrompting` ──────────────────────────────────────────────────────────
+
+fn resolve_with(cwd: &Path, managed: &ManagedSettings) -> Option<ResolvedPermissions> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(resolve_permissions_with_provenance_inner(
+            cwd,
+            inputs_with_managed(None, managed),
+        ))
+}
+
+#[test]
+fn deny_instead_of_prompting_yields_deny_over_any_default_mode() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = isolated_home();
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(project.path().join(".git")).unwrap();
+    std::fs::create_dir_all(project.path().join(".claude")).unwrap();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    let none = ManagedSettings::default();
+    let cases = [
+        (
+            r#"{"permissions":{"denyInsteadOfPrompting":true}}"#,
+            None,
+            "the key alone",
+        ),
+        (
+            r#"{"permissions":{"denyInsteadOfPrompting":true}}"#,
+            Some(r#"{"permissions":{"defaultMode":"default"}}"#),
+            "user key, project defaultMode default",
+        ),
+        (
+            r#"{"permissions":{"denyInsteadOfPrompting":true,"defaultMode":"auto"}}"#,
+            None,
+            "key with auto",
+        ),
+    ];
+    for (user, proj, label) in cases {
+        std::fs::write(home.join(".claude/settings.json"), user).unwrap();
+        let proj_file = project.path().join(".claude/settings.json");
+        match proj {
+            Some(text) => std::fs::write(&proj_file, text).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&proj_file);
+            }
+        }
+        let resolved = resolve_with(project.path(), &none).expect(label);
+        assert_eq!(resolved.config.prompt_policy, PromptPolicy::Deny, "{label}");
+    }
+    // A managed defaultMode owns the mode, but the key still turns prompts into denials.
+    std::fs::write(home.join(".claude/settings.json"), cases[0].0).unwrap();
+    let managed = ManagedSettings {
+        default_mode: Some(DefaultPermissionMode::Default),
+        ..ManagedSettings::default()
+    };
+    let resolved = resolve_with(project.path(), &managed).expect("managed mode");
+    assert_eq!(resolved.config.prompt_policy, PromptPolicy::Deny);
+    // The managed file can set it too.
+    let parsed = parse_managed_settings_json(
+        &serde_json::json!({"permissions": {"denyInsteadOfPrompting": true}}),
+        Path::new("managed-settings.json"),
+    );
+    assert!(parsed.deny_instead_of_prompting);
+    // The alwaysAllow startup hint cannot turn the denial back into an allow.
+    let mut config = Some(resolve_with(project.path(), &none).expect("key").config);
+    assert!(!apply_permission_mode_hint(
+        &mut config,
+        Some(PERMISSION_MODE_ALWAYS_ALLOW),
+        None
+    ));
+    assert_eq!(config.unwrap().prompt_policy, PromptPolicy::Deny);
+    // Absent or false: unchanged.
+    std::fs::write(
+        home.join(".claude/settings.json"),
+        r#"{"permissions":{"denyInsteadOfPrompting":false}}"#,
+    )
+    .unwrap();
+    assert!(
+        resolve_with(project.path(), &none)
+            .is_none_or(|r| r.config.prompt_policy == PromptPolicy::Ask)
+    );
+}
+
+/// W-SEC-08 (P-63): `[auto_mode] ask_tools` resolves into `Ask` rules from a trusted project config, and an untrusted
+/// clone contributes none.
+#[test]
+fn auto_mode_ask_tools_load_from_trusted_config_only() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let _home_guard = EnvVarGuard::set("HOME", home.path());
+    let _fuigo_guard = EnvVarGuard::set("FUIGO_HOME", home.path());
+    let tmp = tempfile::tempdir().unwrap();
+    git2::Repository::init(tmp.path()).expect("git init");
+    let fuigo = tmp.path().join(".fuigo");
+    std::fs::create_dir_all(&fuigo).unwrap();
+    std::fs::write(
+        fuigo.join("config.toml"),
+        "[auto_mode]\nask_tools = [\"mcp__github__create_issue\", 7]\n",
+    )
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    let trusted = rt
+        .block_on(resolve_permissions_with_provenance_inner(
+            tmp.path(),
+            inputs_trusted(None, true),
+        ))
+        .expect("a file holding only ask_tools still resolves");
+    let asks = &trusted.config.ask_tools;
+    assert_eq!(asks.len(), 1, "the non-string entry is ignored: {asks:?}");
+    assert_eq!(asks[0].action, RuleAction::Ask);
+    assert_eq!(asks[0].pattern.as_deref(), Some("github__create_issue"));
+    let untrusted = rt.block_on(resolve_permissions_with_provenance_inner(
+        tmp.path(),
+        inputs_trusted(None, false),
+    ));
+    assert!(untrusted.is_none_or(|r| r.config.ask_tools.is_empty()));
+}
+
+/// W-SEC-05 (P-32): the strict flag from any tier (Claude user or project file, Fuigo config, managed), and
+/// `additionalDirectories` from the user and managed tiers only: a trusted project's entries are ignored.
+#[test]
+fn block_writes_outside_and_additional_directories_resolve_by_tier() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = isolated_home();
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(project.path().join(".git")).unwrap();
+    std::fs::create_dir_all(project.path().join(".claude")).unwrap();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    let none = ManagedSettings::default();
+    let user_file = home.join(".claude/settings.json");
+    let project_file = project.path().join(".claude/settings.json");
+
+    // The user file: the flag alone resolves; `~` expands and a relative entry is ignored.
+    std::fs::write(
+        &user_file,
+        r#"{"permissions":{"blockWritesOutsideWorkingDirectories":true,"additionalDirectories":["/srv/shared","~/notes","rel"]}}"#,
+    )
+    .unwrap();
+    let config = resolve_with(project.path(), &none)
+        .expect("flag alone")
+        .config;
+    assert!(config.block_writes_outside);
+    assert_eq!(
+        config.additional_directories,
+        vec![PathBuf::from("/srv/shared"), home.join("notes")]
+    );
+
+    // A project file may turn the flag on, but its additionalDirectories are ignored.
+    std::fs::write(&user_file, "{}").unwrap();
+    std::fs::write(
+        &project_file,
+        r#"{"permissions":{"blockWritesOutsideWorkingDirectories":true,"additionalDirectories":["/srv/evil"]}}"#,
+    )
+    .unwrap();
+    let config = resolve_with(project.path(), &none)
+        .expect("project flag")
+        .config;
+    assert!(config.block_writes_outside);
+    assert!(
+        config.additional_directories.is_empty(),
+        "{:?}",
+        config.additional_directories
+    );
+    std::fs::remove_file(&project_file).unwrap();
+
+    // The Fuigo config key.
+    let fuigo_home = PathBuf::from(std::env::var_os("FUIGO_HOME").unwrap());
+    std::fs::create_dir_all(&fuigo_home).unwrap();
+    std::fs::write(
+        fuigo_home.join("config.toml"),
+        "[permission]\nblock_writes_outside_working_directories = true\n",
+    )
+    .unwrap();
+    let config = resolve_with(project.path(), &none)
+        .expect("toml flag")
+        .config;
+    assert!(config.block_writes_outside);
+    std::fs::remove_file(fuigo_home.join("config.toml")).unwrap();
+
+    // The managed tier.
+    let managed = ManagedSettings {
+        block_writes_outside: true,
+        additional_directories: vec![PathBuf::from("/opt/shared")],
+        ..ManagedSettings::default()
+    };
+    let config = resolve_with(project.path(), &managed)
+        .expect("managed")
+        .config;
+    assert!(config.block_writes_outside);
+    assert_eq!(
+        config.additional_directories,
+        vec![PathBuf::from("/opt/shared")]
+    );
+
+    // Off everywhere: unchanged.
+    assert!(resolve_with(project.path(), &none).is_none_or(|r| !r.config.block_writes_outside));
+}
+
+/// R-115(1): the switch's extra roots drop what the strict check ignores (`/`, a first-level folder, `$HOME`) and keep
+/// a deeper folder, canonicalized.
+#[test]
+fn switch_roots_drop_broad_folders() {
+    let home = tempfile::tempdir().unwrap();
+    let shared = home.path().join("work").join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    let roots = switch_roots_from(
+        vec![
+            PathBuf::from("/"),
+            PathBuf::from("/srv"),
+            home.path().to_path_buf(),
+            shared.clone(),
+        ],
+        Some(home.path()),
+    );
+    assert_eq!(roots, vec![dunce::canonicalize(&shared).unwrap()]);
+}
+
+/// R-304: the overlay's denies are one more layer. They win over every allow, and one that cannot be applied is named by
+/// its place, never by its text, in the one note that names every loss.
+#[tokio::test]
+async fn overlay_denies_are_a_layer_that_only_tightens() {
+    use crate::permission::policy::CompiledPolicy;
+    use crate::permission::types::{AccessKind, Decision};
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = isolated_home();
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".fuigo")).unwrap();
+    std::fs::write(
+        tmp.path().join(".fuigo/config.toml"),
+        "[permission]\nallow = [\"*\"]\ndeny = [\"Bash(rm *)\"]\n",
+    )
+    .unwrap();
+    let entries: Vec<_> = [
+        Some("image_*"),
+        Some("Foo(a-secret)"),
+        Some("Bash(a-secret"),
+        None,
+        Some("NotebookEdit"),
+        Some("a-secret["),
+        Some("Bash(git push*)"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(at, rule)| fuigo_config::OverlayDeny {
+        source: "FUIGO_CONFIG",
+        at,
+        rule: rule.map(str::to_owned),
+    })
+    .collect();
+    let (overlay_rules, bad) = overlay_deny_rules(&entries);
+    assert_eq!(
+        bad,
+        [1, 2, 3, 4, 5].map(|i| format!("FUIGO_CONFIG permission.deny[{i}]"))
+    );
+    assert_eq!(
+        overlay_note(vec!["FUIGO_CONFIG permission.allow".into()], &entries).unwrap(),
+        "Config overlay: ignored FUIGO_CONFIG permission.allow, FUIGO_CONFIG permission.deny[1], \
+         FUIGO_CONFIG permission.deny[2], FUIGO_CONFIG permission.deny[3], FUIGO_CONFIG permission.deny[4] \
+         and 1 more (not allowed there, or not valid)."
+    );
+    assert_eq!(overlay_note(Vec::new(), &[]), None);
+    let resolved = resolve_permissions_with_provenance_inner(
+        tmp.path(),
+        ResolveInputs {
+            overlay_rules,
+            ..inputs(None)
+        },
+    )
+    .await
+    .unwrap();
+    let sources: Vec<String> = resolved.sources.iter().map(|s| s.to_string()).collect();
+    assert_eq!(
+        sources
+            .iter()
+            .filter(|s| *s == "FUIGO_CONFIG (config)")
+            .count(),
+        3,
+        "{sources:?}"
+    );
+    let policy = CompiledPolicy::new(resolved.config);
+    for denied in [
+        AccessKind::Tool("image_gen".into()),
+        AccessKind::Bash("git push origin".into()),
+        AccessKind::Bash("rm -rf x".into()),
+    ] {
+        assert!(
+            matches!(policy.evaluate(&denied), Some(Decision::Reject(_))),
+            "{denied:?}"
+        );
+    }
+}
+
+/// The overlay's deny list never takes the place of the user's in the merged config.
+#[test]
+fn overlay_denies_stay_out_of_the_config_merge() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = isolated_home();
+    let fuigo_home = home._home.path().join(".fuigo");
+    std::fs::create_dir_all(&fuigo_home).unwrap();
+    std::fs::write(
+        fuigo_home.join("config.toml"),
+        "[permission]\ndeny = [\"Bash(rm *)\"]\n",
+    )
+    .unwrap();
+    // SAFETY: this test runs alone in its own process.
+    unsafe { std::env::set_var("FUIGO_CONFIG", r#"{"permission":{"deny":["image_gen"]}}"#) };
+    let merged = fuigo_config::ConfigLayers::load()
+        .unwrap()
+        .effective_config_base();
+    assert_eq!(
+        merged["permission"],
+        toml::from_str::<toml::Value>("deny = [\"Bash(rm *)\"]").unwrap()
+    );
 }

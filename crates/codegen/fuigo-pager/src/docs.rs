@@ -186,7 +186,17 @@ pub static USER_GUIDE: &[Doc] = &[
     guide!(
         "28-named-sessions.md",
         "Named Sessions and Peer Messaging",
-        "Sessions on one machine list each other and send messages; off by default"
+        "Sessions on one machine list each other and send messages; on by default, with /peers, holds and limits"
+    ),
+    guide!(
+        "29-vscode-extension.md",
+        "VS Code Extension",
+        "The native extension for VS Code, Cursor and other forks: chat panel, edit diffs, permission prompts, settings"
+    ),
+    guide!(
+        "30-remote-control.md",
+        "Remote Control from a Phone",
+        "Pair a phone with /remote, follow sessions, answer one request at a time; off by default"
     ),
 ];
 

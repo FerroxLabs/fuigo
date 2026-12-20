@@ -103,10 +103,11 @@ impl Admission {
         Self { limits }
     }
 
-    /// `running` is the session's live non-workflow child count.
+    /// `running` is the session's live count of children that take a slot.
     pub(super) fn admit(&self, request: &SubagentRequest, running: usize) -> AdmissionDecision {
-        if request.owner.is_workflow() {
-            // Workflow agents follow the run's own pool.
+        if request.owner.is_internal() {
+            // Workflow agents follow the run's own pool. A hook's agent must not queue behind the children whose tool
+            // calls wait for it; there is at most one per hook dispatch, so one per running tool call.
             return AdmissionDecision::Start;
         }
         if self.has_capacity(running) {

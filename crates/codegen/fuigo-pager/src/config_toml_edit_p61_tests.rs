@@ -9,7 +9,7 @@ const EACH: usize = 12;
 
 fn spawn_role(home: &Path, role: &str) -> std::process::Child {
     #[allow(clippy::disallowed_methods)] // test fixture; waited for by the caller
-    std::process::Command::new(std::env::current_exe().unwrap())
+    fuigo_test_support::env::child_command()
         .env("FUIGO_HOME", home)
         .env("FUIGO_P61_PAGER_ROLE", role)
         .args([
@@ -129,12 +129,12 @@ fn p61_pager_child_role() {
                 let dir = Path::new(base).join(format!("m{i}"));
                 std::fs::create_dir_all(&dir).unwrap();
                 retrying(|| {
-                    crate::plugin_cmd::marketplace_add(&[], &dir.display().to_string(), false)
+                    crate::plugin_cmd::marketplace_add(&[], &dir.display().to_string(), false, None)
                 });
             }
         }
         ["fail-market", source] => {
-            let err = crate::plugin_cmd::marketplace_add(&[], source, false).unwrap_err();
+            let err = crate::plugin_cmd::marketplace_add(&[], source, false, None).unwrap_err();
             assert!(err.to_string().contains("injected"), "{err}");
         }
         _ => panic!("unknown role {role}"),
@@ -183,7 +183,7 @@ fn a_failed_marketplace_add_leaves_the_config_and_no_temp() {
     let path = home.path().join(fuigo_config::USER_CONFIG_FILENAME);
     std::fs::write(&path, ORIGINAL).unwrap();
     #[allow(clippy::disallowed_methods)] // test fixture
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
+    let out = fuigo_test_support::env::child_command()
         .env("FUIGO_HOME", home.path())
         .env("FUIGO_TEST_FAIL_STAGE_UNDER", home.path())
         .env(

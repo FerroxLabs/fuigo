@@ -112,6 +112,8 @@ impl SessionActor {
             SamplingEvent::FirstToken { .. } => {
                 self.emit_event(crate::session::events::Event::FirstToken);
             }
+            // Credentials can span deltas. Only the complete, scrubbed hook reply may be recorded.
+            SamplingEvent::ChannelToken { .. } if self.is_hook_agent() => {}
             SamplingEvent::ChannelToken {
                 request_id,
                 channel,
@@ -262,11 +264,22 @@ impl SessionActor {
 
                 // Retry succeeded: the detached persistence task acquires rewrite ownership before it claims URLs
                 // Rewind either clears queued work first, or waits until the durable strip finishes
-                if self.pending_image_strip.lock().contains_key(&request_id) {
+                let strip_scope = self
+                    .pending_image_strip
+                    .lock()
+                    .get(&request_id)
+                    .map(|strip| strip.scope.clone());
+                if let Some(strip_scope) = strip_scope {
                     let session = Arc::clone(self);
                     let rid = request_id.clone();
+                    // A spawned task inherits no scope: it takes the one the request ran under (a late `Completed` runs in
+                    // another turn, and the wrong id is worse than none).
                     tokio::task::spawn_local(async move {
-                        session.apply_pending_image_strip(&rid).await;
+                        let apply = session.apply_pending_image_strip(&rid);
+                        match strip_scope {
+                            Some(scope) => scope.scope(apply).await,
+                            None => apply.await,
+                        }
                     });
                 }
                 // The awaited result is the authoritative source for which doom-loop signals fired

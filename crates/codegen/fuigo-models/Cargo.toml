@@ -8,6 +8,7 @@ description = "Default model IDs for the fuigo CLI, loaded from the embedded def
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+tracing = { workspace = true }
 
 [lints]
 workspace = true

@@ -9,6 +9,7 @@
 //! A dirty pane switch is blocked and never arms the undrawn `EditConfirm` modal, which would otherwise capture all input invisibly.
 
 use crossterm::event::{KeyCode, KeyEvent};
+use fuigo_shell::extensions::prompt_meta::PromptText;
 
 use crate::key;
 use crate::views::modal::{ActiveModal, EditConfirmResult, ModalConfirmation};
@@ -34,7 +35,7 @@ pub enum PromptMode {
         /// For server rows it is the synthesized `QueuedPromptEntry.id` (a hash of `server_id`) so [`AgentView::queue`] selection works uniformly.
         id: u64,
         /// Snapshot of the original text (for dirty detection).
-        original: String,
+        original: PromptText,
         /// When `Some`, this is a server-authoritative shared-queue row and `server_id` is the agent's stable `prompt_id`.
         /// Save routes through `Action::QueueEditShared` instead of mutating the local `pending_prompts` mirror.
         /// The `fuigo/queue/changed` rebroadcast paints the result.
@@ -87,7 +88,7 @@ impl AgentView {
         if let PromptMode::EditingQueued { ref original, .. } = self.prompt_mode
             && target != AgentPane::Prompt
         {
-            let dirty = self.prompt.text() != original;
+            let dirty = self.prompt.text() != original.text;
             if dirty {
                 // Block the switch; never arm `EditConfirm` here (it has no draw arm, so it would capture all input invisibly)
                 // Resolve with Enter/Esc
@@ -150,7 +151,9 @@ impl AgentView {
                             InputOutcome::Changed
                         }
                     };
-                    self.set_active_pane(pending_target, true);
+                    if !matches!(self.prompt_mode, PromptMode::EditingQueued { .. }) {
+                        self.set_active_pane(pending_target, true);
+                    }
                     return outcome;
                 }
                 EditConfirmResult::Discard => {
@@ -242,7 +245,7 @@ impl AgentView {
             return;
         }
         type QueueEditEntryData = (
-            String,
+            PromptText,
             QueueEntryKind,
             Option<String>,
             Vec<crate::prompt_images::PastedImage>,
@@ -259,8 +262,13 @@ impl AgentView {
                         .iter()
                         .find(|e| e.id == server_id)
                         .map(|w| {
+                            let text = if w.send_as_text {
+                                PromptText::literal(w.text.clone())
+                            } else {
+                                w.text.clone().into()
+                            };
                             (
-                                w.text.clone(),
+                                text,
                                 crate::views::queue_pane::kind_from_wire(&w.kind),
                                 Some(server_id),
                                 Vec::new(),
@@ -301,7 +309,7 @@ impl AgentView {
             // Set prompt_input_mode based on entry kind so the prompt renders with the correct visual (yellow `!` prefix for bash entries)
             self.prompt
                 .restore(crate::views::prompt_widget::StashedPrompt::from_submission(
-                    text.clone(),
+                    text.text.clone(),
                     images,
                     chip_elements,
                 ));
@@ -349,6 +357,9 @@ impl AgentView {
         // A pager builtin left in the row would reach the model verbatim as a literal `/…` string:
         // the agent's resolve() reserves pager-owned names without handling them.
         // Only a `Prompt` row in normal composer mode qualifies; bash and remember rows stay text.
+        let Some(submission) = self.edited_queued_prompt() else {
+            return InputOutcome::Changed;
+        };
         if matches!(
             self.prompt_mode,
             PromptMode::EditingQueued {
@@ -356,6 +367,7 @@ impl AgentView {
                 ..
             }
         ) && self.prompt_input_mode == PromptInputMode::Normal
+            && !submission.is_literal()
             && crate::slash::is_complete_builtin_invocation(
                 self.prompt.text(),
                 self.prompt.slash_controller.registry(),
@@ -382,17 +394,16 @@ impl AgentView {
         }
         match server_id {
             Some(server_id) => {
-                let new_text = self.prompt.text().to_string();
                 // Server-origin row: route the edit through the agent (LWW); the rebroadcast updates every client's mirror, so don't mutate locally
                 // Keep the hold until the edit lands; see `exit_editing_mode_keeping_hold`
                 self.exit_editing_mode_keeping_hold();
                 InputOutcome::Action(Action::QueueEditShared {
                     id: server_id,
-                    new_text,
+                    new_text: submission,
                 })
             }
             None => {
-                self.save_local_queued_edit(id);
+                self.save_local_queued_edit(id, Some(submission));
                 // Saving the blocked row is the card's Edit resolution: release and resend it in place
                 // Saving any other row must not unpark the blocked front; the card comes back
                 if self
@@ -414,9 +425,30 @@ impl AgentView {
         }
     }
 
+    fn edited_queued_prompt(&mut self) -> Option<PromptText> {
+        let text = self.prompt.text().to_owned();
+        if self.prompt.dictated() {
+            return super::dispatch::prompt::confirm_unknown_slash(self, text, false);
+        }
+        if let PromptMode::EditingQueued { original, kind, .. } = &self.prompt_mode {
+            if original.text == text {
+                return Some(original.clone());
+            }
+            if *kind == crate::app::agent::QueueEntryKind::Prompt {
+                return super::dispatch::prompt::confirm_unknown_slash(self, text, false);
+            }
+        }
+        Some(text.into())
+    }
+
     /// Writes the composer back into local row `id` and leaves edit mode, without resolving the text as a command.
-    pub(in crate::app) fn save_local_queued_edit(&mut self, id: u64) {
+    pub(in crate::app) fn save_local_queued_edit(
+        &mut self,
+        id: u64,
+        submission: Option<PromptText>,
+    ) {
         let edited = self.prompt.stash();
+        let dictated = edited.dictated.is_present();
         let (new_text, mut images, chip_elements) = edited.into_submission();
         // Local row: in-place mutation
         // Recompute token ranges for the edited text; the stale ranges would point at the pre-edit byte offsets
@@ -434,7 +466,17 @@ impl AgentView {
                     crate::prompt_images::cleanup_temp_file(&old);
                 }
             }
-            entry.text = new_text;
+            if dictated {
+                entry.kind = crate::app::agent::QueueEntryKind::Prompt;
+            }
+            entry.text = if dictated {
+                PromptText::dictated(new_text)
+            } else if let Some(mut submission) = submission {
+                submission.text = new_text;
+                submission
+            } else {
+                std::mem::take(&mut entry.text).edited(new_text)
+            };
             entry.images = std::mem::take(&mut images);
             entry.chip_elements = chip_elements;
             entry.skill_token_ranges = skill_token_ranges;
@@ -493,6 +535,9 @@ impl AgentView {
             self.show_toast("Queued prompt is no longer in the queue");
             return self.save_edited_queued_row(id, server_id, true);
         }
+        let Some(mut submission) = self.edited_queued_prompt() else {
+            return InputOutcome::Changed;
+        };
         match server_id {
             Some(server_id) => {
                 // Server rows: the queue wire (`fuigo/queue/interject` newText) is text-only, so composer images can't ride along
@@ -510,20 +555,21 @@ impl AgentView {
                         InputOutcome::Action(Action::QueueInterjectShared {
                             id: server_id,
                             expected_version,
-                            new_text: Some(text),
+                            new_text: Some(submission),
                         })
                     }
                     // Row vanished from the mirror: just interject the text
                     None => {
                         self.exit_editing_mode();
                         InputOutcome::Action(Action::Interject {
-                            text,
+                            text: submission,
                             images: vec![],
                         })
                     }
                 }
             }
             None => {
+                submission.text = text;
                 // Exit before row removal so auto-hide cannot re-enter or strand edit mode.
                 let edited = self.prompt.stash();
                 let (_, images, _) = edited.into_submission();
@@ -539,7 +585,10 @@ impl AgentView {
                         }
                     }
                 }
-                InputOutcome::Action(Action::Interject { text, images })
+                InputOutcome::Action(Action::Interject {
+                    text: submission,
+                    images,
+                })
             }
         }
     }
@@ -707,7 +756,7 @@ mod tests {
                     "mod Enter ({mods:?}) must insert a newline"
                 );
                 assert_eq!(
-                    agent.session.pending_prompts[0].text, "local one",
+                    agent.session.pending_prompts[0].text.text, "local one",
                     "queue row must stay unchanged for {mods:?}, {text:?}"
                 );
             }
@@ -725,7 +774,7 @@ mod tests {
             "bare Enter must save; got {outcome:?}"
         );
         assert!(matches!(agent.prompt_mode, PromptMode::Normal));
-        assert_eq!(agent.session.pending_prompts[0].text, "line1 EDITED");
+        assert_eq!(agent.session.pending_prompts[0].text.text, "line1 EDITED");
     }
 
     fn attach_image_to_local_row(agent: &mut AgentView) {
@@ -811,7 +860,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(sid, "p1");
-                assert_eq!(original, "server one");
+                assert_eq!(original.text, "server one");
             }
             other => panic!("expected EditingQueued with server_id Some, got {other:?}"),
         }
@@ -845,6 +894,7 @@ mod tests {
                 owner: None,
                 last_editor: None,
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: "front".into(),
                 position: 0,
                 combined_texts: None,
@@ -855,6 +905,7 @@ mod tests {
                 owner: None,
                 last_editor: None,
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: "back".into(),
                 position: 1,
                 combined_texts: None,
@@ -912,7 +963,7 @@ mod tests {
         match outcome {
             InputOutcome::Action(Action::QueueEditShared { id, new_text }) => {
                 assert_eq!(id, "p1");
-                assert_eq!(new_text, "server one EDITED");
+                assert_eq!(new_text.text, "server one EDITED");
             }
             other => panic!("expected QueueEditShared, got {other:?}"),
         }
@@ -1019,8 +1070,8 @@ mod tests {
         let outcome = agent.handle_prompt_key_for_test(&enter_key());
         match outcome {
             InputOutcome::Action(Action::QueueEditShared { new_text, .. }) => {
-                assert_eq!(new_text, "server one EDITED");
-                assert!(!new_text.contains("[Image #"));
+                assert_eq!(new_text.text, "server one EDITED");
+                assert!(!new_text.text.contains("[Image #"));
             }
             other => panic!("expected QueueEditShared, got {other:?}"),
         }
@@ -1045,7 +1096,10 @@ mod tests {
             other => panic!("expected DrainQueue, got {other:?}"),
         }
         assert_eq!(agent.session.pending_prompts.len(), 1);
-        assert_eq!(agent.session.pending_prompts[0].text, "local one EDITED");
+        assert_eq!(
+            agent.session.pending_prompts[0].text.text,
+            "local one EDITED"
+        );
         assert!(matches!(agent.prompt_mode, PromptMode::Normal));
     }
 
@@ -1118,7 +1172,7 @@ mod tests {
                 skill_token_ranges,
                 ..
             } => {
-                assert_eq!(text, "great /pr-workflow go");
+                assert_eq!(text.text, "great /pr-workflow go");
                 assert_eq!(skill_token_ranges, &vec![6..18]);
             }
             other => panic!("expected plain SendPrompt, got {other:?}"),
@@ -1146,7 +1200,7 @@ mod tests {
         }
         assert!(matches!(agent.prompt_mode, PromptMode::Normal));
         assert_eq!(
-            agent.session.pending_prompts[0].text, "local one",
+            agent.session.pending_prompts[0].text.text, "local one",
             "the view must not remove the row: dispatch drops it after its guards pass"
         );
     }
@@ -1209,7 +1263,7 @@ mod tests {
                 matches!(outcome, InputOutcome::Action(Action::DrainQueue)),
                 "{text:?} must save as text; got {outcome:?}"
             );
-            assert_eq!(agent.session.pending_prompts[0].text, text);
+            assert_eq!(agent.session.pending_prompts[0].text.text, text);
         }
     }
 
@@ -1241,7 +1295,7 @@ mod tests {
             "bash rows are never hijacked, got {outcome:?}"
         );
         let row = &agent.session.pending_prompts[0];
-        assert_eq!(row.text, "/btw why");
+        assert_eq!(row.text.text, "/btw why");
         assert_eq!(row.kind, QueueEntryKind::BashCommand, "kind must survive");
     }
 
@@ -1329,6 +1383,7 @@ mod tests {
     fn cancel_editing_queued_for_lost_row_exits_when_server_origin() {
         let mut agent = make_running_agent();
         agent.stashed_prompt = Some(crate::views::prompt_widget::StashedPrompt {
+            dictated: Default::default(),
             text: "pre-edit draft".into(),
             cursor: 0,
             images: Vec::new(),
@@ -1447,7 +1502,7 @@ mod tests {
         let outcome = agent.handle_prompt_key_for_test(&force_interject_key());
         match outcome {
             InputOutcome::Action(Action::Interject { text, .. }) => {
-                assert_eq!(text, "local one EDITED");
+                assert_eq!(text.text, "local one EDITED");
             }
             other => panic!("expected Interject, got {other:?}"),
         }
@@ -1493,7 +1548,7 @@ mod tests {
             "restored draft image must remain sendable"
         );
         let row = agent.session.pending_prompts.front().unwrap();
-        assert_eq!(row.text, "local one [Image #1] ");
+        assert_eq!(row.text.text, "local one [Image #1] ");
         assert_eq!(row.images.len(), 1);
         assert_eq!(row.chip_elements.len(), 1);
     }
@@ -1596,7 +1651,7 @@ mod tests {
             "bash edit-interject must not interject, got {outcome:?}"
         );
         let row = &agent.session.pending_prompts[0];
-        assert_eq!(row.text, "ls -la", "edit must be saved");
+        assert_eq!(row.text.text, "ls -la", "edit must be saved");
         assert_eq!(row.kind, QueueEntryKind::BashCommand, "kind must survive");
         assert!(matches!(agent.prompt_mode, PromptMode::Normal));
         assert!(agent.toast.is_some(), "guard must explain itself");
@@ -1612,7 +1667,7 @@ mod tests {
         let outcome = agent.handle_prompt_key_for_test(&force_interject_key());
         match outcome {
             InputOutcome::Action(Action::Interject { text, .. }) => {
-                assert_eq!(text, "local one EDITED");
+                assert_eq!(text.text, "local one EDITED");
             }
             other => panic!("expected Interject, got {other:?}"),
         }
@@ -1634,7 +1689,7 @@ mod tests {
         let outcome = agent.handle_prompt_key_for_test(&force_interject_key());
         match outcome {
             InputOutcome::Action(Action::Interject { text, .. }) => {
-                assert_eq!(text, "local one");
+                assert_eq!(text.text, "local one");
             }
             other => panic!("expected Interject, got {other:?}"),
         }
@@ -1753,7 +1808,10 @@ mod tests {
             }) => {
                 assert_eq!(id, "p1");
                 assert_eq!(expected_version, 2);
-                assert_eq!(new_text.as_deref(), Some("server one EDITED"));
+                assert_eq!(
+                    new_text.as_ref().map(|text| text.text.as_str()),
+                    Some("server one EDITED")
+                );
             }
             other => panic!("expected QueueInterjectShared with new_text, got {other:?}"),
         }
@@ -1817,7 +1875,10 @@ mod tests {
             other => panic!("expected DrainQueue, got {other:?}"),
         }
         assert_eq!(agent.session.pending_prompts.len(), 1);
-        assert_eq!(agent.session.pending_prompts[0].text, "local one EDITED");
+        assert_eq!(
+            agent.session.pending_prompts[0].text.text,
+            "local one EDITED"
+        );
         assert!(matches!(agent.prompt_mode, PromptMode::Normal));
     }
 
@@ -1862,7 +1923,7 @@ mod tests {
         });
         let _ = agent.handle_modal_key(&KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
 
-        assert_eq!(agent.session.pending_prompts[0].text, "local one");
+        assert_eq!(agent.session.pending_prompts[0].text.text, "local one");
         assert!(matches!(agent.prompt_mode, PromptMode::Normal));
     }
 
@@ -1900,7 +1961,10 @@ mod tests {
             "plain save must not drain the head prompt, got {outcome:?}"
         );
         assert_eq!(agent.session.pending_prompts.len(), 2);
-        assert_eq!(agent.session.pending_prompts[1].text, "local two EDITED");
+        assert_eq!(
+            agent.session.pending_prompts[1].text.text,
+            "local two EDITED"
+        );
         assert!(matches!(agent.prompt_mode, PromptMode::Normal));
     }
 
@@ -1941,7 +2005,7 @@ mod tests {
         match outcome {
             InputOutcome::Action(Action::QueueEditShared { id, new_text }) => {
                 assert_eq!(id, "p1");
-                assert_eq!(new_text, "ls -la EDITED");
+                assert_eq!(new_text.text, "ls -la EDITED");
             }
             other => panic!("expected QueueEditShared save, got {other:?}"),
         }
@@ -1973,7 +2037,7 @@ mod tests {
         let outcome = agent.handle_prompt_key_for_test(&force_interject_key());
         match outcome {
             InputOutcome::Action(Action::Interject { text, .. }) => {
-                assert_eq!(text, "server one EDITED");
+                assert_eq!(text.text, "server one EDITED");
             }
             other => panic!("expected Interject fallback, got {other:?}"),
         }
@@ -1996,7 +2060,7 @@ mod tests {
         match outcome {
             InputOutcome::Action(Action::QueueEditShared { id, new_text }) => {
                 assert_eq!(id, "p1");
-                assert_eq!(new_text, "server one EDITED");
+                assert_eq!(new_text.text, "server one EDITED");
             }
             other => panic!("expected QueueEditShared, got {other:?}"),
         }

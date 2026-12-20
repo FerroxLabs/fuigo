@@ -6,6 +6,8 @@ edition.workspace = true
 description = "TLS policy for the fuigo CLI: rustls backend pin, process crypto provider, shared root store, and opt-in FUIGO_EXTRA_CA_BUNDLE roots"
 
 [dependencies]
+# Use reqwest's own environment proxy matching for non-forwarder origins.
+hyper-util = { version = "0.1.20", default-features = false, features = ["client-proxy"] }
 # The adapters promise OS trust plus the Mozilla bundle, so an unreadable OS
 # store degrades rather than fails; both features must travel with this crate.
 reqwest = { workspace = true, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
@@ -18,6 +20,19 @@ sha2 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 webpki-roots = { workspace = true }
+url = { workspace = true }
+
+# The opt-in OS proxy (`system_proxy`), at the versions hyper-util already locks.
+[target.'cfg(target_os = "macos")'.dependencies]
+system-configuration = "0.7"
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6.1"
+
+[features]
+# Test seam: once a test binary calls `test_net_guard::arm()`, no client built here resolves a name other than `localhost`, and no
+# request URL names another address. Enabled from a dev-dependency only (resolver 2 keeps it out of every shipped build).
+test-net-guard = []
 
 [dev-dependencies]
 base64 = { workspace = true }
@@ -29,3 +44,8 @@ tokio = { workspace = true }
 
 [lints]
 workspace = true
+
+# Armed in a process of its own: `arm()` is process-wide, so these cannot share a binary with the unit tests.
+[[test]]
+name = "test_net_guard_armed"
+required-features = ["test-net-guard"]

@@ -21,6 +21,14 @@ mod sandbox;
 use fuigo_announcements::RemoteAnnouncement;
 pub use sandbox::*;
 use serde::{Deserialize, Serialize};
+/// One user-owned `[presets.N]` entry. Effort is absent for models without a reasoning menu.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Preset {
+    pub model: String,
+    pub effort: Option<String>,
+    pub permission_mode: String,
+}
+
 /// A remote `campaigns[]` entry: an `id` gate plus a flattened patch that can set any config key.
 /// It is the JSON sibling of a `[[campaigns]]` TOML override.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -732,6 +740,10 @@ pub struct RemoteSettings {
     /// `Some(false)` forces off; `None` falls through env, `[features]`, then the default (on).
     #[serde(default)]
     pub two_pass_compaction_enabled: Option<bool>,
+    /// Idle compaction: a session of 200K tokens or more that has sat idle for five minutes is compacted in the background, so the next turn does not resend the whole history cold.
+    /// `Some(false)` is the fleet-wide off switch; `None` falls through env, `[features]`, then the default (on).
+    #[serde(default)]
+    pub idle_compaction_enabled: Option<bool>,
     /// Dynamic tip list from remote settings. When present with non-empty entries, one tip is shown at startup (rotated daily by UTC day).
     /// `None` or `[]` shows no tips.
     #[serde(default)]
@@ -989,6 +1001,9 @@ pub struct RemoteSettings {
     /// A per-model override on `ModelInfo` (`fuigo_build_models`) takes precedence; user config and env var further override per the resolver chain.
     #[serde(default)]
     pub auto_compact_threshold_percent: Option<u8>,
+    /// Interactive auto-compact cap in tokens. Zero disables the default cap.
+    #[serde(default)]
+    pub auto_compact_max_tokens: Option<u64>,
     /// Max subagent nesting depth (`fuigo_build_settings.subagents_max_depth`).
     #[serde(default)]
     pub subagents_max_depth: Option<u32>,

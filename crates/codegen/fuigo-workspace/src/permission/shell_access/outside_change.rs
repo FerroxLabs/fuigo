@@ -11,7 +11,7 @@
 //! consumers (`targets`, `command_targets`, the protected floor) are not touched. Nothing here is persisted: every set
 //! lives in memory on the session's permission handle (shared with subagents) and is empty again after a resume.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -39,6 +39,15 @@ pub(crate) enum EffectKind {
     Alias,
     /// The script (or a nested `sh -c` script) did not parse: its effects cannot be known, so it asks (fail safe).
     Unparsed,
+    /// W-SEC-05 r4: a redirect rebinds fd 1 or 2 to something other than fd 1 or 2 (`1<p`, `1<&3`, `>&3`, `2>&3-`).
+    /// Only the strict check judges it; the path is the redirect's own text.
+    Rebind,
+    /// R-141(4): what a symbolic link made by `ln -s` points to. Only the session fence sees it
+    /// ([`session_fence_effects`]); S1 never does.
+    LinkTarget,
+    /// R-56(a): a write whose target the shell computes at run time (`$USER`, `$(…)`, `~user`, a relative path after
+    /// an unpinned `cd`). Only the strict check judges it, as outside; the path is the target as spelled.
+    Indeterminate,
 }
 
 /// How the final component is treated: the name itself (`rm`, `mv`, a replacing `ln -f`), what it points to (`>`,
@@ -51,7 +60,7 @@ pub(crate) enum Final {
 }
 
 /// One effect of a command on one path, with the cwd already applied.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct S1Effect {
     /// Absolute, as spelled (joined to its cwd, not normalised).
     pub(crate) path: PathBuf,
@@ -63,18 +72,56 @@ pub(crate) struct S1Effect {
     pub(crate) links: Vec<(PathBuf, PathBuf)>,
     /// The path stands for what lies under it (a glob's parent, a `find` start): never remembered as an approval.
     pub(crate) wide: bool,
+    /// R-148: the pinned directories an Indeterminate effect ran in (a literal `cd`, the persistent cwd); empty otherwise.
+    pub(crate) run_in: Vec<PathBuf>,
+}
+
+// Hand-written so the R-70 flag-off golden (a hash of this output) does not move with `run_in`.
+impl std::fmt::Debug for S1Effect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S1Effect")
+            .field("path", &self.path)
+            .field("kind", &self.kind)
+            .field("fin", &self.fin)
+            .field("segment", &self.segment)
+            .field("links", &self.links)
+            .field("wide", &self.wide)
+            .finish()
+    }
 }
 
 // ───────────────────────────── the S1-only extractor ─────────────────────────────
 
 /// Every destructive, creating or appending effect of a shell script run in `exec_dir`.
 pub(crate) fn s1_effects(src: &str, exec_dir: &Path, home: Option<&Path>) -> Vec<S1Effect> {
-    let mut walk = Walk { out: Vec::new() };
+    s1_walk(src, exec_dir, home).0
+}
+
+/// R-141(4): [`s1_effects`] plus what each `ln -s` of the line points to, and R-145(3) each pinned destination folder
+/// a computed or globbed name is written into, for the session fence.
+pub(crate) fn session_fence_effects(
+    src: &str,
+    exec_dir: &Path,
+    home: Option<&Path>,
+) -> Vec<S1Effect> {
+    let (mut out, fence_only) = s1_walk(src, exec_dir, home);
+    out.extend(fence_only);
+    out
+}
+
+fn s1_walk(src: &str, exec_dir: &Path, home: Option<&Path>) -> (Vec<S1Effect>, Vec<S1Effect>) {
+    let mut walk = Walk::default();
     let mut st = St::start(exec_dir, home);
     walk.script(src, exec_dir, &mut st, MAX_DEPTH);
     let mut out = walk.out;
     out.dedup();
-    out
+    // R-70(a): the strict-only effects go last, so the list S1 judges with the flag off (and its dedup) is unchanged.
+    for effect in walk.strict {
+        if !out.contains(&effect) {
+            out.push(effect);
+        }
+    }
+    (out, walk.fence_only)
 }
 
 #[derive(Clone)]
@@ -89,11 +136,24 @@ struct St {
     home: Option<PathBuf>,
     /// The cwds before the last `cd`, which may have failed: in a `;` sequence the next statement may run in either.
     fallback: Option<Vec<Option<PathBuf>>>,
+    /// R-70(a), strict only: names whose value in `vars` is no longer proven (a branch merge, `read`, a function call,
+    /// `+=`), whether the cwd is (a function call, `eval`, a relative `cd` after `CDPATH`), and the same for `fallback`.
+    /// `vars` and `cwds` keep the values S1 judges with the flag off; a write through a tainted one is Indeterminate.
+    tainted: HashSet<String>,
+    cwd_tainted: bool,
+    fallback_tainted: bool,
+    /// Functions defined on the line: calling one runs code in this shell.
+    funcs: HashSet<String>,
+    /// A nameref was declared: any later assignment may write another name.
+    namerefs: bool,
 }
 
 impl St {
     /// After a statement in a sequence (or a conditional body), a `cd` that may have failed leaves either cwd.
     fn settle(&mut self) {
+        if self.fallback.is_some() {
+            self.cwd_tainted |= self.fallback_tainted;
+        }
         for cwd in self.fallback.take().unwrap_or_default() {
             if !self.cwds.contains(&cwd) {
                 self.cwds.push(cwd);
@@ -113,11 +173,52 @@ impl St {
             links: Vec::new(),
             home: home.map(Path::to_path_buf),
             fallback: None,
+            tainted: HashSet::new(),
+            cwd_tainted: false,
+            fallback_tainted: false,
+            funcs: HashSet::new(),
+            namerefs: false,
         }
+    }
+
+    /// R-70(a): every known name (and the cwd too when `cwd`) is no longer proven.
+    fn taint_all(&mut self, cwd: bool) {
+        self.tainted.extend(self.vars.keys().cloned());
+        self.cwd_tainted |= cwd;
+    }
+
+    /// R-70(a): this state with every tainted name unknown and a tainted cwd unpinned; `None` when nothing is tainted.
+    fn poisoned(&self) -> Option<St> {
+        if self.tainted.is_empty() && !self.cwd_tainted {
+            return None;
+        }
+        let mut p = self.clone();
+        p.vars.retain(|name, _| !self.tainted.contains(name));
+        if self.tainted.contains("HOME") {
+            p.home = None;
+        }
+        if self.cwd_tainted {
+            p.cwds = vec![None];
+            p.fallback = None;
+        }
+        p.tainted.clear();
+        p.cwd_tainted = false;
+        p.fallback_tainted = false;
+        Some(p)
     }
 
     /// Either state may hold afterwards (`a || b`, a conditional body).
     fn merge(&mut self, other: St) {
+        // R-70(a): a name stays proven only when both sides hold it with the same value.
+        for name in self.vars.keys().chain(other.vars.keys()) {
+            if self.vars.get(name) != other.vars.get(name) {
+                self.tainted.insert(name.clone());
+            }
+        }
+        self.tainted.extend(other.tainted.iter().cloned());
+        self.cwd_tainted |= other.cwd_tainted;
+        self.funcs.extend(other.funcs.iter().cloned());
+        self.namerefs |= other.namerefs;
         for cwd in other.cwds {
             if !self.cwds.contains(&cwd) {
                 self.cwds.push(cwd);
@@ -154,12 +255,22 @@ impl St {
     fn child(&self) -> Self {
         let mut child = self.clone();
         child.vars.retain(|name, _| name == "HOME");
+        child.tainted.retain(|name| name == "HOME");
+        child.funcs.clear();
+        child.namerefs = false;
         child
     }
 }
 
+#[derive(Default)]
 struct Walk {
     out: Vec<S1Effect>,
+    /// R-70(a): Indeterminate effects only the strict check judges, appended after `out`.
+    strict: Vec<S1Effect>,
+    /// R-141(4) / R-145(3): `ln -s` targets and pinned destination folders, kept apart so S1's effects are unchanged.
+    fence_only: Vec<S1Effect>,
+    /// A scratch walk that only computes the state a loop leaves (no loop inside is probed again).
+    probing: bool,
 }
 
 /// One decoded word, and whether it is an unquoted glob.
@@ -187,14 +298,24 @@ impl Walk {
             segment: segment.to_owned(),
             links: Vec::new(),
             wide: false,
+            run_in: Vec::new(),
         });
     }
 
     /// Statements in sequence: after a `cd` that may have failed, the next one may run in the old cwd too (Astra H1).
     fn seq(&mut self, node: Node<'_>, src: &str, st: &mut St, depth: usize) {
         for child in named_children(node) {
+            let background = child.next_sibling().is_some_and(|s| s.kind() == "&");
+            let before = background.then(|| st.clone());
             self.node(child, src, st, depth);
             st.settle();
+            // R-70(a): a statement run with `&` changes nothing in this shell, so what it set is not proven afterwards.
+            if let Some(before) = before {
+                let mut both = before.clone();
+                both.merge(st.clone());
+                st.tainted = both.tainted;
+                st.cwd_tainted |= st.cwds != before.cwds;
+            }
         }
     }
 
@@ -224,6 +345,15 @@ impl Walk {
             }
             "declaration_command" => {
                 self.subs(node, src, st, depth);
+                // R-70(a): `declare -n` (`local -n`, `typeset -n`) makes a name that writes another one.
+                if named_children(node).any(|c| {
+                    c.kind() == "word"
+                        && c.utf8_text(src.as_bytes())
+                            .is_ok_and(|w| w.starts_with('-') && w.contains('n'))
+                }) {
+                    st.namerefs = true;
+                    st.taint_all(false);
+                }
                 for child in named_children(node) {
                     if child.kind() == "variable_assignment" {
                         assign(child, src, st);
@@ -285,6 +415,10 @@ impl Walk {
                 }
             }
             "pipeline" => {
+                // R-70(a): what a producer prints through a tainted name reaches `xargs` unknown.
+                if let Some(mut p) = st.poisoned() {
+                    self.shadow(|w| w.node(node, src, &mut p, depth));
+                }
                 let mut names: Option<Vec<String>> = None;
                 for part in named_children(node) {
                     let mut sub = st.clone();
@@ -318,17 +452,74 @@ impl Walk {
             "subshell" | "command_substitution" | "process_substitution" => {
                 self.seq(node, src, &mut st.clone(), depth);
             }
-            "for_statement" => self.for_loop(node, src, st, depth),
+            "for_statement" => {
+                self.loop_taint(node, src, st, depth);
+                self.for_loop(node, src, st, depth);
+            }
             "if_statement" | "case_statement" => self.branches(node, src, st, depth),
             "while_statement"
             | "until_statement"
             | "function_definition"
             | "c_style_for_statement" => {
+                if node.kind() == "function_definition" {
+                    if let Some(name) = node
+                        .child_by_field_name("name")
+                        .and_then(|n| n.utf8_text(src.as_bytes()).ok())
+                    {
+                        st.funcs.insert(name.to_owned());
+                    }
+                } else {
+                    self.loop_taint(node, src, st, depth);
+                }
                 let before = st.clone();
                 self.seq(node, src, st, depth);
                 st.merge(before);
             }
             _ => self.seq(node, src, st, depth),
+        }
+    }
+
+    /// R-70(a): a loop body runs again in the state its previous pass left, so a name the loop changes is not proven
+    /// inside it (`while …; do echo x > "$f"; f=/elsewhere; done`). The cwd is not probed.
+    fn loop_taint(&self, node: Node<'_>, src: &str, st: &mut St, depth: usize) {
+        if self.probing {
+            return;
+        }
+        let mut probe = st.clone();
+        let mut scratch = Walk {
+            probing: true,
+            ..Walk::default()
+        };
+        if node.kind() == "for_statement" {
+            scratch.for_loop(node, src, &mut probe, depth);
+        } else {
+            scratch.seq(node, src, &mut probe, depth);
+        }
+        let mut entry = st.clone();
+        entry.merge(probe);
+        st.tainted = entry.tainted;
+        st.namerefs = entry.namerefs;
+    }
+
+    /// R-70(a): run `f` in a scratch walk; the Indeterminate effects it adds are kept for the strict check only.
+    fn shadow(&mut self, f: impl FnOnce(&mut Walk)) {
+        let mut scratch = Walk {
+            out: self.out.clone(),
+            strict: Vec::new(),
+            fence_only: Vec::new(),
+            probing: self.probing,
+        };
+        let from = scratch.out.len();
+        f(&mut scratch);
+        let extra = scratch.out.split_off(from);
+        for effect in extra
+            .into_iter()
+            .filter(|e| e.kind == EffectKind::Indeterminate)
+            .chain(scratch.strict)
+        {
+            if !self.strict.contains(&effect) {
+                self.strict.push(effect);
+            }
         }
     }
 
@@ -380,6 +571,7 @@ impl Walk {
             .and_then(|n| n.utf8_text(src.as_bytes()).ok())
             .map(str::to_owned);
         let mut values: Option<Vec<String>> = Some(Vec::new());
+        let mut values_tainted = false;
         let mut body = None;
         for i in 0..node.named_child_count() {
             let Some(child) = node.named_child(i) else {
@@ -387,7 +579,8 @@ impl Walk {
             };
             if node.field_name_for_named_child(i as u32) == Some("value") {
                 self.subs(child, src, st, depth);
-                match decode_node(child, src, st) {
+                values_tainted |= uses_taint(child, src, st);
+                match decode_value(child, src, st) {
                     Some(words) if words.iter().all(|(_, glob)| !glob) => {
                         if let Some(values) = values.as_mut() {
                             values.extend(words.into_iter().map(|(w, _)| w));
@@ -407,6 +600,11 @@ impl Walk {
             Some(values) => {
                 for value in values {
                     st.vars.insert(name.clone(), value);
+                    if values_tainted {
+                        st.tainted.insert(name.clone());
+                    } else {
+                        st.tainted.remove(&name);
+                    }
                     self.node(body, src, st, depth);
                 }
             }
@@ -429,6 +627,13 @@ impl Walk {
     }
 
     fn redirect(&mut self, node: Node<'_>, statement: Node<'_>, src: &str, st: &St) {
+        self.redirect_once(node, statement, src, st);
+        if let Some(p) = st.poisoned() {
+            self.shadow(|w| w.redirect_once(node, statement, src, &p));
+        }
+    }
+
+    fn redirect_once(&mut self, node: Node<'_>, statement: Node<'_>, src: &str, st: &St) {
         // Any redirect's target may hold a substitution (`cat <(rm ...)`, `> "$(rm ...)"`).
         self.subs(node, src, st, MAX_DEPTH);
         let Some(op) = (0..node.child_count())
@@ -438,18 +643,62 @@ impl Walk {
         else {
             return;
         };
+        let text = |n: Node<'_>| n.utf8_text(src.as_bytes()).unwrap_or_default();
+        let segment = text(statement).to_owned();
+        // W-SEC-05: `<>` parses as `<` plus an error node; the fd is the `descriptor` field, else 0 for `<`, 1 for `>`.
+        let read_write = text(node)
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .starts_with("<>");
+        let fd = node
+            .child_by_field_name("descriptor")
+            .and_then(|d| text(d).parse::<u32>().ok())
+            .unwrap_or(if op.starts_with('<') { 0 } else { 1 });
+        // A dup's source as the shell expands it (`>&$FD`); one that cannot be decoded, or expands empty, counts as a
+        // rebind. `-` closes; a non-numeric word is a file, judged below as a write.
+        let dup_rebinds = matches!(op, "<&" | ">&")
+            && match node
+                .child_by_field_name("destination")
+                .and_then(|d| decode_node(d, src, st))
+                .as_deref()
+            {
+                Some([(word, _)]) => {
+                    let from = word.trim_end_matches('-');
+                    word != "-"
+                        && from.bytes().all(|b| b.is_ascii_digit())
+                        && !matches!(from.trim_start_matches('0'), "1" | "2")
+                }
+                _ => true,
+            };
+        if matches!(fd, 1 | 2) && (op == "<" || dup_rebinds) {
+            self.out.push(S1Effect {
+                path: PathBuf::from(text(node)),
+                kind: EffectKind::Rebind,
+                fin: Final::Entry,
+                segment: segment.clone(),
+                links: Vec::new(),
+                wide: false,
+                run_in: Vec::new(),
+            });
+        }
         let kind = match op {
             ">" | ">|" | "&>" | ">&" => EffectKind::Overwrite,
             ">>" | "&>>" => EffectKind::Append,
+            // A `<>` open, or a read open onto fd 1 or 2, makes a writable fd on its path (W-SEC-05).
+            "<" if read_write || matches!(fd, 1 | 2) => EffectKind::Append,
             _ => return,
         };
         let Some(dest) = node.child_by_field_name("destination") else {
             return;
         };
-        let Some(words) = decode_node(dest, src, st) else {
-            return;
+        let cmd = Cmd {
+            cwds: &st.cwds,
+            segment: &segment,
+            links: &st.links,
         };
-        let [(path, glob)] = words.as_slice() else {
+        let words = decode_node(dest, src, st);
+        // R-56(a): a target the shell computes at run time (`$USER`, `$(…)`, `/proc/$$`) is not pinned.
+        let Some([(path, glob)]) = words.as_deref() else {
+            self.indeterminate(&cmd, text(dest), kind);
             return;
         };
         if path.is_empty()
@@ -457,19 +706,12 @@ impl Walk {
         {
             return;
         }
-        let segment = statement
-            .utf8_text(src.as_bytes())
-            .unwrap_or_default()
-            .to_owned();
-        let cmd = Cmd {
-            cwds: &st.cwds,
-            segment: &segment,
-            links: &st.links,
-        };
         self.emit(&cmd, path, *glob, kind, Final::Follow);
     }
 
     /// One simple command; returns the names it prints when it is a pipeline producer (`echo`, `printf`, `find`).
+    /// R-70(a): when a name or the cwd is tainted, the same command is also judged with them unknown, and its
+    /// Indeterminate effects are kept for the strict check.
     fn command(
         &mut self,
         node: Node<'_>,
@@ -479,30 +721,40 @@ impl Walk {
         depth: usize,
         xargs_names: Option<Vec<String>>,
     ) -> Option<Vec<String>> {
-        let mut words: Vec<Word> = Vec::new();
-        // A prefix assignment (`D=/srv/data rm -f "$D/app.db"`) is assumed to reach the command's words (Grok H1):
-        // the fail-safe reading, since the guard does not model which expansions see it.
-        let mut local = st.clone();
-        for child in named_children(node) {
-            if child.kind() == "variable_assignment" {
-                assign(child, src, &mut local);
-            }
+        let poisoned = st.poisoned();
+        let words_tainted = poisoned
+            .as_ref()
+            .is_some_and(|p| command_words(node, src, p) != command_words(node, src, st));
+        let shadow_names = poisoned.as_ref().and(xargs_names.clone());
+        let names = self.command_inner(node, statement, src, st, depth, xargs_names, words_tainted);
+        if let Some(mut p) = poisoned {
+            self.shadow(|w| {
+                w.command_inner(node, statement, src, &mut p, depth, shadow_names, false);
+            });
         }
-        let decoded = &local;
+        names
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn command_inner(
+        &mut self,
+        node: Node<'_>,
+        statement: Option<Node<'_>>,
+        src: &str,
+        st: &mut St,
+        depth: usize,
+        xargs_names: Option<Vec<String>>,
+        words_tainted: bool,
+    ) -> Option<Vec<String>> {
         for child in named_children(node) {
             if child.kind() != "file_redirect" {
                 self.subs(child, src, st, depth);
             }
-            match child.kind() {
-                "variable_assignment" | "herestring_redirect" | "heredoc_redirect" => {}
-                "file_redirect" => self.redirect(child, node, src, st),
-                "command_name" => {
-                    let inner = child.named_child(0).unwrap_or(child);
-                    push_words(&mut words, decode_node(inner, src, decoded));
-                }
-                _ => push_words(&mut words, decode_node(child, src, decoded)),
+            if child.kind() == "file_redirect" {
+                self.redirect(child, node, src, st);
             }
         }
+        let words = command_words(node, src, st);
         let lit: Vec<String> = words
             .iter()
             .map(|w| {
@@ -524,6 +776,10 @@ impl Walk {
             .map(|w| w.as_ref().is_some_and(|(_, glob)| *glob))
             .collect();
         let program = shell_program_name(inner.first()?).to_ascii_lowercase();
+        // R-70(a): a builtin that binds names, or a command that runs code, in this shell (not modelled).
+        if let Some(cwd) = binds(&program, inner, st.funcs.contains(inner[0].as_str())) {
+            st.taint_all(cwd);
+        }
         if program == UNKNOWN {
             return None;
         }
@@ -556,6 +812,7 @@ impl Walk {
             match program.as_str() {
                 "cd" => {
                     change_dir(inner, st);
+                    st.cwd_tainted |= words_tainted;
                     None
                 }
                 // The directory stack (Astra H3): `pushd DIR` saves the cwd, `pushd` alone swaps, `popd` returns; any
@@ -567,6 +824,7 @@ impl Walk {
                         [w] if w.starts_with(['+', '-']) => st.cwds = vec![None],
                         _ => change_dir(inner, st),
                     }
+                    st.cwd_tainted |= words_tainted;
                     st.stack.push(saved);
                     None
                 }
@@ -854,6 +1112,9 @@ impl Walk {
             }
             "dd" => {
                 for arg in args {
+                    if arg == UNKNOWN {
+                        self.indeterminate(cmd, arg, EffectKind::Overwrite);
+                    }
                     if let Some(path) = arg.strip_prefix("of=") {
                         self.emit(cmd, path, false, EffectKind::Overwrite, Final::Follow);
                     }
@@ -966,12 +1227,21 @@ impl Walk {
                 if a.has_long_prefix("del") {
                     self.emit(cmd, dest, false, EffectKind::Remove, Final::Follow);
                 }
-                let named: Vec<&str> = sources
+                let named: Vec<(&str, bool)> = sources
                     .iter()
-                    .map(|i| args[*i].as_str())
-                    .filter(|s| !s.ends_with('/') && !remote_spec(s))
+                    .map(|i| (args[*i].as_str(), glob_at(*i)))
+                    .filter(|(s, _)| !s.ends_with('/') && !remote_spec(s))
                     .collect();
-                self.emit_dest(cmd, dest, &named, false, EffectKind::Overwrite, Final::Both);
+                let dest_glob = a.operands.last().is_some_and(|i| glob_at(*i));
+                self.emit_dest(
+                    cmd,
+                    dest,
+                    dest_glob,
+                    &named,
+                    false,
+                    EffectKind::Overwrite,
+                    Final::Both,
+                );
             }
             "tar" | "gtar" | "bsdtar" => self.tar(args, cmd),
             "unzip" => {
@@ -1011,20 +1281,32 @@ impl Walk {
             return;
         }
         let no_target_dir = a.has('T') || a.has_long("no-target-directory");
-        let (dest, sources): (String, Vec<usize>) =
+        let glob_at = |i: usize| globs.get(i + 1).copied().unwrap_or(false);
+        let (dest, sources, dest_glob): (String, Vec<usize>, bool) =
             match a.value('t').or_else(|| a.long_value("target-directory")) {
-                Some(dir) => (dir, a.operands.clone()),
+                Some(dir) => {
+                    let glob = args
+                        .iter()
+                        .position(|w| *w == dir)
+                        .map_or_else(|| dir.contains(['*', '?', '[']), glob_at);
+                    (dir, a.operands.clone(), glob)
+                }
                 None => match a.operands.split_last() {
                     Some((dest, sources)) if !sources.is_empty() => {
-                        (args[*dest].clone(), sources.to_vec())
+                        (args[*dest].clone(), sources.to_vec(), glob_at(*dest))
                     }
                     _ => return,
                 },
             };
         if program == "mv" {
             for i in &sources {
-                let glob = globs.get(i + 1).copied().unwrap_or(false);
-                self.emit(cmd, &args[*i], glob, EffectKind::Remove, Final::Entry);
+                self.emit(
+                    cmd,
+                    &args[*i],
+                    glob_at(*i),
+                    EffectKind::Remove,
+                    Final::Entry,
+                );
             }
         }
         let fin = if program == "cp" && !a.has_long("remove-destination") {
@@ -1032,10 +1314,14 @@ impl Walk {
         } else {
             Final::Entry
         };
-        let names: Vec<&str> = sources.iter().map(|i| args[*i].as_str()).collect();
+        let names: Vec<(&str, bool)> = sources
+            .iter()
+            .map(|i| (args[*i].as_str(), glob_at(*i)))
+            .collect();
         self.emit_dest(
             cmd,
             &dest,
+            dest_glob,
             &names,
             no_target_dir,
             EffectKind::Overwrite,
@@ -1070,7 +1356,16 @@ impl Walk {
                     (None, Some(link)) => link.to_owned(),
                     (None, None) => continue,
                 };
+                // R-66: a link name, folder or target the shell computes at run time is a strict deny; the link stays
+                // recorded as before, so the flag-off judgment of a later write through it is unchanged.
+                let unpinned_word = [link_text.as_str(), *target]
+                    .into_iter()
+                    .find(|w| unpinned(w));
+                if let Some(word) = unpinned_word {
+                    self.indeterminate(cmd, word, EffectKind::Create);
+                }
                 let Some(mut link_abs) = absolute(cwd.as_deref(), &link_text) else {
+                    self.indeterminate(cmd, &link_text, EffectKind::Create);
                     continue;
                 };
                 if link_dir.is_none()
@@ -1096,6 +1391,15 @@ impl Walk {
                 }
                 let points_to = if symbolic {
                     let parent = link_abs.parent().map(Path::to_path_buf).unwrap_or_default();
+                    self.fence_only.push(S1Effect {
+                        path: parent.join(target),
+                        kind: EffectKind::LinkTarget,
+                        fin: Final::Follow,
+                        segment: cmd.segment.to_owned(),
+                        links: cmd.links.to_vec(),
+                        wide: false,
+                        run_in: Vec::new(),
+                    });
                     Some(parent.join(target))
                 } else {
                     let source = absolute(cwd.as_deref(), target);
@@ -1141,24 +1445,54 @@ impl Walk {
     }
 
     /// A destination operand: an existing directory (followed, not `-T`) is written at `DIR/basename(src)`.
+    #[allow(clippy::too_many_arguments)]
     fn emit_dest(
         &mut self,
         cmd: &Cmd<'_>,
         dest: &str,
-        sources: &[&str],
+        dest_glob: bool,
+        sources: &[(&str, bool)],
         no_target_dir: bool,
         kind: EffectKind,
         fin: Final,
     ) {
-        if dest == UNKNOWN {
-            return;
+        // R-70(a), strict only: a globbed destination may match a link to anywhere.
+        if dest_glob {
+            self.strict_only(cmd, dest, kind);
+        }
+        if unpinned(dest) {
+            self.indeterminate(cmd, dest, kind);
+            // S1 still judges a leftover `~name` literally, as before R-56.
+            if !dest.starts_with('~') {
+                return;
+            }
         }
         for cwd in cmd.cwds.iter() {
             let Some(abs) = absolute(cwd.as_deref(), dest) else {
+                self.indeterminate(cmd, dest, kind);
                 continue;
             };
             if !no_target_dir && std::fs::metadata(&abs).is_ok_and(|m| m.is_dir()) {
-                for source in sources {
+                // R-70(a), strict only: a copy that writes through what it finds in the folder, under a name not
+                // known here (a glob, a word the shell computes), may write through a link there to anywhere; a move
+                // or install of a word the shell computes writes a name that is not judged at all (Grok R3).
+                if sources
+                    .iter()
+                    .any(|(source, glob)| unpinned(source) || (*glob && fin != Final::Entry))
+                {
+                    self.strict_only(cmd, dest, kind);
+                    // R-145(3): the session fence judges that folder as the path it is, not by its text.
+                    self.fence_only.push(S1Effect {
+                        path: abs.clone(),
+                        kind,
+                        fin: Final::Follow,
+                        segment: cmd.segment.to_owned(),
+                        links: cmd.links.to_vec(),
+                        wide: false,
+                        run_in: Vec::new(),
+                    });
+                }
+                for (source, _) in sources {
                     if *source != UNKNOWN {
                         self.push(abs.join(basename(source)), kind, fin, cmd);
                     }
@@ -1171,8 +1505,23 @@ impl Walk {
 
     /// One operand: an unquoted glob is judged at its longest literal parent directory, following it.
     fn emit(&mut self, cmd: &Cmd<'_>, text: &str, glob: bool, kind: EffectKind, fin: Final) {
-        if text == UNKNOWN || text.contains('\0') || text.is_empty() {
+        if text.is_empty() {
             return;
+        }
+        if unpinned(text) {
+            self.indeterminate(cmd, text, kind);
+            // S1 still judges a leftover `~name` literally, as before R-56.
+            if !text.starts_with('~') {
+                return;
+            }
+        }
+        // R-70(a), strict only: the literal parent proves nothing about a match that is followed, or about a glob in a
+        // folder name (`l*/x` through a link); a glob in the final name of an entry effect (`rm -f *.o`) stays judged.
+        if glob {
+            let at = text.find(['*', '?', '[']).unwrap_or(text.len());
+            if fin != Final::Entry || text[at..].contains('/') {
+                self.strict_only(cmd, text, kind);
+            }
         }
         let (text, fin) = if glob {
             let literal = &text[..text.find(['*', '?', '[']).unwrap_or(text.len())];
@@ -1190,8 +1539,10 @@ impl Walk {
         };
         let from = self.out.len();
         for cwd in cmd.cwds.iter() {
-            if let Some(abs) = absolute(cwd.as_deref(), &text) {
-                self.push(abs, kind, fin, cmd);
+            match absolute(cwd.as_deref(), &text) {
+                Some(abs) => self.push(abs, kind, fin, cmd),
+                // R-56(a): a relative target after a `cd` that could not be pinned.
+                None => self.indeterminate(cmd, &text, kind),
             }
         }
         if glob {
@@ -1207,7 +1558,21 @@ impl Walk {
             segment: cmd.segment.to_owned(),
             links: cmd.links.to_vec(),
             wide: false,
+            run_in: Vec::new(),
         });
+    }
+
+    /// R-56(a): a write whose target is not pinned; only the strict check judges it (as outside).
+    fn indeterminate(&mut self, cmd: &Cmd<'_>, text: &str, kind: EffectKind) {
+        self.out.extend(unpinned_effect(cmd, text, kind));
+    }
+
+    /// R-70(a): the same, kept apart so the effects S1 judges with the flag off are unchanged.
+    fn strict_only(&mut self, cmd: &Cmd<'_>, text: &str, kind: EffectKind) {
+        if let Some(effect) = unpinned_effect(cmd, text, kind).filter(|e| !self.strict.contains(e))
+        {
+            self.strict.push(effect);
+        }
     }
 
     fn widen_from(&mut self, from: usize) {
@@ -1215,6 +1580,33 @@ impl Walk {
             effect.wide = true;
         }
     }
+}
+
+fn unpinned_effect(cmd: &Cmd<'_>, text: &str, kind: EffectKind) -> Option<S1Effect> {
+    if !matches!(
+        kind,
+        EffectKind::Remove
+            | EffectKind::Overwrite
+            | EffectKind::Create
+            | EffectKind::Append
+            | EffectKind::Alias
+    ) {
+        return None;
+    }
+    let shown = if text.contains('\0') {
+        "(a path the shell computes at run time)"
+    } else {
+        text
+    };
+    Some(S1Effect {
+        path: PathBuf::from(shown),
+        kind: EffectKind::Indeterminate,
+        fin: Final::Entry,
+        segment: cmd.segment.to_owned(),
+        links: Vec::new(),
+        wide: false,
+        run_in: cmd.cwds.iter().flatten().cloned().collect(),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1280,6 +1672,60 @@ fn push_words(words: &mut Vec<Word>, decoded: Option<Vec<(String, bool)>>) {
     }
 }
 
+/// The words of a simple command, decoded in `st`. A prefix assignment (`D=/srv/data rm -f "$D/app.db"`) is assumed to
+/// reach the command's words (Grok H1): the fail-safe reading, since the guard does not model which expansions see it.
+fn command_words(node: Node<'_>, src: &str, st: &St) -> Vec<Word> {
+    let mut local = st.clone();
+    for child in named_children(node) {
+        if child.kind() == "variable_assignment" {
+            assign(child, src, &mut local);
+        }
+    }
+    let mut words: Vec<Word> = Vec::new();
+    for child in named_children(node) {
+        match child.kind() {
+            "variable_assignment"
+            | "herestring_redirect"
+            | "heredoc_redirect"
+            | "file_redirect" => {}
+            "command_name" => {
+                let inner = child.named_child(0).unwrap_or(child);
+                push_words(&mut words, decode_node(inner, src, &local));
+            }
+            _ => push_words(&mut words, decode_node(child, src, &local)),
+        }
+    }
+    words
+}
+
+/// R-70(a): whether a word decodes differently once the tainted names are unknown.
+fn uses_taint(node: Node<'_>, src: &str, st: &St) -> bool {
+    st.poisoned()
+        .is_some_and(|p| decode_node(node, src, &p) != decode_node(node, src, st))
+}
+
+/// R-70(a): `Some(also_cwd)` for a command that can bind names in the current shell. Bash's builtins are a closed set:
+/// every one that can bind a name, or set up code that later does, is listed; a function defined on the line and a
+/// builtin that runs code now (`eval`, `source`, `.`, `trap`) can also move the cwd. An external program and the
+/// inert builtins (`echo`, `printf` without `-v`, `test`, `set`, …) cannot.
+fn binds(program: &str, inner: &[String], defined: bool) -> Option<bool> {
+    let flag = |c: char| {
+        inner[1..]
+            .iter()
+            .any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains(c))
+    };
+    match program {
+        _ if defined || program == UNKNOWN => Some(true),
+        "." | "eval" | "source" | "trap" => Some(true),
+        "alias" | "bind" | "compgen" | "complete" | "declare" | "enable" | "export" | "fc"
+        | "getopts" | "let" | "local" | "mapfile" | "read" | "readarray" | "readonly" | "shopt"
+        | "typeset" | "unset" => Some(false),
+        "printf" if flag('v') => Some(false),
+        "wait" if flag('p') => Some(false),
+        _ => None,
+    }
+}
+
 fn assign(node: Node<'_>, src: &str, st: &mut St) {
     let Some(name) = node
         .child_by_field_name("name")
@@ -1289,15 +1735,28 @@ fn assign(node: Node<'_>, src: &str, st: &mut St) {
     };
     let value = match node.child_by_field_name("value") {
         None => Some(String::new()),
-        Some(value) => match decode_node(value, src, st).as_deref() {
+        Some(value) => match decode_value(value, src, st).as_deref() {
             Some([(word, false)]) => Some(word.clone()),
             _ => None,
         },
     };
+    // R-70(a): `+=` appends (the value kept is S1's as before), a value read through a tainted name is not proven, and
+    // under a nameref any assignment may write another name.
+    let unproven = node
+        .child_by_field_name("value")
+        .is_some_and(|v| uses_taint(v, src, st))
+        || (0..node.child_count()).any(|i| node.child(i).is_some_and(|c| c.kind() == "+="));
     match value {
         Some(value) => st.vars.insert(name.to_owned(), value),
         None => st.vars.remove(name),
     };
+    if st.namerefs {
+        st.taint_all(false);
+    } else if unproven {
+        st.tainted.insert(name.to_owned());
+    } else {
+        st.tainted.remove(name);
+    }
 }
 
 /// `cd`/`pushd` with a same-line assignment substituted into the operand (Fable r3 H1, Astra, Grok r2 #1).
@@ -1311,6 +1770,20 @@ fn change_dir(inner: &[String], st: &mut St) {
         [one] if *one != "-" && one.as_str() != UNKNOWN => Some((*one).clone()),
         _ => None,
     };
+    // R-70(a): `cd DIR` searches `CDPATH` first; an absolute `cd` (or `cd` to a proven `HOME`) pins the cwd again.
+    let cdpath = st.vars.contains_key("CDPATH") || st.tainted.contains("CDPATH");
+    let now_tainted = match &target {
+        None => st.cwd_tainted,
+        Some(_) if operands.is_empty() => st.tainted.contains("HOME"),
+        Some(t) if t.starts_with('/') => false,
+        Some(t) => {
+            st.cwd_tainted
+                || (cdpath
+                    && !(t == "." || t == ".." || t.starts_with("./") || t.starts_with("../")))
+        }
+    };
+    st.fallback_tainted = st.cwd_tainted;
+    st.cwd_tainted = now_tainted;
     // The `cd` may fail (a missing directory) and the script go on in the old cwd (Astra H1).
     st.fallback = Some(st.cwds.clone());
     st.cwds = match target {
@@ -1391,6 +1864,11 @@ fn moved_dirs(prefix: &[String]) -> Option<Vec<String>> {
         }
     }
     (!dirs.is_empty()).then_some(dirs)
+}
+
+/// R-56(a): a word the shell computes at run time: unknown, or a `~` the decoder left (`~user`, `of=~/x`).
+fn unpinned(text: &str) -> bool {
+    text == UNKNOWN || text.contains('\0') || text.starts_with('~')
 }
 
 fn absolute(cwd: Option<&Path>, text: &str) -> Option<PathBuf> {
@@ -1524,7 +2002,33 @@ fn decode_node(node: Node<'_>, src: &str, st: &St) -> Option<Vec<(String, bool)>
     )
 }
 
+/// The same for a value a variable keeps (Fable R3 H1): no `./` mark, since `substitute` quotes the value again where
+/// it is used and the mark is added there, only when the value starts that word (`a$X` with `X='~'` is `a~`).
+fn decode_value(node: Node<'_>, src: &str, st: &St) -> Option<Vec<(String, bool)>> {
+    decode_raw(
+        node.utf8_text(src.as_bytes()).ok()?,
+        &st.vars,
+        st.home.as_deref(),
+    )
+}
+
 pub(crate) fn decode_word(
+    raw: &str,
+    vars: &HashMap<String, String>,
+    home: Option<&Path>,
+) -> Option<Vec<(String, bool)>> {
+    let mut words = decode_raw(raw, vars, home)?;
+    for (text, _) in &mut words {
+        // R-66: `shell_words` expands `~` and `~/` and rejects an unquoted `~name`, so a word still starting with `~`
+        // was quoted (`'~cache'`): `./` keeps `unpinned` from reading it as an expansion.
+        if text.starts_with('~') {
+            text.insert_str(0, "./");
+        }
+    }
+    Some(words)
+}
+
+fn decode_raw(
     raw: &str,
     vars: &HashMap<String, String>,
     home: Option<&Path>,
@@ -1635,6 +2139,9 @@ pub(crate) struct Reached {
     /// A component could not be read (permission, read-link error, a link loop): the path is not proven anywhere, so
     /// it never counts as inside a root (Astra H7).
     pub(crate) indeterminate: bool,
+    /// R-56(b): the walk passed through `/proc` or `/dev/fd`, where a link names the open files of whichever process
+    /// reads it: Fuigo's table, not the shell's. Only the strict check reads it.
+    pub(crate) proc_hop: bool,
 }
 
 pub(crate) fn reach(path: &Path, follow_final: bool, links: &[(PathBuf, PathBuf)]) -> Reached {
@@ -1644,15 +2151,21 @@ pub(crate) fn reach(path: &Path, follow_final: bool, links: &[(PathBuf, PathBuf)
     let mut hops = 0;
     let mut missing = false;
     let mut indeterminate = false;
+    let mut proc_hop = false;
+    // R-66: a link followed inside `/proc` or `/dev/fd` names Fuigo's table for good; a lexical `..` out of it does not.
+    let mut proc_link = false;
+    let in_proc = |p: &Path| p.starts_with("/proc") || p.starts_with("/dev/fd");
     while let Some(part) = rest.pop() {
         if part == "." {
             continue;
         }
         if part == ".." {
             cur.pop();
+            proc_hop = proc_link || in_proc(&cur);
             continue;
         }
         let next = cur.join(&part);
+        proc_hop |= in_proc(&next);
         if missing || (rest.is_empty() && !follow_final) {
             cur = next;
             continue;
@@ -1682,12 +2195,14 @@ pub(crate) fn reach(path: &Path, follow_final: bool, links: &[(PathBuf, PathBuf)
         };
         match target {
             Some(to) => {
+                proc_link |= proc_hop;
                 hops += 1;
                 if hops > MAX_LINK_HOPS {
                     return Reached {
                         path: next,
                         exists: true,
                         indeterminate: true,
+                        proc_hop,
                     };
                 }
                 push_components(&mut rest, &to);
@@ -1722,6 +2237,7 @@ pub(crate) fn reach(path: &Path, follow_final: bool, links: &[(PathBuf, PathBuf)
         path: canonical_prefix(&cur, follow_final),
         exists,
         indeterminate,
+        proc_hop,
     }
 }
 
@@ -1797,11 +2313,12 @@ fn authority_aliases(home: Option<&Path>, fuigo_home: Option<&Path>) -> Vec<(Pat
     home.map(|h| h.join(".claude"))
         .into_iter()
         .chain(fuigo_home.map(Path::to_path_buf))
-        .filter_map(|root| {
-            dunce::canonicalize(&root)
-                .ok()
-                .filter(|c| *c != root)
-                .map(|c| (c, root))
+        .flat_map(|root| {
+            let resolved = dunce::canonicalize(&root).ok().filter(|c| *c != root);
+            let names = resolved
+                .into_iter()
+                .chain(fuigo_tools::util::path_match::system_names(&root));
+            names.map(|c| (c, root.clone())).collect::<Vec<_>>()
         })
         .collect()
 }
@@ -1984,6 +2501,11 @@ struct Inner {
     rules: Option<Vec<PermissionRule>>,
     /// The ACP host declared `fuigo/permissionPrompts` at initialize: it answers `session/request_permission`.
     client_prompts: bool,
+    /// W-SEC-05 (P-32): the strict outside-write flag and the extra roots it allows, sealed with the rules.
+    block_outside: bool,
+    extra_roots: Vec<PathBuf>,
+    /// The session may write in its one root only: see [`OutsideGuard::confined_to`].
+    confined: bool,
 }
 
 /// The session's S1 state, shared by every clone of its permission handle (subagents included), in memory only.
@@ -2007,6 +2529,11 @@ pub struct OutsideChange {
     pub client_prompts: bool,
     /// The command did not parse, so what it changes is not known.
     pub unparsed: bool,
+    /// W-SEC-05: a write outside the working directories under `blockWritesOutsideWorkingDirectories`: refused in
+    /// every mode, never asked.
+    pub strict: bool,
+    /// The session has a copy of the repository of its own and may write only there.
+    pub confined: bool,
 }
 
 impl OutsideChange {
@@ -2024,6 +2551,14 @@ impl OutsideChange {
                     the workspace. Allow it only if you want this."
                 .to_owned();
         }
+        if self.confined {
+            return format!(
+                "This would write {}, which is outside this agent's own copy of the repository ({}). Allow it only if \
+                 you want this.",
+                self.named(),
+                self.root
+            );
+        }
         format!(
             "This would delete or change {}, which is outside the workspace and was not named by you. Allow it only \
              if you want this.",
@@ -2032,11 +2567,28 @@ impl OutsideChange {
     }
 
     pub fn deny_text(&self) -> String {
+        if self.strict {
+            return format!(
+                "Not run: writes outside the working directories are blocked by \
+                 `permissions.blockWritesOutsideWorkingDirectories` ({}, outside {}). Write inside the workspace \
+                 instead, or tell the user which file you wanted to change and why.",
+                self.named(),
+                self.root
+            );
+        }
         if self.paths.is_empty() && self.unparsed {
             return format!(
                 "Not run: this command could not be parsed, so Fuigo cannot tell whether it deletes or changes files \
                  outside the workspace ({}). Rewrite it in plain shell syntax, or tell the user which command you \
                  wanted to run and why.",
+                self.root
+            );
+        }
+        if self.confined {
+            return format!(
+                "Not run: this would write {}, outside your own copy of the repository ({}). Write only inside it. Do \
+                 not try another way to do this; say in your summary what you wanted to change and why.",
+                self.named(),
                 self.root
             );
         }
@@ -2056,6 +2608,26 @@ fn lock(m: &Mutex<Inner>) -> std::sync::MutexGuard<'_, Inner> {
 }
 
 impl OutsideGuard {
+    /// A guard for a child whose only place to write is `root`, its own copy of the repository: every write that ends
+    /// elsewhere counts, new files included, and only the user's answer to this child's own prompt exempts a path.
+    pub fn confined_to(&self, root: &Path) -> Self {
+        let root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let env = GuardEnv {
+            roots: vec![root.clone()],
+            ..GuardEnv::for_session(&root)
+        };
+        let parent = lock(&self.0);
+        Self(Arc::new(Mutex::new(Inner {
+            env: Some(env),
+            confined: true,
+            rules: parent.rules.clone(),
+            client_prompts: parent.client_prompts,
+            block_outside: parent.block_outside,
+            extra_roots: parent.extra_roots.clone(),
+            ..Inner::default()
+        })))
+    }
+
     /// Compute the roots on the session's first use; later calls keep them.
     pub fn ensure_env(&self, session_root: &Path) {
         let mut inner = lock(&self.0);
@@ -2082,9 +2654,29 @@ impl OutsideGuard {
         lock(&self.0).client_prompts = true;
     }
 
+    /// Whether the host declared `fuigo/permissionPrompts` (W-SEC-01 reads it for protected edits).
+    pub fn client_prompts(&self) -> bool {
+        lock(&self.0).client_prompts
+    }
+
     pub fn set_rules_once(&self, rules: Vec<PermissionRule>) {
+        self.seal_once(rules, false, Vec::new());
+    }
+
+    /// The session-start facts, once: S1's pre-allow rules, and W-SEC-05's strict flag with its extra roots.
+    pub fn seal_once(
+        &self,
+        rules: Vec<PermissionRule>,
+        block_outside: bool,
+        extra_roots: Vec<PathBuf>,
+    ) {
         let mut inner = lock(&self.0);
         if inner.rules.is_none() {
+            inner.block_outside = block_outside;
+            inner.extra_roots = extra_roots
+                .into_iter()
+                .map(|root| dunce::canonicalize(&root).unwrap_or(root))
+                .collect();
             inner.rules = Some(
                 rules
                     .into_iter()
@@ -2129,7 +2721,7 @@ impl OutsideGuard {
 
     /// Judge a request's effects. `bash` selects the rule kind a pre-allow must be (`Bash(...)` or `Edit(...)`).
     pub(crate) fn evaluate(&self, effects: &[S1Effect], bash: bool) -> OutsideVerdict {
-        let (env, tokens, approved, created, rules) = {
+        let (env, tokens, approved, created, rules, block_outside, extra_roots, confined) = {
             let mut inner = lock(&self.0);
             promote_pending(&mut inner);
             let Some(env) = inner.env.clone() else {
@@ -2141,8 +2733,23 @@ impl OutsideGuard {
                 inner.approved.clone(),
                 inner.created.clone(),
                 inner.rules.clone().unwrap_or_default(),
+                inner.block_outside,
+                inner.extra_roots.clone(),
+                inner.confined,
             )
         };
+        // W-SEC-05: broad extra roots (`/`, a first-level folder, `$HOME`) are ignored.
+        let extra_roots: Vec<PathBuf> = extra_roots
+            .into_iter()
+            .filter(|root| {
+                let broad = env.broad(root);
+                if broad {
+                    tracing::warn!(root = %root.display(), "additionalDirectories: a broad folder is ignored");
+                }
+                !broad
+            })
+            .collect();
+        let mut strict = Vec::new();
         let mut verdict = OutsideVerdict::default();
         let mut shown = Vec::new();
         let mut unparsed = false;
@@ -2151,19 +2758,50 @@ impl OutsideGuard {
                 unparsed = true;
                 continue;
             }
-            let lexical = fuigo_paths::normalize_lexically(&effect.path);
-            if is_sink(&lexical) {
+            if matches!(effect.kind, EffectKind::Rebind | EffectKind::Indeterminate) {
+                if block_outside {
+                    strict.push(effect.path.to_string_lossy().into_owned());
+                }
                 continue;
             }
+            let lexical = fuigo_paths::normalize_lexically(&effect.path);
             let modes: &[bool] = match effect.fin {
                 Final::Entry => &[false],
                 Final::Follow => &[true],
                 Final::Both => &[false, true],
             };
+            // W-SEC-05 (P-32): one positive rule, above every S1 skip and exemption.
+            if block_outside && strict_outside(&env, &extra_roots, effect, modes) {
+                let display = lexical.to_string_lossy().into_owned();
+                if !strict.contains(&display) {
+                    strict.push(display);
+                }
+                continue;
+            }
+            if confined && strict_outside(&env, &[], effect, modes) {
+                let reached = modes
+                    .iter()
+                    .map(|&follow| reach(&effect.path, follow, &effect.links).path)
+                    .map(|path| Approved { path });
+                let new: Vec<Approved> = reached.filter(|a| !approved.contains(a)).collect();
+                if !new.is_empty() {
+                    if !effect.wide && !new.iter().any(|a| env.broad(&a.path)) {
+                        verdict.approve.extend(new);
+                    }
+                    shown.push(lexical.to_string_lossy().into_owned());
+                }
+                continue;
+            }
+            if is_sink(&lexical) {
+                continue;
+            }
             for &follow in modes {
                 let reached = reach(&effect.path, follow, &effect.links);
                 let authority = env.authority_path(&lexical)
                     || env.authority_path(&reached.path)
+                    || fuigo_tools::util::path_match::system_names(&reached.path)
+                        .iter()
+                        .any(|name| env.authority_path(name))
                     || (reached.exists && env.authority_identity(&reached.path));
                 // Only an absent path outside the roots can become an agent-created file (Fable M7).
                 if !reached.exists
@@ -2183,7 +2821,18 @@ impl OutsideGuard {
                     }
                 }
                 let inside = !reached.indeterminate && env.inside(&reached.path);
+                // W-SEC-07 (P-34): removing `/`, `$HOME`, a first-level folder or a direct child of `$HOME` is guarded
+                // even inside the workspace (a workspace at `~` or `/` holds them).
+                // R-56(e): a working root itself too (a nested one included); a glob's parent or a `find` start stands
+                // for what lies under it, so it is not a removal of the root.
+                let guarded_remove = effect.kind == EffectKind::Remove
+                    && reached.exists
+                    && (env.broad(&reached.path)
+                        || reached.path.parent().is_none()
+                        || reached.path.parent() == env.home.as_deref()
+                        || (!effect.wide && env.roots.contains(&reached.path)));
                 let destructive = authority
+                    || guarded_remove
                     || (reached.exists
                         && matches!(effect.kind, EffectKind::Remove | EffectKind::Overwrite)
                         && !inside);
@@ -2216,6 +2865,20 @@ impl OutsideGuard {
                 }
             }
         }
+        if !strict.is_empty() {
+            // Refused, never asked: nothing is remembered and nothing will be created.
+            return OutsideVerdict {
+                change: Some(OutsideChange {
+                    paths: strict,
+                    root: env.session_root.to_string_lossy().into_owned(),
+                    client_prompts: lock(&self.0).client_prompts,
+                    unparsed,
+                    strict: true,
+                    confined,
+                }),
+                ..OutsideVerdict::default()
+            };
+        }
         // A path that was an S1 hit is never recorded as created.
         if !shown.is_empty() || unparsed {
             verdict
@@ -2226,6 +2889,8 @@ impl OutsideGuard {
                 root: env.session_root.to_string_lossy().into_owned(),
                 client_prompts: lock(&self.0).client_prompts,
                 unparsed,
+                strict: false,
+                confined,
             });
         }
         verdict
@@ -2280,6 +2945,67 @@ fn promote_pending(inner: &mut Inner) {
             Err(_) => {}
         }
     }
+}
+
+/// W-SEC-05 / R-56: whether a write effect leaves the working directories under the strict flag: it passes only when
+/// the path as spelled is an exact device sink (R-56(c): before any normalisation), or every reached form is inside a
+/// root. A path that is indeterminate or passes through `/proc` or `/dev/fd` (R-56(b): `reach` would read Fuigo's own
+/// fd table) counts as outside; `/dev/shm` and the rest of `/dev` are judged by the roots like any path (R-56(g)).
+fn strict_outside(env: &GuardEnv, extra: &[PathBuf], effect: &S1Effect, modes: &[bool]) -> bool {
+    if !matches!(
+        effect.kind,
+        EffectKind::Remove
+            | EffectKind::Overwrite
+            | EffectKind::Create
+            | EffectKind::Append
+            | EffectKind::Alias
+    ) || is_exact_sink(&effect.path)
+    {
+        return false;
+    }
+    modes.iter().any(|&follow| {
+        let reached = reach(&effect.path, follow, &effect.links);
+        reached.indeterminate
+            || reached.proc_hop
+            || !(env.inside(&reached.path)
+                || extra.iter().any(|root| reached.path.starts_with(root)))
+    })
+}
+
+/// R-56(d): a file-tool write, on exactly the path the tool opens: a single-file Edit opens `resolve_model_path` (`~`
+/// expanded, quotes stripped, the display cwd mapped); an `apply_patch` target is written at `base.join`.
+pub(crate) fn edit_effects(
+    base: &Path,
+    display_cwd: Option<&Path>,
+    paths: &[String],
+    patch: bool,
+) -> Vec<S1Effect> {
+    paths
+        .iter()
+        .map(|path| S1Effect {
+            path: if patch {
+                base.join(path)
+            } else {
+                fuigo_tools::types::resources::resolve_model_path(base, display_cwd, path)
+            },
+            kind: EffectKind::Overwrite,
+            fin: Final::Follow,
+            segment: String::new(),
+            links: Vec::new(),
+            wide: false,
+            run_in: Vec::new(),
+        })
+        .collect()
+}
+
+/// W-SEC-05: the device sinks a strict session may still write: `/dev/null|stdout|stderr|tty`, fd 1 and 2.
+fn is_exact_sink(path: &Path) -> bool {
+    let path = path.to_string_lossy();
+    is_safe_write_sink(&path)
+        || matches!(
+            path.as_ref(),
+            "/dev/tty" | "/dev/fd/1" | "/dev/fd/2" | "/proc/self/fd/1" | "/proc/self/fd/2"
+        )
 }
 
 fn is_sink(path: &Path) -> bool {

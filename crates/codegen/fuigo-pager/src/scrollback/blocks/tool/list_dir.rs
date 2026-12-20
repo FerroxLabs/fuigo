@@ -83,6 +83,42 @@ impl ListDirToolCallBlock {
         self.output = output.into();
     }
 
+    /// `(folders, files)` at the listing's top level, read from the tool output's entry markers (W-TUI-25).
+    /// `None` while there is no output or on error.
+    ///
+    /// - list_dir: a `- <root>/` line, then `  - name` per top-level entry (deeper rows are more indented); a folder ends in `/`.
+    ///   Subtree summaries, notes and `no children found` carry no `- ` marker.
+    /// - codex `list_dir`: an `Absolute path:` header, then unindented `name` rows (folder `/`, symlink `@`, other `?`).
+    /// - Anything else: each unindented non-blank line is an entry.
+    pub(crate) fn entry_counts(&self) -> Option<(usize, usize)> {
+        if self.error.is_some() || self.output.trim().is_empty() {
+            return None;
+        }
+        let mut lines = self
+            .output
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .peekable();
+        let first = *lines.peek()?;
+        let names: Vec<&str> = if first.starts_with("- ") && first.ends_with('/') {
+            lines
+                .skip(1)
+                .filter_map(|l| l.strip_prefix("  - "))
+                .collect()
+        } else if first.starts_with("Absolute path:") {
+            lines
+                .skip(1)
+                .filter(|l| !l.starts_with(char::is_whitespace) && !l.starts_with("More than "))
+                .collect()
+        } else {
+            lines
+                .filter(|l| !l.starts_with(char::is_whitespace))
+                .collect()
+        };
+        let folders = names.iter().filter(|n| n.trim_end().ends_with('/')).count();
+        Some((folders, names.len() - folders))
+    }
+
     fn collapsed_line(&self, theme: &Theme, muted: bool, width: Option<usize>) -> Line<'static> {
         let text_style = if muted {
             theme.muted()
@@ -97,12 +133,12 @@ impl ListDirToolCallBlock {
         };
 
         let prefix = "List ";
-        let entry_count = self.output.lines().filter(|l| !l.trim().is_empty()).count();
-        let suffix = if self.error.is_none() && entry_count > 0 {
-            let s = if entry_count == 1 { "y" } else { "ies" };
-            format!(" ({entry_count} entr{s})")
-        } else {
-            String::new()
+        let suffix = match self
+            .entry_counts()
+            .and_then(|(d, f)| folder_file_counts(d, f))
+        {
+            Some(counts) => format!(" ({counts})"),
+            None => String::new(),
         };
         let suffix_fits = width.is_none_or(|w| prefix.len() + suffix.len() < w);
         let effective_suffix = if suffix_fits { suffix.as_str() } else { "" };
@@ -136,6 +172,21 @@ impl ListDirToolCallBlock {
             ..Default::default()
         }
     }
+}
+
+/// "3 folders, 5 files", dropping a zero part; `None` when both are zero.
+pub(crate) fn folder_file_counts(folders: usize, files: usize) -> Option<String> {
+    let part = |n: usize, one: &str, many: &str| {
+        (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { many }))
+    };
+    let parts: Vec<String> = [
+        part(folders, "folder", "folders"),
+        part(files, "file", "files"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 impl BlockContent for ListDirToolCallBlock {
@@ -255,10 +306,27 @@ mod tests {
     #[test]
     fn collapsed_header_shows_entry_count() {
         let block = ListDirToolCallBlock::new("src").with_output("a.rs\nb.rs\nsub/\n");
-        assert_eq!(header_text(&block), "List src (3 entries)");
+        assert_eq!(header_text(&block), "List src (1 folder, 2 files)");
 
         let single = ListDirToolCallBlock::new("src").with_output("lonely.rs\n");
-        assert_eq!(header_text(&single), "List src (1 entry)");
+        assert_eq!(header_text(&single), "List src (1 file)");
+    }
+
+    /// W-TUI-25: the list_dir tool's own format (root `- path/` line, `  - name` entries, folders end in `/`; deeper
+    /// rows, subtree summaries and notes are not top-level entries) and the codex `Absolute path:` format.
+    #[test]
+    fn w_tui_25_counts_folders_and_files_from_tool_markers() {
+        let fuigo = "- /w/proj/\n  - a/\n    - inner.rs\n  - b/\n    (4 *.rs)\n  - c/\n  - 1.txt\n  - 2.txt\n  - 3.md\n  - 4.rs\n  - 5\n\nNote: this directory is on a network or virtual filesystem (nfs), so file counts\n";
+        let block = ListDirToolCallBlock::new("proj").with_output(fuigo);
+        assert_eq!(header_text(&block), "List proj (3 folders, 5 files)");
+
+        let codex =
+            "Absolute path: /w/proj\na/\n  inner.rs\nb/\nlink@\nx.rs\nMore than 5 entries found";
+        let block = ListDirToolCallBlock::new("proj").with_output(codex);
+        assert_eq!(header_text(&block), "List proj (2 folders, 2 files)");
+
+        let empty = ListDirToolCallBlock::new("e").with_output("- /w/e/\n  no children found");
+        assert_eq!(header_text(&empty), "List e");
     }
 
     #[test]

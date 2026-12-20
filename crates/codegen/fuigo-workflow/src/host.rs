@@ -37,6 +37,12 @@ pub struct AgentResult {
     pub cancelled: bool,
     pub tokens_used: u64,
     pub duration_ms: u64,
+    /// The agent's own worktree, when it was isolated and still has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// Files in `worktree` that differ from the launching checkout, as `<added>\t<removed>\t<path>` lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stat: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -53,12 +59,18 @@ pub enum HostError {
     AgentCallQuotaExceeded { requested: u64, maximum: u64 },
     #[error("workflow token budget exceeded")]
     BudgetExceeded,
+    #[error("workflow agent limited")]
+    Limited,
     #[error("workflow cancelled")]
     Cancelled,
     #[error("unsupported in this context: {0}")]
     Unsupported(String),
     #[error("host failure: {0}")]
     Failed(String),
+    /// Failed before the agent was dispatched (its dispatch record was not durably written): nothing ran, so the
+    /// journal marks it not dispatched and a resume of the failed run may spawn it fresh (F1 §3.2, R-12(f)).
+    #[error("host failure before dispatch: {0}")]
+    NotDispatched(String),
 }
 
 #[derive(Debug)]
@@ -72,6 +84,8 @@ pub enum WorkflowHostRequest {
         reply: oneshot::Sender<Result<(), HostError>>,
     },
     SpawnAgent {
+        /// The engine's journal seq for this call: the key of the run's acked `seq -> child` evidence.
+        seq: u64,
         opts: AgentOpts,
         reply: oneshot::Sender<Result<AgentResult, HostError>>,
     },
@@ -126,5 +140,22 @@ impl WorkflowHostRequest {
             Self::ReadScratchFile { .. } => "read_scratch_file",
             Self::GitDiffSince { .. } => "git_diff_since",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A journal written before `worktree` and `diff_stat` existed still loads, and a result without them writes neither.
+    #[test]
+    fn an_agent_result_without_a_worktree_keeps_its_old_shape() {
+        let old = serde_json::json!({
+            "agent_id": "a", "success": true, "output": "o", "cancelled": false,
+            "tokens_used": 1, "duration_ms": 1,
+        });
+        let result: AgentResult = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!((&result.worktree, &result.diff_stat), (&None, &None));
+        assert_eq!(serde_json::to_value(&result).unwrap(), old);
     }
 }

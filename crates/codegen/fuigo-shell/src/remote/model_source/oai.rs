@@ -14,13 +14,35 @@ pub(crate) struct ModelsResponse {
 pub(crate) struct OaiModelSource {
     endpoint: ListModelsEndpoint,
     inference_base_url: String,
+    /// A cached catalog's `ETag` and `Last-Modified`, sent as `If-None-Match` / `If-Modified-Since`.
+    validators: (Option<String>, Option<String>),
+}
+
+/// What a fetch came to: the list, or 304 (the cached list still holds).
+pub(crate) enum Fetched {
+    Models {
+        result: FetchModelsResult,
+        last_modified: Option<String>,
+    },
+    NotModified,
 }
 impl OaiModelSource {
     pub(crate) fn new(endpoints: &EndpointsConfig, fetch_auth: ModelFetchAuth) -> Self {
         Self {
             endpoint: ListModelsEndpoint::from_endpoints(endpoints, fetch_auth),
             inference_base_url: endpoints.resolve_inference_base_url(),
+            validators: (None, None),
         }
+    }
+
+    /// Make the fetch conditional on a cached catalog's validators.
+    pub(crate) fn with_validators(
+        mut self,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    ) -> Self {
+        self.validators = (etag, last_modified);
+        self
     }
 }
 impl ModelSource for OaiModelSource {
@@ -28,6 +50,22 @@ impl ModelSource for OaiModelSource {
         self.endpoint.url.clone()
     }
     fn fetch(&self, auth: Option<&FuigoAuth>) -> Result<FetchModelsResult, BackendError> {
+        match self.fetch_conditional(auth)? {
+            Fetched::Models { result, .. } => Ok(result),
+            Fetched::NotModified => Err(BackendError::RequestFailed {
+                status: 304,
+                body: String::new(),
+            }),
+        }
+    }
+}
+
+impl OaiModelSource {
+    /// [`ModelSource::fetch`], sending the validators set by [`Self::with_validators`]; a 304 is `NotModified`.
+    pub(crate) fn fetch_conditional(
+        &self,
+        auth: Option<&FuigoAuth>,
+    ) -> Result<Fetched, BackendError> {
         let client = crate::http::shared_startup_blocking_client();
         tracing::info!("Fetching models from {}", self.endpoint.url);
         let mut request = client.get(&self.endpoint.url);
@@ -68,7 +106,17 @@ impl ModelSource for OaiModelSource {
                 request = apply_session_headers(request, auth, &self.endpoint.url);
             }
         }
+        if let Some(etag) = &self.validators.0 {
+            request = request.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
+        }
+        if let Some(last_modified) = &self.validators.1 {
+            request = request.header(reqwest::header::IF_MODIFIED_SINCE, last_modified.as_str());
+        }
         let response = fuigo_extra_ca::dispatch::send_blocking(request)?;
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            tracing::info!("models list not modified (304) at {}", self.endpoint.url);
+            return Ok(Fetched::NotModified);
+        }
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().unwrap_or_default();
@@ -80,6 +128,11 @@ impl ModelSource for OaiModelSource {
             .get("etag")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
+        let last_modified = response
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let models_response: ModelsResponse = response.json()?;
         tracing::info!(
             "Fetched {} models from {}",
@@ -87,7 +140,10 @@ impl ModelSource for OaiModelSource {
             self.endpoint.url
         );
         let models = parse_models(models_response.data, &self.inference_base_url);
-        Ok(FetchModelsResult { models, etag })
+        Ok(Fetched::Models {
+            result: FetchModelsResult { models, etag },
+            last_modified,
+        })
     }
 }
 /// Every model entry of a `/v1/models` body that parses; one that does not is skipped with a warning.

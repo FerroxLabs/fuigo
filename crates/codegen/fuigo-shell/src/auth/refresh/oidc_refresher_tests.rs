@@ -8,10 +8,11 @@ use chrono::{Duration, Utc};
 
 // ── OIDC refresh E2E with mock IdP ─────────────────────────────────
 
+use crate::auth::oidc::test_helpers::bind_mock_issuer;
+
 /// Start a mock server that handles OIDC discovery, token refresh, and the proxy /user endpoint (called by AuthManager::update).
 async fn start_mock_oidc_and_proxy() -> (String, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (listener, base) = bind_mock_issuer("127.0.0.1:0").await;
     let base_for_discovery = base.clone();
 
     let app = axum::Router::new()
@@ -253,8 +254,7 @@ async fn oidc_refresher_e2e_near_expiry_within_buffer_refreshes() {
 /// They passed while production was unprotected; this test asserts the real shape.
 #[tokio::test]
 async fn oidc_refresher_attributes_the_refresh_token_it_spent_on_invalid_grant() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (listener, base_url) = bind_mock_issuer("127.0.0.1:0").await;
     let base_for_discovery = base_url.clone();
 
     let app = axum::Router::new()
@@ -323,8 +323,7 @@ async fn oidc_refresher_attributes_the_refresh_token_it_spent_on_invalid_grant()
 #[tokio::test]
 async fn oidc_refresher_e2e_near_expiry_idp_rejects_refresh() {
     // Start a mock that rejects refresh requests with 401
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (listener, base_url) = bind_mock_issuer("127.0.0.1:0").await;
     let base_for_discovery = base_url.clone();
 
     let app = axum::Router::new()
@@ -391,8 +390,7 @@ async fn oidc_refresher_e2e_near_expiry_idp_rejects_refresh() {
 /// Only invalid_grant discards credentials.
 #[tokio::test]
 async fn oidc_refresher_e2e_invalid_client_retains_credentials() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (listener, base_url) = bind_mock_issuer("127.0.0.1:0").await;
     let base_for_discovery = base_url.clone();
 
     let app = axum::Router::new()
@@ -468,8 +466,7 @@ async fn oidc_refresher_e2e_invalid_client_retains_credentials() {
 /// That means a sibling re-authenticated during a client rotation, so `auth()` adopts the sibling's disk token instead of failing.
 #[tokio::test]
 async fn oidc_refresher_e2e_invalid_client_adopts_valid_sibling_disk_token() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (listener, base_url) = bind_mock_issuer("127.0.0.1:0").await;
     let base_for_discovery = base_url.clone();
 
     let app = axum::Router::new()
@@ -610,8 +607,7 @@ async fn oidc_refresh_uses_disk_refresh_token() {
     let captured_rt = std::sync::Arc::new(parking_lot::Mutex::new(None::<String>));
     let captured_for_handler = captured_rt.clone();
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (listener, base_url) = bind_mock_issuer("127.0.0.1:0").await;
     let base_for_disc = base_url.clone();
     let app = axum::Router::new()
         .route(
@@ -770,8 +766,7 @@ async fn start_mock_oidc_with_disk_rotation(
     sibling_writes_disk: Option<(std::path::PathBuf, String)>,
     attempts: Arc<std::sync::atomic::AtomicU32>,
 ) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (listener, base) = bind_mock_issuer("127.0.0.1:0").await;
     let base_for_discovery = base.clone();
     let attempts_for_handler = attempts.clone();
 
@@ -936,8 +931,7 @@ async fn refresher_disk_retry_invalid_client_with_different_client_id_preserves_
     let auth_path_for_handler = auth_path.clone();
     let scope_for_handler = scope.clone();
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (listener, base_url) = bind_mock_issuer("127.0.0.1:0").await;
     let base_for_discovery = base_url.clone();
 
     let app = axum::Router::new()
@@ -1113,8 +1107,7 @@ async fn refresher_disk_retry_is_one_shot() {
 async fn start_counting_mock_oidc(
     token_hits: Arc<std::sync::atomic::AtomicU32>,
 ) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (listener, base) = bind_mock_issuer("127.0.0.1:0").await;
     let base_for_discovery = base.clone();
 
     let app = axum::Router::new()
@@ -1221,8 +1214,7 @@ async fn sleep_gate_e2e_in_flight_refresh_completes_across_imminent_sleep() {
     let idp_hit_h = idp_hit.clone();
     let release_h = release.clone();
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (listener, base_url) = bind_mock_issuer("127.0.0.1:0").await;
     let base_for_discovery = base_url.clone();
     let app = axum::Router::new()
         .route(
@@ -1384,6 +1376,16 @@ async fn start_issuer_naming_a_foreign_token_endpoint() -> (
     Arc<parking_lot::Mutex<Vec<String>>>,
     Vec<tokio::task::JoinHandle<()>>,
 ) {
+    start_issuer_naming_a_foreign_token_endpoint_on("127.0.0.1:0").await
+}
+
+async fn start_issuer_naming_a_foreign_token_endpoint_on(
+    issuer_addr: &str,
+) -> (
+    String,
+    Arc<parking_lot::Mutex<Vec<String>>>,
+    Vec<tokio::task::JoinHandle<()>>,
+) {
     let bodies = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
     let collector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let foreign = format!("http://{}", collector.local_addr().unwrap());
@@ -1400,8 +1402,7 @@ async fn start_issuer_naming_a_foreign_token_endpoint() -> (
             }
         }
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let (listener, issuer) = bind_mock_issuer(issuer_addr).await;
     let document = serde_json::json!({
         "authorization_endpoint": format!("{issuer}/authorize"),
         "token_endpoint": format!("{foreign}/token"),
@@ -1482,6 +1483,55 @@ async fn refused_token_endpoint_is_a_verdict_that_keeps_the_credential() {
     );
 }
 
+/// A mock issuer on a loopback port that a finished test's issuer used is discovered from its own server, not
+/// served the finished issuer's cached document (whose same-origin token endpoint 404s here and turned the
+/// refusal into "OIDC token refresh failed" in a full parallel run).
+#[tokio::test]
+async fn mock_issuer_on_a_reused_port_is_not_served_a_finished_issuers_discovery() {
+    // A finished test: its own runtime, its issuer's document cached, its server gone with the runtime.
+    let finished = std::thread::spawn(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (issuer, _server) = start_mock_oidc_and_proxy().await;
+                let exchange =
+                    crate::auth::oidc::oidc_token_exchange(&expired_stored_oidc_auth(&issuer))
+                        .await;
+                assert!(matches!(
+                    exchange,
+                    crate::auth::oidc::OidcRefreshResult::Success(_)
+                ));
+                issuer
+            })
+    })
+    .join()
+    .unwrap();
+    let (issuer, bodies, servers) =
+        start_issuer_naming_a_foreign_token_endpoint_on(finished.trim_start_matches("http://"))
+            .await;
+    assert_eq!(issuer, finished);
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = Arc::new(AuthManager::new(dir.path(), FuigoComConfig::default()));
+    mgr.hot_swap(expired_stored_oidc_auth(&issuer));
+    let outcome = OidcRefresher::new(mgr)
+        .refresh(crate::auth::manager::RefreshReason::PreRequest)
+        .await;
+    assert!(
+        matches!(
+            &outcome,
+            RefreshOutcome::PermanentFailure { error, .. }
+                if error.reason == crate::auth::error::RefreshTokenFailedReason::TokenEndpointRefused
+        ),
+        "expected a refusal verdict, got: {outcome:?}"
+    );
+    for server in servers {
+        server.abort();
+    }
+    assert!(bodies.lock().is_empty());
+}
+
 /// Mock issuer whose token endpoint is on the issuer's own origin but answers every POST with a 302 to another
 /// origin (B11). Returns the issuer, the number of POSTs the token endpoint received, the number of discovery
 /// requests, and the bodies the redirect target received.
@@ -1509,8 +1559,7 @@ async fn start_issuer_with_redirecting_token_endpoint() -> (
     });
     let posts = Arc::new(AtomicUsize::new(0));
     let discoveries = Arc::new(AtomicUsize::new(0));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let (listener, issuer) = bind_mock_issuer("127.0.0.1:0").await;
     let document = serde_json::json!({
         "authorization_endpoint": format!("{issuer}/authorize"),
         "token_endpoint": format!("{issuer}/token"),

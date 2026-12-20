@@ -24,6 +24,7 @@ fn subagent_completed_input(subagent_id: &str) -> InputItem {
         &format!("subagent-completed-{subagent_id}"),
         crate::session::PromptOrigin::SubagentCompleted {
             subagent_id: subagent_id.to_string(),
+            origin_prompt_id: None,
         },
     )
 }
@@ -111,7 +112,9 @@ fn pending_notification_cap_keeps_newest_entries() {
         finalization_gate: Default::default(),
         pending_inputs: std::collections::VecDeque::new(),
         edit_holds: HashMap::new(),
+        withdrawn_ids: Vec::new(),
         pending_notifications: Vec::new(),
+        scheduled_file_reminders: Default::default(),
         notifications_suppressed: true,
         rewindable: false,
         front_message_committed: false,
@@ -340,6 +343,7 @@ async fn non_task_prompt_is_not_subject_to_task_wake_barrier() {
                     .admit_task_completion_wake(
                         &crate::session::PromptOrigin::SubagentCompleted {
                             subagent_id: "sub-1".to_string(),
+                            origin_prompt_id: None
                         },
                         admission,
                     )
@@ -1150,6 +1154,7 @@ async fn unrelated_tool_output_does_not_consume() {
         output_file: String::new(),
         total_bytes: 2,
         output_delta: None,
+        cwd_after: None,
         was_bare_echo: false,
     };
     let out = ToolOutput::Bash(bash);
@@ -1951,6 +1956,15 @@ async fn completed_monitor_read_still_sweeps_its_buffered_monitor_events() {
         })
         .await;
 }
+/// Returns once the session has handled every command sent before this call: it takes them in order, and answers this
+/// one last. Its first command waits for disk reads at the session start, so a count of scheduler yields proves nothing.
+async fn commands_handled(cmd_tx: &tokio::sync::mpsc::UnboundedSender<SessionCommand>) {
+    let (respond_to, handled) = tokio::sync::oneshot::channel();
+    cmd_tx
+        .send(SessionCommand::PluginsList { respond_to })
+        .expect("run_session must be receiving commands");
+    handled.await.expect("run_session must answer");
+}
 /// Regression: `InjectNotification` must gate on THIS session's turn, not the agent-wide flag.
 /// In a multi-session process (dashboard, leader) another session's turn kept the shared flag `true`,
 /// so an idle session parked its monitor events in the mid-turn buffer, where they sat unseen until its
@@ -2017,12 +2031,7 @@ async fn monitor_event_for_idle_session_is_not_parked_while_another_session_runs
                     },
                 })
                 .expect("run_session must be receiving commands");
-            for _ in 0..100 {
-                if !actor.state.lock().await.pending_notifications.is_empty() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+            commands_handled(&cmd_tx).await;
             assert!(
                 shared_buffer.is_empty(),
                 "an idle session must not park its monitor event in the mid-turn buffer because another session is mid-turn"
@@ -2087,12 +2096,7 @@ async fn monitor_event_during_own_turn_is_buffered_for_the_turn_loop() {
                     },
                 })
                 .expect("run_session must be receiving commands");
-            for _ in 0..100 {
-                if !shared_buffer.is_empty() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+            commands_handled(&cmd_tx).await;
             assert_eq!(
                 shared_buffer.len(),
                 1,

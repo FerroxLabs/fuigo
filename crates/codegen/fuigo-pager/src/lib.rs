@@ -16,6 +16,7 @@
 // `eprintln!` (or `dbg!`) panics when fd 2 is a dead pipe, a closed pane or a full disk (R070).
 // Denied outside tests, where a failed harness stderr is not a shipped crash.
 #![cfg_attr(not(test), deny(clippy::print_stderr, clippy::dbg_macro))]
+pub mod about_cmd;
 pub mod acp;
 pub mod actions;
 pub mod app;
@@ -54,6 +55,7 @@ pub mod notifications;
 pub mod obf;
 pub mod peer_ui;
 pub mod peer_ui_state;
+pub(crate) mod phone;
 pub mod plugin_cmd;
 mod provider_config_edit;
 pub mod pty_wrap;

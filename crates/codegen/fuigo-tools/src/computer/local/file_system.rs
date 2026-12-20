@@ -3,6 +3,7 @@ use std::{future::Future, io, path::Path, time::Duration};
 use tokio::{fs, time::sleep};
 
 use crate::computer::types::{AsyncFileSystem, ComputerError};
+use crate::notification::types::FileIdentity;
 
 /// Creates a local FS access which allows writing and reading from the local files
 pub struct LocalFs;
@@ -56,25 +57,79 @@ fn is_test_transient_write_lock_error(e: &io::Error) -> bool {
 /// Replace the file's contents without ever exposing a truncated one: the new bytes go to a temp file beside it, which
 /// is renamed over the target only once written. A write that fails (disk full, size limit, permission) leaves the previous
 /// file exactly as it was. Symlinks are written through and the existing mode is kept (see `fuigo_config::write_through`).
+/// Returns what the write left at the path (R-45 (c)), taken from the write itself: the temp renamed into place, looked
+/// at before the rename, so a command that swaps the path after the write can never match it.
 #[allow(
     clippy::disallowed_methods,
     reason = "file tool replace of a model/user-chosen path (user content, design F5 5.6); not a session-folder write by Fuigo"
 )]
-async fn replace_file(path: &Path, data: &[u8]) -> io::Result<()> {
-    let path = path.to_path_buf();
+async fn replace_file(path: &Path, data: &[u8]) -> io::Result<Option<FileIdentity>> {
+    let owned = path.to_path_buf();
     let data = data.to_vec();
-    tokio::task::spawn_blocking(move || {
-        fuigo_config::write_through::replace_file_contents(
-            &path,
+    let written = tokio::task::spawn_blocking(move || {
+        // Whether the path is a link the write goes through, as `FileIdentity::of` reports it.
+        let link = owned
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink());
+        let staged = fuigo_config::write_through::stage_file_atomically_with(
+            &owned,
             &data,
             fuigo_config::write_through::NewFileMode::Default,
-        )
+        )?;
+        let identity = staged.temp_path().and_then(|tmp| temp_identity(tmp, link));
+        staged.commit()?;
+        // A FIFO or device is written in place (no staged file), so the write cannot tell what it left: unavailable, and a
+        // rewind restores it as 1.0.50 did (R-65 (3)), never from a look at the path after the write.
+        Ok(Some(identity.unwrap_or(FileIdentity::Unavailable)))
     })
     .await
-    .map_err(io::Error::other)?
+    .map_err(io::Error::other)?;
+    #[cfg(test)]
+    run_after_write(path);
+    written
 }
 
-async fn write_file_with_transient_lock_retries(path: &Path, data: &[u8]) -> io::Result<()> {
+/// The identity of the staged temp `tmp` (not following a link), as the path will hold it once renamed.
+#[cfg(unix)]
+fn temp_identity(tmp: &Path, link: bool) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt as _;
+    let m = tmp.symlink_metadata().ok()?;
+    Some(FileIdentity::Object {
+        dev: m.dev(),
+        ino: m.ino(),
+        link,
+    })
+}
+
+#[cfg(not(unix))]
+fn temp_identity(_tmp: &Path, _link: bool) -> Option<FileIdentity> {
+    None
+}
+
+#[cfg(test)]
+type AfterWrite = (std::path::PathBuf, fn(&Path));
+/// Test hook (R-45 (c)): run right after a write to its path lands, as a command racing the file tool would.
+#[cfg(test)]
+pub(crate) static AFTER_WRITE: std::sync::Mutex<Vec<AfterWrite>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn run_after_write(path: &Path) {
+    let hook = AFTER_WRITE
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(p, _)| p == path)
+        .map(|(_, f)| *f);
+    if let Some(hook) = hook {
+        hook(path);
+    }
+}
+
+async fn write_file_with_transient_lock_retries(
+    path: &Path,
+    data: &[u8],
+) -> io::Result<Option<FileIdentity>> {
     write_file_with_retry_hooks(
         || replace_file(path, data),
         |delay| sleep(delay),
@@ -107,17 +162,17 @@ async fn write_file_with_transient_lock_retries(path: &Path, data: &[u8]) -> io:
     .await
 }
 
-async fn write_file_with_retry_hooks<W, WFut, S, SFut, Success, Retry, Exhausted, IsRetryable>(
+async fn write_file_with_retry_hooks<T, W, WFut, S, SFut, Success, Retry, Exhausted, IsRetryable>(
     mut write: W,
     mut sleep_for: S,
     mut on_retry_success: Success,
     mut on_retry: Retry,
     mut on_exhausted: Exhausted,
     is_retryable: IsRetryable,
-) -> io::Result<()>
+) -> io::Result<T>
 where
     W: FnMut() -> WFut,
-    WFut: Future<Output = io::Result<()>>,
+    WFut: Future<Output = io::Result<T>>,
     S: FnMut(Duration) -> SFut,
     SFut: Future<Output = ()>,
     Success: FnMut(usize),
@@ -129,11 +184,11 @@ where
 
     loop {
         match write().await {
-            Ok(()) => {
+            Ok(written) => {
                 if retry_count > 0 {
                     on_retry_success(retry_count);
                 }
-                return Ok(());
+                return Ok(written);
             }
             Err(e) if is_retryable(&e) => {
                 if retry_count >= WRITE_RETRY_DELAYS.len() {
@@ -186,12 +241,20 @@ impl AsyncFileSystem for LocalFs {
             })
     }
 
+    async fn write_file(&self, path: &Path, data: &[u8]) -> Result<(), ComputerError> {
+        self.write_file_identity(path, data).await.map(drop)
+    }
+
     #[tracing::instrument(name = "fs.write_file", skip_all)]
     #[allow(
         clippy::disallowed_methods,
         reason = "file tool write of a model/user-chosen path (user content); not inside a session folder"
     )]
-    async fn write_file(&self, path: &Path, data: &[u8]) -> Result<(), ComputerError> {
+    async fn write_file_identity(
+        &self,
+        path: &Path,
+        data: &[u8],
+    ) -> Result<Option<FileIdentity>, ComputerError> {
         // implicitly creates the missing directories if any
         if let Some(dir) = path.parent()
             && let Err(e) = fs::create_dir_all(dir).await
@@ -201,13 +264,14 @@ impl AsyncFileSystem for LocalFs {
             }
             return Err(e.into());
         }
-        if let Err(e) = write_file_with_transient_lock_retries(path, data).await {
-            if is_permission_error(&e) {
-                fuigo_sandbox::log_violation(&path.display().to_string(), "write");
-            }
-            return Err(e.into());
-        }
-        Ok(())
+        write_file_with_transient_lock_retries(path, data)
+            .await
+            .map_err(|e| {
+                if is_permission_error(&e) {
+                    fuigo_sandbox::log_violation(&path.display().to_string(), "write");
+                }
+                e.into()
+            })
     }
 
     #[tracing::instrument(name = "fs.file_exists", skip_all)]
@@ -244,6 +308,33 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::rc::Rc;
+
+    /// R-45 (c): with no swap, what the write reports is what the path holds after it (a rewind compares the two): a
+    /// new file, a replaced one, and one written through a link (first creating its target, then replacing it).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_written_identity_matches_the_path_after_the_write() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(dir.path().join("target.txt"), dir.path().join("link")).unwrap();
+        for name in ["new.txt", "new.txt", "link", "link"] {
+            let path = dir.path().join(name);
+            let identity = LocalFs.write_file_identity(&path, b"x").await.unwrap();
+            assert!(identity.is_some(), "{name}");
+            assert_eq!(identity, FileIdentity::of(&path), "{name}");
+        }
+    }
+
+    /// R-65 (3), Fable R4 L1: a FIFO or device is written in place, with no staged file to look at, so its identity is
+    /// unavailable (restored as 1.0.50, listed as not checked), never a look at the path after the write.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_device_written_in_place_reports_no_identity_from_a_later_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("null");
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        let identity = LocalFs.write_file_identity(&path, b"x").await.unwrap();
+        assert_eq!(identity, Some(FileIdentity::Unavailable));
+    }
 
     /// A write that fails part way leaves the previous contents in place, not an empty or half-written file.
     /// The failure is forced with a 8 byte file-size limit (`RLIMIT_FSIZE`), which makes the write fail with EFBIG after
@@ -406,7 +497,7 @@ mod tests {
     #[tokio::test]
     async fn non_transient_errors_are_not_retried() {
         let attempts = Rc::new(Cell::new(0usize));
-        let result = write_file_with_retry_hooks(
+        let result: io::Result<()> = write_file_with_retry_hooks(
             {
                 let attempts = Rc::clone(&attempts);
                 move || {
@@ -435,7 +526,7 @@ mod tests {
         let sleeps = Rc::new(Cell::new(0usize));
         let exhausted_count = Rc::new(Cell::new(0usize));
 
-        let result = write_file_with_retry_hooks(
+        let result: io::Result<()> = write_file_with_retry_hooks(
             {
                 let attempts = Rc::clone(&attempts);
                 move || {

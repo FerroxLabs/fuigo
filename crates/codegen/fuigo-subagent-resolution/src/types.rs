@@ -57,6 +57,8 @@ pub struct ResumeSourceData {
     /// Effective model ID used by the source child session.
     /// The shell pins this model on resume; a model override on resume is silently ignored rather than rejected.
     pub model_id: Option<String>,
+    /// The limit the source child ran under, its spawner's included; the resumed child keeps it.
+    pub capability_mode: Option<fuigo_tool_types::SubagentCapabilityMode>,
     /// Effective cwd the source child used.
     /// The shell uses it to reconstruct `SessionInfo` so the raw transcript continues and the worktree can be reused.
     pub child_cwd: String,

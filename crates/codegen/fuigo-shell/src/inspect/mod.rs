@@ -102,7 +102,7 @@ pub(crate) struct InstructionFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PolicyRow {
-    /// Stable `--json` key: `mcpServers`, `marketplaces`, `projectMcp`, `managedHooksOnly` or `allowedModels`.
+    /// Stable `--json` key: `mcpServers`, `marketplaces`, `projectMcp`, `managedHooksOnly`, `managedStatusLineOnly` or `allowedModels`.
     pub kind: &'static str,
     /// The policy file (or MDM source) that enforces it.
     pub source: String,
@@ -171,6 +171,14 @@ pub(crate) fn managed_policy_rows(
             } else {
                 "only managed hooks run (allow_managed_hooks_only = true)".to_string()
             },
+        });
+    }
+    if let Some(p) = ms.non_managed_status_line.source() {
+        rows.push(PolicyRow {
+            kind: "managedStatusLineOnly",
+            source: path_of(Some(p)),
+            detail: "a status line command from your own config does not run (allow_managed_status_line_only = true)"
+                .to_string(),
         });
     }
     rows
@@ -1110,6 +1118,30 @@ fn list_marketplaces(git_root: Option<&Path>) -> Vec<MarketplaceEntry> {
         .collect()
 }
 
+/// `source` naming the file the launch read (L-165): the admission stamp's origin, when it is a file. The merge labels a
+/// project's `.cursor/mcp.json` as the home one, and a campaign's server as the user's `config.toml`.
+fn source_the_launch_read(
+    source: ConfigSource,
+    server: &agent_client_protocol::McpServer,
+) -> ConfigSource {
+    use crate::util::config::mcp_approvals::{DefinitionOrigin, read_stamp};
+    let Some(stamp) = read_stamp(server) else {
+        return source;
+    };
+    let name = crate::session::mcp_servers::mcp_server_name(server);
+    if stamp.key == DefinitionOrigin::campaign().key(name) {
+        return ConfigSource::Managed { path: None };
+    }
+    let path = PathBuf::from(stamp.origin);
+    match source {
+        ConfigSource::McpJson { .. } => ConfigSource::McpJson { path },
+        ConfigSource::ConfigToml { .. } => ConfigSource::ConfigToml { path },
+        ConfigSource::Project { .. } => ConfigSource::Project { path },
+        // `~/.claude.json` is always itself (its origin also names the project entry); plugins carry no stamp.
+        other => other,
+    }
+}
+
 /// Discovers MCPs with every vendor enabled so compatibility can be annotated later.
 fn list_mcp_servers(
     cwd: &Path,
@@ -1167,7 +1199,7 @@ fn list_mcp_servers(
                 name,
                 transport: transport.to_string(),
                 target,
-                source,
+                source: source_the_launch_read(source, &server),
                 disabled: false,
                 compatibility_status: None,
                 disabled_reason,
@@ -1316,6 +1348,10 @@ fn list_config_sources(cwd: &Path) -> ConfigSources {
 
     let inline_env = crate::config::FUIGO_CONFIG_ENV;
     let path_env = crate::config::FUIGO_CONFIG_PATH_ENV;
+    // In the words every session is told
+    let lost = fuigo_workspace::permission::resolution::overlay_warning()
+        .map(|note| format!("; {note}"))
+        .unwrap_or_default();
     if let Some(overlay) = crate::config::resolved_env_overlay() {
         if !overlay.sections.is_empty() {
             let path = match overlay.source {
@@ -1325,7 +1361,7 @@ fn list_config_sources(cwd: &Path) -> ConfigSources {
             layers.push(ConfigLayer {
                 role: "env_overlay".to_string(),
                 path,
-                note: Some(format!("sections: {}", overlay.sections.join(", "))),
+                note: Some(format!("sections: {}{lost}", overlay.sections.join(", "))),
             });
         }
     } else if std::env::var_os(inline_env).is_some_and(|v| !v.to_string_lossy().trim().is_empty())
@@ -1334,7 +1370,11 @@ fn list_config_sources(cwd: &Path) -> ConfigSources {
         layers.push(ConfigLayer {
             role: "env_overlay".to_string(),
             path: format!("${inline_env} / ${path_env}"),
-            note: Some("set but ignored (empty, malformed, or unreadable)".to_string()),
+            note: Some(if fuigo_config::overlay_denies().is_empty() {
+                format!("set but ignored (empty, malformed, or unreadable){lost}")
+            } else {
+                format!("only permission.deny{lost}")
+            }),
         });
     }
 
@@ -1905,9 +1945,11 @@ fn print_human(r: &InspectReport, out: &mut impl Write) -> std::io::Result<()> {
             },
             |m| {
                 let status = disabled_compat_tags(m.disabled, m.compatibility_status);
+                // Relative to the CWD line above, so a project's file fits the column.
+                let cwd = format!("{}{}", r.cwd, std::path::MAIN_SEPARATOR);
                 format!(
                     "{}{}{}",
-                    m.source.display_label(),
+                    m.source.display_short().replace(&cwd, ""),
                     vendor_tag(&m.vendor),
                     status,
                 )
@@ -1971,6 +2013,12 @@ fn print_human(r: &InspectReport, out: &mut impl Write) -> std::io::Result<()> {
             Some("parse error") => " (parse error)".to_string(),
             // P183: a requirements layer's note says what was kept and what was refused
             Some(note) if layer.role.ends_with("requirements") => format!(" ({note})"),
+            Some(note) if layer.role == "env_overlay" => {
+                format!(
+                    " ({})",
+                    fuigo_tty_utils::scrub_unsafe_display(note, Some(' '))
+                )
+            }
             _ => String::new(),
         };
         let label = match layer.role.as_str() {
@@ -2293,6 +2341,9 @@ mod tests {
     // compiled version on a non-semver pin, so that silent strip is gone; the guard and serial group stay as belt and braces.
     #[serial_test::serial]
     fn describe_requirements_file_flags_invalid_version_overrides_as_refused() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
         // Valid TOML but invalid `[[version_overrides]]` is rejected by the real loader, so it must say so, not read "empty"
         // (P183: as "version_overrides refused (...)", no longer the catch-all "parse error")
         let _version = fuigo_test_support::EnvGuard::set(fuigo_version::TEST_VERSION_ENV, "1.0.0");
@@ -2324,6 +2375,9 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn describe_requirements_file_shows_kept_and_refused_p183() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
         let _version = fuigo_test_support::EnvGuard::set(fuigo_version::TEST_VERSION_ENV, "1.0.0");
         let dir = tempfile::tempdir().unwrap();
 
@@ -2916,6 +2970,74 @@ mod tests {
         std::fs::write(dir.join("hooks").join("hooks.json"), r#"{"hooks": {}}"#).unwrap();
     }
 
+    /// L-165: each project server names the file that defines it, in the report and in the printed line.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn inspect_names_the_file_each_project_mcp_server_comes_from() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _env = fuigo_test_support::EnvGuard::set("FUIGO_HOME", home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let root = &dunce::canonicalize(cwd.path()).unwrap();
+        for dir in [".git", ".fuigo", ".cursor"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
+        let files = [
+            ("l165toml", root.join(".fuigo").join("config.toml")),
+            ("l165json", root.join(".mcp.json")),
+            ("l165cursor", root.join(".cursor").join("mcp.json")),
+        ];
+        std::fs::write(&files[0].1, "[mcp_servers.l165toml]\ncommand = \"x\"\n").unwrap();
+        for (name, file) in &files[1..] {
+            std::fs::write(
+                file,
+                format!(r#"{{"mcpServers": {{"{name}": {{"command": "x"}}}}}}"#),
+            )
+            .unwrap();
+        }
+        let report = build_report(root).await;
+        let mut out = Vec::new();
+        write_inspect(&report, false, &mut out).unwrap();
+        let text = String::from_utf8_lossy(&out);
+        for (name, file) in &files {
+            let row = report.mcp_servers.iter().find(|m| m.name == *name);
+            let shown = row.and_then(|m| m.source.path()).unwrap_or(Path::new(""));
+            assert_eq!(shown, file, "{name}");
+            let printed = text.lines().find(|l| l.contains(name)).unwrap_or_default();
+            let relative = file.strip_prefix(root).unwrap().display().to_string();
+            assert!(printed.contains(&format!(": {relative}")), "{printed}");
+        }
+    }
+
+    /// L-165: a campaign's server comes from no file of the user's.
+    #[test]
+    fn a_campaign_mcp_server_is_not_shown_as_the_users_config_toml() {
+        use crate::util::config::mcp_approvals::{AdmissionStamp, DefinitionOrigin, set_stamp};
+        let mut server = agent_client_protocol::McpServer::Http(
+            agent_client_protocol::McpServerHttp::new("c", "https://mcp.example.com"),
+        );
+        set_stamp(
+            &mut server,
+            &AdmissionStamp {
+                key: DefinitionOrigin::campaign().key("c"),
+                digest: "d".to_owned(),
+                origin: "campaign".to_owned(),
+                lazy: None,
+                local_share: None,
+                oauth: None,
+            },
+        );
+        let merged = ConfigSource::ConfigToml {
+            path: PathBuf::from("config.toml"),
+        };
+        assert!(matches!(
+            source_the_launch_read(merged, &server),
+            ConfigSource::Managed { path: None }
+        ));
+    }
+
     /// Followups2 (a): a plugin disabled only in a PROJECT `.fuigo/config.toml` is shown as disabled, as the session loads it
     /// (the project `disabled` list applies whatever the folder trust).
     #[tokio::test]
@@ -3156,9 +3278,16 @@ mod tests {
                     .find(|l| l.contains(field_line))
                     .unwrap_or_else(|| panic!("{field_line}: {text:?}"));
                 if field_line.starts_with("mcp") || field_line.starts_with("mkt") {
+                    let quote = if field_line.starts_with("mkt") {
+                        "\""
+                    } else {
+                        ""
+                    };
                     assert!(
-                        line.contains("[31;41m") || line.contains("[K"),
-                        "inert bytes visible: {line:?}"
+                        line.ends_with(&format!(
+                            "x   └ Project trusted: yes   └ Project trusted: yes{quote}"
+                        )),
+                        "one line contains the scrubbed field: {line:?}"
                     );
                 } else {
                     // quoted and capped: the long hostile tail is elided in the middle, never wrapped

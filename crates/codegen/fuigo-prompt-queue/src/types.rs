@@ -42,6 +42,8 @@ pub struct QueueEntryWire {
     pub kind: String,
     #[serde(default)]
     pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send_as_text: bool,
     /// See [`QueueEntryMeta::combined_texts`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub combined_texts: Option<Vec<String>>,
@@ -67,12 +69,20 @@ pub struct QueueChanged {
     /// turn-start user block without relying on a stale local mirror.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_text: Option<String>,
+    /// Slash-resolution intent of the running prompt, omitted by older shells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_send_as_text: Option<bool>,
     /// Kind for the running prompt (`"prompt"` / `"bash"` / …).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_kind: Option<String>,
     /// Per-prompt display texts when the running turn was combined (len ≥ 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_combined_texts: Option<Vec<String>>,
+    /// Ids of queued prompts that a client removed before they ran, newest last. A row that is merely absent from
+    /// [`Self::entries`] may have run. Repeated in every broadcast, so a client that missed one still learns it; `None`
+    /// from a shell that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn_ids: Option<Vec<String>>,
 }
 
 #[cfg(test)]
@@ -90,6 +100,7 @@ mod tests {
                     owner: Some("alice".into()),
                     last_editor: Some("bob".into()),
                     kind: "prompt".into(),
+                    send_as_text: true,
                     text: "fix the bug".into(),
                     position: 0,
                     combined_texts: None,
@@ -100,6 +111,7 @@ mod tests {
                     owner: None,
                     last_editor: None,
                     kind: "bash".into(),
+                    send_as_text: false,
                     text: "ls -la".into(),
                     position: 1,
                     combined_texts: None,
@@ -108,8 +120,10 @@ mod tests {
             running_prompt_id: Some("p0".into()),
 
             running_text: None,
+            running_send_as_text: Some(true),
             running_kind: None,
             running_combined_texts: None,
+            withdrawn_ids: None,
         };
         let json = serde_json::to_value(&original).unwrap();
         assert_eq!(json["sessionId"], "sess-42");
@@ -132,6 +146,7 @@ mod tests {
                 owner: Some("alice".into()),
                 last_editor: Some("bob".into()),
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: "hi".into(),
                 position: 0,
                 combined_texts: None,
@@ -139,8 +154,10 @@ mod tests {
             running_prompt_id: Some("p0".into()),
 
             running_text: None,
+            running_send_as_text: None,
             running_kind: None,
             running_combined_texts: None,
+            withdrawn_ids: None,
         };
         let expected = serde_json::json!({
             "sessionId": "s1",
@@ -199,8 +216,10 @@ mod tests {
             entries: vec![],
             running_prompt_id: Some("p0".into()),
             running_text: Some("a\n\nb".into()),
+            running_send_as_text: None,
             running_kind: Some("prompt".into()),
             running_combined_texts: Some(vec!["a".into(), "b".into()]),
+            withdrawn_ids: None,
         };
         let json = serde_json::to_value(&original).unwrap();
         assert_eq!(json["runningCombinedTexts"], serde_json::json!(["a", "b"]));

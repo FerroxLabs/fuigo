@@ -113,3 +113,135 @@ fn unused_husk_excludes_fork_and_titled_or_used() {
     used.num_messages = 1;
     assert!(!used.is_unused_optimistic_husk());
 }
+
+/// F3-SNAP-12 (P-30, R-87): a session where only a screen was opened (untitled, 0 messages, no fork provenance) is not
+/// offered by the `/resume` picker (`fuigo/session/list` -> `build_unified_list`), with or without the relax widen.
+/// `merge` itself keeps it, because the relax gate counts it.
+#[tokio::test]
+#[serial_test::serial]
+async fn resume_list_skips_screen_only_session() {
+    use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+    use crate::session::unified_list::{ListReq, build_unified_list};
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _env = fuigo_test_support::EnvGuard::set("FUIGO_HOME", tmp.path());
+    let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
+    let husk = Info {
+        id: acp::SessionId::new("screen-only"),
+        cwd: "/work".into(),
+    };
+    let named = Info {
+        id: acp::SessionId::new("named"),
+        cwd: "/work".into(),
+    };
+    for info in [&husk, &named] {
+        adapter
+            .init_session(info, default_model_id())
+            .await
+            .unwrap();
+    }
+    adapter
+        .update_session_title(&named, "named".into())
+        .await
+        .unwrap();
+    // A used session, so `merge`'s one-empty-session-per-cwd dedup cannot hide the husk on its own.
+    let named_summary = adapter.session_dir(&named).join("summary.json");
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&named_summary).unwrap()).unwrap();
+    raw["num_messages"] = serde_json::json!(2);
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test fixture: edits a summary in a test-owned FUIGO_HOME; no session writer runs there"
+    )]
+    std::fs::write(&named_summary, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let local = adapter.list_sessions(None).await.unwrap();
+    assert_eq!(local.len(), 2);
+    assert_eq!(
+        crate::session::merge::merge(vec![], local, None, &[], 20).len(),
+        2,
+        "merge keeps the husk"
+    );
+    for cwd_scope in [
+        crate::session::merge::CwdScope::WithSiblings,
+        crate::session::merge::CwdScope::RelaxIfEmpty,
+    ] {
+        let listed = build_unified_list(
+            None,
+            None,
+            ListReq {
+                cwd: Some("/work".into()),
+                cwd_scope,
+                ..Default::default()
+            },
+        )
+        .await;
+        let ids: Vec<_> = listed
+            .rows
+            .iter()
+            .map(|r| r.legacy.session_id.as_str())
+            .collect();
+        assert_eq!(ids, ["named"], "{cwd_scope:?}: screen-only session listed");
+    }
+}
+
+/// Two sessions that only have saved side answers, in one folder, both show in `/resume` (the list `merge` builds).
+#[tokio::test]
+#[serial_test::serial]
+async fn resume_list_keeps_both_side_only_sessions_in_one_folder() {
+    use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+    use crate::session::unified_list::{ListReq, build_unified_list};
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _env = fuigo_test_support::EnvGuard::set("FUIGO_HOME", tmp.path());
+    let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
+    for (id, question) in [
+        ("side-one", "what is the status?"),
+        ("side-two", "why is it slow?"),
+    ] {
+        let info = Info {
+            id: acp::SessionId::new(id),
+            cwd: "/work".into(),
+        };
+        adapter
+            .init_session(&info, default_model_id())
+            .await
+            .unwrap();
+        let entry: BtwEntry = serde_json::from_value(serde_json::json!({
+            "btwSessionId": "btw-1",
+            "parentSessionId": id,
+            "askedAt": "2026-01-01T12:00:00Z",
+            "question": question,
+            "answer": "fine",
+            "model": "test-model",
+            "success": true,
+        }))
+        .unwrap();
+        adapter.append_btw(&info, &entry).await.unwrap();
+    }
+    for cwd_scope in [
+        crate::session::merge::CwdScope::WithSiblings,
+        crate::session::merge::CwdScope::RelaxIfEmpty,
+    ] {
+        let listed = build_unified_list(
+            None,
+            None,
+            ListReq {
+                cwd: Some("/work".into()),
+                cwd_scope,
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut ids: Vec<_> = listed
+            .rows
+            .iter()
+            .map(|r| r.legacy.session_id.as_str())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["side-one", "side-two"], "{cwd_scope:?}");
+    }
+}

@@ -23,6 +23,9 @@ fn envelope(session: &str) -> HookEventEnvelope {
         client_identifier: None,
         prompt_id: None,
         permission_mode: None,
+        run_kind: None,
+        run_id: None,
+        parent_session_id: None,
         payload: HookPayload::SessionStart {
             source: "new".into(),
             model_id: None,
@@ -37,6 +40,7 @@ fn ctx(session: &str) -> RunContext<'_> {
         workspace_root: "/tmp",
         process_scope: None,
         mcp: None,
+        model: None,
     }
 }
 
@@ -50,7 +54,13 @@ fn plugin_spec_for(root: &Path, event_key: &str, handler: serde_json::Value) -> 
     let hooks_dir = root.join("hooks");
     std::fs::create_dir_all(&hooks_dir).unwrap();
     let (mut specs, errors) = parse_hook_file(&json.to_string(), &hooks_dir.join("hooks.json"));
-    assert!(errors.is_empty(), "{errors:?}");
+    // F4/H1 (B3): ignored Claude fields (claude-mem sets `async`) are non-fatal load notes.
+    assert!(
+        errors
+            .iter()
+            .all(|e| matches!(e, crate::error::HookError::IgnoredSetting { detail, .. } if detail.contains("is not supported"))),
+        "{errors:?}"
+    );
     let mut spec = specs.remove(0);
     spec.layer = HookProvenance::Plugin;
     spec.name = format!("plugin/compat/{}", spec.name);
@@ -229,7 +239,7 @@ fn pre_tool_use_envelope(session: &str) -> HookEventEnvelope {
             tool_name: "run_terminal_cmd".into(),
             tool_use_id: "tu-1".into(),
             tool_input: serde_json::json!({"command": "ls"}),
-            tool_input_truncated: false,
+            tool_input_truncated: Default::default(),
             subagent_type: None,
             origin: None,
             peer_influenced: None,
@@ -644,6 +654,47 @@ async fn the_real_claude_mem_hooks_run_end_to_end_in_bash() {
         dir.path().display()
     );
     assert!(calls.lines().all(|l| l.starts_with(&want)), "{calls}");
+}
+
+/// F4/H1 (B5): an imported Claude Stop hook that guards on `stop_hook_active` with jq sees the flag and stops looping.
+#[tokio::test]
+async fn a_claude_stop_hook_guarding_on_stop_hook_active_sees_the_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("guard.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/bash\nif [ \"$(jq -r '.stop_hook_active')\" = \"true\" ]; then exit 0; fi\necho '{\"decision\":\"block\",\"reason\":\"keep going\"}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let json = serde_json::json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": script.display().to_string()}]}]}});
+    let (specs, errors) = parse_hook_file(&json.to_string(), &dir.path().join("settings.json"));
+    assert!(errors.is_empty(), "{errors:?}");
+    let registry = registry(specs);
+    for (active, want_block) in [(false, true), (true, false)] {
+        let mut env = envelope("compat-stop-active");
+        env.hook_event_name = HookEventName::Stop;
+        env.payload = HookPayload::Stop {
+            reason: "end_turn".into(),
+            stop_hook_active: active,
+            last_assistant_message: None,
+            background_tasks: None,
+            session_crons: None,
+        };
+        let result = crate::dispatcher::dispatch_stop(
+            &registry,
+            HookEventName::Stop,
+            &env,
+            &ctx("compat-stop-active"),
+        )
+        .await;
+        assert_eq!(
+            !result.blocks.is_empty(),
+            want_block,
+            "stop_hook_active={active}: {:?}",
+            result.results
+        );
+    }
 }
 
 #[allow(dead_code)]

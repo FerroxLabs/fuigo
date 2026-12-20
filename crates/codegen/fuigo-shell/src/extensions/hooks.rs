@@ -107,12 +107,32 @@ fn hook_spec_to_info_with(
         HookEventName::SubagentStop | HookEventName::SubagentEnd => HookEvent::SubagentStop,
         HookEventName::PreCompact => HookEvent::PreCompact,
         HookEventName::PostCompact => HookEvent::PostCompact,
+        HookEventName::PostToolBatch => HookEvent::PostToolBatch,
+        HookEventName::CwdChanged => HookEvent::CwdChanged,
+        HookEventName::FileChanged => HookEvent::FileChanged,
+        HookEventName::WorktreeCreate => HookEvent::WorktreeCreate,
+        HookEventName::WorktreeRemove => HookEvent::WorktreeRemove,
+        HookEventName::PreModelSwitch => HookEvent::PreModelSwitch,
+        HookEventName::PostModelSwitch => HookEvent::PostModelSwitch,
+        HookEventName::PreSkillShellCommand => HookEvent::PreSkillShellCommand,
     };
 
+    // A 1.0.50 pager knows only `command` and `http` and has no fallback, so the legacy field keeps 1.0.50's mapping and
+    // the real type rides beside it.
     let handler_type = if spec.url.is_some() {
         HookHandlerType::Http
     } else {
         HookHandlerType::Command
+    };
+    let handler_kind = {
+        use fuigo_hooks::config::HandlerType;
+        match spec.handler_type {
+            HandlerType::Command => HookHandlerType::Command,
+            HandlerType::Http => HookHandlerType::Http,
+            HandlerType::McpTool => HookHandlerType::McpTool,
+            HandlerType::Prompt => HookHandlerType::Prompt,
+            HandlerType::Agent => HookHandlerType::Agent,
+        }
     };
 
     let command_display = spec
@@ -142,7 +162,22 @@ fn hook_spec_to_info_with(
         pinned: spec.is_managed_policy(),
         removable,
         health: hook_health_info(spec, disabled, health),
+        source_file: spec.source_file.clone(),
+        prompt_preview: spec.prompt.as_deref().map(prompt_preview),
+        model: spec.model.clone(),
+        handler_kind: Some(handler_kind),
     }
+}
+
+/// The start of a prompt or agent hook's instruction, as `/hooks` shows it: `Block any Bash…`.
+fn prompt_preview(prompt: &str) -> String {
+    const CHARS: usize = 40;
+    let prompt = prompt.trim();
+    if prompt.chars().count() <= CHARS {
+        return prompt.to_string();
+    }
+    let head: String = prompt.chars().take(CHARS).collect();
+    format!("{}…", head.trim_end())
 }
 
 /// Source, state, reason and fix hint of one hook, for `/hooks`.
@@ -285,7 +320,7 @@ fn parse_hook_group(event: HookEventName, value: &serde_json::Value) -> Option<C
             tracing::warn!(%event, pattern, "matcher on a {event} hook group is ignored (this event always fires)");
             None
         }
-        Some(pattern) => match HookMatcher::new(pattern) {
+        Some(pattern) => match HookMatcher::for_event(event, pattern) {
             Ok(matcher) => Some(matcher),
             Err(err) => {
                 tracing::warn!(%event, pattern, %err, "ignoring fuigo/hooks group with invalid matcher");
@@ -365,6 +400,11 @@ mod tests {
             extra_env: HashMap::new(),
             layer: fuigo_hooks::config::HookProvenance::File,
             mcp_tool: None,
+            prompt: None,
+            model: None,
+            continue_on_block: false,
+            source_file: None,
+            folder: None,
         }
     }
 
@@ -749,11 +789,14 @@ mod tests {
             client_identifier: None,
             prompt_id: None,
             permission_mode: Some("default".into()),
+            run_kind: None,
+            run_id: None,
+            parent_session_id: None,
             payload: HookPayload::PreToolUse {
                 tool_name: "run_terminal_command".into(),
                 tool_use_id: "call_1".into(),
                 tool_input: serde_json::json!({ "command": "ls" }),
-                tool_input_truncated: true,
+                tool_input_truncated: fuigo_hooks::event::PayloadCut::Here,
                 subagent_type: None,
                 origin: None,
                 peer_influenced: None,
@@ -773,5 +816,90 @@ mod tests {
         assert_eq!(value["toolInput"]["command"], "ls");
         assert_eq!(value["toolInputTruncated"], true);
         assert_eq!(value["permissionMode"], "default");
+    }
+
+    /// R-17 (d): a 1.0.50 pager decodes the hook list a new shell sends, for every handler type. Its `HookHandlerType`
+    /// had only `command` and `http` and no fallback, so the legacy field must stay within those values.
+    #[test]
+    fn hook_info_decodes_with_the_1_0_50_handler_type() {
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        #[serde(rename_all = "snake_case")]
+        enum HookHandlerType1050 {
+            Command,
+            Http,
+        }
+        // `HookInfo` as 1.0.50 declared it (serde ignores the fields added since).
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        #[allow(dead_code)]
+        struct HookInfo1050 {
+            name: String,
+            event: HookEvent,
+            handler_type: HookHandlerType1050,
+            matcher: Option<String>,
+            command: Option<String>,
+            url: Option<String>,
+            timeout_ms: u64,
+            source_dir: String,
+            #[serde(default)]
+            disabled: bool,
+            #[serde(default)]
+            pinned: bool,
+            #[serde(default)]
+            removable: bool,
+            #[serde(default)]
+            health: fuigo_hooks_plugins_types::HookHealthInfo,
+        }
+        use fuigo_hooks::config::HandlerType;
+        let mut specs = Vec::new();
+        for (ty, legacy) in [
+            (HandlerType::Command, HookHandlerType1050::Command),
+            (HandlerType::Http, HookHandlerType1050::Http),
+            (HandlerType::McpTool, HookHandlerType1050::Command),
+            (HandlerType::Prompt, HookHandlerType1050::Command),
+            (HandlerType::Agent, HookHandlerType1050::Command),
+        ] {
+            let mut spec = match ty {
+                HandlerType::Http => {
+                    make_spec(None, None, Some("https://h/x"), Some("https://h/x"))
+                }
+                HandlerType::Command => make_spec(Some("a.sh"), Some("/tmp/a.sh"), None, None),
+                _ => make_spec(None, None, None, None),
+            };
+            spec.handler_type = ty;
+            if matches!(ty, HandlerType::Prompt | HandlerType::Agent) {
+                spec.prompt = Some("Block any Bash call that deletes files".into());
+                spec.model = Some("fast".into());
+                spec.continue_on_block = true;
+            }
+            spec.source_file = Some("settings.json".into());
+            specs.push((spec, ty, legacy));
+        }
+        let refs: Vec<&HookSpec> = specs.iter().map(|(s, _, _)| s).collect();
+        let infos = hook_specs_to_infos(
+            &refs,
+            &fuigo_hooks::trust::DisabledHooks::from_names([]),
+            &HashSet::new(),
+            &test_scope(),
+        );
+        let wire = serde_json::to_string(&infos).unwrap();
+        let old: Vec<HookInfo1050> =
+            serde_json::from_str(&wire).expect("a 1.0.50 pager decodes the list");
+        for ((_, ty, legacy), info) in specs.iter().zip(&old) {
+            assert_eq!(&info.handler_type, legacy, "{ty:?}");
+        }
+        // The new pager reads the real type.
+        let new: Vec<HookInfo> = serde_json::from_str(&wire).unwrap();
+        let real: Vec<HookHandlerType> = new.iter().map(HookInfo::effective_handler_type).collect();
+        assert_eq!(
+            real,
+            [
+                HookHandlerType::Command,
+                HookHandlerType::Http,
+                HookHandlerType::McpTool,
+                HookHandlerType::Prompt,
+                HookHandlerType::Agent,
+            ]
+        );
     }
 }

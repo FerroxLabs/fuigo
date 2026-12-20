@@ -64,6 +64,7 @@ async fn parked_session_starts_no_self_started_turn_until_unpark() {
                     "subagent-completed-sub-1",
                     crate::session::PromptOrigin::SubagentCompleted {
                         subagent_id: "sub-1".to_string(),
+                        origin_prompt_id: None,
                     },
                 ));
                 state.pending_inputs.push_back(wake(
@@ -510,7 +511,7 @@ async fn a_parking_session_does_not_promote_a_peer_row_into_the_turn_it_waits_fo
                 .admit_peer_message_for_test(test_envelope("m1", "lane a", "hi"), completion_tx)
                 .await;
             assert!(
-                !actor.drain_interjections_at_safe_point().await,
+                !actor.drain_interjections_at_safe_point().await.unwrap(),
                 "a peer row entered the parked-for turn"
             );
             assert_eq!(queued_peer_ids(&actor).await, ["peer-message-m1"]);
@@ -534,7 +535,7 @@ async fn a_parking_session_does_not_promote_a_peer_row_into_the_turn_it_waits_fo
                 state.running_task = Some(running_task_stub("running2"));
             }
             assert!(
-                actor.drain_interjections_at_safe_point().await,
+                actor.drain_interjections_at_safe_point().await.unwrap(),
                 "without a park the row is promoted"
             );
         })
@@ -615,7 +616,7 @@ async fn a_child_of_a_parking_root_does_not_promote_a_peer_row() {
             actor
                 .admit_peer_message_for_test(test_envelope("m1", "lane a", "hi"), completion_tx)
                 .await;
-            assert!(!actor.drain_interjections_at_safe_point().await);
+            assert!(!actor.drain_interjections_at_safe_point().await.unwrap());
             assert_eq!(queued_peer_ids(&actor).await.len(), 1);
         })
         .await;
@@ -900,6 +901,7 @@ fn fire_prompt(
 ) {
     let (respond_to, rx) = tokio::sync::oneshot::channel();
     let cmd = SessionCommand::Prompt {
+        peer_terminal: None,
         prompt_id: prompt_id.into(),
         prompt_blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(
             "scheduled job",

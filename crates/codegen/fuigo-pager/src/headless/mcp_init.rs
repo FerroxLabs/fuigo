@@ -57,7 +57,7 @@ fn init_wire_status(info: &McpServerInfo, is_resolved: bool) -> &'static str {
         return "failed";
     }
     match info.status {
-        McpServerDisplayStatus::Ready => "connected",
+        McpServerDisplayStatus::Ready | McpServerDisplayStatus::Deferred => "connected",
         McpServerDisplayStatus::NeedsAuth | McpServerDisplayStatus::SetupRequired => "needs-auth",
         McpServerDisplayStatus::Initializing => "pending",
         McpServerDisplayStatus::Unavailable if is_resolved && !info.enabled => "disabled",

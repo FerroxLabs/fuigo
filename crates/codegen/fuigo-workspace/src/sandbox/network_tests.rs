@@ -41,8 +41,8 @@ use super::{
 };
 use crate::handle::WorkspaceHandle;
 use crate::permission::{
-    HoldAnswer, PermissionHookTransport, SandboxNetworkDecider, SandboxNetworkDeciderConfig,
-    WebFetchDomains,
+    GrantView, HoldAnswer, PermissionHookTransport, SandboxNetworkDecider,
+    SandboxNetworkDeciderConfig, WebFetchDomains,
 };
 
 /// Wraps without touching the command, so the environment `prepare` set is what the test reads.
@@ -572,6 +572,7 @@ async fn a_background_starts_credential_outlives_its_stream_until_the_proxy_stop
             output_file: String::new(),
             total_bytes: 0,
             output_delta: None,
+            cwd_after: None,
             was_bare_echo: false,
         })),
     )
@@ -648,6 +649,115 @@ async fn a_background_start_reports_the_refusals_met_before_it_detached() {
     );
     assert!(sandbox.calls.lock().owner_of(&call).is_none());
     sandbox.stop_network().await;
+}
+
+#[tokio::test]
+async fn recently_blocked_keeps_only_owned_enforced_denials_and_bounds_history() {
+    let fx = Fixture::new("enforce");
+    let sandbox = fx.open().await;
+    let call = CallId::tool("net-history");
+    sandbox.bind_call(&call, cardless_owner()).unwrap();
+    let view = SandboxGrantView(Arc::downgrade(&sandbox));
+    let record_decision = |record: &BlockedRequest| {
+        view.decision_observer(record.call.as_ref()).unwrap()(record);
+    };
+    let mut record = BlockedRequest {
+        host: "denied.example".into(),
+        port: 443,
+        call: Some(CommandTag::for_call(&call)),
+        decided: DeciderOutcome::Allowed,
+        hold_ms: 0,
+        deadline_unix: None,
+    };
+    for outcome in [
+        DeciderOutcome::Allowed,
+        DeciderOutcome::Abandoned,
+        DeciderOutcome::Observed {
+            would: WouldBe::Denied(DenySource::DenyRow),
+        },
+    ] {
+        record.decided = outcome;
+        record_decision(&record);
+    }
+    assert!(sandbox.recent_network_denials("sess-1").is_empty());
+    record.decided = DeciderOutcome::Denied;
+    for port in 1..=51 {
+        record.port = port;
+        record_decision(&record);
+    }
+    record.decided = DeciderOutcome::Timeout;
+    record.port = 52;
+    record_decision(&record);
+    assert!(sandbox.recent_network_denials("sess-2").is_empty());
+    let rows = sandbox.recent_network_denials("sess-1");
+    assert_eq!(rows.len(), 50);
+    assert_eq!(rows[0].1, "denied.example:3");
+    assert_eq!(rows[49].1, "denied.example:52");
+}
+
+#[tokio::test]
+async fn r352_network_denials_keep_the_decision_time_owner_through_delayed_delivery() {
+    use fuigo_egress_proxy::EgressProxy;
+    use fuigo_sandbox::{WebsiteAction, WebsitePolicy};
+
+    let fx = Fixture::new("enforce");
+    let sandbox = fx.open().await;
+    let call = CallId::tool("net-history-reused");
+    sandbox.bind_call(&call, cardless_owner()).unwrap();
+
+    // Drain the decision feed here so delivery can be held until after release and rebind.
+    let decider = Arc::new(SandboxNetworkDecider::new(SandboxNetworkDeciderConfig {
+        clock: fx.clock.clone(),
+        hold_timeout: fx.proxy_options().hold_timeout,
+        sink: None,
+        view: Arc::new(SandboxGrantView(Arc::downgrade(&sandbox))),
+    }));
+    let proxy = EgressProxy::start_with(
+        WebsitePolicy::new(WebsiteAction::Allow, [], []),
+        decider,
+        fx.proxy_options(),
+    )
+    .await
+    .unwrap();
+    let mut decisions = proxy.blocked_requests();
+    let credential = proxy
+        .mint_call_credential(&CommandTag::for_call(&call))
+        .unwrap();
+    let authorization = credential.proxy_authorization();
+    let started = chrono::Utc::now();
+    for host in ["released.example:443", "rebound.example:443"] {
+        assert_eq!(
+            403,
+            connect_via(proxy.address(), &authorization, host).await
+        );
+    }
+    let answered = chrono::Utc::now();
+
+    sandbox.release_call(&call);
+    sandbox.note_blocked_request(&next_decision(&mut decisions).await);
+    sandbox
+        .bind_call(
+            &call,
+            CallOwner {
+                session_id: "sess-2".into(),
+                ..cardless_owner()
+            },
+        )
+        .unwrap();
+    sandbox.note_blocked_request(&next_decision(&mut decisions).await);
+    assert!(
+        sandbox.recent_network_denials("sess-2").is_empty(),
+        "the reused call id leaked the earlier denial"
+    );
+    let rows = sandbox.recent_network_denials("sess-1");
+    assert_eq!(
+        rows.iter()
+            .map(|(_, endpoint)| endpoint.as_str())
+            .collect::<Vec<_>>(),
+        ["released.example:443", "rebound.example:443"]
+    );
+    assert!(rows.iter().all(|(at, _)| (started..=answered).contains(at)));
+    proxy.shutdown().await.unwrap();
 }
 
 /// The hub's owner for a call, with no channel to raise a card on.

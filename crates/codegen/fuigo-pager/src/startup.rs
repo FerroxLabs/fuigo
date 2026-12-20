@@ -80,6 +80,25 @@ pub fn sandbox_unavailable_startup_warning(warning: Option<&str>) -> Option<Star
     })
 }
 
+/// The welcome-screen line for "outside writes are blocked but no sandbox profile is active" (R-50(a)).
+/// `warned` is `fuigo_shell::config::block_outside_without_sandbox_now()` (config, not spawn state); the stderr warning is gone once the TUI takes the screen.
+pub fn block_outside_startup_warning(warned: bool) -> Option<StartupWarning> {
+    warned.then(|| StartupWarning {
+        severity: WarningSeverity::Warning,
+        message: "Writes outside the working folders are blocked, but no sandbox profile is active; a sandbox is recommended (UG 18).".to_owned(),
+        action: None,
+    })
+}
+
+/// R-56(g): add the outside-writes line to the welcome warnings so the single-slot banner shows it even when another
+/// warning is present.
+pub fn add_block_outside_warning(warnings: &mut Vec<StartupWarning>, warned: bool) {
+    if let Some(w) = block_outside_startup_warning(warned) {
+        // First: the banner shows the first Warning only (`banner_warning`); the rest stay listed.
+        warnings.insert(0, w);
+    }
+}
+
 /// Pick the warning the single-slot welcome banner shows: the first `Warning`-severity entry, else the last entry.
 ///
 /// `startup_warnings` grows at runtime while the user sits on the welcome screen (session-start failures, Claude import results).
@@ -104,6 +123,38 @@ mod tests {
             message: message.to_owned(),
             action: None,
         }
+    }
+
+    #[test]
+    fn block_outside_warning_shows_only_when_flag_set() {
+        let w = block_outside_startup_warning(true).expect("flag set");
+        assert!(
+            w.message.contains("no sandbox profile is active"),
+            "{}",
+            w.message
+        );
+        assert!(w.message.contains("UG 18"), "{}", w.message);
+        assert!(block_outside_startup_warning(false).is_none());
+    }
+
+    /// R-56(g): with a competing Warning already assembled, the banner still shows the outside-writes line.
+    #[test]
+    fn block_outside_warning_wins_the_banner_over_a_competing_warning() {
+        let mut list = vec![
+            entry(WarningSeverity::Warning, "terminal warning"),
+            entry(WarningSeverity::Info, "info note"),
+        ];
+        add_block_outside_warning(&mut list, true);
+        let shown = banner_warning(&list).expect("a warning");
+        assert!(
+            shown.message.contains("no sandbox profile is active"),
+            "{}",
+            shown.message
+        );
+        assert_eq!(list.len(), 3, "the other warnings stay listed");
+        let mut off = vec![entry(WarningSeverity::Warning, "terminal warning")];
+        add_block_outside_warning(&mut off, false);
+        assert_eq!(off.len(), 1);
     }
 
     #[test]

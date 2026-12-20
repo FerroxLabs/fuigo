@@ -12,6 +12,9 @@ use fuigo_tools::implementations::fuigo_build::task::types::{
 
 fn running_meta(id: &str, parent: &str) -> SubagentMeta {
     SubagentMeta {
+        workflow_owned: false,
+        workflow_run_id: None,
+        child_guard: None,
         subagent_id: id.into(),
         parent_session_id: parent.into(),
         child_session_id: format!("child-{id}"),
@@ -31,9 +34,11 @@ fn running_meta(id: &str, parent: &str) -> SubagentMeta {
         persona: None,
         resumed_from: None,
         child_cwd: Some("/workspace".into()),
+        hook_worktree_path: None,
         worktree_path: None,
         snapshot_ref: None,
         effective_model_id: None,
+capability_mode: None,
     }
 }
 

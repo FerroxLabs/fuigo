@@ -354,6 +354,22 @@ impl AgentView {
         &mut self,
         key: &crossterm::event::KeyEvent,
     ) -> InputOutcome {
+        if let Some(auth) = self
+            .extensions_modal
+            .as_ref()
+            .and_then(|state| state.mcp_sign_in.as_ref())
+        {
+            if key.code == KeyCode::Esc {
+                self.extensions_modal = None;
+            } else if key.modifiers.is_empty()
+                && let Some(url) = auth.copy_url(key.code)
+            {
+                // The normal file backup would persist a consent URL.
+                let copy = crate::clipboard::copy_text(url);
+                self.show_toast_ticks(copy.message, copy.ticks);
+            }
+            return InputOutcome::Changed;
+        }
         // Handle modal messages (errors and confirmations) first, before the pending_action guard
         // Some error paths (e.g. structured OutcomeStatus::ValidationError) leave pending_action set when they raise the error.
         // That guard would otherwise swallow every key and prevent the user from dismissing the error
@@ -719,6 +735,36 @@ impl AgentView {
                 }
             }
             crate::views::picker::PickerOutcome::Selected(_)
+            | crate::views::picker::PickerOutcome::Expand(_)
+                if key.code == KeyCode::Enter
+                    && state.active_tab
+                        == crate::views::extensions_modal::ExtensionsTab::Workflows
+                    && state.selected_data_index().is_some() =>
+            {
+                if let crate::views::extensions_modal::TabDataState::Loaded(rows) =
+                    &state.workflows_data
+                    && let Some(row) = state.selected_data_index().and_then(|i| rows.get(i))
+                    && state.entry_labels_cache.get(state.picker_state.selected) == Some(&row.name)
+                    && let Some(path) = &row.path
+                {
+                    let path = std::path::Path::new(path);
+                    if let Some(content) =
+                        fuigo_shell::session::read_workflow_preview(path, &self.session.cwd)
+                    {
+                        let mut viewer = LineViewerState::from_content(path, &content, None);
+                        viewer.kind =
+                            crate::views::file_search::line_viewer::LineViewerKind::WorkflowPreview;
+                        self.line_viewer = Some(viewer);
+                    } else {
+                        state.modal_message =
+                            Some(crate::views::extensions_modal::ModalMessage::Error(
+                                "Could not read the workflow file".into(),
+                            ));
+                    }
+                }
+                InputOutcome::Changed
+            }
+            crate::views::picker::PickerOutcome::Selected(_)
             | crate::views::picker::PickerOutcome::Expand(_) => self
                 .extensions_modal_expand_or_auth(
                     fuigo_telemetry::events::ExtensionsInputMethod::Keyboard,
@@ -935,6 +981,9 @@ impl AgentView {
             return InputOutcome::Changed;
         };
 
+        if state.mcp_sign_in.is_some() {
+            return InputOutcome::Changed;
+        }
         // Modal overlay covers picker rows but not their hit-rects: dismiss on any mouse-down
         // A click-through would otherwise re-trigger the row underneath (which can re-fire OAuth on [needs auth] rows)
         if state.modal_message.is_some()
@@ -2267,6 +2316,7 @@ mod extensions_action_target_tests {
             source: "local".into(),
             wire_source: crate::views::mcps_modal::McpWireSource::Local,
             plugin_name: None,
+            share_note: None,
             is_managed_gateway: false,
             held_digest: None,
         }
@@ -2412,6 +2462,162 @@ mod extensions_action_target_tests {
         assert_eq!(enabled, Some(true));
     }
 
+    #[test]
+    fn r352_tab_then_space_cannot_enable_an_unseen_held_mcp_server() {
+        use crate::app::app_view::InputOutcome;
+        use crate::views::extensions_modal::{WorkflowInfo, render_extensions_modal};
+        use crossterm::event::{Event, KeyCode};
+        use ratatui::{buffer::Buffer, layout::Rect};
+
+        let mut agent = super::test_fixtures::make_agent();
+        let mut modal = ExtensionsModalState::new(ExtensionsTab::Workflows);
+        modal.workflows_data = TabDataState::Loaded(vec![WorkflowInfo {
+            name: "review".into(),
+            description: String::new(),
+            when_to_use: None,
+            source: "project".into(),
+            path: Some("/project/.fuigo/workflows/review.rhai".into()),
+        }]);
+        let mut server = server_info("held-server", false);
+        server.held_digest = Some("fixture-digest".into());
+        modal.mcps_data = TabDataState::Loaded(vec![server]);
+        let area = Rect::new(0, 0, 100, 24);
+        render_extensions_modal(&mut Buffer::empty(area), area, &mut modal, None, false, 0);
+        assert_eq!(modal.selected_data_index(), Some(0));
+        agent.extensions_modal = Some(modal);
+
+        let registry = crate::actions::ActionRegistry::defaults();
+        for code in [KeyCode::Tab, KeyCode::Char(' ')] {
+            let outcome = agent.handle_input(&Event::Key(code.into()), &registry);
+            assert!(
+                !matches!(outcome, InputOutcome::Action(_)),
+                "unexpected action for {code:?}"
+            );
+        }
+        let modal = agent.extensions_modal.as_ref().unwrap();
+        assert_eq!(modal.active_tab, ExtensionsTab::McpServers);
+        assert!(modal.selected_data_index().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r352_workflow_enter_reads_only_a_checked_source() {
+        use crate::views::extensions_modal::{ModalMessage, WorkflowInfo, render_extensions_modal};
+        use crossterm::event::{Event, KeyCode};
+        use ratatui::{buffer::Buffer, layout::Rect};
+        use std::{
+            ffi::CString,
+            os::unix::{ffi::OsStrExt, fs::symlink},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let workflows = project.join(".fuigo/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        use fuigo_workspace::folder_trust;
+        if !folder_trust::dir_trust(&project).is_trusted() {
+            let trust = folder_trust::grant_folder_trust_key_for_process(
+                &fuigo_workspace::trust::workspace_key(&project),
+            );
+            assert!(
+                trust.dismisses_gate(),
+                "test project could not be trusted: {trust:?}"
+            );
+        }
+
+        let path = workflows.join("broken-header.rhai");
+        std::fs::write(&path, "invalid metadata is still readable").unwrap();
+        let outside = tmp.path().join("outside.rhai");
+        std::fs::write(&outside, "outside the project").unwrap();
+        let mut agent = super::test_fixtures::make_agent();
+        agent.session.cwd = project;
+        let mut modal = ExtensionsModalState::new(ExtensionsTab::Workflows);
+        modal.workflows_data = TabDataState::Loaded(vec![WorkflowInfo {
+            name: "broken-header.rhai — failed to load".into(),
+            description: String::new(),
+            when_to_use: None,
+            source: "project".into(),
+            path: Some(path.to_str().unwrap().into()),
+        }]);
+        let area = Rect::new(0, 0, 100, 24);
+        render_extensions_modal(&mut Buffer::empty(area), area, &mut modal, None, false, 0);
+        agent.extensions_modal = Some(modal);
+        let registry = crate::actions::ActionRegistry::defaults();
+        let enter = Event::Key(KeyCode::Enter.into());
+        agent.handle_input(&enter, &registry);
+        let viewer = agent
+            .line_viewer
+            .take()
+            .expect("broken script still opens for inspection");
+        assert_eq!(viewer.lines.len(), 1);
+
+        std::fs::remove_file(&path).unwrap();
+        symlink(&outside, &path).unwrap();
+        agent.handle_input(&enter, &registry);
+        assert!(
+            agent.line_viewer.is_none(),
+            "Enter followed a substituted symlink"
+        );
+        assert!(matches!(
+            agent
+                .extensions_modal
+                .as_mut()
+                .unwrap()
+                .modal_message
+                .take(),
+            Some(ModalMessage::Error(_))
+        ));
+
+        std::fs::remove_file(&path).unwrap();
+        let oversized = std::fs::File::create(&path).unwrap();
+        oversized.set_len(1024 * 1024 + 1).unwrap();
+        agent.handle_input(&enter, &registry);
+        assert!(
+            agent.line_viewer.is_none(),
+            "Enter opened an oversized workflow"
+        );
+        assert!(matches!(
+            agent
+                .extensions_modal
+                .as_mut()
+                .unwrap()
+                .modal_message
+                .take(),
+            Some(ModalMessage::Error(_))
+        ));
+
+        std::fs::remove_file(&path).unwrap();
+        let fifo = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: fifo is a NUL-terminated path in the test directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (finished, done) = std::sync::mpsc::channel();
+        let unblock = std::thread::spawn(move || {
+            if done
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_err()
+            {
+                use std::io::Write;
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .write_all(b"unexpected FIFO read")
+                    .unwrap();
+                return false;
+            }
+            true
+        });
+        agent.handle_input(&enter, &registry);
+        let _ = finished.send(());
+        assert!(unblock.join().unwrap(), "Enter blocked opening a FIFO");
+        assert!(agent.line_viewer.is_none());
+        assert!(matches!(
+            agent.extensions_modal.as_ref().unwrap().modal_message,
+            Some(ModalMessage::Error(_))
+        ));
+    }
+
     /// MC-03: the `/mcps` toggle sends the digest of the held definition the row shows, so a definition that reloads
     /// to something else afterwards is refused by the shell (ACP test `acp_mcp_toggle_with_a_shown_digest_never_
     /// approves_a_later_definition`) and stays held; a row that is not held sends none.
@@ -2543,6 +2749,10 @@ mod extensions_action_target_tests {
             pinned: false,
             removable: false,
             health: Default::default(),
+            source_file: None,
+            prompt_preview: None,
+            model: None,
+            handler_kind: None,
         }
     }
 
@@ -2933,6 +3143,7 @@ mod managed_section_no_funnel_tests {
             source: "managed".into(),
             wire_source: McpWireSource::Managed,
             plugin_name: None,
+            share_note: None,
             is_managed_gateway,
             held_digest: None,
         }
@@ -3258,6 +3469,7 @@ mod extensions_modal_confirmation_tests {
             source: "local".into(),
             wire_source,
             plugin_name: None,
+            share_note: None,
             is_managed_gateway: false,
             held_digest: None,
         }
@@ -3277,6 +3489,10 @@ mod extensions_modal_confirmation_tests {
             pinned: false,
             removable: false,
             health: Default::default(),
+            source_file: None,
+            prompt_preview: None,
+            model: None,
+            handler_kind: None,
         }
     }
 

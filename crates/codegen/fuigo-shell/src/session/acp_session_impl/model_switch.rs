@@ -1,5 +1,6 @@
 use super::*;
 use crate::remote::DEFAULT_CONTEXT_WINDOW;
+use fuigo_agent::prompt::context::PromptAudience;
 use fuigo_chat_state::conversation_util::replace_or_insert_system_head;
 impl SessionActor {
     /// The one place a rewritten system prompt is composed after spawn (model switch, harness rebuild).
@@ -18,18 +19,22 @@ impl SessionActor {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn handle_set_session_model(
         self: &std::sync::Arc<Self>,
-        mut sampling_config: fuigo_sampler::SamplerConfig,
+        sampling_config: fuigo_sampler::SamplerConfig,
         use_concise: bool,
         is_family_switch: bool,
         apply_prompt_override: bool,
         skip_prompt_rewrite: bool,
-        auto_compact_threshold_percent: u8,
+        auto_compact_threshold: crate::session::AutoCompactThreshold,
         context_window: crate::session::ContextWindowSwitch,
     ) -> Result<acp::ModelId, acp::Error> {
+        // The new model's instructions are read into the history and written back: no idle commit in between.
+        let _idle_hold = self.hold_idle_work().await;
         let model_id = acp::ModelId::new(sampling_config.model.clone());
         let crate::session::ContextWindowSwitch {
             selection: context_window_selection,
             supported: supported_context_windows,
+            auto,
+            origin_auto,
         } = context_window;
         let supported = |window: &std::num::NonZeroU64| supported_context_windows.contains(window);
         let selection = match context_window_selection {
@@ -40,31 +45,52 @@ impl SessionActor {
             }
             crate::session::SwitchContextWindow::Set(selection) => {
                 let selection = selection.filter(supported);
-                self.compaction.context_window_selection.store(
-                    selection.map_or(0, std::num::NonZeroU64::get),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                // R-114 (1): an automatic switch uses the value for this switch only; the user's stored selection stays.
+                if !auto {
+                    self.compaction.context_window_selection.store(
+                        selection.map_or(0, std::num::NonZeroU64::get),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
                 selection
             }
         };
-        if let Some(window) = selection.filter(supported) {
-            sampling_config.context_window = window.get();
-        }
         // F8: the family the session is leaving, read before the new config replaces it.
         let old_model = self
             .chat_state_handle
             .get_sampling_config()
             .await
             .map(|config| config.model);
+        self.compaction.density.take();
         // The replayed side-call tool list aligned with the old model's cache; the next main turn records a fresh one
         self.last_sent_tool_specs.replace(None);
-        let new_context_window = self.compaction.context_window_override.unwrap_or_else(|| {
-            std::num::NonZeroU64::new(sampling_config.context_window).unwrap_or_else(|| {
+        let default_window = std::num::NonZeroU64::new(sampling_config.context_window)
+            .unwrap_or_else(|| {
                 std::num::NonZeroU64::new(DEFAULT_CONTEXT_WINDOW)
                     .expect("DEFAULT_CONTEXT_WINDOW is non-zero")
-            })
-        });
+            });
+        // R-116: the same function as the turn-start reapply. R-127: the origin is kept for the reapply. R-132: a
+        // restore loads or keeps it, so a resumed automatic switch stays capped.
+        if let Some(origin_auto) = origin_auto {
+            self.last_switch_auto.set(origin_auto);
+        }
+        let resolved_window = Self::effective_window(
+            &sampling_config.model,
+            &sampling_config.base_url,
+            default_window,
+            &supported_context_windows,
+            selection,
+            self.last_switch_auto.get(),
+        );
+        // R-109: the debug override caps only an automatic switch; a user switch keeps it verbatim (R-64).
+        let new_context_window = match self.compaction.context_window_override {
+            Some(window) if auto => window.min(resolved_window),
+            Some(window) => window,
+            None => resolved_window,
+        };
         let prev_threshold = self.compaction.threshold_percent.get();
+        let auto_compact_threshold_percent =
+            self.set_compaction_threshold(new_context_window.get(), auto_compact_threshold);
         if prev_threshold != auto_compact_threshold_percent {
             tracing::info!(
                 session_id = %self.session_info.id.0,
@@ -74,9 +100,6 @@ impl SessionActor {
                 "auto_compact_threshold_percent updated for model switch"
             );
         }
-        self.compaction
-            .threshold_percent
-            .set(auto_compact_threshold_percent);
         self.supports_backend_search
             .set(sampling_config.supports_backend_search);
         self.programmatic_tool_calling
@@ -113,6 +136,7 @@ impl SessionActor {
                 reasoning_effort: sampling_config.reasoning_effort,
                 stream_tool_calls: Some(sampling_config.stream_tool_calls),
                 mtls_cert_dir: sampling_config.mtls_cert_dir.clone(),
+                prompt_cache_ttl: sampling_config.prompt_cache_ttl,
                 rate_limit_retry_threshold: sampling_config.rate_limit_retry_threshold,
                 reasoning_summary: sampling_config.reasoning_summary,
             });
@@ -174,7 +198,7 @@ impl SessionActor {
             .notifications
             .persistence_tx
             .send(PersistenceMsg::CurrentModel {
-                model_id: model_id.clone(),
+                model_id: Some(model_id.clone()),
                 agent_name: Some(agent_name),
                 reasoning_effort: Some(sampling_config.reasoning_effort),
                 context_window: Some(selection),
@@ -204,38 +228,20 @@ impl SessionActor {
             tracing::info!("Family-switch compact: session is parked; owed state updated");
         } else if minted {
             tracing::info!("Family-switch compact: -> {}", sampling_config.model);
-            self.run_family_switch_compact(Some(new_context_window.get()))
-                .await;
+            self.run_family_switch_compact().await;
         }
         Ok(model_id)
     }
     /// Compacts the model-minted history after a family switch; a failure is logged and the switch stands.
-    /// `context_window` is `None` for an owed compaction: the window is the session's CURRENT one, read here.
-    pub(super) async fn run_family_switch_compact(
-        self: &std::sync::Arc<Self>,
-        context_window: Option<u64>,
-    ) {
-        let context_window = match (context_window, self.compaction.context_window_override) {
-            (Some(window), _) => window,
-            (None, Some(window)) => window.get(),
-            (None, None) => self
-                .chat_state_handle
-                .get_sampling_config()
-                .await
-                .map(|config| config.context_window.get())
-                .unwrap_or(DEFAULT_CONTEXT_WINDOW),
-        };
+    pub(super) async fn run_family_switch_compact(self: &std::sync::Arc<Self>) {
         self.abort_and_clear_prefire().await;
-        let estimated_total_tokens = self.chat_state_handle.get_estimated_total_tokens().await;
-        let trigger_info = compaction::AutoCompactTriggerInfo {
-            tokens_used: estimated_total_tokens,
-            context_window,
-            percentage: fuigo_token_estimation::usage_percentage_u8(
-                estimated_total_tokens,
-                context_window,
-            ),
+        let Some((settings, estimated)) = self.compaction_pressure().await else {
+            return;
         };
-        if let Err(e) = self.run_compact_only(trigger_info, true).await {
+        if let Err(e) = self
+            .run_auto_compaction(settings.attempt(estimated), true)
+            .await
+        {
             tracing::error!(error = %crate::sampling::error::acp_error_text(&e), "Family-switch compaction failed; switching anyway");
         }
     }
@@ -244,6 +250,7 @@ impl SessionActor {
     pub(super) async fn handle_set_reasoning_effort(
         self: &std::sync::Arc<Self>,
         effort: fuigo_sampling_types::ReasoningEffort,
+        stands_in: bool,
     ) -> Result<acp::ModelId, acp::Error> {
         let Some(mut cfg) = self.chat_state_handle.get_sampling_config().await else {
             return Err(crate::acp_error::internal_error(
@@ -269,13 +276,14 @@ impl SessionActor {
         }
         cfg.reasoning_effort = Some(effort);
         let model_id = acp::ModelId::new(cfg.model.clone());
+        self.compaction.density.take();
         self.chat_state_handle.update_sampling_config(cfg);
         let agent_name = self.agent.borrow().definition().name.clone();
         let _ = self
             .notifications
             .persistence_tx
             .send(PersistenceMsg::CurrentModel {
-                model_id: model_id.clone(),
+                model_id: (!stands_in).then(|| model_id.clone()),
                 agent_name: Some(agent_name),
                 reasoning_effort: Some(Some(effort)),
                 context_window: None,
@@ -293,8 +301,11 @@ impl SessionActor {
     /// Defense-in-depth: rejects if a turn is in flight.
     pub(super) async fn handle_rebuild_agent_for_definition(
         &self,
-        definition: fuigo_agent::AgentDefinition,
+        mut definition: fuigo_agent::AgentDefinition,
     ) -> Result<(), acp::Error> {
+        // The rebuilt agent's head is read into the history and written back: no idle commit in between.
+        let _idle_hold = self.hold_idle_work().await;
+        definition.only_reads_files |= self.agent.borrow().definition().only_reads_files;
         {
             let state = self.state.lock().await;
             if state.running_task.is_some() {
@@ -308,6 +319,21 @@ impl SessionActor {
                 ));
             }
         }
+        if self.rebuild_spec.prompt_audience == PromptAudience::Subagent {
+            // The new definition was looked up by name: the child keeps the limit it was spawned with.
+            definition.capability_mode = fuigo_subagent_resolution::intersect_capability_modes(
+                definition.capability_mode,
+                self.agent.borrow().definition().capability_mode,
+            );
+            let mode = definition.capability_mode;
+            fuigo_subagent_resolution::apply_child_tool_policy(&mut definition, mode, true);
+        }
+        definition
+            .creation_denied
+            .clone_from(&self.agent.borrow().definition().creation_denied);
+        definition
+            .disallowed_tools
+            .extend_from_slice(&definition.creation_denied);
         let new_agent_name = definition.name.clone();
         let previous_mcp_servers = self.agent.borrow().definition().mcp_servers.clone();
         // A rebuilt harness advertises its own tools; side calls preview them until the next main turn records what it sent
@@ -317,9 +343,10 @@ impl SessionActor {
             new_agent_type = %new_agent_name,
             "handle_rebuild_agent_for_definition: rebuilding harness"
         );
-        let new_agent = self
-            .rebuild_spec
-            .build_agent(definition)
+        let notice_scope = fuigo_config::key_naming::NoticeScope::new();
+        let _notice_scope_closer = notice_scope.close_on_drop();
+        let new_agent = notice_scope
+            .scoped(self.rebuild_spec.build_agent(definition))
             .await
             .map_err(|e| {
                 tracing::error!(
@@ -332,6 +359,9 @@ impl SessionActor {
                     "rebuild_agent: build failed for agent_type={new_agent_name}: {e}"
                 ))
             })?;
+        for message in notice_scope.notes() {
+            self.send_fuigo_notification_transient(FuigoSessionUpdate::ConfigNotice { message });
+        }
         let current_system = self
             .chat_state_handle
             .get_conversation_for_model()
@@ -622,8 +652,140 @@ impl SessionActor {
         }
         self.compaction.prefire.clear();
     }
+
+    /// F4 B4: `PreModelSwitch` for one switch. `Ok` lets it proceed; `Err` is the ACP refusal (a deny, an unconfirmed
+    /// `ask`, or an `ask` on an automatic switch). A presented confirm token is consumed whatever the hooks answer.
+    pub(crate) async fn handle_pre_model_switch(
+        &self,
+        switch: crate::session::ModelSwitchHookInput,
+    ) -> Result<(), acp::Error> {
+        use crate::session::ModelSwitchOrigin;
+        use fuigo_hooks::dispatcher::ModelSwitchDecision;
+        let session_key = self.session_info.id.0.to_string();
+        let confirmed = match &switch.origin {
+            ModelSwitchOrigin::Client {
+                confirm_token: Some(token),
+                ..
+            } => take_switch_confirm(&session_key, *token, &switch.to_model, Instant::now()),
+            ModelSwitchOrigin::Restore { .. } => return Ok(()),
+            _ => false,
+        };
+        let event = fuigo_hooks::event::HookEventName::PreModelSwitch;
+        if !self.may_have_hooks_for(event) {
+            return Ok(());
+        }
+        let envelope = self.fire_hook(event, None, self.model_switch_payload(&switch).await);
+        let Some(registry) = self.hook_registry.borrow().clone() else {
+            return Ok(());
+        };
+        let ctx = self.hook_run_ctx();
+        let gate =
+            fuigo_hooks::dispatcher::dispatch_pre_model_switch(&registry, &envelope, &ctx).await;
+        self.send_hook_execution(&event.to_string(), None, None, None, &gate.results)
+            .await;
+        self.emit_hook_executed_telemetry(&event.to_string(), None, &gate.results)
+            .await;
+        match gate.decision {
+            ModelSwitchDecision::Allow => Ok(()),
+            ModelSwitchDecision::Deny { hook_name, reason } => {
+                Err(crate::acp_error::invalid_request(format!(
+                    "PreModelSwitch hook '{hook_name}' blocked the switch to {}: {reason}",
+                    switch.to_model
+                )))
+            }
+            ModelSwitchDecision::Ask { .. } if confirmed => Ok(()),
+            ModelSwitchDecision::Ask { hook_name, reason } => {
+                let reason =
+                    reason.unwrap_or_else(|| format!("hook '{hook_name}' asks to confirm"));
+                if !matches!(switch.origin, ModelSwitchOrigin::Client { .. }) {
+                    return Err(crate::acp_error::invalid_request(format!(
+                        "PreModelSwitch hook '{hook_name}' asks to confirm the switch to {}, and an automatic switch cannot ask: {reason}",
+                        switch.to_model
+                    )));
+                }
+                let token = uuid::Uuid::new_v4();
+                pending_switch_confirms().insert(
+                    session_key,
+                    PendingSwitchConfirm {
+                        token,
+                        to_model: switch.to_model,
+                        expires: Instant::now() + SWITCH_CONFIRM_TTL,
+                    },
+                );
+                Err(crate::acp_error::model_switch_ask(
+                    &reason,
+                    &token.to_string(),
+                ))
+            }
+        }
+    }
+
+    /// F4 B4: the `PostModelSwitch` observers for an applied switch.
+    pub(super) async fn handle_post_model_switch(
+        &self,
+        switch: crate::session::ModelSwitchHookInput,
+    ) {
+        let payload = self.model_switch_payload(&switch).await;
+        self.dispatch_hook(
+            fuigo_hooks::event::HookEventName::PostModelSwitch,
+            payload,
+            None,
+            None,
+        )
+        .await;
+    }
+
+    async fn model_switch_payload(
+        &self,
+        switch: &crate::session::ModelSwitchHookInput,
+    ) -> fuigo_hooks::event::HookPayload {
+        fuigo_hooks::event::HookPayload::ModelSwitch {
+            from_model: switch.from_model.clone(),
+            to_model: switch.to_model.clone(),
+            requested_model: switch.requested_model.clone(),
+            source: switch.origin.source().to_owned(),
+            context_tokens: self.chat_state_handle.get_total_tokens().await,
+        }
+    }
+}
+
+use std::time::{Duration, Instant};
+
+/// How long a minted model switch confirmation stays valid (F4 B4).
+const SWITCH_CONFIRM_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// One minted confirmation: in memory only, never persisted, one per session (a new `ask` replaces it).
+struct PendingSwitchConfirm {
+    token: uuid::Uuid,
+    to_model: String,
+    expires: Instant,
+}
+
+// shortcut: kept in a process map keyed by session id instead of a `SessionActor` field (the actor has many test
+// literals); at most one small entry per session that saw an `ask`. Upgrade to a field if the actor gains a builder.
+fn pending_switch_confirms()
+-> std::sync::MutexGuard<'static, std::collections::HashMap<String, PendingSwitchConfirm>> {
+    static PENDING: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, PendingSwitchConfirm>>,
+    > = std::sync::LazyLock::new(Default::default);
+    PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Take the session's pending confirmation; `true` only when the token, the target model and the expiry all match.
+fn take_switch_confirm(session_key: &str, token: uuid::Uuid, to_model: &str, now: Instant) -> bool {
+    pending_switch_confirms()
+        .remove(session_key)
+        .is_some_and(|pending| {
+            pending.token == token && pending.to_model == to_model && now < pending.expires
+        })
 }
 
 #[cfg(test)]
 #[path = "../acp_session_tests/u39_scheduler_handle_tests.rs"]
 mod u39_scheduler_handle_tests;
+
+#[cfg(test)]
+#[path = "../acp_session_tests/model_switch_hook_tests.rs"]
+mod model_switch_hook_tests;

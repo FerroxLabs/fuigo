@@ -619,6 +619,15 @@ impl RenderBlock {
         RenderBlock::ToolCall(ToolCallBlock::Execute(ExecuteToolCallBlock::new(command)))
     }
 
+    /// A user `!` command row: groupable but never verb-folded (W-TUI-120 folds agent command runs).
+    /// Truncation ("N more") tests use it as their dense-run filler.
+    #[cfg(test)]
+    pub fn bash_execute(command: impl Into<String>) -> Self {
+        let mut block = ExecuteToolCallBlock::new(command);
+        block.bash_mode = true;
+        RenderBlock::ToolCall(ToolCallBlock::Execute(block))
+    }
+
     /// Use `error: None` for success, `error: Some(msg)` for failure.
     pub fn execute_with_output(
         command: impl Into<String>,
@@ -751,6 +760,15 @@ impl RenderBlock {
         RenderBlock::BgTask(BgTaskBlock::failed(
             command, task_id, elapsed, exit_code, signal,
         ))
+    }
+
+    /// Create a "Task cancelled" background task block (killed on purpose, not a failure).
+    pub fn bg_task_cancelled(
+        command: impl Into<String>,
+        task_id: impl Into<String>,
+        elapsed: std::time::Duration,
+    ) -> Self {
+        RenderBlock::BgTask(BgTaskBlock::cancelled(command, task_id, elapsed))
     }
 
     /// Set the description on a `BgTask` block (builder pattern, no-op for other variants).

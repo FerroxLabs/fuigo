@@ -151,7 +151,7 @@ async fn rename_strips_ascii_controls_before_persist_and_enqueue() {
     handle.info = info.clone();
     agent.insert_resident(&sid, handle);
 
-    // OSC (`ESC ] … BEL`) + CSI (`ESC [ …`) + BEL: C0/C1 strip; leftover `]0;` / `[31m` payload is expected (payload is not CSI)
+    // OSC (`ESC ] … BEL`) + CSI (`ESC [ …`) + BEL: whole sequences go, then C0/C1 strip
     let raw = "Hello\u{1b}[31m\u{1b}]0;evil\u{07}World\u{07}";
     let resp = drive_rename(&agent, sid.0.as_ref(), raw, cwd)
         .await
@@ -163,7 +163,7 @@ async fn rename_strips_ascii_controls_before_persist_and_enqueue() {
         .try_recv()
         .expect("resident rename must enqueue stripped title");
     assert!(
-        matches!(msg, PersistenceMsg::ManualTitleRenamed(ref t) if t == "Hello[31m]0;evilWorld"),
+        matches!(msg, PersistenceMsg::ManualTitleRenamed(ref t) if t == "HelloWorld"),
         "ext boundary must strip OSC/CSI/BEL before ManualTitleRenamed, got {msg:?}"
     );
 
@@ -171,7 +171,7 @@ async fn rename_strips_ascii_controls_before_persist_and_enqueue() {
         .load_summary(&info)
         .await
         .unwrap();
-    assert_eq!(summary.display_title(), "Hello[31m]0;evilWorld");
+    assert_eq!(summary.display_title(), "HelloWorld");
 }
 
 #[tokio::test]

@@ -518,9 +518,8 @@ fn clone_repo_to_path(
         cmd.arg("--branch").arg(r);
     }
     cmd.arg("--").arg(url).arg(&target_abs);
-    let output = cmd.output().map_err(|e| InstallError::InstallFailed {
-        detail: format!("failed to run git clone: {e}"),
-    })?;
+    let output = output_or_spawn_error(&mut cmd, "git clone")
+        .map_err(|detail| InstallError::InstallFailed { detail })?;
     if !output.status.success() {
         let _ = remove_path_if_exists(target);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -568,6 +567,15 @@ fn clone_repo_at_sha(url: &str, sha: &str, target: &Path) -> Result<(), InstallE
     Ok(())
 }
 
+/// Runs `cmd` to completion. A failed spawn reads as `what` failing to run (a missing git says so plainly).
+fn output_or_spawn_error(
+    cmd: &mut std::process::Command,
+    what: &str,
+) -> Result<std::process::Output, String> {
+    cmd.output()
+        .map_err(|e| git_install::git_spawn_error(what, &e))
+}
+
 fn run_git_in(cwd: &Path, args: &[&str]) -> Result<(), String> {
     run_git_in_capture(cwd, args).map(|_| ())
 }
@@ -577,9 +585,7 @@ fn run_git_in_capture(cwd: &Path, args: &[&str]) -> Result<std::process::Output,
     let mut cmd = fuigo_tty_utils::git_command_user_invoked(cwd);
     git_install::restrict_git_protocols(&mut cmd);
     cmd.args(args);
-    let output = cmd
-        .output()
-        .map_err(|e| format!("failed to run git {}: {e}", args.first().unwrap_or(&"")))?;
+    let output = output_or_spawn_error(&mut cmd, &format!("git {}", args.first().unwrap_or(&"")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -731,6 +737,18 @@ mod tests {
 
     static TEST_HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Plugin install maps a missing git binary to "install git", not a raw OS error (R-77).
+    #[test]
+    #[allow(clippy::disallowed_methods)] // a spawn that must fail: the binary does not exist
+    fn a_missing_git_binary_says_install_git_at_install() {
+        let mut cmd = Command::new("/nonexistent/no-git");
+        let err = output_or_spawn_error(&mut cmd, "git clone").unwrap_err();
+        assert_eq!(
+            err,
+            "git is not installed. Install git, then restart Fuigo."
+        );
+    }
 
     #[test]
     fn transactional_sha_clone_rejects_before_target_creation() {

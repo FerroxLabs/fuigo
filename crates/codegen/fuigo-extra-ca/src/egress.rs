@@ -311,6 +311,8 @@ fn guarded_resolve(host: String, allowed: Option<&'static str>) -> Resolving {
                  (set {ENV_FUIGO_ALLOW_UPSTREAM_HOSTS} to 1 or to a list naming the exact host to allow)"
             )));
         }
+        #[cfg(feature = "test-net-guard")]
+        crate::test_net_guard::refuse_name(&host);
         #[cfg(test)]
         if test_hook::record_admitted(&host) {
             return Err(Box::<dyn std::error::Error + Send + Sync>::from(

@@ -1,8 +1,11 @@
 use super::*;
 
 /// Marks the last block that can carry one, scanning back past `Thinking`, which the API rejects a breakpoint on.
-fn mark_message_cache_breakpoint(msg: &mut crate::messages::Message) -> bool {
-    use crate::messages::{CacheControl, ContentBlock, MessageContent};
+fn mark_message_cache_breakpoint(
+    msg: &mut crate::messages::Message,
+    mark: &crate::messages::CacheControl,
+) -> bool {
+    use crate::messages::{ContentBlock, MessageContent};
 
     match &mut msg.content {
         MessageContent::Blocks(blocks) => {
@@ -16,7 +19,7 @@ fn mark_message_cache_breakpoint(msg: &mut crate::messages::Message) -> bool {
                         continue;
                     }
                 };
-                *cache_control = Some(CacheControl::ephemeral());
+                *cache_control = Some(mark.clone());
                 return true;
             }
             false
@@ -26,7 +29,7 @@ fn mark_message_cache_breakpoint(msg: &mut crate::messages::Message) -> bool {
             let text = std::mem::take(text);
             msg.content = MessageContent::Blocks(vec![ContentBlock::Text {
                 text,
-                cache_control: Some(CacheControl::ephemeral()),
+                cache_control: Some(mark.clone()),
             }]);
             true
         }
@@ -39,16 +42,17 @@ fn mark_message_cache_breakpoint(msg: &mut crate::messages::Message) -> bool {
 fn apply_cache_breakpoints(
     system_blocks: &mut [crate::messages::TextBlock],
     messages: &mut [crate::messages::Message],
+    mark: &crate::messages::CacheControl,
 ) {
-    use crate::messages::{CacheControl, MessageRole};
+    use crate::messages::MessageRole;
 
     if let Some(last) = system_blocks.last_mut() {
-        last.cache_control = Some(CacheControl::ephemeral());
+        last.cache_control = Some(mark.clone());
     }
 
     let tip = (0..messages.len())
         .rev()
-        .find(|&i| mark_message_cache_breakpoint(&mut messages[i]));
+        .find(|&i| mark_message_cache_breakpoint(&mut messages[i], mark));
 
     // Where the previous request ended
     // A turn can append several user messages in a row, so skip the whole trailing run rather than a neighbour of the tip
@@ -62,7 +66,7 @@ fn apply_cache_breakpoints(
                     .rposition(|m| matches!(m.role, MessageRole::User))
             })
     {
-        mark_message_cache_breakpoint(&mut messages[prev]);
+        mark_message_cache_breakpoint(&mut messages[prev], mark);
     }
 }
 
@@ -284,7 +288,14 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     flush_assistant(&mut pending_assistant, &mut messages);
     flush_tool_results(&mut pending_tool_results, &mut messages);
 
-    apply_cache_breakpoints(&mut system_blocks, &mut messages);
+    let mark = crate::messages::CacheControl {
+        ttl: req
+            .prompt_cache_ttl
+            .and_then(|ttl| ttl.to_messages_api())
+            .map(str::to_owned),
+        ..crate::messages::CacheControl::ephemeral()
+    };
+    apply_cache_breakpoints(&mut system_blocks, &mut messages, &mark);
 
     let system: Option<SystemParam> = if system_blocks.is_empty() {
         None

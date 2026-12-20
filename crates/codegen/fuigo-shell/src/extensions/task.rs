@@ -403,6 +403,183 @@ struct DeleteScheduledTaskResponse {
     deleted: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+pub enum SchedulerControl {
+    List,
+    Pause { id: String },
+    Resume { id: String },
+    Run { id: String },
+    Cron { expression: String, prompt: String },
+}
+
+impl SchedulerControl {
+    pub fn parse_loop(args: &str) -> Option<Result<Self, &'static str>> {
+        let args = args.trim();
+        let split = args.find(char::is_whitespace).unwrap_or(args.len());
+        let (command, rest) = args.split_at(split);
+        let rest = rest.trim();
+        Some(match command {
+            "list" if rest.is_empty() => Ok(Self::List),
+            "pause" | "resume" | "run" if rest.is_empty() => {
+                Err("Usage: /loop pause|resume|run <id>")
+            }
+            "pause" | "resume" | "run" if rest.contains(char::is_whitespace) => return None,
+            "pause" => Ok(Self::Pause {
+                id: rest.to_owned(),
+            }),
+            "resume" => Ok(Self::Resume {
+                id: rest.to_owned(),
+            }),
+            "run" => Ok(Self::Run {
+                id: rest.to_owned(),
+            }),
+            "cron" => match rest.strip_prefix('"').and_then(|rest| rest.split_once('"')) {
+                Some((cron, prompt))
+                    if prompt.starts_with(char::is_whitespace) && !prompt.trim().is_empty() =>
+                {
+                    Ok(Self::Cron {
+                        expression: cron.to_owned(),
+                        prompt: prompt.trim().to_owned(),
+                    })
+                }
+                _ => Err("Usage: /loop cron \"0 9 * * 1-5\" <prompt>"),
+            },
+            _ => return None,
+        })
+    }
+
+    /// The task a pause, resume or run names.
+    pub fn task_id(&self) -> Option<&str> {
+        match self {
+            Self::Pause { id } | Self::Resume { id } | Self::Run { id } => Some(id),
+            Self::List | Self::Cron { .. } => None,
+        }
+    }
+
+    /// The word after `pause`, `resume` or `run` when it may also be a prompt (`/loop run lint`). A word shaped like a
+    /// task id (a UUID) never is: it stays a control and reports "no such task", so a typo never becomes a recurring
+    /// prompt.
+    pub fn prompt_word(&self) -> Option<&str> {
+        self.task_id()
+            .filter(|id| uuid::Uuid::try_parse(id).is_err())
+    }
+
+    pub(crate) async fn execute(
+        self,
+        handle: crate::session::LiveSchedulerHandle,
+    ) -> Result<String, String> {
+        use fuigo_tools::implementations::fuigo_build::scheduler::{
+            create::{cron_trigger, new_task},
+            types::SchedulerCommand,
+        };
+
+        let handle = handle
+            .get()
+            .ok_or("scheduler is unavailable in this session")?;
+        let send = |command| handle.0.send(command).map_err(|_| "scheduler stopped");
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let message = match self {
+            Self::List => {
+                let (reply, result) = tokio::sync::oneshot::channel();
+                send(SchedulerCommand::List { reply })?;
+                let snapshot = result.await.map_err(|_| "scheduler stopped")?;
+                if snapshot.tasks.is_empty() {
+                    return Ok("No scheduled tasks.".into());
+                }
+                return Ok(snapshot
+                    .tasks
+                    .iter()
+                    .map(|task| {
+                        let state = if task.paused {
+                            "paused".to_owned()
+                        } else {
+                            task.next_fire_at().map_or_else(
+                                || "waiting for trigger".into(),
+                                |next| {
+                                    format!(
+                                        "next {}",
+                                        next.with_timezone(&chrono::Local)
+                                            .format("%Y-%m-%d %H:%M %Z")
+                                    )
+                                },
+                            )
+                        };
+                        let prompt: String = task
+                            .prompt
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(80)
+                            .collect();
+                        format!(
+                            "{} · {} · {} · {}",
+                            task.id,
+                            task.human_schedule(),
+                            state,
+                            prompt
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"));
+            }
+            Self::Cron { expression, prompt } => {
+                let trigger = cron_trigger(expression)?;
+                if prompt.trim().is_empty() {
+                    return Err("prompt is required when creating a task".into());
+                }
+                let task = new_task(trigger, prompt, false, false);
+                let (reply, result) = tokio::sync::oneshot::channel();
+                send(SchedulerCommand::Create { task, reply })?;
+                let (created, _) = result
+                    .await
+                    .map_err(|_| "scheduler stopped")?
+                    .map_err(|err| err.to_string())?;
+                return Ok(format!(
+                    "Scheduled {} ({})",
+                    created.id,
+                    created.human_schedule()
+                ));
+            }
+            Self::Pause { id } => {
+                send(SchedulerCommand::SetTaskPaused {
+                    id,
+                    paused: true,
+                    reply,
+                })?;
+                "Scheduled task paused."
+            }
+            Self::Resume { id } => {
+                send(SchedulerCommand::SetTaskPaused {
+                    id,
+                    paused: false,
+                    reply,
+                })?;
+                "Scheduled task resumed."
+            }
+            Self::Run { id } => {
+                send(SchedulerCommand::RunNow { id, reply })?;
+                "Scheduled task run requested."
+            }
+        };
+        result
+            .await
+            .map_err(|_| "scheduler stopped")?
+            .map_err(|err| err.to_string())?;
+        Ok(message.into())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulerControlRequest {
+    pub session_id: String,
+    #[serde(flatten)]
+    pub control: SchedulerControl,
+}
+
 /// Handle `fuigo/scheduler/*` extension methods.
 pub(crate) async fn handle_scheduler(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     match args.method.as_ref() {
@@ -415,6 +592,14 @@ pub(crate) async fn handle_scheduler(agent: &MvpAgent, args: &acp::ExtRequest) -
                     task_id: req.task_id,
                     deleted,
                 });
+            respond(result)
+        }
+        "fuigo/scheduler/control" => {
+            let req: SchedulerControlRequest = parse(args)?;
+            let result = match agent.get_session_handle(&acp::SessionId::new(req.session_id)) {
+                Some(handle) => handle.control_scheduler(req.control).await,
+                None => Err("session not found".into()),
+            };
             respond(result)
         }
         _ => Err(crate::acp_error::unknown_ext_method(&args.method)),

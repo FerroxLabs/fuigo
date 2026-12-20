@@ -98,14 +98,14 @@ pub(crate) fn key_for(session_dir: &Path) -> PathBuf {
     dunce::canonicalize(session_dir).unwrap_or_else(|_| session_dir.to_path_buf())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// Test seam: the next this-many lock-file opens on this thread fail with EMFILE.
-    pub(crate) static FAIL_LOCK_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static FAIL_LOCK_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn open_lock_file(session_dir: &Path) -> std::io::Result<std::fs::File> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if FAIL_LOCK_OPENS.with(|n| {
         let left = n.get();
         n.set(left.saturating_sub(1));

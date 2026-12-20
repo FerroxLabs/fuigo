@@ -106,14 +106,60 @@ pub fn scan_importable_settings(cwd: &Path) -> ImportPlan {
     let mcp_json_servers = crate::util::config::load_mcp_json_servers_as_configs_unfiltered(cwd)
         .into_iter()
         .collect();
-    fuigo_external_agent_migration::scan_importable_settings(
+    let mut plan = fuigo_external_agent_migration::scan_importable_settings(
         cwd,
         &settings_paths,
         settings_snapshot,
         claude_json_servers,
         claude_json_project_servers,
         mcp_json_servers,
-    )
+    );
+    // Claude's per-project memory notes are workspace memory: project scope. CLAUDE.md is not imported (Fuigo
+    // already reads it as project instructions).
+    if let Some(home) = fuigo_dirs::home_dir() {
+        plan.project_items
+            .extend(fuigo_external_agent_migration::scan_memory_notes(
+                &home, cwd,
+            ));
+    }
+    plan
+}
+
+/// Whether the memory store would refuse this note body (credential material or an instruction override). The
+/// import modal leaves such a note unselected and says why.
+pub fn memory_note_flagged(body: &str) -> bool {
+    !fuigo_memory::safety::is_safe_memory(body)
+}
+
+/// Header that marks an imported note in `MEMORY.md`; its presence makes a re-import skip that note.
+fn memory_note_header(name: &str) -> String {
+    format!("## Imported from Claude: {name}")
+}
+
+/// Append the `MemoryNote` items to workspace memory through the store's own write path (owner-only, atomic,
+/// serialized). Returns how many were written. A note already imported (same header) is skipped, so re-running
+/// the import adds nothing; a note the store refuses is skipped with a warning, never fatal.
+pub(crate) fn apply_memory_notes(
+    storage: &crate::session::memory::MemoryStorage,
+    items: &[ImportableItem],
+) -> usize {
+    let mut written = 0;
+    for item in items {
+        let ImportableItem::MemoryNote { name, body } = item else {
+            continue;
+        };
+        let header = memory_note_header(name);
+        let existing = std::fs::read_to_string(storage.workspace_memory_file()).unwrap_or_default();
+        if existing.lines().any(|l| l.trim_end() == header) {
+            continue;
+        }
+        let entry = format!("{header}\n\n{}", body.trim());
+        match storage.append_user_note(&entry) {
+            Ok(_) => written += 1,
+            Err(e) => tracing::warn!(note = %name, error = %e, "Claude memory note not imported"),
+        }
+    }
+    written
 }
 
 // Import Marker (Read Side)
@@ -323,6 +369,28 @@ pub fn apply_import(plan: &ImportPlan, cwd: &Path) -> anyhow::Result<ImportResul
         }
     }
 
+    let notes: Vec<ImportableItem> = plan
+        .project_items
+        .iter()
+        .filter(|i| matches!(i, ImportableItem::MemoryNote { .. }))
+        .cloned()
+        .collect();
+    if !notes.is_empty() {
+        // The root the live session resolves for the main agent: `~/.fuigo/memory` (honours FUIGO_HOME); the
+        // override is only ever set for a subagent's own project-scoped memory (`spawn.rs`, `MemoryConfig`).
+        let storage = crate::session::memory::MemoryStorage::new(cwd, None);
+        let count = apply_memory_notes(&storage, &notes);
+        result.project_count += count;
+        if count > 0 {
+            result.modified_files.push(
+                storage
+                    .workspace_memory_file()
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
+    }
+
     // The slash command (`/import-claude`) is responsible for writing the `[claude_compat] imported = true` marker via `mark_claude_imported()`
     // It does so regardless of `result.total()` so a user invocation that finds nothing to import still records the user's opt-in choice
 
@@ -450,6 +518,83 @@ fn merge_hooks_text(
 mod tests {
     use super::*;
     use fuigo_external_agent_migration::format_rule_string;
+
+    fn note_storage(dir: &Path) -> crate::session::memory::MemoryStorage {
+        crate::session::memory::MemoryStorage::with_paths(dir.join("global"), dir.join("ws"))
+    }
+
+    #[test]
+    fn import_claude_memories_previews_then_saves_notes() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let notes_dir = home
+            .path()
+            .join(".claude/projects")
+            .join(fuigo_external_agent_migration::claude_project_slug(
+                cwd.path(),
+            ))
+            .join("memory");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::write(notes_dir.join("MEMORY.md"), "- index").unwrap();
+        std::fs::write(notes_dir.join("build.md"), "Run just ci before pushing.").unwrap();
+        let items = fuigo_external_agent_migration::scan_memory_notes(home.path(), cwd.path());
+        assert_eq!(items.len(), 1, "the MEMORY.md index is not a note");
+
+        // Preview: the summary names the note, and nothing has been written.
+        let plan = ImportPlan {
+            global_items: vec![],
+            project_items: items.clone(),
+        };
+        assert!(plan.summary(cwd.path()).contains("build.md"));
+        let storage = note_storage(home.path());
+        assert!(!storage.workspace_memory_file().exists());
+
+        // Save: one note lands in workspace memory; importing again adds nothing.
+        assert_eq!(apply_memory_notes(&storage, &items), 1);
+        let text = std::fs::read_to_string(storage.workspace_memory_file()).unwrap();
+        assert!(text.contains("## Imported from Claude: build.md"));
+        assert!(text.contains("Run just ci before pushing."));
+        assert_eq!(apply_memory_notes(&storage, &items), 0);
+        assert_eq!(
+            std::fs::read_to_string(storage.workspace_memory_file()).unwrap(),
+            text
+        );
+    }
+
+    #[test]
+    fn imported_note_lands_under_a_custom_memory_root() {
+        let root = tempfile::tempdir().unwrap();
+        // A temp-dir cwd is "ephemeral" and keeps no project memory, so use the crate's own directory.
+        let cwd = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let storage = crate::session::memory::MemoryStorage::new(cwd, Some(root.path()));
+        let items = vec![ImportableItem::MemoryNote {
+            name: "a.md".into(),
+            body: "Use just ci.".into(),
+        }];
+        assert_eq!(apply_memory_notes(&storage, &items), 1);
+        let file = storage.workspace_memory_file();
+        assert!(file.starts_with(root.path()), "{file:?}");
+        assert!(
+            std::fs::read_to_string(file)
+                .unwrap()
+                .contains("Use just ci.")
+        );
+    }
+
+    #[test]
+    fn memory_note_with_a_credential_is_flagged_and_not_saved() {
+        let secret = concat!("deploy key: -----BEGIN OPENSSH ", "PRIVATE KEY-----\nabc");
+        assert!(memory_note_flagged(secret));
+        assert!(!memory_note_flagged("Run just ci before pushing."));
+        let dir = tempfile::tempdir().unwrap();
+        let storage = note_storage(dir.path());
+        let items = vec![ImportableItem::MemoryNote {
+            name: "key.md".into(),
+            body: secret.into(),
+        }];
+        assert_eq!(apply_memory_notes(&storage, &items), 0);
+        assert!(!storage.workspace_memory_file().exists());
+    }
 
     #[test]
     fn format_rule_round_trip() {

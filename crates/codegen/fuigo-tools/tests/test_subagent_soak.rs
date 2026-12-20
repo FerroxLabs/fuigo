@@ -332,12 +332,14 @@ impl ChildRunner for SoakRunner {
             } = run;
             let promoted = reporter
                 .started(StartedChild {
+                    child_guard: None,
                     child_session_id: request.id.clone(),
                     persona: None,
                     resumed_from: request.resume_from.clone(),
                     child_cwd: request.cwd.clone().unwrap_or_default(),
                     worktree_path: None,
                     effective_model_id: "soak-model".to_owned(),
+                    capability_mode: None,
                     definition_background: false,
                     control: SoakControl {
                         cancellation: cancellation.clone(),

@@ -95,7 +95,7 @@ fn external_prompt_editor_arms_in_fullscreen_and_refuses_owned_input() {
     app.agents.get_mut(&id).unwrap().cancel_turn_view = None;
     app.agents.get_mut(&id).unwrap().prompt_mode = PromptMode::EditingQueued {
         id: 1,
-        original: "queued".to_owned(),
+        original: "queued".into(),
         server_id: None,
         kind: crate::app::agent::QueueEntryKind::Prompt,
     };
@@ -180,14 +180,17 @@ fn external_prompt_editor_refuses_voice_and_pending_paste_with_visible_messages(
         VoiceState::ColdStart {
             hold: false,
             target: VoiceTarget::Agent(AgentId(0)),
+            submit_snapshot: None,
         },
         VoiceState::Recording {
+            submit_snapshot: None,
             session: 1,
             hold: false,
             target: VoiceTarget::Agent(AgentId(0)),
             interim: Some("partial".to_owned()),
         },
         VoiceState::Stopping {
+            submit_snapshot: None,
             session: 1,
             target: VoiceTarget::Agent(AgentId(0)),
             interim: Some("partial".to_owned()),
@@ -211,8 +214,8 @@ fn external_prompt_editor_refuses_voice_and_pending_paste_with_visible_messages(
     }
     for (probes, deferred_send) in [
         (1, None),
-        (1, Some(AgentDeferredSend::SendPrompt)),
-        (0, Some(AgentDeferredSend::SendPrompt)),
+        (1, Some(AgentDeferredSend::SendPrompt("draft".into()))),
+        (0, Some(AgentDeferredSend::SendPrompt("draft".into()))),
     ] {
         let mut app = test_app_with_agent();
         let id = AgentId(0);
@@ -220,7 +223,7 @@ fn external_prompt_editor_refuses_voice_and_pending_paste_with_visible_messages(
         let agent = app.agents.get_mut(&id).unwrap();
         agent.prompt.set_text("draft");
         agent.paste_probe_in_flight = probes;
-        agent.deferred_send = deferred_send;
+        agent.deferred_send = deferred_send.clone();
         let _ = dispatch(Action::EditPromptExternal, &mut app);
         assert!(app.pending_editor.is_none());
         assert_eq!(app.agents[&id].prompt.text(), "draft");
@@ -494,7 +497,7 @@ fn follow_up_chip_does_not_execute_slash_command() {
         "a /always-approve chip must NOT flip YOLO mode"
     );
     assert!(
-        matches!(&effects[..], [Effect::SendPrompt { text, .. }] if text == "/always-approve"),
+        matches!(&effects[..], [Effect::SendPrompt { text, .. }] if text.text == "/always-approve"),
         "chip text must be submitted literally, got {effects:?}"
     );
 }
@@ -503,7 +506,7 @@ fn follow_up_chip_does_not_execute_exit_alias() {
     let mut app = test_app_with_agent();
     let effects = dispatch(Action::SubmitFollowUp("quit".into()), &mut app);
     assert!(
-        matches!(&effects[..], [Effect::SendPrompt { text, .. }] if text == "quit"),
+        matches!(&effects[..], [Effect::SendPrompt { text, .. }] if text.text == "quit"),
         "bare 'quit' chip must be a literal prompt, got {effects:?}"
     );
 }
@@ -519,7 +522,7 @@ fn chip_submit_while_running_clears_follow_up_chips() {
     }
     let effects = dispatch(Action::SubmitFollowUp("Summarize".into()), &mut app);
     assert!(
-        matches!(&effects[..], [Effect::SendPrompt { text, .. }] if text == "Summarize"),
+        matches!(&effects[..], [Effect::SendPrompt { text, .. }] if text.text == "Summarize"),
         "chip must immediate-send while running, got {effects:?}"
     );
     assert_eq!(app.agents[&id].session.queue_len(), 0);
@@ -551,7 +554,7 @@ fn chip_submit_while_reconnect_pending_keeps_chips_and_does_not_send() {
     app.agents.get_mut(&id).unwrap().session.state = AgentState::TurnRunning;
     let effects2 = dispatch(Action::SubmitFollowUp("Summarize".into()), &mut app);
     assert!(
-        matches!(&effects2[..], [Effect::SendPrompt { text, .. }] if text == "Summarize"),
+        matches!(&effects2[..], [Effect::SendPrompt { text, .. }] if text.text == "Summarize"),
         "after reconnect clears, the chip must submit, got {effects2:?}"
     );
     assert!(
@@ -974,6 +977,113 @@ fn switch_model_dispatch_produces_effect_and_sets_pending() {
     assert!(app.agents[&id].session.model_switch_pending);
     assert!(app.agents[&id].session.state.is_idle());
 }
+/// R-49 (2): the bare `/model <name>` form reaches the shell through `SetDefaultModel`; a typed one reports
+/// `"command"`, one sent by the in-session picker `"picker"`, and the settings picker (a direct action) `"picker"`.
+#[test]
+fn a_bare_model_switch_reports_its_real_source() {
+    let setup = || {
+        let mut app = test_app_with_agent();
+        let id = AgentId(0);
+        let model_id = acp::ModelId::new(std::sync::Arc::from("plain-x"));
+        let info = acp::ModelInfo::new(model_id.clone(), "Plain X".to_string());
+        let models = &mut app.agents.get_mut(&id).unwrap().session.models;
+        models.available.insert(model_id.clone(), info);
+        (app, model_id)
+    };
+    let source = |effects: &[Effect]| {
+        effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::SwitchModel { source, .. } => Some(*source),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("a model switch effect, got {effects:?}"))
+    };
+    for (action, label) in [
+        (Action::SendPrompt("/model plain-x".to_string()), "command"),
+        (
+            Action::SendSlashCommandPreservingDraft("/model plain-x".to_string()),
+            "picker",
+        ),
+    ] {
+        let (mut app, _) = setup();
+        assert_eq!(source(&dispatch(action, &mut app)), label);
+    }
+    let (mut app, model_id) = setup();
+    assert_eq!(
+        source(&dispatch(Action::SetDefaultModel(model_id), &mut app)),
+        "picker"
+    );
+}
+/// R-49 (2): a switch stashed before the session exists keeps its source and reports it when it fires.
+#[test]
+fn a_deferred_typed_switch_still_reports_command_when_it_fires() {
+    for (action, label) in [
+        (Action::SendPrompt("/model plain-x".to_string()), "command"),
+        (
+            Action::SendSlashCommandPreservingDraft("/model plain-x".to_string()),
+            "picker",
+        ),
+    ] {
+        let mut app = test_app_with_agent();
+        let id = AgentId(0);
+        let model_id = acp::ModelId::new(std::sync::Arc::from("plain-x"));
+        let info = acp::ModelInfo::new(model_id.clone(), "Plain X".to_string());
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.session_id = None;
+        agent.session.models.available.insert(model_id, info);
+        dispatch(action, &mut app);
+        let stashed = app.agents[&id].session.deferred_model_switch.clone();
+        assert_eq!(
+            stashed.as_ref().map(|s| s.source),
+            Some(label),
+            "{stashed:?}"
+        );
+        let outcome = crate::app::dispatch::session::lifecycle::take_deferred_model_switch(
+            stashed,
+            &app.agents[&id].session.models,
+            None,
+        );
+        assert_eq!(outcome.switch.map(|s| s.source), Some(label));
+    }
+}
+/// R-22 (Grok M): a model picked in the in-session picker reaches the shell as a slash command sent with
+/// `SendSlashCommandPreservingDraft`; its hook label is `"picker"`, while a typed `/model` stays `"command"`.
+#[test]
+fn an_in_session_picker_switch_is_labelled_picker_and_a_typed_one_command() {
+    for (picked, label) in [(true, "picker"), (false, "command")] {
+        let mut app = test_app_with_agent();
+        let id = AgentId(0);
+        let model_id = acp::ModelId::new(std::sync::Arc::from("reasoning-x"));
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            "supportsReasoningEffort".into(),
+            serde_json::Value::Bool(true),
+        );
+        let info = acp::ModelInfo::new(model_id.clone(), "Reasoning X".to_string())
+            .meta(serde_json::Value::Object(meta).as_object().cloned());
+        let models = &mut app.agents.get_mut(&id).unwrap().session.models;
+        models.available.insert(model_id.clone(), info);
+        models.current = Some(model_id.clone());
+        let text = "/model reasoning-x high".to_string();
+        let effects = dispatch(
+            if picked {
+                Action::SendSlashCommandPreservingDraft(text)
+            } else {
+                Action::SendPrompt(text)
+            },
+            &mut app,
+        );
+        let source = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::SwitchModel { source, .. } => Some(*source),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("a model switch effect, got {effects:?}"));
+        assert_eq!(source, label);
+    }
+}
 #[test]
 fn switch_model_allowed_when_agent_chat_kind() {
     let mut app = test_app_with_agent();
@@ -1058,6 +1168,7 @@ fn agent_type_mismatch_with_effort_stashes_deferred_switch() {
                 model_id,
                 effort,
                 prev_model_id: None,
+                source: "picker",
             }),
             "effort override must be stashed for the shell via deferred_model_switch",
         );
@@ -1078,6 +1189,7 @@ fn deferred_model_switch_still_works_for_cli_override() {
             model_id: cli_model,
             effort: None,
             prev_model_id: None,
+            source: "picker",
         }),
         "CLI -m override must still populate deferred_model_switch",
     );
@@ -1231,7 +1343,7 @@ fn acp_bootstrap_command_executes_as_passthrough() {
     let effects = dispatch(Action::SendPrompt("/flush".into()), &mut app);
     assert_eq!(effects.len(), 1);
     assert!(
-        matches!(&effects[0], Effect::SendPrompt { text, .. } if text == "/flush"),
+        matches!(&effects[0], Effect::SendPrompt { text, .. } if text.text == "/flush"),
         "ACP command should passthrough, got: {effects:?}"
     );
 }
@@ -1366,7 +1478,7 @@ fn acp_command_with_args_passthrough_includes_args() {
     let effects = dispatch(Action::SendPrompt("/search find bugs".into()), &mut app);
     assert_eq!(effects.len(), 1);
     assert!(
-        matches!(&effects[0], Effect::SendPrompt { text, .. } if text == "/search find bugs"),
+        matches!(&effects[0], Effect::SendPrompt { text, .. } if text.text == "/search find bugs"),
         "ACP passthrough should preserve args, got: {effects:?}"
     );
 }
@@ -1512,6 +1624,7 @@ fn deferred_switch_overwritten_by_second_switch() {
             model_id: model_b.clone(),
             effort: None,
             prev_model_id: Some(model_a),
+            source: "command",
         })
     );
 }
@@ -1529,6 +1642,7 @@ fn pick_over_cli_seed_keeps_display_as_rollback_target() {
         model_id: cli_model,
         effort: None,
         prev_model_id: None,
+        source: "picker",
     });
     dispatch(
         Action::SwitchModel {
@@ -1543,6 +1657,7 @@ fn pick_over_cli_seed_keeps_display_as_rollback_target() {
             model_id: picked,
             effort: None,
             prev_model_id: Some(displayed),
+            source: "command",
         })
     );
 }
@@ -1571,6 +1686,7 @@ fn deferred_switch_updates_display_and_persists() {
             model_id: model_id.clone(),
             effort: None,
             prev_model_id: None,
+            source: "command",
         }),
         "switch must still round-trip once the session exists"
     );
@@ -1860,6 +1976,7 @@ fn translate_local_submit_skipped_returns_changed_with_no_action() {
     );
     let kind = LocalQuestionKind::Fork {
         directive: Some("dropped".into()),
+        at_turn: None,
     };
     let outcome = crate::app::agent_view::translate_local_submit_for_test(&state, kind, true);
     assert!(matches!(
@@ -1889,7 +2006,10 @@ fn translate_local_submit_no_selection_returns_changed_no_action() {
         vec![q],
         crate::views::prompt_widget::StashedPrompt::default(),
     );
-    let kind = LocalQuestionKind::Fork { directive: None };
+    let kind = LocalQuestionKind::Fork {
+        directive: None,
+        at_turn: None,
+    };
     let outcome = crate::app::agent_view::translate_local_submit_for_test(&state, kind, false);
     assert!(matches!(
         outcome,
@@ -1919,7 +2039,10 @@ fn translate_local_submit_out_of_range_index_returns_changed_no_action() {
         crate::views::prompt_widget::StashedPrompt::default(),
     );
     state.selections[0] = crate::views::question_view::QuestionSelection::Single(Some(99));
-    let kind = LocalQuestionKind::Fork { directive: None };
+    let kind = LocalQuestionKind::Fork {
+        directive: None,
+        at_turn: None,
+    };
     let outcome = crate::app::agent_view::translate_local_submit_for_test(&state, kind, false);
     assert!(matches!(
         outcome,
@@ -2151,10 +2274,10 @@ fn switch_to_agent_surfaces_launch_block_notice_once() {
     assert!(app.agents[&id2].toast.is_none());
     assert_eq!(app.agents[&id2].scrollback.iter_entries().count(), 0);
 }
-/// Switching to a non-auto/non-yolo agent re-anchors a stale global `"auto"` mirror (left by a different agent) to `"ask"`.
-/// The cycle's `sync_active_auto_flag` derive then can't copy that Auto onto the now-active agent.
+/// R-124 (1): switching to a non-auto agent leaves the window default (here Auto) alone, and does not copy it onto the
+/// now-active agent.
 #[test]
-fn switch_to_agent_reanchors_stale_global_auto() {
+fn switch_to_agent_leaves_the_window_default() {
     let mut app = test_app_with_agent();
     let id2 = AgentId(1);
     let session2 = make_test_agent_session(&app, id2, "test-session-2");
@@ -2165,8 +2288,8 @@ fn switch_to_agent_reanchors_stale_global_auto() {
     switch_to_agent(&mut app, id2, SwitchCause::Picker);
     assert_eq!(
         app.current_ui.permission_mode.as_deref(),
-        Some("ask"),
-        "switching to a non-auto agent must clear the stale global auto"
+        Some("auto"),
+        "a tab switch never moves the window default"
     );
     assert!(!app.agents[&id2].session.is_auto());
 }
@@ -2183,6 +2306,34 @@ fn show_tasks_empty_commits_empty_message() {
     );
 }
 #[test]
+fn scheduler_control_effect_uses_the_active_session() {
+    use fuigo_shell::extensions::task::SchedulerControl;
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let session_id = app.agents[&id]
+        .session
+        .session_id
+        .as_ref()
+        .unwrap()
+        .0
+        .to_string();
+    let control = SchedulerControl::Pause {
+        id: "task-1".into(),
+    };
+    let effects = dispatch(Action::ControlScheduler(control.clone()), &mut app);
+    assert!(matches!(effects.as_slice(),
+        [Effect::ControlScheduler { agent_id, request }] if *agent_id == id
+            && request.session_id == session_id && request.control == control));
+    assert!(
+        dispatch(
+            Action::ControlScheduler(SchedulerControl::List),
+            &mut test_app()
+        )
+        .is_empty()
+    );
+}
+
+#[test]
 fn show_tasks_lists_a_scheduled_task() {
     use crate::app::agent::ScheduledTaskInfo;
     let mut app = test_app_with_agent();
@@ -2196,6 +2347,7 @@ fn show_tasks_lists_a_scheduled_task() {
                 human_schedule: "every 5m".to_string(),
                 created_at: std::time::Instant::now(),
                 next_fire_at: None,
+                paused: false,
                 tag: "loop".to_string(),
                 last_subagent_id: None,
             },
@@ -2842,4 +2994,168 @@ fn set_context_window_dispatch_refuses_unlisted_window_and_pending_switch() {
         before + 1,
         "a retry message is shown"
     );
+}
+
+#[test]
+fn usage_opens_on_limit_with_session_snapshot() {
+    let mut app = test_app_with_agent();
+    app.screen_mode = crate::app::ScreenMode::Fullscreen;
+    app.agents
+        .get_mut(&AgentId(0))
+        .unwrap()
+        .session
+        .models
+        .reasoning_effort = Some(fuigo_shell::sampling::types::ReasoningEffort::Max);
+    dispatch(Action::ShowUsage, &mut app);
+    let Some(crate::views::modal::ActiveModal::UsageInfo { state }) =
+        &app.agents[&AgentId(0)].active_modal
+    else {
+        panic!()
+    };
+    assert_eq!(
+        state.active_tab,
+        crate::views::usage_modal::UsageInfoTab::UsageLimit
+    );
+    assert_eq!(state.warnings.len(), 1);
+}
+
+#[test]
+fn diff_follows_its_requesting_session() {
+    let mut app = test_app_with_two_agents();
+    let effects = dispatch(Action::ShowWorkingDiff, &mut app);
+    let [
+        Effect::FetchWorkingDiff {
+            agent_view_id,
+            session_id,
+        },
+    ] = effects.as_slice()
+    else {
+        panic!()
+    };
+    assert_eq!(*agent_view_id, AgentId(0));
+    app.active_view = ActiveView::Agent(AgentId(1));
+    dispatch(
+        Action::TaskComplete(TaskResult::WorkingDiffLoaded {
+            agent_view_id: *agent_view_id,
+            session_id: session_id.clone(),
+            result: Ok("@@ -1 +1 @@
+-a
++b"
+            .into()),
+        }),
+        &mut app,
+    );
+    assert!(app.agents[&AgentId(0)].block_viewer.is_some());
+    assert!(app.agents[&AgentId(1)].block_viewer.is_none());
+}
+
+#[test]
+fn plugins_failure_after_close_reaches_scrollback() {
+    let mut app = test_app_with_agent();
+    for result in [
+        Err("plugin failed".into()),
+        Ok(fuigo_hooks_plugins_types::ActionOutcome {
+            status: fuigo_hooks_plugins_types::OutcomeStatus::InternalError,
+            message: "plugin failed".into(),
+            requires_reload: false,
+            requires_restart: false,
+        }),
+    ] {
+        let before = app.agents[&AgentId(0)].scrollback.len();
+        crate::app::dispatch::router::dispatch_action_result(&mut app, AgentId(0), result);
+        assert_eq!(app.agents[&AgentId(0)].scrollback.len(), before + 1);
+        assert_eq!(last_system_text(&app, AgentId(0)), "plugin failed");
+    }
+}
+
+#[test]
+fn help_palette_searches_immediately() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    let mut app = test_app_with_agent();
+    dispatch(Action::OpenCommandPalette, &mut app);
+    let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+    agent.handle_input(
+        &Event::Key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)),
+        &app.registry,
+    );
+    let Some(crate::views::modal::ActiveModal::CommandPalette { state, .. }) = &agent.active_modal
+    else {
+        panic!()
+    };
+    assert_eq!(state.query(), "m");
+}
+
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn osc8_modifier_click_keeps_the_file_open_target() {
+    use crate::render::osc8::{
+        LinkOverlay, LinkPresentation, OverlayLink, resolve_link_open_target, tool_path_file_target,
+    };
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let mut app = test_app_with_agent();
+    let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+    agent.pane_areas.scrollback = ratatui::layout::Rect::new(0, 0, 80, 24);
+    let target =
+        tool_path_file_target("src/example.rs", Some(std::path::Path::new("/repo"))).unwrap();
+    let mut overlay = LinkOverlay::new();
+    overlay.push(OverlayLink {
+        screen_row: 5,
+        col_start: 10,
+        col_end: 30,
+        target: target.clone(),
+        presentation: LinkPresentation::Opaque,
+        id: Some(1),
+    });
+    agent.visible_link_map.rebuild(1, &overlay, vec![]);
+    let mut mouse = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 15,
+        row: 5,
+        modifiers: KeyModifiers::CONTROL,
+    };
+    agent.handle_mouse(&mouse);
+    mouse.kind = MouseEventKind::Up(MouseButton::Left);
+    let crate::app::app_view::InputOutcome::Action(Action::OpenLink(link)) =
+        agent.handle_mouse(&mouse)
+    else {
+        panic!()
+    };
+    assert_eq!(resolve_link_open_target(&link), Some(target));
+}
+
+#[test]
+fn k1_launch_auth_actions_refuse_before_opening_ui() {
+    let Some(_) = fuigo_test_support::env::fresh_process_home(concat!(
+        "app::dispatch::tests::router::",
+        "k1_launch_auth_actions_refuse_before_opening_ui"
+    )) else {
+        return;
+    };
+    let key = uuid::Uuid::new_v4().to_string();
+    fuigo_shell::auth::set_launch_credential(
+        fuigo_shell::auth::LaunchCredential::from_launch_values(Some(key), None).unwrap(),
+    )
+    .unwrap();
+    use fuigo_shell::auth::subscription::SubscriptionProvider;
+    for action in [
+        Action::Login,
+        Action::Logout,
+        Action::SwitchAccount,
+        Action::OpenSignInPicker,
+        Action::EnterApiKey,
+        Action::SignInSubscription(SubscriptionProvider::Chatgpt),
+        Action::SignInSubscription(SubscriptionProvider::Xai),
+        Action::SignOutSubscription(SubscriptionProvider::Chatgpt),
+        Action::SignOutSubscription(SubscriptionProvider::Xai),
+    ] {
+        let mut app = test_app_with_agent();
+        let ActiveView::Agent(id) = app.active_view else {
+            panic!("test session missing")
+        };
+        let before = app.agents[&id].scrollback.len();
+        assert!(dispatch(action, &mut app).is_empty());
+        assert!(!app.picker_modal);
+        assert!(matches!(app.active_view, ActiveView::Agent(active) if active == id));
+        assert_eq!(app.agents[&id].scrollback.len(), before + 1);
+    }
 }

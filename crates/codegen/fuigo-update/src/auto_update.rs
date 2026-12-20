@@ -153,6 +153,8 @@ pub fn classify_install_error(err: &anyhow::Error) -> CliUpdateErrorKind {
                 CliUpdateErrorKind::SmokeSpawn
             }
             SmokeTestFailure::NonZero { .. } => CliUpdateErrorKind::SmokeNonzero,
+            // No telemetry kind of its own (the enum lives in fuigo-telemetry).
+            SmokeTestFailure::WrongVersion { .. } => CliUpdateErrorKind::Other,
         };
     }
     match err.downcast_ref::<InstallPhaseError>() {
@@ -1585,6 +1587,12 @@ enum SmokeTestFailure {
     SpawnBusy(String),
     #[error("{}", nonzero_message(status, stderr))]
     NonZero { status: String, stderr: String },
+    /// `--version` ran but did not print the requested version; an integrity guard, so it never latches.
+    #[error(
+        "downloaded binary is not the requested version (it reports: {found}).\n\
+         Your current version is unchanged."
+    )]
+    WrongVersion { found: String },
 }
 
 impl SmokeTestFailure {
@@ -1608,7 +1616,131 @@ fn nonzero_message(status: &str, stderr: &str) -> String {
     )
 }
 
-async fn smoke_test_binary(binary_path: &std::path::Path) -> Result<(), SmokeTestFailure> {
+/// Fresh names tried when a staging name is taken (a leftover of a killed run with a reused pid, or a planted entry).
+const STAGING_NAME_ATTEMPTS: usize = 32;
+
+/// A fresh private directory next to `dest`, and the path inside it with `dest`'s file name.
+/// A download is checked and run there before it is renamed onto `dest`, which may be the file `bin/fuigo` runs
+/// (a `--force` reinstall of the running version): a failed check then never touches the running install.
+/// The directory is created `0700` in one step. A taken name (directory, file or symlink) is never reused or removed:
+/// the next name is tried. The parent must be ours, without group or world write (see [`secure_staging_parent`]).
+async fn staging_path(dest: &std::path::Path) -> Result<std::path::PathBuf> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    secure_staging_parent(parent)?;
+    for _ in 0..STAGING_NAME_ATTEMPTS {
+        let dir = unique_temp_sibling(dest, "tmp");
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir.join(dest.file_name().unwrap_or_default())),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!(
+        "could not create a private staging directory in {}: {STAGING_NAME_ATTEMPTS} names were taken",
+        parent.display()
+    )
+}
+
+/// Refuse a staging parent another user owns. One of ours that group or world can write (a `002` umask) loses those
+/// write bits instead, so another account can never swap the checked binary before it is renamed into place.
+#[cfg(unix)]
+fn secure_staging_parent(parent: &std::path::Path) -> Result<()> {
+    secure_staging_parent_as(parent, current_uid())
+}
+
+/// [`secure_staging_parent`] for a given effective uid.
+#[cfg(unix)]
+fn secure_staging_parent_as(parent: &std::path::Path, euid: Option<u32>) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = std::fs::metadata(parent)?;
+    // Root (`sudo fuigo update` over a user's HOME, root in a container) may stage anywhere, as in 1.0.50.
+    if let Some(uid) = euid
+        && uid != 0
+        && meta.uid() != uid
+    {
+        anyhow::bail!(
+            "{} is not owned by you; refusing to stage an update there.\nYour current version is unchanged.",
+            parent.display()
+        );
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o022 != 0 {
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(mode & !0o022)).with_context(|| {
+            format!(
+                "{} is writable by other users and could not be made private.\nYour current version is unchanged.",
+                parent.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn secure_staging_parent(_parent: &std::path::Path) -> Result<()> {
+    Ok(())
+}
+
+/// This process's effective uid.
+#[cfg(target_os = "macos")]
+fn current_uid() -> Option<u32> {
+    // SAFETY: geteuid has no preconditions.
+    Some(unsafe { libc::geteuid() })
+}
+
+/// This process's effective uid: `/proc/self` is owned by it. `None` (owner check skipped, logged) without procfs.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata("/proc/self") {
+        Ok(meta) => Some(meta.uid()),
+        Err(e) => {
+            tracing::warn!(error = %e, "update: cannot read /proc/self; staging-dir owner check skipped");
+            None
+        }
+    }
+}
+
+/// Rename a checked `staged` download onto `dest`, then remove its staging directory (also on failure).
+async fn promote_staged(staged: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    let renamed = tokio::fs::rename(staged, dest).await;
+    discard_staging(staged).await;
+    Ok(renamed?)
+}
+
+/// Remove the staging directory [`staging_path`] made for `staged`, with anything left in it.
+async fn discard_staging(staged: &std::path::Path) {
+    if let Some(dir) = staged.parent() {
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+}
+
+/// Smoke-test a downloaded binary; on failure delete it, latch a lasting failure, and return the typed error.
+async fn smoke_test_or_discard(binary_path: &std::path::Path, version: &str) -> Result<()> {
+    if let Err(fail) = smoke_test_binary(binary_path, version).await {
+        let _ = tokio::fs::remove_file(binary_path).await;
+        if fail.latches_start_failure() {
+            record_start_failure(version);
+        }
+        // No prefix: run_install_script's wrap adds "Auto-update failed:".
+        return Err(fail.into());
+    }
+    Ok(())
+}
+
+/// Runs `binary_path --version`: it must exit 0 and print `expected_version` (a leading `v` stripped) as a whitespace token.
+async fn smoke_test_binary(
+    binary_path: &std::path::Path,
+    expected_version: &str,
+) -> Result<(), SmokeTestFailure> {
+    let expected = expected_version
+        .strip_prefix('v')
+        .unwrap_or(expected_version);
     // ETXTBSY race: a concurrent updater's child in this process briefly holds every open fd between fork and exec
     // pre_exec in detach_command forces the fork/exec path
     // The held fds include the write side of a download just renamed onto `binary_path`
@@ -1619,13 +1751,23 @@ async fn smoke_test_binary(binary_path: &std::path::Path) -> Result<(), SmokeTes
         let mut cmd = tokio::process::Command::new(binary_path);
         cmd.arg("--version")
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         fuigo_tools::util::detach_command(&mut cmd);
         match tokio::time::timeout(SMOKE_TEST_TIMEOUT, cmd.output()).await {
             Err(_) => return Err(SmokeTestFailure::Timeout),
-            Ok(Ok(output)) if output.status.success() => return Ok(()),
+            Ok(Ok(output)) if output.status.success() => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if stdout.split_whitespace().any(|token| token == expected) {
+                    return Ok(());
+                }
+                // Untrusted output: drop control characters before it reaches a terminal.
+                let found: String = stdout.chars().filter(|c| !c.is_control()).collect();
+                return Err(SmokeTestFailure::WrongVersion {
+                    found: truncate_err(&found, 200),
+                });
+            }
             Ok(Ok(output)) => {
                 let status = output
                     .status
@@ -1710,25 +1852,23 @@ async fn download_verified_from_base(
         fuigo_tty_utils::untrusted(&platform)
     );
 
-    // The downloaded binary is already +x (see `publish_downloaded_artifact`)
-    download_cli_artifact_from_gcs(gcs_base_url, &binary_name, &binary_path, true).await?;
-
-    // Digest check BEFORE anything runs the file (audit S8-F9): the smoke test below executes it.
-    if let Err(e) = verify_internal_download(gcs_base_url, &binary_name, &binary_path).await {
-        let _ = tokio::fs::remove_file(&binary_path).await;
+    // Everything below runs on a staged copy: `binary_path` may be the running install (a `--force` reinstall).
+    let staged = staging_path(&binary_path).await?;
+    let checked = async {
+        // The downloaded binary is already +x (see `publish_downloaded_artifact`)
+        download_cli_artifact_from_gcs(gcs_base_url, &binary_name, &staged, true).await?;
+        // Digest check BEFORE anything runs the file (audit S8-F9): the smoke test below executes it.
+        verify_internal_download(gcs_base_url, &binary_name, &staged).await?;
+        // Smoke-test: run the binary before activating it
+        // A truncated, corrupt or wrong-version download is caught here and never becomes the active fuigo
+        smoke_test_or_discard(&staged, &version).await
+    }
+    .await;
+    if let Err(e) = checked {
+        discard_staging(&staged).await;
         return Err(e);
     }
-
-    // Smoke-test: run the binary before activating it
-    // A truncated or corrupt download is caught here and never becomes the active fuigo
-    if let Err(fail) = smoke_test_binary(&binary_path).await {
-        let _ = tokio::fs::remove_file(&binary_path).await;
-        if fail.latches_start_failure() {
-            record_start_failure(&version);
-        }
-        // No prefix: run_install_script's wrap adds "Auto-update failed:".
-        return Err(fail.into());
-    }
+    promote_staged(&staged, &binary_path).await?;
 
     Ok(VerifiedDownload {
         version,
@@ -2628,7 +2768,18 @@ async fn install_gh_release(target: Option<&str>) -> Result<()> {
         fuigo_tty_utils::untrusted(&platform)
     );
 
-    download_verified_gh_asset(&tag, &binary_name, &binary_path).await?;
+    // Check and run a staged copy first: `binary_path` may be the running install (a `--force` reinstall).
+    let staged = staging_path(&binary_path).await?;
+    let checked = async {
+        download_verified_gh_asset(&tag, &binary_name, &staged).await?;
+        smoke_test_or_discard(&staged, &version).await
+    }
+    .await;
+    if let Err(e) = checked {
+        discard_staging(&staged).await;
+        return Err(e);
+    }
+    promote_staged(&staged, &binary_path).await?;
 
     // Atomic swap of ~/.fuigo/bin/{fuigo,agent} -> downloaded binary.
     swap_managed_bin_links(&binary_path, &bin_dir).await?;

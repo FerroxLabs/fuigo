@@ -60,6 +60,7 @@ impl InferenceRequestKind {
 pub struct InferenceRequestMatcher {
     endpoint: InferenceEndpoint,
     kind: InferenceRequestKind,
+    body_contains: Option<&'static str>,
 }
 
 impl InferenceRequestMatcher {
@@ -68,6 +69,7 @@ impl InferenceRequestMatcher {
         Self {
             endpoint,
             kind: InferenceRequestKind::Foreground,
+            body_contains: None,
         }
     }
 
@@ -76,11 +78,22 @@ impl InferenceRequestMatcher {
         Self {
             endpoint,
             kind: InferenceRequestKind::Auxiliary,
+            body_contains: None,
         }
     }
 
-    fn matches(self, endpoint: InferenceEndpoint, kind: InferenceRequestKind) -> bool {
-        self.endpoint == endpoint && self.kind == kind
+    /// Also require this text in the serialized request body, e.g. to tell a subagent's turn from its parent's.
+    pub fn containing(mut self, text: &'static str) -> Self {
+        self.body_contains = Some(text);
+        self
+    }
+
+    fn matches(self, request: &ClassifiedInferenceRequest) -> bool {
+        self.endpoint == request.endpoint
+            && self.kind == request.kind
+            && self
+                .body_contains
+                .is_none_or(|text| request.body.contains(text))
     }
 }
 
@@ -313,6 +326,7 @@ impl InferenceOverrides {
             endpoint,
             kind,
             fingerprint,
+            body: body.to_string(),
         }
     }
 
@@ -455,7 +469,7 @@ impl InferenceOverrides {
         let index = expectations
             .pending
             .iter()
-            .position(|expectation| expectation.matcher.matches(request.endpoint, request.kind))?;
+            .position(|expectation| expectation.matcher.matches(request))?;
         let expectation = expectations
             .pending
             .remove(index)
@@ -526,6 +540,7 @@ pub(crate) struct ClassifiedInferenceRequest {
     endpoint: InferenceEndpoint,
     kind: InferenceRequestKind,
     fingerprint: Option<ModelCallFingerprint>,
+    body: String,
 }
 
 impl ClassifiedInferenceRequest {

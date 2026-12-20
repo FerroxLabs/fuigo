@@ -31,6 +31,13 @@ impl MessagesReducer {
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
         };
+        // Like the token buckets, the count includes the subagents'
+        let web_search_requests = self.web_search_requests
+            + self
+                .subagents
+                .values()
+                .map(|s| s.web_search_requests)
+                .sum::<u64>();
         let u = scratch.get("usage");
         let usage_is_incomplete = scratch
             .get("usage_is_incomplete")
@@ -55,7 +62,7 @@ impl MessagesReducer {
             cache_read_input_tokens: field(u, "cache_read_input_tokens"),
             cache_creation_input_tokens: field(u, "cache_creation_input_tokens"),
             server_tool_use: Some(ServerToolUse {
-                web_search_requests: self.web_search_requests,
+                web_search_requests,
             }),
         };
         let num_turns = scratch
@@ -72,7 +79,7 @@ impl MessagesReducer {
         let model_usage = messages_model_usage(
             scratch.get("modelUsage"),
             self.session.as_ref().and_then(|s| s.model.as_deref()),
-            self.web_search_requests,
+            web_search_requests,
             self.session.as_ref().and_then(|s| s.context_window),
         );
         ResultUsage {

@@ -562,7 +562,16 @@ async fn reindex_all(
                         Err(e) => return Err(io::Error::other(e)),
                     }
                 } else {
-                    return Ok(UpsertOutcome::NoContent);
+                    // No transcript yet (an unused fork): index the title only, never touching an existing fuller row
+                    let doc = build_session_doc(&session, String::new());
+                    return match tokio::task::spawn_blocking(move || {
+                        shared.with(&db_path, |index| index.insert_doc_if_absent(&doc))
+                    })
+                    .await
+                    {
+                        Ok(result) => result.map(|_| UpsertOutcome::NoContent),
+                        Err(e) => Err(io::Error::other(e)),
+                    };
                 };
 
                 let doc = build_session_doc(&session, content);

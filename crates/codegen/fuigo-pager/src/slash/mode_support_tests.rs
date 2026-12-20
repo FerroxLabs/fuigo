@@ -89,7 +89,7 @@ fn already_in_mode_refusal_is_a_plain_statement() {
 
 /// Pinned on the composed sentence, not the variant, so a remedy that reads wrong to a user lands in the diff rather than only in the code.
 #[test]
-fn mode_specific_builtin_refusals_are_pinned() {
+fn r367_mode_specific_builtin_refusals_are_pinned() {
     let commands = crate::slash::commands::builtin_commands();
     let mut actual: Vec<(&str, String)> = commands
         .iter()
@@ -108,6 +108,12 @@ fn mode_specific_builtin_refusals_are_pinned() {
             (
                 "dashboard",
                 "/dashboard isn't available in minimal mode (minimal is single-session). \
+                 Run /fullscreen to switch this session."
+                    .to_string()
+            ),
+            (
+                "diff",
+                "/diff isn't available in minimal mode (the diff viewer needs fullscreen). \
                  Run /fullscreen to switch this session."
                     .to_string()
             ),

@@ -26,6 +26,8 @@ pub(crate) fn checkpoints_reached(turns: usize) -> usize {
 /// Hard byte cap guarding runaway title output; the instruction already targets 5-10 words.
 /// Applied on a char boundary, so a multibyte title is capped a little shorter, which is fine for a safety bound.
 const TITLE_MAX_BYTES: usize = 80;
+/// Output cap of the initial title call. Models that count reasoning against the output limit spend part of it before the forced `session_title` call, so it leaves room for that (a title itself is ~20 tokens).
+const TITLE_MAX_OUTPUT_TOKENS: u32 = 2048;
 
 /// Durable title-refresh checkpoint watermark under `{session_dir}/`: the number of [`TITLE_REFRESH_TURNS`] checkpoints already consumed.
 /// It is written on every completed attempt (success or failure) so the freeze survives resume, restart, and compaction.
@@ -229,7 +231,7 @@ Just generate the session_title and nothing else"#,
         }),
         freeform: None,
     }])
-    .with_max_output_tokens(100)
+    .with_max_output_tokens(TITLE_MAX_OUTPUT_TOKENS)
     .with_temperature(1.0)
     .with_tool_choice(ConversationToolChoice::Function("session_title".to_owned()));
     request.x_fuigo_session_id = Some(session_id.to_owned());
@@ -474,6 +476,18 @@ mod tests {
         assert_eq!(
             request.x_fuigo_session_id.as_deref(),
             Some(session_id.as_str())
+        );
+    }
+
+    /// L-41: a model that counts reasoning against the output limit needs room for it before the forced `session_title` call.
+    /// A 100-token cap is spent on reasoning alone, the call never arrives, and the title falls back to a local label.
+    #[test]
+    fn initial_title_request_leaves_room_for_reasoning_tokens() {
+        let request = super::initial_title_request("fix auth", "reasoning-model", "sid");
+        let cap = request.max_output_tokens.expect("title request sets a cap");
+        assert!(
+            cap >= 1024,
+            "cap {cap} leaves no room for reasoning ahead of the title call"
         );
     }
 }

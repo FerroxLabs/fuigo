@@ -12,11 +12,12 @@
 //!
 //! Final transcripts append to the recording target's prompt while capture stays open across speech pauses.
 //! The target, captured at start via [`crate::app::app_view::VoiceTarget`], is the agent prompt or the dashboard's input for dispatching a new agent.
-//! The user always submits with Enter; nothing is auto-sent.
+//! In dictation the user submits with Enter. Spoken conversation may submit a final literally.
 //! Submit promotes any remaining interim text into the bound prompt, then resets capture completely.
 
 mod auth;
 mod handle;
+pub(crate) mod speak;
 
 pub use auth::build_voice_auth;
 pub use handle::handle_voice_event;

@@ -154,6 +154,9 @@ pub enum Confirm {
 #[derive(Debug, Clone)]
 pub struct TrustModalState {
     pub snapshot: TrustSnapshot,
+    pub request_id: uuid::Uuid,
+    pub blocked: Vec<String>,
+    blocked_offset: usize,
     /// Selected row on the list tab.
     pub selected: usize,
     pub confirm: Option<Confirm>,
@@ -166,6 +169,9 @@ impl TrustModalState {
         window.tab_count = TABS.len();
         Self {
             snapshot,
+            request_id: uuid::Uuid::new_v4(),
+            blocked: Vec::new(),
+            blocked_offset: 0,
             selected: 0,
             confirm: None,
             window,
@@ -224,6 +230,16 @@ pub fn handle_trust_key(state: &mut TrustModalState, key: &KeyEvent) -> TrustKey
             state.window.active_tab = 1 - state.tab();
             TrustKeyOutcome::Changed
         }
+        (0, KeyCode::Up | KeyCode::Char('k')) if state.blocked_offset > 0 => {
+            state.blocked_offset -= 1;
+            TrustKeyOutcome::Changed
+        }
+        (0, KeyCode::Down | KeyCode::Char('j'))
+            if state.blocked_offset + 1 < state.blocked.len() =>
+        {
+            state.blocked_offset += 1;
+            TrustKeyOutcome::Changed
+        }
         (0, KeyCode::Char('t')) if state.snapshot.status.can_grant() => {
             state.confirm = Some(Confirm::Grant);
             TrustKeyOutcome::Changed
@@ -260,7 +276,8 @@ pub fn handle_trust_key(state: &mut TrustModalState, key: &KeyEvent) -> TrustKey
 }
 
 fn shown(path: &Path) -> String {
-    fuigo_tty_utils::untrusted(path.display()).to_string()
+    let path = path.to_string_lossy();
+    fuigo_tty_utils::untrusted(fuigo_tty_utils::scrub_unsafe_display_keep_text(&path)).to_string()
 }
 
 fn confirm_text(confirm: &Confirm) -> String {
@@ -271,12 +288,12 @@ fn confirm_text(confirm: &Confirm) -> String {
                 .to_owned()
         }
         Confirm::RevokeCurrent => {
-            "Stop trusting this folder? Shell commands ask again; settings already loaded stay \
+            "Stop trusting this folder? Shell commands ask again; its hooks and MCP servers stop; other settings already loaded stay \
                                    until you reopen this session. y yes, any other key no"
                 .to_owned()
         }
         Confirm::RevokeOther(folder) => format!(
-            "Stop trusting {}? Sessions already open there keep their settings until reopened. y yes, any other key no",
+            "Stop trusting {}? Its hooks stop; sessions already open there keep their other settings until reopened. y yes, any other key no",
             shown(folder)
         ),
     }
@@ -313,6 +330,19 @@ pub fn content_lines(state: &TrustModalState, theme: &Theme) -> Vec<Line<'static
             "Trust covers the folder's settings (MCP servers, hooks, skills, rules) and its shell commands.",
             label,
         ));
+        if state.confirm.is_none() && !state.blocked.is_empty() {
+            lines.push(Line::default());
+            lines.push(Line::styled(
+                "Recently blocked",
+                text.add_modifier(Modifier::BOLD),
+            ));
+            for row in state.blocked.iter().skip(state.blocked_offset) {
+                lines.push(Line::styled(
+                    fuigo_tty_utils::scrub_unsafe_display_keep_text(row).into_owned(),
+                    text,
+                ));
+            }
+        }
     } else if snap.rows.is_empty() {
         lines.push(Line::styled("No trusted folders yet.", label));
     } else {
@@ -385,6 +415,9 @@ fn shortcuts(state: &TrustModalState) -> Vec<Shortcut<'static>> {
         if state.snapshot.status == TrustStatus::Trusted && state.snapshot.key.is_some() {
             out.push(hint("u stop trusting"));
         }
+        if state.blocked.len() > 1 {
+            out.push(hint("↑/↓ blocked"));
+        }
     } else if !state.snapshot.rows.is_empty() {
         out.push(hint("\u{2191}/\u{2193} select"));
         out.push(hint("u stop trusting"));
@@ -411,7 +444,7 @@ pub fn render_trust_modal(
             width_pct: 0.75,
             max_width: 120,
             min_width: 44,
-            v_margin: 3,
+            v_margin: if state.blocked.is_empty() { 3 } else { 1 },
             h_pad: 2,
             v_pad: 1,
             footer_lines: 2,

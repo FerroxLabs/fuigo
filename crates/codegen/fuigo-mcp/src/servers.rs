@@ -430,10 +430,38 @@ pub struct McpState {
     /// [`Self::update_configs_diff`].
     admitted: AdmittedMcpServers,
     pub meta_config_map: McpMetaConfigMap,
+    /// Includes eager starts that have not yet published a client.
+    stdio_scopes: HashMap<McpServerName, ProcessScope>,
     /// Clients owned by this session; cleared on config changes.
     pub owned_clients: crate::owned_clients::OwnedClients,
     /// Clients inherited from parent via `SharedMcpPool`; never cleared by config changes.
     pub shared_clients: HashMap<McpServerName, Arc<McpClient>>,
+    share_leases: HashMap<McpServerName, crate::share_pool::Lease>,
+    /// F2-SHARE: per lease, this session's live check (revoked, disabled or untrusted refuses), run off the session
+    /// thread before every pooled call and listing.
+    share_gates: HashMap<McpServerName, DeferredStartCheck>,
+    /// F2-SHARE design 2: a subagent's links to its parent's pooled memberships, with the parent's live check.
+    inherited_leases:
+        HashMap<McpServerName, (crate::share_pool::InheritedLease, DeferredStartCheck)>,
+    /// F2-SHARE: per opted-in server, the fixed text `/mcps` shows ("Shared …" or "Private — reason"). Stays empty
+    /// while no server opts in, so the status of an unshared session is unchanged.
+    share_notes: HashMap<McpServerName, String>,
+    /// F2-SHARE (R-442 (3)): this session's own call settings per published lease.
+    share_settings: HashMap<McpServerName, PooledCallSettings>,
+    /// F2-SHARE (REVIEW-2 item 1): a subagent's calls on an inherited lease use its parent's settings, as an inherited
+    /// private client keeps the parent's.
+    inherited_settings: HashMap<McpServerName, PooledCallSettings>,
+    /// F2-SHARE (REVIEW-2 item 4): inherited leases whose first listing has not run yet; a subagent's first request
+    /// waits for them.
+    inherited_unlisted: std::collections::HashSet<McpServerName>,
+    /// F2-SHARE: this session's liveness signal for the pool; dropping the state (session exit) revokes every
+    /// membership it holds.
+    share_endpoint: Option<(
+        tokio::sync::mpsc::Sender<()>,
+        tokio::sync::mpsc::Receiver<()>,
+    )>,
+    shared_parent: std::sync::Weak<Mutex<McpState>>,
+    pending_replacements: Vec<McpServerName>,
     /// The session's in-process SDK MCP servers and their shared invoker/overrides; `None` when the session has none. See [`AcpMcpRegistry`].
     /// Kept out of `configs` (the closed `acp::McpServer` enum) so it survives `update_configs` clears.
     acp_mcp: Option<AcpMcpRegistry>,
@@ -452,6 +480,21 @@ pub struct McpState {
     /// Surfaced as `Unavailable` in status snapshots, so a server that never finished init (e.g. wedged on `tools/list`) does not show as `Ready`.
     /// Cleared when the server begins a fresh init attempt.
     pub init_failed: std::collections::HashMap<McpServerName, String>,
+    /// F2 A1: servers whose tools were registered from the tool cache before their handshake finished.
+    /// Their tools are usable (a call parks in `ensure_initialized`), so the Blocking wait and the "still connecting"
+    /// reminder leave them out. Removed when the live list reconciles or the handshake fails.
+    /// A server that starts on first use (F2 A2) is here too, until its first start: its `Ready` event, not init,
+    /// settles it ([`Self::settle_deferred_start`]).
+    pub cached: std::collections::HashSet<McpServerName>,
+    /// R-137: per server, the raw `tools/list` behind THIS session's last registrations (live or cached), so a
+    /// `tools/list_changed` re-list can tell whether this session's tools changed. Per session, not per client: a
+    /// subagent listing an inherited client records into its own state.
+    pub listed_tools: HashMap<McpServerName, Vec<rmcp::model::Tool>>,
+    /// R-144 (3): `cached` servers that sent `tools/list_changed` before init reconciled them; init re-lists each once
+    /// after it settles. Cleared with `cached`.
+    pub relist_after_settle: std::collections::HashSet<McpServerName>,
+    /// R-144 (3): where init sends a `relist_after_settle` server once it is reconciled (the session's re-list task).
+    pub relist_tx: Option<tokio::sync::mpsc::UnboundedSender<McpServerName>>,
     /// Servers whose last spawn failed because the endpoint was unreachable (connectivity, not auth; see [`McpError::Unreachable`]).
     /// Its keys are a subset of [`Self::init_failed`]'s; cleared together with it.
     /// Drives `retry_unreachable_servers` so a transient network blip in a handshake does not permanently strip the session of the server's tools.
@@ -494,8 +537,19 @@ impl McpState {
             configs,
             admitted,
             meta_config_map,
+            stdio_scopes: HashMap::new(),
             owned_clients: crate::owned_clients::OwnedClients::new(),
             shared_clients: HashMap::new(),
+            share_leases: HashMap::new(),
+            share_gates: HashMap::new(),
+            inherited_leases: HashMap::new(),
+            share_notes: HashMap::new(),
+            share_settings: HashMap::new(),
+            inherited_settings: HashMap::new(),
+            inherited_unlisted: Default::default(),
+            share_endpoint: None,
+            shared_parent: Default::default(),
+            pending_replacements: Vec::new(),
             acp_mcp: None,
             init_progress: InitProgress::default(),
             generation: 0,
@@ -503,6 +557,10 @@ impl McpState {
             mcp_tool_icons: HashMap::new(),
             auth_required: std::collections::HashSet::new(),
             init_failed: HashMap::new(),
+            cached: std::collections::HashSet::new(),
+            listed_tools: HashMap::new(),
+            relist_after_settle: std::collections::HashSet::new(),
+            relist_tx: None,
             unreachable_retry: HashMap::new(),
             unreachable_attempt_counter: 0,
             disabled_tools: HashMap::new(),
@@ -670,7 +728,14 @@ impl McpState {
             return false;
         }
 
+        self.clear_shared();
+        for (_, scope) in self.stdio_scopes.drain() {
+            retire_scope(&scope);
+        }
         // Clear owned clients only; shared (inherited) clients are untouched
+        for client in self.owned_clients.values() {
+            client.retire();
+        }
         self.owned_clients.clear();
         self.mcp_tool_meta.clear();
         self.mcp_tool_icons.clear();
@@ -680,6 +745,9 @@ impl McpState {
         self.init_progress.cancel();
         self.auth_required.clear();
         self.init_failed.clear();
+        self.cached.clear();
+        self.listed_tools.clear();
+        self.relist_after_settle.clear();
         self.unreachable_retry.clear();
         self.generation = self.generation.wrapping_add(1);
         true
@@ -688,9 +756,18 @@ impl McpState {
     /// Per-server teardown shared by config-update paths.
     /// Forgets every piece of per-server state so a removed or changed server leaves nothing stale behind.
     fn forget_server(&mut self, name: &str) {
-        self.owned_clients.remove(name);
+        self.release_shared(name);
+        if let Some(scope) = self.stdio_scopes.remove(name) {
+            retire_scope(&scope);
+        }
+        if let Some(client) = self.owned_clients.remove(name) {
+            client.retire();
+        }
         self.auth_required.remove(name);
         self.init_failed.remove(name);
+        self.cached.remove(name);
+        self.listed_tools.remove(name);
+        self.relist_after_settle.remove(name);
         self.unreachable_retry.remove(name);
         self.init_progress.mark_handshake_complete(name);
         let prefix = format!("{}{}", name, MCP_TOOL_NAME_DELIMITER);
@@ -698,6 +775,251 @@ impl McpState {
         self.mcp_tool_icons.retain(|k, _| !k.starts_with(&prefix));
         self.disabled_tool_registrations
             .retain(|k, _| !k.starts_with(&prefix));
+    }
+
+    pub fn publish_shared(
+        &mut self,
+        generation: u64,
+        name: McpServerName,
+        reservation: crate::share_pool::Reservation,
+        view: &crate::share_types::ShareView,
+        gate: DeferredStartCheck,
+    ) -> Result<(), crate::share_types::ShareError> {
+        if self.generation != generation
+            || self.get_client(&name).is_some()
+            || self.share_leases.contains_key(&name)
+            || view.name != name
+            || !self
+                .configs
+                .iter()
+                .any(|config| mcp_server_name(config) == name)
+        {
+            return Err(crate::share_types::ShareError::Stale);
+        }
+        reservation.publish_with(view, |lease| {
+            self.share_gates.insert(name.clone(), gate);
+            self.share_leases.insert(name, lease);
+        })
+    }
+
+    /// The endpoint a reservation watches: it closes when this state is dropped.
+    pub fn share_endpoint(&mut self) -> tokio::sync::mpsc::Sender<()> {
+        self.share_endpoint
+            .get_or_insert_with(|| tokio::sync::mpsc::channel(1))
+            .0
+            .clone()
+    }
+
+    /// Names whose tools come from a pooled lease in this session.
+    pub fn shared_lease_names(&self) -> impl Iterator<Item = &str> {
+        self.share_leases.keys().map(String::as_str)
+    }
+
+    pub fn shared_lease(&self, name: &str) -> Option<&crate::share_pool::Lease> {
+        self.share_leases.get(name)
+    }
+
+    pub fn release_shared(&mut self, name: &str) {
+        self.share_leases.remove(name);
+        self.share_gates.remove(name);
+        self.share_notes.remove(name);
+        self.share_settings.remove(name);
+    }
+
+    pub fn clear_shared(&mut self) {
+        self.share_leases.clear();
+        self.share_gates.clear();
+        self.share_notes.clear();
+        self.share_settings.clear();
+    }
+
+    /// Record this session's own call settings for its lease on `name` (R-442 (3)).
+    pub fn set_share_settings(&mut self, name: &str, settings: PooledCallSettings) {
+        self.share_settings.insert(name.to_owned(), settings);
+    }
+
+    /// This session's own call settings for a pooled server it holds, or its parent's for one it inherited; `None`
+    /// for every other server.
+    pub fn share_settings(&self, name: &str) -> Option<&PooledCallSettings> {
+        match self.share_leases.contains_key(name) {
+            true => self.share_settings.get(name),
+            false => self
+                .inherited_leases
+                .contains_key(name)
+                .then(|| self.inherited_settings.get(name))
+                .flatten(),
+        }
+    }
+
+    /// Record what `/mcps` says about an opted-in server's sharing.
+    pub fn set_share_note(&mut self, name: &str, note: String) {
+        self.share_notes.insert(name.to_owned(), note);
+    }
+
+    pub fn share_notes(&self) -> &HashMap<McpServerName, String> {
+        &self.share_notes
+    }
+
+    /// The pooled clients this session reaches through its own leases or its parent's, for status. A name that also
+    /// has an owned or inherited private client is left to [`Self::all_clients`].
+    pub fn pooled_clients(&self) -> Vec<(McpServerName, Arc<McpClient>)> {
+        let private = |name: &str| self.get_client(name).is_some();
+        self.share_leases
+            .iter()
+            .filter_map(|(name, lease)| Some((name.clone(), lease.client()?)))
+            .chain(
+                self.inherited_leases
+                    .iter()
+                    .filter_map(|(name, (link, _))| Some((name.clone(), link.client()?))),
+            )
+            .filter(|(name, _)| !private(name))
+            .collect()
+    }
+
+    /// The live check of a published or inherited lease; see [`check_share_gate`].
+    pub fn share_gate(&self, name: &str) -> Option<DeferredStartCheck> {
+        match self.share_leases.contains_key(name) {
+            true => self.share_gates.get(name).cloned(),
+            false => self
+                .inherited_leases
+                .get(name)
+                .map(|(_, gate)| gate.clone()),
+        }
+    }
+
+    /// Names this subagent reaches through its parent's pooled memberships.
+    pub fn inherited_lease_names(&self) -> Vec<McpServerName> {
+        self.inherited_leases.keys().cloned().collect()
+    }
+
+    /// An inherited lease's first listing has not run yet (whatever its outcome).
+    pub fn inherited_listing_pending(&self) -> bool {
+        !self.inherited_unlisted.is_empty()
+    }
+
+    /// The first listing of the inherited lease `name` ran.
+    pub fn inherited_listing_done(&mut self, name: &str) {
+        self.inherited_unlisted.remove(name);
+    }
+
+    /// Count one call on this session's lease for `name`, or on the parent's lease a subagent inherited. `None`: no
+    /// pooled server of that name. The deadline is `timeout_secs` of the generation's client from now.
+    #[allow(clippy::type_complexity)]
+    pub fn start_pooled_call(
+        &self,
+        name: &str,
+        timeout_secs: impl FnOnce(&McpClient) -> u64,
+    ) -> Option<
+        Result<
+            (
+                Arc<McpClient>,
+                crate::share_pool::ShareCall,
+                tokio::time::Instant,
+            ),
+            crate::share_types::ShareError,
+        >,
+    > {
+        use crate::share_types::ShareError;
+        let deadline = |c: &McpClient| {
+            tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs(c))
+        };
+        if let Some(lease) = self.share_leases.get(name) {
+            let Some(client) = lease.client() else {
+                return Some(Err(ShareError::Closed));
+            };
+            let deadline = deadline(&client);
+            return Some(
+                lease
+                    .start_call(deadline)
+                    .map(|call| (client, call, deadline)),
+            );
+        }
+        let (inherited, _) = self.inherited_leases.get(name)?;
+        let Some(client) = inherited.client() else {
+            return Some(Err(ShareError::Closed));
+        };
+        let deadline = deadline(&client);
+        Some(
+            inherited
+                .start_call(deadline)
+                .map(|call| (client, call, deadline)),
+        )
+    }
+
+    /// A subagent follows its parent's replacement under the inherited name: the parent's current membership for it,
+    /// if the parent still holds one. Never a launch or key check of its own.
+    pub async fn reinherit(&mut self, name: &str) -> bool {
+        if !self.inherited_leases.contains_key(name) {
+            return false;
+        }
+        let Some(parent) = self.shared_parent.upgrade() else {
+            return false;
+        };
+        let parent = parent.lock().await;
+        let settings = parent.share_settings(name).cloned();
+        let fresh = match parent.share_leases.get(name) {
+            Some(lease) => parent
+                .share_gates
+                .get(name)
+                .map(|gate| (lease.inherit(), gate.clone())),
+            None => parent.inherited_leases.get(name).cloned(),
+        };
+        drop(parent);
+        match fresh {
+            Some(link) => {
+                self.inherited_leases.insert(name.to_owned(), link);
+                match settings {
+                    Some(settings) => self.inherited_settings.insert(name.to_owned(), settings),
+                    None => self.inherited_settings.remove(name),
+                };
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The child must also unregister these names from its own bridge.
+    pub fn take_retired_shared_servers(&mut self) -> Vec<String> {
+        let mut removed = Vec::new();
+        self.shared_clients.retain(|name, client| {
+            if !client.is_retired() {
+                return true;
+            }
+            if !self.owned_clients.contains_key(name) {
+                removed.push(name.clone());
+            }
+            false
+        });
+        for name in &removed {
+            self.forget_server(name);
+        }
+        self.pending_replacements.extend(removed.iter().cloned());
+        removed
+    }
+
+    /// A parent can publish a replacement after the child has already dropped the old tools.
+    pub async fn reimport_shared_clients(&mut self) -> Vec<(McpServerName, Arc<McpClient>)> {
+        let mut replacements = Vec::new();
+        if self.pending_replacements.is_empty() {
+            return replacements;
+        }
+        let Some(parent) = self.shared_parent.upgrade() else {
+            self.pending_replacements.clear();
+            return replacements;
+        };
+        let parent = parent.lock().await;
+        self.pending_replacements.retain(|name| {
+            if self.configs.iter().any(|c| mcp_server_name(c) == name) {
+                return false;
+            }
+            if let Some(client) = parent.get_client(name).filter(|c| !c.is_retired()) {
+                self.shared_clients.insert(name.clone(), client.clone());
+                replacements.push((name.clone(), client.clone()));
+                return false;
+            }
+            parent.configs.iter().any(|c| mcp_server_name(c) == name)
+        });
+        replacements
     }
 
     /// Diff-based config update: only tears down servers whose config changed or were removed, keeps healthy unchanged servers alive.
@@ -744,6 +1066,19 @@ impl McpState {
                 None => removed.push(name.to_string()),
                 Some(new_json) if new_json != old_json => {
                     removed.push(name.to_string());
+                }
+                // R-144 (1): a cached server whose handshake has not been reconciled is restarted, not kept: the
+                // cancelled init will never reconcile it, and the next init skips every published client.
+                // F2 A2: a server that starts on first use waits for no init, so it is retained like a Ready one.
+                Some(_)
+                    if self.cached.contains(*name)
+                        && !self
+                            .owned_clients
+                            .get(name)
+                            .is_some_and(|c| c.starts_on_first_use()) =>
+                {
+                    removed.push(name.to_string());
+                    added.push(name.to_string());
                 }
                 Some(_) => retained.push(name.to_string()),
             }
@@ -901,7 +1236,8 @@ impl McpState {
     }
 
     /// Explicit-instant twin of [`Self::record_unreachable_failure`] so tests can place a candidate inside or beyond the cooldown window.
-    fn record_unreachable_failure_at(
+    #[doc(hidden)]
+    pub fn record_unreachable_failure_at(
         &mut self,
         name: &str,
         detail: String,
@@ -1035,6 +1371,35 @@ impl McpState {
         self.init_progress.handshaking_servers().cloned().collect()
     }
 
+    /// F2 A1 (L-265): every server still handshaking already has its tools from the cache (true when none is).
+    pub fn all_handshaking_cached(&self) -> bool {
+        // F2 A2: a re-init starts with the idle deferred servers already in `cached`, so before it has named its own
+        // servers an empty set must not read as "nothing left to wait for".
+        self.handshaking_servers_count() > 0
+            && self
+                .handshaking_servers_iter()
+                .all(|name| self.cached.contains(name))
+    }
+
+    /// F2 A2: `server` reported `Ready`. When that was the first start of a deferred server, it stops being `cached`
+    /// and `true` is returned: the caller re-lists it, which reconciles its cached tools with the live list. `false`
+    /// for an eager cached server (init reconciles it) and for a predecessor's late event. A subagent asks this about
+    /// the clients it inherited (R-258 (2)).
+    pub async fn settle_deferred_start(&mut self, server: &str) -> bool {
+        let Some(client) = self.get_client(server) else {
+            return false;
+        };
+        if !client.starts_on_first_use()
+            || !self.cached.contains(server)
+            || client.state_kind().await != ClientStateKind::Ready
+        {
+            return false;
+        }
+        self.cached.remove(server);
+        self.relist_after_settle.remove(server);
+        true
+    }
+
     /// Number of in-flight per-server handshakes.
     pub fn handshaking_servers_count(&self) -> usize {
         self.init_progress.handshaking_count()
@@ -1062,14 +1427,35 @@ impl McpState {
         )
     }
 
+    /// F2-SHARE (R-442 (1)): every client this session reaches, for reading what a client knows without sending
+    /// (instructions, timeouts, names): [`Self::all_clients`] plus the pooled clients behind this session's leases and
+    /// its parent's. Anything that SENDS to a pooled one goes through [`start_gated_pooled_call`].
+    pub fn session_clients(&self) -> Vec<(McpServerName, Arc<McpClient>)> {
+        self.all_clients()
+            .map(|(name, client)| (name.clone(), Arc::clone(client)))
+            .chain(self.pooled_clients())
+            .collect()
+    }
+
     /// Import shared clients from a parent pool snapshot.
     /// Clients whose name collides with an agent-definition-owned server are skipped (the owned server takes priority).
     pub fn import_shared_clients(&mut self, pool: &SharedMcpPool) {
+        self.shared_parent = pool.parent.clone();
         let config_names: std::collections::HashSet<&str> =
             self.configs.iter().map(mcp_server_name).collect();
         for (name, client) in &pool.clients {
             if !config_names.contains(name.as_str()) {
                 self.shared_clients.insert(name.clone(), Arc::clone(client));
+            }
+        }
+        for (name, link) in &pool.leases {
+            if !config_names.contains(name.as_str()) && !self.owned_clients.contains_key(name) {
+                self.inherited_leases.insert(name.clone(), link.clone());
+                self.inherited_unlisted.insert(name.clone());
+                if let Some(settings) = pool.settings.get(name) {
+                    self.inherited_settings
+                        .insert(name.clone(), settings.clone());
+                }
             }
         }
     }
@@ -1079,23 +1465,60 @@ impl McpState {
 ///
 /// The HashMap is cloned (cheap, values are `Arc<McpClient>`), so the subagent's map is independent of the parent's.
 /// The `Arc<McpClient>` entries are shared: both parent and child use the same transport.
-/// This is intentionally snapshot-based, not live-updating.
+/// Only a retired client's replacement can be imported later, under the same inherited name.
 #[derive(Clone)]
 pub struct SharedMcpPool {
+    parent: std::sync::Weak<Mutex<McpState>>,
     clients: HashMap<McpServerName, Arc<McpClient>>,
+    /// F2-SHARE: the parent's pooled memberships, as links that never keep them alive.
+    leases: HashMap<McpServerName, (crate::share_pool::InheritedLease, DeferredStartCheck)>,
+    /// The parent's own call settings for those memberships (R-442 (3)).
+    settings: HashMap<McpServerName, PooledCallSettings>,
     configs: Vec<acp::McpServer>,
     meta_config_map: McpMetaConfigMap,
 }
 
 impl SharedMcpPool {
+    pub async fn snapshot(parent: &Arc<Mutex<McpState>>) -> Option<Self> {
+        let state = parent.lock().await;
+        if state.owned_clients.is_empty()
+            && state.shared_clients.is_empty()
+            && state.share_leases.is_empty()
+            && state.inherited_leases.is_empty()
+        {
+            return None;
+        }
+        let mut pool = Self::from_state(&state);
+        pool.parent = Arc::downgrade(parent);
+        Some(pool)
+    }
+
     /// Create a snapshot from an existing `McpState`.
     /// Captures both owned and shared clients (deduped, owned wins).
     pub fn from_state(state: &McpState) -> Self {
+        let clients: HashMap<McpServerName, Arc<McpClient>> = state
+            .all_clients()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        let leases = state
+            .share_leases
+            .iter()
+            .filter_map(|(name, lease)| {
+                let gate = state.share_gates.get(name)?;
+                Some((name.clone(), (lease.inherit(), gate.clone())))
+            })
+            .chain(state.inherited_leases.clone())
+            .filter(|(name, _)| !clients.contains_key(name))
+            .collect::<HashMap<_, _>>();
+        let settings = leases
+            .keys()
+            .filter_map(|name| Some((name.clone(), state.share_settings(name)?.clone())))
+            .collect();
         Self {
-            clients: state
-                .all_clients()
-                .map(|(k, v)| (k.clone(), Arc::clone(v)))
-                .collect(),
+            parent: Default::default(),
+            clients,
+            leases,
+            settings,
             configs: state.configs.clone(),
             meta_config_map: state.meta_config_map.clone(),
         }
@@ -1106,15 +1529,18 @@ impl SharedMcpPool {
     }
 
     pub fn len(&self) -> usize {
-        self.clients.len()
+        self.clients.len() + self.leases.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.clients.is_empty()
+        self.clients.is_empty() && self.leases.is_empty()
     }
 
     pub fn server_names(&self) -> impl Iterator<Item = &str> {
-        self.clients.keys().map(String::as_str)
+        self.clients
+            .keys()
+            .chain(self.leases.keys())
+            .map(String::as_str)
     }
 
     pub fn configs(&self) -> &[acp::McpServer] {
@@ -1132,6 +1558,7 @@ impl SharedMcpPool {
     /// In the subagent inheritance path this is fine because `import_shared_clients` only iterates `clients`.
     pub fn retain_clients(&mut self, predicate: impl Fn(&str) -> bool) {
         self.clients.retain(|name, _| predicate(name));
+        self.leases.retain(|name, _| predicate(name));
     }
 }
 
@@ -1182,7 +1609,7 @@ const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 6000;
 const HTTP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long a stdio server gets to exit after its transport closes before its process group is killed.
-const STDIO_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+pub(crate) const STDIO_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 /// Bound on writing a dropped call's `notifications/cancelled`, so a child that stopped reading stdin cannot keep the service alive.
 const CANCEL_NOTIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -1426,6 +1853,115 @@ fn init_error_has_typed_auth_status(err: &ClientInitializeError) -> bool {
         }),
         _ => false,
     }
+}
+
+/// F2-SHARE (R-442 (3)): one session's own settings for its calls to a pooled server, resolved as a private client of
+/// it would resolve them (`_meta` over the session's config over the defaults). Two sessions may differ; each call
+/// uses its own session's.
+#[derive(Clone, Debug)]
+pub struct PooledCallSettings {
+    tool_timeout_sec: u64,
+    tool_timeouts: HashMap<ToolName, u64>,
+    expose_image_base64: bool,
+}
+
+impl PooledCallSettings {
+    pub fn resolve(
+        overrides: Option<&McpClientTimeoutOverrides>,
+        meta_config: Option<&McpServerMetaConfig>,
+    ) -> Self {
+        let (_, tool_timeout_sec, tool_timeouts) = McpClient::load_timeouts(overrides, meta_config);
+        Self {
+            tool_timeout_sec,
+            tool_timeouts,
+            expose_image_base64: McpClient::load_expose_image_base64(overrides, meta_config),
+        }
+    }
+
+    pub fn tool_timeout_for(&self, tool: &str) -> u64 {
+        self.tool_timeouts
+            .get(tool)
+            .copied()
+            .unwrap_or(self.tool_timeout_sec)
+    }
+
+    /// The timeout for a call to `tool`, or for a request that names no tool (a resource).
+    pub fn timeout_for(&self, tool: Option<&str>) -> u64 {
+        tool.map_or(self.tool_timeout_sec, |tool| self.tool_timeout_for(tool))
+    }
+}
+
+/// F2-SHARE (R-442 (1)): a counted call on this session's lease for `server`, or on its parent's, for a request outside
+/// the model's tool path (a direct or hook call to `tool`, a resource when `None`). The session's gate runs first, off
+/// the session thread and without its lock. The deadline follows this session's own settings (REVIEW-2 item 1), as a
+/// model call's does. `None`: no pooled server of that name here.
+#[allow(clippy::type_complexity)]
+pub async fn start_gated_pooled_call(
+    state: &tokio::sync::Mutex<McpState>,
+    server: &str,
+    tool: Option<&str>,
+) -> Option<
+    Result<
+        (
+            Arc<McpClient>,
+            crate::share_pool::ShareCall,
+            tokio::time::Instant,
+        ),
+        String,
+    >,
+> {
+    let gate = state.lock().await.share_gate(server)?;
+    if let Err(reason) = check_share_gate(gate.clone(), server).await {
+        return Some(Err(reason));
+    }
+    let gated = tokio::time::Instant::now();
+    let mut state = state.lock().await;
+    // REVIEW-2 item 1: this session's own settings (its parent's for an inherited lease), as for a model call.
+    let timeout = |state: &McpState| {
+        let own = state.share_settings(server).cloned();
+        move |c: &McpClient| match (own, tool) {
+            (Some(own), tool) => own.timeout_for(tool),
+            (None, Some(tool)) => c.tool_timeout_for(tool),
+            (None, None) => c.tool_timeout_sec(),
+        }
+    };
+    // A subagent follows its parent's replacement under the inherited name, as a model call does.
+    let started = match state.start_pooled_call(server, timeout(&state)) {
+        Some(Err(_)) if state.reinherit(server).await => {
+            state.start_pooled_call(server, timeout(&state))
+        }
+        started => started,
+    };
+    drop(state);
+    // REVIEW-2 item 2: a call that waited for the session lock after its gate checks again before anything is sent, as
+    // a model call does; dropping the counted call on a refusal sends nothing.
+    if let Some(Ok(_)) = &started
+        && gated.elapsed() > SHARE_GATE_FRESH
+        && let Err(reason) = check_share_gate(gate, server).await
+    {
+        return Some(Err(reason));
+    }
+    started.map(|started| started.map_err(|e| e.to_string()))
+}
+
+/// How long a passed gate counts for a pooled call; a call that waited longer before it was counted checks again.
+const SHARE_GATE_FRESH: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// F2-SHARE: run a lease's live check on the blocking pool. `Err` names why this session may send nothing new.
+pub async fn check_share_gate(gate: DeferredStartCheck, server: &str) -> Result<(), String> {
+    let name = server.to_string();
+    let verdict = tokio::task::spawn_blocking(move || gate(&name))
+        .await
+        .unwrap_or_else(|_| Some("the check failed".to_string()));
+    match verdict {
+        None => Ok(()),
+        Some(reason) => Err(format!("MCP server '{server}' cannot be called: {reason}")),
+    }
+}
+
+/// The failure kind of a local stdio start that never had a client of its own (F2-SHARE fallback).
+pub fn stdio_start_failure_kind(error: &McpError) -> McpFailureKind {
+    classify_start_failure(error, false, false)
 }
 
 /// The classification order for a failed start (shared by every push; see [`McpClient::start_failure_kind`]).
@@ -1727,22 +2263,88 @@ impl fuigo_tool_runtime::Tool for McpErasedTool {
             auth_retry = tracing::field::Empty,
         ));
         let mcp_call_start = std::time::Instant::now();
-        let state_lock_span = region!("mcp.state_lock", Parent::Explicit(call_span.span()));
-        let (client, event_writer, progress_sink) = {
+        // F2-SHARE: revoked, disabled or untrusted refuses every new pooled call; the check reads the stores off the
+        // session thread, before the call is counted.
+        let gate = {
             let state = self.tool.mcp_state.lock().await;
-            let c = Arc::clone(state.get_client(&self.tool.server_name).ok_or_else(|| {
+            match state.get_client(&self.tool.server_name) {
+                Some(_) => None,
+                None => state.share_gate(&self.tool.server_name),
+            }
+        };
+        let gated = match &gate {
+            Some(gate) => {
+                check_share_gate(gate.clone(), &self.tool.server_name)
+                    .await
+                    .map_err(|reason| {
+                        fuigo_tool_runtime::ToolError::custom("process_manager", reason)
+                    })?;
+                Some(std::time::Instant::now())
+            }
+            None => None,
+        };
+        let state_lock_span = region!("mcp.state_lock", Parent::Explicit(call_span.span()));
+        let (client, shared, event_writer, progress_sink, own) = {
+            let mut state = self.tool.mcp_state.lock().await;
+            let not_found = || {
                 fuigo_tool_runtime::ToolError::custom(
                     "process_manager",
                     format!("MCP server '{}' not found", self.tool.server_name),
                 )
-            })?);
-            (c, state.event_writer().clone(), state.progress_sink())
+            };
+            // F2-SHARE (R-442 (3)): this session's own timeouts and image setting count for its pooled calls.
+            let own = state.share_settings(&self.tool.server_name).cloned();
+            let (c, shared) = match state.get_client(&self.tool.server_name) {
+                Some(c) => (Arc::clone(c), None),
+                // F2-SHARE: the call is counted against the live generation under this lock; the lock is released
+                // before anything is sent.
+                None => {
+                    let server = &self.tool.server_name;
+                    let timeout = |c: &McpClient| match &own {
+                        Some(own) => own.tool_timeout_for(&self.tool.name),
+                        None => c.tool_timeout_for(&self.tool.name),
+                    };
+                    // A subagent follows its parent's replacement under the inherited name; nothing was sent yet.
+                    let started = match state.start_pooled_call(server, timeout) {
+                        Some(Err(_)) if state.reinherit(server).await => {
+                            state.start_pooled_call(server, timeout)
+                        }
+                        started => started,
+                    };
+                    let (c, call, deadline) = started.ok_or_else(not_found)?.map_err(|e| {
+                        fuigo_tool_runtime::ToolError::custom("process_manager", e.to_string())
+                    })?;
+                    (c, Some((call, deadline)))
+                }
+            };
+            (
+                c,
+                shared,
+                state.event_writer().clone(),
+                state.progress_sink(),
+                own.filter(|_| state.get_client(&self.tool.server_name).is_none()),
+            )
         };
         state_lock_span.close();
+        // REVIEW-1 item 9: a pooled call that waited after its gate (for this lock) runs the gate again before anything
+        // is sent; dropping the counted call on a refusal sends nothing. One that did not wait pays nothing more.
+        if let (Some(gate), Some(at), Some(_)) = (gate, gated, shared.as_ref())
+            && at.elapsed() > SHARE_GATE_FRESH
+        {
+            check_share_gate(gate, &self.tool.server_name)
+                .await
+                .map_err(|reason| {
+                    fuigo_tool_runtime::ToolError::custom("process_manager", reason)
+                })?;
+        }
+        let shared = shared.as_ref().map(|(call, deadline)| (call, *deadline));
 
         let server = &self.tool.server_name;
         let tool = &self.tool.name;
-        let tool_timeout = client.tool_timeout_for(tool);
+        let tool_timeout = own.as_ref().map_or_else(
+            || client.tool_timeout_for(tool),
+            |own| own.tool_timeout_for(tool),
+        );
         let qualified_name = format!("{}{}{}", server, MCP_TOOL_NAME_DELIMITER, tool);
         event_writer.emit(fuigo_session_events::Event::McpToolCallStarted {
             server_name: server.clone(),
@@ -1763,11 +2365,30 @@ impl fuigo_tool_runtime::Tool for McpErasedTool {
         });
         let dispatch = async {
             match self
-                .try_call_tool(&client, &raw, &mut reconnect_attempted, &mut is_timeout, ew)
+                .try_call_tool_with(
+                    &client,
+                    &raw,
+                    &mut reconnect_attempted,
+                    &mut is_timeout,
+                    ew,
+                    shared,
+                )
                 .await
             {
                 Ok(result) => Ok(result),
-                Err(first_err) if client.has_auth() => {
+                Err(first_err) if !client.pooled && client.has_auth() => {
+                    // R-144 (3): a server removed or restarted since `run` looked it up gets no re-auth retry; the
+                    // retry would send on the old client.
+                    let still_published = self
+                        .tool
+                        .mcp_state
+                        .lock()
+                        .await
+                        .get_client(server)
+                        .is_some_and(|c| Arc::ptr_eq(c, &client));
+                    if !still_published {
+                        return Err(first_err);
+                    }
                     auth_retry_attempted = true;
                     let reauth_ok = client.force_reauth(false).await;
                     ew.emit(fuigo_session_events::Event::McpAuthRetry {
@@ -1794,6 +2415,20 @@ impl fuigo_tool_runtime::Tool for McpErasedTool {
                     }
                 }
                 Err(e) => Err(e),
+            }
+        };
+        let dispatch = async {
+            // F2-SHARE: a retired, revoked or closed generation ends the wait; nothing is sent again.
+            match shared {
+                Some((call, _)) => tokio::select! {
+                    biased;
+                    _ = call.cancelled() => Err(fuigo_tool_runtime::ToolError::custom(
+                        "process_manager",
+                        "Shared call ended before a result was known",
+                    )),
+                    result = dispatch => result,
+                },
+                None => dispatch.await,
             }
         };
         let dispatch_result = match progress_binding {
@@ -1839,7 +2474,10 @@ impl fuigo_tool_runtime::Tool for McpErasedTool {
                 .join("\n");
             ToolOutput::MCP(MCPOutput::errored(tool.clone(), server.clone(), error_msg))
         } else {
-            let expose_base64 = client.expose_image_base64();
+            let expose_base64 = own.as_ref().map_or_else(
+                || client.expose_image_base64(),
+                |own| own.expose_image_base64,
+            );
             let parts: Vec<String> = call_result
                 .content
                 .into_iter()
@@ -1874,6 +2512,8 @@ impl fuigo_tool_runtime::Tool for McpErasedTool {
             mcp_out.reconnect_attempted = reconnect_attempted;
             mcp_out.is_timeout = is_timeout;
         }
+        // R-449: a TUI that draws thumbnails shows the result's first image; it finds the file by call id.
+        fuigo_tools::util::mcp_truncate::attach_preview_image(&output, &ctx).await;
 
         let success = !is_error;
         let duration_ms = mcp_call_start.elapsed().as_millis() as u64;
@@ -1947,10 +2587,12 @@ fn should_recover_mcp_error(code: i32) -> bool {
 }
 
 /// Recovers transport errors, and an HTTP `McpError` once per dispatch except deterministic client codes and auth-class errors.
-/// A rebuild reuses stale creds, so auth is routed to the re-auth paths instead.
+/// A rebuild reuses stale creds, so auth is routed to the re-auth paths instead, except for a client with a
+/// `headers_helper`: its rebuild runs the helper again, so one rebuild is how it gets fresh creds.
 fn should_recover_service_error(
     err: &ServiceError,
     is_http: bool,
+    has_headers_helper: bool,
     reconnect_attempted: bool,
 ) -> bool {
     is_retriable_transport_error(err)
@@ -1959,8 +2601,11 @@ fn should_recover_service_error(
             ServiceError::McpError(e)
                 if is_http
                     && !reconnect_attempted
-                    && should_recover_mcp_error(e.code.0)
-                    && !is_auth_rejection_message(e.message.as_ref())
+                    && if is_auth_rejection_message(e.message.as_ref()) {
+                        has_headers_helper
+                    } else {
+                        should_recover_mcp_error(e.code.0)
+                    }
         )
 }
 
@@ -1997,7 +2642,28 @@ impl McpErasedTool {
         is_timeout: &mut bool,
         ew: &fuigo_session_events::EventWriter,
     ) -> Result<rmcp::model::CallToolResult, fuigo_tool_runtime::ToolError> {
-        let tool_timeout = client.tool_timeout_for(&self.tool.name);
+        self.try_call_tool_with(client, raw, reconnect_attempted, is_timeout, ew, None)
+            .await
+    }
+
+    /// [`Self::try_call_tool`]; `shared` is the counted call and its deadline for a pooled client (F2-SHARE).
+    async fn try_call_tool_with(
+        &self,
+        client: &Arc<McpClient>,
+        raw: &serde_json::Value,
+        reconnect_attempted: &mut bool,
+        is_timeout: &mut bool,
+        ew: &fuigo_session_events::EventWriter,
+        shared: Option<(&crate::share_pool::ShareCall, tokio::time::Instant)>,
+    ) -> Result<rmcp::model::CallToolResult, fuigo_tool_runtime::ToolError> {
+        // F2-SHARE (R-442 (3)): a pooled call runs to the deadline its own session's timeout set.
+        let tool_timeout = match shared {
+            Some((_, deadline)) => deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_secs_f64()
+                .ceil() as u64,
+            None => client.tool_timeout_for(&self.tool.name),
+        };
         let timeout_duration = std::time::Duration::from_secs(tool_timeout);
         let mut params = CallToolRequestParams::new(self.tool.name.clone());
         params.arguments = raw.as_object().cloned();
@@ -2018,6 +2684,7 @@ impl McpErasedTool {
                     reconnect_attempted,
                     is_timeout,
                     ew,
+                    shared,
                 )
                 .await?;
             let input_required = match response {
@@ -2027,6 +2694,12 @@ impl McpErasedTool {
                     return Ok(call_result);
                 }
                 rmcp::model::CallToolResponse::InputRequired(input_required) => {
+                    if client.pooled {
+                        return Err(fuigo_tool_runtime::ToolError::custom(
+                            "process_manager",
+                            "Shared servers cannot request input",
+                        ));
+                    }
                     call.note_input_required();
                     input_required
                 }
@@ -2100,11 +2773,42 @@ impl McpErasedTool {
         reconnect_attempted: &mut bool,
         is_timeout: &mut bool,
         ew: &fuigo_session_events::EventWriter,
+        shared: Option<(&crate::share_pool::ShareCall, tokio::time::Instant)>,
     ) -> Result<rmcp::model::CallToolResponse, fuigo_tool_runtime::ToolError> {
+        // R-144 (3), R-149 (4): a call that parks on a handshake (F2 A1 tool cache) sends only if its client is the
+        // one published for this server after the park; a server removed or restarted meanwhile (even between `run`'s
+        // lookup and here) fails the call instead.
+        let published = async || {
+            self.tool
+                .mcp_state
+                .lock()
+                .await
+                .get_client(&self.tool.server_name)
+                .is_some_and(|c| Arc::ptr_eq(c, client))
+        };
+        // F2-SHARE: a pooled client is never published in this session's map; its lease was checked when the call was
+        // counted, and the send rechecks it on every poll.
+        let watch =
+            shared.is_none() && !matches!(client.state_kind().await, ClientStateKind::Ready);
+        if client.pooled && shared.is_none() {
+            return Err(fuigo_tool_runtime::ToolError::custom(
+                "process_manager",
+                "Shared calls require a live lease",
+            ));
+        }
         let mcp_service = client
             .ensure_initialized()
             .await
             .map_err(|e| fuigo_tool_runtime::ToolError::custom("process_manager", e.to_string()))?;
+        if watch && !published().await {
+            return Err(fuigo_tool_runtime::ToolError::custom(
+                "process_manager",
+                format!(
+                    "MCP server '{}' was removed or restarted before its handshake finished",
+                    self.tool.server_name
+                ),
+            ));
+        }
         // P194 (U16): `call_tool_cancel_aware` races the deadline itself and sends `notifications/cancelled`
         // from a bounded task; `CancelOnDrop` does the same when the turn drops this future first.
         let service_id = mcp_service.service().service_id();
@@ -2113,6 +2817,7 @@ impl McpErasedTool {
             &mcp_service,
             params.clone(),
             Some(timeout_duration),
+            shared,
             |request_id| call.bind_send(service_id, request_id),
         )
         .await;
@@ -2120,11 +2825,13 @@ impl McpErasedTool {
         match result {
             Ok(response) => Ok(response),
             Err(service_err)
-                if should_recover_service_error(
-                    &service_err,
-                    client.is_http(),
-                    *reconnect_attempted,
-                ) =>
+                if !client.pooled
+                    && should_recover_service_error(
+                        &service_err,
+                        client.is_http(),
+                        client.has_headers_helper(),
+                        *reconnect_attempted,
+                    ) =>
             {
                 self.recover_and_retry(
                     client,
@@ -2271,9 +2978,13 @@ impl McpErasedTool {
         };
         let service_id = mcp_service.service().service_id();
         call.begin_send();
-        match send_tool_call(&mcp_service, params, Some(timeout_duration), |request_id| {
-            call.bind_send(service_id, request_id)
-        })
+        match send_tool_call(
+            &mcp_service,
+            params,
+            Some(timeout_duration),
+            None,
+            |request_id| call.bind_send(service_id, request_id),
+        )
         .await
         {
             Ok(response) => Ok(response),
@@ -2309,7 +3020,7 @@ pub async fn call_tool_cancel_aware(
     params: CallToolRequestParams,
     timeout: Option<std::time::Duration>,
 ) -> Result<rmcp::model::CallToolResponse, ServiceError> {
-    send_tool_call(service, params, timeout, |_| {}).await
+    send_tool_call(service, params, timeout, None, |_| {}).await
 }
 
 /// [`call_tool_cancel_aware`], passing the request's rmcp id to `on_sent` once it is sent.
@@ -2317,6 +3028,7 @@ async fn send_tool_call(
     service: &McpService,
     params: CallToolRequestParams,
     timeout: Option<std::time::Duration>,
+    shared: Option<(&crate::share_pool::ShareCall, tokio::time::Instant)>,
     on_sent: impl FnOnce(&rmcp::model::RequestId),
 ) -> Result<rmcp::model::CallToolResponse, ServiceError> {
     use rmcp::model::{CallToolRequest, CallToolResponse, ClientRequest, ServerResult};
@@ -2331,13 +3043,23 @@ async fn send_tool_call(
                 .claim(service.service().progress_generation(), binding)
         })
         .ok();
-    let handle = service
-        .peer()
-        .send_cancellable_request(
-            ClientRequest::CallToolRequest(CallToolRequest::new(params)),
-            PeerRequestOptions::no_options(),
-        )
-        .await?;
+    let enqueue = service.peer().send_cancellable_request(
+        ClientRequest::CallToolRequest(CallToolRequest::new(params)),
+        PeerRequestOptions::no_options(),
+    );
+    let handle = if let Some((call, deadline)) = shared {
+        // A full peer queue can yield. Recheck on every poll, including the one that sends.
+        tokio::pin!(enqueue);
+        std::future::poll_fn(|cx| {
+            if !call.can_send(deadline) {
+                return std::task::Poll::Ready(Err(ServiceError::TransportClosed));
+            }
+            enqueue.as_mut().poll(cx)
+        })
+        .await?
+    } else {
+        enqueue.await?
+    };
     // Map this request's progress token to the owning tool call until the call settles, however it ends.
     let progress = claim.map(|claim| claim.bind(handle.progress_token.clone()));
     on_sent(&handle.id);
@@ -2390,7 +3112,15 @@ impl Drop for CancelOnDrop {
             return;
         };
         // Drop is synchronous; the notification goes out from a spawned task.
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        let runtime = self
+            .service
+            .service()
+            .pool_runtime
+            .as_ref()
+            .map_or_else(tokio::runtime::Handle::try_current, |runtime| {
+                Ok(runtime.clone())
+            });
+        let Ok(runtime) = runtime else {
             tracing::debug!(
                 ?request_id,
                 "MCP call dropped outside a runtime; cancel not sent"
@@ -2610,10 +3340,12 @@ async fn probe_anonymous_access(
     // Redirects are not followed: a gateway that redirects an anonymous POST to a login page is challenging, not accepting
     // reqwest 0.13; the policy chokepoint is typed for 0.12 and cannot wrap this builder.
     #[allow(clippy::disallowed_methods)]
-    let client = match with_extra_root_certificates(reqwest::Client::builder())
-        .timeout(ANONYMOUS_ACCESS_PROBE_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    let client = match with_extra_root_certificates(fuigo_extra_ca::proxy_gate!(
+        reqwest::Client::builder()
+    ))
+    .timeout(ANONYMOUS_ACCESS_PROBE_TIMEOUT)
+    .redirect(reqwest::redirect::Policy::none())
+    .build()
     {
         Ok(client) => client,
         Err(e) => {
@@ -2770,11 +3502,15 @@ pub struct HttpConfig {
     /// `bearer_token_file` from the user's own config: read again for every request. Config supplies the credential,
     /// so no `Authorization` header may also be set (judged at spawn) and OAuth discovery is skipped.
     pub bearer_token_file: Option<crate::bearer_token_file::BearerTokenFile>,
+    /// `headers_helper` (L-107): a command whose JSON output adds this server's headers, run at every transport build
+    /// (so also on recovery after an auth rejection). It supplies the credential, so OAuth discovery is skipped.
+    pub headers_helper: Option<String>,
 }
 
 impl HttpConfig {
     fn has_authorization_header(&self) -> bool {
         self.bearer_token_file.is_some()
+            || self.headers_helper.is_some()
             || self
                 .headers
                 .iter()
@@ -2813,6 +3549,8 @@ where
     broken: Arc<std::sync::atomic::AtomicBool>,
     server_name: String,
     event_writer: fuigo_session_events::EventWriter,
+    shared_failure: Option<tokio_util::sync::CancellationToken>,
+    initialize_id: Option<serde_json::Value>,
 }
 
 /// Max bytes of an offending line copied into the decode-error event.
@@ -2882,6 +3620,8 @@ where
             broken: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             server_name,
             event_writer,
+            shared_failure: None,
+            initialize_id: None,
         }
     }
 
@@ -2891,6 +3631,10 @@ where
     /// explicit `${FUIGO_API_KEY}` reference). The cap never cuts through a recorded credential (the cut moves past
     /// it, so the whole value is there to match), and the log and `events.jsonl` sinks replace it.
     fn record_decode_error(&self, line: &[u8], err: &serde_json::Error) {
+        if self.shared_failure.is_some() {
+            tracing::warn!("Skipping undecodable shared MCP output");
+            return;
+        }
         let text = String::from_utf8_lossy(line);
         let (kept, _) =
             fuigo_telemetry::sent_credentials::truncate_chars(&text, DECODE_ERROR_SAMPLE_LEN);
@@ -2923,6 +3667,12 @@ where
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
         let lock = self.write.clone();
         let broken = self.broken.clone();
+        let failure = self.shared_failure.clone();
+        if self.initialize_id.is_some() {
+            self.initialize_id = serde_json::to_value(&item)
+                .ok()
+                .and_then(|frame| frame.get("id").cloned());
+        }
         // P194 r2 (U16): rmcp offers no way to abort an in-flight notification write (its serve loop keeps the send
         // task in a private `JoinSet`, rmcp 3.2.0 `service.rs:1527-1533`), so the bound lives here, in the writer.
         let is_cancel = matches!(
@@ -2960,30 +3710,45 @@ where
                     )),
                 }
             };
-            if !is_cancel {
-                return write_line.await;
-            }
-            match tokio::time::timeout(CANCEL_NOTIFY_TIMEOUT, write_line).await {
-                Ok(result) => result,
-                Err(_) => {
-                    // The aborted write released the mutex. Close the writer (the server sees EOF) so later
-                    // sends fail at once instead of queueing behind a pipe nobody reads.
-                    broken.store(true, Ordering::Release);
-                    if let Ok(mut guard) = lock.try_lock() {
-                        drop(guard.take());
+            let result = if !is_cancel {
+                write_line.await
+            } else {
+                match tokio::time::timeout(CANCEL_NOTIFY_TIMEOUT, write_line).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        // The aborted write released the mutex. Close the writer (the server sees EOF) so later
+                        // sends fail at once instead of queueing behind a pipe nobody reads.
+                        broken.store(true, Ordering::Release);
+                        if let Ok(mut guard) = lock.try_lock() {
+                            drop(guard.take());
+                        }
+                        Err(closed())
                     }
-                    Err(closed())
                 }
+            };
+            if result.is_err()
+                && let Some(failure) = failure
+            {
+                failure.cancel();
             }
+            result
         }
     }
 
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
         loop {
             match self.read.read_until(b'\n', &mut self.partial_line).await {
-                Ok(0) => return None, // genuine end-of-stream
+                Ok(0) => {
+                    if let Some(failure) = &self.shared_failure {
+                        failure.cancel();
+                    }
+                    return None;
+                }
                 Ok(_) => {}
                 Err(e) => {
+                    if let Some(failure) = &self.shared_failure {
+                        failure.cancel();
+                    }
                     tracing::debug!(
                         server = %self.server_name,
                         error = %e,
@@ -3003,6 +3768,39 @@ where
                 continue;
             }
 
+            if let Some(initialize_id) = &self.initialize_id {
+                // rmcp logs unexpected startup requests, including their parameters.
+                let Ok(frame) = serde_json::from_slice::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                if let Some(method) = frame.get("method") {
+                    if let Some(id) = frame.get("id") {
+                        let reply = if method == "ping" {
+                            serde_json::json!({"jsonrpc":"2.0", "id":id, "result":{}})
+                        } else {
+                            serde_json::json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601,"message":"Unsupported request"}})
+                        };
+                        let mut bytes = serde_json::to_vec(&reply).ok()?;
+                        bytes.push(b'\n');
+                        let mut guard = self.write.lock().await;
+                        let writer = guard.as_mut()?;
+                        writer.write_all(&bytes).await.ok()?;
+                        writer.flush().await.ok()?;
+                    }
+                    continue;
+                }
+                if frame.get("id") != Some(initialize_id)
+                    || frame.get("error").is_some()
+                    || !frame["result"]["protocolVersion"].is_string()
+                    || !frame["result"]["serverInfo"].is_object()
+                    || !frame["result"]["capabilities"].is_object()
+                {
+                    return None;
+                }
+                let message = serde_json::from_value(frame).ok()?;
+                self.initialize_id = None;
+                return Some(message);
+            }
             match serde_json::from_slice::<RxJsonRpcMessage<RoleClient>>(&line) {
                 Ok(msg) => return Some(msg),
                 // The whole point: a single undecodable line must not collapse the transport; skip it and keep reading
@@ -3047,9 +3845,11 @@ where
 /// That avoids orphaning grandchildren (e.g. the `node` an `npx` started).
 pub struct SafeTokioChildProcess {
     child: Option<tokio::process::Child>,
+    owner: ProcessScope,
     /// Strong `Arc` owner; the scope holds only a `Weak`, dropped on reap.
     process_group: Option<Arc<ProcessGroup>>,
     transport: ResilientRwTransport<tokio::process::ChildStdout, tokio::process::ChildStdin>,
+    share_reap: Option<tokio::sync::oneshot::Sender<bool>>,
 }
 
 /// Holds a newly launched stdio child and its process group until ownership moves to [`SafeTokioChildProcess`].
@@ -3093,12 +3893,28 @@ impl SpawnGuard {
 impl Drop for SpawnGuard {
     fn drop(&mut self) {
         if let Some(group) = &self.process_group
-            && let Err(e) = group.kill()
+            && let Err(e) = group.kill_before_reap()
         {
             tracing::warn!("Error killing MCP child process group on spawn cancel: {e}");
         }
     }
 }
+
+// Starts may run in parallel, but revocation must see either no launch or an enrolled process.
+static STDIO_STARTS: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+
+pub fn revoke_stdio_access<T>(revoke: impl FnOnce() -> T) -> T {
+    let _guard = STDIO_STARTS.write();
+    revoke()
+}
+
+fn retire_scope(scope: &ProcessScope) {
+    revoke_stdio_access(|| scope.kill_all());
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("MCP server `{0}` was not started: {1}")]
+struct StartRefused(String, String);
 
 impl SafeTokioChildProcess {
     /// `server_name` and `event_writer` are passed to the transport.
@@ -3107,6 +3923,8 @@ impl SafeTokioChildProcess {
     async fn spawn(
         mut cmd: Command,
         scope: Option<&ProcessScope>,
+        owner: ProcessScope,
+        check: Option<DeferredStartCheck>,
         server_name: String,
         event_writer: fuigo_session_events::EventWriter,
     ) -> std::io::Result<(Self, Option<ChildStderr>)> {
@@ -3117,7 +3935,19 @@ impl SafeTokioChildProcess {
         // Launch the child on a background thread so the session thread is never blocked
         // Take ownership of its group in that same step so the returned guard owns the child from the moment it exists
         // See `SpawnGuard` for what happens if the launch is cancelled
+        let scope = scope.cloned();
+        let enrolled = owner.clone();
+        let name = server_name.clone();
         let mut guard = tokio::task::spawn_blocking(move || -> std::io::Result<SpawnGuard> {
+            let _gate = STDIO_STARTS.read();
+            let refused = |why| std::io::Error::other(StartRefused(name.clone(), why));
+            let mut scopes = scope.iter().chain(std::iter::once(&enrolled));
+            if scopes.clone().any(ProcessScope::is_closed) {
+                return Err(refused("it was removed or disabled".to_string()));
+            }
+            if let Some(reason) = check.as_ref().and_then(|check| check(&name)) {
+                return Err(refused(reason));
+            }
             #[allow(clippy::disallowed_methods)] // group ownership is taken below, in this task
             let child = cmd.spawn()?;
             // Best effort: without a group we can still clean up the child itself.
@@ -3134,7 +3964,14 @@ impl SafeTokioChildProcess {
                     None
                 }
             };
-            Ok(SpawnGuard::new(child, process_group))
+            let guard = SpawnGuard::new(child, process_group);
+            if let Some(group) = guard.process_group()
+                && scopes.any(|scope| !scope.register(group))
+            {
+                let _ = guard.disarm();
+                return Err(refused("session is closing".to_string()));
+            }
+            Ok(guard)
         })
         .await
         .map_err(|e| std::io::Error::other(format!("MCP spawn task failed: {e}")))??;
@@ -3150,26 +3987,14 @@ impl SafeTokioChildProcess {
             .take()
             .ok_or_else(|| std::io::Error::other("stdout was already taken"))?;
         let stderr = child.stderr.take();
-        // Tie this child to the spawning session: once that session closes, the child is cleaned up even if another session still holds the client
-        let scope_closed = match (scope, guard.process_group()) {
-            (Some(scope), Some(group)) => !scope.register(group),
-            _ => false,
-        };
-        if scope_closed {
-            // `register` already stopped the group when it found the session already closing
-            // So disarm the guard and fail fast rather than let its Drop stop the group a second time
-            let _ = guard.disarm();
-            return Err(std::io::Error::other(
-                "session is closing (process scope already reclaimed); MCP server not started",
-            ));
-        }
-
         let (child, process_group) = guard.disarm();
         Ok((
             Self {
                 child: Some(child),
+                owner,
                 process_group,
                 transport: ResilientRwTransport::new(stdout, stdin, server_name, event_writer),
+                share_reap: None,
             },
             stderr,
         ))
@@ -3190,6 +4015,25 @@ impl SafeTokioChildProcess {
     }
 
     async fn graceful_shutdown(&mut self) -> std::io::Result<()> {
+        if self.share_reap.is_some() {
+            let Some(child) = self.child.as_mut() else {
+                return Ok(());
+            };
+            let _ = tokio::time::timeout(STDIO_SHUTDOWN_GRACE, async {
+                let _ = self.transport.close().await;
+                while !fuigo_tty_utils::exited_unreaped(child) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            let signal = signal_shared_group(self.process_group.take());
+            let Some(reap) = self.share_reap.take() else {
+                return Ok(());
+            };
+            let result = reap_shared(child, signal, reap).await;
+            self.child = None;
+            return result;
+        }
         let Some(mut child) = self.child.take() else {
             return Ok(());
         };
@@ -3228,18 +4072,48 @@ impl SafeTokioChildProcess {
     }
 }
 
+fn signal_shared_group(group: Option<Arc<ProcessGroup>>) -> std::io::Result<()> {
+    group.map_or(Ok(()), |group| group.kill_before_reap())
+}
+
+async fn reap_shared(
+    child: &mut tokio::process::Child,
+    signal: std::io::Result<()>,
+    reap: tokio::sync::oneshot::Sender<bool>,
+) -> std::io::Result<()> {
+    if let Err(error) = signal {
+        tracing::warn!(%error, "Error signaling shared MCP process group");
+    }
+    // A group containing only an exited leader can report EPERM on Darwin.
+    let _ = child.start_kill();
+    let result = tokio::time::timeout(STDIO_SHUTDOWN_GRACE, child.wait())
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|wait| wait.map(|_| ()));
+    let _ = reap.send(result.is_ok());
+    result
+}
+
 impl Drop for SafeTokioChildProcess {
     fn drop(&mut self) {
         // Group teardown is synchronous, so do it first regardless of runtime.
-        self.kill_process_group();
+        let signal = if self.share_reap.is_some() {
+            signal_shared_group(self.process_group.take())
+        } else {
+            self.kill_process_group();
+            Ok(())
+        };
 
         let Some(mut child) = self.child.take() else {
             return;
         };
 
+        let share_reap = self.share_reap.take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                if let Err(e) = child.kill().await {
+                if let Some(reap) = share_reap {
+                    let _ = reap_shared(&mut child, signal, reap).await;
+                } else if let Err(e) = child.kill().await {
                     tracing::warn!("Error killing MCP child process: {e}");
                 }
             });
@@ -3261,7 +4135,9 @@ impl Drop for SafeTokioChildProcess {
                 };
 
                 rt.block_on(async move {
-                    if let Err(e) = child.kill().await {
+                    if let Some(reap) = share_reap {
+                        let _ = reap_shared(&mut child, signal, reap).await;
+                    } else if let Err(e) = child.kill().await {
                         tracing::warn!("Error killing MCP child process: {e}");
                     }
                 });
@@ -3324,7 +4200,31 @@ enum PendingTransport {
         server_id: String,
         invoker: Arc<dyn crate::acp_transport::AcpReverseInvoker>,
     },
+    /// F2 A2 (P-66): a stdio server whose process is not spawned yet; [`McpClient::try_handshake`] spawns it.
+    /// Rebuildable, so a failed or cancelled first start restores it (unlike the consumed Stdio child).
+    Deferred(Arc<StdioRecipe>),
 }
+
+/// Everything [`spawn_stdio`] needs, owned. `server` is the admitted launch object: a deferred start runs exactly what
+/// passed the gate at session start and reads no config again.
+struct StdioRecipe {
+    server: acp::McpServerStdio,
+    session_id: Option<String>,
+    event_writer: fuigo_session_events::EventWriter,
+    scope: Option<ProcessScope>,
+    /// Deferred only: the file `server.command` named when the session admitted it, so a file that appears earlier in
+    /// `PATH` before the first use is not run instead. `None` (not found then): looked up at the start, like an eager one.
+    program: Option<std::path::PathBuf>,
+    owner: ProcessScope,
+    /// See [`DeferredStartCheck`].
+    check: Option<DeferredStartCheck>,
+}
+
+/// Asked on the blocking pool before every stdio launch. `Some(why)` refuses it.
+pub type DeferredStartCheck = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// How long calls to a deferred server fail at once after a start made by a call failed.
+const DEFERRED_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A connected MCP service (rmcp's RunningService wrapped in Arc).
 /// Uses [`FuigoClientHandler`] rather than rmcp's default `ClientConfig` handler.
@@ -3547,6 +4447,7 @@ fn restorable_transport(pending: &PendingTransport) -> Option<PendingTransport> 
             server_id: server_id.clone(),
             invoker: invoker.clone(),
         }),
+        PendingTransport::Deferred(recipe) => Some(PendingTransport::Deferred(recipe.clone())),
         PendingTransport::Stdio(_) => None,
     }
 }
@@ -3575,10 +4476,14 @@ pub(crate) enum TransportKind {
 /// The one place that classifies a [`PendingTransport`]. See [`TransportKind`].
 fn transport_kind(pending: &PendingTransport) -> TransportKind {
     match pending {
-        PendingTransport::Stdio(_) => TransportKind::Stdio,
+        PendingTransport::Stdio(_) | PendingTransport::Deferred(_) => TransportKind::Stdio,
         PendingTransport::Acp { .. } => TransportKind::Acp,
         PendingTransport::Http(_) | PendingTransport::HttpAuth { .. } => TransportKind::Http,
     }
+}
+
+fn is_deferred_state(state: &ClientState) -> bool {
+    matches!(state, ClientState::Pending(PendingTransport::Deferred(_)))
 }
 
 /// Like [`restorable_transport`], but only for the HTTP transports whose sessions live on the
@@ -3620,6 +4525,7 @@ pub struct McpClient {
     /// Unique identity of this client *instance*. See [`Self::client_id`].
     client_id: u64,
     server_name: McpServerName,
+    pooled: bool,
     state: Mutex<ClientState>,
     /// Wakes [`Self::ensure_initialized`] callers that observed [`ClientState::Initializing`] and parked.
     /// Notified after each handshake attempt finishes (success **or** failure) and `state` has been updated.
@@ -3692,6 +4598,27 @@ pub struct McpClient {
     /// `parking_lot::Mutex` is sufficient because the lock is only ever held for the duration of a slot swap.
     /// The poller task uses an internal `Arc` clone of this mutex (the same memory) so it can clear the slot before `break`.
     liveness_handle: Arc<parking_lot::Mutex<Option<crate::liveness::TransportLivenessHandle>>>,
+    /// What the `headers_helper` gave on the last connect that ran it, until read by
+    /// [`Self::take_headers_helper_outcome`] (R-126 (5)).
+    headers_helper_outcome:
+        parking_lot::Mutex<Option<Result<(), crate::headers_helper::HeadersHelperError>>>,
+    /// F2 A1: the instructions from this server's tool-cache entry, returned by [`Self::server_instructions`]
+    /// while the client is not Ready, so the prompt preamble is the same cold and warm.
+    cached_instructions: parking_lot::Mutex<Option<String>>,
+    /// F2 A1 (R-149 (1)): the admission-stamp digest of the definition this client was launched from, set once by the
+    /// shell. A tool-cache write seals this client's list only under this digest, never the server's current one.
+    launch_digest: std::sync::OnceLock<String>,
+    /// F2 A2: the sealed tool list of a client built by [`Self::new_deferred`]; `None` for every other client.
+    deferred_tools: Option<Vec<rmcp::model::Tool>>,
+    /// F2 A2: when the last failed start of a deferred server happened, and why; see [`DEFERRED_RETRY_COOLDOWN`].
+    deferred_failure: parking_lot::Mutex<Option<(tokio::time::Instant, String)>>,
+    /// F2 A2 (R-258): this client replaced a crashed server; see [`Self::died_soon_after_revival`].
+    parked: std::sync::atomic::AtomicBool,
+    /// F2 A2: when a deferred server's first start succeeded.
+    deferred_started: parking_lot::Mutex<Option<tokio::time::Instant>>,
+    /// F2 A2: the session dropped this server (config change, toggle-off), so a holder of this `Arc` (a subagent, a
+    /// call already dispatched) must not start it.
+    stdio_scope: ProcessScope,
 }
 
 /// Shared sender slot: the same Arc lives on the [`McpClient`] and the [`FuigoClientHandler`] it constructs during [`McpClient::try_handshake`].
@@ -3796,6 +4723,12 @@ impl McpClient {
     ) -> Self {
         let reconnect = restorable_transport(&transport);
         let kind = transport_kind(&transport);
+        // Config removal must stop this process even when a subagent still holds the client.
+        let stdio_scope = match &transport {
+            PendingTransport::Stdio(child) => child.owner.clone(),
+            PendingTransport::Deferred(recipe) => recipe.owner.clone(),
+            _ => ProcessScope::new(),
+        };
         let (mut startup_timeout_sec, tool_timeout_sec, tool_timeouts) =
             Self::load_timeouts(overrides, meta_config);
         // A caller-supplied deadline caps the resolved budget, per transport. It never RAISES it:
@@ -3810,6 +4743,7 @@ impl McpClient {
         Self {
             client_id: next_client_id(),
             server_name,
+            pooled: false,
             state: Mutex::new(ClientState::Pending(transport)),
             init_done: Notify::new(),
             transport_kind: kind,
@@ -3830,6 +4764,14 @@ impl McpClient {
             progress: Arc::default(),
             progress_generations: std::sync::atomic::AtomicU64::new(0),
             liveness_handle: Arc::new(parking_lot::Mutex::new(None)),
+            headers_helper_outcome: parking_lot::Mutex::new(None),
+            cached_instructions: parking_lot::Mutex::new(None),
+            launch_digest: std::sync::OnceLock::new(),
+            deferred_tools: None,
+            deferred_failure: parking_lot::Mutex::new(None),
+            parked: std::sync::atomic::AtomicBool::new(false),
+            deferred_started: parking_lot::Mutex::new(None),
+            stdio_scope,
         }
     }
 
@@ -4097,6 +5039,22 @@ impl McpClient {
         self.http_config.is_some()
     }
 
+    /// `true` when this HTTP client's headers come from a `headers_helper`: a rebuild runs it again, so a rebuild
+    /// (not OAuth) is how it signs in again (L-229).
+    /// What the `headers_helper` gave on the last connect that ran it since the previous call (`None`: it has not run
+    /// since). `/mcps` sign-in words its result by this.
+    pub fn take_headers_helper_outcome(
+        &self,
+    ) -> Option<Result<(), crate::headers_helper::HeadersHelperError>> {
+        self.headers_helper_outcome.lock().take()
+    }
+
+    pub fn has_headers_helper(&self) -> bool {
+        self.http_config
+            .as_ref()
+            .is_some_and(|config| config.headers_helper.is_some())
+    }
+
     /// `true` when the transport carries a config-provided `Authorization` header.
     /// Its 401s are a config problem OAuth login cannot fix (spawn and the login rebuild both skip discovery for such servers).
     pub fn has_configured_auth_header(&self) -> bool {
@@ -4179,6 +5137,135 @@ impl McpClient {
         )
     }
 
+    pub fn is_pooled(&self) -> bool {
+        self.pooled
+    }
+
+    pub(crate) async fn close_pooled(&self) {
+        self.set_liveness_handle(None);
+        self.set_event_tx(None);
+        let state = std::mem::replace(&mut *self.state.lock().await, ClientState::Empty);
+        if let ClientState::Ready { service, .. } = state {
+            service.cancellation_token().cancel();
+        }
+        self.init_done.notify_waiters();
+    }
+
+    /// F2 A2: a stdio client that spawns its process on the first [`Self::ensure_initialized`] and answers tool
+    /// listings from `tools` (its sealed cache entry) until then.
+    fn new_deferred(
+        recipe: StdioRecipe,
+        tools: Vec<rmcp::model::Tool>,
+        overrides: Option<&McpClientTimeoutOverrides>,
+        meta_config: Option<&McpServerMetaConfig>,
+    ) -> Self {
+        let mut client = Self::new_with_transport(
+            recipe.server.name.clone(),
+            PendingTransport::Deferred(Arc::new(recipe)),
+            overrides,
+            meta_config,
+            None,
+            None,
+            None,
+            None,
+        );
+        // Once started it is an ordinary stdio client: a crash belongs to the auto-restart ladder alone. An in-call
+        // `recover` would race the dispatcher's eviction of this client and send the tool call twice.
+        client.reconnect = None;
+        client.deferred_tools = Some(tools);
+        client
+    }
+
+    /// F2 A2: `true` for a client built to start on first use, started or not.
+    pub fn starts_on_first_use(&self) -> bool {
+        self.deferred_tools.is_some()
+    }
+
+    /// F2 A2: `true` while this client's process has not been started (or its last start failed).
+    pub async fn is_deferred(&self) -> bool {
+        is_deferred_state(&*self.state.lock().await)
+    }
+
+    /// F2 A2: the session no longer has this server; see `stdio_scope`.
+    fn retire(&self) {
+        if !self.is_retired() {
+            retire_scope(&self.stdio_scope);
+        }
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.stdio_scope.is_closed()
+    }
+
+    /// F2 A2 (R-258): this client stands in for a server whose restarts are exhausted. With `cooling`, that server was
+    /// itself a revived one that stopped right away: calls fail at once for the cool-down, as after a failed start.
+    pub fn mark_parked(&self, cooling: bool) {
+        self.parked.store(true, std::sync::atomic::Ordering::SeqCst);
+        if cooling {
+            *self.deferred_failure.lock() = Some((
+                tokio::time::Instant::now(),
+                "it stopped right after its last start".to_string(),
+            ));
+        }
+    }
+
+    /// F2 A2 (R-258): a parked server that a call started again and that was up for less than the cool-down. Asked when
+    /// it died: the restart ladder already failed for it once and would spawn it three more times per call.
+    pub fn died_soon_after_revival(&self) -> bool {
+        self.parked.load(std::sync::atomic::Ordering::SeqCst)
+            && self
+                .deferred_started
+                .lock()
+                .is_some_and(|at| at.elapsed() < DEFERRED_RETRY_COOLDOWN)
+    }
+
+    /// Never read the trust store or disabled list on the reactor.
+    async fn deferred_start_revoked(&self, recipe: &StdioRecipe) -> Option<McpError> {
+        let name = self.server_name.clone();
+        let check = recipe.check.clone();
+        let why = if self.is_retired() {
+            "it was removed or disabled".to_string()
+        } else {
+            let check = check?;
+            tokio::task::spawn_blocking(move || check(&name))
+                .await
+                .unwrap_or_else(|_| Some("start check failed".to_string()))?
+        };
+        Some(McpError::SpawnFailed {
+            server: self.server_name.clone(),
+            source: std::io::Error::other(StartRefused(self.server_name.clone(), why)),
+        })
+    }
+
+    /// F2 A2: why a deferred server may not be started yet: its last start failed a moment ago.
+    fn deferred_start_cooling(&self) -> Option<McpError> {
+        let failure = self.deferred_failure.lock();
+        let (failed_at, reason) = failure.as_ref()?;
+        let since = failed_at.elapsed();
+        if since >= DEFERRED_RETRY_COOLDOWN {
+            return None;
+        }
+        // The deadline is monotonic. Convert to wall time only for the message.
+        let failed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .saturating_sub(since);
+        let clock = |secs: u64| {
+            format!(
+                "{:02}:{:02}:{:02}",
+                secs / 3600 % 24,
+                secs / 60 % 60,
+                secs % 60
+            )
+        };
+        Some(McpError::ClientError(format!(
+            "MCP server `{}` is unavailable (start failed at {} UTC: {reason}); it will be retried on a call made after {} UTC",
+            self.server_name,
+            clock(failed.as_secs()),
+            clock((failed + DEFERRED_RETRY_COOLDOWN).as_secs()),
+        )))
+    }
+
     /// Build a client for an in-process SDK MCP server reached over the ACP reverse channel.
     /// `server_id` is the id the agent echoes back in `fuigo/mcp/sdk_call`; the `invoker` performs the reverse request.
     /// Same downstream path as HTTP/stdio.
@@ -4228,6 +5315,16 @@ impl McpClient {
     /// Carried on [`McpClientEvent::TransportClosed`] so consumers can tell a death event for the current client from a stale predecessor's.
     pub fn client_id(&self) -> u64 {
         self.client_id
+    }
+
+    /// R-149 (1): record the admission-stamp digest this client was launched with (first call wins).
+    pub fn set_launch_digest(&self, digest: String) {
+        let _ = self.launch_digest.set(digest);
+    }
+
+    /// R-149 (1): the admission-stamp digest this client was launched with, if its definition had a stamp.
+    pub fn launch_digest(&self) -> Option<&str> {
+        self.launch_digest.get().map(String::as_str)
     }
 
     pub fn startup_timeout_sec(&self) -> u64 {
@@ -4301,6 +5398,12 @@ impl McpClient {
             tokio::pin!(notified);
 
             let mut guard = self.state.lock().await;
+            if self.is_retired() {
+                return Err(McpError::ClientError(format!(
+                    "MCP server `{}` was removed or disabled; it was not started",
+                    self.server_name
+                )));
+            }
             // Swap the current state for `Initializing` up front and match on the OWNED previous value
             // This avoids the match-by-ref, `mem::replace`, re-match, `unreachable!()` dance
             // The compiler can bind `ClientState::Pending(t)` directly from an owned value with no irrefutable-let hole
@@ -4343,6 +5446,15 @@ impl McpClient {
                         }
                     }
                 }
+                ClientState::Pending(PendingTransport::Deferred(recipe)) => {
+                    // Under the state lock, so callers parked on a failed start all fail here instead of each
+                    // making its own attempt in turn
+                    if let Some(refusal) = self.deferred_start_cooling() {
+                        *guard = ClientState::Pending(PendingTransport::Deferred(recipe));
+                        return Err(refusal);
+                    }
+                    break PendingTransport::Deferred(recipe);
+                }
                 // The single arm that KEEPS the `Initializing` placeholder we swapped in
                 // This caller becomes the single-flight handshake holder for the duration of `try_handshake` below
                 ClientState::Pending(transport) => break transport,
@@ -4371,8 +5483,15 @@ impl McpClient {
 
         let handshake_start = std::time::Instant::now();
         let mut protocol_version = REQUESTED_PROTOCOL_VERSION;
+        // A `headers_helper` runs once per connection: the fallback below reuses what it printed.
+        let mut helper_headers = None;
         let mut result = self
-            .try_handshake(pending, protocol_version.clone(), HandshakeProbe::Discover)
+            .try_handshake(
+                pending,
+                protocol_version.clone(),
+                HandshakeProbe::Discover,
+                &mut helper_headers,
+            )
             .await;
 
         // An HTTP server that cannot hold a session initialised at the requested version gets one
@@ -4435,12 +5554,17 @@ impl McpClient {
                             retry_transport,
                             protocol_version.clone(),
                             HandshakeProbe::Skip,
+                            &mut helper_headers,
                         ),
                     )
                     .await;
             }
         }
 
+        if let Some(outcome) = &helper_headers {
+            *self.headers_helper_outcome.lock() =
+                Some(outcome.as_ref().map(|_| ()).map_err(Clone::clone));
+        }
         let handshake_elapsed = handshake_start.elapsed().as_micros() as u64;
         tracing::info!(target: fuigo_telemetry::instrumentation::TARGET, event = "timing", name = "mcp_try_handshake", elapsed_us = handshake_elapsed);
         // On handshake failure, if we have an auth_manager, try refreshing the token and retrying once
@@ -4513,6 +5637,7 @@ impl McpClient {
                             retry_transport,
                             protocol_version,
                             HandshakeProbe::Discover,
+                            &mut None,
                         )
                         .await,
                     )
@@ -4548,6 +5673,9 @@ impl McpClient {
             let mut guard = self.state.lock().await;
             match result {
                 Ok(service) => {
+                    if self.starts_on_first_use() {
+                        *self.deferred_started.lock() = Some(tokio::time::Instant::now());
+                    }
                     let service = Arc::new(service);
                     *guard = ClientState::Ready {
                         service: service.clone(),
@@ -4560,15 +5688,29 @@ impl McpClient {
                     Ok(service)
                 }
                 Err(e) => {
+                    // A refused start is not a failed one: no cool-down, so a trust given back works at once.
+                    if matches!(restore, Some(PendingTransport::Deferred(_)))
+                        && !matches!(&e, McpError::SpawnFailed { source, .. } if source.get_ref().is_some_and(|e| e.is::<StartRefused>()))
+                    {
+                        *self.deferred_failure.lock() = Some((
+                            tokio::time::Instant::now(),
+                            fuigo_tools::util::truncate_str_with_marker(&e.to_string(), 200)
+                                .into_owned(),
+                        ));
+                    }
                     *guard = match restore {
                         Some(transport) => ClientState::Pending(transport),
                         None => ClientState::Empty,
                     };
-                    tracing::warn!(
-                        server = %self.server_name,
-                        error = %e,
-                        "MCP server init failed"
-                    );
+                    if self.pooled {
+                        tracing::warn!("Shared server failed to start");
+                    } else {
+                        tracing::warn!(
+                            server = %self.server_name,
+                            error = %e,
+                            "MCP server init failed"
+                        );
+                    }
                     Err(e)
                 }
             }
@@ -4585,11 +5727,20 @@ impl McpClient {
                     let _ = tx.send(McpClientEvent::Ready {
                         server: self.server_name.clone(),
                     });
+                    if self.starts_on_first_use() {
+                        let _ = tx.send(McpClientEvent::ToolsChanged {
+                            server: self.server_name.clone(),
+                        });
+                    }
                 }
                 Err(e) => {
                     let _ = tx.send(McpClientEvent::HandshakeFailed {
                         server: self.server_name.clone(),
-                        reason: e.to_string(),
+                        reason: if self.pooled {
+                            "Shared server failed to start".to_owned()
+                        } else {
+                            e.to_string()
+                        },
                         failure: self.start_failure_kind(e),
                     });
                 }
@@ -4616,6 +5767,9 @@ impl McpClient {
         pending: PendingTransport,
         protocol_version: rmcp::model::ProtocolVersion,
         probe: HandshakeProbe,
+        helper_headers: &mut Option<
+            Result<Vec<(String, String)>, crate::headers_helper::HeadersHelperError>,
+        >,
     ) -> Result<rmcp::service::RunningService<RoleClient, FuigoClientHandler>, McpError> {
         let name = &self.server_name;
 
@@ -4624,9 +5778,23 @@ impl McpClient {
             // `initialize` on the SAME byte stream, and rmcp rejects that late response as uncorrelated; and unlike the other transports the child process cannot be rebuilt here for a clean fallback.
             // Modern-only stdio servers stay unsupported until rmcp tolerates late responses to abandoned requests.
             PendingTransport::Stdio(process) => self.serve_legacy(*process, protocol_version).await,
+            PendingTransport::Deferred(recipe) => {
+                let process = spawn_stdio(&recipe, self.startup_timeout_sec).await?;
+                if let Some(refusal) = self.deferred_start_revoked(&recipe).await {
+                    drop(process);
+                    return Err(refusal);
+                }
+                self.serve_legacy(process, protocol_version).await
+            }
             PendingTransport::Http(config) => {
                 // One reqwest client for both phases: the probe and the legacy transports stay separate rmcp sessions, but share the connection pool, so a responsive legacy server doesn't pay a second TCP+TLS setup.
-                let http_client = Self::build_http_client(&config, name, self.warn_budget.clone())?;
+                let http_client = Self::build_http_client(
+                    &config,
+                    name,
+                    self.warn_budget.clone(),
+                    helper_headers,
+                )
+                .await?;
                 self.probe_then_legacy(
                     || {
                         StreamableHttpClientTransport::with_client(
@@ -5025,9 +6193,15 @@ impl McpClient {
         )
         .await
         .map_err(|_| McpError::timeout(&self.server_name, timeout))?
-        .map_err(|e| McpError::HandshakeFailed {
-            server: self.server_name.to_string(),
-            source: Box::new(e),
+        .map_err(|e| {
+            if self.pooled {
+                McpError::ClientError("Shared server failed to start".into())
+            } else {
+                McpError::HandshakeFailed {
+                    server: self.server_name.to_string(),
+                    source: Box::new(e),
+                }
+            }
         })
     }
 
@@ -5081,7 +6255,7 @@ impl McpClient {
         // reqwest 0.13; the policy chokepoint is typed for 0.12 and cannot wrap this builder.
         #[allow(clippy::disallowed_methods)]
         let http_client = with_extra_root_certificates(
-            reqwest::Client::builder()
+            fuigo_extra_ca::proxy_gate!(reqwest::Client::builder())
                 .default_headers(headers)
                 .connect_timeout(HTTP_CONNECT_TIMEOUT),
         )
@@ -5150,17 +6324,23 @@ impl McpClient {
         &self,
         protocol_version: rmcp::model::ProtocolVersion,
     ) -> FuigoClientHandler {
+        let mut info = Self::make_client_info(
+            &self.server_name,
+            !self.pooled && !self.is_acp() && self.elicitation_tx.lock().is_some(),
+            protocol_version,
+        );
+        if self.pooled {
+            info.capabilities = ClientCapabilities::default();
+        }
         FuigoClientHandler {
-            info: Self::make_client_info(
-                &self.server_name,
-                !self.is_acp() && self.elicitation_tx.lock().is_some(),
-                protocol_version,
-            ),
+            info,
             server_name: self.server_name.clone(),
             notify_tx: Arc::clone(&self.notify_tx),
             elicitation_tx: Arc::clone(&self.elicitation_tx),
             request_tracker: Arc::clone(&self.request_tracker),
             service_id: self.request_tracker.next_service_id(),
+            pooled: self.pooled,
+            pool_runtime: self.pooled.then(tokio::runtime::Handle::current),
             progress: Arc::clone(&self.progress),
             // rmcp numbers progress tokens per connection; a new generation keeps them unique across reconnects.
             progress_generation: self
@@ -5185,6 +6365,12 @@ impl McpClient {
 
     pub fn set_elicitation_tx(&self, tx: Option<crate::elicitation::ElicitationInbox>) {
         *self.elicitation_tx.lock() = tx;
+    }
+
+    /// Whether an elicitation sender is wired (F2 A1: a client published from the tool cache gets it before its
+    /// handshake).
+    pub fn has_elicitation_tx(&self) -> bool {
+        self.elicitation_tx.lock().is_some()
     }
 
     /// Hold the returned guard while sending this server a request that is not an agent tool call.
@@ -5271,12 +6457,32 @@ impl McpClient {
     }
 
     /// One reqwest-backed MCP HTTP client, cloneable so both handshake phases
-    /// (probe and legacy) share its connection pool.
-    fn build_http_client(
+    /// (probe and legacy) share its connection pool. A `headers_helper` runs here once per
+    /// connection (`helper_headers` holds its outcome, success or failure, for the protocol-version fallback), so every
+    /// connection and every recovery gets fresh headers; its value wins over a configured
+    /// header of the same name.
+    async fn build_http_client(
         config: &HttpConfig,
         server_name: &str,
         warn_budget: crate::mcp_http_client::WarnBudget,
+        helper_headers: &mut Option<
+            Result<Vec<(String, String)>, crate::headers_helper::HeadersHelperError>,
+        >,
     ) -> Result<crate::mcp_http_client::McpHttpClient<reqwest::Client>, McpError> {
+        let outcome = match (&config.headers_helper, helper_headers.as_ref()) {
+            (None, _) => Ok(Vec::new()),
+            (Some(_), Some(got)) => got.clone(),
+            (Some(command), None) => {
+                let got = crate::headers_helper::run(command, server_name, &config.url).await;
+                *helper_headers = Some(got.clone());
+                got
+            }
+        };
+        let mut helper_headers = outcome.map_err(|reason| {
+            McpError::ClientError(format!("MCP server '{server_name}': {reason}"))
+        })?;
+        // The agent-id header is decided by the spawn context only, never by a helper.
+        helper_headers.retain(|(key, _)| !key.eq_ignore_ascii_case(GROK_AGENT_ID_HEADER));
         let mut headers = parse_config_headers(
             server_name,
             "transport",
@@ -5285,11 +6491,13 @@ impl McpClient {
                 .iter()
                 .map(|(key, value)| (key.as_str(), value.as_str())),
         );
+        warn_cleartext_helper_headers(server_name, &config.url, !helper_headers.is_empty());
+        insert_helper_headers(&mut headers, server_name, &helper_headers);
         apply_user_agent_policy(&mut headers, server_name, &config.url);
         // reqwest 0.13; the policy chokepoint is typed for 0.12 and cannot wrap this builder.
         #[allow(clippy::disallowed_methods)]
         let mut builder = with_extra_root_certificates(
-            reqwest::Client::builder()
+            fuigo_extra_ca::proxy_gate!(reqwest::Client::builder())
                 .default_headers(headers)
                 .connect_timeout(HTTP_CONNECT_TIMEOUT),
         );
@@ -5300,10 +6508,13 @@ impl McpClient {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none());
         }
-        if config.bearer_token_file.is_some() && is_loopback_http_url(&config.url) {
+        if (config.bearer_token_file.is_some() || config.headers_helper.is_some())
+            && is_loopback_http_url(&config.url)
+        {
             // reqwest sends `http://127.0.0.1` through `HTTP_PROXY` like any other host unless `NO_PROXY` says
             // otherwise, which would carry the bearer token off this machine in clear text. A loopback server with a
-            // token file bypasses every proxy. (A non-loopback server must be https, so a proxy sees only a tunnel.)
+            // token file or a headers helper bypasses every proxy. (A non-loopback server must be https for a token
+            // file, so a proxy sees only a tunnel.)
             builder = builder.no_proxy();
         }
         // rmcp requires reqwest 0.13; the approved xai helper is typed for 0.12.
@@ -5328,6 +6539,7 @@ impl McpClient {
     /// - `Ready(service)` whose receiver-side has been dropped (typically because the rmcp service loop terminated) is `false`.
     ///   rmcp 2.1 `Peer::is_transport_closed` reports `self.tx.is_closed()` at `service.rs:703-705`.
     ///   `RunningService` derefs to `Peer` at `service.rs:716-722`.
+    /// - A server that starts on its first call (F2 A2) and may be started now is `true`: its tools are usable.
     /// - Any other variant (`Empty`, `Pending`, `Initializing`) is `false`.
     ///
     /// HTTP idle caveat: for [`StreamableHttpClientTransport`] the rmcp service loop only terminates on send failure or explicit shutdown.
@@ -5335,8 +6547,17 @@ impl McpClient {
     /// That is the desired semantics; a liveness probe would belong in a separate watcher, not here.
     pub async fn is_healthy(&self) -> bool {
         let guard = self.state.lock().await;
+        if self.is_retired() {
+            return false;
+        }
         match &*guard {
             ClientState::Ready { service, .. } => !service.is_transport_closed(),
+            ClientState::Pending(PendingTransport::Deferred(recipe)) => {
+                let recipe = Arc::clone(recipe);
+                drop(guard);
+                self.deferred_start_cooling().is_none()
+                    && self.deferred_start_revoked(&recipe).await.is_none()
+            }
             _ => false,
         }
     }
@@ -5479,7 +6700,7 @@ impl McpClient {
     }
 
     /// Read the server's `instructions` from the MCP initialize handshake.
-    /// Returns `None` if the client isn't ready yet.
+    /// Before Ready, the instructions from its tool-cache entry (F2 A1), else `None`.
     pub async fn server_instructions(&self) -> Option<String> {
         let guard = self.state.lock().await;
         if let ClientState::Ready { service, .. } = &*guard {
@@ -5489,6 +6710,24 @@ impl McpClient {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .map(String::from)
+        } else {
+            self.cached_instructions
+                .lock()
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+        }
+    }
+
+    /// F2 A1: set the instructions [`Self::server_instructions`] returns until the handshake finishes.
+    pub fn set_cached_instructions(&self, instructions: Option<String>) {
+        *self.cached_instructions.lock() = instructions;
+    }
+
+    /// F2 A1: the live `instructions` only (no cache fallback), for writing the tool cache.
+    pub async fn live_instructions(&self) -> Option<String> {
+        let guard = self.state.lock().await;
+        if let ClientState::Ready { service, .. } = &*guard {
+            service.peer_info()?.instructions.clone()
         } else {
             None
         }
@@ -5522,6 +6761,26 @@ impl McpClient {
         &self,
         mcp_state: Arc<Mutex<McpState>>,
     ) -> Result<Vec<McpToolRegistration>, McpError> {
+        self.get_tools_and_registrations(mcp_state)
+            .await
+            .map(|(_, registrations)| registrations)
+    }
+
+    /// [`Self::get_tool_registrations`], plus the raw `tools/list` items they were built from (F2 A1: the tool cache
+    /// stores and compares the raw list). Same bound.
+    pub async fn get_tools_and_registrations(
+        &self,
+        mcp_state: Arc<Mutex<McpState>>,
+    ) -> Result<(Vec<rmcp::model::Tool>, Vec<McpToolRegistration>), McpError> {
+        // F2 A2: listing must not start a deferred server (init, bridge rebuild, subagents); only using it does.
+        if let Some(tools) = &self.deferred_tools
+            && self.is_deferred().await
+        {
+            let registrations = self
+                .registrations_from_tools(tools.clone(), mcp_state)
+                .await;
+            return Ok((tools.clone(), registrations));
+        }
         let list_window = self
             .startup_timeout_sec
             .max(Self::DISCOVER_PROBE_TIMEOUT_SECS);
@@ -5537,7 +6796,25 @@ impl McpClient {
     async fn list_tool_registrations(
         &self,
         mcp_state: Arc<Mutex<McpState>>,
-    ) -> Result<Vec<McpToolRegistration>, McpError> {
+    ) -> Result<(Vec<rmcp::model::Tool>, Vec<McpToolRegistration>), McpError> {
+        let tools = self.fetch_tools().await?;
+        let registrations = self
+            .registrations_from_tools(tools.clone(), mcp_state)
+            .await;
+        Ok((tools, registrations))
+    }
+
+    /// Handshake (if needed) and walk `tools/list`, bounded by page and tool caps.
+    pub(crate) async fn fetch_tools(&self) -> Result<Vec<rmcp::model::Tool>, McpError> {
+        self.fetch_tools_with(None).await
+    }
+
+    /// [`Self::fetch_tools`]; a pooled listing (`shared`) sends each page only while its counted call may still send
+    /// (REVIEW-1 item 10: no page goes out once the generation drains).
+    pub(crate) async fn fetch_tools_with(
+        &self,
+        shared: Option<(&crate::share_pool::ShareCall, tokio::time::Instant)>,
+    ) -> Result<Vec<rmcp::model::Tool>, McpError> {
         let _ensure_init_timer = fuigo_telemetry::instrumentation::timer("mcp_ensure_initialized");
         let mcp_service = self.ensure_initialized().await?;
 
@@ -5548,6 +6825,13 @@ impl McpClient {
         let mut pages = 0usize;
         let mut seen_cursors = std::collections::HashSet::new();
         loop {
+            if let Some((call, deadline)) = shared
+                && !call.can_send(deadline)
+            {
+                return Err(McpError::ClientError(
+                    crate::share_types::ShareError::Closed.to_string(),
+                ));
+            }
             let list_tools_result = mcp_service
                 .list_tools(Some(
                     PaginatedRequestParams::default().with_cursor(cursor.clone()),
@@ -5576,7 +6860,17 @@ impl McpClient {
                 None => break,
             }
         }
+        Ok(all_tools)
+    }
 
+    /// Convert `tools/list` items into registrations through session admission. Live and cached (F2 A1) lists share
+    /// this one conversion. Tools bind by server name, so a registration needs no live connection. It does not touch
+    /// [`McpState::listed_tools`]: the caller records the list only when it accepts the registrations (R-144 (3)).
+    pub async fn registrations_from_tools(
+        &self,
+        all_tools: Vec<rmcp::model::Tool>,
+        mcp_state: Arc<Mutex<McpState>>,
+    ) -> Vec<McpToolRegistration> {
         let event_writer = mcp_state.lock().await.event_writer().clone();
         let listed_count = all_tools.len();
         let registrations: Vec<_> = all_tools
@@ -5663,7 +6957,7 @@ impl McpClient {
             }
         }
 
-        Ok(registrations)
+        registrations
     }
 
     /// Call a tool directly on the MCP server (for testing/debugging).
@@ -5672,17 +6966,39 @@ impl McpClient {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> Result<rmcp::model::CallToolResult, McpError> {
+        if self.pooled {
+            return Err(McpError::ClientError(
+                "Shared calls require a live lease".into(),
+            ));
+        }
+        self.call_legacy_tool(tool_name, arguments, None).await
+    }
+
+    pub(crate) async fn call_legacy_tool(
+        &self,
+        tool_name: &str,
+        arguments: serde_json::Value,
+        shared: Option<(&crate::share_pool::ShareCall, tokio::time::Instant)>,
+    ) -> Result<rmcp::model::CallToolResult, McpError> {
         let _request = self.begin_outbound_request();
         let mcp_service = self.ensure_initialized().await?;
-        let result = mcp_service
-            .call_tool({
-                let mut params = CallToolRequestParams::new(tool_name.to_string());
-                params.arguments = arguments.as_object().cloned();
-                stamp_prompt_scope(&mut params);
-                params
-            })
-            .await?;
-        Ok(result)
+        let mut params = CallToolRequestParams::new(tool_name.to_string());
+        params.arguments = arguments.as_object().cloned();
+        stamp_prompt_scope(&mut params);
+        if self.pooled {
+            let guard = shared
+                .ok_or_else(|| McpError::ClientError("Shared calls require a live lease".into()))?;
+            return match send_tool_call(&mcp_service, params, None, Some(guard), |_| {}).await {
+                Ok(rmcp::model::CallToolResponse::Complete(result)) => Ok(result),
+                Ok(_) => Err(McpError::ClientError(
+                    "Shared servers cannot request input".into(),
+                )),
+                Err(_) => Err(McpError::ClientError(
+                    "Shared call ended before a result was known".into(),
+                )),
+            };
+        }
+        Ok(mcp_service.call_tool(params).await?)
     }
 }
 
@@ -5956,6 +7272,52 @@ fn parse_config_headers<'a>(
     headers
 }
 
+/// A helper's headers go to a remote `http://` URL in clear text: warn once per server, never refuse.
+fn warn_cleartext_helper_headers(server_name: &str, url: &str, has_headers: bool) {
+    static WARNED: LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
+        LazyLock::new(Default::default);
+    let cleartext =
+        url::Url::parse(url).is_ok_and(|u| u.scheme() == "http") && !is_loopback_http_url(url);
+    if has_headers && cleartext && WARNED.lock().insert(server_name.to_owned()) {
+        tracing::warn!(
+            server = server_name,
+            "headers_helper headers are sent to a non-loopback http:// URL in clear text; use https"
+        );
+    }
+}
+
+/// Add a `headers_helper`'s pairs to `headers`; a helper value wins over a configured header of its name. The helper's
+/// output is a credential, so a pair that is not a valid header is skipped with a count only, never its name or value
+/// (R-126 (4)).
+fn insert_helper_headers(
+    headers: &mut reqwest::header::HeaderMap,
+    server_name: &str,
+    pairs: &[(String, String)],
+) {
+    let mut skipped = 0usize;
+    for (key, value) in pairs {
+        match (
+            reqwest::header::HeaderName::from_bytes(key.as_bytes()),
+            value.parse::<reqwest::header::HeaderValue>(),
+        ) {
+            (Ok(name), Ok(val)) => {
+                if !is_descriptive_header(&name) {
+                    fuigo_telemetry::sent_credentials::record_header_value(value);
+                }
+                headers.insert(name, val);
+            }
+            _ => skipped += 1,
+        }
+    }
+    if skipped > 0 {
+        tracing::warn!(
+            server = server_name,
+            skipped,
+            "Skipping headers_helper output that is not a valid HTTP header"
+        );
+    }
+}
+
 /// The first-party key as config that names it sees it now (the saved key, or an exported one): one read per MCP
 /// server construction.
 fn first_party_key_snapshot() -> Option<String> {
@@ -6060,6 +7422,27 @@ fn bearer_token_file_for_server(
     Ok(Some(BearerTokenFile::new(path)))
 }
 
+/// The `headers_helper` command a server's `_meta` names. Together with a `bearer_token_file` both would supply the
+/// credential, so THIS server is refused (load refuses it too; an agent's inline definition reaches here directly).
+fn headers_helper_for_server(
+    name: &str,
+    meta: Option<&acp::Meta>,
+    has_bearer_token_file: bool,
+) -> Result<Option<String>, McpError> {
+    let refuse = |reason: String| McpError::ClientError(format!("MCP server '{name}': {reason}"));
+    let Some(command) = crate::headers_helper::configured_from_meta(meta)
+        .map_err(|reason| refuse(reason.to_string()))?
+    else {
+        return Ok(None);
+    };
+    if has_bearer_token_file {
+        return Err(refuse(
+            "headers_helper and bearer_token_file both supply the credential; set one".to_owned(),
+        ));
+    }
+    Ok(Some(command))
+}
+
 /// Decide the agent-id header for one HTTP server and return whether it gets
 /// the first-party local-agent posture (no OAuth probe, no proxy, no redirects).
 ///
@@ -6105,6 +7488,11 @@ pub struct McpSpawnCtx<'a> {
     pub(crate) scope: Option<&'a ProcessScope>,
     pub(crate) discovery: McpOauthDiscovery,
     send_grok_agent_id_header: bool,
+    /// See [`Self::with_deferred`].
+    deferred: HashMap<McpServerName, Vec<rmcp::model::Tool>>,
+    /// See [`Self::with_deferred_check`].
+    deferred_check: Option<DeferredStartCheck>,
+    stdio_scopes: HashMap<McpServerName, ProcessScope>,
 }
 
 impl<'a> McpSpawnCtx<'a> {
@@ -6121,6 +7509,9 @@ impl<'a> McpSpawnCtx<'a> {
             scope,
             discovery: McpOauthDiscovery::Disk,
             send_grok_agent_id_header: false,
+            deferred: HashMap::new(),
+            deferred_check: None,
+            stdio_scopes: HashMap::new(),
         }
     }
 
@@ -6137,7 +7528,42 @@ impl<'a> McpSpawnCtx<'a> {
             scope: None,
             discovery: McpOauthDiscovery::Disk,
             send_grok_agent_id_header: false,
+            deferred: HashMap::new(),
+            deferred_check: None,
+            stdio_scopes: HashMap::new(),
         }
+    }
+
+    /// F2 A2 (P-66): the stdio servers named here are not spawned now but on their first use; each comes with its
+    /// sealed tool list. Every other start under this context stays eager.
+    #[must_use]
+    pub fn with_deferred(
+        mut self,
+        deferred: HashMap<McpServerName, Vec<rmcp::model::Tool>>,
+    ) -> Self {
+        self.deferred = deferred;
+        self
+    }
+
+    /// Bind an eager launch to the config that admitted it, including the time spent handshaking.
+    pub fn with_stdio_scopes(mut self, state: &mut McpState, generation: u64) -> Option<Self> {
+        if state.generation() != generation {
+            return None;
+        }
+        for config in &state.configs {
+            if let acp::McpServer::Stdio(server) = config {
+                let scope = state.stdio_scopes.entry(server.name.clone()).or_default();
+                self.stdio_scopes.insert(server.name.clone(), scope.clone());
+            }
+        }
+        Some(self)
+    }
+
+    /// The live start check applies to eager and deferred stdio servers alike.
+    #[must_use]
+    pub fn with_deferred_check(mut self, check: DeferredStartCheck) -> Self {
+        self.deferred_check = Some(check);
+        self
     }
 
     #[must_use]
@@ -6145,6 +7571,425 @@ impl<'a> McpSpawnCtx<'a> {
         self.discovery = discovery;
         self
     }
+}
+
+/// The file `command` names for a child with `env`, or `None` when it is not found.
+fn which_stdio(command: &str, env: &[acp::EnvVariable]) -> Option<std::path::PathBuf> {
+    if let Some(path) = stdio_path_override(env)
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        which::which_in(command, Some(path), cwd).ok()
+    } else {
+        which::which(command).ok()
+    }
+}
+
+/// Inputs from the locally admitted raw table and the agent's applied launch context.
+pub struct ShareLaunch {
+    /// Raw, unexpanded user table. References are expanded once during preparation.
+    pub server: acp::McpServerStdio,
+    pub named_definition_digest: String,
+    pub source: String,
+    /// Host-wide revision of this launch source, checked by start_check against live consent.
+    pub revision: crate::share_types::SourceRevision,
+    pub trusted_cwd: std::path::PathBuf,
+    pub account: Option<crate::share_types::ShareAccount>,
+    pub sandbox: crate::share_types::ShareSandbox,
+    pub environment_stable: bool,
+    pub wire_diagnostics: bool,
+    pub startup: std::time::Duration,
+    /// The server's own tool timeouts and image setting, as a private client of it would get them. The startup
+    /// budget is `startup`.
+    pub client: McpClientTimeoutOverrides,
+    pub start_check: DeferredStartCheck,
+}
+
+impl crate::share_pool::SharePool {
+    /// Prepare without entering the reactor or consuming a private launch recipe.
+    pub async fn prepare(
+        &self,
+        launch: ShareLaunch,
+    ) -> Result<crate::share_types::Prepared, crate::share_types::PrivateReason> {
+        self.prepare_with(launch, crate::share_key::share_key).await
+    }
+
+    #[doc(hidden)]
+    pub async fn prepare_with(
+        &self,
+        launch: ShareLaunch,
+        derive_key: fn(
+            &[u8; 32],
+            &crate::share_types::KeyInput<'_>,
+        ) -> crate::share_types::ShareKey,
+    ) -> Result<crate::share_types::Prepared, crate::share_types::PrivateReason> {
+        let salt = *self.salt();
+        let prepared =
+            tokio::task::spawn_blocking(move || prepare_pooled_stdio(launch, &salt, derive_key))
+                .await
+                .unwrap_or(Err(crate::share_types::PrivateReason::LaunchChanged))?;
+        self.track(&prepared);
+        Ok(prepared)
+    }
+
+    /// Prepare for a session. The pool assigns the source revision from what it has observed (`launch.revision` is
+    /// ignored): a new launch for the source supersedes the running generation, a launch the source has moved past
+    /// stays private.
+    pub async fn prepare_current(
+        &self,
+        launch: ShareLaunch,
+    ) -> Result<crate::share_types::Prepared, crate::share_types::PrivateReason> {
+        let salt = *self.salt();
+        let mut prepared = tokio::task::spawn_blocking(move || {
+            prepare_pooled_stdio(launch, &salt, crate::share_key::share_key)
+        })
+        .await
+        .unwrap_or(Err(crate::share_types::PrivateReason::LaunchChanged))?;
+        prepared.revision = self.revise(prepared.source, prepared.key);
+        self.track(&prepared);
+        Ok(prepared)
+    }
+}
+
+fn prepare_pooled_stdio(
+    launch: ShareLaunch,
+    salt: &[u8; 32],
+    derive_key: fn(&[u8; 32], &crate::share_types::KeyInput<'_>) -> crate::share_types::ShareKey,
+) -> Result<crate::share_types::Prepared, crate::share_types::PrivateReason> {
+    use crate::share_types::{KeyInput, Prepared, PrivateReason};
+    use fuigo_tools::sandbox_launch::child_env;
+
+    if launch.wire_diagnostics {
+        return Err(PrivateReason::WireDiagnostics);
+    }
+    if !launch.environment_stable {
+        return Err(PrivateReason::Environment);
+    }
+    let account = launch
+        .account
+        .as_ref()
+        .filter(|account| {
+            let id = account.id.trim();
+            !id.is_empty() && !id.eq_ignore_ascii_case("unknown") && !account.endpoint.is_empty()
+        })
+        .ok_or(PrivateReason::Account)?;
+    let cwd = std::env::current_dir()
+        .ok()
+        .filter(|cwd| cwd == &launch.trusted_cwd)
+        .ok_or(PrivateReason::Folder)?;
+    let first_party_key = first_party_key_snapshot();
+    let expand = |text: &str| {
+        let has_session = |text: &str| {
+            contains_session_placeholder(text)
+                || [
+                    "$FUIGO_SESSION_ID",
+                    "${FUIGO_SESSION_ID",
+                    "%FUIGO_SESSION_ID%",
+                    "FUIGO_SESSION_ID=",
+                ]
+                .iter()
+                .any(|needle| text.contains(needle))
+        };
+        if has_session(text) {
+            return Err(PrivateReason::SessionId);
+        }
+        let expanded = fuigo_config::expand_env_vars_in_string(text);
+        let value =
+            fuigo_config::read_first_party_key_references(&expanded, first_party_key.as_deref());
+        if has_session(&value) {
+            return Err(PrivateReason::SessionId);
+        }
+        Ok(value.into_owned())
+    };
+    let args: Vec<_> = launch
+        .server
+        .args
+        .iter()
+        .map(|arg| expand(arg))
+        .collect::<Result<_, _>>()?;
+    let env = launch
+        .server
+        .env
+        .iter()
+        .map(|item| {
+            if if cfg!(windows) {
+                item.name.eq_ignore_ascii_case("FUIGO_SESSION_ID")
+            } else {
+                item.name == "FUIGO_SESSION_ID"
+            } {
+                return Err(PrivateReason::SessionId);
+            }
+            Ok((item.name.as_str(), expand(&item.value)?))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let configured = &launch.server.command;
+    let bare = configured.file_name() == Some(configured.as_os_str());
+    if !configured.is_absolute() && !bare {
+        return Err(PrivateReason::Program);
+    }
+    let denylist = fuigo_secrets::child_env::credential_denylist_generation();
+    let mut command = Command::new(configured);
+    fuigo_tools::util::apply_shell_environment_policy(&mut command, None);
+    command
+        .envs(env.iter().map(|(name, value)| (*name, value)))
+        .env_remove("FUIGO_SESSION_ID");
+    let effective = child_env(&command, []);
+    let path = effective
+        .iter()
+        .find(|(name, _)| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case("PATH")
+            } else {
+                name == "PATH"
+            }
+        })
+        .map(|(_, path)| path);
+    let program = which::which_in(configured, path, &cwd)
+        .ok()
+        .filter(|path| path.is_absolute())
+        .ok_or(PrivateReason::Program)?;
+    let mut resolved = Command::new(program);
+    for (name, value) in command.as_std().get_envs() {
+        match value {
+            Some(value) => {
+                resolved.env(name, value);
+            }
+            None => {
+                resolved.env_remove(name);
+            }
+        }
+    }
+    resolved.current_dir(&cwd).kill_on_drop(true).args(args);
+    fuigo_tools::util::detach_command(&mut resolved);
+    fuigo_sandbox::child_net::restrict_child_network(&mut resolved);
+    let argv: Vec<OsString> = std::iter::once(resolved.as_std().get_program())
+        .chain(resolved.as_std().get_args())
+        .map(ToOwned::to_owned)
+        .collect();
+    let mut input = KeyInput {
+        named_definition_digest: &launch.named_definition_digest,
+        argv: &argv,
+        env: &effective,
+        cwd: &cwd,
+        sandbox: &launch.sandbox,
+        account,
+    };
+    let key = derive_key(salt, &input);
+    input.named_definition_digest = &launch.source;
+    input.argv = &[];
+    input.env = &[];
+    let source = derive_key(salt, &input);
+    let sent_credential = first_party_key
+        .as_ref()
+        .filter(|key| {
+            !key.is_empty()
+                && (argv
+                    .iter()
+                    .any(|arg| arg.to_string_lossy().contains(key.as_str()))
+                    || env.iter().any(|(_, value)| value.contains(key.as_str())))
+        })
+        .cloned();
+    let check = launch.start_check;
+    let env_check = Box::new(move |cmd: &Command| {
+        child_env(cmd, []) == effective
+            && first_party_key_snapshot() == first_party_key
+            && std::env::current_dir().is_ok_and(|current| current == cwd)
+    });
+    Ok(Prepared {
+        command: resolved,
+        denylist,
+        valid: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        key,
+        revision: launch.revision,
+        start_check: check,
+        source,
+        name: launch.server.name,
+        startup: launch.startup,
+        client: launch.client,
+        env_check,
+        sent_credential,
+    })
+}
+
+pub(crate) async fn start_pooled_stdio(
+    prepared: crate::share_types::Prepared,
+    owner: ProcessScope,
+    global: ProcessScope,
+    events: tokio::sync::mpsc::UnboundedSender<McpClientEvent>,
+    reaped: tokio::sync::oneshot::Sender<bool>,
+    broken: tokio_util::sync::CancellationToken,
+) -> Result<Arc<McpClient>, crate::share_types::ShareError> {
+    use crate::share_types::ShareError;
+    let crate::share_types::Prepared {
+        mut command,
+        denylist,
+        valid,
+        name,
+        startup,
+        client: overrides,
+        env_check,
+        start_check,
+        sent_credential,
+        ..
+    } = prepared;
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let owner_for_spawn = owner.clone();
+    let name_for_spawn = name.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        if start_check(&name_for_spawn).is_some() || !env_check(&command) {
+            return Err(ShareError::Stale);
+        }
+        let _gate = STDIO_STARTS.read();
+        let fence = fuigo_secrets::child_env::credential_denylist_fence();
+        if owner_for_spawn.is_closed()
+            || !valid.load(std::sync::atomic::Ordering::Relaxed)
+            || denylist != fuigo_secrets::child_env::credential_denylist_generation()
+        {
+            return Err(ShareError::Stale);
+        }
+        let mut group = ProcessGroup::new().map_err(|_| ShareError::Start)?;
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "register both owners before releasing the start gate"
+        )]
+        let child = command.spawn().map_err(|_| ShareError::Start)?;
+        drop(fence);
+        let group = group.attach(&child).ok().map(|_| Arc::new(group));
+        let registered = group
+            .as_ref()
+            .is_some_and(|group| owner_for_spawn.register(group) && global.register(group));
+        let guard = SpawnGuard::new(child, group);
+        drop(_gate);
+        if let Some(credential) = sent_credential.as_deref() {
+            fuigo_telemetry::sent_credentials::record(credential);
+        }
+        Ok((guard, registered))
+    })
+    .await;
+    let (guard, registered) = match result {
+        Ok(Ok(started)) => started,
+        Ok(Err(err)) => {
+            let _ = reaped.send(true);
+            return Err(err);
+        }
+        Err(_) => return Err(ShareError::Start),
+    };
+    let (mut child, process_group) = guard.disarm();
+    let stdio = (child.stdin.take(), child.stdout.take());
+    let (stdin, stdout) = match stdio {
+        (Some(stdin), Some(stdout)) if registered => (stdin, stdout),
+        _ => {
+            let _ = reap_shared(&mut child, signal_shared_group(process_group), reaped).await;
+            return Err(ShareError::Start);
+        }
+    };
+    let mut transport = ResilientRwTransport::new(
+        stdout,
+        stdin,
+        name.clone(),
+        fuigo_session_events::EventWriter::noop(),
+    );
+    transport.shared_failure = Some(broken);
+    transport.initialize_id = Some(serde_json::Value::Null);
+    let mut client = McpClient::new_stdio(
+        name,
+        SafeTokioChildProcess {
+            child: Some(child),
+            owner,
+            process_group,
+            transport,
+            share_reap: Some(reaped),
+        },
+        Some(&McpClientTimeoutOverrides {
+            startup_timeout_sec: Some(startup.as_secs()),
+            handshake_deadline_sec: None,
+            ..overrides
+        }),
+        None,
+    );
+    client.pooled = true;
+    client.set_event_tx(Some(events));
+    Ok(Arc::new(client))
+}
+
+/// Spawn one private stdio server for an eager or deferred start.
+async fn spawn_stdio(
+    recipe: &StdioRecipe,
+    startup_timeout: u64,
+) -> Result<SafeTokioChildProcess, McpError> {
+    let acp::McpServerStdio {
+        name,
+        command,
+        args,
+        env,
+        ..
+    } = &recipe.server;
+    let command_str = recipe
+        .program
+        .as_ref()
+        .unwrap_or(command)
+        .to_string_lossy()
+        .into_owned();
+    let spawn_start = std::time::Instant::now();
+    // Scoped to the sync spawn-planning prologue: the timer's
+    // Chrome-mode span guard must not cross the spawn await below.
+    let cmd = {
+        let _stdio_spawn_timer = fuigo_telemetry::instrumentation::timer("mcp_stdio_spawn");
+        // P70a: an explicit `${FUIGO_API_KEY}` in `args` (and, below, `env`) is resolved here, for this child
+        // only, from ONE snapshot of the key store (a concurrent `setApiKey` cannot give one server two keys).
+        let first_party_key = first_party_key_snapshot();
+        let args: Vec<String> = args
+            .iter()
+            .map(|arg| {
+                send_first_party_key_references(arg, first_party_key.as_deref()).into_owned()
+            })
+            .collect();
+        let (program, spawn_args) =
+            plan_stdio_spawn(&command_str, &args, cfg!(windows), |c| which_stdio(c, env));
+        let mut cmd = Command::new(&program);
+        cmd.kill_on_drop(true).args(&spawn_args);
+        apply_stdio_env(
+            &mut cmd,
+            env,
+            recipe.session_id.as_deref(),
+            first_party_key.as_deref(),
+        );
+        fuigo_tools::util::detach_command(&mut cmd);
+        fuigo_sandbox::child_net::restrict_child_network(&mut cmd);
+        cmd
+    };
+
+    let (transport, stderr_handle) = SafeTokioChildProcess::spawn(
+        cmd,
+        recipe.scope.as_ref(),
+        recipe.owner.clone(),
+        recipe.check.clone(),
+        name.clone(),
+        recipe.event_writer.clone(),
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!("Failed to spawn MCP server '{}': {}", name, e);
+        fuigo_telemetry::session_ctx::log_event(fuigo_telemetry::events::McpServerFailed {
+            server_name: name.clone(),
+            error_type: fuigo_telemetry::events::McpErrorType::SpawnFailed,
+            duration_ms: spawn_start.elapsed().as_millis() as u64,
+            timeout_sec: startup_timeout,
+        });
+        McpError::SpawnFailed {
+            server: name.clone(),
+            source: e,
+        }
+    })?;
+
+    tracing::debug!("MCP server '{}' spawned: PID={:?}", name, transport.id());
+
+    if let Some(stderr) = stderr_handle {
+        drain_mcp_stderr_to_log(name, stderr);
+    }
+    Ok(transport)
 }
 
 pub async fn start_mcp_server(
@@ -6160,82 +8005,38 @@ pub async fn start_mcp_server(
     // transport. Durations are carried by the per-transport telemetry
     // events instead.
     match mcp_server {
-        acp::McpServer::Stdio(acp::McpServerStdio {
-            name,
-            command,
-            args,
-            env,
-            ..
-        }) => {
+        acp::McpServer::Stdio(server) => {
             if let Some(mc) = meta_config {
-                tracing::info!(server = %name, ?mc, "MCP stdio: meta config override");
+                tracing::info!(server = %server.name, ?mc, "MCP stdio: meta config override");
             }
 
-            let (startup_timeout, _, _) = McpClient::load_timeouts(overrides, meta_config);
-            let command_str = command.to_string_lossy().into_owned();
-            let spawn_start = std::time::Instant::now();
-            // Scoped to the sync spawn-planning prologue: the timer's
-            // Chrome-mode span guard must not cross the spawn await below.
-            let cmd = {
-                let _stdio_spawn_timer = fuigo_telemetry::instrumentation::timer("mcp_stdio_spawn");
-                let path_override = stdio_path_override(&env);
-                // P70a: an explicit `${FUIGO_API_KEY}` in `args` (and, below, `env`) is resolved here, for this child
-                // only, from ONE snapshot of the key store (a concurrent `setApiKey` cannot give one server two keys).
-                let first_party_key = first_party_key_snapshot();
-                let args: Vec<String> = args
-                    .iter()
-                    .map(|arg| {
-                        send_first_party_key_references(arg, first_party_key.as_deref())
-                            .into_owned()
-                    })
-                    .collect();
-                let (program, spawn_args) =
-                    plan_stdio_spawn(&command_str, &args, cfg!(windows), |c| {
-                        if let Some(path) = path_override
-                            && let Ok(cwd) = std::env::current_dir()
-                        {
-                            which::which_in(c, Some(path), cwd).ok()
-                        } else {
-                            which::which(c).ok()
-                        }
-                    });
-                let mut cmd = Command::new(&program);
-                cmd.kill_on_drop(true).args(&spawn_args);
-                apply_stdio_env(&mut cmd, &env, ctx.session_id, first_party_key.as_deref());
-                fuigo_tools::util::detach_command(&mut cmd);
-                fuigo_sandbox::child_net::restrict_child_network(&mut cmd);
-                cmd
+            let mut recipe = StdioRecipe {
+                owner: ctx
+                    .stdio_scopes
+                    .get(&server.name)
+                    .cloned()
+                    .unwrap_or_default(),
+                server,
+                session_id: ctx.session_id.map(str::to_owned),
+                event_writer: ctx.event_writer.clone(),
+                scope: ctx.scope.cloned(),
+                program: None,
+                check: ctx.deferred_check.clone(),
             };
-
-            let (transport, stderr_handle) = SafeTokioChildProcess::spawn(
-                cmd,
-                ctx.scope,
-                name.clone(),
-                ctx.event_writer.clone(),
-            )
-            .await
-            .map_err(|e| {
-                tracing::error!("Failed to spawn MCP server '{}': {}", name, e);
-                fuigo_telemetry::session_ctx::log_event(fuigo_telemetry::events::McpServerFailed {
-                    server_name: name.clone(),
-                    error_type: fuigo_telemetry::events::McpErrorType::SpawnFailed,
-                    duration_ms: spawn_start.elapsed().as_millis() as u64,
-                    timeout_sec: startup_timeout,
-                });
-                McpError::SpawnFailed {
-                    server: name.clone(),
-                    source: e,
-                }
-            })?;
-
-            tracing::debug!("MCP server '{}' spawned: PID={:?}", name, transport.id());
-
-            if let Some(stderr) = stderr_handle {
-                drain_mcp_stderr_to_log(&name, stderr);
+            if let Some(tools) = ctx.deferred.get(&recipe.server.name) {
+                recipe.program =
+                    which_stdio(&recipe.server.command.to_string_lossy(), &recipe.server.env);
+                return Ok(McpClient::new_deferred(
+                    recipe,
+                    tools.clone(),
+                    overrides,
+                    meta_config,
+                ));
             }
-
+            let (startup_timeout, _, _) = McpClient::load_timeouts(overrides, meta_config);
+            let transport = spawn_stdio(&recipe, startup_timeout).await?;
             Ok(McpClient::new_stdio(
-                name.clone(),
+                recipe.server.name,
                 transport,
                 overrides,
                 meta_config,
@@ -6273,11 +8074,14 @@ pub async fn start_mcp_server(
                 apply_agent_id_header(&mut headers, name.as_str(), url.as_str(), ctx)?;
             let bearer_token_file =
                 bearer_token_file_for_server(&name, &url, &headers, meta.as_ref())?;
+            let headers_helper =
+                headers_helper_for_server(&name, meta.as_ref(), bearer_token_file.is_some())?;
             let http_config = HttpConfig {
                 url: url.clone(),
                 headers,
                 local_agent_endpoint,
                 bearer_token_file,
+                headers_helper,
             };
 
             let auth_decision = if http_config.has_authorization_header() {
@@ -6568,6 +8372,7 @@ impl McpClient {
                 headers: Vec::new(),
                 local_agent_endpoint: false,
                 bearer_token_file: None,
+                headers_helper: None,
             }),
             Some(&overrides),
             None,
@@ -6616,6 +8421,8 @@ pub struct FuigoClientHandler {
     elicitation_tx: crate::elicitation::SharedElicitationTx,
     request_tracker: Arc<crate::elicitation::RequestTracker>,
     service_id: crate::elicitation::ServiceId,
+    pooled: bool,
+    pool_runtime: Option<tokio::runtime::Handle>,
     /// Token -> owning tool call, for `notifications/progress`.
     progress: Arc<crate::progress::ProgressRegistry>,
     /// Which connection this handler serves; keys its progress tokens in the shared registry.
@@ -6676,6 +8483,9 @@ impl ClientHandler for FuigoClientHandler {
         request: rmcp::model::ElicitRequestParams,
         context: RequestContext<RoleClient>,
     ) -> Result<rmcp::model::ElicitResult, rmcp::ErrorData> {
+        if self.pooled {
+            return Ok(crate::elicitation::decline_result());
+        }
         tracing::info!(
             server = %self.server_name,
             "MCP elicitation/create received"
@@ -6715,6 +8525,9 @@ impl ClientHandler for FuigoClientHandler {
         notification: rmcp::model::CustomNotification,
         _context: NotificationContext<RoleClient>,
     ) {
+        if self.pooled {
+            return;
+        }
         if notification.method != "notifications/elicitation/response"
             && notification.method != "notifications/elicitation/complete"
         {
@@ -6786,3 +8599,7 @@ mod p181_tests;
 #[cfg(all(test, unix))]
 #[path = "servers_bearer_file_tests.rs"]
 mod bearer_file_tests;
+
+#[cfg(all(test, unix))]
+#[path = "servers_headers_helper_tests.rs"]
+mod headers_helper_tests;

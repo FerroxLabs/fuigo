@@ -1934,6 +1934,18 @@ fn edit_default_display_mode(expanded_by_default: bool, edit: &EditToolCallBlock
 }
 
 #[cfg(test)]
+impl ScrollbackState {
+    /// Push a collapsed user `!` command: a groupable row that never verb-folds (W-TUI-120), the truncation tests' filler.
+    pub(crate) fn push_plain_tool_row(&mut self, command: impl Into<String>) -> EntryId {
+        let id = self.push_block(RenderBlock::bash_execute(command));
+        if let Some(entry) = self.get_by_id_mut(id) {
+            entry.set_display_mode(DisplayMode::Collapsed);
+        }
+        id
+    }
+}
+
+#[cfg(test)]
 pub(super) mod test_util {
     use super::*;
     use ratatui::style::Color;
@@ -1972,6 +1984,13 @@ pub(super) mod test_util {
     pub(super) fn push_tool_calls(state: &mut ScrollbackState, n: usize) -> Vec<EntryId> {
         (0..n)
             .map(|i| state.push_block(RenderBlock::tool_call(format!("Tool{i}"), "info", true)))
+            .collect()
+    }
+
+    /// Helper: push N collapsed tool rows that never verb-fold (truncation filler) and return their IDs.
+    pub(super) fn push_plain_tool_calls(state: &mut ScrollbackState, n: usize) -> Vec<EntryId> {
+        (0..n)
+            .map(|i| state.push_plain_tool_row(format!("tool{i}")))
             .collect()
     }
 

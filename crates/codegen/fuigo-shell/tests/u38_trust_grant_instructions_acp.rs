@@ -34,6 +34,7 @@ const REMINDER_TAG: &str = r#""synthetic_reason":"project_instructions""#;
 const TRUST: &[(&str, &str)] = &[
     ("FUIGO_TEST_VERSION", "1.0.38-u38"),
     ("FUIGO_FOLDER_TRUST", "1"),
+    ("RUST_LOG", "fuigo_shell::agent::folder_trust=debug"),
 ];
 
 fn profile(model: &str) -> &'static str {
@@ -310,8 +311,8 @@ impl Peer {
         assert!(done.get("result").is_some(), "session/prompt: {done}");
     }
 
-    /// Send a prompt, answer the held trust request with `reply` shortly after, and return how long the turn then took.
-    async fn prompt_answering_held(&mut self, session: &str, text: &str, reply: Value) -> Duration {
+    /// Send a prompt, answer the held trust request with `reply` shortly after, and wait for the turn to end.
+    async fn prompt_answering_held(&mut self, session: &str, text: &str, reply: Value) {
         self.settle(1).await;
         let held = self
             .held
@@ -334,14 +335,26 @@ impl Peer {
         line["jsonrpc"] = json!("2.0");
         line["id"] = held;
         self.client.send_line(&line.to_string()).await;
-        let answered = std::time::Instant::now();
         let answer_fn = answer(self.reply, self.held.clone());
         let done = self
             .client
             .response_for_id_answering(&id, "session/prompt", RPC, answer_fn)
             .await;
         assert!(done.get("result").is_some(), "session/prompt: {done}");
-        answered.elapsed()
+    }
+
+    /// Stop the agent and check in its log what ended its one first-turn trust wait: the reply, not the 2 s limit.
+    async fn stop_after_a_reply_ended_the_wait(mut self, model: &str) {
+        let _ = self.client.close().await;
+        let log = self.client.stderr();
+        let waits: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("the first turn's wait ended"))
+            .collect();
+        assert!(
+            matches!(waits[..], [wait] if wait.contains("replied") && wait.contains("true")),
+            "{model}: {waits:?}\nstderr: {log}"
+        );
     }
 
     async fn set_model(&mut self, session: &str, model: &str) {
@@ -586,6 +599,18 @@ fn once(server: &MockInferenceServer, marker: &str, what: &str) {
     );
 }
 
+/// R-68/R-81(1): a file written (or put back) after the session started is never injected. It is announced by path at
+/// the next touch (`agents_md_tracker.rs` `InstructionSeed::announce`), which these turns do not make; the announce is
+/// pinned by `a_late_grant_does_not_deliver_text_written_since_the_session_start` and the `agent_rebuild` late-rule tests.
+fn not_injected(server: &MockInferenceServer, marker: &str, canary: &str, what: &str) {
+    let body = turn_body(server, marker);
+    assert_eq!(
+        hits(&body, canary),
+        0,
+        "{what}: a late file's text was sent"
+    );
+}
+
 /// A new session in the same folder stores the grant, as another client would.
 async fn grant_elsewhere(server: &MockInferenceServer, sandbox: TestSandbox) -> TestSandbox {
     let mut peer = Peer::start(server, sandbox, Reply::Trust).await;
@@ -801,7 +826,7 @@ fn a_durable_grant_elsewhere_delivers_on_a_trusted_load_once() {
     reason = "test code: fixtures create, corrupt and remove files in test-owned temp dirs or a test FUIGO_HOME; no product session writer runs there"
 )]
 #[test]
-fn an_empty_set_then_a_user_file_inserts_the_reminder_once() {
+fn an_empty_set_then_a_late_user_file_is_not_injected_and_keeps_the_bit() {
     local(async {
         let server = server().await;
         let sandbox = sandbox(&server);
@@ -816,13 +841,18 @@ fn an_empty_set_then_a_user_file_inserts_the_reminder_once() {
         let mut peer = Peer::start(&server, sandbox, Reply::Trust).await;
         peer.load(DEFAULT_MODEL, &session).await;
         peer.prompt(&session, "turn-two").await;
-        assert_eq!(hits(&turn_body(&server, "turn-two"), USER_CANARY), 1);
+        // R-81(1): the user file was written after the session started, so it is not injected.
+        not_injected(&server, "turn-two", USER_CANARY, "late user file");
         let sandbox = peer.stop().await;
         let saved = history(&sandbox, &session);
-        assert_eq!(hits(&saved, USER_CANARY), 1, "the reminder is stored once");
+        assert_eq!(
+            hits(&saved, USER_CANARY),
+            0,
+            "a late file is never stored as text"
+        );
         assert!(
-            saved.contains(REMINDER_TAG),
-            "premise: the reminder agent ran"
+            !saved.contains(REMINDER_TAG),
+            "no text was delivered, so no reminder holds any"
         );
         assert!(
             saved.contains("project_files_withheld"),
@@ -945,12 +975,13 @@ fn a_trusted_session_is_unchanged_with_no_bit_and_no_late_file() {
                 "{model}: no history, no delivery"
             );
             let sandbox = peer.stop().await;
+            // R-81(1): the session-start check leaves the late file out of the stored context.
             let context = std::fs::read_to_string(
                 session_dir(&sandbox, &session).join("prompt_context.json"),
             );
             assert!(
-                context.expect("prompt context").contains("CLAUDE.md"),
-                "{model}: premise: a recognized file"
+                !context.expect("prompt context").contains("CLAUDE.md"),
+                "{model}: the late file is left out"
             );
             let saved = history(&sandbox, &session);
             assert!(!saved.contains("project_files_withheld"));
@@ -1453,10 +1484,7 @@ fn a_failed_history_write_on_a_live_grant_delivers_at_the_next_start() {
     });
 }
 
-/// A reply ends the first turn's 2 s wait through the real request task, about 1.7 s early here. The wait only moves on
-/// when that task ends, so a turn that beats the limit by this much proves the reply did it.
-const WAIT_ENDED_EARLY: Duration = Duration::from_millis(1200);
-
+/// A reply ends the first turn's wait through the real request task.
 #[test]
 fn a_reject_ends_the_first_turns_wait_and_stays_gated() {
     local(async {
@@ -1466,17 +1494,15 @@ fn a_reject_ends_the_first_turns_wait_and_stays_gated() {
             let mut peer = Peer::start(&server, sandbox, Reply::Hold).await;
             let session = peer.new_session(model).await;
             let reply = json!({ "result": { "outcome": "reject" } });
-            let took = peer
-                .prompt_answering_held(&session, "turn-one", reply)
+            peer.prompt_answering_held(&session, "turn-one", reply)
                 .await;
-            assert!(took < WAIT_ENDED_EARLY, "{model}: {took:?}");
             assert_eq!(
                 hits(&turn_body(&server, "turn-one"), CANARY),
                 0,
                 "{model}: a reject stays gated"
             );
             assert!(!peer.granted(), "{model}");
-            peer.stop().await;
+            peer.stop_after_a_reply_ended_the_wait(model).await;
         }
     });
 }
@@ -1491,17 +1517,15 @@ fn a_failed_trust_request_ends_the_first_turns_wait_and_stays_gated() {
             let mut peer = Peer::start(&server, sandbox, Reply::Hold).await;
             let session = peer.new_session(model).await;
             let reply = json!({ "error": { "code": -32000, "message": "client gone" } });
-            let took = peer
-                .prompt_answering_held(&session, "turn-one", reply)
+            peer.prompt_answering_held(&session, "turn-one", reply)
                 .await;
-            assert!(took < WAIT_ENDED_EARLY, "{model}: {took:?}");
             assert_eq!(
                 hits(&turn_body(&server, "turn-one"), CANARY),
                 0,
                 "{model}: no decision stays gated"
             );
             assert!(!peer.granted(), "{model}");
-            peer.stop().await;
+            peer.stop_after_a_reply_ended_the_wait(model).await;
         }
     });
 }
@@ -1547,10 +1571,11 @@ fn restore_file(file: &std::path::Path, fault: Fault) {
     std::fs::rename(file.with_extension("away"), file).expect("put the file back");
 }
 
-/// The grant finds nothing: the list stays incomplete, the bit stays, and the next start rediscovers. A compaction in
-/// between keeps the bit on the rebuilt head, so the next prompt and a later load both carry the file once.
+/// The grant finds nothing: the list stays incomplete, the bit stays, and the next start rediscovers. The file put back
+/// afterwards is newer than the session start, so (R-81(1)) neither the next prompt after a compaction nor a later load
+/// carries its text, and the bit stays.
 #[test]
-fn a_file_missing_at_the_grant_survives_a_compaction_and_reaches_the_next_prompt_and_a_load() {
+fn a_file_put_back_after_the_grant_is_not_injected_and_keeps_the_bit() {
     local(async {
         for model in [DEFAULT_MODEL, PLAN_MODEL] {
             for fault in [Fault::Absent, Fault::ReadFails] {
@@ -1572,27 +1597,34 @@ fn a_file_missing_at_the_grant_survives_a_compaction_and_reaches_the_next_prompt
                 restore_file(&file, fault);
                 peer.compact(&session).await;
                 peer.prompt(&session, "turn-three").await;
-                once(&server, "turn-three", &format!("{what}: next prompt"));
+                // R-81(1): putting the file back stamps it after the session start, so it is not injected.
+                not_injected(
+                    &server,
+                    "turn-three",
+                    CANARY,
+                    &format!("{what}: next prompt"),
+                );
                 let sandbox = peer.stop().await;
 
                 let mut peer = Peer::start(&server, sandbox, Reply::Trust).await;
                 peer.load(model, &session).await;
                 peer.prompt(&session, "turn-four").await;
-                once(&server, "turn-four", &format!("{what}: later load"));
+                not_injected(&server, "turn-four", CANARY, &format!("{what}: later load"));
                 let sandbox = peer.stop().await;
                 let saved = history(&sandbox, &session);
-                assert_eq!(hits(&saved, CANARY), 1, "{what}: one stored copy");
+                assert_eq!(hits(&saved, CANARY), 0, "{what}: no stored copy");
+                // A grant that delivered nothing keeps the bit; the late file is announced at the next touch instead.
                 assert!(
-                    !saved.contains("project_files_withheld"),
-                    "{what}: delivered"
+                    saved.contains("project_files_withheld"),
+                    "{what}: the bit stays"
                 );
             }
         }
     });
 }
 
-/// Fix 3. A zero-turn harness rebuild with no project file to render keeps the obligation: the file restored afterwards
-/// reaches the first prompt and a later load once, on either kind of agent.
+/// Fix 3. A zero-turn harness rebuild with no project file to render keeps the obligation (the bit), on either kind of
+/// agent. The file restored afterwards is newer than the session start, so (R-81(1)) it is never injected.
 #[test]
 fn a_zero_turn_rebuild_from_an_empty_set_keeps_the_obligation() {
     local(async {
@@ -1609,24 +1641,30 @@ fn a_zero_turn_rebuild_from_an_empty_set_keeps_the_obligation() {
                 peer.set_model(&session, to).await;
                 restore_file(&file, fault);
                 peer.prompt(&session, "turn-one").await;
-                once(&server, "turn-one", &format!("{what}: first prompt"));
+                // R-81(1): the file put back is stamped after the session start, so it is not injected.
+                not_injected(
+                    &server,
+                    "turn-one",
+                    CANARY,
+                    &format!("{what}: first prompt"),
+                );
                 let sandbox = peer.stop().await;
-                assert_eq!(
-                    history(&sandbox, &session).contains(REMINDER_TAG),
-                    to == HARNESS_MODEL,
-                    "{what}: premise"
+                assert!(
+                    !history(&sandbox, &session).contains(REMINDER_TAG),
+                    "{what}: no text was delivered, so no reminder holds any"
                 );
 
                 let mut peer = Peer::start(&server, sandbox, Reply::Trust).await;
                 peer.load(to, &session).await;
                 peer.prompt(&session, "turn-two").await;
-                once(&server, "turn-two", &format!("{what}: later load"));
+                not_injected(&server, "turn-two", CANARY, &format!("{what}: later load"));
                 let sandbox = peer.stop().await;
                 let saved = history(&sandbox, &session);
-                assert_eq!(hits(&saved, CANARY), 1, "{what}: one stored copy");
+                assert_eq!(hits(&saved, CANARY), 0, "{what}: no stored copy");
+                // A grant that delivered nothing keeps the bit; the late file is announced at the next touch instead.
                 assert!(
-                    !saved.contains("project_files_withheld"),
-                    "{what}: delivered"
+                    saved.contains("project_files_withheld"),
+                    "{what}: the bit stays"
                 );
             }
         }
@@ -1659,7 +1697,13 @@ fn a_file_missing_at_a_trusted_load_survives_a_compaction() {
             restore_file(&file, Fault::Absent);
             peer.compact(&session).await;
             peer.prompt(&session, "turn-three").await;
-            once(&server, "turn-three", "next prompt");
+            // R-81(1): the file put back is stamped after the session start, so it is not injected.
+            not_injected(
+                &server,
+                "turn-three",
+                CANARY,
+                &format!("{model}: next prompt"),
+            );
             peer.stop().await;
         }
     });

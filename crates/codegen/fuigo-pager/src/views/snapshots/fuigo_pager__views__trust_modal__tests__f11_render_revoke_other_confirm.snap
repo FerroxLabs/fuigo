@@ -12,8 +12,8 @@ expression: render(&mut state)
               │  Folders in your ~/.fuigo/config.toml [folder_trust] trusted_folders are       │
               │  managed there.                                                                │
               │                                                                                │
-              │  Stop trusting /work/other? Sessions already open there keep their settings    │
-              │  until reopened. y yes, any other key no                                       │
+              │  Stop trusting /work/other? Its hooks stop; sessions already open there keep   │
+              │  their other settings until reopened. y yes, any other key no                  │
               │                                                                                │
               │                                                                                │
               │                          y confirm  |  any key cancel                          │

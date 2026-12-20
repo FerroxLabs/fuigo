@@ -113,6 +113,7 @@ pub(crate) trait ClientSession: Send + Sync {
 }
 
 struct LiveSession {
+    owner: Option<u64>,
     id: String,
     handle: SessionHandle,
 }
@@ -138,15 +139,48 @@ impl ClientSession for LiveSession {
         self.handle.configure_peer_admission(config).await;
     }
     async fn list_held(&self) -> Vec<HeldSummary> {
+        use crate::session::peer_admission::{PeerAdminCmd, PeerAdminReply};
+        if let Some(owner) = self.owner {
+            return match self
+                .handle
+                .terminal_peer_admin(owner, PeerAdminCmd::ListHeld)
+                .await
+            {
+                Some(PeerAdminReply::Held(rows)) => rows,
+                _ => Vec::new(),
+            };
+        }
         self.handle.list_held_peer_messages().await
     }
     async fn snapshot(&self) -> Vec<HeldSummary> {
         self.handle.peer_held_snapshot().await
     }
     async fn release(&self, id: &str, token: &str) -> Result<ReleaseOutcome, ReleaseError> {
+        use crate::session::peer_admission::{PeerAdminCmd, PeerAdminReply};
+        if let Some(owner) = self.owner {
+            let cmd = PeerAdminCmd::Release {
+                message_id: id.to_owned(),
+                token: token.to_owned(),
+            };
+            return match self.handle.terminal_peer_admin(owner, cmd).await {
+                Some(PeerAdminReply::Release(result)) => result,
+                _ => Err(ReleaseError::Unavailable),
+            };
+        }
         self.handle.release_peer_message(id, token).await
     }
     async fn refuse(&self, id: &str, token: &str) -> Result<(), ReleaseError> {
+        use crate::session::peer_admission::{PeerAdminCmd, PeerAdminReply};
+        if let Some(owner) = self.owner {
+            let cmd = PeerAdminCmd::Reject {
+                message_id: id.to_owned(),
+                token: token.to_owned(),
+            };
+            return match self.handle.terminal_peer_admin(owner, cmd).await {
+                Some(PeerAdminReply::Reject(result)) => result,
+                _ => Err(ReleaseError::Unavailable),
+            };
+        }
         self.handle.reject_peer_message(id, token).await
     }
     async fn notices(&self) -> Vec<PeerNotice> {
@@ -378,7 +412,10 @@ fn held_row(h: &HeldSummary, with_token: bool) -> Value {
         "detail": h.detail.as_deref().map(|d| display_escape(d, TEXT_CAP)),
         "expiresAt": h.expires_at,
     });
-    if with_token {
+    if let Some(remote) = &h.remote {
+        row["remote"] = json!(remote);
+    }
+    if with_token && (h.remote.is_none() || !h.token.is_empty()) {
         row["token"] = json!(h.token);
     }
     row
@@ -449,7 +486,7 @@ pub(crate) async fn release_impl(
 // ---- events ------------------------------------------------------------------------------------------------------------
 
 pub(crate) fn held_event(session_id: &str, h: &HeldSummary, total_held: usize) -> Value {
-    json!({
+    let mut event = json!({
         "sessionId": session_id,
         "update": {
             "sessionUpdate": "peer_held",
@@ -464,7 +501,11 @@ pub(crate) fn held_event(session_id: &str, h: &HeldSummary, total_held: usize) -
             "expiresAt": h.expires_at,
             "counts": { "held": total_held },
         }
-    })
+    });
+    if let Some(remote) = &h.remote {
+        event["update"]["remote"] = json!(remote);
+    }
+    event
 }
 
 /// One event per notice. Fixed text plus escaped, capped fields; the model's refusal reason (`detail`) is already escaped by the
@@ -527,6 +568,16 @@ pub(crate) fn notice_event(session_id: &str, n: &PeerNotice) -> Value {
         } else {
             escaped_id
         });
+    }
+    if let Some(remote) = &n.remote {
+        update["remote"] = json!(remote);
+        if let NoticeKind::SentMessage(kind) = n.kind {
+            update["text"] = json!(format!(
+                "{} · {}",
+                remote.heading(),
+                fuigo_peer::host::notice_text(Some(kind), "the remote session")
+            ));
+        }
     }
     if matches!(n.kind, NoticeKind::Refused(_) | NoticeKind::ModelRefused) {
         update["senderTold"] = json!(n.told);
@@ -658,7 +709,7 @@ async fn run_pump(
 
 /// Called by the agent only with `features.peer_messaging` on (flag off: the method is unknown, see `acp_agent.rs`).
 pub async fn handle(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
-    let params: Value = parse_params(args)?;
+    let mut params: Value = parse_params(args)?;
     let sid = params
         .get("sessionId")
         .and_then(Value::as_str)
@@ -668,7 +719,19 @@ pub async fn handle(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
         .session_handle_waiting_for_load(&acp::SessionId::new(sid.clone()))
         .await
         .ok_or_else(|| crate::acp_error::invalid_params(format!("session not found: {sid}")))?;
+    let owner = params
+        .as_object_mut()
+        .and_then(|params| params.remove(crate::leader::protocol::LEADER_MACHINE_OWNER_KEY))
+        .filter(|_| agent.leader_mode)
+        .and_then(|value| value.as_u64())
+        .or_else(|| {
+            (!agent.leader_mode
+                && crate::peer_inbox::driver::direct_pager()
+                && !crate::peer_inbox::driver::remote_attached())
+            .then_some(0)
+        });
     let session: std::sync::Arc<dyn ClientSession> = std::sync::Arc::new(LiveSession {
+        owner,
         id: sid.clone(),
         handle,
     });

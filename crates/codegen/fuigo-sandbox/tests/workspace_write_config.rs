@@ -133,7 +133,11 @@ fn warning_handoff_is_consumed() {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "warning_handoff_child", "--nocapture"])
         .env("FUIGO_HOME", root.path())
-        .env("__FUIGO_SANDBOX_STARTUP_WARNINGS", "[\"shadowed-minimal\"]")
+        // W-SEC-13: the handoff is a key-to-message object (5dbf7663).
+        .env(
+            "__FUIGO_SANDBOX_STARTUP_WARNINGS",
+            "{\"shadowed-minimal\":\"\"}",
+        )
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");

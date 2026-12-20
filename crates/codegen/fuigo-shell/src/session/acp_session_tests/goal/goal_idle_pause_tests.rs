@@ -205,3 +205,42 @@ async fn a_goal_that_is_not_active_does_not_count() {
         })
         .await;
 }
+
+/// L-185 / L-170 (pin): the idle pause says why, and a pause then resume keeps the time already spent.
+#[tokio::test(flavor = "current_thread")]
+async fn idle_pause_explains_why_and_resume_keeps_elapsed() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (actor, _rx) = build_actor().await;
+            start_goal(&actor);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            for i in 0..3 {
+                actor
+                    .note_goal_turn_activity(
+                        &format!("goal-summary-{i}"),
+                        GoalTurnActivity::NoToolCalls,
+                    )
+                    .await;
+            }
+            let paused = actor.goal_tracker.lock().snapshot().cloned().expect("goal");
+            assert_eq!(paused.status, GoalStatus::NoProgressPaused);
+            let message = paused.pause_message.clone().expect("pause message");
+            assert!(message.contains("no tool call"), "{message}");
+            assert!(message.contains("/goal resume"), "{message}");
+            assert!(
+                paused.elapsed_ms >= 20,
+                "pause flushes elapsed: {}",
+                paused.elapsed_ms
+            );
+            assert!(actor.goal_tracker.lock().resume());
+            let mut tracker = actor.goal_tracker.lock();
+            tracker.account_elapsed();
+            let resumed = tracker.snapshot().expect("goal");
+            assert!(
+                resumed.elapsed_ms >= paused.elapsed_ms,
+                "resume must not restart the timer from zero"
+            );
+        })
+        .await;
+}

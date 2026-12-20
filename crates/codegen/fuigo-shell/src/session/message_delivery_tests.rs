@@ -6,6 +6,7 @@ fn human_unsupported_operation_rejects_without_command() {
     let handle = MessageDeliveryHandle::new(cmd_tx, "resident".to_owned());
     let (respond_to, _) = oneshot::channel();
     let content = HumanPromptContent {
+        terminal: None,
         prompt_blocks: vec![agent_client_protocol::ContentBlock::Text(
             agent_client_protocol::TextContent::new("hello"),
         )],
@@ -106,4 +107,27 @@ async fn xs_p8f_an_abandoned_send_keeps_its_slot_until_the_actor_is_done() {
         0,
         "the actor consuming the commands frees the slots"
     );
+}
+
+#[test]
+fn separate_pair_limits_reserve_half_of_the_actor_channel_for_local_messages() {
+    let gate = Arc::new(PeerGate::default());
+    let remote: Vec<_> = (0..MAX_PEER_IN_FLIGHT / 2)
+        .map(|_| gate.enter(true).unwrap())
+        .collect();
+    assert!(gate.enter(true).is_none());
+    let local: Vec<_> = (0..MAX_PEER_IN_FLIGHT / 2)
+        .map(|_| gate.enter(false).unwrap())
+        .collect();
+    assert!(gate.enter(false).is_none());
+    assert_eq!(gate.in_flight(), MAX_PEER_IN_FLIGHT);
+    drop(remote);
+    let local_only: Vec<_> = (0..MAX_PEER_IN_FLIGHT / 2)
+        .map(|_| gate.enter(false).unwrap())
+        .collect();
+    assert!(gate.enter(true).is_none());
+    drop(local_only);
+    assert!(gate.enter(true).is_some());
+    drop(local);
+    assert_eq!(gate.in_flight(), 0);
 }

@@ -183,7 +183,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             .values()
             .filter(|child| {
                 child.request.parent_session_id == parent_session_id
-                    && !child.request.owner.is_workflow()
+                    && !child.request.owner.is_internal()
             })
             .map(|child| child.request.id.clone())
             .collect();

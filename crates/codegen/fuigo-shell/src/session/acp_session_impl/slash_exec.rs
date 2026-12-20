@@ -5,6 +5,7 @@ impl SessionActor {
     pub(super) async fn execute_builtin_slash_command(
         self: &Arc<Self>,
         action: BuiltinAction,
+        peer_terminal: Option<u64>,
     ) -> PromptTurnResult {
         // Builtin turns carry no user message, so a send-now may cancel from the start.
         self.mark_front_message_committed().await;
@@ -19,7 +20,11 @@ impl SessionActor {
             }
             BuiltinAction::SetYolo { enabled } => {
                 let was = self.permissions.is_yolo_mode();
-                self.permissions.set_yolo_mode(enabled);
+                // F3-SNAP-14 (R-99): the one mode setter, so the change is stored in order with every other.
+                self.set_permission_mode(Some(super::run_loop::PermissionModeChange::Yolo(
+                    enabled,
+                )))
+                .await;
                 // Report the ACTUAL state: the manager clamps a requested ON to OFF under the always-approve pin
                 // Echoing `enabled` would report a turn-on (event, telemetry, and the log line) that never happened
                 let actual = self.permissions.is_yolo_mode();
@@ -92,6 +97,7 @@ impl SessionActor {
                         );
                         // The same reconciliation as the `/hooks` modal's Trust: the now-admitted repo hooks load without a restart
                         let reload_msg = self.reload_hooks_impl().await;
+                        self.reload_mcp_servers_beside();
                         let note = note.map(|n| format!("{n}\n")).unwrap_or_default();
                         format!("Trusted: {}.\n{note}{reload_msg}", root.display())
                     }
@@ -227,10 +233,15 @@ impl SessionActor {
                 ok_end_turn(0, None)
             }
             BuiltinAction::HooksUntrust => {
-                let msg = match Self::do_hooks_untrust_project(&self.session_info.cwd) {
+                let msg = match self.do_hooks_untrust_project().await {
                     // Either way this session drops what the folder gate no longer admits, as the `/hooks` modal's Untrust does
                     Ok((root, was_trusted, note)) => {
                         let reload_msg = self.reload_hooks_impl().await;
+                        self.reload_mcp_servers().await;
+                        let effect = super::hooks_plugins::untrust_effect(
+                            note.is_none(),
+                            self.startup_hints.headless_session,
+                        );
                         let note = note.map(|n| format!("{n}\n")).unwrap_or_default();
                         let head = if was_trusted {
                             "Untrusted"
@@ -238,8 +249,8 @@ impl SessionActor {
                             "Not trusted (now declined)"
                         };
                         format!(
-                            "{head}: {}. Shell commands here ask unless your approval or grant covers them; project \
-                             MCP and LSP servers already running stop when the session restarts.\n{note}{reload_msg}",
+                            "{head}: {}. Shell commands here ask unless your approval or grant covers them. \
+                             {effect}\n{note}{reload_msg}",
                             root.display()
                         )
                     }
@@ -261,7 +272,7 @@ impl SessionActor {
                     && crate::session::peer_message::peer_messaging_enabled()
                 {
                     // Human-typed only: model and peer origins never reach this arm, and a subagent is refused below.
-                    owned_msg = self.peers_human_admin(&args).await;
+                    owned_msg = self.peers_human_admin(&args, peer_terminal).await;
                     owned_msg.as_str()
                 } else if new_cmd {
                     owned_msg =
@@ -287,6 +298,11 @@ impl SessionActor {
                         PeerClear::Cleared => {
                             "Peer-influenced state cleared: protected files can be edited again. Denials carried from released \
                              messages are forgotten, and senders your model refused are no longer held."
+                        }
+                        PeerClear::Reflagged => {
+                            "Not cleared: a new peer message arrived while clearing, so this session is peer-influenced \
+                             again. Protected files stay guarded, and carried denials and refused senders are kept. Run \
+                             /peers clear-influence again once that message is answered or refused."
                         }
                         PeerClear::NotRecorded => {
                             "Refused: the clear could not be recorded in the session history, so the session stays \
@@ -845,6 +861,9 @@ impl SessionActor {
                 ok_end_turn(0, None)
             }
             BuiltinAction::MemoryToggle { enabled } => {
+                use fuigo_tools::implementations::memory::{
+                    MEMORY_GET_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME,
+                };
                 tracing::info!(
                     session_id = %self.session_info.id.0,
                     enabled,
@@ -884,21 +903,28 @@ impl SessionActor {
                                 tracing::warn!(error = %e, "memory tool registration failed during toggle");
                             }
                             *self.memory.storage.borrow_mut() = Some(storage);
-                            "Memory enabled for this session.".to_owned()
+                            let missing: Vec<_> = [MEMORY_SEARCH_TOOL_NAME, MEMORY_GET_TOOL_NAME]
+                                .into_iter()
+                                .filter(|name| bridge.tool_kind(name).is_none())
+                                .collect();
+                            if missing.is_empty() {
+                                "Memory enabled for this session.".to_owned()
+                            } else {
+                                format!(
+                                    "Memory storage enabled. These tools are unavailable ({}).",
+                                    missing.join(", ")
+                                )
+                            }
                         }
                     } else {
                         "Memory cannot be enabled (not configured for this session).".to_owned()
                     }
                 } else if !enabled && self.memory.is_enabled() {
                     let bridge = self.agent.borrow().tool_bridge().clone();
-                    if !bridge.unregister_tool_by_name(
-                        fuigo_tools::implementations::memory::MEMORY_SEARCH_TOOL_NAME,
-                    ) {
+                    if !bridge.unregister_tool_by_name(MEMORY_SEARCH_TOOL_NAME) {
                         tracing::debug!("memory_search tool was not registered during unregister");
                     }
-                    if !bridge.unregister_tool_by_name(
-                        fuigo_tools::implementations::memory::MEMORY_GET_TOOL_NAME,
-                    ) {
+                    if !bridge.unregister_tool_by_name(MEMORY_GET_TOOL_NAME) {
                         tracing::debug!("memory_get tool was not registered during unregister");
                     }
                     *self.memory.suspended_storage.borrow_mut() =

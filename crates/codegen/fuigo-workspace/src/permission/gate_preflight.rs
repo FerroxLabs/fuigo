@@ -9,7 +9,8 @@ use std::path::Path;
 
 use crate::permission::manager::reasons;
 use crate::permission::policy::{CompiledPolicy, GateDecision, combine_decisions};
-use crate::permission::types::{AccessKind, Decision};
+use crate::permission::types::{AccessKind, Decision, ReadResolution, ReadTargets};
+use fuigo_tools::util::read_deny::RemoteRoots;
 
 /// One request's managed-policy evaluation, computed before any fast path.
 pub(crate) struct GatePreflight {
@@ -61,6 +62,195 @@ impl EditTargetSpellings {
             .iter()
             .chain(self.physical.iter().filter(|p| **p != self.written))
     }
+
+    /// Every spelling, for [`process_private_denial`]; unresolved (`false`) when the physical path is unknown.
+    pub(crate) fn process_private_spellings(self) -> (Vec<String>, bool) {
+        let resolved = self.physical.is_some();
+        let mut spellings = vec![self.written];
+        spellings.extend(self.raw);
+        spellings.extend(self.physical);
+        (spellings, resolved)
+    }
+}
+
+/// W-SEC-20 (R-4): `path` and the file it names with every symlink followed, for [`process_private_denial`];
+/// unresolved (`false`) when the links cannot be followed.
+pub(crate) fn followed_spellings(path: &Path) -> (Vec<String>, bool) {
+    let followed = crate::permission::policy::resolve_following_symlinks(path);
+    let resolved = followed.is_some();
+    let mut spellings = vec![path.to_string_lossy().into_owned()];
+    spellings.extend(followed.map(|p| p.to_string_lossy().into_owned()));
+    (spellings, resolved)
+}
+
+/// W-SEC-20 (R-4): a single-file Edit in the form the edit tools open (`resolve_model_path`: `~` expanded, a
+/// display-cwd path mapped), with symlinks followed.
+pub(crate) fn edit_model_path_spellings(
+    cwd: &Path,
+    display_cwd: Option<&Path>,
+    path: &str,
+) -> (Vec<String>, bool) {
+    followed_spellings(&fuigo_tools::types::resources::resolve_model_path(
+        cwd,
+        display_cwd,
+        path,
+    ))
+}
+
+/// R-27(2): the private link hop of each path in `walk` ([`fuigo_tools::util::read_deny::private_link_hop`]), or the
+/// Remote store it passes through, for [`process_private_denial`]. Each target's other spellings follow its links to the end, which loses a hop:
+/// `ws/key -> /proc/self/fd/3` ends at the descriptor's file. `walk` holds a target's absolute forms before any link is
+/// followed; unresolved (`false`) when the walk of a form errs (R-41: a loop, a step error other than not found, or a
+/// file other than the one the kernel opens).
+pub(crate) fn private_hops(
+    walk: &[std::path::PathBuf],
+    remote: &RemoteRoots,
+) -> (Vec<String>, bool) {
+    let mut hops = Vec::new();
+    let mut resolved = true;
+    for path in walk {
+        match fuigo_tools::util::read_deny::private_link_hop(path, remote) {
+            Ok(hop) => hops.extend(hop.map(|h| h.to_string_lossy().into_owned())),
+            Err(error) if kernel_fails_alike(path, &error) => {}
+            Err(_) => resolved = false,
+        }
+    }
+    (hops, resolved)
+}
+
+/// Fable R3 M1: a walk that stops on `EACCES` or `ENOTDIR` where the kernel's own lookup of the same form fails the same
+/// way names a form no tool can open, so it hides nothing; other errors (a loop, `ENAMETOOLONG`, a mismatch) still refuse.
+fn kernel_fails_alike(path: &Path, error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, PermissionDenied};
+    matches!(error.kind(), NotADirectory | PermissionDenied)
+        && std::fs::metadata(path).is_err_and(|kernel| kernel.kind() == error.kind())
+}
+
+/// W-SEC-20: the refusal for a tool reading or editing a process's private files.
+pub(crate) const PROCESS_PRIVATE_DENIAL: &str =
+    "reading a process's environment or open files under /proc is refused";
+
+/// W-SEC-20: the refusal for a target whose file could not be resolved in time (it cannot be judged).
+const PROCESS_PRIVATE_UNRESOLVED: &str =
+    "the file a tool call names could not be resolved in time to check it";
+
+/// W-SEC-20: a process's private files are not files a tool opens. Denies when any spelling of any target is
+/// [`fuigo_tools::util::read_deny::is_process_private`], or when any target was not resolved (fail closed, as
+/// [`GatePreflight::evaluate_read_targets`] refuses an unresolved read), or when any spelling is in a Remote store
+/// (`remote`, resolved once for the decision). Needs no policy and runs in every mode.
+pub(crate) fn process_private_denial(
+    spellings: &[(Vec<String>, bool)],
+    remote: &RemoteRoots,
+) -> Option<String> {
+    if spellings
+        .iter()
+        .flat_map(|(forms, _)| forms)
+        .any(|form| remote.covers(Path::new(form)))
+    {
+        return Some(
+            "Fuigo's remote-control keys are not readable or writable by tools".to_owned(),
+        );
+    }
+    let private = spellings
+        .iter()
+        .flat_map(|(forms, _)| forms)
+        .any(|form| fuigo_tools::util::read_deny::is_process_private(Path::new(form)));
+    if private {
+        return Some(PROCESS_PRIVATE_DENIAL.to_owned());
+    }
+    spellings
+        .iter()
+        .any(|(_, resolved)| !resolved)
+        .then(|| PROCESS_PRIVATE_UNRESOLVED.to_owned())
+}
+
+/// W-SEC-20: every target a request opens, in every spelling, for [`process_private_denial`]: each `read_targets`
+/// path, a `Read(Some(p))` and a `Grep` root (the cwd when it names none), each resolved with the bounded
+/// `resolve_read_target` in both resolutions (the Fuigo reader's and the literal one the codex and OpenCode tools
+/// open); and each edit target (`patch_targets` for an `apply_patch`, else an `Edit(p)`) in its
+/// [`EditTargetSpellings`], resolved on the blocking pool under the same timeout.
+pub(crate) async fn process_private_spellings(
+    access: &AccessKind,
+    read_targets: Option<&ReadTargets>,
+    patch_targets: Option<&[String]>,
+    cwd: &Path,
+    display_cwd: Option<&Path>,
+    remote: &RemoteRoots,
+) -> Vec<(Vec<String>, bool)> {
+    use crate::permission::manager::{READ_TARGET_RESOLVE_TIMEOUT, resolve_read_target};
+    let mut reads: Vec<&str> = read_targets
+        .map(|t| t.paths.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let mut edits: Vec<&str> = patch_targets
+        .map(|p| p.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    match access {
+        AccessKind::Read(Some(path)) if !reads.contains(&path.as_str()) => reads.push(path),
+        AccessKind::Grep { path, .. } => reads.push(path.as_deref().unwrap_or("")),
+        // An `apply_patch` access names a description of its targets, not a path.
+        AccessKind::Edit(path) if patch_targets.is_none() => edits.push(path),
+        _ => {}
+    }
+    let mut out = Vec::with_capacity(reads.len() * 2 + edits.len());
+    for path in reads {
+        // R-27(2): both opened forms and every absolute spelling (the reader's look-alike-name fallback opens the
+        // on-disk name, links not followed) walked hop by hop, on the blocking pool under the same timeout.
+        let mut walk = vec![
+            fuigo_tools::types::resources::resolve_model_path(cwd, display_cwd, path),
+            cwd.join(path),
+        ];
+        for resolution in [ReadResolution::ModelPath, ReadResolution::Literal] {
+            let spellings = resolve_read_target(cwd, display_cwd, path, resolution).await;
+            walk.extend(spellings.0.iter().map(std::path::PathBuf::from));
+            out.push(spellings);
+        }
+        let remote = remote.clone();
+        out.push(
+            match tokio::time::timeout(
+                READ_TARGET_RESOLVE_TIMEOUT,
+                tokio::task::spawn_blocking(move || private_hops(&walk, &remote)),
+            )
+            .await
+            {
+                Ok(Ok(hops)) => hops,
+                _ => (vec![path.to_owned()], false),
+            },
+        );
+    }
+    // A single-file Edit's tool opens the `resolve_model_path` form; `apply_patch` writes `cwd.join` (R-4).
+    let single_file = patch_targets.is_none();
+    for path in edits {
+        let (owned_cwd, owned_path) = (cwd.to_path_buf(), path.to_owned());
+        let owned_display = display_cwd.map(Path::to_path_buf);
+        let remote = remote.clone();
+        let resolve = tokio::task::spawn_blocking(move || {
+            // Whether a target is resolved is the walk's verdict (R-41), as for reads: a directory a new file's path
+            // passes through that does not exist yet leaves no physical path, but the kernel finds nothing either.
+            let (mut spellings, _) =
+                EditTargetSpellings::new(&owned_cwd, &owned_path).process_private_spellings();
+            let mut walk = vec![owned_cwd.join(&owned_path)];
+            if single_file {
+                let (model, _) =
+                    edit_model_path_spellings(&owned_cwd, owned_display.as_deref(), &owned_path);
+                spellings.extend(model);
+                walk.push(fuigo_tools::types::resources::resolve_model_path(
+                    &owned_cwd,
+                    owned_display.as_deref(),
+                    &owned_path,
+                ));
+            }
+            let (hops, resolved) = private_hops(&walk, &remote);
+            spellings.extend(hops);
+            (spellings, resolved)
+        });
+        out.push(
+            match tokio::time::timeout(READ_TARGET_RESOLVE_TIMEOUT, resolve).await {
+                Ok(Ok(spellings)) => spellings,
+                _ => (vec![path.to_owned()], false),
+            },
+        );
+    }
+    out
 }
 
 impl GatePreflight {
@@ -348,7 +538,7 @@ impl GatePreflight {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::permission::types::{
         PatternMode, PermissionConfig, PermissionRule, RuleAction, ToolFilter,
@@ -368,6 +558,387 @@ mod tests {
             bash_rule(RuleAction::Deny, "rm -rf *"),
             bash_rule(RuleAction::Ask, "git push*"),
         ]))
+    }
+
+    /// The Edit gate compares a deny with every name of the file: here only the spelling the link's target is written
+    /// with matches, which neither the typed path nor the system name has.
+    #[cfg(target_os = "macos")]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test code: fixtures in a test-owned temp dir"
+    )]
+    #[test]
+    fn macos_a_deny_on_the_followed_spelling_still_binds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let (cwd, secret) = (root.join("ws"), root.join("Secret"));
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::create_dir(&secret).unwrap();
+        std::fs::write(secret.join("key.txt"), "x").unwrap();
+        let target = format!("/System/Volumes/Data{}", secret.display());
+        if std::fs::metadata(&target).is_err() {
+            println!("skipped, this volume does not accept it: {target}");
+            return;
+        }
+        std::os::unix::fs::symlink(&target, cwd.join("link")).unwrap();
+        let policy = CompiledPolicy::new(PermissionConfig::new(vec![PermissionRule {
+            action: RuleAction::Deny,
+            tool: ToolFilter::Edit,
+            pattern: Some("/System/*/Data/**/key.txt".to_owned()),
+            pattern_mode: PatternMode::Glob,
+        }]));
+        let access = AccessKind::Edit("link/key.txt".to_owned());
+        let single = GatePreflight::evaluate(Some(&policy), &access, &cwd, false);
+        let patch = [EditTargetSpellings::new(&cwd, "link/key.txt")];
+        let patch = GatePreflight::evaluate_edit_targets(Some(&policy), &patch, &cwd);
+        for gate in [single, patch] {
+            let decision = gate.policy_decision();
+            assert!(
+                matches!(decision, Some(Decision::Reject(_))),
+                "{decision:?}"
+            );
+        }
+    }
+
+    /// W-SEC-20: the denial for one access, with no policy (the check needs none).
+    async fn private(
+        access: AccessKind,
+        read_targets: Option<&ReadTargets>,
+        patch_targets: Option<&[String]>,
+        cwd: &Path,
+    ) -> Option<String> {
+        let remote = RemoteRoots::resolve();
+        let spellings =
+            process_private_spellings(&access, read_targets, patch_targets, cwd, None, &remote)
+                .await;
+        process_private_denial(&spellings, &remote)
+    }
+
+    fn read(path: &str) -> AccessKind {
+        AccessKind::Read(Some(path.to_owned()))
+    }
+
+    #[tokio::test]
+    async fn read_proc_self_environ_denied_without_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            private(read("/proc/self/environ"), None, None, dir.path()).await,
+            Some(PROCESS_PRIVATE_DENIAL.to_owned())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn read_via_workspace_symlink_to_environ_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/proc/self/environ", dir.path().join("env")).unwrap();
+        assert!(private(read("env"), None, None, dir.path()).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn relative_dotdot_spelling_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dunce::canonicalize(dir.path()).unwrap();
+        let up = "../".repeat(cwd.components().count());
+        let path = format!("{up}proc/self/environ");
+        assert!(
+            private(read(&path), None, None, &cwd).await.is_some(),
+            "{path}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_tool_files_list_with_one_proc_entry_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        for resolution in [ReadResolution::ModelPath, ReadResolution::Literal] {
+            let targets = ReadTargets {
+                paths: vec!["a.txt".to_owned(), "/proc/thread-self/fd/0".to_owned()],
+                resolution,
+            };
+            assert!(
+                private(read("a.txt"), Some(&targets), None, dir.path())
+                    .await
+                    .is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn grep_root_proc_self_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let grep = |path: Option<&str>| AccessKind::Grep {
+            path: path.map(str::to_owned),
+            glob: None,
+        };
+        let pid = std::process::id();
+        for root in [
+            "/proc/self/environ".to_owned(),
+            "/proc/self/root".to_owned(),
+            format!("/proc/{pid}/environ"),
+            format!("/proc/{pid}/cwd"),
+        ] {
+            assert!(
+                private(grep(Some(&root)), None, None, dir.path())
+                    .await
+                    .is_some(),
+                "{root}"
+            );
+        }
+        // R-27(2): the process directories are searchable; the grep tools filter their secret entries.
+        for root in ["/proc/self".to_owned(), format!("/proc/{pid}")] {
+            assert!(
+                private(grep(Some(&root)), None, None, dir.path())
+                    .await
+                    .is_none(),
+                "{root}"
+            );
+        }
+        assert!(
+            private(grep(Some("/proc")), None, None, dir.path())
+                .await
+                .is_none(),
+            "/proc itself is a search root; its walk is filtered by the grep tools"
+        );
+        assert!(private(grep(None), None, None, dir.path()).await.is_none());
+    }
+
+    #[test]
+    fn resolve_timeout_denies() {
+        let remote = RemoteRoots::default();
+        assert!(process_private_denial(&[(vec!["a.txt".to_owned()], false)], &remote).is_some());
+        assert!(process_private_denial(&[(vec!["a.txt".to_owned()], true)], &remote).is_none());
+    }
+
+    #[tokio::test]
+    async fn ordinary_environ_named_file_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/environ"), "x").unwrap();
+        assert!(
+            private(read("src/environ"), None, None, dir.path())
+                .await
+                .is_none()
+        );
+        // R-27(2): `/proc/mounts`, `/etc/mtab`, `/proc/net/*` and status-style files read, for `self` and a numeric pid.
+        #[cfg(target_os = "linux")]
+        {
+            let pid = std::process::id();
+            for path in [
+                "/proc/cpuinfo".to_owned(),
+                "/proc/mounts".to_owned(),
+                "/etc/mtab".to_owned(),
+                "/proc/net/tcp".to_owned(),
+                "/proc/self/status".to_owned(),
+                "/proc/self/mounts".to_owned(),
+                format!("/proc/{pid}/status"),
+                format!("/proc/{pid}/net/tcp"),
+            ] {
+                assert!(
+                    private(read(&path), None, None, dir.path()).await.is_none(),
+                    "{path}"
+                );
+            }
+            for path in [
+                format!("/proc/{pid}/environ"),
+                format!("/proc/{pid}/mem"),
+                format!("/proc/{pid}/cmdline"),
+                format!("/proc/{pid}/root/etc/hostname"),
+                format!("/proc/{pid}/cwd/x"),
+                format!("/proc/{pid}/fd/0"),
+                format!("/proc/{pid}/exe"),
+                "/proc/self/cmdline".to_owned(),
+            ] {
+                assert!(
+                    private(read(&path), None, None, dir.path()).await.is_some(),
+                    "{path}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_proc_self_mem_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let edit = AccessKind::Edit("/proc/self/mem".to_owned());
+        assert!(private(edit, None, None, dir.path()).await.is_some());
+        // An `apply_patch`: the access is a description, the targets are judged.
+        let targets = ["ok.txt".to_owned(), "/proc/self/mem".to_owned()];
+        let patch = AccessKind::Edit("ok.txt, /proc/self/mem".to_owned());
+        assert!(
+            private(patch.clone(), None, Some(&targets), dir.path())
+                .await
+                .is_some()
+        );
+        assert!(
+            private(patch, None, Some(&targets[..1]), dir.path())
+                .await
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_new_file_through_link_judged_at_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(other.path(), dir.path().join("elsewhere")).unwrap();
+        let edit = |p: &str| AccessKind::Edit(p.to_owned());
+        // A new file in new nested directories, and through a link to an ordinary directory, is still writable.
+        for path in ["new/nested/dir/file.txt", "elsewhere/new.txt"] {
+            assert!(
+                private(edit(path), None, None, dir.path()).await.is_none(),
+                "{path}"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            std::os::unix::fs::symlink("/proc/self", dir.path().join("link")).unwrap();
+            assert!(
+                private(edit("link/mem"), None, None, dir.path())
+                    .await
+                    .is_some()
+            );
+        }
+    }
+
+    /// R-4 (b): a single-file Edit is also judged as the edit tools open it (`resolve_model_path` expands `~` to the
+    /// home), so a `~` folder in the cwd cannot make a climb to `/proc/self/mem` look like a workspace path.
+    #[tokio::test]
+    async fn edit_tilde_dotdot_judged_as_the_editor_opens_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("a/b/c/d/e/f");
+        std::fs::create_dir_all(cwd.join("~")).unwrap();
+        let edit = AccessKind::Edit("~/../../../../../proc/self/mem".to_owned());
+        assert!(private(edit, None, None, &cwd).await.is_some());
+    }
+
+    /// R-27(2) fixture: links in `cwd` that reach a process's private state only at an inner hop, with the path a
+    /// tool names through each: `/proc/self/fd/N` of a live and of an unlinked file, a child's `cwd` and `root`, and
+    /// `/proc/self` then `fd/N` (each followed to its end, these name an ordinary file); plus a link to a child's
+    /// `environ` (private at its end, a control). `allowed` names links to readable places. Dropping it ends the child.
+    #[cfg(target_os = "linux")]
+    pub(crate) struct ProcLinks {
+        pub(crate) denied: Vec<String>,
+        pub(crate) allowed: Vec<String>,
+        _files: [std::fs::File; 2],
+        child: std::process::Child,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ProcLinks {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test fixture: a `sleep` child gives a /proc/<pid> to link to; Drop kills and waits for it"
+    )]
+    pub(crate) fn proc_links(cwd: &Path) -> ProcLinks {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::symlink;
+        let home = cwd.join("child-home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("x.txt"), "k").unwrap();
+        std::fs::write(cwd.join("live.key"), "k").unwrap();
+        std::fs::write(cwd.join("gone.key"), "k").unwrap();
+        let files = [
+            std::fs::File::open(cwd.join("live.key")).unwrap(),
+            std::fs::File::open(cwd.join("gone.key")).unwrap(),
+        ];
+        std::fs::remove_file(cwd.join("gone.key")).unwrap();
+        let child = std::process::Command::new("sleep")
+            .arg("120")
+            .current_dir(&home)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let (live, gone) = (files[0].as_raw_fd(), files[1].as_raw_fd());
+        for (link, target) in [
+            ("live", format!("/proc/self/fd/{live}")),
+            ("gone", format!("/proc/self/fd/{gone}")),
+            ("child-cwd", format!("/proc/{pid}/cwd")),
+            ("child-root", format!("/proc/{pid}/root")),
+            ("child-env", format!("/proc/{pid}/environ")),
+            ("self", "/proc/self".to_owned()),
+            ("mtab", "/etc/mtab".to_owned()),
+            ("status", "/proc/self/status".to_owned()),
+        ] {
+            symlink(target, cwd.join(link)).unwrap();
+        }
+        ProcLinks {
+            denied: [
+                "live".to_owned(),
+                "gone".to_owned(),
+                "child-cwd/x.txt".to_owned(),
+                "child-root/etc/hostname".to_owned(),
+                "child-env".to_owned(),
+                format!("self/fd/{live}"),
+            ]
+            .into(),
+            allowed: ["mtab", "status", "self/status", "live.key"]
+                .map(str::to_owned)
+                .into(),
+            _files: files,
+            child,
+        }
+    }
+
+    /// R-27(2) (Astra High): a link is judged at every hop, not only at its end, for a listed read in both
+    /// resolutions, a bare read, a grep root and an edit; links to readable places still pass.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn links_through_a_process_descriptor_are_denied_at_every_hop() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dunce::canonicalize(dir.path()).unwrap();
+        let links = proc_links(&cwd);
+        for (paths, denied) in [(&links.denied, true), (&links.allowed, false)] {
+            for path in paths {
+                let mut verdicts = Vec::new();
+                for resolution in [ReadResolution::ModelPath, ReadResolution::Literal] {
+                    let targets = ReadTargets {
+                        paths: vec![path.clone()],
+                        resolution,
+                    };
+                    verdicts.push(private(read(path), Some(&targets), None, &cwd).await);
+                }
+                verdicts.push(private(read(path), None, None, &cwd).await);
+                let grep = AccessKind::Grep {
+                    path: Some(path.clone()),
+                    glob: None,
+                };
+                verdicts.push(private(grep, None, None, &cwd).await);
+                verdicts.push(private(AccessKind::Edit(path.clone()), None, None, &cwd).await);
+                for (i, verdict) in verdicts.iter().enumerate() {
+                    assert_eq!(verdict.is_some(), denied, "{path} access #{i}: {verdict:?}");
+                }
+            }
+        }
+    }
+
+    /// R-27(2): the Fuigo reader's look-alike-name fallback opens the on-disk name it finds, links not followed; a
+    /// link found that way is judged at every hop too.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_look_alike_name_link_is_judged_at_every_hop() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dunce::canonicalize(dir.path()).unwrap();
+        let _links = proc_links(&cwd);
+        let fd = std::fs::read_link(cwd.join("live")).unwrap();
+        std::os::unix::fs::symlink(fd, cwd.join("my\u{202F}key")).unwrap();
+        let targets = ReadTargets {
+            paths: vec!["my key".to_owned()],
+            resolution: ReadResolution::ModelPath,
+        };
+        assert!(
+            private(read("my key"), Some(&targets), None, &cwd)
+                .await
+                .is_some()
+        );
     }
 
     #[test]

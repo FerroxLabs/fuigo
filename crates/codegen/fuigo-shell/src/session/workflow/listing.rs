@@ -10,6 +10,29 @@ const MIN_FIELD_BYTES: usize = 20;
 
 pub(crate) const WORKFLOW_LISTING_HEADER: &str = "The following workflows are available:\n\n";
 
+pub(crate) fn limit_message(pause: &super::tracker::LimitPause, wait: bool) -> String {
+    let reason = match pause.hit.kind {
+        crate::sampling::LimitKind::Usage => "usage limit",
+        crate::sampling::LimitKind::Rate => "rate limit",
+    };
+    if pause.switch_refused {
+        return format!("paused: {reason}, model switch refused. Use /workflow resume.");
+    }
+    if pause.auto_resumes >= super::tracker::MAX_AUTO_RESUMES {
+        return format!("paused: {reason}, automatic resume cap reached. Use /workflow resume.");
+    }
+    match pause.hit.reset_at {
+        Some(reset) if wait => format!(
+            "paused: {reason}, resumes {}",
+            reset.with_timezone(&chrono::Local).format("%H:%M")
+        ),
+        Some(_) => format!(
+            "paused: {reason}, reset outside the automatic wait window. Use /workflow resume."
+        ),
+        None => format!("paused: {reason}, reset time unknown. Use /workflow resume."),
+    }
+}
+
 pub(crate) fn format_workflow_listing(workflows: &[WorkflowListing]) -> Option<String> {
     if workflows.is_empty() {
         return None;

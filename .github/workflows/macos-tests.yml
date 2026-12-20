@@ -5,6 +5,9 @@
 # disk is. Until this job, every one of those paths was compile-checked only (receipts R033, R046, R064,
 # R074 section 0.1, R084 section 0.2).
 #
+# It also runs the tests of the pull request review action (github-action/review): its scripts under the system bash 3.2
+# and BSD tools, and the real binary against the macOS spellings of the folders the model may not read.
+#
 # Deliberately NO `paths:` filter, for the reason given in binary-driven-tests.yml.
 name: macOS tests
 on:
@@ -32,6 +35,13 @@ jobs:
       RUST_MIN_STACK: '16777216'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Test the pull request review action (github-action/review)
+        shell: bash
+        env:
+          BASH_UNDER_TEST: /bin/bash
+        run: |
+          github-action/review/test/prepare_test.sh
+          github-action/review/test/post_test.sh
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (action default toolchain: stable)
       # rust-toolchain.toml pins 1.94.0 and rustup honours it inside the checkout; fail early if it did not.
       - name: Confirm the pinned toolchain
@@ -53,6 +63,14 @@ jobs:
           chmod +x "$RUNNER_TEMP/protoc/bin/protoc"
           "$RUNNER_TEMP/protoc/bin/protoc" --version
           echo "PROTOC=$RUNNER_TEMP/protoc/bin/protoc" >> "$GITHUB_ENV"
+      # Debug builds do not bundle ripgrep (release builds do), so the grep tool runs `rg` from PATH; the runner image
+      # has none, and headless_review_skill proves grep works outside the deny roots.
+      - name: Install ripgrep
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install ripgrep
+          rg --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: macos-tests
@@ -80,6 +98,8 @@ jobs:
           cargo test --locked -p crossterm --lib -- --test-threads=1 2>&1 | tee macos-receipts/crossterm.log || failed=1
           # P05a crash slots and symbolication.
           cargo test --locked --no-fail-fast -p fuigo-crash-handler 2>&1 | tee macos-receipts/fuigo-crash-handler.log || failed=1
+          # The review action's argv against the real binary: planted credentials through /System/Volumes/Data and /.vol.
+          cargo test --locked -p fuigo-pager-bin --test headless_review_skill 2>&1 | tee macos-receipts/headless-review-skill.log || failed=1
           exit "$failed"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()

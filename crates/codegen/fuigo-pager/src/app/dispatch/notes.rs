@@ -736,7 +736,16 @@ pub(super) fn start_side_question(
     question: String,
     mut images: Vec<crate::prompt_images::PastedImage>,
 ) -> Vec<Effect> {
-    let mut effects = Vec::new();
+    use crate::views::btw_overlay::{BtwOverlayState, BtwTab};
+
+    if !minimal
+        && (agent.btw_history_pending || agent.btw_history_retry || agent.session.loading_replay)
+    {
+        agent
+            .session
+            .enqueue_side_question(&question, images, Vec::new(), false);
+        return vec![];
+    }
     let (session_id, request_id, blocks) = {
         let Some(session_id) = agent.session.session_id.clone() else {
             let notice = if images.is_empty() {
@@ -781,34 +790,29 @@ pub(super) fn start_side_question(
                 question.clone(),
             ))
         } else {
-            // A question still loading is replaced: stop its model call, and its late answer no longer matches
-            if let Some(old) = agent.btw_request_id.take() {
-                effects.push(Effect::CancelBtw {
-                    session_id: session_id.clone(),
-                    request_id: old,
-                });
-            }
-            agent.clear_btw_owned_selection();
-            agent.btw_state = Some(crate::views::btw_overlay::BtwOverlayState::Loading {
-                question: question.clone(),
-            });
-            // Prompt keeps focus while the answer is in flight (panel focuses on Done).
-            agent.btw_focused = false;
             let request_id = uuid::Uuid::new_v4();
-            agent.btw_request_id = Some(request_id);
+            agent.btw_tabs.push(BtwTab {
+                request_id: Some(request_id),
+                state: BtwOverlayState::Loading {
+                    question: question.clone(),
+                },
+                unread: false,
+            });
+            agent.show_btw_tab(agent.btw_tabs.len() - 1);
+            // Keep the composer available while the new answer is in flight.
+            agent.return_btw_focus_to_prompt();
             Some(request_id)
         };
         (session_id, request_id, blocks)
     };
 
-    effects.push(Effect::SendBtw {
+    vec![Effect::SendBtw {
         agent_id: id,
         session_id,
         question,
         blocks,
         request_id,
-    });
-    effects
+    }]
 }
 
 /// Side-question payload cap. Matches the shell's per-request bound so one screenshot
@@ -987,34 +991,161 @@ pub(super) fn handle_btw_response(
     result: Result<String, String>,
     request_id: Option<uuid::Uuid>,
 ) -> Vec<Effect> {
-    if let Some(agent) = app.agents.get_mut(&agent_id) {
-        use crate::views::btw_overlay::BtwOverlayState;
-        // Every answer carries the id of the request that asked; one that is not this panel's current request is stale
-        let Some(request_id) = request_id else {
-            return vec![];
-        };
-        if agent.btw_request_id != Some(request_id) {
-            crate::minimal_api::finish_minimal_btw(agent, request_id, result);
-            return vec![];
+    use crate::views::btw_overlay::BtwOverlayState;
+
+    let (Some(agent), Some(request_id)) = (app.agents.get_mut(&agent_id), request_id) else {
+        return vec![];
+    };
+    let Some((index, tab)) = agent
+        .btw_tabs
+        .iter_mut()
+        .enumerate()
+        .find(|(_, tab)| tab.request_id == Some(request_id))
+    else {
+        crate::minimal_api::finish_minimal_btw(agent, request_id, result);
+        return vec![];
+    };
+    let BtwOverlayState::Loading { question } = &tab.state else {
+        return vec![];
+    };
+    let question = question.clone();
+    let selected = index == agent.active_btw_tab;
+    match result {
+        Ok(response) => {
+            tab.state = BtwOverlayState::done(question, response);
+            tab.unread = !selected || app.active_view != ActiveView::Agent(agent_id);
         }
-        // Esc on an unanswered side question cancels it: a late answer must not bring the panel back
-        let Some(BtwOverlayState::Loading { question }) = &agent.btw_state else {
-            return vec![];
-        };
-        agent.btw_request_id = None;
-        let question = question.clone();
-        match result {
-            Ok(response) => {
-                // Answer arrived: show it (until Esc) and focus the panel so Up/Down scroll it until the user returns to the prompt
-                agent.btw_state = Some(BtwOverlayState::done(question, response));
-                agent.btw_focused = true;
-            }
-            Err(error) => {
-                // Error stays until Esc; nothing to scroll, keep prompt focus.
-                agent.btw_state = Some(BtwOverlayState::Error { question, error });
-                agent.btw_focused = false;
-            }
+        Err(error) => {
+            tab.state = BtwOverlayState::Error { question, error };
         }
     }
     vec![]
+}
+
+/// Resume the one history snapshot for this session binding after either load path.
+pub(crate) fn fetch_btw_history_after_load(
+    agent: &mut crate::app::agent_view::AgentView,
+) -> Option<Effect> {
+    if agent.btw_history_loaded || agent.btw_history_pending {
+        return None;
+    }
+    let session_id = agent.session.session_id.clone()?;
+    agent.btw_history_pending = true;
+    agent.btw_history_retry = false;
+    Some(Effect::FetchBtwHistory {
+        agent_id: agent.session.id,
+        session_id,
+        binding_epoch: agent.session_binding_epoch,
+    })
+}
+
+pub(crate) fn release_held_btw_after_load(app: &mut AppView, agent_id: AgentId) -> Vec<Effect> {
+    if app.reconnect_pending
+        || !app.agents.get(&agent_id).is_some_and(|agent| {
+            !agent.btw_history_pending
+                && !agent.btw_history_retry
+                && !agent.session.loading_replay
+                && agent
+                    .session
+                    .pending_prompts
+                    .iter()
+                    .any(|row| row.kind == crate::app::agent::QueueEntryKind::SideQuestion)
+        })
+    {
+        return vec![];
+    }
+    super::queue::maybe_drain_queue_and_note_peek(app, agent_id)
+}
+
+pub(super) fn handle_btw_history_loaded(
+    app: &mut AppView,
+    agent_id: AgentId,
+    binding_epoch: u32,
+    result: Result<crate::views::btw_overlay::BtwSavedHistory, String>,
+) -> Vec<Effect> {
+    use crate::views::btw_overlay::{BtwOverlayState, BtwTab};
+
+    let Some(agent) = app.agents.get_mut(&agent_id) else {
+        return vec![];
+    };
+    if agent.session_binding_epoch != binding_epoch || !agent.btw_history_pending {
+        return vec![];
+    }
+    agent.btw_history_pending = false;
+    // The bridge fails requests it lost BEFORE the status change reaches the app, so `reconnect_pending` can still be
+    // false here. A lost-connection failure is not final: the next connection asks again and the held question waits.
+    let connection_lost = result
+        .as_ref()
+        .is_err_and(|error| crate::acp::leader_bridge::is_transport_loss_error(error));
+    agent.btw_history_loaded = result.is_ok() || !(app.reconnect_pending || connection_lost);
+    agent.btw_history_retry = connection_lost;
+    match result {
+        Ok(history) => {
+            let mut answers = history.answers;
+            agent.btw_history_truncated = history.truncated.unwrap_or(false);
+            if history.truncated.is_some() {
+                answers.reverse();
+            }
+            let mut restored: Vec<BtwTab> = answers
+                .into_iter()
+                .map(|answer| BtwTab {
+                    request_id: None,
+                    state: BtwOverlayState::done(answer.question, answer.answer),
+                    unread: false,
+                })
+                .collect();
+            // An answer already shown live is also in the snapshot: each live tab absorbs one matching saved answer.
+            // The saved question can carry an image-omission notice the live tab never showed.
+            let same = |a: &BtwOverlayState, b: &BtwOverlayState| match (a, b) {
+                (
+                    BtwOverlayState::Done {
+                        question: qa,
+                        content: ca,
+                        ..
+                    },
+                    BtwOverlayState::Done {
+                        question: qb,
+                        content: cb,
+                        ..
+                    },
+                ) => {
+                    // Whole questions; the saved one may only add the exact image-omission notice the live tab never showed.
+                    let (qa, qb) = (qa.trim(), qb.trim());
+                    // Whitespace of any length may sit before the notice; older files can hold more than one.
+                    let is_notice = |s: &str| {
+                        s.split_once(' ')
+                            .and_then(|(n, _)| n.parse().ok())
+                            .is_some_and(|n| s == btw_image_omit_notice(n))
+                    };
+                    let notice_only = qa.strip_prefix(qb).is_some_and(|rest| {
+                        rest.is_empty()
+                            || (rest.starts_with(char::is_whitespace)
+                                && rest.trim_start().split("\n\n").all(is_notice))
+                    });
+                    notice_only && ca.text().trim() == cb.text().trim()
+                }
+                _ => false,
+            };
+            for live in &agent.btw_tabs {
+                if let Some(at) = restored
+                    .iter()
+                    .position(|tab| same(&tab.state, &live.state))
+                {
+                    restored.remove(at);
+                }
+            }
+            let added = restored.len();
+            agent.active_btw_tab = if agent.btw_tabs.is_empty() {
+                added.saturating_sub(1)
+            } else {
+                agent.active_btw_tab + added
+            };
+            agent.btw_tabs.splice(..0, restored);
+        }
+        Err(error) => tracing::debug!(%error, "could not restore /btw tabs"),
+    }
+    if connection_lost {
+        return vec![];
+    }
+    release_held_btw_after_load(app, agent_id)
 }

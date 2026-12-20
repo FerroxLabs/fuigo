@@ -1,0 +1,113 @@
+name: Fuigo review
+description: Reviews a pull request with Fuigo and posts the findings as one review. Read-only, never approves.
+# The two modes run as two jobs so the model never shares a job with the write token (recipes: README.md).
+#
+# Rules for this file (test/post_test.sh checks them):
+# - a `run:` line is one fixed command. Values reach it through `env:`, never through an expression in the script;
+# - the `review` step gets no GitHub token, in any form;
+# - every `uses:` is pinned to a full commit sha.
+inputs:
+  mode:
+    description: "`review` (model key, read-only token) or `post` (write token, no model key)."
+    required: true
+  model:
+    description: Model id. Empty uses Fuigo's default model.
+    default: ''
+  effort:
+    description: low, medium, high, xhigh, max, or quick, standard, deep.
+    default: high
+  max-findings:
+    description: The most findings to report, or `all`.
+    default: '10'
+  fail-on:
+    description: "`never`, or `important` to fail the post job when there is an Important finding."
+    default: never
+  fuigo-version:
+    description: Fuigo version to install. Defaults to the action's own tag; required when the action is pinned by sha or branch.
+    default: ''
+  github-token:
+    description: Token for the fetch (review) or for posting (post). The job's `permissions:` decide what it can do.
+    default: ${{ github.token }}
+  timeout-secs:
+    description: Time limit for the model run, in seconds.
+    default: '900'
+  max-turns:
+    description: Turn limit for the model run.
+    default: '40'
+  label:
+    description: The label that starts a review on `labeled` events.
+    default: fuigo-review
+runs:
+  using: composite
+  steps:
+    - id: gate
+      shell: bash
+      env:
+        REVIEW_MODE: ${{ inputs.mode }}
+        REVIEW_LABEL: ${{ inputs.label }}
+        REVIEW_EFFORT: ${{ inputs.effort }}
+        REVIEW_MAX_FINDINGS: ${{ inputs.max-findings }}
+        REVIEW_MAX_TURNS: ${{ inputs.max-turns }}
+        REVIEW_TIMEOUT: ${{ inputs.timeout-secs }}
+        REVIEW_FAIL_ON: ${{ inputs.fail-on }}
+      run: bash "$GITHUB_ACTION_PATH/run.sh" gate
+
+    - id: prepare
+      if: steps.gate.outputs.go == 'true' && inputs.mode == 'review'
+      shell: bash
+      env:
+        REVIEW_GITHUB_TOKEN: ${{ inputs.github-token }}
+        REVIEW_FUIGO_VERSION: ${{ inputs.fuigo-version }}
+        REVIEW_ACTION_REF: ${{ github.action_ref }}
+      run: bash "$GITHUB_ACTION_PATH/run.sh" prepare
+
+    - id: review
+      if: steps.gate.outputs.go == 'true' && inputs.mode == 'review'
+      shell: bash
+      env:
+        REVIEW_ROOT: ${{ steps.prepare.outputs.root }}
+        REVIEW_MODEL: ${{ inputs.model }}
+        REVIEW_EFFORT: ${{ inputs.effort }}
+        REVIEW_MAX_FINDINGS: ${{ inputs.max-findings }}
+        REVIEW_MAX_TURNS: ${{ inputs.max-turns }}
+        REVIEW_TIMEOUT: ${{ inputs.timeout-secs }}
+      run: bash "$GITHUB_ACTION_PATH/run.sh" review
+
+    - id: redact
+      if: steps.gate.outputs.go == 'true' && inputs.mode == 'review'
+      shell: bash
+      env:
+        REVIEW_ROOT: ${{ steps.prepare.outputs.root }}
+        REVIEW_GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: bash "$GITHUB_ACTION_PATH/run.sh" redact
+
+    - id: cleanup
+      if: always() && steps.prepare.outputs.root != ''
+      shell: bash
+      env:
+        REVIEW_ROOT: ${{ steps.prepare.outputs.root }}
+      run: bash "$GITHUB_ACTION_PATH/run.sh" cleanup
+
+    - if: steps.gate.outputs.go == 'true' && inputs.mode == 'review'
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: fuigo-review
+        path: ${{ steps.redact.outputs.handoff }}
+        if-no-files-found: error
+        overwrite: true
+
+    - if: steps.gate.outputs.go == 'true' && inputs.mode == 'post'
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        name: fuigo-review
+        path: ${{ runner.temp }}/fuigo-review-in
+
+    - id: post
+      if: steps.gate.outputs.go == 'true' && inputs.mode == 'post'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REVIEW_HANDOFF: ${{ runner.temp }}/fuigo-review-in
+        REVIEW_FAIL_ON: ${{ inputs.fail-on }}
+        REVIEW_LABEL: ${{ inputs.label }}
+      run: bash "$GITHUB_ACTION_PATH/post.sh"

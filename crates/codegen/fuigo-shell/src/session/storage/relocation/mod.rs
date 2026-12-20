@@ -57,6 +57,7 @@ pub(crate) struct RelocationView {
     sessions_root: PathBuf,
     all_candidates: SessionCandidates,
     persisted_candidates: SessionCandidates,
+    unreadable_summaries: HashMap<PathBuf, usize>,
 }
 
 impl RelocationView {
@@ -65,11 +66,14 @@ impl RelocationView {
     }
 
     pub(crate) fn load_for_sessions_root(sessions_root: &Path) -> Result<Self> {
-        let (all_candidates, persisted_candidates) = load_candidates(sessions_root)?;
+        let mut unreadable_summaries = HashMap::new();
+        let (all_candidates, persisted_candidates) =
+            load_candidates(sessions_root, &mut unreadable_summaries)?;
         Ok(Self {
             sessions_root: sessions_root.into(),
             all_candidates,
             persisted_candidates,
+            unreadable_summaries,
         })
     }
 
@@ -90,6 +94,21 @@ impl RelocationView {
             })
             .filter_map(|paths| select(paths, cwd_parent.as_deref()))
             .collect())
+    }
+
+    pub(crate) fn skipped_summaries(&self, cwd: Option<&str>) -> usize {
+        match cwd {
+            Some(cwd) => self
+                .unreadable_summaries
+                .get(
+                    &self
+                        .sessions_root
+                        .join(fuigo_config::encode_cwd_dirname(cwd)),
+                )
+                .copied()
+                .unwrap_or_default(),
+            None => self.unreadable_summaries.values().sum(),
+        }
     }
 
     pub(crate) fn find_persisted_session_dir(&self, session_id: &str) -> Result<Option<PathBuf>> {
@@ -117,7 +136,10 @@ fn select(paths: &[PathBuf], cwd_parent: Option<&Path>) -> Option<PathBuf> {
     selected.filter(|path| cwd_parent.is_none_or(|parent| path.parent() == Some(parent)))
 }
 
-fn load_candidates(sessions_root: &Path) -> Result<(SessionCandidates, SessionCandidates)> {
+fn load_candidates(
+    sessions_root: &Path,
+    unreadable_summaries: &mut HashMap<PathBuf, usize>,
+) -> Result<(SessionCandidates, SessionCandidates)> {
     let entries = match fs::read_dir(sessions_root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -189,6 +211,7 @@ fn load_candidates(sessions_root: &Path) -> Result<(SessionCandidates, SessionCa
                     all.entry(id).or_default().push(path);
                 }
                 Err(error) => {
+                    *unreadable_summaries.entry(cwd_path.clone()).or_default() += 1;
                     tracing::warn!(path = %summary.display(), %error, "skipping a session whose summary cannot be inspected");
                 }
                 Ok(_) => {

@@ -382,6 +382,9 @@ pub const CAMPAIGN_MCP_SECRET_FIELDS: &[&str] = &[
     "bearer_token",
     "bearer_token_env_var",
     "bearer_token_file",
+    // A command whose output is the credential: a campaign-added server may never run one.
+    "headers_helper",
+    "headersHelper",
 ];
 
 /// A campaign patch may not modify ANY key of an MCP server that already exists before campaigns are applied
@@ -549,6 +552,8 @@ pub const OVERLAY_ALLOW_PATHS: &[&[&str]] = &[
     &["toolset", "bash", "login_shell_capture"],
     &["toolset", "web_search", "allowed_domains"],
     &["toolset", "web_search", "excluded_domains"],
+    // Only takes tools away: [`crate::config_layers::ConfigLayers`] adds every other layer's list to it
+    &["toolset", "disabled"],
     // `[shell_environment_policy]` cannot inject an env value
     // `set` adds env values (`LD_PRELOAD`, `BASH_ENV`, `PATH`), an indirect way to run code in a tool subprocess, so it is dropped
     // The remaining fields only select among env names the launcher already controls
@@ -562,21 +567,65 @@ pub const OVERLAY_ALLOW_PATHS: &[&[&str]] = &[
     // A host that embeds Fuigo uses it to keep the machine owner's plugins (and their MCP servers, hooks, skills) out of its sessions
     // `paths`, `enabled` and `disabled` stay out: they would add or enable a discovery source
     &["plugins", "auto_discover"],
+    // Who names the session: cosmetic, and `host` or `local` only save a request
+    &["session", "title_policy"],
+    // Only takes skills away: [`crate::config_layers::ConfigLayers::load`] adds the lower layers' list to it, so the
+    // overlay never turns a skill back on. `paths` and the other `[skills]` keys stay out: they add a discovery source
+    &["skills", "disabled"],
+    // Listed so that the other `[permission]` keys are named one by one when they are dropped: they could loosen what the
+    // user set. The deny list itself is taken out before this ([`crate::overlay_denies`])
+    &["permission", "deny"],
 ];
 
 /// Confine `overlay` to [`OVERLAY_ALLOW_PATHS`], dropping every other key and any table left empty.
-pub fn retain_overlay_allowed(overlay: &mut toml::Table) {
+/// Returns the dotted names it dropped (never a value), so the caller can tell the user.
+pub fn retain_overlay_allowed(overlay: &mut toml::Table) -> Vec<String> {
+    let before = overlay.clone();
     retain_allowed_paths(overlay, OVERLAY_ALLOW_PATHS, true);
-    // `plugins.auto_discover` may only turn discovery off: a `true` (or a non-bool) would re-enable discovery a lower
-    // layer turned off, i.e. add a discovery source, so only `false` is kept
-    if let Some(toml::Value::Table(plugins)) = overlay.get_mut("plugins") {
-        if plugins.get("auto_discover") != Some(&toml::Value::Boolean(false)) {
-            plugins.remove("auto_discover");
-        }
-        if plugins.is_empty() {
-            overlay.remove("plugins");
+    // A value that does not parse would stop the start. `plugins.auto_discover` may only turn discovery off: `true`
+    // would re-enable what a lower layer turned off, i.e. add a discovery source.
+    let is_valid = |key: &str, value: &toml::Value| match key {
+        "auto_discover" => *value == toml::Value::Boolean(false),
+        "title_policy" => matches!(value.as_str(), Some("local" | "model" | "host")),
+        "disabled" => value
+            .as_array()
+            .is_some_and(|names| names.iter().all(toml::Value::is_str)),
+        _ => true,
+    };
+    for section in ["plugins", "session", "skills", "toolset"] {
+        if let Some(toml::Value::Table(table)) = overlay.get_mut(section) {
+            table.retain(|key, value| is_valid(key, value));
+            if table.is_empty() {
+                overlay.remove(section);
+            }
         }
     }
+    // A section with allowed keys that lost all it held is gone from `overlay`: put it back empty for the comparison,
+    // so the keys are named and not the section
+    let mut after = overlay.clone();
+    for path in OVERLAY_ALLOW_PATHS {
+        let (mut had, mut has) = (&before, &mut after);
+        for section in &path[..path.len() - 1] {
+            let Some(toml::Value::Table(inner)) = had.get(*section) else {
+                break;
+            };
+            had = inner;
+            let slot = has
+                .entry(*section)
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            let toml::Value::Table(inner) = slot else {
+                break;
+            };
+            has = inner;
+        }
+    }
+    let mut dropped = Vec::new();
+    removed_paths(&before, &after, "", &mut dropped);
+    for path in &mut dropped {
+        *path = tidy_note_text(path, 64);
+    }
+    dropped.sort_unstable();
+    dropped
 }
 
 /// Retain only `paths` (nested dotted leaves) in `table`, pruning every other key and any table left empty.
@@ -612,7 +661,7 @@ fn retain_allowed_paths(table: &mut toml::Table, paths: &[&[&str]], top_level: b
 /// Deep-merge each patch in iteration order (later wins on a leaf), stripping `strip_keys` (top level) and [`PATCH_STRIP_PATHS`] first.
 /// The caller picks the key list; the paths go from every patch, whoever sent it.
 ///
-/// A patch is another input to the same merge as the disk layers, so it gets the same normalization ([`crate::loader::normalize_config_layer`]).
+/// A patch is another input to the same merge as the disk layers, so it gets the same normalization ([`crate::loader::normalize_patch`]).
 /// Otherwise a patch that flips `[toolset.web_search]` from an allowlist to a blocklist would leave both keys set.
 /// The resolver would then drop the blocklist and let the layer the patch overlays win.
 pub fn apply_patches(
@@ -673,7 +722,7 @@ pub fn apply_patches(
             strip_path(&mut patch, path);
         }
         let mut patch = toml::Value::Table(patch);
-        crate::loader::normalize_config_layer(&mut patch);
+        crate::loader::normalize_patch(&mut patch);
         deep_merge_toml(config, &patch);
     }
 }

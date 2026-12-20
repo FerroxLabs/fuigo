@@ -98,3 +98,32 @@ fn a_session_that_was_not_opted_in_is_refused_and_an_unknown_one_is_invalid_para
         assert_eq!(e.code, acp::Error::invalid_params().code);
     });
 }
+
+#[test]
+fn unpaired_bytes() {
+    run_local_for_bridge_test(|| async {
+        let _on = force_peer_messaging_for_test(true);
+        let agent = build_minimal_agent_for_tests();
+        let sid = acp::SessionId::new("g0-peer");
+        let (mut commands, _scheduler) = insert_session(&agent, &sid);
+        let send = call(
+            &agent,
+            "fuigo/peer/send",
+            serde_json::json!({"sessionId": "g0-peer", "to": "peer", "body": "hi"}),
+        )
+        .await
+        .expect_err("direct send is unavailable through ACP");
+        assert!(matches!(
+            commands.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        crate::assert_g0(
+            serde_json::to_vec(&(
+                send,
+                super::super::acp_agent::fuigo_capabilities()["peerMessaging"].clone(),
+            ))
+            .unwrap(),
+            "73ccd3186305edcaf597e9f8e9f888c23503e27d7f1dde25e3c1171969f543e3",
+        );
+    });
+}

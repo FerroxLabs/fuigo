@@ -326,6 +326,8 @@ fn always_allow_grant_fingerprints_ignore_the_admission_stamp() {
                 key: format!("user\0g-{}", digest),
                 digest,
                 origin: "cfg".into(),
+                lazy: None,
+                local_share: None,
                 oauth: None,
             },
         );

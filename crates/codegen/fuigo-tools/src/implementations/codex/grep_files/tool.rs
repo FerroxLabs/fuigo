@@ -95,7 +95,7 @@ async fn run_rg_search_excluding(
     cwd: &Path,
     deny_read_globs: &[String],
 ) -> Result<Vec<String>, String> {
-    let results = crate::util::read_deny::ResultFilter::new(cwd, deny_read_globs);
+    let results = crate::util::read_deny::ResultFilter::new(cwd, search_path, deny_read_globs);
     if results.is_active() {
         return run_rg_search_filtered(pattern, include, search_path, limit, cwd, results).await;
     }
@@ -393,8 +393,11 @@ mod tests {
             (fake::interleaved_allowed(), 2usize),
             (fake::interleaved_with_denied(), 1usize),
         ] {
-            let results =
-                crate::util::read_deny::ResultFilter::new(&f.cwd, &["secrets/**".to_string()]);
+            let results = crate::util::read_deny::ResultFilter::new(
+                &f.cwd,
+                &f.cwd,
+                &["secrets/**".to_string()],
+            );
             let mut stream = RgJsonStream::new(RgJsonMode::Files, results);
             let _ = stream.feed((lines.join("\n") + "\n").as_bytes());
             let mut files = parse_found(stream.take_found(), 100);
@@ -755,6 +758,34 @@ mod tests {
         assert!(rg_available(), "ripgrep is required for this test");
         crate::util::read_deny::fixture::check_grep(|cwd, path, deny| async move {
             grep_files_text(cwd, path, Some(deny)).await
+        })
+        .await;
+    }
+
+    /// W-SEC-20: a search rooted at `/proc`, at a symlink to it, or over a workspace linking into it returns no process
+    /// private file, with no rules.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_proc_root_returns_no_process_private_file() {
+        assert!(rg_available(), "ripgrep is required for this test");
+        crate::util::read_deny::fixture::check_process_roots(|cwd, root, pattern| async move {
+            let mut resources = Resources::new();
+            resources.insert(Cwd(cwd));
+            let mut ctx = fuigo_tool_runtime::ToolCallContext::default();
+            ctx.extensions.insert(resources.into_shared());
+            let input = CodexGrepFilesInput {
+                pattern,
+                include: Some("comm".to_string()),
+                path: Some(root),
+                limit: 100,
+            };
+            match fuigo_tool_runtime::Tool::run(&CodexGrepFilesTool, ctx, input)
+                .await
+                .unwrap()
+            {
+                CodexGrepFilesOutput::Matches { content, .. } => content,
+                CodexGrepFilesOutput::NoMatches(m) | CodexGrepFilesOutput::Error(m) => m,
+            }
         })
         .await;
     }

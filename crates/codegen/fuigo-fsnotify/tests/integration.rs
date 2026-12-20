@@ -65,3 +65,40 @@ async fn shared_dedupes_by_directory() {
         "after all sharers drop, shared() must build a new source"
     );
 }
+
+/// L-211: a git-only source never stands in for a full watcher on the same directory (and the reverse), and it holds far fewer OS watches.
+#[tokio::test(flavor = "current_thread")]
+#[serial]
+async fn git_only_source_is_not_shared_with_a_full_watcher() {
+    use std::sync::Arc;
+
+    let temp = TempDir::new().unwrap();
+    std::fs::create_dir_all(temp.path().join(".git/refs/heads")).unwrap();
+    std::fs::write(temp.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    for i in 0..30 {
+        std::fs::create_dir_all(temp.path().join(format!("pkg{i}/src"))).unwrap();
+    }
+    let Ok(full) = fuigo_fsnotify::shared(temp.path().to_path_buf(), FsConfig::default()) else {
+        eprintln!("skipping: OS watcher unavailable (resource limit?)");
+        return;
+    };
+    let mut git_only_config = FsConfig::default();
+    git_only_config.git_only = true;
+    let git_only =
+        fuigo_fsnotify::shared(temp.path().to_path_buf(), git_only_config.clone()).unwrap();
+    assert!(
+        !Arc::ptr_eq(&full, &git_only),
+        "a git-only source must not be handed to a file-event caller"
+    );
+    assert!(
+        git_only.os_watch_count() <= 8,
+        "got {}",
+        git_only.os_watch_count()
+    );
+    assert!(full.os_watch_count() > git_only.os_watch_count());
+    let again = fuigo_fsnotify::shared(temp.path().to_path_buf(), git_only_config).unwrap();
+    assert!(
+        Arc::ptr_eq(&git_only, &again),
+        "git-only callers still share one source"
+    );
+}

@@ -199,6 +199,7 @@ mod tests {
 
     fn git_source(name: &str, url: &str) -> MarketplaceSource {
         MarketplaceSource {
+            tier: Default::default(),
             name: name.to_string(),
             kind: SourceKind::Git {
                 url: url.to_string(),
@@ -209,6 +210,7 @@ mod tests {
 
     fn local_source(name: &str, path: &str) -> MarketplaceSource {
         MarketplaceSource {
+            tier: Default::default(),
             name: name.to_string(),
             kind: SourceKind::Local {
                 path: PathBuf::from(path),

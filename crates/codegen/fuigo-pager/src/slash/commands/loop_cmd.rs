@@ -1,4 +1,7 @@
 use agent_client_protocol as acp;
+use fuigo_shell::extensions::task::SchedulerControl;
+
+use crate::app::actions::Action;
 use fuigo_tools::implementations::fuigo_build::{
     LoopFireMode, SCHEDULER_CREATE_TOOL_NAME, loop_schedule_instruction, loop_usage_message,
 };
@@ -80,7 +83,7 @@ fn interval_to_human(token: &str) -> String {
 impl SlashCommand for LoopCommand {
     slash_meta! {
         name: "loop",
-        description: "Run a prompt on a recurring interval",
+        description: "Schedule and manage recurring prompts",
         usage: "/loop [interval] <prompt>",
         takes_args: true,
         args_required: true,
@@ -93,6 +96,22 @@ impl SlashCommand for LoopCommand {
             return CommandResult::Message(loop_usage_message().to_string());
         }
 
+        // `/loop run lint` is a prompt unless `lint` is a task of this session; with no session it stays a control.
+        let names_a_task = |id: &str| {
+            ctx.pager_state
+                .scheduled_task_ids
+                .as_ref()
+                .is_none_or(|ids| ids.iter().any(|task| task == id))
+        };
+        if let Some(control) = SchedulerControl::parse_loop(args).filter(|control| match control {
+            Ok(control) => control.prompt_word().is_none_or(names_a_task),
+            Err(_) => true,
+        }) {
+            return match control {
+                Ok(control) => CommandResult::Action(Action::ControlScheduler(control)),
+                Err(usage) => CommandResult::Message(usage.to_owned()),
+            };
+        }
         let (interval_token, prompt) = parse_loop_args(args);
         let fire_mode = if ctx.pager_state.scheduler_background_loops {
             LoopFireMode::Detached
@@ -248,10 +267,71 @@ mod tests {
             usage_command_visible: true,
             pager_state: crate::settings::PagerLocalSnapshot {
                 scheduler_background_loops: background_loops,
+                scheduled_task_ids: Some(vec!["t1".into()]),
                 ..Default::default()
             },
         };
         LoopCommand.run(&mut ctx, args)
+    }
+
+    #[test]
+    fn controls_bypass_the_model_and_cron_keeps_the_exact_prompt() {
+        for (args, expected) in [
+            ("list", SchedulerControl::List),
+            ("pause t1", SchedulerControl::Pause { id: "t1".into() }),
+            ("resume t1", SchedulerControl::Resume { id: "t1".into() }),
+            ("run t1", SchedulerControl::Run { id: "t1".into() }),
+            (
+                r#"cron "0 9 * * 1-5" check the deploy"#,
+                SchedulerControl::Cron {
+                    expression: "0 9 * * 1-5".into(),
+                    prompt: "check the deploy".into(),
+                },
+            ),
+        ] {
+            assert!(
+                matches!(run_loop(args), CommandResult::Action(Action::ControlScheduler(control)) if control == expected)
+            );
+        }
+        assert!(matches!(
+            run_loop("cron 0 9 * * *"),
+            CommandResult::Message(_)
+        ));
+    }
+
+    #[test]
+    fn a_control_word_without_a_task_of_this_session_schedules_the_prompt() {
+        for args in ["run lint", "pause ci", "resume work"] {
+            match run_loop(args) {
+                CommandResult::InjectSkill {
+                    scheduled_task_preview: Some(preview),
+                    display_text,
+                    ..
+                } => {
+                    assert_eq!(preview.prompt, args);
+                    assert_eq!(display_text, format!("/loop {args}"));
+                }
+                _ => panic!("/loop {args} must schedule the prompt"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_word_shaped_like_a_task_id_stays_a_control() {
+        let stale = "0193a5b2-7c1d-7e00-8a00-00000000000f";
+        for (verb, expected) in [
+            ("pause", SchedulerControl::Pause { id: stale.into() }),
+            ("resume", SchedulerControl::Resume { id: stale.into() }),
+            ("run", SchedulerControl::Run { id: stale.into() }),
+        ] {
+            assert!(
+                matches!(
+                    run_loop(&format!("{verb} {stale}")),
+                    CommandResult::Action(Action::ControlScheduler(control)) if control == expected
+                ),
+                "/loop {verb} <task id> that is not a task of the session must stay a control"
+            );
+        }
     }
 
     #[test]
