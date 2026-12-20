@@ -152,6 +152,9 @@ fn p167_workspace_key_is_canonical_so_a_live_grant_is_not_key_moved() {
 
 #[test]
 fn p167_directory_at_the_store_path_is_unreadable_not_process_local() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _sim = simulate_release_build();
     let home = tempfile::tempdir().unwrap();
@@ -177,6 +180,9 @@ fn p167_directory_at_the_store_path_is_unreadable_not_process_local() {
 
 #[test]
 fn p167_publish_failure_after_a_missing_store_stays_untrusted() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _sim = simulate_release_build();
     let home = tempfile::tempdir().unwrap();
@@ -210,6 +216,9 @@ fn p167_publish_failure_after_a_missing_store_stays_untrusted() {
 
 #[test]
 fn p167_grant_key_uses_the_shown_path_not_a_rederived_root() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _sim = simulate_release_build();
     let home = tempfile::tempdir().unwrap();
@@ -250,6 +259,9 @@ fn p167_grant_key_uses_the_shown_path_not_a_rederived_root() {
 
 #[test]
 fn p167_unreadable_store_grant_keeps_bytes_and_records_nothing() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _sim = simulate_release_build();
     let home = tempfile::tempdir().unwrap();
@@ -279,6 +291,9 @@ fn p167_unreadable_store_grant_keeps_bytes_and_records_nothing() {
 /// any store I/O.
 #[test]
 fn p167_moved_or_noncanonical_key_is_refused_before_any_write() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _sim = simulate_release_build();
     let home = tempfile::tempdir().unwrap();
@@ -345,6 +360,9 @@ fn p167_moved_or_noncanonical_key_is_refused_before_any_write() {
 
 #[test]
 fn p167_relative_store_home_is_no_home() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _sim = simulate_release_build();
     let tmp = repo_tmp();
@@ -364,6 +382,9 @@ fn p167_relative_store_home_is_no_home() {
 /// An already durably trusted key is reported as such and the file (owner-only) is not rewritten.
 #[test]
 fn p167_already_durable_grant_does_not_rewrite_and_store_stays_owner_only() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _sim = simulate_release_build();
     let home = tempfile::tempdir().unwrap();
@@ -683,9 +704,12 @@ fn u38_f5_process_grant_is_gone_in_a_new_process() {
         "premise: trusted in the granting process"
     );
 
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let output = fuigo_test_support::env::child_command()
         .args(["--exact", TEST, "--include-ignored", "--test-threads=1"])
         .env(PROBE, &w.key)
+        // What the granting process had set: the same home, and the release stamp that makes grants real.
+        .env("FUIGO_HOME", w.home.path())
+        .env(fuigo_version::TEST_VERSION_ENV, "0.0.0-sim")
         .output()
         .unwrap();
 

@@ -81,7 +81,52 @@ type ControlResponse = Result<ControlPayload, ControlError>;
 /// Callers can use this to decide whether to attempt reconnection.
 ///
 /// If the server sent [`ServerMessage::ShuttingDown`] before closing, [`shutting_down_reason()`](Self::shutting_down_reason) returns the reason.
+type MachineResponse = Option<super::protocol::ServerXpeer>;
+
+struct MachineChannel {
+    tx: mpsc::Sender<MachineResponse>,
+    generation: Option<u64>,
+}
+
+#[derive(Clone)]
+pub struct LeaderMachinePeer {
+    machine: Arc<Mutex<Option<MachineChannel>>>,
+    outbound_tx: mpsc::UnboundedSender<ClientMessage>,
+}
+
+impl LeaderMachinePeer {
+    pub async fn probe(&self) -> Result<mpsc::Receiver<MachineResponse>, ClientError> {
+        let (tx, rx) = mpsc::channel(64);
+        *self.machine.lock().await = Some(MachineChannel {
+            tx,
+            generation: None,
+        });
+        self.outbound_tx
+            .send(ClientMessage::Ping { xpeer_v1: true })
+            .map_err(|_| ClientError::ConnectionClosed)?;
+        Ok(rx)
+    }
+
+    pub async fn send(&self, packet: super::protocol::ClientXpeer) -> Result<(), ClientError> {
+        if self
+            .machine
+            .lock()
+            .await
+            .as_ref()
+            .is_none_or(|channel| channel.generation != Some(packet.generation()))
+        {
+            return Err(ClientError::UnsupportedControl(
+                "machine peer handoff".into(),
+            ));
+        }
+        self.outbound_tx
+            .send(ClientMessage::Xpeer(packet))
+            .map_err(|_| ClientError::ConnectionClosed)
+    }
+}
+
 pub struct LeaderClient {
+    machine: Arc<Mutex<Option<MachineChannel>>>,
     outbound_tx: mpsc::UnboundedSender<ClientMessage>,
     acp_rx: mpsc::UnboundedReceiver<String>,
     pending_control: Arc<Mutex<HashMap<String, oneshot::Sender<ControlResponse>>>>,
@@ -163,6 +208,7 @@ impl LeaderClient {
         let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
         let (from_server_tx, from_server_rx) = mpsc::unbounded_channel();
         let pending_control = Arc::new(Mutex::new(HashMap::new()));
+        let machine = Arc::new(Mutex::new(None));
         let cancel = CancellationToken::new();
         let (disconnect_tx, disconnect_rx) = watch::channel(DisconnectReason::Connected);
         // Tracks the most recent ShuttingDown reason from the server; None means none has been seen
@@ -180,6 +226,7 @@ impl LeaderClient {
             cancel.clone(),
             disconnect_tx,
             shutting_down_tx,
+            Arc::clone(&machine),
         )
         .await?;
         debug!(
@@ -189,6 +236,7 @@ impl LeaderClient {
         );
 
         Ok(Self {
+            machine,
             outbound_tx,
             acp_rx: from_server_rx,
             pending_control,
@@ -223,6 +271,13 @@ impl LeaderClient {
     ///   Use this to distinguish e.g. `AutoUpdate` (safe to reconnect immediately) from `Manual` (may indicate a deliberate stop).
     pub fn shutting_down_reason(&self) -> watch::Receiver<Option<super::protocol::ShutdownReason>> {
         self.shutting_down_rx.clone()
+    }
+
+    pub fn machine_peer(&self) -> LeaderMachinePeer {
+        LeaderMachinePeer {
+            machine: Arc::clone(&self.machine),
+            outbound_tx: self.outbound_tx.clone(),
+        }
     }
 
     /// Send an ACP message payload to the leader server.
@@ -396,6 +451,7 @@ async fn register(
     cancel: CancellationToken,
     disconnect_tx: watch::Sender<DisconnectReason>,
     shutting_down_tx: watch::Sender<Option<super::protocol::ShutdownReason>>,
+    machine: Arc<Mutex<Option<MachineChannel>>>,
 ) -> Result<(LeaderRegistration, bool), ClientError> {
     // P161: one cancel-safe reader for the whole connection, moved into the read task below. Its buffer can already
     // hold frames that arrived with `Registered`/`LeaderReady`, and the read loop's `select!` can cancel a read mid-frame.
@@ -501,7 +557,28 @@ async fn register(
                                 let _ = tx.send(result);
                             }
                         }
+                        Ok(ServerMessage::Xpeer(packet)) => {
+                            let mut channel = machine.lock().await;
+                            if let Some(active) = channel.as_mut() {
+                                if active.generation.is_none()
+                                    && matches!(packet, super::protocol::ServerXpeer::Ready { .. })
+                                {
+                                    active.generation = Some(packet.generation());
+                                }
+                                if active.generation == Some(packet.generation())
+                                    && active.tx.try_send(Some(packet)).is_err()
+                                {
+                                    *channel = None;
+                                }
+                            }
+                        }
                         Ok(ServerMessage::Pong) => {
+                            let mut channel = machine.lock().await;
+                            if channel.as_ref().is_some_and(|active| active.generation.is_none())
+                                && let Some(active) = channel.take()
+                            {
+                                let _ = active.tx.try_send(None);
+                            }
                             trace!("Received keepalive pong from server");
                         }
                         Ok(ServerMessage::ShuttingDown { reason, delay_ms }) => {
@@ -540,6 +617,7 @@ async fn register(
         };
         debug!(?reason, "Client read loop ended");
         pending_control_read.lock().await.clear();
+        let _ = machine.lock().await.take();
         let _ = disconnect_tx_read.send(reason);
     });
 
@@ -563,7 +641,7 @@ async fn register(
                 }
                 _ = keepalive.tick() => {
                     trace!("Sending keepalive ping to server");
-                    if write_message(&mut writer, &ClientMessage::Ping).await.is_err() {
+                    if write_message(&mut writer, &ClientMessage::Ping { xpeer_v1: false }).await.is_err() {
                         debug!("Failed to send keepalive ping, connection may be dead");
                         break DisconnectReason::ConnectionLost;
                     }

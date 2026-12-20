@@ -350,6 +350,39 @@
         }
     }
 
+    /// R-198 (5): the mode from before a plan is dropped when the plan ends without this window asking, and kept when it
+    /// asked or when the plan starts.
+    #[test]
+    fn a_plan_ended_elsewhere_drops_the_mode_from_before_it() {
+        for (active, pending, to, kept) in [
+            (true, None, "default", false),
+            (true, Some(true), "default", false),
+            (true, Some(false), "default", true),
+            (false, Some(true), "plan", true),
+        ] {
+            let mut agent = make_agent(Some("s1"));
+            agent.plan_mode_active = active;
+            agent.plan_mode_pending = pending;
+            agent.permission_before_plan = Some(crate::app::agent_view::PermissionBeforePlan {
+                mode: "always-approve",
+                before: crate::app::actions::PermissionModeSnapshot {
+                    tab: crate::app::agent::AgentId(0),
+                    tab_restored: false,
+                    default_yolo: true,
+                    window_mode: Some("always-approve"),
+                    request: 1,
+                },
+                due: false,
+            });
+            detect_plan_mode_change(&make_current_mode_update(to), &mut agent);
+            assert_eq!(
+                agent.permission_before_plan.is_some(),
+                kept,
+                "{active} {pending:?} {to}"
+            );
+        }
+    }
+
     #[test]
     fn current_mode_update_plan_activates_plan_mode() {
         let mut agent = make_agent(Some("s1"));

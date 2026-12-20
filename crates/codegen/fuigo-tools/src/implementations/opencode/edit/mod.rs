@@ -308,7 +308,8 @@ async fn handle_new_file_creation(
     ensure_parent_dirs(path).await?;
 
     // Write the new file.
-    fs.write_file(path, input.new_string.as_bytes())
+    let identity = fs
+        .write_file_identity(path, input.new_string.as_bytes())
         .await
         .map_err(|e| {
             fuigo_tool_runtime::ToolError::execution(
@@ -324,6 +325,7 @@ async fn handle_new_file_creation(
         content: input.new_string.clone(),
         previous_content: None,
         is_new_file: true,
+        identity,
     });
 
     // Build output.
@@ -470,7 +472,8 @@ async fn handle_replacement(
     );
 
     // Write the updated file.
-    fs.write_file(path, new_text.as_bytes())
+    let identity = fs
+        .write_file_identity(path, new_text.as_bytes())
         .await
         .map_err(|e| {
             fuigo_tool_runtime::ToolError::execution(
@@ -486,6 +489,7 @@ async fn handle_replacement(
         content: new_text.clone(),
         previous_content: Some(old_text.clone()),
         is_new_file: false,
+        identity,
     });
 
     // Build edit details using shared helpers.

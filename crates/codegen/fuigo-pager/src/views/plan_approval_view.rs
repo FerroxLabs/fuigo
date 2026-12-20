@@ -155,11 +155,13 @@ pub fn send_exit_plan_response(
     tx: tokio::sync::oneshot::Sender<AcpResult<acp::ExtResponse>>,
     outcome: &str,
     feedback: Option<String>,
+    revise: bool,
 ) {
     let feedback = feedback.filter(|f| !f.trim().is_empty());
     let resp = ExitPlanModeExtResponse {
         outcome: outcome.into(),
         feedback,
+        revise,
     };
     let raw = serde_json::value::to_raw_value(&resp)
         .expect("ExitPlanModeExtResponse serialization should not fail");
@@ -170,29 +172,32 @@ fn send_ext_response(
     tx: &mut Option<tokio::sync::oneshot::Sender<AcpResult<acp::ExtResponse>>>,
     outcome: &str,
     feedback: Option<String>,
+    revise: bool,
 ) -> bool {
     let Some(tx) = tx.take() else {
         return false;
     };
-    send_exit_plan_response(tx, outcome, feedback);
+    send_exit_plan_response(tx, outcome, feedback, revise);
     true
 }
 
 impl PlanApprovalViewState {
     pub fn send_approved(&mut self) -> bool {
-        send_ext_response(&mut self.response_tx, "approved", None)
+        send_ext_response(&mut self.response_tx, "approved", None, false)
     }
 
     pub fn send_abandoned(&mut self) -> bool {
-        send_ext_response(&mut self.response_tx, "abandoned", None)
+        send_ext_response(&mut self.response_tx, "abandoned", None, false)
     }
 
+    /// The user asked for changes (with or without feedback): the shell starts a revise turn.
     pub fn send_cancelled(&mut self, feedback: Option<String>) -> bool {
-        send_ext_response(&mut self.response_tx, "cancelled", feedback)
+        send_ext_response(&mut self.response_tx, "cancelled", feedback, true)
     }
 
+    /// Automatic dismissal (turn end, replaced or resolved elsewhere): never a revise (R-451).
     pub fn send_stale_cancel(&mut self) -> bool {
-        self.send_cancelled(None)
+        send_ext_response(&mut self.response_tx, "cancelled", None, false)
     }
 }
 
@@ -270,6 +275,7 @@ mod tests {
         let state = PlanApprovalViewState::new(
             request,
             StashedPrompt {
+                dictated: Default::default(),
                 text: "stashed text".into(),
                 cursor: 0,
                 images: Vec::new(),
@@ -316,6 +322,10 @@ mod tests {
             serde_json::from_str(raw.0.get()).expect("should be valid JSON");
         assert_eq!(parsed["outcome"], "cancelled");
         assert!(parsed.get("feedback").is_none());
+        assert_eq!(
+            parsed["revise"], true,
+            "an empty revise is still the user's choice"
+        );
     }
 
     #[test]
@@ -340,6 +350,10 @@ mod tests {
             serde_json::from_str(raw.0.get()).expect("should be valid JSON");
         assert_eq!(parsed["outcome"], "cancelled");
         assert!(parsed.get("feedback").is_none());
+        assert!(
+            parsed.get("revise").is_none(),
+            "an automatic cancel never asks for a revise"
+        );
     }
 
     #[test]
@@ -383,6 +397,7 @@ mod tests {
         let state = PlanApprovalViewState::new(
             request,
             StashedPrompt {
+                dictated: Default::default(),
                 text: "stashed".into(),
                 cursor: 0,
                 images: Vec::new(),
@@ -424,6 +439,7 @@ mod tests {
         let state = PlanApprovalViewState::new(
             request,
             StashedPrompt {
+                dictated: Default::default(),
                 text: "stashed".into(),
                 cursor: 0,
                 images: Vec::new(),

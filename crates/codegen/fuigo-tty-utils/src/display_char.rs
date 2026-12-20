@@ -73,13 +73,40 @@ fn is_row_break(c: char) -> bool {
     c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
 }
 
+/// Complete CSI (`ESC [ … final`, or the 8-bit `U+009B … final`) and OSC (`ESC ] … BEL` or `ESC \`) sequences. A lone ESC is left to the control filter,
+/// so the text after it survives (a full ANSI parser swallows what follows an unterminated ESC).
+/// `None` only if the constant pattern failed to compile; the control-char filter below still strips ESC and C1.
+static ESCAPE_SEQUENCE: std::sync::LazyLock<Option<regex::Regex>> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:\x1b\[|\x{9b})[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+            .ok()
+    });
+
+/// Remove whole terminal sequences before applying the caller's control character policy.
+pub fn strip_escape_sequences(text: &str) -> Cow<'_, str> {
+    match ESCAPE_SEQUENCE.as_ref() {
+        Some(re) if text.contains(['\x1b', '\u{9b}']) => re.replace_all(text, ""),
+        _ => Cow::Borrowed(text),
+    }
+}
+
 /// Scrubs untrusted text for a single-row display surface (toast, status segment, label, notice).
 /// Row breaks (controls, line and paragraph separators) become `break_replacement`, or vanish when it is `None`.
 /// Every other unsafe character (invisible format characters, loose tags) is dropped, with no exception.
 /// Borrows the input when it is already clean, so the per-frame call on clean text does not allocate.
 pub fn scrub_unsafe_display(text: &str, break_replacement: Option<char>) -> Cow<'_, str> {
+    scrub_display_chars(strip_escape_sequences(text), break_replacement)
+}
+
+/// Keeps printable escape payloads visible when a person uses the text to make a decision.
+/// Control characters become spaces and invisible format characters are dropped.
+pub fn scrub_unsafe_display_keep_text(text: &str) -> Cow<'_, str> {
+    scrub_display_chars(Cow::Borrowed(text), Some(' '))
+}
+
+fn scrub_display_chars(text: Cow<'_, str>, break_replacement: Option<char>) -> Cow<'_, str> {
     if !text.chars().any(is_unsafe_display_char) {
-        return Cow::Borrowed(text);
+        return text;
     }
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -108,7 +135,7 @@ pub fn scrub_unsafe_title(text: &str) -> String {
 /// instead of vanishing, so neighbouring words stay apart.
 pub fn scrub_unsafe_title_with(text: &str, break_replacement: Option<char>) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in strip_loose_tags(text).chars() {
+    for c in strip_loose_tags(&strip_escape_sequences(text)).chars() {
         if is_row_break(c) {
             out.extend(break_replacement);
         } else if !is_unsafe_title_char(c) {

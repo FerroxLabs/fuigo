@@ -588,7 +588,8 @@ impl WorkspaceHandle {
                 .iter()
                 .map(to_hook_source)
                 .collect();
-            let (registry, errors) = load_hooks_from_sources(&global_refs, &project_refs);
+            let (registry, errors) =
+                load_hooks_from_sources(&global_refs, &project_refs, &config.root_cwd);
             for err in &errors {
                 tracing::warn!(error = %err, "hook discovery error (non-fatal)");
             }

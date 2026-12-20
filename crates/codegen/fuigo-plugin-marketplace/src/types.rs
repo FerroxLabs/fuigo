@@ -128,10 +128,31 @@ pub struct MarketplaceSource {
     /// User-facing display name.
     pub name: String,
     pub kind: SourceKind,
+    /// Which config tier the source came from. Never `project`: there is no project tier.
+    #[serde(default)]
+    pub tier: SourceTier,
+}
+
+/// The config tier a marketplace source was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceTier {
+    #[default]
+    User,
+    Managed,
+}
+
+impl SourceTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Managed => "managed",
+        }
+    }
 }
 
 /// How to access a marketplace source.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SourceKind {
     /// A local directory containing a `plugins/` subdirectory.

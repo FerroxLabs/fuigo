@@ -200,6 +200,20 @@ impl SessionActor {
             return;
         }
 
+        // A plan review being restored is the user's to decide: nothing queued starts until its restore is done (that
+        // restore then starts the plan turn first, or kicks this queue). See `PlanRestoreHold`.
+        if self.plan_restore_holds.get() > 0 {
+            fuigo_telemetry::unified_log::debug(
+                "shell.prompt.start_blocked",
+                Some(self.session_info.id.0.as_ref()),
+                Some(serde_json::json!({
+                    "reason": "plan_review_restoring",
+                    "queue_depth": state.pending_inputs.len(),
+                })),
+            );
+            return;
+        }
+
         if state.hook_block_held() {
             fuigo_telemetry::unified_log::debug(
                 "shell.prompt.start_blocked",
@@ -427,7 +441,6 @@ impl SessionActor {
                 front.traceparent.clone(),
             )
         };
-        self.apply_tool_overrides_update(tool_overrides_update);
         // This row is reaching the model as its own turn, so it is no longer a
         // message waiting to be promoted. Left pending, its identifier would be
         // named in every later interrupt hint as still outstanding and would
@@ -468,6 +481,23 @@ impl SessionActor {
             .await;
         #[cfg(test)]
         super::peer_admit::run_after_resource_hook();
+        // A restore whose hold was taken during the awaits above (starters off the command loop: the MCP-init promote,
+        // the peer and park wakes) still wins: the row goes back as it was and nothing starts (R-450). Its restore
+        // starts the queue when it is done.
+        if self.plan_restore_holds.get() > 0 {
+            *self
+                .current_prompt_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            if let Some(front) = state.pending_inputs.front_mut() {
+                front.persist_ack = persist_ack;
+                front.parsed_prompt_tx = parsed_prompt_tx;
+                front.initial_child_prompt_ready = initial_child_prompt_ready;
+                front.tool_overrides_update = tool_overrides_update;
+            }
+            return;
+        }
+        self.apply_tool_overrides_update(tool_overrides_update);
         // Peer rows only: the permission-mode atomics can change during the await above, and `running_task` is set below under
         // this same lock, so qualification is decided again here. If the row no longer qualifies the start is aborted (it is
         // re-held or dropped exactly as the start-of-turn recheck does) and the next row, if any, gets its turn.
@@ -933,6 +963,9 @@ mod live_orphan_hook_tests {
 
     fn running_meta(id: &str, parent: &str) -> SubagentMeta {
         SubagentMeta {
+            workflow_owned: false,
+            workflow_run_id: None,
+            child_guard: None,
             subagent_id: id.into(),
             parent_session_id: parent.into(),
             child_session_id: format!("child-{id}"),
@@ -952,9 +985,11 @@ mod live_orphan_hook_tests {
             persona: None,
             resumed_from: None,
             child_cwd: Some("/workspace".into()),
+            hook_worktree_path: None,
             worktree_path: None,
             snapshot_ref: None,
             effective_model_id: None,
+            capability_mode: None,
         }
     }
 

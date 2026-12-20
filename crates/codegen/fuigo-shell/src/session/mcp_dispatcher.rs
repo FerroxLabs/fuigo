@@ -66,6 +66,17 @@ pub struct McpServerStatusPayload {
         deserialize_with = "lenient_failure_kind"
     )]
     pub failure_kind: Option<fuigo_mcp::servers::McpFailureKind>,
+    /// The consent URL of a running sign-in (L-260), sent with a `NeedsAuth` push so a client can show it when no
+    /// browser opened here. Absent from older senders; older clients ignore it. Never log it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    /// The client request that produced this consent URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<uuid::Uuid>,
+    /// F2 A2: the server is not running; its first tool call starts it. Sent with `Ready` (its tools are usable).
+    /// Absent when false, so older clients see a plain `ready`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
     /// Reserved for future use; always `null` today.
     /// It may later carry the post-restart tool list so the client can re-render without a follow-up `mcp/list` round-trip.
     pub tools: Option<serde_json::Value>,
@@ -219,6 +230,8 @@ fn insert_event(win: &mut CoalescedWindow, ev: McpClientEvent) {
                 );
             }
             for name in removed {
+                // A `Ready` still in the window came before this removal: the server stays removed.
+                win.buf.remove(&(name.clone(), McpClientEventKind::Ready));
                 win.buf.insert(
                     (name.clone(), McpClientEventKind::ConfigRemoved),
                     McpClientEvent::ConfigRemoved { server: name },
@@ -340,6 +353,9 @@ pub(crate) fn build_payload(
         reason,
         detail,
         failure_kind,
+        auth_url: None,
+        request_id: None,
+        deferred: false,
         tools: None,
     }
 }
@@ -359,24 +375,25 @@ pub(crate) fn flush_window(
     // A single panic while holding it would otherwise turn every future restart-task check and dispatcher window into a panic
     // The `HashSet` state remains coherent across a panic (no half-updated invariant), so `into_inner()` is safe
     let mut shutdown_guard = shutdown.lock().unwrap_or_else(|e| e.into_inner());
-    for (key, event) in buf {
-        let (server, kind) = &key;
-        // ONLY `ConfigRemoved` marks `shutting_down`: the mark signals user intent (config removed / toggled off), not transport death
-        // `run_dispatcher` feeds every `TransportClosed` key into `maybe_schedule_restart`
-        // That gate's first guard rail short-circuits on `is_in_shutting_down`
-        // Marking on `TransportClosed` would therefore classify every stdio crash as an intentional shutdown, and auto-restart would never fire
-        //
-        // `Ready` clears the mark: a server that just (re-)handshook is back, so future events on it are processed normally
-        match kind {
-            McpClientEventKind::ConfigRemoved => {
-                shutdown_guard.mark(server.clone());
-            }
-            McpClientEventKind::Ready => {
-                shutdown_guard.forget(server);
-            }
-            _ => {}
+    // ONLY `ConfigRemoved` marks `shutting_down`: the mark signals user intent (config removed / toggled off), not transport death
+    // `run_dispatcher` feeds every `TransportClosed` key into `maybe_schedule_restart`
+    // That gate's first guard rail short-circuits on `is_in_shutting_down`
+    // Marking on `TransportClosed` would therefore classify every stdio crash as an intentional shutdown, and auto-restart would never fire
+    //
+    // `Ready` clears the mark: a server that just (re-)handshook is back, so future events on it are processed normally
+    // Both keys in one window means a remount (`insert_event` drops a `Ready` that a removal follows), and `buf` walks in random order: every mark goes first, so the later `Ready` wins
+    for (server, kind) in buf.keys() {
+        if *kind == McpClientEventKind::ConfigRemoved {
+            shutdown_guard.mark(server.clone());
         }
-
+    }
+    for (server, kind) in buf.keys() {
+        if *kind == McpClientEventKind::Ready {
+            shutdown_guard.forget(server);
+        }
+    }
+    for (key, event) in buf {
+        let (server, _) = &key;
         let payload = build_payload(session_id, &key, &event);
         let raw = match serde_json::value::to_raw_value(&payload) {
             Ok(r) => r,
@@ -499,13 +516,15 @@ pub(crate) fn collect_http_transport_closed(
 ///
 /// Returns the servers whose `TransportClosed` was *stale* (a current client exists and no closed id matches it).
 /// The caller must strip those buffered entries so a stale event is fully inert: no `unavailable` push, no disconnect span, no spurious restart.
+/// The second set names revived servers which died again within the cooldown.
 pub(crate) async fn drop_dead_clients(
     mcp_state: &Arc<TokioMutex<McpState>>,
     dead: &[DeadClient],
-) -> Vec<McpServerName> {
+) -> (Vec<McpServerName>, HashSet<McpServerName>) {
     let mut stale = Vec::new();
+    let mut flapping = HashSet::new();
     if dead.is_empty() {
-        return stale;
+        return (stale, flapping);
     }
     let mut state = mcp_state.lock().await;
     for d in dead {
@@ -514,6 +533,9 @@ pub(crate) async fn drop_dead_clients(
             continue;
         };
         if d.closed.contains(&current.client_id()) {
+            if current.died_soon_after_revival() {
+                flapping.insert(d.server.clone());
+            }
             state.owned_clients.remove(&d.server);
             tracing::info!(
                 server = %d.server,
@@ -530,7 +552,7 @@ pub(crate) async fn drop_dead_clients(
             );
         }
     }
-    stale
+    (stale, flapping)
 }
 
 /// Drive the dispatcher loop. Runs until `rx` is closed.
@@ -554,6 +576,32 @@ pub(crate) async fn run_dispatcher(
     shutdown: SharedShutdownState,
     restart_actions: Option<Rc<dyn crate::session::mcp_restart::RestartActions>>,
     cwd: std::path::PathBuf,
+) {
+    run_dispatcher_with_relist(
+        session_id,
+        rx,
+        gateway,
+        mcp_state,
+        shutdown,
+        restart_actions,
+        cwd,
+        None,
+    )
+    .await;
+}
+
+/// [`run_dispatcher`], plus R-137 (1): after each flush, every server with a surviving `ToolsChanged` key is sent once
+/// to `relist_tx`, whose receiver re-lists that server's tools. Independent of `restart_actions`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_dispatcher_with_relist(
+    session_id: String,
+    mut rx: UnboundedReceiver<McpClientEvent>,
+    gateway: fuigo_acp_lib::AcpAgentGatewaySender,
+    mcp_state: Arc<TokioMutex<McpState>>,
+    shutdown: SharedShutdownState,
+    restart_actions: Option<Rc<dyn crate::session::mcp_restart::RestartActions>>,
+    cwd: std::path::PathBuf,
+    relist_tx: Option<tokio::sync::mpsc::UnboundedSender<McpServerName>>,
 ) {
     // Cancellation source for spawned `auto_restart_stdio` tasks
     // The dispatcher exiting (channel closed) means the session is shutting down, so we cancel
@@ -608,7 +656,7 @@ pub(crate) async fn run_dispatcher(
         // HTTP `TransportClosed` clients are KEPT for in-place recovery
         // `ConfigRemoved` is not evicted here (the config diff already dropped the old client)
         let dead = collect_close_candidates(&win, &http_servers);
-        let stale = drop_dead_clients(&mcp_state, &dead).await;
+        let (stale, flapping) = drop_dead_clients(&mcp_state, &dead).await;
         // Strip stale closes BEFORE the restart-key capture, the disconnect telemetry, and the status flush below
         // The healthy replacement is then neither reported unavailable nor respawned
         for server in &stale {
@@ -622,18 +670,27 @@ pub(crate) async fn run_dispatcher(
         // Capture restart/recovery candidates BEFORE flush_window consumes `buf` so we don't need to clone events
         //
         // stdio respawn: `TransportClosed` (non-HTTP) and `HandshakeFailed`
-        let restart_keys: Vec<(McpServerName, McpClientEventKind)> = if restart_actions.is_some() {
-            buf.keys()
-                .filter(|(server, k)| match k {
-                    McpClientEventKind::TransportClosed => !http_servers.contains(server),
-                    McpClientEventKind::HandshakeFailed => true,
-                    _ => false,
-                })
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let mut restart_keys = Vec::new();
+        if restart_actions.is_some() {
+            for (server, kind) in buf.keys() {
+                match kind {
+                    McpClientEventKind::TransportClosed if !http_servers.contains(server) => {}
+                    McpClientEventKind::HandshakeFailed => {
+                        // A failed deferred start retries only on a call after the cooldown.
+                        let state = mcp_state.lock().await;
+                        if state
+                            .owned_clients
+                            .get(server)
+                            .is_some_and(|c| c.starts_on_first_use())
+                        {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                }
+                restart_keys.push((server.clone(), *kind));
+            }
+        }
         // in-place HTTP recovery: `TransportClosed` for HTTP servers.
         let http_recover: Vec<McpServerName> = if restart_actions.is_some() {
             collect_http_transport_closed(&buf, &http_servers)
@@ -661,9 +718,35 @@ pub(crate) async fn run_dispatcher(
                 }
             }
         }
+        let mut relist: HashSet<McpServerName> = buf
+            .keys()
+            .filter(|(_, k)| matches!(k, McpClientEventKind::ToolsChanged))
+            .map(|(server, _)| server.clone())
+            .collect();
+        // F2 A2: the first start of a deferred server: reconcile its cached tools with the live list.
+        for (server, _) in buf
+            .keys()
+            .filter(|(_, k)| matches!(k, McpClientEventKind::Ready))
+        {
+            if mcp_state.lock().await.settle_deferred_start(server).await {
+                relist.insert(server.clone());
+            }
+        }
         flush_window(&session_id, buf, &shutdown, &gateway);
+        if let Some(tx) = relist_tx.as_ref() {
+            for server in relist {
+                let _ = tx.send(server);
+            }
+        }
         if let Some(actions) = restart_actions.as_ref() {
             for (server, kind) in restart_keys {
+                if matches!(kind, McpClientEventKind::TransportClosed)
+                    && flapping.contains(&server)
+                    && crate::session::mcp_restart::park_again(&**actions, &session_id, &server)
+                        .await
+                {
+                    continue;
+                }
                 let _ = crate::session::mcp_restart::maybe_schedule_restart(
                     Rc::clone(actions),
                     session_id.clone(),
@@ -794,6 +877,56 @@ mod tests {
                 assert_eq!(v["elicitationId"], "e-1");
                 assert_eq!(v["serverName"], "github");
 
+                dispatcher.abort();
+            })
+            .await;
+    }
+
+    /// R-137 (1): a burst of `tools/list_changed` for one server asks for exactly one re-list of that server, other
+    /// kinds ask for none, and it works with auto-restart off (`restart_actions = None`).
+    #[tokio::test(start_paused = true, flavor = "current_thread")]
+    async fn tools_changed_burst_requests_one_relist() {
+        use fuigo_mcp::servers::McpState;
+
+        let mcp_state = Arc::new(TokioMutex::new(McpState::new(vec![])));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (gw_tx, _gw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gateway = fuigo_acp_lib::AcpAgentGatewaySender::new(gw_tx);
+        let (relist_tx, mut relist_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let dispatcher = tokio::task::spawn_local(run_dispatcher_with_relist(
+                    "sess-1".to_string(),
+                    rx,
+                    gateway,
+                    mcp_state,
+                    new_shutdown_state(),
+                    None,
+                    std::path::PathBuf::from("."),
+                    Some(relist_tx),
+                ));
+                for _ in 0..100 {
+                    tx.send(McpClientEvent::ToolsChanged {
+                        server: "github".to_string(),
+                    })
+                    .unwrap();
+                }
+                tx.send(McpClientEvent::ResourcesChanged {
+                    server: "linear".to_string(),
+                })
+                .unwrap();
+                tx.send(McpClientEvent::Ready {
+                    server: "linear".to_string(),
+                })
+                .unwrap();
+                tokio::task::yield_now().await;
+                tokio::time::advance(Duration::from_millis(60)).await;
+                for _ in 0..5 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(relist_rx.try_recv().ok().as_deref(), Some("github"));
+                assert!(relist_rx.try_recv().is_err(), "one re-list per burst");
                 dispatcher.abort();
             })
             .await;
@@ -962,6 +1095,9 @@ mod tests {
         let old = r#"{"sessionId":"s","name":"a","source":"local","status":"unavailable","reason":"handshake_failed","tools":null,"someFutureField":1}"#;
         let decoded: McpServerStatusPayload = serde_json::from_str(old).unwrap();
         assert_eq!(decoded.failure_kind, None);
+        // L-260: 1.0.50 sends no `authUrl`; it is omitted when there is none.
+        assert_eq!(decoded.auth_url, None);
+        assert!(!serde_json::to_string(&ready).unwrap().contains("authUrl"));
         // A kind from a newer sender decodes as Unknown (string or struct shaped) and keeps the rest of the payload.
         for kind in [r#""brand_new""#, r#"{"brand_new":{"x":1}}"#] {
             let j = format!(
@@ -1075,7 +1211,7 @@ mod tests {
                 closed: HashSet::from([github_id]),
             }]
         );
-        let stale = drop_dead_clients(&mcp_state, &dead).await;
+        let (stale, _) = drop_dead_clients(&mcp_state, &dead).await;
         assert!(stale.is_empty(), "a matching id is not a stale event");
 
         let guard = mcp_state.lock().await;
@@ -1166,7 +1302,7 @@ mod tests {
         );
 
         let dead = collect_close_candidates(&win, &HashSet::new());
-        let stale = drop_dead_clients(&mcp_state, &dead).await;
+        let (stale, _) = drop_dead_clients(&mcp_state, &dead).await;
 
         assert!(
             !mcp_state
@@ -1208,7 +1344,7 @@ mod tests {
             server: "demo-mcp".to_string(),
             closed: HashSet::from([old_id]),
         }];
-        let stale = drop_dead_clients(&mcp_state, &dead).await;
+        let (stale, _) = drop_dead_clients(&mcp_state, &dead).await;
         assert_eq!(
             stale,
             vec!["demo-mcp".to_string()],
@@ -1396,6 +1532,25 @@ mod tests {
             Ok(())
         }
         fn push_status(&self, _payload: &crate::session::mcp_dispatcher::McpServerStatusPayload) {}
+        async fn park_deferred(&self, _server: &str, _cooling: bool) -> bool {
+            false
+        }
+    }
+
+    /// F2 A2: `deferred` is on the wire only when true, and a 1.0.50 payload without it decodes.
+    #[test]
+    fn deferred_is_sent_only_when_true() {
+        let old = serde_json::json!({
+            "sessionId": "s", "name": "x", "source": "local", "status": "ready", "reason": "initialized", "tools": null,
+        });
+        let mut payload: McpServerStatusPayload =
+            serde_json::from_value(old).expect("1.0.50 payload");
+        assert!(!payload.deferred);
+        let sent = serde_json::to_value(&payload).expect("serialize");
+        assert!(sent.get("deferred").is_none(), "{sent}");
+        payload.deferred = true;
+        let sent = serde_json::to_value(&payload).expect("serialize");
+        assert_eq!(sent["deferred"], true);
     }
 
     /// End-to-end: a `TransportClosed` event flowing through `run_dispatcher` schedules a `respawn_stdio` call.
@@ -1597,5 +1752,60 @@ mod tests {
             !shutdown.lock().unwrap().is_shutting_down("removed"),
             "Ready must clear shutting_down",
         );
+    }
+
+    /// The last lifecycle event per server wins: removed then ready is back; ready then removed stays removed.
+    #[test]
+    fn flush_window_last_lifecycle_event_wins_in_either_order() {
+        let gateway = discard_gateway();
+        let remove = || McpClientEvent::ConfigDiff {
+            added: vec![],
+            removed: vec!["srv".to_string()],
+        };
+        let ready = || McpClientEvent::Ready {
+            server: "srv".to_string(),
+        };
+        for (events, marked) in [
+            (vec![remove(), ready()], false),
+            (vec![ready(), remove()], true),
+            (vec![remove(), ready(), remove()], true),
+        ] {
+            let shutdown = new_shutdown_state();
+            let mut win = CoalescedWindow::default();
+            for ev in events {
+                insert_event(&mut win, ev);
+            }
+            flush_window("s", win.buf, &shutdown, &gateway);
+            assert_eq!(shutdown.lock().unwrap().is_shutting_down("srv"), marked);
+        }
+    }
+
+    /// A remounted server that is ready inside the 50 ms window holds both `ConfigRemoved` and `Ready`. The window is a
+    /// `HashMap`, so each map walks in its own order: the server must end up restartable whichever comes first.
+    #[test]
+    fn flush_window_remount_in_one_window_leaves_the_server_restartable() {
+        let gateway = discard_gateway();
+        for round in 0..200 {
+            let shutdown = new_shutdown_state();
+            let mut buf: HashMap<(McpServerName, McpClientEventKind), McpClientEvent> =
+                HashMap::new();
+            buf.insert(
+                ("remounted".to_string(), McpClientEventKind::ConfigRemoved),
+                McpClientEvent::ConfigRemoved {
+                    server: "remounted".to_string(),
+                },
+            );
+            buf.insert(
+                ("remounted".to_string(), McpClientEventKind::Ready),
+                McpClientEvent::Ready {
+                    server: "remounted".to_string(),
+                },
+            );
+            flush_window("s", buf, &shutdown, &gateway);
+            assert!(
+                !shutdown.lock().unwrap().is_shutting_down("remounted"),
+                "round {round}: a ready remount must not stay marked shutting_down",
+            );
+        }
     }
 }

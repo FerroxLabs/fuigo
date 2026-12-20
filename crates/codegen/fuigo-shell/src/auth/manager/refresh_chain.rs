@@ -62,6 +62,9 @@ impl AuthManager {
         token_type: TokenType,
         reason: RefreshReason,
     ) -> Result<FuigoAuth, AuthError> {
+        if super::super::is_launch_run() {
+            return Err(AuthError::TokenExpiredNoRefresh);
+        }
         // Checked before the refresh lock so a backed-off chain doesn't block traffic.
         if let Some(err) = self.permanent_failure() {
             if let Some(refreshed) = self.try_adopt_disk_token(

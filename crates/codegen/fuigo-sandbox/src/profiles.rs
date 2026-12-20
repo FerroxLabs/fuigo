@@ -102,22 +102,30 @@ pub enum ProfileName {
 impl ProfileName {
     /// Select a profile using the merged config. User-global custom `minimal` wins;
     /// A shadowed name also remains custom when validating an `extends` base.
+    /// `disabled` and `enabled` (folded like built-ins) are aliases of `off` and `workspace` unless a
+    /// **user-global** profile has that name; a project profile of that name never takes the alias (W-SEC-02/03).
     pub fn selected<'a>(&'a self, config: &SandboxConfig) -> std::borrow::Cow<'a, Self> {
-        if *self == Self::Minimal
-            && config.profiles.contains_key("minimal")
-            && !matches!(
-                config.sources.get("minimal"),
-                Some(ProfileSource::Project(_))
-            )
-        {
-            if crate::startup_warnings::first("shadowed-minimal".into()) {
-                fuigo_tty_utils::cli_eprintln!(
+        let user_defined = |name: &str| {
+            config.profiles.contains_key(name)
+                && !matches!(config.sources.get(name), Some(ProfileSource::Project(_)))
+        };
+        match self {
+            Self::Minimal if user_defined("minimal") => {
+                crate::startup_warnings::warn_once(
+                    "shadowed-minimal".into(),
                     "WARNING: user sandbox profile 'minimal' shadows the built-in 'minimal' profile"
+                        .into(),
                 );
+                std::borrow::Cow::Owned(Self::Custom("minimal".into()))
             }
-            std::borrow::Cow::Owned(Self::Custom("minimal".into()))
-        } else {
-            std::borrow::Cow::Borrowed(self)
+            Self::Custom(name) if !user_defined(name) => {
+                match name.trim().to_ascii_lowercase().as_str() {
+                    "disabled" => std::borrow::Cow::Owned(Self::Off),
+                    "enabled" => std::borrow::Cow::Owned(Self::Workspace),
+                    _ => std::borrow::Cow::Borrowed(self),
+                }
+            }
+            _ => std::borrow::Cow::Borrowed(self),
         }
     }
 
@@ -157,6 +165,15 @@ impl std::str::FromStr for ProfileName {
             _ => Ok(Self::Custom(s.trim().to_string())),
         }
     }
+}
+
+/// The home a profile's `~` allow entries expand to: the user's for user-global profiles, none for a project
+/// profile, so a repository template cannot grant the home (W-SEC-12).
+fn allow_path_home(config: &SandboxConfig, name: &str) -> Option<PathBuf> {
+    if matches!(config.sources.get(name), Some(ProfileSource::Project(_))) {
+        return None;
+    }
+    fuigo_dirs::home_dir()
 }
 
 /// Load sandbox config from `~/.fuigo/sandbox.toml` and `.fuigo/sandbox.toml`.
@@ -202,14 +219,13 @@ fn load_sandbox_config_from(
     // an untrusted repository must not supply the profile the user selected)
     let project_path = workspace.join(".fuigo").join(SANDBOX_CONFIG_FILENAME);
     if !project_allowed {
-        if project_path.exists()
-            && crate::startup_warnings::first(format!(
-                "untrusted-project-profiles:{project_path:?}"
-            ))
-        {
-            fuigo_tty_utils::cli_eprintln!(
-                "WARNING: ignoring the sandbox profiles in {}: the folder is not trusted",
-                fuigo_tty_utils::untrusted(&project_path.display())
+        if project_path.exists() {
+            crate::startup_warnings::warn_once(
+                format!("untrusted-project-profiles:{project_path:?}"),
+                format!(
+                    "WARNING: ignoring the sandbox profiles in {}: the folder is not trusted",
+                    project_path.display()
+                ),
             );
         }
     } else if let Some(project) = load_config_file_in(&project_path, Some(workspace)) {
@@ -252,13 +268,13 @@ fn mismatched_profile_names(global: &SandboxConfig, project: &SandboxConfig) -> 
 fn merge_project_profiles(config: &mut SandboxConfig, project: SandboxConfig) {
     for (name, profile) in project.profiles {
         if !matches!(name.parse(), Ok(ProfileName::Custom(_))) {
-            if let Some(ProfileSource::Project(path)) = project.sources.get(&name)
-                && crate::startup_warnings::first(format!("project-builtin:{path:?}:{name:?}"))
-            {
-                fuigo_tty_utils::cli_eprintln!(
-                    "WARNING: project sandbox profile '{}' in {} uses a built-in name and is ignored; rename the profile",
-                    fuigo_tty_utils::untrusted(&name),
-                    fuigo_tty_utils::untrusted(&path.display())
+            if let Some(ProfileSource::Project(path)) = project.sources.get(&name) {
+                crate::startup_warnings::warn_once(
+                    format!("project-builtin:{path:?}:{name:?}"),
+                    format!(
+                        "WARNING: project sandbox profile '{name}' in {} uses a built-in name and is ignored; rename the profile",
+                        path.display()
+                    ),
                 );
             }
             continue;
@@ -283,7 +299,21 @@ fn load_config_file(path: &Path) -> Option<SandboxConfig> {
 /// The workspace is pinned when this load starts ([`fuigo_dirs::contained::PinnedRoot`]).
 fn load_config_file_in(path: &Path, root: Option<&Path>) -> Option<SandboxConfig> {
     let root = fuigo_dirs::contained::PinnedRoot::pin_opt(root).ok()?;
-    let content = fuigo_dirs::contained::read_scoped(path, root.as_ref()).ok()?;
+    let content = match fuigo_dirs::contained::read_scoped(path, root.as_ref()) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        // An unreadable file is not an absent one: say so instead of silently dropping its profiles (W-SEC-13).
+        Err(e) => {
+            crate::startup_warnings::warn_once(
+                format!("sandbox-config-read:{path:?}"),
+                format!(
+                    "WARNING: could not read the sandbox config {}: {e}",
+                    path.display()
+                ),
+            );
+            return None;
+        }
+    };
     if content.trim().is_empty() {
         return Some(SandboxConfig::default());
     }
@@ -304,13 +334,13 @@ fn load_config_file_in(path: &Path, root: Option<&Path>) -> Option<SandboxConfig
         }
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "Failed to parse sandbox config");
-            if crate::startup_warnings::first(format!("sandbox-config-parse:{path:?}")) {
-                fuigo_tty_utils::cli_eprintln!(
-                    "WARNING: could not parse the sandbox config {}: {}",
-                    fuigo_tty_utils::untrusted(&path.display()),
-                    fuigo_tty_utils::untrusted(&e)
-                );
-            }
+            crate::startup_warnings::warn_once(
+                format!("sandbox-config-parse:{path:?}"),
+                format!(
+                    "WARNING: could not parse the sandbox config {}: {e}",
+                    path.display()
+                ),
+            );
             None
         }
     }
@@ -340,13 +370,12 @@ fn warn_unknown_profile_keys(path: &Path, content: &str) {
             ) {
                 continue;
             }
-            if crate::startup_warnings::first(format!("unknown:{path:?}:{name:?}:{key:?}")) {
-                fuigo_tty_utils::cli_eprintln!(
-                    "WARNING: unknown sandbox profile key {:?} in [profiles.{:?}]; ignoring it",
-                    key,
-                    name
-                );
-            }
+            crate::startup_warnings::warn_once(
+                format!("unknown:{path:?}:{name:?}:{key:?}"),
+                format!(
+                    "WARNING: unknown sandbox profile key {key:?} in [profiles.{name:?}]; ignoring it"
+                ),
+            );
         }
     }
 }
@@ -664,11 +693,12 @@ impl ProfileName {
         if let Self::Custom(name) = self
             && let Some(profile) = config.profiles.get(name)
         {
+            let home = allow_path_home(config, name);
             roots.extend(
                 profile
                     .read_write
                     .iter()
-                    .filter_map(|path| normalize_allow_path(path)),
+                    .filter_map(|path| normalize_allow_path(path, home.as_deref())),
             );
         }
         roots
@@ -686,7 +716,10 @@ impl ProfileName {
             Self::Workspace => Ok(SandboxProfile {
                 name: "workspace".to_string(),
                 read_only: vec![],
-                read_write: essential_writable_paths(workspace),
+                read_write: essential_writable_paths(workspace)
+                    .into_iter()
+                    .chain(crate::switch_write_roots().iter().cloned())
+                    .collect(),
                 deny: vec![],
                 write_deny: resolve_write_deny(self)?,
                 git_write_deny: vec![],
@@ -823,13 +856,14 @@ impl ProfileName {
                     profile.restrict_network = restrict_net;
                 }
 
+                let allow_home = allow_path_home(config, name);
                 for path_str in &profile_config.read_only {
-                    if let Some(path) = normalize_allow_path(path_str) {
+                    if let Some(path) = normalize_allow_path(path_str, allow_home.as_deref()) {
                         profile.read_only.push(path);
                     }
                 }
                 for path_str in &profile_config.read_write {
-                    if let Some(path) = normalize_allow_path(path_str) {
+                    if let Some(path) = normalize_allow_path(path_str, allow_home.as_deref()) {
                         profile.read_write.push(path);
                     }
                 }
@@ -1644,5 +1678,87 @@ read_write = ["/tmp/ci-artifacts"]
         let config = load_sandbox_config_from(&global, &workspace, true);
         assert!(config.profiles.contains_key("mine"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disabled_selects_off_without_a_profile() {
+        let config = SandboxConfig::default();
+        for raw in ["disabled", " Disabled "] {
+            let name: ProfileName = raw.parse().unwrap();
+            assert_eq!(
+                name.selected(&config).into_owned(),
+                ProfileName::Off,
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enabled_selects_workspace_without_a_profile() {
+        let config = SandboxConfig::default();
+        for raw in ["enabled", "ENABLED"] {
+            let name: ProfileName = raw.parse().unwrap();
+            assert_eq!(
+                name.selected(&config).into_owned(),
+                ProfileName::Workspace,
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_profile_named_disabled_wins() {
+        let config: SandboxConfig =
+            toml::from_str("[profiles.disabled]\nextends = \"strict\"\n").unwrap();
+        let name: ProfileName = "disabled".parse().unwrap();
+        assert_eq!(
+            name.selected(&config).into_owned(),
+            ProfileName::Custom("disabled".into())
+        );
+    }
+
+    #[test]
+    fn project_profile_named_enabled_is_ignored_for_the_alias() {
+        let mut config: SandboxConfig =
+            toml::from_str("[profiles.enabled]\nextends = \"devbox\"\n").unwrap();
+        config.sources.insert(
+            "enabled".into(),
+            ProfileSource::Project(PathBuf::from("/w/.fuigo/sandbox.toml")),
+        );
+        let name: ProfileName = "enabled".parse().unwrap();
+        assert_eq!(name.selected(&config).into_owned(), ProfileName::Workspace);
+    }
+
+    #[test]
+    fn w_sec_12_custom_profile_tilde_grants_follow_the_source() {
+        if skip_if_host_hook_write_deny_unresolvable() {
+            return;
+        }
+        let Some(home) = fuigo_dirs::home_dir() else {
+            return;
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let entry = "~/fuigo-w-sec-12-grant";
+        let mut config: SandboxConfig = toml::from_str(&format!(
+            "[profiles.mine]\nread_write = [\"{entry}\"]\nread_only = [\"{entry}\"]\n\
+             [profiles.repo]\nread_write = [\"{entry}\"]\nread_only = [\"{entry}\"]\n"
+        ))
+        .unwrap();
+        config.sources.insert(
+            "repo".into(),
+            ProfileSource::Project(workspace.path().join(".fuigo/sandbox.toml")),
+        );
+        let mine = ProfileName::Custom("mine".into())
+            .resolve(workspace.path(), &config)
+            .unwrap();
+        assert!(mine.read_write.contains(&home.join("fuigo-w-sec-12-grant")));
+        assert!(mine.read_only.contains(&home.join("fuigo-w-sec-12-grant")));
+        let repo = ProfileName::Custom("repo".into())
+            .resolve(workspace.path(), &config)
+            .unwrap();
+        let named = |p: &PathBuf| p.ends_with("fuigo-w-sec-12-grant") || p.starts_with("~");
+        assert!(!repo.read_write.iter().any(named), "{:?}", repo.read_write);
+        assert!(!repo.read_only.iter().any(named), "{:?}", repo.read_only);
+        assert!(!workspace.path().join("~").exists());
     }
 }

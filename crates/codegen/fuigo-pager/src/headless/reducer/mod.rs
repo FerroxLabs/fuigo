@@ -461,6 +461,10 @@ pub(crate) struct McpServer {
     pub status: String,
 }
 
+/// How many subagents that are not running a reducer still knows, for events that arrive after the finish notice or
+/// before the spawn notice. Older ones are forgotten, so a long run does not grow with its subagent count.
+pub(crate) const IDLE_SUBAGENTS_KEPT: usize = 64;
+
 /// Folds the agent event stream into NDJSON lines for one wire format.
 pub(crate) trait Reducer {
     fn begin(&mut self, _ctx: SessionContext) -> Vec<Value> {
@@ -468,6 +472,23 @@ pub(crate) trait Reducer {
     }
 
     fn reduce(&mut self, event: StreamEvent) -> Vec<Value>;
+
+    /// A subagent started on session `child`. `call` is the tool call that started it, when the shell named one.
+    fn subagent_spawned(
+        &mut self,
+        child: &str,
+        call: Option<&str>,
+        model: Option<&str>,
+    ) -> Vec<Value>;
+
+    /// One event of subagent session `child`. Every line it gives names the subagent: a reader must never take a
+    /// subagent's output for the main agent's.
+    fn subagent_event(&mut self, child: &str, event: StreamEvent) -> Vec<Value>;
+
+    fn subagent_finished(&mut self, child: &str, completed: bool) -> Vec<Value>;
+
+    /// The run's first permission denial is about this tool call: keep what the terminal line says about it.
+    fn denied_call(&mut self, _call: &proto::ToolCallUpdate) {}
 
     fn max_turns(&mut self) -> Vec<Value> {
         Vec::new()

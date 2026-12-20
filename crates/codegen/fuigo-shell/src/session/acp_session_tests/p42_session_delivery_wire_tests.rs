@@ -89,6 +89,7 @@ fn sampling(base_url: &str, model: &str) -> fuigo_sampling_types::SamplingConfig
         reasoning_effort: None,
         stream_tool_calls: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
         rate_limit_retry_threshold: None,
         reasoning_summary: None,
     }

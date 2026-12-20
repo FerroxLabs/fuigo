@@ -16,6 +16,28 @@ use crate::peer_ui::{
     now_secs, peer_ui_enabled, text_field,
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SetDelivery {
+    pub pair: fuigo_shell::leader::PairRef,
+    pub enabled: bool,
+}
+
+pub fn machine_choice_key(
+    displayed: &crate::peer_ui::MachineChoice,
+    current: &crate::peer_ui::MachineChoice,
+    key: &crossterm::event::KeyEvent,
+) -> Option<SetDelivery> {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+    (displayed == current
+        && key.code == KeyCode::Enter
+        && key.kind == KeyEventKind::Press
+        && key.modifiers == KeyModifiers::NONE)
+        .then_some(SetDelivery {
+            pair: current.pair,
+            enabled: !current.enabled,
+        })
+}
+
 pub const METHOD_CONFIGURE: &str = "fuigo/peer/configure";
 pub const METHOD_LIST_HELD: &str = "fuigo/peer/list_held";
 pub const METHOD_RELEASE: &str = "fuigo/peer/release";
@@ -61,7 +83,7 @@ impl std::fmt::Debug for Token {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerEvent {
-    Held(PeerHold),
+    Held(Box<PeerHold>),
     Released(Option<String>),
     /// The held id, and whether the sender was really told (the shell's `senderTold`).
     Refused(Option<String>, bool),
@@ -99,6 +121,9 @@ fn hold_from(v: &Value) -> Option<PeerHold> {
         .collect();
     let field = |key: &str, n: usize| cap_chars(str_of(from, key).unwrap_or_default(), n);
     Some(PeerHold {
+        remote: v
+            .get("remote")
+            .and_then(|remote| serde_json::from_value(remote.clone()).ok()),
         message_id: held_id_of(v)?,
         from_name: field("name", MAX_NAME_CHARS),
         from_ref: field("ref", MAX_NAME_CHARS),
@@ -116,7 +141,7 @@ fn hold_from(v: &Value) -> Option<PeerHold> {
 pub fn parse_event(update: &Value) -> Option<PeerEvent> {
     let id = || held_id_of(update);
     Some(match str_of(update, "sessionUpdate")? {
-        "peer_held" => PeerEvent::Held(hold_from(update)?),
+        "peer_held" => PeerEvent::Held(Box::new(hold_from(update)?)),
         "peer_released" => PeerEvent::Released(id()),
         "peer_refused" => PeerEvent::Refused(
             id(),
@@ -277,7 +302,11 @@ fn parse_held_rows(reply: &Value) -> Vec<(PeerHold, Token)> {
             let token = str_of(r, "token").filter(|t| !t.is_empty() && t.len() <= MAX_TOKEN)?;
             Some((hold_from(r)?, Token(token.to_owned())))
         })
-        .take(MAX_HOLDS)
+        .take(if rows.iter().any(|row| row.get("remote").is_some()) {
+            MAX_HOLDS * 2
+        } else {
+            MAX_HOLDS
+        })
         .collect()
 }
 
@@ -413,7 +442,12 @@ impl PeerUiState {
             .iter()
             .chain(self.recent.iter())
             .find(|h| &h.message_id == id)
-            .map(|h| h.from_name.clone())
+            .map(|h| {
+                h.remote.as_ref().map_or_else(
+                    || h.from_name.clone(),
+                    |remote| format!("{} · {}", remote.heading(), h.from_name),
+                )
+            })
             .unwrap_or_default()
     }
 
@@ -470,8 +504,13 @@ impl PeerUiState {
         match ev {
             PeerEvent::Held(h) => {
                 self.holds.retain(|x| x.message_id != h.message_id);
-                self.holds.push(h);
-                if self.holds.len() > MAX_HOLDS {
+                self.holds.push(*h);
+                let cap = if self.holds.iter().any(|row| row.remote.is_some()) {
+                    MAX_HOLDS * 2
+                } else {
+                    MAX_HOLDS
+                };
+                if self.holds.len() > cap {
                     self.holds.remove(0);
                 }
                 None
@@ -492,6 +531,7 @@ impl PeerUiState {
                             .find(|h| h.message_id == id)
                             .cloned()
                             .unwrap_or_else(|| PeerHold {
+                                remote: None,
                                 message_id: id.clone(),
                                 from_name: String::new(),
                                 from_ref: String::new(),

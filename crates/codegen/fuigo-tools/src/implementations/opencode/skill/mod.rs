@@ -6,12 +6,15 @@
 
 use std::path::Path;
 
-use crate::implementations::skills::skill::{SkillOutput, extract_skill_body, format_skill_name};
+use crate::implementations::fuigo_build::task::types::SessionIdResource;
+use crate::implementations::skills::skill::{SkillOutput, format_skill_name, load_skill_content};
 use crate::implementations::skills::types::SkillInfo;
 use crate::types::requirements::{Expr, ToolRequirement};
 #[allow(unused_imports)]
 use crate::types::resources::{AvailableSkills, SharedResources};
 use crate::types::tool::{ToolKind, ToolNamespace};
+use fuigo_tool_types::TaskToolInput;
+use tokio::sync::{mpsc, oneshot};
 
 // ─── Description ─────────────────────────────────────────────────────
 
@@ -46,27 +49,39 @@ pub struct SkillInput {
     /// The name of the skill to invoke
     #[schemars(description = "The name of the skill to invoke")]
     pub name: String,
+    /// Optional arguments to pass to the skill.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "arguments")]
+    pub args: Option<String>,
 }
 
-// ─── ToolInput conversions (via Dynamic variant) ─────────────────────
+/// Session dispatch returns only the nested Task result or its rejection.
+pub type SkillTaskDispatch =
+    mpsc::UnboundedSender<(TaskToolInput, oneshot::Sender<Result<String, String>>)>;
+
+// ─── ToolInput conversions ─────────────────────
 
 impl TryFrom<crate::types::tool_io::ToolInput> for SkillInput {
     type Error = String;
     fn try_from(value: crate::types::tool_io::ToolInput) -> Result<Self, Self::Error> {
         match value {
+            crate::types::tool_io::ToolInput::Skill(input) => Ok(Self {
+                name: input.skill,
+                args: input.args,
+            }),
             crate::types::tool_io::ToolInput::Dynamic(v) => {
                 serde_json::from_value(v).map_err(|e| format!("SkillInput: {e}"))
             }
-            _ => Err("expected Dynamic variant for SkillInput".into()),
+            _ => Err("expected skill input".into()),
         }
     }
 }
 
 impl From<SkillInput> for crate::types::tool_io::ToolInput {
     fn from(value: SkillInput) -> Self {
-        crate::types::tool_io::ToolInput::Dynamic(
-            serde_json::to_value(value).expect("SkillInput serializes to JSON"),
-        )
+        crate::types::tool_io::ToolInput::Skill(crate::implementations::skills::skill::SkillInput {
+            skill: value.name,
+            args: value.args,
+        })
     }
 }
 
@@ -99,7 +114,7 @@ fn find_skill<'a>(name: &str, skills: &'a [SkillInfo]) -> FindSkillResult<'a> {
     // First try exact match with fully qualified name -- always unambiguous.
     if let Some(skill) = skills
         .iter()
-        .find(|s| s.enabled && format_skill_name(s) == name)
+        .find(|s| s.enabled && !s.disable_model_invocation && format_skill_name(s) == name)
     {
         return FindSkillResult::Found(skill);
     }
@@ -107,7 +122,7 @@ fn find_skill<'a>(name: &str, skills: &'a [SkillInfo]) -> FindSkillResult<'a> {
     // Short-name lookup: collect all matching skills (only enabled ones).
     let matches: Vec<&SkillInfo> = skills
         .iter()
-        .filter(|s| s.enabled && s.name == name)
+        .filter(|s| s.enabled && !s.disable_model_invocation && s.name == name)
         .collect();
     match matches.len() {
         0 => FindSkillResult::NotFound,
@@ -116,14 +131,6 @@ fn find_skill<'a>(name: &str, skills: &'a [SkillInfo]) -> FindSkillResult<'a> {
             let qualified: Vec<String> = matches.iter().map(|s| format_skill_name(s)).collect();
             FindSkillResult::Ambiguous(qualified)
         }
-    }
-}
-
-/// Load skill content from its SKILL.md file, stripping YAML frontmatter.
-async fn load_skill_content(skill: &SkillInfo) -> Result<String, String> {
-    match crate::implementations::skills::skill::read_skill_source(skill).await {
-        Ok(content) => Ok(extract_skill_body(&content)),
-        Err(e) => Err(format!("Failed to read skill file '{}': {}", skill.path, e)),
     }
 }
 
@@ -244,15 +251,16 @@ impl fuigo_tool_runtime::Tool for SkillTool {
         use crate::types::tool_metadata::shared_resources;
         let resources = shared_resources(&ctx)?;
 
-        let available_skills;
-        {
-            available_skills = resources
-                .lock()
-                .await
-                .get::<AvailableSkills>()
-                .map(|a| a.0.clone())
-                .unwrap_or_default();
-        }
+        let (available_skills, session_id, dispatch) = {
+            let res = resources.lock().await;
+            (
+                res.get::<AvailableSkills>()
+                    .map(|a| a.0.clone())
+                    .unwrap_or_default(),
+                res.get::<SessionIdResource>().map(|id| id.0.clone()),
+                res.get::<SkillTaskDispatch>().cloned(),
+            )
+        };
 
         // ── Look up the skill ────────────────────────────────────────
         let skill = match find_skill(&input.name, &available_skills) {
@@ -296,7 +304,7 @@ impl fuigo_tool_runtime::Tool for SkillTool {
         };
 
         // ── Load the skill content ───────────────────────────────────
-        let content = match load_skill_content(&skill).await {
+        let mut content = match load_skill_content(&skill).await {
             Ok(c) => c,
             Err(e) => {
                 return Ok(SkillOutput {
@@ -308,6 +316,32 @@ impl fuigo_tool_runtime::Tool for SkillTool {
                 });
             }
         };
+
+        skill.expand(&mut content, input.args.as_deref(), session_id.as_deref());
+        if skill.context.as_deref() == Some("fork") {
+            let unavailable = || {
+                fuigo_tool_runtime::ToolError::custom(
+                    "permission",
+                    "Skill task dispatch unavailable",
+                )
+            };
+            let (tx, rx) = oneshot::channel();
+            dispatch
+                .ok_or_else(unavailable)?
+                .send((skill.fork_task(content), tx))
+                .map_err(|_| unavailable())?;
+            let result = rx
+                .await
+                .map_err(|_| unavailable())?
+                .map_err(|reason| fuigo_tool_runtime::ToolError::custom("permission", reason))?;
+            return Ok(SkillOutput {
+                success: true,
+                tool_result: result,
+                skill_name: skill.name,
+                skill_message: None,
+                error: None,
+            });
+        }
 
         // ── List bundled files (up to 10) ────────────────────────────
         let files = list_skill_files(&skill, 10).await;
@@ -366,7 +400,7 @@ mod tests {
             paths: None,
             enabled: true,
             body: None,
-            content_root: None,
+            ..Default::default()
         }
     }
 
@@ -467,6 +501,7 @@ mod tests {
             test_ctx(resources.into_shared()),
             SkillInput {
                 name: "commit".into(),
+                args: None,
             },
         )
         .await
@@ -495,6 +530,7 @@ mod tests {
             test_ctx(resources.into_shared()),
             SkillInput {
                 name: "nonexistent".into(),
+                args: None,
             },
         )
         .await
@@ -517,6 +553,7 @@ mod tests {
             test_ctx(resources.into_shared()),
             SkillInput {
                 name: "commit".into(),
+                args: None,
             },
         )
         .await
@@ -525,6 +562,53 @@ mod tests {
         assert!(!output.success);
         assert!(output.tool_result.contains("not found"));
         assert!(output.tool_result.contains("none"));
+    }
+
+    #[tokio::test]
+    async fn inline_skill_accepts_arguments_without_spawning() {
+        let mut skill = make_test_skill("review", SkillScope::Local, "/review/SKILL.md");
+        skill.body = Some("Review ${ARGUMENTS}".into());
+        skill.background = true;
+        let mut resources = Resources::new();
+        resources.insert(AvailableSkills(vec![skill]));
+        let result = fuigo_tool_runtime::Tool::run(
+            &SkillTool,
+            test_ctx(resources.into_shared()),
+            SkillInput {
+                name: "review".into(),
+                args: Some("two files".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(result.skill_message.unwrap().contains("Review two files"));
+    }
+
+    #[tokio::test]
+    async fn permission_denial_never_returns_the_fork_body() {
+        let mut skill = make_test_skill("review", SkillScope::Local, "/review/SKILL.md");
+        skill.body = Some("Review ${ARGUMENTS}".into());
+        skill.context = Some("fork".into());
+        let mut resources = Resources::new();
+        resources.insert(AvailableSkills(vec![skill]));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        resources.insert::<SkillTaskDispatch>(tx);
+        let deny = async {
+            let (_, reply) = rx.recv().await.unwrap();
+            reply.send(Err("blocked by policy".into())).unwrap();
+        };
+        let call = fuigo_tool_runtime::Tool::run(
+            &SkillTool,
+            test_ctx(resources.into_shared()),
+            SkillInput {
+                name: "review".into(),
+                args: None,
+            },
+        );
+        let (result, ()) = tokio::join!(call, deny);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("blocked by policy"));
+        assert!(!error.contains("Review"));
     }
 
     #[tokio::test]
@@ -550,6 +634,7 @@ mod tests {
             test_ctx(resources.into_shared()),
             SkillInput {
                 name: "test".into(),
+                args: None,
             },
         )
         .await
@@ -596,6 +681,7 @@ mod tests {
             test_ctx(resources.into_shared()),
             SkillInput {
                 name: "test".into(),
+                args: None,
             },
         )
         .await
@@ -631,6 +717,7 @@ mod tests {
             test_ctx(resources.into_shared()),
             SkillInput {
                 name: "test".into(),
+                args: None,
             },
         )
         .await
@@ -658,6 +745,7 @@ mod tests {
             test_ctx(resources.into_shared()),
             SkillInput {
                 name: "missing".into(),
+                args: None,
             },
         )
         .await
@@ -687,6 +775,7 @@ mod tests {
             test_ctx(resources.into_shared()),
             SkillInput {
                 name: "hello".into(),
+                args: None,
             },
         )
         .await
@@ -719,6 +808,7 @@ mod tests {
             test_ctx(resources.into_shared()),
             SkillInput {
                 name: "deploy".into(),
+                args: None,
             },
         )
         .await
@@ -752,7 +842,10 @@ mod tests {
         let output = fuigo_tool_runtime::Tool::run(
             &tool,
             test_ctx(resources.into_shared()),
-            SkillInput { name: "fmt".into() },
+            SkillInput {
+                name: "fmt".into(),
+                args: None,
+            },
         )
         .await
         .unwrap();
@@ -803,6 +896,7 @@ mod tests {
             test_ctx(resources.into_shared()),
             SkillInput {
                 name: "linter".into(),
+                args: None,
             },
         )
         .await
@@ -840,6 +934,7 @@ mod tests {
             test_ctx(resources.into_shared()),
             SkillInput {
                 name: "solo".into(),
+                args: None,
             },
         )
         .await
@@ -873,6 +968,7 @@ mod tests {
             test_ctx(resources.into_shared()),
             SkillInput {
                 name: "empty".into(),
+                args: None,
             },
         )
         .await
@@ -923,6 +1019,7 @@ mod tests {
             test_ctx(resources.into_shared()),
             SkillInput {
                 name: "bigskill".into(),
+                args: None,
             },
         )
         .await

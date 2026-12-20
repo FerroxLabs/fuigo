@@ -75,7 +75,26 @@ fn stamp_error_verdicts(err: &mut acp::Error) {
 }
 
 /// An [`acp::Agent`] whose errors go through [`scrub_acp_error`]. Results pass through unchanged.
-pub struct ScrubSentCredentials<A>(pub A);
+pub struct ScrubSentCredentials<A>(A, std::cell::Cell<bool>);
+
+const LAUNCH_CONFLICT: &str = "launchCredentialConflict";
+
+pub(crate) fn launch_key_conflict() -> acp::Error {
+    crate::acp_error::invalid_params_with_code(LAUNCH_CONFLICT, crate::auth::launch_auth_refusal())
+}
+
+impl<A> ScrubSentCredentials<A> {
+    pub fn new(agent: A) -> Self {
+        Self(agent, std::cell::Cell::new(false))
+    }
+
+    fn require_matching_launch_auth(&self) -> acp::Result<()> {
+        if self.1.get() {
+            return Err(launch_key_conflict());
+        }
+        Ok(())
+    }
+}
 
 #[async_trait::async_trait(?Send)]
 impl<A: acp::Agent> acp::Agent for ScrubSentCredentials<A> {
@@ -89,18 +108,36 @@ impl<A: acp::Agent> acp::Agent for ScrubSentCredentials<A> {
         &self,
         args: acp::AuthenticateRequest,
     ) -> acp::Result<acp::AuthenticateResponse> {
-        self.0.authenticate(args).await.map_err(scrub_acp_error)
+        let result = self.0.authenticate(args).await;
+        if crate::auth::is_launch_run() {
+            match &result {
+                Ok(_) => self.1.set(false),
+                Err(error)
+                    if error
+                        .data
+                        .as_ref()
+                        .is_some_and(|data| data["code"] == LAUNCH_CONFLICT) =>
+                {
+                    self.1.set(true)
+                }
+                Err(_) => {}
+            }
+        }
+        result.map_err(scrub_acp_error)
     }
     async fn logout(&self, args: acp::LogoutRequest) -> acp::Result<acp::LogoutResponse> {
+        self.require_matching_launch_auth()?;
         self.0.logout(args).await.map_err(scrub_acp_error)
     }
     async fn new_session(
         &self,
         args: acp::NewSessionRequest,
     ) -> acp::Result<acp::NewSessionResponse> {
+        self.require_matching_launch_auth()?;
         self.0.new_session(args).await.map_err(scrub_acp_error)
     }
     async fn prompt(&self, args: acp::PromptRequest) -> acp::Result<acp::PromptResponse> {
+        self.require_matching_launch_auth()?;
         self.0.prompt(args).await.map_err(scrub_acp_error)
     }
     async fn cancel(&self, args: acp::CancelNotification) -> acp::Result<()> {
@@ -110,18 +147,21 @@ impl<A: acp::Agent> acp::Agent for ScrubSentCredentials<A> {
         &self,
         args: acp::LoadSessionRequest,
     ) -> acp::Result<acp::LoadSessionResponse> {
+        self.require_matching_launch_auth()?;
         self.0.load_session(args).await.map_err(scrub_acp_error)
     }
     async fn set_session_mode(
         &self,
         args: acp::SetSessionModeRequest,
     ) -> acp::Result<acp::SetSessionModeResponse> {
+        self.require_matching_launch_auth()?;
         self.0.set_session_mode(args).await.map_err(scrub_acp_error)
     }
     async fn set_session_model(
         &self,
         args: acp::SetSessionModelRequest,
     ) -> acp::Result<acp::SetSessionModelResponse> {
+        self.require_matching_launch_auth()?;
         self.0
             .set_session_model(args)
             .await
@@ -131,6 +171,7 @@ impl<A: acp::Agent> acp::Agent for ScrubSentCredentials<A> {
         &self,
         args: acp::SetSessionConfigOptionRequest,
     ) -> acp::Result<acp::SetSessionConfigOptionResponse> {
+        self.require_matching_launch_auth()?;
         self.0
             .set_session_config_option(args)
             .await
@@ -140,18 +181,21 @@ impl<A: acp::Agent> acp::Agent for ScrubSentCredentials<A> {
         &self,
         args: acp::ListSessionsRequest,
     ) -> acp::Result<acp::ListSessionsResponse> {
+        self.require_matching_launch_auth()?;
         self.0.list_sessions(args).await.map_err(scrub_acp_error)
     }
     async fn fork_session(
         &self,
         args: acp::ForkSessionRequest,
     ) -> acp::Result<acp::ForkSessionResponse> {
+        self.require_matching_launch_auth()?;
         self.0.fork_session(args).await.map_err(scrub_acp_error)
     }
     async fn resume_session(
         &self,
         args: acp::ResumeSessionRequest,
     ) -> acp::Result<acp::ResumeSessionResponse> {
+        self.require_matching_launch_auth()?;
         self.0.resume_session(args).await.map_err(scrub_acp_error)
     }
     async fn close_session(
@@ -161,9 +205,16 @@ impl<A: acp::Agent> acp::Agent for ScrubSentCredentials<A> {
         self.0.close_session(args).await.map_err(scrub_acp_error)
     }
     async fn ext_method(&self, args: acp::ExtRequest) -> acp::Result<acp::ExtResponse> {
+        if !matches!(
+            args.method.as_ref(),
+            "fuigo/auth/info" | "fuigo/auth/cancel" | "fuigo/auth/check_subscription"
+        ) {
+            self.require_matching_launch_auth()?;
+        }
         self.0.ext_method(args).await.map_err(scrub_acp_error)
     }
     async fn ext_notification(&self, args: acp::ExtNotification) -> acp::Result<()> {
+        self.require_matching_launch_auth()?;
         self.0.ext_notification(args).await.map_err(scrub_acp_error)
     }
 }
@@ -183,9 +234,14 @@ where
     A: acp::Agent + 'static,
 {
     let incoming = LineBufferedRead::spawn_local(incoming);
-    acp::AgentSideConnection::new(ScrubSentCredentials(agent), outgoing, incoming, |fut| {
-        tokio::task::spawn_local(fut);
-    })
+    acp::AgentSideConnection::new(
+        ScrubSentCredentials::new(agent),
+        outgoing,
+        incoming,
+        |fut| {
+            tokio::task::spawn_local(fut);
+        },
+    )
 }
 
 /// Writes one client ACP message onto the agent's `\n`-framed input (leader IPC and relay forwards, the in-process

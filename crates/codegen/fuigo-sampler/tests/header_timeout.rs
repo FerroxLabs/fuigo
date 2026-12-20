@@ -86,3 +86,18 @@ async fn actor_turn_fails_with_timeout_when_headers_never_arrive() {
     .expect("turn hung waiting for response headers");
     assert_eq!(kind, SamplingErrorKind::IdleTimeout);
 }
+
+/// W-NET-01: the same bound on the Messages and Responses protocols.
+#[tokio::test]
+async fn messages_and_responses_streams_time_out_waiting_for_headers() {
+    let client = SamplingClient::new(config(silent_server().await)).unwrap();
+    let limit = Duration::from_secs(3);
+    let messages = tokio::time::timeout(limit, client.conversation_stream_messages(request()))
+        .await
+        .expect("messages request hung");
+    assert!(matches!(messages, Err(SamplingError::IdleTimeout { .. })));
+    let responses = tokio::time::timeout(limit, client.conversation_stream_responses(request()))
+        .await
+        .expect("responses request hung");
+    assert!(matches!(responses, Err(SamplingError::IdleTimeout { .. })));
+}

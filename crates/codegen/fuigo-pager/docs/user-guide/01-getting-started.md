@@ -8,7 +8,7 @@ You can use it interactively as a full-screen TUI, run it headlessly for scripti
 
 ## Installation
 
-Fuigo ships as an npm package. It requires Node.js 20 or newer; the `fuigo` launcher selects the binary for your platform (macOS, Linux, or Windows on arm64 and x64). Install the latest stable release:
+Fuigo ships as an npm package. The npm install requires Node.js 20 or newer; the `fuigo` launcher selects the binary for your platform (macOS, Linux, or Windows on arm64 and x64). Install the latest stable release:
 
 ```bash
 npm install -g fuigo
@@ -35,6 +35,18 @@ npm install -g fuigo@latest
 # or
 fuigo update
 ```
+
+### Package managers
+
+- Homebrew, once the FerroxLabs tap is public and populated. `brew install FerroxLabs/fuigo/fuigo`
+- Scoop, once the FerroxLabs bucket is public and populated. Run
+  `scoop bucket add fuigo https://github.com/FerroxLabs/scoop-fuigo`, then `scoop install fuigo/fuigo`.
+- WinGet, once Microsoft accepts and indexes the manifest. `winget install --id FerroxLabs.Fuigo --exact`
+
+These installs update and uninstall through their package manager (`brew upgrade fuigo`, `scoop update fuigo`,
+`winget upgrade --id FerroxLabs.Fuigo --exact`), not through `fuigo update`. They are the native binary and need no
+Node.js. For the package's
+license and attribution, see `LICENSE` and `NOTICE` at its [source release tag](https://github.com/FerroxLabs/fuigo/tags).
 
 To fetch a repository through Grove (NFS on macOS, FUSE on Linux) after
 `[clone] enabled = true` in Grove config:

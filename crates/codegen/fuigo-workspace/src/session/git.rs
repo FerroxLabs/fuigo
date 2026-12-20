@@ -1,7 +1,7 @@
 //! Git operations: CLI for simple actions (stage, commit, push); git2 for structured data (status, diffs).
 #![allow(dead_code)]
 pub use crate::restore_fetch::git_object_exists;
-use anyhow::Result;
+use anyhow::{Context, Result};
 pub use fuigo_workspace_types::rpc::git::{
     ChangeType, CheckoutCommitResponse, CommitData, CommitOutcome, CommitResult, DiscardScope,
     GitBranchEntry, GitBranchListData, GitCommitReq, GitDiffsData, GitEnsureBindingResult,
@@ -3634,6 +3634,22 @@ pub fn effective_worktree_path(
         None => worktree_root.to_path_buf(),
     }
 }
+/// Resolve the final cwd against the canonical checkout path admitted by WorktreeCreate.
+pub fn contained_hook_worktree_cwd(checkout: &Path, cwd: &Path) -> Result<PathBuf> {
+    let resolved = dunce::canonicalize(cwd).with_context(|| {
+        format!(
+            "cannot resolve WorktreeCreate session cwd {}",
+            cwd.display()
+        )
+    })?;
+    anyhow::ensure!(
+        resolved.starts_with(checkout) && resolved.is_dir(),
+        "WorktreeCreate session cwd {} is outside the checkout or is not a directory",
+        cwd.display()
+    );
+    Ok(resolved)
+}
+
 /// Compute the effective cwd for a forked session by joining a worktree root with a subdirectory offset.
 ///
 /// When `subdir_offset` is empty this returns `worktree_root` unchanged.

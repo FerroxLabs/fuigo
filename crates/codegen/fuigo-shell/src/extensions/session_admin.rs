@@ -68,11 +68,13 @@ async fn handle_internal(
         InternalMethod::ReloadModels => handle_reload_models(agent),
         InternalMethod::ReloadModelsCache => handle_reload_models_cache(agent),
         InternalMethod::AuthCleared => handle_auth_cleared(agent),
-        // Arrives as a notification, so it never reaches this request path.
-        InternalMethod::EvictSessions => Err(crate::acp_error::method_not_found(format!(
-            "{} is a notification, not a request",
-            args.method
-        ))),
+        // Both arrive as notifications, so they never reach this request path.
+        InternalMethod::EvictSessions | InternalMethod::ClientGone => {
+            Err(crate::acp_error::method_not_found(format!(
+                "{} is a notification, not a request",
+                args.method
+            )))
+        }
     }
 }
 
@@ -218,8 +220,7 @@ async fn handle_session_rename(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
         use crate::session::export::ExportedMetadata;
 
         let mut metadata = ExportedMetadata::from_summary(summary);
-        metadata.title = Some(req.title.clone());
-        metadata.title_is_manual = Some(true);
+        metadata.set_real_title(req.title.clone(), Some(true));
         metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
         if let Err(e) = BackendClient::new()
             .with_auth_manager(agent.auth_manager.clone())
@@ -318,8 +319,7 @@ async fn reset_session_title_to_auto(
             use crate::session::export::ExportedMetadata;
 
             let mut metadata = ExportedMetadata::from_summary(summary);
-            metadata.title = Some(String::new());
-            metadata.title_is_manual = Some(false);
+            metadata.set_real_title(String::new(), Some(false));
             metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
             if let Err(e) = BackendClient::new()
                 .with_auth_manager(agent.auth_manager.clone())
@@ -527,6 +527,8 @@ async fn handle_session_delete(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
         cwd: Option<String>,
         #[serde(default)]
         kind: SessionKind,
+        #[serde(default)]
+        confirmed: bool,
     }
 
     let req: DeleteRequest = parse_params(args)?;
@@ -555,6 +557,7 @@ async fn handle_session_delete(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
         needs_remote,
         agent.auth_manager.clone(),
         agent.search_index().writer(),
+        req.confirmed,
     )
     .await
     .map_err(|e| {
@@ -614,18 +617,30 @@ async fn handle_update_mcp_servers(agent: &MvpAgent, args: &acp::ExtRequest) -> 
 
     let compat = agent.cfg.borrow().compat_resolved;
     // P136 (Astra r1 #4): the refusals this update records are this session's, and it is told.
-    let notice_scope = fuigo_config::key_naming::NoticeScope::new();
-    let (seed, merged) = notice_scope.run(|| {
+    // The merge records held campaign definitions in the approvals store: blocking file I/O, off the agent thread.
+    let plugins = handle.plugin_registry.get();
+    let mcp_servers = params.mcp_servers;
+    let merge_cwd = cwd.clone();
+    let Ok((seed, merged, notes)) = tokio::task::spawn_blocking(move || {
+        let notice_scope = fuigo_config::key_naming::NoticeScope::new();
         let crate::session::managed_mcp::AdmittedClientServers { seed, merged } =
-            crate::session::managed_mcp::admit_client_mcp_servers_for_seed(
-                params.mcp_servers,
-                &cwd,
-                &compat,
-                agent.plugin_registry_handle().snapshot().as_deref(),
-            );
-        (seed, merged)
-    });
-    for notice in notice_scope.notes() {
+            notice_scope.run(|| {
+                crate::session::managed_mcp::admit_client_mcp_servers_for_seed(
+                    mcp_servers,
+                    &merge_cwd,
+                    &compat,
+                    plugins.as_deref(),
+                )
+            });
+        (seed, merged, notice_scope.notes())
+    })
+    .await
+    else {
+        return Err(crate::acp_error::internal_error(
+            "the blocking pool did not run the MCP merge".to_string(),
+        ));
+    };
+    for notice in notes {
         let _ = handle
             .cmd_tx
             .send(SessionCommand::NotifyConfigNotice { notice });
@@ -699,19 +714,9 @@ async fn handle_reload_all_mcp_servers(agent: &MvpAgent) -> ExtResult {
         let Some(handle) = agent.resident_handle(session_id) else {
             continue;
         };
-        let cwd = std::path::PathBuf::from(&handle.info.cwd);
-        let compat = agent.cfg.borrow().compat_resolved;
-        // Re-seed the merge with the session's original client-provided MCP servers (e.g. a client session binding injected at `session/new`).
-        // `merge_managed_mcp_servers` already re-reads every disk source (config.toml, plugins, ~/.claude.json, ~/.cursor/mcp.json, .mcp.json)
-        // So passing `load_mcp_servers()` output here was redundant
-        // It also silently dropped client servers that exist in no on-disk config, tearing them down on every config hot-reload
-        if crate::session::managed_mcp::merge_and_send_managed_mcp_update(
-            &handle.cmd_tx,
-            &cwd,
-            handle.initial_client_mcp_servers.clone(),
-            agent.plugin_registry_handle().snapshot().as_deref(),
-            &compat,
-        ) {
+        // The session's own actor merges (its client seed, plugins and trust read in its own order, and the approvals
+        // store waited for off this thread): a reload made here could land after a newer change and undo it.
+        if handle.cmd_tx.send(SessionCommand::ReloadMcpServers).is_ok() {
             updated += 1;
         }
     }
@@ -759,28 +764,12 @@ async fn handle_reload_project_mcp_servers(agent: &MvpAgent, args: &acp::ExtRequ
     }
 
     let mut updated = 0u32;
-    for (session_id, cwd) in &session_ids {
+    for (session_id, _cwd) in &session_ids {
         let Some(handle) = agent.resident_handle(session_id) else {
             continue;
         };
-        // See `handle_reload_all_mcp_servers`: seed with the session's client-provided servers, not `load_mcp_servers()`
-        // The merge re-reads all disk sources itself, and client-provided servers (session bindings) must survive config hot-reloads
-        let merged = crate::session::managed_mcp::merge_managed_mcp_servers(
-            handle.initial_client_mcp_servers.clone(),
-            cwd,
-            agent.plugin_registry_handle().snapshot().as_deref(),
-            &agent.cfg.borrow().compat_resolved,
-        );
-
-        let (tx, _rx) = tokio::sync::oneshot::channel();
-        if handle
-            .cmd_tx
-            .send(SessionCommand::UpdateMcpServers {
-                mcp_servers: merged,
-                respond_to: tx,
-            })
-            .is_ok()
-        {
+        // See `handle_reload_all_mcp_servers`: the session's actor does the merge itself.
+        if handle.cmd_tx.send(SessionCommand::ReloadMcpServers).is_ok() {
             updated += 1;
         }
     }
@@ -832,8 +821,10 @@ fn handle_reload_models(agent: &MvpAgent) -> ExtResult {
         );
         drop(agent_config);
         let mut agent_config = agent.cfg.borrow_mut();
-        agent_config.models = toml_config.models.clone();
-        agent_config.config_models = toml_config.config_models.clone();
+        agent_config.models = toml_config.models;
+        agent_config.config_models = toml_config.config_models;
+        agent_config.model_providers = toml_config.model_providers;
+        agent_config.auth_providers = toml_config.auth_providers;
         agent_config.web_search_model = overrides.web_search;
         agent_config.session_summary_model = overrides.session_summary;
         agent_config.image_description_model = overrides.image_description;
@@ -1029,6 +1020,19 @@ async fn handle_session_fork(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRes
             Some(policy_error) => policy_error.clone().into_acp_error(),
             None => crate::acp_error::internal_error(e.to_string()),
         })?;
+    // F3-SNAP-14 (R-99): the copy runs the mode its source runs now, not the source's stored marker.
+    let child = crate::session::info::Info {
+        id: acp::SessionId::new(response.new_session_id.clone()),
+        cwd: response.new_cwd.clone(),
+    };
+    if let Err(e) = agent
+        .stamp_fork_permission_mode(&response.parent_session_id, &child)
+        .await
+    {
+        // R-112 (2): the child is removed (after this fork's own claim on it is released), never left with the copied marker.
+        response.target_writer = None;
+        return Err(agent.remove_unstamped_fork(&child, &e).await);
+    }
     response.meta = crate::session::fork::finish_fork_policy(&response)
         .await
         .map_err(|e| crate::acp_error::internal_error(e.to_string()))?;
@@ -1046,15 +1050,16 @@ mod sanitize_rename_title_tests {
     fn strips_ascii_controls_and_trims() {
         assert_eq!(
             sanitize_rename_title("  Hello\u{1b}[31mWorld\u{07}  ").as_ref(),
-            "Hello[31mWorld"
+            "HelloWorld"
         );
     }
 
     #[test]
     fn strips_c1_controls() {
+        // ECMA-48: \u{9b}[ is a complete 8-bit CSI sequence ("[" is a final byte), so "31m" survives.
         assert_eq!(
             sanitize_rename_title("ok\u{9b}[31m\u{9c}done").as_ref(),
-            "ok[31mdone"
+            "ok31mdone"
         );
     }
 

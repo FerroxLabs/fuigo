@@ -63,7 +63,9 @@ async fn mount_gcs(version: &str, platform: &str) -> MockServer {
     // Main fuigo binary download.
     Mock::given(method("GET"))
         .and(path(format!("/fuigo-{version}-{platform}")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"#!/bin/sh\nexit 0\n".to_vec()))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_bytes(common::SELF_VERSION_SCRIPT.to_vec()),
+        )
         .mount(&server)
         .await;
 
@@ -92,7 +94,10 @@ async fn install_internal_pinned_version_writes_binary_and_symlink() {
         .join("downloads")
         .join(format!("fuigo-0.1.181-{platform}"));
     assert!(downloaded.exists(), "binary downloaded: {downloaded:?}");
-    assert_eq!(std::fs::read(&downloaded).unwrap(), b"#!/bin/sh\nexit 0\n");
+    assert_eq!(
+        std::fs::read(&downloaded).unwrap(),
+        common::SELF_VERSION_SCRIPT
+    );
 
     let symlink = home.join("bin").join("fuigo");
     assert!(symlink.is_symlink(), "fuigo symlink created");
@@ -340,7 +345,9 @@ async fn install_internal_alpha_channel_resolves_max_of_alpha_and_stable() {
         .await;
     Mock::given(method("GET"))
         .and(path(format!("/fuigo-0.1.181-{platform}")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"#!/bin/sh\nexit 0\n".to_vec()))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_bytes(common::SELF_VERSION_SCRIPT.to_vec()),
+        )
         .mount(&server)
         .await;
 
@@ -755,7 +762,7 @@ async fn s8_f9_matching_digest_installs() {
     let _ = test_home();
     reset_home();
     let platform = host_platform();
-    let body = b"#!/bin/sh\nexit 0\n".to_vec();
+    let body = common::SELF_VERSION_SCRIPT.to_vec();
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(format!("/fuigo-0.1.181-{platform}")))
@@ -806,4 +813,124 @@ async fn s8_f12_version_cache_does_not_use_a_fixed_temp_name() {
     assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
     let cache = std::fs::read_to_string(home.join("version.json")).unwrap();
     assert!(cache.contains("0.1.181"), "cache: {cache}");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// W-SEC-14: the smoke test checks the version the binary reports
+// ─────────────────────────────────────────────────────────────────────────────
+
+async fn mount_gcs_body(version: &str, platform: &str, body: &[u8]) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/fuigo-{version}-{platform}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(body.to_vec()))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+#[serial]
+async fn w_sec_14_wrong_version_binary_is_refused_without_latching() {
+    let _ = test_home();
+    reset_home();
+    let home = test_home();
+    let _ = std::fs::remove_file(home.join(".update-start-failed"));
+    let platform = host_platform();
+    let server = mount_gcs_body("1.0.50", &platform, b"#!/bin/sh\necho 'fuigo 1.0.49'\n").await;
+
+    let err = install_internal_from_base(Some("1.0.50"), &make_config("stable"), &server.uri())
+        .await
+        .expect_err("a binary reporting 1.0.49 must not install as 1.0.50");
+
+    assert!(
+        format!("{err:#}").contains("not the requested version"),
+        "{err:#}"
+    );
+    assert_eq!(classify_install_error(&err), CliUpdateErrorKind::Other);
+    assert!(
+        !home
+            .join("downloads")
+            .join(format!("fuigo-1.0.50-{platform}"))
+            .exists(),
+        "the wrong binary must be deleted"
+    );
+    assert!(
+        !home.join("bin").join("fuigo").exists(),
+        "nothing activated"
+    );
+    assert!(
+        !home.join(".update-start-failed").exists(),
+        "a wrong version is not a start failure and must not latch"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn w_sec_14_matching_version_token_installs() {
+    let _ = test_home();
+    reset_home();
+    let platform = host_platform();
+    let server = mount_gcs_body(
+        "1.0.50",
+        &platform,
+        b"#!/bin/sh\necho 'fuigo 1.0.50 (abc1234) [stable]'\n",
+    )
+    .await;
+
+    let version = install_internal_from_base(Some("1.0.50"), &make_config("stable"), &server.uri())
+        .await
+        .unwrap();
+
+    assert_eq!(version, "1.0.50");
+    assert!(test_home().join("bin").join("fuigo").is_symlink());
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// R-91: a failed forced reinstall never deletes the running binary
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+#[serial]
+async fn r91_failed_forced_reinstall_leaves_the_running_binary_intact() {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = test_home();
+    reset_home();
+    let home = test_home();
+    let platform = host_platform();
+    let name = format!("fuigo-1.0.50-{platform}");
+    let downloads = home.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    let live = downloads.join(&name);
+    std::fs::write(&live, common::SELF_VERSION_SCRIPT).unwrap();
+    std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(
+        std::path::Path::new("../downloads").join(&name),
+        home.join("bin").join("fuigo"),
+    )
+    .unwrap();
+    let server = mount_gcs_body("1.0.50", &platform, b"#!/bin/sh\necho 'fuigo 1.0.49'\n").await;
+
+    let err = install_internal_from_base(Some("1.0.50"), &make_config("stable"), &server.uri())
+        .await
+        .expect_err("a binary reporting 1.0.49 must not install as 1.0.50");
+
+    assert!(
+        format!("{err:#}").contains("not the requested version"),
+        "{err:#}"
+    );
+    let resolved =
+        dunce::canonicalize(home.join("bin").join("fuigo")).expect("bin/fuigo must resolve");
+    assert_eq!(
+        std::fs::read(&resolved).unwrap(),
+        common::SELF_VERSION_SCRIPT,
+        "the running binary must be untouched"
+    );
+    let left: Vec<String> = std::fs::read_dir(&downloads)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left, vec![name], "only the running binary remains");
 }

@@ -566,3 +566,150 @@ fn r1_compaction_obeys_stored_boundary_stop_before_retry_or_ladder() {
         }
     }
 }
+
+/// Build the error from the reply's bytes, the way the sampler does.
+fn api_error_from_body(status: u16, body: &str) -> SamplingError {
+    let status = StatusCode::from_u16(status).unwrap();
+    let mut err = api_error(
+        status,
+        &fuigo_sampling_types::user_facing_api_error_message(status, body.as_bytes()),
+    );
+    if let SamplingError::Api {
+        error_code,
+        upstream_details,
+        ..
+    } = &mut err
+    {
+        *error_code = fuigo_sampling_types::parse_error_code(body.as_bytes());
+        upstream_details.flux_routed = true;
+        *upstream_details =
+            std::mem::take(upstream_details).with_body(status.as_u16(), body.as_bytes());
+    }
+    err
+}
+
+#[test]
+fn fluxfit_overflow_bodies_of_flux_and_litellm_step_the_ladder() {
+    for (status, body) in [
+        // Flux, Chat Completions, streaming or not: measured on staging 2026-12-11, byte for byte. `required_tokens`
+        // counts the output headroom too.
+        (
+            413,
+            r#"{"error":{"message":"context_window_exceeded","type":"None","param":"None","code":"413","provider_specific_fields":{"error":"context_window_exceeded","reason":"Request needs ~524111 tokens (input + output headroom) but exceeds the context window of every model eligible for this tier.","required_tokens":524111}}}"#,
+        ),
+        // Flux, Responses: no message, type or code.
+        (
+            400,
+            r#"{"error":{"error":"context_window_exceeded","reason":"too_large","required_tokens":300000}}"#,
+        ),
+        (
+            413,
+            r#"{"error":{"error":"context_window_exceeded","reason":"too_large","required_tokens":300000}}"#,
+        ),
+        (
+            400,
+            r#"{"error":"context_window_exceeded","required_tokens":300000}"#,
+        ),
+        (
+            400,
+            r#"{"error":{"message":"refused","type":"invalid_request_error","code":"context_window_exceeded"}}"#,
+        ),
+        (
+            400,
+            r#"{"error":{"message":"refused","type":"context_window_exceeded"}}"#,
+        ),
+        (
+            400,
+            r#"{"error":{"message":"refused","type":"invalid_request_error","code":"context_length_exceeded"}}"#,
+        ),
+        (
+            400,
+            r#"{"error":{"message":"litellm.ContextWindowExceededError: refused","type":null,"code":"400"}}"#,
+        ),
+        (
+            400,
+            r#"{"error":{"message":"litellm.BadRequestError: litellm.ContextWindowExceededError: refused","code":"400"}}"#,
+        ),
+        (
+            400,
+            r#"{"error":{"message":"refused","type":"ContextWindowExceededError","code":"400"}}"#,
+        ),
+        (
+            413,
+            r#"{"type":"error","error":{"type":"request_too_large","message":"refused"}}"#,
+        ),
+    ] {
+        let err = api_error_from_body(status, body);
+        assert!(
+            is_overflow(&classify_sampling_error(err)),
+            "{status} {body}"
+        );
+    }
+}
+
+#[test]
+fn fluxfit_other_refusals_do_not_step_the_ladder() {
+    for (status, body) in [
+        (
+            413,
+            r#"{"error":{"error":"context_window_unknown","reason":"no_window"}}"#,
+        ),
+        (
+            413,
+            r#"{"error":{"message":"refused","type":"invalid_request_error","code":"context_window_unknown"}}"#,
+        ),
+        (
+            413,
+            r#"{"error":{"message":"refused","type":"context_window_unknown"}}"#,
+        ),
+        // The envelope of the measured 413 with the other name (not measured): the name wins over the code "413".
+        (
+            413,
+            r#"{"error":{"message":"context_window_unknown","type":"None","param":"None","code":"413","provider_specific_fields":{"error":"context_window_unknown"}}}"#,
+        ),
+        (
+            413,
+            r#"{"error":{"message":"refused","type":"None","param":"None","code":"413","provider_specific_fields":{"error":"context_window_unknown"}}}"#,
+        ),
+        // Too little credit is checked before the size. It stays a money error (same envelope, not measured).
+        (
+            402,
+            r#"{"error":{"message":"credit_exhausted","type":"None","param":"None","code":"402","provider_specific_fields":{"error":"credit_exhausted"}}}"#,
+        ),
+        (502, ""),
+        (502, "<html><body>502 Bad Gateway</body></html>"),
+        // A structured rate-limit code wins over words in the message.
+        (
+            429,
+            r#"{"error":{"message":"Request too large for m on tokens per min (TPM)","type":"tokens","code":"rate_limit_exceeded"}}"#,
+        ),
+        (
+            429,
+            r#"{"error":{"message":"refused","type":"context_window_exceeded","code":"rate_limit_exceeded"}}"#,
+        ),
+        (
+            400,
+            r#"{"error":{"message":"Request too large","type":"tokens","code":"rate_limit_exceeded"}}"#,
+        ),
+        // The message may echo the request: the new names count only in the error's own fields.
+        (
+            400,
+            r#"{"error":{"message":"Rejected text: context_window_exceeded","type":"invalid_request_error"}}"#,
+        ),
+        (
+            400,
+            r#"{"error":{"message":"Rejected text: litellm.ContextWindowExceededError: x","type":"invalid_request_error"}}"#,
+        ),
+        (
+            400,
+            r#"{"error":{"message":"Rejected text: {\"error\":{\"error\":\"context_window_exceeded\"}}","type":"invalid_request_error"}}"#,
+        ),
+    ] {
+        let err = api_error_from_body(status, body);
+        assert!(status != 402 || err.is_terminal_refusal(), "{body}");
+        assert!(
+            !is_overflow(&classify_sampling_error(err)),
+            "{status} {body}"
+        );
+    }
+}

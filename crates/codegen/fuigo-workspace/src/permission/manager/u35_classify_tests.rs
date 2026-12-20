@@ -3810,3 +3810,107 @@ fn u37_windows_path_quoted_semicolons_are_judged_as_git_bash_reads() {
         assert_eq!(steering(path), None, "{path:?}: still clean");
     }
 }
+
+/// R-85(2): git reads `GIT_PAGER` only to start a pager, so a git that cannot page (`--no-pager`/`-P` among its
+/// global options, as the review and ship skills spell it) keeps approval whatever `GIT_PAGER` names, in a clean
+/// environment and with a hostile pager inherited. A git that may page still asks, and every other variable still
+/// steers the non-paging form.
+#[test]
+fn r85_git_that_cannot_page_is_not_steered_by_git_pager() {
+    use crate::permission::exec_risk::with_inherited_env;
+    let repo = repo_with_included_config("[alias]\n\tpg = -p log\n");
+    let none: &[(&str, &str)] = &[];
+    let less: &[(&str, &str)] = &[("GIT_PAGER", "less")];
+    let hostile: &[(&str, &str)] = &[("GIT_PAGER", "sh ./payload")];
+    let mut approved: Vec<(&[(&str, &str)], &str)> = Vec::new();
+    for env in [none, less, hostile] {
+        for cmd in [
+            "git --no-pager diff",
+            "git --no-pager log -1",
+            "git -P log -1",
+            "git -C . --no-pager diff --stat",
+            "git --no-pager status --porcelain",
+        ] {
+            approved.push((env, cmd));
+        }
+    }
+    assert_env_cases_approved(&approved, repo.path());
+    // A git that may page asks under any inherited pager, and grants still apply.
+    let mut ask: Vec<(&[(&str, &str)], &str)> = Vec::new();
+    for env in [less, hostile] {
+        for cmd in ["git log -1", "git diff", "git diff --stat"] {
+            ask.push((env, cmd));
+        }
+    }
+    ask.push((
+        &[("GIT_EXTERNAL_DIFF", "/bin/sh ./tools/diff.sh")],
+        "git --no-pager diff",
+    ));
+    assert_env_cases_ask(&ask, repo.path());
+    // Forms that page after all: a later `-p`, `-P` taken as `-C`'s value, an alias that turns the pager back on,
+    // and `grep -O`, which starts the pager itself.
+    let open = with_inherited_env(hostile, || {
+        approving_paths_in(
+            &[
+                "git --no-pager -p log -1",
+                "git -P --paginate diff",
+                "git -C -P log -1",
+                "git --no-pager pg",
+                "git --no-pager grep -O needle",
+                "git -P grep --open-files-in-pager needle",
+            ],
+            IDENTITY,
+            repo.path(),
+        )
+    });
+    assert!(
+        open.is_empty(),
+        "a git that may page must ask:\n{}",
+        open.join("\n")
+    );
+}
+
+/// R-85(2) extended: with no pager there is no `less`, so an inherited `LESSOPEN`/`LESSCLOSE` (Debian and Ubuntu
+/// export both) is inert for `git --no-pager`; a git that may page, or any other program, still asks.
+#[test]
+fn r85_git_that_cannot_page_is_not_steered_by_less_variables() {
+    let repo = repo_with_included_config("");
+    let lesspipe: &[(&str, &str)] = &[
+        ("LESSOPEN", "|lesspipe %s"),
+        ("LESSCLOSE", "lesspipe %s %s"),
+    ];
+    let hostile: &[(&str, &str)] = &[("LESSOPEN", "|sh ./payload %s")];
+    assert_env_cases_approved(
+        &[
+            (lesspipe, "git --no-pager diff"),
+            (hostile, "git -P log -1"),
+        ],
+        repo.path(),
+    );
+    assert_env_cases_ask(
+        &[
+            (lesspipe, "git log"),
+            (hostile, "git log -1"),
+            (hostile, "git --no-pager -p log -1"),
+        ],
+        repo.path(),
+    );
+}
+
+/// FIX/GITPAGER: a user's `git <rest>` grant also covers `git --no-pager <rest>` and `git -P <rest>`, and nothing wider.
+#[test]
+fn git_no_pager_spelling_matches_a_plain_git_grant() {
+    let mut state = PermissionState::default();
+    state.allowed_bash_commands.insert("git log".to_owned());
+    let hit = |cmd: &str| {
+        let words: Vec<String> = cmd.split(' ').map(str::to_owned).collect();
+        segment_matches_grant(&words, &state)
+    };
+    assert!(hit("git log -1"));
+    assert!(hit("git --no-pager log -1"));
+    assert!(hit("git -P log"));
+    assert!(!hit("git --no-pager status"));
+    assert!(!hit("git -C . log"));
+    assert!(!hit("git --no-pager -C . log"));
+    assert!(!hit("env --no-pager log"));
+}

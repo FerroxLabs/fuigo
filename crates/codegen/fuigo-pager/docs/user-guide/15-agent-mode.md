@@ -242,9 +242,44 @@ Some failures add more structured fields next to these, for example the executio
 | `compaction`           | Context compaction failed.                                                                       |
 | `busy`                 | The leader's queue to the agent is full, so the request was not processed (`-32003`).            |
 | `execution_incomplete` | A budgeted execution (a workflow child, a goal) stopped before its work finished.                |
+| `model_switch_ask`     | A `PreModelSwitch` hook asks a person to confirm a `session/set_model` switch (see below).      |
 | `internal`             | Any other failure inside the agent.                                                              |
 
 New values can be added in later releases, so treat an unknown `error_kind` as a generic failure.
+
+**Models still loading.** `session/new` does not wait for the model lists, so on a first start it may name only some
+models. A `session/set_model` (or the `model` config option) for a model not listed yet waits up to 10 seconds for the
+lists to load. If a list fails or takes longer, the `-32602` error's `data.message` says the model list could not be
+loaded: try again. Closing the session, the client leaving, or a later model change ends the wait with `-32800`. A
+`session/prompt` sent meanwhile waits too and runs on the picked model; if the change is refused, the prompt runs on the
+session's model after a `model_auto_switched` update says so. `session/cancel` ends the prompt, not the model change.
+
+A model asked for with `_meta.modelId`, `-m`, `FUIGO_DEFAULT_MODEL` or `[models] default`, or saved with a session that
+is loaded or forked, and not listed yet is pending: `models.currentModelId` is the model in effect, and the
+`_meta["fuigo/pendingModel"]` of the `session/new`, `session/load` or `session/resume` result names the one asked for.
+When the lists confirm it, the usual `model_changed` update follows, before a waiting prompt runs. Otherwise the session
+keeps its model and one `model_auto_switched` update names both models and the reason. The model asked for is still the
+one saved with the session, so the next `session/load` asks for it again. A name that only an effort of
+another model sends (`flux-reasoning` when no list names it) runs that model at that effort: `currentModelId` is then
+that model, the effort shows which variant, and the requests and the `_meta.model` of a `session/set_model` answer carry
+the variant's own id.
+
+Side questions, recaps, suggestions and compaction asked for meanwhile wait as a prompt does. A model set for a subagent
+waits for the lists too; if it cannot be used, a `model_auto_switched` update on the subagent's session says so.
+
+The answer to a successful `session/set_model` has the model id the provider requests carry in `_meta.model`. The
+`fuigo/models/update` notification belongs to no session: its `availableModels` are for every session, and its
+`currentModelId` is the process default for new sessions, never a session's model. A session's own model is
+`currentModelId` in the `session/new`, `session/load` and `session/resume` results and `_meta.model` in the
+`session/set_model` answer, and its `model_changed` and `model_auto_switched` updates report each later change.
+
+**Model switch hooks.** A `PreModelSwitch` hook can refuse `session/set_model`. A `deny` returns `-32600` with
+`error_kind: "invalid_request"` and the hook's reason; the session keeps its model. An `ask` returns `-32600` with
+`error_kind: "model_switch_ask"`, `data.reason` and `data.confirmToken`. A client that shows the reason to a person and
+gets a yes resends the same request with `_meta` `"fuigo/modelSwitchConfirm": "<confirmToken>"`. The token is single
+use, bound to the session and the target model, and expires after 5 minutes; the hooks run again, so a `deny` still
+wins. A client that cannot ask treats `ask` as a refusal. The optional `_meta` `"fuigo/modelSwitchSource"`
+(`"command"` or `"picker"`; anything else is `"sdk"`) is only a label passed to the hook as `source`.
 
 `busy` comes from the leader, not the agent. When its queue to the agent holds 4096 messages, a new request gets `-32003` with `message` `Rate limited` and `data` `{"error_kind": "busy", "message": "The agent has too many queued messages. Retry shortly."}` (one such reply per request in a batch), and the request is not processed. It is safe to retry after a short backoff; no retry-after value is sent. Responses to the agent's own requests, `session/cancel`, `$/cancel_request`, `fuigo/subagent/cancel`, `fuigo/btw/cancel` (as notifications or as requests with an id) and mode changes still pass; mode changes keep their order and are never merged, and an identical cancel notification is queued only once while one waits. The agent does not accept JSON-RPC batches (send each message on its own, cancels included); over the cap the leader still answers the requests in a batch with `busy` replies. Past four times the cap only cancels pass, from a reserve of one more cap of them; once the reserve is full, further cancels are dropped (a request gets `busy`) until the agent catches up.
 
@@ -401,6 +436,21 @@ Optional fields on `session/new`:
 }
 ```
 
+## Initialize `_meta`: `fuigo/postTurnDisplay`
+
+After a turn Fuigo can make two extra model calls for display only: a one-line summary of the turn, and, early in a
+session, a better session title. Each sends the whole conversation to the model. Since 1.0.53 they run only while a
+client that displays them is attached. If your host shows them, declare it:
+
+```json
+{ "method": "initialize", "params": { "protocolVersion": 1, "_meta": { "fuigo/postTurnDisplay": true } } }
+```
+
+Without it neither call is made, and you are not billed for them. `FUIGO_TURN_SUMMARY`, `FUIGO_TITLE_REFRESH`, the
+matching `[features]` keys and a requirements pin still decide on their own, on or off, whatever the client declares. A
+session with `startupHints.nonInteractive` never makes these calls. When several clients share a session, one that
+declares it is enough.
+
 ## Initialize `_meta`: `fuigo/permissionPrompts`
 
 Fuigo sends `session/request_permission` to clients it recognises (its own TUI, web, desktop and IDE extensions). Any
@@ -474,6 +524,109 @@ Official SDK libraries are available for multiple languages:
 | Python     | [`agent-client-protocol-python`](https://github.com/PsiACE/agent-client-protocol-python) |
 | Go         | [`acp-go-sdk`](https://github.com/coder/acp-go-sdk)                                     |
 | Kotlin     | [`acp`](https://github.com/agentclientprotocol/kotlin-sdk)                               |
+
+### Embedding Fuigo
+
+An application embeds Fuigo by spawning `fuigo agent stdio` and speaking ACP over its stdin and stdout. There is no
+Fuigo-specific package: use the SDK for your language and follow the contract below. The full compatibility
+promise is `docs/strike/contracts/E-downstream-embedder-compatibility.md`.
+
+Fuigo always disables automatic OpenRouter attribution in agent and shared leader
+processes, even if `FUIGO_OPENROUTER_ATTRIBUTION=1`. Its sampler strips both reserved
+OpenRouter attribution headers in these processes.
+
+```ts
+import { spawn } from 'node:child_process';
+import { Readable, Writable } from 'node:stream';
+import { client, methods, ndJsonStream, RequestError } from '@agentclientprotocol/sdk';
+
+// The key travels in the child's environment (contract E.2), never on argv.
+const child = spawn('fuigo', ['--permission-mode', 'default', '--no-memory', 'agent', '--no-leader', 'stdio'], {
+  stdio: ['pipe', 'pipe', 'inherit'],
+  env: { ...process.env, FUIGO_API_KEY: process.env.FUIGO_API_KEY },
+});
+const stream = ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout));
+
+const app = client({ name: 'my-embedder' })
+  .onRequest(methods.client.session.requestPermission, async ({ params }) => ({
+    // Cancel until your host makes an explicit choice; never auto-select options[0].
+    // To allow, return { outcome: { outcome: 'selected', optionId } } with an optionId the user picked.
+    outcome: { outcome: 'cancelled' },
+  }))
+  .onNotification(methods.client.session.update, ({ params }) => {
+    const u = params.update;
+    if (u.sessionUpdate === 'agent_message_chunk' && u.content.type === 'text') process.stdout.write(u.content.text);
+  });
+
+try {
+  await app.connectWith(stream, async (ctx) => {
+    const init = await ctx.request(methods.agent.initialize, {
+      protocolVersion: 1,
+      clientInfo: { name: 'my-embedder', version: '1.0.0' },
+      clientCapabilities: {},
+    });
+    // An empty authMethods list means no credential is reachable; authenticate would answer -32000.
+    if (init.authMethods?.length) {
+      const dflt = init._meta?.defaultAuthMethodId;
+      await ctx.request(methods.agent.authenticate, { methodId: typeof dflt === 'string' ? dflt : init.authMethods[0].id });
+    }
+    const { sessionId } = await ctx.request(methods.agent.session.new, { cwd: process.cwd(), mcpServers: [] });
+    const done = await ctx.request(methods.agent.session.prompt, {
+      sessionId,
+      prompt: [{ type: 'text', text: 'Say hello.' }],
+    });
+    console.log('\nstop reason:', done.stopReason);
+  });
+} catch (e) {
+  // A failed authenticate puts the reason in error.data.message; error.message is only the class name.
+  if (e instanceof RequestError) {
+    const d = e.data as { message?: unknown } | undefined;
+    console.error(e.code, typeof d?.message === 'string' ? d.message : e.message);
+  }
+  else throw e;
+} finally {
+  child.kill();
+}
+```
+
+- **Spawn.** The stable argv is `--permission-mode {default|bypassPermissions} [--trust] --no-memory agent --no-leader [-m <model>] stdio`.
+- **Credential.** Put the key in the child's environment as `FUIGO_API_KEY`, never on argv. A key can also arrive at
+  runtime in `authenticate` `_meta["fuigo/apiKey"]`.
+- **Auth.** `initialize` lists `fuigo.api_key` first in `authMethods` and names it in `_meta.defaultAuthMethodId`. An empty
+  list means no credential is reachable, and `session/new` and `authenticate` fail with `-32000`. The reason is in
+  `error.data.message`.
+- **Version.** Send `protocolVersion: 1`.
+- **Extension methods** go on the wire with a leading underscore (`_fuigo/session/fork`). Folder trust is asked of a client
+  that advertises `clientCapabilities._meta["fuigo/folderTrust"]` as `{ "v2": true }`, and not at all with `--trust`.
+
+| Name | Where | Use |
+| --- | --- | --- |
+| `clientIdentifier` | `initialize` `_meta` | Names your client |
+| `fuigo/permissionPrompts` | `initialize` `_meta` | Your host answers `session/request_permission` |
+| `fuigo/postTurnDisplay` | `initialize` `_meta` | Your host displays the turn summary and refreshed title |
+| `fuigo/apiKey` | `authenticate` `_meta` | A key supplied at runtime |
+| `yoloMode` | `session/new` `_meta` | Always-approve for this session |
+| `fuigo/session/fork` | extension method | Fork a session |
+| `fuigo/compact_conversation` | extension method | Compact the conversation |
+| `fuigo/prompt_history` | extension method | Read prompt history |
+| `fuigo/models/list` | extension method | List models |
+| `fuigo/commands/list` | extension method | List slash commands |
+| `fuigo/interject` | extension method | Add a message to a running turn |
+
+#### ACP registry terminal sign-in
+
+The registry starts `fuigo agent --acp-registry stdio` in a standalone process. A
+client that sends `clientCapabilities.auth.terminal: true` can offer Flux Router key
+sign-in when the regular auth list is empty and policy allows it. Launch
+`fuigo login --acp-terminal` in a separate interactive terminal. Clients that append
+the method arguments can launch `fuigo agent --acp-registry stdio login --acp-terminal`.
+Run the terminal and ACP processes as the same user with the same `FUIGO_HOME`.
+
+Fuigo hides the key as you enter it (Unix terminals and Windows consoles), discards anything typed before the prompt appeared, and reports where it saves it.
+When the API base URL is not the built-in one, the prompt names that host and the setting that chose it, and a plain-http address that is not loopback is refused. After
+a successful exit, restart the original ACP command and initialize again. Normal
+auth applies on reconnect, with an environment key taking precedence over the saved
+key. Saving the key confirms local storage. Flux Router checks the key when it is used.
 
 ---
 
@@ -605,3 +758,5 @@ for await (const update of client.streamPrompt("List the files in this project")
 
 - [ACP Specification](https://agentclientprotocol.com/protocol/prompt-turn)
 - [Protocol Introduction](https://agentclientprotocol.com/overview/introduction)
+
+Phone remote control applies to the interactive pager. See [Remote Control from a Phone](30-remote-control.md) and the [Remote settings](26-config-reference.md#phone-remote-control).

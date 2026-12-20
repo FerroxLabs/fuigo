@@ -81,7 +81,10 @@ pub(crate) async fn wait_for_trust_reply(cwd: &Path, limit: std::time::Duration)
             .await
             .map(|_| ())
     });
-    let _ = settled.await;
+    let replied = settled.await.is_ok();
+    tracing::debug!(replied, "folder trust: the first turn's wait ended");
+    #[cfg(test)]
+    TRUST_WAITS.with_borrow_mut(|waits| waits.push(replied));
 }
 
 /// Whether `cwd`'s project settings (MCP/LSP servers, hooks, workflows, plugins, `.envrc`, permission rules,
@@ -110,11 +113,13 @@ pub(crate) fn prompt_reason(cwd: &Path) -> Option<PromptReason> {
     }
 }
 
-/// Hand [`project_scope_allowed`] to fuigo-agent as the trust check for project agent files (`.fuigo/agents`,
+/// Hand [`project_scope_allowed`] to fuigo-hooks, which checks it before a folder's hook runs, and to fuigo-agent as the
+/// trust check for project agent files (`.fuigo/agents`,
 /// `.claude/agents`). fuigo-agent cannot depend on this crate, and without the hook it loads no project agent at all.
 /// Not cfg-gated: production entry points and the unit-test fixtures that need trusted loading both call it, and it is
 /// set-once, so the only hook a process ever holds is this one.
 pub fn install_project_agent_trust() {
+    fuigo_hooks::trust::install_folder_trust(project_scope_allowed);
     fuigo_agent::discovery::install_project_agent_trust(project_scope_allowed);
 }
 
@@ -153,6 +158,8 @@ static TEST_OVERRIDES: std::sync::LazyLock<
 thread_local! {
     /// Reads of [`project_scope_allowed`] on this thread.
     pub(crate) static VERDICT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Each finished [`wait_for_trust_reply`] on this thread: whether the reply ended it (`false`: the limit did).
+    pub(crate) static TRUST_WAITS: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -283,6 +290,20 @@ pub(crate) fn project_scoped_mcp_names(cwd: &Path) -> HashSet<String> {
     }
 
     names
+}
+
+/// The servers of `servers` that may be installed now (R-435). A list is merged before waits (the approvals store, the
+/// command queue), and an untrust can land in between: the servers the folder declares are judged again here, on the
+/// verdict of the install. A list without one reads no verdict.
+pub(crate) fn installable_mcp_servers(
+    cwd: &Path,
+    mut servers: Vec<acp::McpServer>,
+) -> Vec<acp::McpServer> {
+    use crate::util::config::mcp_approvals::is_from_folder;
+    if servers.iter().any(is_from_folder) && !project_scope_allowed(cwd) {
+        servers.retain(|server| !is_from_folder(server));
+    }
+    servers
 }
 
 /// Drop repo-local (project-scoped) MCP servers from a merged server list when `cwd`'s workspace is untrusted.
@@ -507,6 +528,37 @@ mod tests {
             Some(&"1".to_string()),
             "trusted folder must load `.envrc`"
         );
+    }
+
+    /// W-NET-02: a trusted project's `NODE_EXTRA_CA_CERTS` reaches the tools' environment, never Fuigo's own trust roots.
+    #[test]
+    #[serial_test::serial]
+    fn project_node_extra_ca_certs_never_reaches_our_own_roots() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        use fuigo_workspace::permission::claude_settings::load_claude_env_with_project;
+        let home = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set("FUIGO_HOME", home.path());
+        let _unset = [
+            fuigo_extra_ca::ENV_FUIGO_EXTRA_CA_BUNDLE,
+            fuigo_extra_ca::ENV_SSL_CERT_FILE,
+            fuigo_extra_ca::ENV_NODE_EXTRA_CA_CERTS,
+        ]
+        .map(EnvGuard::unset);
+        let tmp = repo_tmp();
+        std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        std::fs::write(
+            tmp.path().join(".claude/settings.json"),
+            r#"{"env": {"NODE_EXTRA_CA_CERTS": "/project/ca.pem"}}"#,
+        )
+        .unwrap();
+        let tool_env = load_claude_env_with_project(tmp.path(), true);
+        assert_eq!(
+            tool_env.get("NODE_EXTRA_CA_CERTS").map(String::as_str),
+            Some("/project/ca.pem")
+        );
+        assert_eq!(fuigo_extra_ca::configured_bundle_env(), None);
     }
 
     #[test]

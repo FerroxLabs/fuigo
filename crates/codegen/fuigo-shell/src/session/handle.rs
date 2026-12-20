@@ -13,21 +13,38 @@ use tokio::sync::{mpsc, oneshot};
 /// Subagents copy their parent's registry from the handle at spawn, so a spawn-time snapshot here would hide every mid-session reload from them,
 /// including the trust grant that admitted the project's hooks and every plugin hook delivered by a reload.
 #[derive(Clone, Default)]
-pub struct LiveHookRegistry(
-    std::sync::Arc<
-        parking_lot::RwLock<Option<std::sync::Arc<fuigo_hooks::discovery::HookRegistry>>>,
-    >,
-);
+pub struct LiveHookRegistry(std::sync::Arc<parking_lot::RwLock<HookSnapshot>>);
+
+#[derive(Default)]
+struct HookSnapshot {
+    registry: Option<std::sync::Arc<fuigo_hooks::discovery::HookRegistry>>,
+    has_model_hooks: bool,
+}
 impl LiveHookRegistry {
     pub fn new(registry: Option<std::sync::Arc<fuigo_hooks::discovery::HookRegistry>>) -> Self {
-        Self(std::sync::Arc::new(parking_lot::RwLock::new(registry)))
+        let live = Self::default();
+        live.set(registry);
+        live
+    }
+    pub(crate) fn has_model_hooks(&self) -> bool {
+        self.0.read().has_model_hooks
     }
     /// The registry the session fires now.
     pub fn get(&self) -> Option<std::sync::Arc<fuigo_hooks::discovery::HookRegistry>> {
-        self.0.read().clone()
+        self.0.read().registry.clone()
     }
     pub fn set(&self, registry: Option<std::sync::Arc<fuigo_hooks::discovery::HookRegistry>>) {
-        *self.0.write() = registry;
+        use fuigo_hooks::config::HandlerType;
+        let has_model_hooks = registry.as_ref().is_some_and(|registry| {
+            registry
+                .all_hooks()
+                .iter()
+                .any(|hook| matches!(hook.handler_type, HandlerType::Prompt | HandlerType::Agent))
+        });
+        *self.0.write() = HookSnapshot {
+            registry,
+            has_model_hooks,
+        };
     }
 }
 impl std::fmt::Debug for LiveHookRegistry {
@@ -246,8 +263,11 @@ pub struct SessionHandle {
     pub attribution_callback: Option<fuigo_sampler::SharedAttributionCallback>,
     /// The agent definition name for this session.
     pub agent_name: String,
+    /// Built-ins from the same finalized agent, refreshed on a harness switch.
+    pub agent_tools: std::sync::Arc<[String]>,
     pub managed_mcp_proxy_base_url: String,
     pub session_default_agent_profile: Option<String>,
+    pub restricted_profile: bool,
     /// Subagent types this agent can spawn (from Agent(t1, t2) in tools).
     pub allowed_subagent_types: Option<Vec<String>>,
     /// Hook registry for this session, kept current: the actor republishes it on every reload, so a subagent spawned after `/hooks-trust`, `/hooks reload` or a plugin change inherits what the parent fires NOW.
@@ -268,6 +288,19 @@ pub struct SessionHandle {
 impl SessionHandle {
     /// Peer admission (packet 4), in-process only: one round trip to the actor. `None` when the session is gone.
     #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn terminal_peer_admin(
+        &self,
+        client: u64,
+        cmd: super::peer_admission::PeerAdminCmd,
+    ) -> Option<super::peer_admission::PeerAdminReply> {
+        use super::peer_admission::PeerAdminCmd;
+        self.peer_admin(PeerAdminCmd::Terminal {
+            client,
+            cmd: Box::new(cmd),
+        })
+        .await
+    }
+
     async fn peer_admin(
         &self,
         cmd: super::peer_admission::PeerAdminCmd,
@@ -474,6 +507,16 @@ impl SessionHandle {
         }
         let _ = tokio::time::timeout(crate::session::resume_status::PERSIST_ACK_TIMEOUT, rx).await;
     }
+    pub(crate) async fn control_scheduler(
+        &self,
+        action: crate::extensions::task::SchedulerControl,
+    ) -> Result<String, String> {
+        let (respond_to, reply) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::ControlScheduler { action, respond_to })
+            .map_err(|_| "session not found")?;
+        reply.await.map_err(|_| "session actor died")?
+    }
     pub(crate) async fn delete_scheduled_task(&self, task_id: &str) -> Result<bool, String> {
         let (tx, rx) = oneshot::channel();
         if self
@@ -673,6 +716,13 @@ impl SessionHandle {
             .user_message_echo
             .store(wanted, std::sync::atomic::Ordering::Relaxed);
     }
+    /// Record whether the clients now on this session draw MCP image thumbnails (R-449). Assigned on every attach (a
+    /// leader ORs its subscribers), and cleared when the last client that draws them leaves a leader session.
+    pub(crate) fn set_inline_image_previews_wanted(&self, wanted: bool) {
+        self.client_caps
+            .inline_image_previews
+            .store(wanted, std::sync::atomic::Ordering::Relaxed);
+    }
     /// Ask for a fresh status-line snapshot.
     /// Used when a client attaches: the notification is transient, so there is nothing to replay.
     /// The emitter re-reads the capability when the wake lands, so [`Self::set_status_line_wanted`] has to be stored before this is sent.
@@ -837,12 +887,17 @@ impl SessionHandle {
         }
         rx.await.unwrap_or_default()
     }
-    pub(crate) async fn mcp_auth_trigger(&self, server_name: String) -> Result<(), String> {
+    pub(crate) async fn mcp_auth_trigger(
+        &self,
+        server_name: String,
+        request_id: uuid::Uuid,
+    ) -> Result<(), String> {
         let (tx, rx) = oneshot::channel();
         if self
             .cmd_tx
             .send(SessionCommand::McpAuthTrigger {
                 server_name,
+                request_id,
                 respond_to: tx,
             })
             .is_err()

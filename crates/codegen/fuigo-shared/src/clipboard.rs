@@ -247,6 +247,43 @@ pub fn set_text(text: &str) -> anyhow::Result<()> {
     }
 }
 
+/// Set the HTML flavour, with `alt_text` as its plain flavour, on the process clipboard lease (W-TUI-97, R-102).
+///
+/// The lease's rules hold: initialization on a worker with the display-connect deadline, the R077 kill switch, and a
+/// cached failure. The write runs on a worker under a deadline and waits only briefly for a lease another write still
+/// holds, so a stuck lease or a hung backend fails fast and the caller's text copy stands (R-107). macOS has no lease
+/// (pbcopy carries text only).
+#[cfg(not(target_os = "macos"))]
+pub fn set_html(html: &str, alt_text: &str) -> anyhow::Result<()> {
+    platform::set_html(html, alt_text)
+}
+
+/// One clipboard write on an abandonable worker, bounded by `deadline` (R-107).
+///
+/// Each call bumps `generation`; `op` gets a `still_current` check and must call it right before the write lands. A
+/// worker abandoned on timeout that finishes late sees a newer call and skips its write, so it cannot overwrite a
+/// newer copy.
+pub fn write_with_deadline(
+    generation: &'static std::sync::atomic::AtomicU64,
+    deadline: std::time::Duration,
+    op: impl FnOnce(&dyn Fn() -> bool) -> anyhow::Result<()> + Send + 'static,
+) -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::mpsc::RecvTimeoutError;
+    let mine = generation.fetch_add(1, SeqCst) + 1;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("clipboard-write".to_owned())
+        .spawn(move || {
+            let _ = tx.send(op(&|| generation.load(SeqCst) == mine));
+        })?;
+    match rx.recv_timeout(deadline) {
+        Ok(inner) => inner,
+        Err(RecvTimeoutError::Timeout) => Err(anyhow::anyhow!("clipboard write timed out")),
+        Err(RecvTimeoutError::Disconnected) => Err(anyhow::anyhow!("clipboard write worker died")),
+    }
+}
+
 /// On macOS, uses `osascript` to set the pasteboard from a file path.
 /// On Linux, uses `wl-copy` or `xclip` if available.
 /// On Windows, returns an error (not yet supported).
@@ -1204,12 +1241,16 @@ mod platform {
     /// Writes keep failing fast and the CLI legs in `set_text_with_outcome` remain the write path.
     ///
     /// The mutex is only held for the in-process arboard call, never across subprocess invocations.
-    /// A `set_text` blocked on a compositor that hung *after* init remains unbounded.
+    /// Writes run on an abandonable worker (`arboard_write_with_deadline`, R-107): a compositor that hangs after init
+    /// costs the caller one deadline, and the stuck worker keeps the lease, so later writes fail after the brief lock wait.
     /// Reads do NOT take the lease: they run on abandonable worker threads (`arboard_read_with_deadline`).
     /// Those workers' short-lived instances are cheap while the lease keeps the shared X11 context alive.
-    fn arboard_lease() -> anyhow::Result<&'static parking_lot::Mutex<arboard::Clipboard>> {
-        static LEASE: std::sync::OnceLock<Option<parking_lot::Mutex<arboard::Clipboard>>> =
-            std::sync::OnceLock::new();
+    fn arboard_lease() -> anyhow::Result<&'static Lease> {
+        #[cfg(test)]
+        if let Some(lease) = TEST_LEASE.with(std::cell::Cell::get) {
+            return Ok(lease);
+        }
+        static LEASE: std::sync::OnceLock<Option<Lease>> = std::sync::OnceLock::new();
         LEASE
             .get_or_init(|| {
                 if arboard_wayland_bypassed() {
@@ -1221,7 +1262,10 @@ mod platform {
                     DISPLAY_CONN_WAIT,
                     arboard::Clipboard::new,
                 ) {
-                    Ok(Ok(clipboard)) => Some(parking_lot::Mutex::new(clipboard)),
+                    Ok(Ok(clipboard)) => {
+                        let board: Box<dyn LeaseBoard> = Box::new(clipboard);
+                        Some(parking_lot::Mutex::new(board))
+                    }
                     Ok(Err(e)) => {
                         tracing::debug!("arboard Clipboard::new failed: {e}");
                         None
@@ -1236,14 +1280,42 @@ mod platform {
             .ok_or_else(|| anyhow::anyhow!("arboard unavailable"))
     }
 
+    /// The lease's two writes, behind a trait so a test can stand in a stuck or hung backend at the real entry points.
+    trait LeaseBoard: Send {
+        fn set_text(&mut self, text: &str) -> anyhow::Result<()>;
+        fn set_html(&mut self, html: &str, alt_text: &str) -> anyhow::Result<()>;
+    }
+
+    impl LeaseBoard for arboard::Clipboard {
+        fn set_text(&mut self, text: &str) -> anyhow::Result<()> {
+            Ok(arboard::Clipboard::set_text(self, text)?)
+        }
+
+        fn set_html(&mut self, html: &str, alt_text: &str) -> anyhow::Result<()> {
+            Ok(self.set().html(html, Some(alt_text))?)
+        }
+    }
+
+    type Lease = parking_lot::Mutex<Box<dyn LeaseBoard>>;
+
+    #[cfg(test)]
+    thread_local! {
+        /// A test's stand-in lease, read on the calling thread before any write worker starts.
+        static TEST_LEASE: std::cell::Cell<Option<&'static Lease>> =
+            const { std::cell::Cell::new(None) };
+    }
+
     /// Deadline for in-process arboard reads.
     /// The Wayland data-control read has no internal timeout and blocks forever on a hung selection owner; the X11 path has a 4 s budget.
     /// Reads therefore run on a worker thread that is abandoned on expiry.
     /// The worker's `Clipboard` instance leaks with it; harmless while the lease keeps the shared backend alive.
     const ARBOARD_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-    /// Copies run on the UI thread, so a write waits only briefly for an in-flight read.
+    /// Copies run on the UI thread, so a write waits only briefly for the lease (and, on Windows, an in-flight read).
     const ARBOARD_WRITE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+    /// The caller's bound on one lease write, lock wait included: the read deadline (R-107).
+    const ARBOARD_WRITE_DEADLINE: std::time::Duration = ARBOARD_READ_WAIT;
 
     /// Run one arboard operation while no other arboard operation runs in this process, or fail after `wait`.
     ///
@@ -1330,10 +1402,51 @@ mod platform {
     }
 
     fn arboard_set_text(text: &str) -> anyhow::Result<()> {
-        run_arboard_exclusive(ARBOARD_WRITE_WAIT, || {
-            arboard_lease()?.lock().set_text(text)?;
-            Ok(())
+        let text = text.to_owned();
+        arboard_write_with_deadline(move |board| board.set_text(&text))
+    }
+
+    /// See [`super::set_html`]: the lease, never a second handle.
+    pub(super) fn set_html(html: &str, alt_text: &str) -> anyhow::Result<()> {
+        let (html, alt_text) = (html.to_owned(), alt_text.to_owned());
+        arboard_write_with_deadline(move |board| board.set_html(&html, &alt_text))
+    }
+
+    /// One write on the lease, bounded the way reads are (`arboard_read_with_deadline`, R-107): the lock wait and the
+    /// backend call run on an abandonable `spawn_with_deadline` worker, and the caller waits at most
+    /// [`ARBOARD_WRITE_DEADLINE`]. On failure the text copy still rides the CLI and OSC 52 legs.
+    /// Unlike a read it uses the lease, not a fresh handle: on X11 the selection is served only while the handle lives.
+    fn arboard_write_with_deadline(
+        op: impl FnOnce(&mut dyn LeaseBoard) -> anyhow::Result<()> + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let lease = arboard_lease()?;
+        super::write_with_deadline(write_generation(), ARBOARD_WRITE_DEADLINE, move |current| {
+            run_arboard_exclusive(ARBOARD_WRITE_WAIT, || {
+                let Some(mut board) = lease.try_lock_for(ARBOARD_WRITE_WAIT) else {
+                    anyhow::bail!("clipboard lease busy: an earlier write still holds it");
+                };
+                if !current() {
+                    anyhow::bail!("clipboard write superseded by a newer copy");
+                }
+                op(&mut **board)
+            })
         })
+    }
+
+    /// The write generation: one per process, or one per test thread so parallel tests cannot supersede each other.
+    #[cfg(test)]
+    fn write_generation() -> &'static std::sync::atomic::AtomicU64 {
+        thread_local! {
+            static GEN: &'static std::sync::atomic::AtomicU64 =
+                Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0)));
+        }
+        GEN.with(|g| *g)
+    }
+
+    #[cfg(not(test))]
+    fn write_generation() -> &'static std::sync::atomic::AtomicU64 {
+        static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        &GEN
     }
 
     /// The PNG encode runs after the read returns so it does not hold [`run_arboard_exclusive`]'s lock.
@@ -2198,8 +2311,201 @@ mod platform {
     #[cfg(test)]
     mod worker_deadline_tests {
         use super::*;
+
+        /// A stand-in lease backend: records each write, or blocks on `gate` until its sender drops (a hung compositor).
+        struct FakeBoard {
+            gate: Option<std::sync::mpsc::Receiver<()>>,
+            writes: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
+        }
+
+        impl FakeBoard {
+            fn hang(&self) {
+                if let Some(gate) = &self.gate {
+                    let _ = gate.recv();
+                }
+            }
+        }
+
+        impl LeaseBoard for FakeBoard {
+            fn set_text(&mut self, text: &str) -> anyhow::Result<()> {
+                self.hang();
+                self.writes.lock().push(format!("text:{text}"));
+                Ok(())
+            }
+
+            fn set_html(&mut self, html: &str, alt_text: &str) -> anyhow::Result<()> {
+                self.hang();
+                self.writes.lock().push(format!("html:{html}|{alt_text}"));
+                Ok(())
+            }
+        }
+
+        type Writes = std::sync::Arc<parking_lot::Mutex<Vec<String>>>;
+
+        fn fake_lease(gate: Option<std::sync::mpsc::Receiver<()>>) -> (&'static Lease, Writes) {
+            let writes = Writes::default();
+            let board: Box<dyn LeaseBoard> = Box::new(FakeBoard {
+                gate,
+                writes: std::sync::Arc::clone(&writes),
+            });
+            (Box::leak(Box::new(parking_lot::Mutex::new(board))), writes)
+        }
+
+        const TABLE_TEXT: &str = "a\tb\n1\t2";
+        const TABLE_HTML: &str =
+            "<table><tr><th>a</th><th>b</th></tr><tr><td>1</td><td>2</td></tr></table>";
+
+        /// The bound a table copy must meet: one write deadline plus a brief lease wait, with slack for a loaded host.
+        const ROUTE_BOUND: Duration = Duration::from_secs(4);
+
+        type RouteResult = (
+            crate::clipboard::NativeWriteOutcome,
+            anyhow::Result<()>,
+            Duration,
+        );
+
+        /// The native half of a table copy, as `try_set_html` drives it: the text leg, then the HTML flavour, on `lease`.
+        /// It runs on its own thread, so a hang fails the test after 10 s instead of wedging the runner.
+        fn table_copy_route(lease: &'static Lease) -> Option<RouteResult> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                TEST_LEASE.with(|slot| slot.set(Some(lease)));
+                let started = std::time::Instant::now();
+                let outcome = set_text_with_outcome(TABLE_TEXT);
+                let html = set_html(TABLE_HTML, TABLE_TEXT);
+                let _ = tx.send((outcome, html, started.elapsed()));
+            });
+            rx.recv_timeout(Duration::from_secs(10)).ok()
+        }
+
+        /// The text leg gave up on the lease and went on to the CLI tools, so the caller's OSC 52 and file legs run next.
+        fn assert_text_legs_ran(outcome: &crate::clipboard::NativeWriteOutcome) {
+            assert!(
+                !outcome.arboard_ok,
+                "the blocked lease did not count as a write"
+            );
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                outcome.cli_tools_tried,
+                linux_write_tool_specs()
+                    .iter()
+                    .map(|spec| spec.name)
+                    .collect::<Vec<_>>(),
+                "every CLI write tool was still tried"
+            );
+        }
+
+        /// R-107: a worker abandoned on timeout that finishes late must not overwrite a newer copy.
+        #[test]
+        fn r107_a_late_abandoned_write_does_not_overwrite_a_newer_copy() {
+            static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let writes = Writes::default();
+            let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let w = std::sync::Arc::clone(&writes);
+            let slow = crate::clipboard::write_with_deadline(
+                &GEN,
+                Duration::from_millis(30),
+                move |current| {
+                    let _ = gate_rx.recv();
+                    if current() {
+                        w.lock().push("old".to_owned());
+                    }
+                    let _ = done_tx.send(());
+                    Ok(())
+                },
+            );
+            assert!(slow.is_err(), "the stalled write times out");
+            let w = std::sync::Arc::clone(&writes);
+            let fast = crate::clipboard::write_with_deadline(
+                &GEN,
+                Duration::from_secs(5),
+                move |current| {
+                    if current() {
+                        w.lock().push("new".to_owned());
+                    }
+                    Ok(())
+                },
+            );
+            assert!(fast.is_ok());
+            drop(gate_tx);
+            assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+            assert_eq!(*writes.lock(), vec!["new".to_owned()]);
+        }
+
+        /// R-107: a write that never returns holds the lease. The next table copy returns within the bound; the HTML
+        /// flavour is dropped and the text continues down its other legs.
+        #[test]
+        fn r107_table_copy_with_a_stuck_lease_returns_and_keeps_the_text() {
+            let (lease, writes) = fake_lease(None);
+            let (held_tx, held_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let holder = std::thread::spawn(move || {
+                let _held = lease.lock();
+                let _ = held_tx.send(());
+                let _ = release_rx.recv();
+            });
+            assert!(held_rx.recv().is_ok(), "holder took the lease");
+            let route = table_copy_route(lease);
+            let written_while_held = writes.lock().len();
+            drop(release_tx);
+            assert!(holder.join().is_ok(), "holder exits");
+            let Some((outcome, html, elapsed)) = route else {
+                panic!("the table copy did not return within 10 s on a stuck lease");
+            };
+            assert!(elapsed < ROUTE_BOUND, "returned in {elapsed:?}");
+            assert_text_legs_ran(&outcome);
+            assert!(html.is_err(), "the HTML flavour is dropped");
+            assert_eq!(written_while_held, 0, "a held lease is never written");
+        }
+
+        /// R-107: the compositor hangs inside the lease's write. The table copy returns within the bound, and the text
+        /// continues down its other legs.
+        #[test]
+        fn r107_table_copy_with_a_hung_backend_returns_and_keeps_the_text() {
+            let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+            let (lease, _writes) = fake_lease(Some(gate_rx));
+            let route = table_copy_route(lease);
+            drop(gate_tx);
+            let Some((outcome, html, elapsed)) = route else {
+                panic!("the table copy did not return within 10 s on a hung backend");
+            };
+            assert!(elapsed < ROUTE_BOUND, "returned in {elapsed:?}");
+            assert_text_legs_ran(&outcome);
+            assert!(html.is_err(), "the HTML flavour is dropped");
+        }
+
+        /// R-107 control: a free lease takes the text, then both flavours, on the one handle.
+        #[test]
+        fn r107_table_copy_on_a_free_lease_sets_text_then_html() {
+            let (lease, writes) = fake_lease(None);
+            let Some((outcome, html, _)) = table_copy_route(lease) else {
+                panic!("the table copy did not return within 10 s on a free lease");
+            };
+            assert!(outcome.arboard_ok && html.is_ok());
+            assert_eq!(
+                *writes.lock(),
+                vec![
+                    format!("text:{TABLE_TEXT}"),
+                    format!("html:{TABLE_HTML}|{TABLE_TEXT}")
+                ]
+            );
+        }
         use std::sync::mpsc::RecvTimeoutError;
         use std::time::Duration;
+
+        /// R-102: with no display the lease is unavailable, so the HTML set fails within the connect deadline.
+        #[test]
+        fn r102_html_set_without_a_display_fails_within_the_deadline() {
+            if std::env::var_os("DISPLAY").is_some()
+                || std::env::var_os("WAYLAND_DISPLAY").is_some()
+            {
+                return;
+            }
+            let started = std::time::Instant::now();
+            assert!(set_html("<table></table>", "").is_err());
+            assert!(started.elapsed() < DISPLAY_CONN_WAIT + Duration::from_secs(1));
+        }
 
         #[test]
         fn run_exclusive_fails_without_running_when_holder_outlives_wait() {

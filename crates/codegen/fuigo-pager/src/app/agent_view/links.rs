@@ -1513,6 +1513,7 @@ mod link_click_tests {
             crate::views::plan_approval_view::PlanApprovalViewState::new(
                 request,
                 crate::views::prompt_widget::StashedPrompt {
+                    dictated: Default::default(),
                     text: String::new(),
                     cursor: 0,
                     images: Vec::new(),
@@ -1647,13 +1648,12 @@ mod link_click_tests {
         }
     }
     /// `/btw` panel links share the pane-agnostic Up path.
-    /// Once Down records `pending_link_click` (mouse-fallback terminals, Cmd/Ctrl held), Up over the panel opens the URL with active_pane on Prompt.
+    /// Once Down records `pending_link_click` (mouse-fallback terminals, Cmd/Ctrl held), Up over the panel opens the URL with the panel focused.
     #[test]
     fn btw_panel_pending_link_click_opens_on_up() {
         let mut agent = make_agent();
         agent.last_btw_area = Rect::new(2, 18, 70, 6);
-        agent.active_pane = AgentPane::Prompt;
-        agent.btw_focused = true;
+        agent.active_pane = AgentPane::Btw;
         add_visible_link(&mut agent, 20, 4, 40, "https://example.com/btw");
         agent.pending_link_click = Some((
             10,

@@ -13,6 +13,7 @@ use fuigo_tools::implementations::fuigo_build::web_fetch::domain::normalize_doma
 pub(crate) use fuigo_tools::util::path_match::{
     RuleBase, absolute_normalized_path, is_tilde_path, literal_dir_prefix, path_has_parent_dir,
     path_match_forms, path_match_string, physical_alias_pattern_string, resolve_following_symlinks,
+    system_alias_pattern_strings, system_names,
 };
 
 /// A security-gate escalation with `Ask` provenance.
@@ -169,10 +170,15 @@ impl CompiledPolicy {
 
     /// P175c: the rule's pattern with its literal directory prefix replaced by that prefix's physical form, when the
     /// prefix passes through a symlink. Used only to widen a deny/ask match, never an allow.
-    fn physical_alias_pattern(&self, index: usize) -> Option<glob::Pattern> {
-        let (prefix, rest) = self.alias_prefix.get(index)?.as_ref()?;
-        physical_alias_pattern_string(prefix, rest)
-            .and_then(|pattern| glob::Pattern::new(&pattern).ok())
+    /// On macOS also by the prefix's system names.
+    fn physical_alias_patterns(&self, index: usize) -> impl Iterator<Item = glob::Pattern> {
+        let prefix = self.alias_prefix.get(index).and_then(Option::as_ref);
+        prefix.into_iter().flat_map(|(prefix, rest)| {
+            physical_alias_pattern_string(prefix, rest)
+                .into_iter()
+                .chain(system_alias_pattern_strings(prefix, rest))
+                .filter_map(|pattern| glob::Pattern::new(&pattern).ok())
+        })
     }
 
     /// Evaluate managed Bash/Any deny/ask command rules against every chained segment, not just the leading command.
@@ -353,7 +359,16 @@ impl CompiledPolicy {
             }
             follow => follow,
         };
-        match follow {
+        // A deny or ask also binds by the file's system name; an allow is never read from it.
+        let named = system_names(Path::new(&raw_absolute))
+            .into_iter()
+            .filter_map(|name| {
+                let access = access_with_path(access, path_match_string(&name));
+                self.evaluate_rules_with_base(&access, base.as_ref())
+                    .filter(|d| matches!(d, Decision::Reject(_) | Decision::Ask))
+            })
+            .fold(None, |found, next| combine_decisions(found, Some(next)));
+        let (decision, unresolvable) = match follow {
             SymlinkFollow::Target(resolved) => {
                 let resolved_access = access_with_path(access, resolved.clone());
                 let resolved_decision =
@@ -377,7 +392,8 @@ impl CompiledPolicy {
                 (combine_decisions(direct, Some(Decision::Ask)), true)
             }
             SymlinkFollow::Unresolvable | SymlinkFollow::None => (direct, false),
-        }
+        };
+        (combine_decisions(decision, named), unresolvable)
     }
 
     /// True when `path` lies in the workspace (written or physical cwd) but its followed target `resolved` lies outside
@@ -428,7 +444,7 @@ impl CompiledPolicy {
     }
 
     /// P175c: a deny/ask rule written with an absolute path through a symlinked directory also applies to the
-    /// physical spelling of the same file (see [`Self::physical_alias_pattern`]). Never true for an allow rule.
+    /// physical spelling of the same file (see [`Self::physical_alias_patterns`]). Never true for an allow rule.
     fn alias_pattern_matches(
         &self,
         index: usize,
@@ -438,9 +454,8 @@ impl CompiledPolicy {
         let Some(path) = native_file_path(access) else {
             return false;
         };
-        self.physical_alias_pattern(index).is_some_and(|alias| {
-            fuigo_tools::util::path_match::path_pattern_matches(path, &alias, base)
-        })
+        self.physical_alias_patterns(index)
+            .any(|alias| fuigo_tools::util::path_match::path_pattern_matches(path, &alias, base))
     }
 
     /// True if an allow rule matches this native access against `base`.
@@ -981,8 +996,19 @@ fn rm_operand_spellings(
         }
         _ => resolve(&written),
     };
+    let named: Vec<PathBuf> = match (written.parent(), written.file_name()) {
+        (Some(parent), Some(name)) if !word.ends_with('/') => {
+            let parents = system_names(parent).into_iter();
+            parents.map(|parent| parent.join(name)).collect()
+        }
+        _ => system_names(&written),
+    };
     let mut spellings: Vec<String> = Vec::new();
-    for absolute in std::iter::once(normalize_lexically(&written)).chain(physical) {
+    let mut absolutes: Vec<PathBuf> = Vec::new();
+    for absolute in std::iter::once(normalize_lexically(&written))
+        .chain(physical)
+        .chain(named)
+    {
         // Inside the cwd only the cwd-relative spellings: an absolute one would put a plain `rm -rf build` under a
         // `Bash(rm -rf /*)` deny. A path outside every cwd root keeps its absolute spelling.
         let mut found: Vec<String> = roots
@@ -1001,6 +1027,16 @@ fn rm_operand_spellings(
         }
         for spelling in found {
             if !spellings.contains(&spelling) {
+                spellings.push(spelling);
+            }
+        }
+        absolutes.push(absolute);
+    }
+    // Relative to the cwd's system names too, next to the spellings above.
+    for root in system_names(cwd) {
+        for relative in absolutes.iter().filter_map(|a| a.strip_prefix(&root).ok()) {
+            let spelling = path_match_string(relative);
+            if !spelling.is_empty() && !spellings.contains(&spelling) {
                 spellings.push(spelling);
             }
         }
@@ -1456,6 +1492,196 @@ mod tests {
         pattern_matches(access, &cr, cwd.map(RuleBase::new).as_ref())
     }
 
+    /// The spellings of the existing folder `path` this volume accepts besides the ordinary one, and whether a rule
+    /// written with the ordinary one matches them as text (rules ignore letter case on every platform).
+    #[cfg(target_os = "macos")]
+    fn macos_spellings(path: &Path) -> Vec<(String, bool)> {
+        use std::os::unix::fs::MetadataExt as _;
+        let (text, meta) = (path.to_str().unwrap(), std::fs::metadata(path).unwrap());
+        let mut all = vec![
+            (text.to_uppercase(), true),
+            (format!("/System/Volumes/Data{text}"), false),
+            (format!("/.nofollow{text}"), false),
+            (format!("/.vol/{}/{}", meta.dev(), meta.ino()), false),
+        ];
+        all.retain(|(s, _)| {
+            let same =
+                std::fs::metadata(s).is_ok_and(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()));
+            if !same {
+                println!("skipped, this volume does not accept it: {s}");
+            }
+            same
+        });
+        all
+    }
+
+    /// Names only functions that 1.0.51 has, so it runs unchanged on the code before the system names were added:
+    /// passing on both is the proof that no spelling is allowed now that was not allowed then.
+    #[cfg(target_os = "macos")]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test code: fixtures in a test-owned temp dir"
+    )]
+    #[test]
+    fn macos_spellings_gain_no_allow() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let (cwd, open) = (root.join("ws"), root.join("Open"));
+        for dir in [&cwd, &cwd.join("inner"), &open] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("key.txt"), "x").unwrap();
+        }
+        let allow = |dir: &Path| {
+            let rule = rule_for(&format!("{}/**", dir.display()));
+            CompiledPolicy::new(PermissionConfig::new(vec![rule]))
+        };
+        let ordinary = (open.display().to_string(), true);
+        for (dir, same_text) in std::iter::once(ordinary).chain(macos_spellings(&open)) {
+            for access in [
+                AccessKind::Read(Some(format!("{dir}/key.txt"))),
+                AccessKind::Edit(format!("{dir}/key.txt")),
+                AccessKind::Edit(format!("{dir}/new.txt")),
+            ] {
+                assert_eq!(
+                    allow(&open).evaluate_with_cwd(&access, Some(&cwd)),
+                    same_text.then_some(Decision::Allow),
+                    "{access:?}"
+                );
+            }
+        }
+        // A link in the workspace whose target is spelled through the data volume loses the allow, wherever it leads.
+        for (name, target) in [("in", cwd.join("inner")), ("out", open)] {
+            let target = format!("/System/Volumes/Data{}", target.display());
+            if std::fs::metadata(&target).is_err() {
+                println!("skipped, this volume does not accept it: {target}");
+                continue;
+            }
+            std::os::unix::fs::symlink(&target, cwd.join(name)).unwrap();
+            let access = AccessKind::Edit(format!("{name}/key.txt"));
+            assert_eq!(
+                allow(&cwd).evaluate_with_cwd(&access, Some(&cwd)),
+                None,
+                "{name}"
+            );
+        }
+    }
+
+    /// Both sides of a rule keep every name: a rule written through a link to a data-volume spelling (its old alias still
+    /// matches what only that alias names), and a relative rule under a cwd spelled that way.
+    #[cfg(target_os = "macos")]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test code: fixtures in a test-owned temp dir"
+    )]
+    #[test]
+    fn macos_a_rule_keeps_its_old_alias_and_gains_the_system_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let data = |p: &Path| PathBuf::from(format!("/System/Volumes/Data{}", p.display()));
+        if !data(&root).exists() {
+            println!("skipped, this volume does not accept it: {:?}", data(&root));
+            return;
+        }
+        let (secret, other) = (root.join("Secret"), root.join("Other"));
+        for dir in [&secret, &other] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("key"), "x").unwrap();
+        }
+        std::os::unix::fs::symlink(data(&secret), root.join("rulelink")).unwrap();
+        std::os::unix::fs::symlink(&other, secret.join("escape")).unwrap();
+        let by_link = format!("{}/rulelink/**", root.display());
+        for (cwd, pattern, paths) in [
+            (
+                root.clone(),
+                by_link.as_str(),
+                [data(&secret).join("escape/key"), secret.join("key")],
+            ),
+            (
+                data(&root),
+                "Secret/**",
+                [secret.join("key"), data(&secret).join("key")],
+            ),
+        ] {
+            for action in [RuleAction::Deny, RuleAction::Ask] {
+                let mut rule = rule_for(pattern);
+                rule.action = action;
+                let policy = CompiledPolicy::new(PermissionConfig::new(vec![rule]));
+                for path in &paths {
+                    let access = AccessKind::Edit(path.display().to_string());
+                    let got = policy.evaluate_with_cwd(&access, Some(&cwd));
+                    assert!(
+                        matches!(got, Some(Decision::Reject(_) | Decision::Ask)),
+                        "{pattern} {access:?}: {got:?}"
+                    );
+                    let shell = format!("cat {}", path.display());
+                    let got = policy.evaluate_shell_file_access_gate(&shell, &cwd);
+                    assert!(
+                        matches!(
+                            got,
+                            Some(GateDecision::Reject(_) | GateDecision::AskRuleMatch)
+                        ),
+                        "{pattern} {shell}: {got:?}"
+                    );
+                }
+            }
+        }
+        // An allow under the same cwd gains nothing from the cwd's system name.
+        let allow = CompiledPolicy::new(PermissionConfig::new(vec![rule_for("Secret/**")]));
+        let access = AccessKind::Edit(secret.join("key").display().to_string());
+        assert_eq!(allow.evaluate_with_cwd(&access, Some(&data(&root))), None);
+    }
+
+    /// A deny holds for every spelling macOS accepts, for a file tool and a shell operand.
+    #[cfg(target_os = "macos")]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test code: fixtures in a test-owned temp dir"
+    )]
+    #[test]
+    fn macos_spellings_meet_the_same_denies() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let (cwd, secret) = (root.join("ws"), root.join("Secret"));
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::create_dir(&secret).unwrap();
+        std::fs::write(secret.join("key.txt"), "x").unwrap();
+        for action in [RuleAction::Deny, RuleAction::Ask] {
+            let mut rule = rule_for(&format!("{}/**", secret.display()));
+            rule.action = action;
+            let deny = matches!(rule.action, RuleAction::Deny);
+            let policy = CompiledPolicy::new(PermissionConfig::new(vec![rule]));
+            let beside = macos_spellings(&cwd).into_iter();
+            let beside = beside.map(|(ws, text)| (format!("{ws}/../Secret"), text));
+            for (dir, _) in macos_spellings(&secret).into_iter().chain(beside) {
+                for access in [
+                    AccessKind::Read(Some(format!("{dir}/key.txt"))),
+                    AccessKind::Edit(format!("{dir}/key.txt")),
+                    AccessKind::Edit(format!("{dir}/new.txt")),
+                ] {
+                    let got = policy.evaluate_with_cwd(&access, Some(&cwd));
+                    assert!(
+                        match got {
+                            Some(Decision::Reject(_)) => deny,
+                            Some(Decision::Ask) => !deny,
+                            _ => false,
+                        },
+                        "{access:?}: {got:?}"
+                    );
+                }
+                let shell =
+                    policy.evaluate_shell_file_access_gate(&format!("cat {dir}/key.txt"), &cwd);
+                assert!(
+                    match shell {
+                        Some(GateDecision::Reject(_)) => deny,
+                        Some(GateDecision::AskRuleMatch) => !deny,
+                        _ => false,
+                    },
+                    "{dir}: {shell:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_bash_pattern_matching() {
         let access = AccessKind::Bash("npm install".to_string());
@@ -1641,7 +1867,7 @@ mod tests {
             description: "spawn".into(),
             subagent_type: "general-purpose".into(),
             subagent_type_specified: false,
-            run_in_background: false,
+            run_in_background: Some(false),
             capability_mode: None,
             isolation: None,
             resume_from: None,

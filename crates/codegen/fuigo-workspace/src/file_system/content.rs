@@ -310,7 +310,7 @@ mod tests {
             .unwrap();
             std::fs::set_permissions(&probe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
                 .unwrap();
-            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            let mut cmd = fuigo_test_support::env::child_command();
             cmd.arg(NAME)
                 .args(["--test-threads=1", "--nocapture"])
                 .env("P113_CHILD_TEST", NAME)

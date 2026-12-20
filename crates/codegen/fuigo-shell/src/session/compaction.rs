@@ -3,31 +3,34 @@
 //! These methods form a second `impl SessionActor` block that lives alongside the primary one in `acp_session.rs`.
 use super::SessionActor;
 use super::is_project_instructions;
-use crate::remote::DEFAULT_CONTEXT_WINDOW;
+use crate::session::acp_session::CallRole;
 use crate::session::compaction_config::{
-    AsyncCompactionCache, MAX_CONSECUTIVE_OVERFLOW_COMPACTIONS, SUPPRESS_AUTH, SUPPRESS_NONE,
-    SUPPRESS_STICKY, SUPPRESS_TURN, SUPPRESS_UNTIL_SUCCESS, SUPPRESS_VALIDATING,
+    AsyncCompactionCache, CompactionKey, MAX_CONSECUTIVE_OVERFLOW_COMPACTIONS, SUPPRESS_AUTH,
+    SUPPRESS_NONE, SUPPRESS_STICKY, SUPPRESS_TURN, SUPPRESS_UNTIL_SUCCESS,
 };
 use crate::session::helpers::CompactionStateContext;
 use crate::session::helpers::compaction_context::CompactionInputs;
 use crate::session::helpers::compaction_context::to_system_reminder;
 use crate::session::helpers::session_compact::{
-    COMPACT_FAILED_PREFIX, CompactOutput, CompactionOutcome, build_two_pass_compaction_prompt,
-    generate_session_compact, is_context_length_error, retain_session_asset_files,
+    COMPACT_FAILED_PREFIX, CompactOutput, CompactionOutcome, build_compaction_prompt,
+    build_two_pass_compaction_prompt, generate_session_compact, is_context_length_error,
+    retain_session_asset_files,
 };
 use crate::session::persistence::PersistenceMsg;
 use crate::session::two_pass::{
     TWO_PASS_DEFAULT_SPLIT_FRACTION, build_two_pass_pass1_history, build_two_pass_pass2_history,
     note_for_two_pass_pass2, split_conversation_for_two_pass,
 };
+use crate::util::config::CompactionToolChoice;
 use agent_client_protocol as acp;
 use fuigo_chat_state::compaction_utils::{
     CompactedHistoryInput, CompactionAttempt, build_compacted_history, is_degenerate_summary,
     prepare_conversation_for_verbatim_summarization, sanitize_compacted_history,
     validate_compacted_history,
 };
-use fuigo_sampling_types::{ApiBackend, ConversationItem};
+use fuigo_sampling_types::{ApiBackend, ConversationItem, SamplingConfig};
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 /// Prefix on the early-guard failure payloads below; the user-facing normalizer strips it (the renderer prepends its own headline).
 const COMPACTION_FAILED_GUARD_PREFIX: &str = "Compaction failed: ";
 /// Human-readable "next fire" for a scheduled loop in the compaction reminder.
@@ -86,7 +89,7 @@ fn fingerprint_prefix(items: &[ConversationItem]) -> u64 {
 /// Outcome of a background prefire pass-1 run, recorded on the `session.prefire_pass1` span as `compaction_prefire_outcome`.
 /// [`PrefireOutcome::as_str`] values are stable telemetry keys (telemetry/dashboards key off them); don't rename the strings.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum PrefireOutcome {
+pub(super) enum PrefireOutcome {
     Cached,
     Disabled,
     DebugFailPass1,
@@ -131,6 +134,22 @@ impl From<PrefireOutcome> for PrefirePass1Run {
 #[cfg(test)]
 #[path = "compaction_two_pass_prefire_helper_tests.rs"]
 mod two_pass_prefire_helper_tests;
+#[derive(Clone)]
+pub(super) struct CompactionSettings {
+    key: CompactionKey,
+    sampling: SamplingConfig,
+    sampling_revision: u64,
+    catalog_revision: u64,
+    summary_limit: u64,
+    request_limit: u64,
+    flux_trims: bool,
+}
+
+pub(super) struct AutoCompactAttempt {
+    pub(super) trigger: AutoCompactTriggerInfo,
+    settings: CompactionSettings,
+}
+
 impl SessionActor {
     /// Two-pass is active for this session when the flag resolved on at build and the agent is not one that keeps its single short self-summary.
     pub(crate) fn two_pass_active(&self) -> bool {
@@ -144,21 +163,33 @@ impl SessionActor {
     /// Agent `RefCell` borrows are only taken for synchronous snapshots (never held across `.await`).
     /// Prefire is `spawn_local` on the same LocalSet as the turn loop.
     /// A long-lived borrow would race with turn/compact/cancel and panic on double-borrow.
+    #[cfg(test)]
     async fn two_pass_sample(&self, history: Vec<ConversationItem>) -> Option<CompactOutput> {
-        let sampling_config = self
-            .reconstruct_full_config(crate::session::acp_session::CallRole::Side)
-            .await;
-        let client = match self
-            .prepare_chat_completion(false, crate::session::acp_session::CallRole::Side)
+        self.sample_two_pass(
+            history,
+            &self.compaction_sampling_snapshot().await?,
+            self.compaction.tool_choice,
+            false,
+        )
+        .await
+    }
+
+    async fn sample_two_pass(
+        &self,
+        history: Vec<ConversationItem>,
+        settings: &CompactionSettings,
+        tool_choice: CompactionToolChoice,
+        idle: bool,
+    ) -> Option<CompactOutput> {
+        let (sampling_config, client) = self
+            .compaction_sampler_for(settings, CallRole::Side, idle)
             .await
-        {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = %crate::sampling::error::acp_error_text(&e), "two_pass: failed to prepare sampling client");
-                return None;
-            }
-        };
+            .ok()?;
         let tools = self.side_call_tool_specs().await;
+        if over_summary_limit(&history, 0, &tools, settings.summary_limit) {
+            tracing::info!(target: "two_pass", limit = settings.summary_limit, "two_pass: request over the limit, not sent");
+            return None;
+        }
         let compaction_tool_tokens = fuigo_chat_state::estimate_tool_specs_tokens(&tools);
         let wall_clock_budget_secs = self
             .agent
@@ -167,6 +198,15 @@ impl SessionActor {
             .wall_clock_budget_secs;
         let hosted_tools = self.hosted_tools_for_turn();
         let (cancel, _cancel_scope) = self.compaction.cancel.enter();
+        // An idle sample goes out only while its attempt may still go on, and stops on the attempt's own token.
+        let cancel = if idle {
+            if self.idle_step_stopped() {
+                return None;
+            }
+            self.idle_attempt_token().unwrap_or(cancel)
+        } else {
+            cancel
+        };
         match generate_session_compact(
             history,
             compaction_tool_tokens,
@@ -177,7 +217,7 @@ impl SessionActor {
             &sampling_config,
             self.inference_idle_timeout,
             wall_clock_budget_secs,
-            self.compaction.tool_choice,
+            tool_choice,
             &cancel,
         )
         .await
@@ -189,24 +229,192 @@ impl SessionActor {
             }
         }
     }
-    /// Per-turn prefire decision: usage has reached `threshold - lead` (so there is still runway before the hard auto-compact line at `threshold`).
-    pub(crate) async fn should_prefire_two_pass(&self) -> bool {
-        if self.compaction.is_suppressed() {
-            return false;
+    pub(super) fn set_compaction_threshold(
+        &self,
+        window: u64,
+        threshold: crate::session::AutoCompactThreshold,
+    ) -> u8 {
+        let percent = threshold.effective(window, self.startup_hints.non_interactive);
+        self.compaction.threshold_source.replace(threshold);
+        self.compaction.threshold_percent.set(percent);
+        percent
+    }
+
+    /// The display uses the same resolution as an attempt.
+    pub(crate) async fn flux_trims(&self) -> bool {
+        self.compaction_sampling_snapshot()
+            .await
+            .is_some_and(|settings| settings.flux_trims)
+    }
+
+    fn compaction_settings_changed(&self, settings: &CompactionSettings) -> bool {
+        self.chat_state_handle.sampling_config_revision() != settings.sampling_revision
+            || self.models_manager.catalog_reload_generation() != settings.catalog_revision
+            || *self.compaction.threshold_source.borrow() != settings.key.source
+    }
+
+    async fn raw_compaction_snapshot(&self) -> Option<(SamplingConfig, u64)> {
+        loop {
+            let revision = self.chat_state_handle.sampling_config_revision();
+            let cfg = self.chat_state_handle.get_sampling_config().await?;
+            if revision == self.chat_state_handle.sampling_config_revision() {
+                return Some((cfg, revision));
+            }
         }
-        // The compaction this request prepares would be refused while a load-time repair owes its backup (P123). Only a
-        // look: the copy is retried by the compaction attempt, not by every turn's prefire decision.
-        if crate::session::storage::jsonl::load_repair::backup_is_owed(&self.session_info) {
-            return false;
-        }
-        let sampling_cfg = self.chat_state_handle.get_sampling_config().await;
-        let Some(cw) = sampling_cfg.as_ref().map(|c| c.context_window.get()) else {
-            return false;
+    }
+
+    pub(super) async fn compaction_sampling_snapshot(&self) -> Option<CompactionSettings> {
+        let (cfg, revision) = self.raw_compaction_snapshot().await?;
+        Some(self.compaction_settings(cfg, revision))
+    }
+
+    fn compaction_settings(
+        &self,
+        cfg: SamplingConfig,
+        sampling_revision: u64,
+    ) -> CompactionSettings {
+        let catalog_revision = self.models_manager.catalog_reload_generation();
+        let source = self.compaction.threshold_source.borrow().clone();
+        let catalog_key = source.catalog_key.clone().unwrap_or_else(|| {
+            let requested = acp::ModelId::new(cfg.model.clone());
+            self.models_manager
+                .catalog_key(&requested)
+                .unwrap_or(requested)
+        });
+        let window = cfg.context_window.get();
+        let user_set = self.models_manager.flux_trims_for_threshold(
+            &cfg.base_url,
+            &cfg.model,
+            window,
+            source.catalog_key.as_ref().map(|_| source.user_percent),
+        );
+        let flux_trims = user_set.is_some();
+        let flux_cap = user_set == Some(false);
+        let resolved = source.effective(window, self.startup_hints.non_interactive);
+        self.compaction.threshold_percent.set(resolved);
+        self.compaction.flux_cap.set(flux_cap);
+        let threshold = if flux_cap {
+            resolved.min(crate::util::config::FLUX_AUTO_COMPACT_THRESHOLD_PERCENT)
+        } else {
+            resolved
         };
-        let estimated_total = self.chat_state_handle.get_estimated_total_tokens().await;
-        let threshold = self.compaction.threshold_percent.get() as u64;
-        let start_pct = threshold.saturating_sub(prefire_lead_percent());
-        fuigo_token_estimation::exceeds_threshold(estimated_total, cw, start_pct as u8)
+        let density = self.compaction.density.borrow();
+        let (estimate, counted) = density
+            .as_ref()
+            .filter(|(model, estimate, _)| cfg.model == *model && *estimate > 0)
+            .map_or((1, 1), |(_, estimate, counted)| (*estimate, *counted));
+        let request_limit = window.saturating_mul(estimate) / counted.max(estimate).max(1);
+        let summary_limit = if flux_trims {
+            (window.saturating_mul(80) / 100).saturating_mul(estimate)
+                / counted.max(estimate).max(1)
+        } else {
+            window
+        };
+        CompactionSettings {
+            key: CompactionKey {
+                catalog_key,
+                model: cfg.model.clone(),
+                base_url: cfg.base_url.clone(),
+                effort: cfg.reasoning_effort,
+                window,
+                threshold,
+                source,
+            },
+            sampling: cfg,
+            sampling_revision,
+            catalog_revision,
+            summary_limit,
+            request_limit,
+            flux_trims,
+        }
+    }
+
+    /// [`Self::compaction_sampler`]; for an idle attempt its waits (a park, a token refresh) give way to the attempt's
+    /// own token, so a returning user never waits on them (REVIEW-2 item 10).
+    async fn compaction_sampler_for(
+        &self,
+        settings: &CompactionSettings,
+        role: CallRole,
+        idle: bool,
+    ) -> Result<(fuigo_sampler::SamplerConfig, fuigo_sampler::SamplingClient), acp::Error> {
+        let Some(token) = idle.then(|| self.idle_attempt_token()).flatten() else {
+            return self.compaction_sampler(settings, role).await;
+        };
+        #[cfg(test)]
+        {
+            let hold = self.compaction.idle.hold_before_sampler.take();
+            if let Some((reached, release)) = hold {
+                let _ = reached.send(());
+                let _ = release.await;
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                Err(crate::session::helpers::session_compact::CompactFailure::cancelled_error())
+            }
+            sampler = self.compaction_sampler(settings, role) => sampler,
+        }
+    }
+    async fn compaction_sampler(
+        &self,
+        settings: &CompactionSettings,
+        role: CallRole,
+    ) -> Result<(fuigo_sampler::SamplerConfig, fuigo_sampler::SamplingClient), acp::Error> {
+        crate::session::quiesce::wait_model_allowed(self.session_info.id.0.as_ref()).await;
+        self.refresh_token_for_model(
+            &settings.key.model,
+            &settings.key.base_url,
+            settings.sampling_revision,
+        )
+        .await;
+        let creds = self.chat_state_handle.get_credentials().await;
+        // Credentials can change with the destination. Use them only with the snapshot they belong to.
+        if self.compaction_settings_changed(settings) {
+            return Err(crate::acp_error::compaction(
+                "Compaction settings changed before sampling",
+            ));
+        }
+        let config = self
+            .reconstruct_full_config_from(
+                settings.sampling.clone(),
+                creds,
+                role,
+                settings.key.threshold,
+            )
+            .await;
+        let client =
+            fuigo_sampler::SamplingClient::new(config.clone()).map_err(|e| self.to_acp_error(e))?;
+        Ok((config, client))
+    }
+
+    /// Prefire starts at threshold minus lead, with a floor at three quarters of the threshold.
+    pub(super) fn should_prefire(
+        &self,
+        settings: &CompactionSettings,
+        estimated_total: u64,
+    ) -> bool {
+        if self.compaction.is_suppressed()
+            || crate::session::storage::jsonl::load_repair::backup_is_owed(&self.session_info)
+        {
+            return false;
+        }
+        let threshold = u64::from(settings.key.threshold);
+        let start_pct = threshold
+            .saturating_sub(prefire_lead_percent())
+            .max(threshold * 3 / 4);
+        fuigo_token_estimation::exceeds_threshold(
+            estimated_total,
+            settings.key.window,
+            start_pct as u8,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn should_prefire_two_pass(&self) -> bool {
+        self.compaction_pressure()
+            .await
+            .is_some_and(|(settings, estimated)| self.should_prefire(&settings, estimated))
     }
     /// Background pass-1: summarize the ~95% prefix into NOTE₁ and cache it for a later pass-2 apply.
     /// Always releases the in-flight guard.
@@ -224,7 +432,13 @@ impl SessionActor {
             compaction_prefire_note1_chars = tracing::field::Empty,
         )
     )]
-    pub(crate) async fn run_prefire_pass1(self: &Arc<Self>) {
+    /// Returns the outcome, so idle compaction can tell a failed pass-1 from one that had nothing to do.
+    pub(super) async fn run_prefire_pass1(
+        self: &Arc<Self>,
+        settings: &CompactionSettings,
+        tool_choice: CompactionToolChoice,
+        idle: bool,
+    ) -> PrefireOutcome {
         struct InFlightGuard<'a>(&'a crate::session::compaction_config::PrefireState);
         impl Drop for InFlightGuard<'_> {
             fn drop(&mut self) {
@@ -232,7 +446,9 @@ impl SessionActor {
             }
         }
         let _guard = InFlightGuard(&self.compaction.prefire);
-        let run = self.run_prefire_pass1_inner().await;
+        let run = self
+            .run_prefire_pass1_inner(settings, tool_choice, idle)
+            .await;
         let span = tracing::Span::current();
         span.record("compaction_prefire_outcome", run.outcome.as_str());
         if let Some(v) = run.prefix_len {
@@ -247,8 +463,14 @@ impl SessionActor {
         if let Some(v) = run.note1_chars {
             span.record("compaction_prefire_note1_chars", v as i64);
         }
+        run.outcome
     }
-    async fn run_prefire_pass1_inner(self: &Arc<Self>) -> PrefirePass1Run {
+    async fn run_prefire_pass1_inner(
+        self: &Arc<Self>,
+        settings: &CompactionSettings,
+        tool_choice: CompactionToolChoice,
+        idle: bool,
+    ) -> PrefirePass1Run {
         if !self.two_pass_active() {
             return PrefireOutcome::Disabled.into();
         }
@@ -269,15 +491,7 @@ impl SessionActor {
         if split.prefix.is_empty() || split.tail.is_empty() {
             return PrefireOutcome::EmptySplit.into();
         }
-        let sampling_cfg = self.chat_state_handle.get_sampling_config().await;
-        let strips = sampling_cfg
-            .as_ref()
-            .map(|c| c.api_backend == ApiBackend::Messages)
-            .unwrap_or(false);
-        let model_slug = sampling_cfg
-            .as_ref()
-            .map(|c| c.model.to_string())
-            .unwrap_or_default();
+        let strips = settings.sampling.api_backend == ApiBackend::Messages;
         let prefix_prepared =
             prepare_conversation_for_verbatim_summarization(split.prefix.to_vec(), strips);
         let prefix_est_tokens = prefix_prepared
@@ -287,7 +501,9 @@ impl SessionActor {
         let prompt = build_two_pass_compaction_prompt(None);
         let pass1_history = build_two_pass_pass1_history(&prefix_prepared, &prompt);
         let started = std::time::Instant::now();
-        let out = self.two_pass_sample(pass1_history).await;
+        let out = self
+            .sample_two_pass(pass1_history, settings, tool_choice, idle)
+            .await;
         let pass1_latency_ms = started.elapsed().as_millis() as u64;
         let attempted = |outcome: PrefireOutcome, note1_chars: Option<usize>| PrefirePass1Run {
             outcome,
@@ -308,7 +524,7 @@ impl SessionActor {
             note1,
             prefix_len: split.split_idx,
             fingerprint: fingerprint_prefix(&conversation[..split.split_idx]),
-            model_slug,
+            settings: settings.key.clone(),
             pass1_latency_ms,
         };
         tracing::info!(
@@ -333,6 +549,8 @@ impl SessionActor {
         &self,
         user_context: Option<&str>,
         strips_reasoning: bool,
+        settings: &CompactionSettings,
+        idle: bool,
     ) -> Option<CompactOutput> {
         if !self.two_pass_active() {
             return None;
@@ -355,15 +573,9 @@ impl SessionActor {
         }
         let cache = self.compaction.prefire.take()?;
         let live = self.chat_state_handle.get_conversation().await;
-        let model_slug = self
-            .chat_state_handle
-            .get_sampling_config()
-            .await
-            .map(|c| c.model.to_string())
-            .unwrap_or_default();
         if cache.prefix_len == 0
             || cache.prefix_len > live.len()
-            || cache.model_slug != model_slug
+            || cache.settings != settings.key
             || fingerprint_prefix(&live[..cache.prefix_len]) != cache.fingerprint
         {
             tracing::Span::current().record("compaction_prefire_stale", true);
@@ -371,6 +583,10 @@ impl SessionActor {
                 target: "two_pass",
                 "two_pass: cached NOTE1 stale or model changed; falling back to single-pass"
             );
+            // The history moved on under an idle attempt: nothing failed, so it is skipped (R-436 (4)).
+            if idle {
+                self.compaction.idle.skip.set(Some("skipped_stale"));
+            }
             return None;
         }
         let prefix = &live[..cache.prefix_len];
@@ -381,13 +597,30 @@ impl SessionActor {
         let pass2_history =
             build_two_pass_pass2_history(prefix, &prepared_tail, &cache.note1, &prompt);
         let started = std::time::Instant::now();
-        let mut out = self.two_pass_sample(pass2_history).await?;
+        // An idle apply never offers tools: a reply that calls one yields no summary and turns idle compaction off.
+        let tool_choice = if idle {
+            CompactionToolChoice::None
+        } else {
+            self.compaction.tool_choice
+        };
+        let sampled = self
+            .sample_two_pass(pass2_history, settings, tool_choice, idle)
+            .await;
+        // A cancelled pass-2 keeps the pass-1 spend for the next compaction; so does a failed idle one, which ends there.
+        let restore = sampled.is_none() && (idle || self.compaction.cancel.is_cancelled());
+        if restore && !self.compaction_settings_changed(settings) {
+            self.compaction.prefire.store(cache.clone());
+        }
+        let mut out = sampled?;
         if is_degenerate_summary(&out.content) {
             tracing::Span::current().record("compaction_prefire_stale", true);
             tracing::info!(
                 target: "two_pass",
                 "two_pass: pass2 summary empty/degenerate; falling back to single-pass"
             );
+            if idle {
+                self.compaction.prefire.store(cache);
+            }
             return None;
         }
         let pass2_latency_ms = started.elapsed().as_millis() as u64;
@@ -414,6 +647,56 @@ pub(crate) struct AutoCompactTriggerInfo {
     pub tokens_used: u64,
     pub context_window: u64,
     pub percentage: u8,
+    /// Started by idle compaction (`compaction_idle.rs`): no tools in either pass, no single-pass fallback, and a
+    /// cancel is quiet (no `AutoCompactCancelled`, no suppression).
+    pub idle: bool,
+}
+impl CompactionSettings {
+    pub(super) fn attempt(self, tokens_used: u64) -> AutoCompactAttempt {
+        let context_window = self.key.window;
+        AutoCompactAttempt {
+            trigger: AutoCompactTriggerInfo {
+                tokens_used,
+                context_window,
+                percentage: fuigo_token_estimation::usage_percentage_u8(
+                    tokens_used,
+                    context_window,
+                ),
+                idle: false,
+            },
+            settings: self,
+        }
+    }
+}
+
+/// The one check before a summary request is sent. `prompt_tokens` is for a prompt that is not in `items` yet.
+fn over_summary_limit(
+    items: &[ConversationItem],
+    prompt_tokens: u64,
+    tools: &[fuigo_sampling_types::ToolSpec],
+    limit: u64,
+) -> bool {
+    prompt_tokens + fuigo_chat_state::estimate_request_tokens(items, tools) > limit
+}
+/// Room left for directives and overlays added after fitting the retained results.
+const POST_FIT_HEADROOM_TOKENS: u64 = 2_048;
+
+/// What is left of the request for the unread tail beside `head` (the compacted history so far) and the tools: the one
+/// calculation of the check before the paid second pass and of the fit after it. Before payment `head` is only what is
+/// known by then (the system message), so that check never refuses what the fit would accept.
+fn unseen_tail_room(
+    settings: &CompactionSettings,
+    head: &[ConversationItem],
+    tool_tokens: u64,
+) -> u64 {
+    settings
+        .request_limit
+        .min(settings.summary_limit)
+        .saturating_sub(
+            fuigo_chat_state::estimate_request_tokens(head, &[])
+                + tool_tokens
+                + POST_FIT_HEADROOM_TOKENS,
+        )
 }
 /// The "always fits" lossy summarization budget (~70% of window, minus tool definitions); shared by the ladder's Lossy step and the cold Lossy start.
 fn lossy_input_budget(context_window: u64, tool_tokens: u64) -> u64 {
@@ -554,7 +837,6 @@ pub(super) fn pin_rules_duplicate(
 /// This only APPROXIMATES the reseed done by `fuigo-chat-state` `replace_conversation`, the authority.
 /// It divides by the current conversation estimate, not the reseed's frozen `estimate_at_last_response`.
 /// The conversation only grows, so this under-estimates the reseed (a lower bound) and can lean toward preserve.
-/// That never re-loops: the post-replace `exceeds_threshold` check still sets sticky Size suppression if a preserve leaves the fork over budget.
 fn project_preserved_reseed_tokens(
     preserved_estimate: u64,
     tokens_before: u64,
@@ -597,7 +879,7 @@ impl SessionActor {
     async fn maybe_pre_compaction_flush(
         self: &Arc<Self>,
         total_tokens: u64,
-        context_window: u64,
+        settings: &CompactionSettings,
         trigger: &'static str,
     ) {
         let compaction_count = self
@@ -614,8 +896,8 @@ impl SessionActor {
             .load(std::sync::atomic::Ordering::Relaxed);
         if fuigo_memory::flush::should_flush(
             total_tokens,
-            context_window,
-            self.compaction.threshold_percent.get(),
+            settings.key.window,
+            settings.key.threshold,
             &self.memory.flush_config,
             last_flush,
             compaction_count,
@@ -666,11 +948,13 @@ impl SessionActor {
         self.record_compaction_variant();
         let total_tokens = self.chat_state_handle.get_total_tokens().await;
         tracing::Span::current().record("pre_tokens", total_tokens as i64);
-        let sampling_config = self.chat_state_handle.get_sampling_config().await;
-        let context_window = sampling_config
-            .as_ref()
-            .map(|c| c.context_window.get())
-            .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+        if self.compaction.ineffective.borrow().is_some() {
+            self.clear_sticky_compaction_suppression();
+        }
+        let settings = self
+            .compaction_sampling_snapshot()
+            .await
+            .ok_or_else(|| crate::acp_error::compaction("Compaction settings unavailable"))?;
         // A refused compaction sends the model nothing first: no memory-save request (P123).
         let compacted = match self.compaction_refusal() {
             Some(refusal) => {
@@ -678,12 +962,14 @@ impl SessionActor {
                 Err(crate::acp_error::compaction(refusal))
             }
             None => {
-                self.maybe_pre_compaction_flush(total_tokens, context_window, "pre_compaction")
+                self.maybe_pre_compaction_flush(total_tokens, &settings, "pre_compaction")
                     .await;
                 self.run_compact_inner(
                     user_context,
                     None,
                     fuigo_telemetry::events::CompactionTrigger::Manual,
+                    false,
+                    &settings,
                     false,
                 )
                 .await
@@ -725,6 +1011,28 @@ impl SessionActor {
             .await;
         }
         Err(crate::session::helpers::session_compact::CompactFailure::cancelled_error())
+    }
+    /// The messages the model has not read cannot fit beside a summary and are never cut. Retrying cannot help until the
+    /// window or the history changes, so this is the sticky size suppression: no further summary is paid for, and the
+    /// notice promises no retry. It lifts when the settings change or the unread message text shrinks (a rewind that
+    /// removes the oversized message, a turn whose answer read it): see [`Self::refresh_ineffective_compaction`].
+    async fn abort_unseen_messages_do_not_fit(
+        &self,
+        tokens_before: u64,
+        context_window: u64,
+        key: &CompactionKey,
+        conversation: &[ConversationItem],
+    ) -> acp::Error {
+        let detail = "the messages the model has not read yet do not fit beside the summary";
+        let was_suppressed = self.compaction.is_suppressed();
+        self.suppress_auto_compaction(SuppressReason::Size, detail, tokens_before, context_window)
+            .await;
+        if !was_suppressed && self.compaction.is_suppressed() {
+            self.compaction
+                .size_refused
+                .replace(Some((key.clone(), unseen_message_floor(conversation))));
+        }
+        crate::acp_error::compaction(detail)
     }
     /// Suppress AUTO compaction after a deterministic failure.
     /// Scope depends on the reason (see [`SuppressReason::suppress_state`]).
@@ -901,60 +1209,61 @@ impl SessionActor {
         );
     }
 
-    /// One observation, no retry loop. Missing or ineffective usage leaves a
-    /// conservative suppression until a manual compaction or context change.
-    pub(crate) async fn observe_compaction_validation(&self, reported_total: Option<u64>) {
-        if self
-            .compaction
-            .auto_compact_suppressed
-            .load(std::sync::atomic::Ordering::Relaxed)
-            != SUPPRESS_VALIDATING
-        {
-            return;
-        }
-        let before = self
-            .compaction
-            .validation_tokens_before
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let window = self
-            .chat_state_handle
-            .get_sampling_config()
-            .await
-            .map(|config| config.context_window.get())
-            .unwrap_or(DEFAULT_CONTEXT_WINDOW);
-        let reduced = reported_total.is_some_and(|total| {
-            total > 0
-                && total < before
-                && !fuigo_token_estimation::exceeds_threshold(
-                    total,
-                    window,
-                    self.compaction.threshold_percent.get(),
-                )
-        });
+    fn clear_sticky_compaction_suppression(&self) {
+        self.compaction.ineffective.take();
+        self.compaction.size_refused.take();
         let _ = self.compaction.auto_compact_suppressed.compare_exchange(
-            SUPPRESS_VALIDATING,
-            if reduced {
-                SUPPRESS_NONE
-            } else {
-                SUPPRESS_STICKY
-            },
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
+            SUPPRESS_STICKY,
+            SUPPRESS_NONE,
+            Relaxed,
+            Relaxed,
         );
     }
-    /// Credit or auth suppress; a model switch cannot clear these.
-    fn is_account_state_suppressed(&self) -> bool {
-        matches!(
-            self.compaction
+
+    fn validate_compaction(&self, settings: &CompactionSettings, before: u64, after: u64) {
+        if self.compaction_settings_changed(settings) {
+            return;
+        }
+        let key = &settings.key;
+        let compaction = &self.compaction;
+        let ineffective = after >= before
+            || fuigo_token_estimation::exceeds_threshold(after, key.window, key.threshold);
+        if ineffective
+            && compaction
                 .auto_compact_suppressed
-                .load(std::sync::atomic::Ordering::Relaxed),
-            SUPPRESS_UNTIL_SUCCESS | SUPPRESS_AUTH
-        )
+                .compare_exchange(SUPPRESS_NONE, SUPPRESS_STICKY, Relaxed, Relaxed)
+                .is_ok()
+        {
+            compaction.ineffective.replace(Some((key.clone(), after)));
+        }
     }
+
+    async fn refresh_ineffective_compaction(&self, settings: &CompactionSettings) {
+        let size_refused = self.compaction.size_refused.borrow().clone();
+        if let Some((key, floor)) = size_refused {
+            let conversation = self.chat_state_handle.get_conversation().await;
+            if key != settings.key || unseen_message_floor(&conversation) < floor {
+                self.clear_sticky_compaction_suppression();
+            }
+        }
+        let ineffective = &self.compaction.ineffective;
+        if ineffective.borrow().is_some() {
+            let conversation = self.chat_state_handle.get_conversation_for_model().await;
+            let estimated = fuigo_chat_state::estimate_request_tokens(&conversation, &[]);
+            if ineffective
+                .borrow()
+                .as_ref()
+                .is_some_and(|(key, size)| key != &settings.key || estimated > *size)
+            {
+                self.clear_sticky_compaction_suppression();
+            }
+        }
+    }
+
     /// Choose the post-compaction history for a forked session.
     /// Re-pin the inherited prefix, or release it when re-pinning would leave the fork at/over the auto-compact threshold.
     /// A release falls back to the self-contained summary the summarizer already built from the whole conversation.
-    /// A release also sets the sticky flag and records the release span field (this runs within the `run_compact_inner` span).
+    /// The release is recorded on the `run_compact_inner` span.
     ///
     /// This runtime release compensates for a verbatim mirror-fork that pinned its whole parent transcript.
     fn resolve_forked_compacted_history(
@@ -963,7 +1272,8 @@ impl SessionActor {
         compacted_history: Vec<ConversationItem>,
         prefix_len: usize,
         tokens_before: u64,
-        context_window: u64,
+        settings: &CompactionSettings,
+        pending_exchange: &[ConversationItem],
         child_files: Option<Vec<(String, String)>>,
     ) -> (Vec<ConversationItem>, bool) {
         let compacted_len = compacted_history.len();
@@ -975,15 +1285,16 @@ impl SessionActor {
             child_files.as_deref(),
         ) {
             Ok(preserved) => {
-                let projected_preserved = project_preserved_reseed_tokens(
-                    fuigo_chat_state::estimate_conversation_tokens(&preserved),
-                    tokens_before,
-                    fuigo_chat_state::estimate_conversation_tokens(full_conv),
-                );
+                let projected_preserved =
+                    project_preserved_reseed_tokens(
+                        fuigo_chat_state::estimate_conversation_tokens(&preserved),
+                        tokens_before,
+                        fuigo_chat_state::estimate_conversation_tokens(full_conv),
+                    ) + fuigo_chat_state::estimate_request_tokens(pending_exchange, &[]);
                 if fuigo_token_estimation::exceeds_threshold(
                     projected_preserved,
-                    context_window,
-                    self.compaction.threshold_percent.get(),
+                    settings.key.window,
+                    settings.key.threshold,
                 ) {
                     tracing::Span::current().record("compaction_prefix_released", true);
                     tracing::info!(
@@ -1051,6 +1362,8 @@ impl SessionActor {
         auto_continue: Option<crate::extensions::notification::AutoContinueInfo>,
         trigger: fuigo_telemetry::events::CompactionTrigger,
         lossy_input: bool,
+        settings: &CompactionSettings,
+        idle: bool,
     ) -> Result<(), acp::Error> {
         // A compaction's rewrite of chat_history.jsonl is not acknowledged. While a load-time repair still owes its
         // backup that rewrite is refused, and memory and the checkpoint would move on while the file did not (P96).
@@ -1064,37 +1377,32 @@ impl SessionActor {
             return Err(crate::acp_error::compaction(error));
         }
         let (cancel, _cancel_scope) = self.compaction.cancel.enter();
+        // An idle apply runs on its attempt's own token: it stays cancelled even when a waiter abandoned the shared scope.
+        let cancel = match idle.then(|| self.idle_attempt_token()).flatten() {
+            Some(token) => token,
+            None => cancel,
+        };
         let tokens_before = self.chat_state_handle.get_total_tokens().await;
         tracing::Span::current().record("compaction_tokens_before", tokens_before as i64);
-        self.signals_handle().record_compaction(tokens_before);
+        // An idle attempt counts only once its commit landed: the auto path records it after Ok.
+        if !idle {
+            self.signals_handle().record_compaction(tokens_before);
+        }
         let trigger_str = match trigger {
             fuigo_telemetry::events::CompactionTrigger::Manual => "manual",
             fuigo_telemetry::events::CompactionTrigger::Auto => "auto",
         };
-        let sampling_config = self.chat_state_handle.get_sampling_config().await;
-        let context_window = sampling_config
-            .as_ref()
-            .map(|c| c.context_window.get())
-            .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+        let context_window = settings.key.window;
         {
             let span = tracing::Span::current();
-            let trigger_pct = if context_window == 0 {
-                0
-            } else {
-                ((tokens_before as f64 / context_window as f64) * 100.0).round() as i64
-            };
+            let trigger_pct =
+                ((tokens_before as f64 / context_window as f64) * 100.0).round() as i64;
             span.record("compaction_trigger_pct", trigger_pct);
-            span.record(
-                "compaction_threshold_pct",
-                self.compaction.threshold_percent.get() as i64,
-            );
+            span.record("compaction_threshold_pct", settings.key.threshold as i64);
             span.record("compaction_trigger", trigger_str);
         }
-        let summary_strips_reasoning = sampling_config
-            .as_ref()
-            .map(|c| c.api_backend == ApiBackend::Messages)
-            .unwrap_or(false);
-        let model_id = sampling_config.map(|c| c.model).unwrap_or_default();
+        let summary_strips_reasoning = settings.sampling.api_backend == ApiBackend::Messages;
+        let model_id = settings.key.model.clone();
         let compaction = fuigo_telemetry::events::CompactionScope::begin(
             fuigo_telemetry::events::CompactionBeginParams {
                 trigger,
@@ -1155,11 +1463,20 @@ impl SessionActor {
         );
         let max_retries = 3u32;
         let retry_delay_secs = 3u64;
+        // The sampler's credential preflight can update chat state before the attempt starts.
+        let (sampling_config, sampling_client) = self
+            .compaction_sampler_for(settings, CallRole::Main, idle)
+            .await?;
         let (compaction_epoch, prompt_index_at_compaction, full_conversation) = self
             .chat_state_handle
             .compaction_snapshot()
             .await
             .map_err(|e| crate::acp_error::compaction(e.to_string()))?;
+        if self.compaction_settings_changed(settings) {
+            return Err(crate::acp_error::compaction(
+                "Compaction settings changed before sampling",
+            ));
+        }
         let conv_len = full_conversation.len();
         let system_message = full_conversation.iter().find_map(|item| match item {
             ConversationItem::System(_) => Some(item.clone()),
@@ -1233,12 +1550,6 @@ impl SessionActor {
                 "{COMPACTION_FAILED_GUARD_PREFIX}no system message in simplified conversation"
             )));
         }
-        let sampling_config = self
-            .reconstruct_full_config(crate::session::acp_session::CallRole::Main)
-            .await;
-        let sampling_client = self
-            .prepare_chat_completion(false, crate::session::acp_session::CallRole::Main)
-            .await?;
         // The summarization request replays the conversation, so it also replays the tool list the main turn last sent: same cached prefix
         let compaction_tools: Vec<fuigo_sampling_types::ToolSpec> =
             self.side_call_tool_specs().await;
@@ -1246,10 +1557,26 @@ impl SessionActor {
             fuigo_chat_state::estimate_tool_specs_tokens(&compaction_tools);
         let compaction_hosted_tools: Vec<fuigo_sampling_types::HostedTool> =
             self.hosted_tools_for_turn();
-        if lossy_input {
+        let prompt = build_compaction_prompt(user_context.as_deref(), false);
+        let prompt_tokens = fuigo_token_estimation::estimate_tokens(&prompt);
+        let input_limit = settings.summary_limit;
+        let flux_trims = settings.flux_trims;
+        let room = input_limit.saturating_sub(prompt_tokens + compaction_tool_tokens);
+        // The fit does not see the images inside tool results; the lossy rung has none.
+        let result_images = fuigo_chat_state::estimate_request_tokens(&input_conversation, &[])
+            - fuigo_chat_state::estimate_conversation_tokens(&input_conversation);
+        let fitted_budget = context_window
+            .saturating_sub(SUMMARY_BUDGET_RESERVE_TOKENS.min(context_window / 4))
+            .saturating_sub(compaction_tool_tokens)
+            .min(room.saturating_sub(result_images));
+        let lossy_budget = lossy_input_budget(context_window, compaction_tool_tokens).min(room);
+        let over_limit = |items: &[ConversationItem]| {
+            over_summary_limit(items, prompt_tokens, &compaction_tools, input_limit)
+        };
+        if lossy_input || (!verbatim_input_enabled && over_limit(&simplified_messages)) {
             simplified_messages = fuigo_chat_state::compaction_utils::fit_conversation_to_budget(
                 simplified_messages,
-                lossy_input_budget(context_window, compaction_tool_tokens),
+                lossy_budget,
             );
         }
         tracing::info!(
@@ -1314,6 +1641,39 @@ impl SessionActor {
                 estimated_input_tokens,
                 retry_delay_secs,
             );
+        if auto_trigger {
+            // Message text is never cut, so when the least the fitter can shorten the tail to (that text, a marker per
+            // tool result, a notice per image) cannot fit, nothing is paid for.
+            let carried = fuigo_chat_state::compaction_utils::extract_last_real_user_query(
+                &input_conversation,
+            );
+            let tail = fuigo_chat_state::compaction_utils::unseen_tail(
+                &input_conversation,
+                lossy_input,
+                carried.as_deref(),
+            );
+            let floor = if fuigo_chat_state::compaction_utils::has_unseen_message(&tail) {
+                fuigo_chat_state::compaction_utils::unseen_tail_min_tokens(&tail)
+            } else {
+                0
+            };
+            // The same room as the fit after the summary, with the one part of the head known now: the system message.
+            let room = unseen_tail_room(
+                settings,
+                std::slice::from_ref(&system_message),
+                compaction_tool_tokens,
+            );
+            if floor > room {
+                return Err(self
+                    .abort_unseen_messages_do_not_fit(
+                        tokens_before,
+                        context_window,
+                        &settings.key,
+                        &input_conversation,
+                    )
+                    .await);
+            }
+        }
         let fr_config = fuigo_compaction::FullReplaceConfig {
             max_attempts: max_retries,
             retry_delay_secs,
@@ -1322,21 +1682,72 @@ impl SessionActor {
         let mut request_turns = simplified_messages.clone();
         let mut input_overflow_rejections: u32 = 0;
         let two_pass_output = self
-            .try_two_pass_pass2_apply(user_context.as_deref(), summary_strips_reasoning)
+            .try_two_pass_pass2_apply(
+                user_context.as_deref(),
+                summary_strips_reasoning,
+                settings,
+                idle,
+            )
             .await;
         let two_pass_used = two_pass_output.is_some();
+        // Idle compaction budgets two samples: a missing pass-2 never falls into the single-pass summary (R-428 (2)).
+        if idle && !two_pass_used {
+            if cancel.is_cancelled() {
+                return Err(
+                    crate::session::helpers::session_compact::CompactFailure::cancelled_error(),
+                );
+            }
+            if let Some(reason) = self.compaction.idle.skip.get() {
+                return Err(crate::acp_error::compaction(format!(
+                    "idle compaction stopped: {reason}"
+                )));
+            }
+            return Err(crate::acp_error::compaction(format!(
+                "{COMPACT_FAILED_PREFIX}the idle summary's second pass failed"
+            )));
+        }
+        // The apply's own sampler preflight can refresh credentials: only a change from outside makes a failure stale.
+        let credentials_revision = self.chat_state_handle.credentials_revision();
         let mut compact_summary: Option<String> =
             two_pass_output.as_ref().map(|o| o.content.clone());
         while compact_summary.is_none() {
-            match fuigo_compaction::sample_full_replace_summary(
-                &sampler,
-                &request_turns,
-                user_context.as_deref(),
-                &fr_config,
-                &observer,
-            )
-            .await
+            // The last rung always goes out: a session that can never be summarised is worse than a summary Flux cut.
+            let over = over_limit(&request_turns);
+            if over && flux_trims && !self.compaction.cut_notice.replace(true) {
+                self.send_slash_command_output(
+                    "The oldest part of this conversation is left out of its summary: above 85% of the window Flux \
+                     drops older messages without saying so, so Fuigo sends at most 80%. If you raised \
+                     `auto_compact_threshold_percent`, 75 or less keeps more.",
+                )
+                .await;
+            }
+            let sampled = if over && input_stage != InputStage::Lossy {
+                Err(fuigo_compaction::FullReplaceError::Sampler {
+                    message: format!(
+                        "{COMPACT_FAILED_PREFIX}over the limit of {input_limit} tokens"
+                    ),
+                    deterministic: true,
+                    context_overflow: true,
+                })
+            } else {
+                fuigo_compaction::sample_full_replace_summary(
+                    &sampler,
+                    &request_turns,
+                    user_context.as_deref(),
+                    &fr_config,
+                    &observer,
+                )
+                .await
+            };
+            if sampled.is_err()
+                && (self.compaction_settings_changed(settings)
+                    || self.chat_state_handle.credentials_revision() != credentials_revision)
             {
+                return Err(crate::acp_error::compaction(
+                    "Compaction settings changed during sampling",
+                ));
+            }
+            match sampled {
                 Ok(summary) => {
                     compact_summary = Some(summary.summary);
                     break;
@@ -1370,7 +1781,7 @@ impl SessionActor {
                             crate::session::helpers::session_compact::COMPACT_CANCELLED_MSG,
                         )
                     {
-                        return self.emit_compact_cancelled(auto_trigger).await;
+                        return self.emit_compact_cancelled(auto_trigger && !idle).await;
                     }
                     if context_overflow {
                         let next_stage = match input_stage {
@@ -1401,16 +1812,13 @@ impl SessionActor {
                             let conv = self.chat_state_handle.get_conversation().await;
                             request_turns = match stage {
                                 InputStage::VerbatimFitted => {
-                                    let budget = context_window
-                                        .saturating_sub(SUMMARY_BUDGET_RESERVE_TOKENS)
-                                        .saturating_sub(compaction_tool_tokens);
                                     let verbatim = fuigo_chat_state::compaction_utils::prepare_conversation_for_verbatim_summarization(
                                         conv,
                                         summary_strips_reasoning,
                                     );
                                     fuigo_chat_state::compaction_utils::fit_conversation_to_budget(
                                         verbatim,
-                                        budget,
+                                        fitted_budget,
                                     )
                                 }
                                 InputStage::Lossy => {
@@ -1418,7 +1826,7 @@ impl SessionActor {
                                         fuigo_chat_state::compaction_utils::prepare_conversation_for_summarization(
                                             conv,
                                         ),
-                                        lossy_input_budget(context_window, compaction_tool_tokens),
+                                        lossy_budget,
                                     )
                                 }
                                 InputStage::Verbatim => {
@@ -1463,25 +1871,23 @@ impl SessionActor {
             }
         }
         let telemetry = observer.into_telemetry();
-        if two_pass_output.is_none()
-            && let Some(request_chat_history) = sampler.take_last_attempted_items()
-        {
-            self.persist_compaction_request_artifact(
-                request_chat_history,
-                compaction_tools,
-                user_context.as_deref(),
-                use_short_prompt,
-                &sampling_config.model,
-                trigger,
-                compact_summary
-                    .as_deref()
-                    .or(telemetry.last_rejected_summary.as_deref()),
-                last_error.as_ref(),
-                telemetry.attempts,
-                telemetry.attempt_details,
-                started_at,
-            );
-        }
+        let persist_request = |summary, error| {
+            if !two_pass_used && let Some(history) = sampler.take_last_attempted_items() {
+                self.persist_compaction_request_artifact(
+                    history,
+                    compaction_tools,
+                    user_context.as_deref(),
+                    use_short_prompt,
+                    &sampling_config.model,
+                    trigger,
+                    summary,
+                    error,
+                    telemetry.attempts,
+                    telemetry.attempt_details,
+                    started_at,
+                );
+            }
+        };
         let compact_output = match compact_summary {
             Some(_) => match two_pass_output {
                 Some(tp) => tp,
@@ -1509,6 +1915,10 @@ impl SessionActor {
                     telemetry.transient_rejections as i64,
                 );
                 span.record("compaction_outcome", last_failure_outcome.as_str());
+                persist_request(
+                    telemetry.last_rejected_summary.as_deref(),
+                    last_error.as_ref(),
+                );
                 return Err(last_error.unwrap_or_else(|| {
                     crate::acp_error::compaction("compaction failed: unknown error")
                 }));
@@ -1649,28 +2059,23 @@ impl SessionActor {
                         let now = chrono::Utc::now();
                         let bridge = self.agent.borrow().tool_bridge().clone();
                         bridge
-                        .list_scheduled_tasks()
-                        .await
-                        .into_iter()
-                        .filter(|t| t.pending_fire_at(now).is_some())
-                        .map(|t| {
-                            let next_fire_at = format_loop_next_fire(
-                                t.next_fire_at(),
-                                now,
-                            );
-                            ScheduledLoopSummary {
-                                task_id: t.id,
-                                interval: fuigo_tools::implementations::fuigo_build::scheduler::interval::interval_to_human(
-                                    t.interval_secs,
-                                ),
-                                next_fire_at,
-                                prompt: t.prompt,
-                                recurring: t.recurring,
-                                durable: t.durable,
-                                foreground: t.foreground,
-                            }
-                        })
-                        .collect()
+                            .list_scheduled_tasks()
+                            .await
+                            .into_iter()
+                            .filter_map(|t| {
+                                let next_fire_at =
+                                    format_loop_next_fire(t.pending_fire_at(now)?, now);
+                                Some(ScheduledLoopSummary {
+                                    interval: t.human_schedule(),
+                                    task_id: t.id,
+                                    next_fire_at,
+                                    prompt: t.prompt,
+                                    recurring: t.recurring,
+                                    durable: t.durable,
+                                    foreground: t.foreground,
+                                })
+                            })
+                            .collect()
                     };
                     let workflows = {
                         use crate::session::helpers::compaction_context::WorkflowRunSummary;
@@ -1911,7 +2316,36 @@ impl SessionActor {
             }
         }
         let agents_md_reminder = self.agent.borrow().agents_md_user_reminder();
-        let compaction_context = state_context.for_compaction();
+        let mut compaction_context = state_context.for_compaction();
+        let prefix_len = if self
+            .compaction
+            .prefix_released
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            0
+        } else {
+            self.startup_hints.inherited_prefix_len.unwrap_or(0)
+        };
+        let unseen = match conversation.get(prefix_len..) {
+            Some(local_history)
+                if matches!(trigger, fuigo_telemetry::events::CompactionTrigger::Auto) =>
+            {
+                fuigo_chat_state::compaction_utils::split_unseen_tail(
+                    local_history,
+                    lossy_input,
+                    compaction_context.last_user_query.as_deref(),
+                    system_reminder.as_deref(),
+                )
+            }
+            _ => Default::default(),
+        };
+        // An item the tail keeps in place is not carried a second time ahead of the summary.
+        if unseen.query_in_tail {
+            compaction_context.last_user_query = None;
+        }
+        if unseen.anchor_in_tail {
+            compaction_context.agent_message_anchor = None;
+        }
         let compaction_state_context: &CompactionStateContext = &compaction_context;
         tracing::debug!(
             session_id = %self.session_info.id.0,
@@ -1967,7 +2401,7 @@ impl SessionActor {
                 system_message,
                 user_message_prefix,
                 agents_md_reminder,
-                state_context: &state_context.for_compaction(),
+                state_context: compaction_state_context,
                 compaction_summary: generate_session_compact.clone(),
                 system_reminder,
                 summary_before_recent: use_short_prompt,
@@ -1976,13 +2410,15 @@ impl SessionActor {
             })
         };
         let mut compacted_history = compacted_history;
+        let pending_exchange = unseen.items;
+        let mut withheld = false;
         if let Some(prefix) = compacted_history
             .iter_mut()
             .find(|item| matches!(item, ConversationItem::User(_)))
         {
             if !self.instructions_built_trusted.get() {
                 prefix.mark_project_files_withheld();
-                self.withheld_pending.set(true);
+                withheld = true;
             } else if !prefix_marks.is_empty()
                 && let ConversationItem::User(user) = prefix
             {
@@ -2011,21 +2447,9 @@ impl SessionActor {
                 _ => None,
             });
         if cancel.is_cancelled() {
-            return self.emit_compact_cancelled(auto_trigger).await;
+            return self.emit_compact_cancelled(auto_trigger && !idle).await;
         }
-        let segments_queued = u32::from(
-            self.persist_compaction_segment(&segment_messages, &generate_session_compact),
-        );
-        let prefix_len = if self
-            .compaction
-            .prefix_released
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            0
-        } else {
-            self.startup_hints.inherited_prefix_len.unwrap_or(0)
-        };
-        let (compacted_history, prefix_released) = if prefix_len == 0 {
+        let (mut compacted_history, prefix_released) = if prefix_len == 0 {
             (
                 compacted_history,
                 self.compaction
@@ -2046,58 +2470,101 @@ impl SessionActor {
                 compacted_history,
                 prefix_len,
                 tokens_before,
-                context_window,
+                settings,
+                &pending_exchange,
                 child_files,
             )
         };
-        self.persist_compaction_checkpoint(
-            compacted_history,
-            compaction_epoch,
-            prompt_index_at_compaction,
-            auto_continue,
-            original_user_info,
-            conversation
-                .iter()
-                .any(ConversationItem::project_files_withheld),
-            cancel.clone(),
-            if prefix_released { 0 } else { prefix_len },
-        )
-        .await?;
+        let remaining = unseen_tail_room(settings, &compacted_history, compaction_tool_tokens);
+        let Some(tail) =
+            fuigo_chat_state::compaction_utils::fit_unseen_tail(pending_exchange, remaining)
+        else {
+            // Message text is never cut: history stays as it is and the request takes the usual overflow path.
+            return Err(self
+                .abort_unseen_messages_do_not_fit(
+                    tokens_before,
+                    context_window,
+                    &settings.key,
+                    &conversation,
+                )
+                .await);
+        };
+        fuigo_chat_state::compaction_utils::append_unseen_tail(
+            &mut compacted_history,
+            tail,
+            &conversation,
+        );
+        let original_head_withheld = conversation
+            .iter()
+            .any(ConversationItem::project_files_withheld);
+        let before = fuigo_chat_state::estimate_request_tokens(
+            &fuigo_chat_state::compaction_utils::drop_peer_state_markers(conversation),
+            &[],
+        );
+        if *self.compaction.threshold_source.borrow() != settings.key.source {
+            return Err(crate::acp_error::compaction(
+                "stale compaction candidate: settings changed",
+            ));
+        }
+        // The idle step check, again just before the commit (R-436 (8)).
+        if idle && self.idle_step_stopped() {
+            if cancel.is_cancelled() {
+                return self.emit_compact_cancelled(false).await;
+            }
+            return Err(crate::acp_error::compaction(
+                "idle compaction stopped before its commit",
+            ));
+        }
+        #[cfg(test)]
+        if idle {
+            let hold = self.compaction.idle.hold_before_commit.take();
+            if let Some((reached, release)) = hold {
+                let _ = reached.send(());
+                let _ = release.await;
+            }
+        }
+        let segment = self.compaction_segment(segment_messages, &generate_session_compact);
+        let segments_queued = u32::from(segment.is_some());
+        let committed = self
+            .persist_compaction_checkpoint(
+                compacted_history,
+                compaction_epoch,
+                prompt_index_at_compaction,
+                auto_continue,
+                original_user_info,
+                original_head_withheld,
+                cancel.clone(),
+                if prefix_released { 0 } else { prefix_len },
+                segment,
+            )
+            .await;
+        if let Err(CommitFailure::Stale(_)) = &committed
+            && idle
+        {
+            // A turn, a rewind or a credential refresh moved the history on: the idle attempt is skipped (R-436 (4)).
+            self.compaction.idle.skip.set(Some("skipped_stale"));
+        }
+        committed.map_err(CommitFailure::into_error)?;
+        if withheld {
+            self.withheld_pending.set(true);
+        }
+        persist_request(Some(&generate_session_compact), None);
         // The compacted history carries the live objective, but the rules cue that set the goal is gone:
         // the next sample must see the next-step continuation, not nothing (or a stale create-style cue)
         self.reseed_active_goal_after_compaction().await;
         let new_len = self.chat_state_handle.get_conversation_len().await;
         self.compaction
             .prefix_released
-            .store(prefix_released, std::sync::atomic::Ordering::Relaxed);
-        self.compaction
-            .validation_tokens_before
-            .store(tokens_before, std::sync::atomic::Ordering::Relaxed);
-        if self.startup_hints.inherited_prefix_len.is_some() {
-            let post_replace_tokens = self.chat_state_handle.get_total_tokens().await;
-            if fuigo_token_estimation::exceeds_threshold(
-                post_replace_tokens,
-                context_window,
-                self.compaction.threshold_percent.get(),
-            ) {
-                self.compaction
-                    .auto_compact_suppressed
-                    .store(SUPPRESS_STICKY, std::sync::atomic::Ordering::Relaxed);
-                tracing::warn!(
-                    session_id = %self.session_info.id.0,
-                    post_replace_tokens,
-                    context_window,
-                    "compaction: released history still over threshold; suppressing AUTO to avoid a re-loop"
-                );
-            } else {
-                self.compaction
-                    .auto_compact_suppressed
-                    .store(SUPPRESS_VALIDATING, std::sync::atomic::Ordering::Relaxed);
-            }
+            .store(prefix_released, Relaxed);
+        if auto_trigger {
+            let committed = self.chat_state_handle.get_conversation_for_model().await;
+            self.validate_compaction(
+                settings,
+                before,
+                fuigo_chat_state::estimate_request_tokens(&committed, &[]),
+            );
         } else {
-            self.compaction
-                .auto_compact_suppressed
-                .store(SUPPRESS_VALIDATING, std::sync::atomic::Ordering::Relaxed);
+            self.clear_sticky_compaction_suppression();
         }
         self.last_idle_flush_conversation_len
             .store(new_len, std::sync::atomic::Ordering::Relaxed);
@@ -2191,78 +2658,59 @@ impl SessionActor {
         Ok(())
     }
     pub(crate) fn should_auto_compact(
-        &self,
         total_tokens: u64,
         context_window: std::num::NonZeroU64,
+        threshold: u8,
     ) -> Option<AutoCompactTriggerInfo> {
         let cw = context_window.get();
-        if fuigo_token_estimation::exceeds_threshold(
-            total_tokens,
-            cw,
-            self.compaction.threshold_percent.get(),
-        ) {
+        if fuigo_token_estimation::exceeds_threshold(total_tokens, cw, threshold) {
             let percentage = fuigo_token_estimation::usage_percentage_u8(total_tokens, cw);
             Some(AutoCompactTriggerInfo {
                 tokens_used: total_tokens,
                 context_window: cw,
                 percentage,
+                idle: false,
             })
         } else {
             None
         }
     }
-    /// Returns true if the error response indicates tokens exceed the model's context window.
-    /// Inspects only the model-metadata portion of the [`SamplingErrorInfo`] (the `context_window` field) against the tracked token estimate.
-    ///
-    /// Called from `handle_sampling_failure` with the `SamplingErrorInfo` the sampler hands back.
+    /// The estimate exceeds the window the failed response reported, and suppression leaves overflow recovery open.
     pub(crate) async fn should_compact_on_error(
         &self,
         err: &fuigo_sampler::SamplingErrorInfo,
     ) -> bool {
-        if self.compaction.is_suppressed() {
-            return false;
-        }
-        self.estimate_exceeds_error_context_window(err).await
+        !self.overflow_recovery_suppressed()
+            && self.estimate_exceeds_error_context_window(err).await
     }
-    /// The context window to compact against when a failed request should be recovered by compact-and-resubmit, or `None`.
-    ///
-    /// Two signals qualify: the response reported a window the token estimate exceeds ([`Self::should_compact_on_error`]), or the
-    /// server's own error says the prompt was too large. Many servers send the second without any window header, so the session's
-    /// configured window stands in. Rate limits and auth failures never qualify, whatever wording they use.
-    /// Returns `None` once [`MAX_CONSECUTIVE_OVERFLOW_COMPACTIONS`] recoveries ran since the last response that succeeded.
-    pub(crate) async fn overflow_compaction_window(
+
+    /// Measured ineffectiveness still lets an overflow rearm compaction; other suppression does not.
+    fn overflow_recovery_suppressed(&self) -> bool {
+        self.compaction.is_suppressed() && self.compaction.ineffective.borrow().is_none()
+    }
+
+    pub(super) async fn overflow_compaction_attempt(
         &self,
         err: &fuigo_sampler::SamplingErrorInfo,
-    ) -> Option<u64> {
+    ) -> Option<AutoCompactAttempt> {
         use fuigo_sampler::SamplingErrorKind;
-        if self.compaction.is_suppressed() {
+        if self.overflow_recovery_suppressed() {
             return None;
         }
-        let reported = if self.should_compact_on_error(err).await {
-            err.model_metadata
-                .as_ref()
-                .and_then(|m| m.context_window)
-                .filter(|cw| *cw > 0)
+        let overflow = if self.should_compact_on_error(err).await {
+            err.model_metadata.as_ref().and_then(|m| m.context_window)
         } else {
             None
         };
-        let window = match reported {
-            Some(cw) => cw,
-            None => {
-                if matches!(
-                    err.kind,
-                    SamplingErrorKind::Auth | SamplingErrorKind::RateLimited
-                ) || !error_names_context_overflow(err)
-                {
-                    return None;
-                }
-                self.chat_state_handle
-                    .get_sampling_config()
-                    .await?
-                    .context_window
-                    .get()
-            }
-        };
+        if overflow.is_none()
+            && (matches!(
+                err.kind,
+                SamplingErrorKind::Auth | SamplingErrorKind::RateLimited
+            ) || !error_names_context_overflow(err))
+        {
+            return None;
+        }
+        let tokens = self.chat_state_handle.get_estimated_total_tokens().await;
         let done = self.compaction.overflow_compactions_since_response.get();
         if done >= MAX_CONSECUTIVE_OVERFLOW_COMPACTIONS {
             tracing::warn!(
@@ -2271,8 +2719,17 @@ impl SessionActor {
             );
             return None;
         }
-        Some(window)
+        let (cfg, _) = self.raw_compaction_snapshot().await?;
+        let reported_window = overflow.unwrap_or(cfg.context_window.get());
+        let cfg = self
+            .lower_compaction_window(err, reported_window, cfg)
+            .await;
+        let settings =
+            self.compaction_settings(cfg, self.chat_state_handle.sampling_config_revision());
+        self.refresh_ineffective_compaction(&settings).await;
+        (!self.compaction.is_suppressed()).then(|| settings.attempt(tokens))
     }
+
     /// The request's token estimate exceeds the failed response's reported context window.
     /// This probable-overflow signal is shared by compact-and-resubmit and the mid-salvage truncated-complete arm.
     /// The latter must see overflows even while compaction is suppressed.
@@ -2292,127 +2749,86 @@ impl SessionActor {
         let estimated_total = self.chat_state_handle.get_estimated_total_tokens().await;
         estimated_total > context_window
     }
-    /// Pre-sampling compaction check.
-    /// Uses `get_estimated_total_tokens()` (exact prior count plus a byte-estimate of items since last response) so tool results are accounted for.
-    /// Returns `None` when `is_flushing`.
-    pub(crate) async fn check_auto_compact_needed(&self) -> Option<AutoCompactTriggerInfo> {
-        if self
-            .memory
-            .is_flushing
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return None;
-        }
-        let sampling_cfg = self.chat_state_handle.get_sampling_config().await;
-        let context_window = sampling_cfg.as_ref().map(|c| c.context_window)?;
-        let cw = context_window.get();
-        let model = sampling_cfg
-            .as_ref()
-            .map(|c| c.model.clone())
-            .unwrap_or_default();
-        let estimated_total = self.chat_state_handle.get_estimated_total_tokens().await;
+    /// Includes the provider count and estimated items added since, such as pending tool results.
+    pub(super) async fn compaction_pressure(&self) -> Option<(CompactionSettings, u64)> {
+        let estimated = self.chat_state_handle.get_estimated_total_tokens().await;
+        let settings = self.compaction_sampling_snapshot().await?;
+        self.refresh_ineffective_compaction(&settings).await;
+        Some((settings, estimated))
+    }
+
+    #[cfg(test)]
+    pub(super) async fn check_auto_compact_needed(&self) -> Option<AutoCompactAttempt> {
+        let (settings, estimated) = self.compaction_pressure().await?;
+        self.check_compaction_pressure(settings, estimated)
+    }
+
+    pub(super) fn check_compaction_pressure(
+        &self,
+        settings: CompactionSettings,
+        estimated: u64,
+    ) -> Option<AutoCompactAttempt> {
         self.signals_handle()
-            .update_context_usage(estimated_total, cw);
-        if self.compaction.is_suppressed() {
+            .update_context_usage(estimated, settings.key.window);
+        if self.compaction.is_suppressed() || self.memory.is_flushing.load(Relaxed) {
             return None;
         }
-        if self
-            .compaction
-            .force_compact
-            .compare_exchange(
-                true,
-                false,
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            let percentage = fuigo_token_estimation::usage_percentage_u8(estimated_total, cw);
-            tracing::info!(
-                "Forced auto-compact trigger (debug): model={model}, \
-                 {percentage}% full ({estimated_total}/{cw} tokens)",
-            );
-            return Some(AutoCompactTriggerInfo {
-                tokens_used: estimated_total,
-                context_window: cw,
-                percentage,
-            });
+        if self.compaction.force_compact.swap(false, Relaxed) {
+            return Some(settings.attempt(estimated));
         }
-        if let Some(trigger_info) = self.should_auto_compact(estimated_total, context_window) {
-            tracing::info!(
-                "Pre-sampling auto-compact trigger: model={model}, \
-                 {}% full ({}/{} tokens)",
-                trigger_info.percentage,
-                trigger_info.tokens_used,
-                trigger_info.context_window,
-            );
-            return Some(trigger_info);
-        }
-        None
+        let trigger = Self::should_auto_compact(
+            estimated,
+            settings.sampling.context_window,
+            settings.key.threshold,
+        )?;
+        tracing::info!(model = %settings.key.model, estimated, window = settings.key.window, "Pre-sampling auto-compaction triggered");
+        Some(AutoCompactAttempt { trigger, settings })
     }
-    /// Returns `Some` when tool call outputs have pushed the estimated token count past the context window, so pre-emptive compaction is needed.
-    pub(crate) async fn check_preflight_overflow(&self) -> Option<AutoCompactTriggerInfo> {
-        if self.compaction.is_suppressed() {
+
+    /// Check if the latest tool outputs pushed the request over the window.
+    pub(super) async fn check_preflight_overflow(&self) -> Option<AutoCompactAttempt> {
+        let (settings, estimated) = self.compaction_pressure().await?;
+        if self.compaction.is_suppressed() || estimated <= settings.key.window {
             return None;
         }
-        let estimated_total = self.chat_state_handle.get_estimated_total_tokens().await;
-        let cfg = self.chat_state_handle.get_sampling_config().await?;
-        let cw = cfg.context_window.get();
-        if estimated_total <= cw {
-            return None;
-        }
-        let overflow = estimated_total.saturating_sub(cw);
-        let percentage = fuigo_token_estimation::usage_percentage_u8(estimated_total, cw);
-        tracing::warn!(
-            estimated_total,
-            context_window = cw,
-            overflow,
-            model = %cfg.model,
-            "CONTEXT_OVERFLOW_PREFLIGHT: estimated tokens exceed context window \
-             after tool call outputs"
-        );
-        Some(AutoCompactTriggerInfo {
-            tokens_used: estimated_total,
-            context_window: cw,
-            percentage,
-        })
+        tracing::warn!(estimated, window = settings.key.window, model = %settings.key.model,
+            "CONTEXT_OVERFLOW_PREFLIGHT: estimated tokens exceed context window after tool call outputs");
+        Some(settings.attempt(estimated))
     }
-    /// On model change: clear sticky/other suppress and compact if the window shrank.
-    /// Leaves credit/auth suppress (a switch can't fix those) and short-circuits.
-    /// Auth compact failures abort the turn (same as pre-sampling/preflight).
+
+    /// Clear context-dependent failure suppression on a model switch and compact proactively on a smaller window.
     pub(crate) async fn maybe_compact_on_model_switch(self: &Arc<Self>) -> Result<(), acp::Error> {
         self.refresh_token_if_expired().await;
         let Some(prev) = self.compaction.previous_model.take() else {
             return Ok(());
         };
-        let Some(cfg) = self.chat_state_handle.get_sampling_config().await else {
+        let Some((settings, estimated)) = self.compaction_pressure().await else {
             return Ok(());
         };
-        if cfg.model == prev.model_slug {
+        if settings.key.model == prev.model_slug {
             return Ok(());
         }
-        if self.is_account_state_suppressed() {
-            return Ok(());
-        }
-        self.compaction
+        let _ = self
+            .compaction
             .auto_compact_suppressed
-            .store(SUPPRESS_NONE, std::sync::atomic::Ordering::Relaxed);
-        if prev.context_window <= cfg.context_window.get() {
+            .fetch_update(Relaxed, Relaxed, |state| {
+                matches!(state, SUPPRESS_STICKY | SUPPRESS_TURN).then_some(SUPPRESS_NONE)
+            });
+        if self.compaction.is_suppressed()
+            || prev.context_window <= settings.key.window
+            || !fuigo_token_estimation::exceeds_threshold(
+                estimated,
+                settings.key.window,
+                settings.key.threshold,
+            )
+        {
             return Ok(());
         }
-        let total_tokens = self.chat_state_handle.get_estimated_total_tokens().await;
-        let Some(trigger_info) = self.should_auto_compact(total_tokens, cfg.context_window) else {
-            return Ok(());
-        };
-        tracing::info!(
-            "Proactive model-switch compact: {} ({}) -> {} ({}), {}% full",
-            prev.model_slug,
-            prev.context_window,
-            cfg.model,
-            cfg.context_window.get(),
-            trigger_info.percentage,
-        );
-        if let Err(e) = self.run_compact_only(trigger_info, false).await {
+        tracing::info!(from = %prev.model_slug, to = %settings.key.model, window = settings.key.window, "Proactive model-switch compaction");
+        if let Err(e) = self
+            .run_auto_compaction(settings.attempt(estimated), false)
+            .await
+        {
             tracing::error!(error = %crate::sampling::error::acp_error_text(&e), "Model-switch compaction failed");
             if self.is_terminal_prompt_refusal(&e) {
                 return Err(e);
@@ -2450,11 +2866,15 @@ impl SessionActor {
             error = tracing::field::Empty,
         )
     )]
-    pub(crate) async fn run_compact_only(
+    pub(super) async fn run_auto_compaction(
         self: &Arc<Self>,
-        trigger_info: AutoCompactTriggerInfo,
+        attempt: AutoCompactAttempt,
         lossy_input: bool,
     ) -> Result<(), acp::Error> {
+        let AutoCompactAttempt {
+            trigger: trigger_info,
+            settings,
+        } = attempt;
         use crate::extensions::notification::SessionUpdate as FuigoSessionUpdate;
         // While a load-time repair owes its backup the compaction would be refused, so nothing is started: no "started"
         // note, no memory-save request, no summary request. The first refusal since the backup became owed says why; the
@@ -2480,21 +2900,27 @@ impl SessionActor {
             tokens_before: trigger_info.tokens_used,
             percentage: trigger_info.percentage,
         });
-        self.signals_handle()
-            .record_compaction(trigger_info.tokens_used);
-        self.send_fuigo_notification(FuigoSessionUpdate::AutoCompactStarted {
-            tokens_used: trigger_info.tokens_used,
-            context_window: trigger_info.context_window,
-            percentage: trigger_info.percentage,
-            reason: format!("Context window {}% full", trigger_info.percentage),
-        })
-        .await;
-        self.maybe_pre_compaction_flush(
-            trigger_info.tokens_used,
-            trigger_info.context_window,
-            "pre_compact_on_error",
-        )
-        .await;
+        let idle = trigger_info.idle;
+        // Idle (R-428 (3), (4)): no Started, since the terminal holds the user's next prompt until an outcome and an idle
+        // cancel sends none; no memory flush, a model call idle compaction did not budget. It counts as a compaction
+        // only once its commit landed (REVIEW-2 item 12).
+        if !idle {
+            self.signals_handle()
+                .record_compaction(trigger_info.tokens_used);
+            self.send_fuigo_notification(FuigoSessionUpdate::AutoCompactStarted {
+                tokens_used: trigger_info.tokens_used,
+                context_window: trigger_info.context_window,
+                percentage: trigger_info.percentage,
+                reason: format!("Context window {}% full", trigger_info.percentage),
+            })
+            .await;
+            self.maybe_pre_compaction_flush(
+                trigger_info.tokens_used,
+                &settings,
+                "pre_compact_on_error",
+            )
+            .await;
+        }
         let compact_start = std::time::Instant::now();
         let result = self
             .run_compact_inner(
@@ -2502,11 +2928,20 @@ impl SessionActor {
                 None,
                 fuigo_telemetry::events::CompactionTrigger::Auto,
                 lossy_input,
+                &settings,
+                idle,
             )
             .await;
         let elapsed_ms = compact_start.elapsed().as_millis() as i64;
         match result {
             Ok(()) => {
+                if idle {
+                    self.compaction
+                        .count
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.signals_handle()
+                        .record_compaction(trigger_info.tokens_used);
+                }
                 let tokens_after = self.chat_state_handle.get_total_tokens().await;
                 let span = tracing::Span::current();
                 span.record("post_tokens", tokens_after as i64);
@@ -2525,8 +2960,12 @@ impl SessionActor {
                 let span = tracing::Span::current();
                 span.record("success", false);
                 span.record("error", crate::sampling::error::acp_error_text(&e).as_str());
-                // A Flux STOP/PAUSE on this call ended the prompt: hand back that refusal itself.
-                let e = self.end_prompt_on_compaction_refusal(e).await;
+                // A Flux STOP/PAUSE on this call ended the prompt: hand back that refusal itself. Idle has no prompt to end.
+                let e = if idle {
+                    e
+                } else {
+                    self.end_prompt_on_compaction_refusal(e).await
+                };
                 if self.is_terminal_prompt_refusal(&e) {
                     return Err(e);
                 }
@@ -2538,7 +2977,9 @@ impl SessionActor {
                         crate::session::helpers::session_compact::compact_error_kind(&e),
                         Some(crate::session::helpers::session_compact::CompactErrorKind::Cancelled)
                     );
-                if !cancelled && !self.compaction.is_suppressed() {
+                // An idle attempt the history moved on under, or one a step check stopped, failed at nothing.
+                let skipped = idle && self.compaction.idle.skip.get().is_some();
+                if !cancelled && !skipped && !self.compaction.is_suppressed() {
                     self.send_fuigo_notification(FuigoSessionUpdate::AutoCompactFailed {
                         error: Self::failure_with_retry_guidance(
                             &crate::sampling::error::acp_error_message(&e),
@@ -2550,6 +2991,17 @@ impl SessionActor {
             }
         }
     }
+    #[cfg(test)]
+    pub(crate) async fn run_compact_only(
+        self: &Arc<Self>,
+        trigger: AutoCompactTriggerInfo,
+        lossy_input: bool,
+    ) -> Result<(), acp::Error> {
+        let settings = self.compaction_sampling_snapshot().await.unwrap();
+        self.run_auto_compaction(AutoCompactAttempt { trigger, settings }, lossy_input)
+            .await
+    }
+
     /// Persist a compaction request artifact for offline prompt iteration.
     ///
     /// Writes `{session_dir}/compaction_requests/{request_id}.json`.
@@ -2631,7 +3083,8 @@ impl SessionActor {
         original_head_withheld: bool,
         cancel: tokio_util::sync::CancellationToken,
         inherited_prefix_len: usize,
-    ) -> Result<(), acp::Error> {
+        segment: Option<crate::extensions::notification::CompactionSegmentFile>,
+    ) -> Result<(), CommitFailure> {
         use crate::extensions::notification::{
             CompactionCheckpointFile, CompactionCheckpointInfo, SessionUpdate as FuigoSessionUpdate,
         };
@@ -2669,6 +3122,9 @@ impl SessionActor {
         self.chat_state_handle
             .commit_compaction(epoch, compacted_history, cancel, async move {
                 use fuigo_chat_state::commands::CompactionCommitError;
+                if let Some(segment) = segment {
+                    let _ = persistence_tx.send(PersistenceMsg::CompactionSegment(segment));
+                }
                 let (respond_to, ack) = tokio::sync::oneshot::channel();
                 persistence_tx
                     .send(PersistenceMsg::CommitCompactionAndAck {
@@ -2689,7 +3145,15 @@ impl SessionActor {
                 })?
             })
             .await
-            .map_err(|e| crate::acp_error::compaction(format!("compaction commit failed: {e}")))?;
+            .map_err(|e| {
+                let stale = fuigo_chat_state::commands::StaleCompactionCandidate::is(&e);
+                let error = crate::acp_error::compaction(format!("compaction commit failed: {e}"));
+                if stale {
+                    CommitFailure::Stale(error)
+                } else {
+                    CommitFailure::Other(error)
+                }
+            })?;
         tracing::info!(
             prompt_index_at_compaction,
             "Persisted compaction checkpoint"
@@ -2697,13 +3161,43 @@ impl SessionActor {
         Ok(())
     }
 }
+/// The least the unread tail of `conversation` can be fitted to beside a summary (the size refusal's measure, the same
+/// one the check before the second pass uses).
+fn unseen_message_floor(conversation: &[ConversationItem]) -> u64 {
+    let carried = fuigo_chat_state::compaction_utils::extract_last_real_user_query(conversation);
+    fuigo_chat_state::compaction_utils::unseen_tail_min_tokens(
+        &fuigo_chat_state::compaction_utils::unseen_tail(conversation, false, carried.as_deref()),
+    )
+}
+
+/// Why a compaction commit did not land: only `Stale` says the history moved on under it and nothing was written.
+#[derive(Debug)]
+enum CommitFailure {
+    Stale(acp::Error),
+    Other(acp::Error),
+}
+
+impl CommitFailure {
+    fn into_error(self) -> acp::Error {
+        match self {
+            Self::Stale(error) | Self::Other(error) => error,
+        }
+    }
+}
+
 /// The failure text stored in a compaction request artifact.
 /// The artifact used to copy `data` verbatim, which only ever worked while `data` was a bare string;
 /// every compaction error now carries the object, so it reads the object's `message` like the rest of
 /// the shell does (`acp_error_text`) instead of recording `<no error data>` for every failure.
 /// The server's own error says the request was larger than the model accepts (token or request-size overflow).
 /// A 429 that promises capacity later (`Retry-After`) with no structured size code is a per-minute budget, not an overflow.
-fn error_names_context_overflow(err: &fuigo_sampler::SamplingErrorInfo) -> bool {
+pub(crate) fn error_names_context_overflow(err: &fuigo_sampler::SamplingErrorInfo) -> bool {
+    if err.error_code.as_ref().is_some_and(|code| {
+        code.as_str() == fuigo_sampling_types::CONTEXT_WINDOW_UNKNOWN_CODE
+            || fuigo_sampling_types::is_rate_limit_error_code(code.as_str())
+    }) {
+        return false;
+    }
     let size_coded = err
         .error_code
         .as_ref()
@@ -2762,7 +3256,7 @@ mod artifact_error_text_tests {
 )]
 #[cfg(test)]
 #[path = "compaction_inline_auto_compact_flow_tests.rs"]
-mod inline_auto_compact_flow_tests;
+pub(super) mod inline_auto_compact_flow_tests;
 
 #[cfg(test)]
 #[path = "acp_session_tests/instruction_provenance_tests.rs"]

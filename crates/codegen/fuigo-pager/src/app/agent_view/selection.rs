@@ -10,11 +10,11 @@ use crate::scrollback::text_selection::{
     PendingTextDrag, PersistentTextSelection, RangeHit, ResolvedSelectionModel, SelectionEndpoint,
     SelectionKind, SelectionOrigin, TableSelectionGeometry, apply_selection_boundary,
     block_drag_threshold_exceeded, compute_autoscroll, configured_word_separators,
-    cross_range_entry_pieces, drag_threshold_exceeded, is_cross_range, ordered_endpoints,
-    reconstruct_cross_range_selection_text_with_boundaries, reconstruct_full_selection_text,
-    reconstruct_full_selection_text_with_boundaries, reconstruct_selection_text,
-    reconstruct_selection_text_with_boundaries, reconstruct_table_selection_text_with_meta,
-    resolve_table_drag_kind, semantic_selection_at,
+    cross_range_entry_pieces, cross_range_model_pieces, drag_threshold_exceeded, is_cross_range,
+    ordered_endpoints, reconstruct_cross_range_selection_text_with_boundaries,
+    reconstruct_full_selection_text, reconstruct_full_selection_text_with_boundaries,
+    reconstruct_selection_text, reconstruct_selection_text_with_boundaries,
+    reconstruct_table_selection_text_with_meta, resolve_table_drag_kind, semantic_selection_at,
 };
 use crate::views::btw_overlay::BTW_OVERLAY_ENTRY_IDX;
 use crossterm::event::MouseEvent;
@@ -47,7 +47,11 @@ impl AgentView {
     /// Returns true if the selection was auto-dismissed (needs redraw).
     /// When `keep_text_selection` is on (cache), never timer-dismisses; Esc / click / nav still clear it.
     pub fn tick_selection_highlight(&mut self) -> bool {
-        if crate::appearance::cache::load_keep_text_selection().holds() {
+        // A keyboard selection stays painted until it ends
+        self.drop_stale_keyboard_selection();
+        if crate::appearance::cache::load_keep_text_selection().holds()
+            || self.keyboard_selection.is_some()
+        {
             return false;
         }
         if let Some(created) = self.selection_created_at
@@ -59,6 +63,163 @@ impl AgentView {
             return true;
         }
         false
+    }
+
+    /// A click or a mouse selection replaced the highlight: the keyboard selection went with it.
+    fn drop_stale_keyboard_selection(&mut self) {
+        if let Some(drag) = self.keyboard_selection
+            && !self.persistent_text_selection.is_some_and(|held| {
+                (held.entry_idx, held.range_id, held.anchor.block_line_idx)
+                    == (
+                        drag.anchor.entry_idx,
+                        drag.anchor.range_id,
+                        drag.anchor.block_line_idx,
+                    )
+            })
+        {
+            self.keyboard_selection = None;
+        }
+    }
+
+    /// Visible selectable lines in transcript order, as line-start hits with their selectable width.
+    fn keyboard_selection_lines(&self) -> Vec<(RangeHit, u16)> {
+        self.last_scrollback_selection_model
+            .ranges
+            .iter()
+            .flat_map(|range| &range.lines)
+            .map(|line| {
+                let hit = RangeHit {
+                    entry_idx: line.entry_idx,
+                    range_id: line.range_id,
+                    block_line_idx: line.block_line_idx,
+                    col_within_range: 0,
+                };
+                let width = line
+                    .selectable_cols
+                    .end
+                    .saturating_sub(line.selectable_cols.start);
+                (hit, width)
+            })
+            .collect()
+    }
+
+    /// Hold `drag` as the keyboard selection: whole lines from the anchor to the head, painted like a finished drag.
+    fn set_keyboard_selection(&mut self, drag: ActiveTextDrag, lines: &[(RangeHit, u16)]) {
+        let at = |hit: &RangeHit| {
+            lines.iter().position(|(h, _)| {
+                (h.entry_idx, h.range_id, h.block_line_idx)
+                    == (hit.entry_idx, hit.range_id, hit.block_line_idx)
+            })
+        };
+        let (Some(a), Some(h)) = (at(&drag.anchor), at(&drag.head)) else {
+            return;
+        };
+        let last_col = |i: usize| lines[i].1.saturating_sub(1);
+        let (anchor_col, head_col) = if h >= a {
+            (0, last_col(h))
+        } else {
+            (last_col(a), 0)
+        };
+        let drag = ActiveTextDrag {
+            anchor: RangeHit {
+                col_within_range: anchor_col,
+                ..drag.anchor
+            },
+            head: RangeHit {
+                col_within_range: head_col,
+                ..drag.head
+            },
+            ..drag
+        };
+        self.persist_drag_selection(&drag, SelectionKind::Linear);
+        self.keyboard_selection = Some(drag);
+    }
+
+    /// W-TUI-116, vim mode: `v` starts a line selection on the selected entry, Up/Down (`j`/`k`) extend it by a line,
+    /// `y` copies the visible lines it covers (what the highlight shows), Esc drops it. Any other key ends it, keeps the highlight and goes on as usual.
+    /// shortcut: the head moves over the visible lines only; extending past the viewport would need the drag autoscroll.
+    pub(super) fn handle_keyboard_selection_key(
+        &mut self,
+        key: &crossterm::event::KeyEvent,
+    ) -> Option<InputOutcome> {
+        use crate::key;
+        self.drop_stale_keyboard_selection();
+        let Some(drag) = self.keyboard_selection else {
+            if !(self.vim_mode && key!('v').matches(key)) {
+                return None;
+            }
+            let lines = self.keyboard_selection_lines();
+            let selected = self.scrollback.selected();
+            let (hit, _) = *lines
+                .iter()
+                .find(|(h, _)| Some(h.entry_idx) == selected)
+                .or_else(|| lines.first())?;
+            let drag = ActiveTextDrag {
+                anchor: hit,
+                head: hit,
+                kind: SelectionKind::Linear,
+                anchor_content_width: self
+                    .last_scrollback_selection_model
+                    .visible_block_content_width(hit.entry_idx),
+            };
+            self.set_keyboard_selection(drag, &lines);
+            return Some(InputOutcome::Changed);
+        };
+        let step: isize = if key!(Down).matches(key) || key!('j').matches(key) {
+            1
+        } else if key!(Up).matches(key) || key!('k').matches(key) {
+            -1
+        } else {
+            0
+        };
+        if step != 0 {
+            let lines = self.keyboard_selection_lines();
+            let head = (
+                drag.head.entry_idx,
+                drag.head.range_id,
+                drag.head.block_line_idx,
+            );
+            if let Some(at) = lines
+                .iter()
+                .position(|(h, _)| (h.entry_idx, h.range_id, h.block_line_idx) == head)
+                && let Some((next, _)) = at.checked_add_signed(step).and_then(|i| lines.get(i))
+            {
+                self.set_keyboard_selection(
+                    ActiveTextDrag {
+                        head: *next,
+                        ..drag
+                    },
+                    &lines,
+                );
+            }
+            return Some(InputOutcome::Changed);
+        }
+        self.keyboard_selection = None;
+        if key!('y').matches(key) {
+            // Across blocks read only the on-screen lines: the drag copy reads whole entries, so hidden or height-0 neighbours would leak in
+            let text = if is_cross_range(&drag.anchor, &drag.head) {
+                reconstruct_cross_range_selection_text_with_boundaries(
+                    &self.last_scrollback_selection_model,
+                    &self.last_scrollback_selection_boundaries,
+                    drag.anchor,
+                    drag.head,
+                )
+            } else {
+                self.reconstruct_drag_copy(&drag).map(|(text, _)| text)
+            };
+            if let Some(text) = text
+                && !text.is_empty()
+            {
+                self.copy_to_clipboard(&text);
+            }
+            return Some(InputOutcome::Changed);
+        }
+        if key!(Esc).matches(key) {
+            self.persistent_text_selection = None;
+            self.selection_created_at = None;
+            return Some(InputOutcome::Changed);
+        }
+        None
     }
 
     /// Held-highlight table geometry, if it was resolved for this selection.
@@ -126,7 +287,7 @@ impl AgentView {
                 .visible_block_content_width(BTW_OVERLAY_ENTRY_IDX)
         })?;
         let crate::views::btw_overlay::BtwOverlayState::Done { content, .. } =
-            self.btw_state.as_ref()?
+            self.active_btw_state()?
         else {
             return None;
         };
@@ -844,6 +1005,7 @@ impl AgentView {
     /// Plain-text copy of a drag that crossed blocks: the span from the start endpoint to the end endpoint in transcript order.
     /// Entries between are read from their full rendered output (not just the visible rows), so a drag autoscrolled past the viewport still copies everything.
     /// Each block's share is cut at the endpoints, blocks join with a newline, and only selectable text is copied (never gutters, borders, badges or buttons).
+    /// Only what the transcript shows is copied: hidden thinking and height-0 entries give nothing, a fold header gives its on-screen label.
     fn reconstruct_cross_range_copy(&self, drag: &ActiveTextDrag) -> Option<String> {
         let (start, end) = ordered_endpoints(drag.anchor, drag.head);
         let scrollback = if let Some(ref child_id) = self.active_subagent
@@ -855,9 +1017,14 @@ impl AgentView {
         };
         let visible_start = scrollback.visible_entry_range().start;
         let model = &self.last_scrollback_selection_model;
+        let show_thinking = crate::appearance::cache::load_show_thinking_blocks();
         let mut pieces: Vec<String> = Vec::new();
-        let mut complete = true;
+        // Without a layout the folds are unknown: fail closed to the on-screen lines
+        let mut complete = scrollback.get_cached_entry_layouts().is_some();
         for entry_idx in start.entry_idx..=end.entry_idx {
+            if !complete {
+                break;
+            }
             // Blocks in view use their own width; one that scrolled out uses the width it last had on screen during the drag, then the drag-start snapshot, then the pane width
             let width = model
                 .visible_block_content_width(entry_idx)
@@ -874,6 +1041,20 @@ impl AgentView {
                 complete = false;
                 break;
             };
+            if entry.is_hidden_thinking(show_thinking) {
+                continue;
+            }
+            if scrollback.entry_content_hidden_by_group(entry_idx + visible_start) {
+                // shortcut: a fold header scrolled out of the frame loses its label; rebuild it here if that matters
+                pieces.extend(cross_range_model_pieces(
+                    model,
+                    &self.last_scrollback_selection_boundaries,
+                    &start,
+                    &end,
+                    Some(entry_idx),
+                ));
+                continue;
+            }
             entry.ensure_cached(width, scrollback.appearance(), false, scrollback.cwd());
             let rendered = entry.cached_rendered_output_ref();
             pieces.extend(cross_range_entry_pieces(
@@ -1113,15 +1294,49 @@ impl AgentView {
 
         let appearance = self.scrollback.appearance().clone();
         let mut parts: Vec<String> = Vec::new();
+        // Drag indices are model (visible-relative) indices, as in the text drag
+        let visible_start = self.scrollback.visible_entry_range().start;
+        let show_thinking = crate::appearance::cache::load_show_thinking_blocks();
+        // Without a layout the folds are unknown: fail closed to each block's on-screen lines, as the text drag does
+        let has_layout = self.scrollback.get_cached_entry_layouts().is_some();
+        let whole_span = (
+            RangeHit {
+                entry_idx: start,
+                range_id: 0,
+                block_line_idx: 0,
+                col_within_range: 0,
+            },
+            RangeHit {
+                entry_idx: end,
+                range_id: u16::MAX,
+                block_line_idx: usize::MAX,
+                col_within_range: u16::MAX,
+            },
+        );
 
         for idx in start..=end {
-            let Some(entry) = self.scrollback.entry(idx) else {
+            let abs_idx = idx + visible_start;
+            let Some(entry) = self.scrollback.entry(abs_idx) else {
                 continue;
             };
-            if !entry.block.is_drag_block_selectable() {
+            if !entry.block.is_drag_block_selectable() || entry.is_hidden_thinking(show_thinking) {
                 continue;
             }
-            if self.scrollback.entry_content_hidden_by_group(idx) {
+            if !has_layout {
+                let piece = cross_range_model_pieces(
+                    &self.last_scrollback_selection_model,
+                    &self.last_scrollback_selection_boundaries,
+                    &whole_span.0,
+                    &whole_span.1,
+                    Some(idx),
+                )
+                .join("\n");
+                if !piece.is_empty() {
+                    parts.push(piece);
+                }
+                continue;
+            }
+            if self.scrollback.entry_content_hidden_by_group(abs_idx) {
                 continue;
             }
 
@@ -1152,7 +1367,7 @@ impl AgentView {
                 raw: entry.raw,
                 max_lines: None,
                 appearance: appearance.clone(),
-                is_selected: self.scrollback.selected() == Some(idx),
+                is_selected: self.scrollback.selected() == Some(abs_idx),
                 cwd: Some(self.session.cwd.clone()),
             };
 
@@ -4133,5 +4348,378 @@ mod tests {
         drag.anchor_content_width = Some(30);
         let scrolled_out = agent.reconstruct_drag_copy(&drag).expect("scrolled out").0;
         assert_eq!(scrolled_out, in_view);
+    }
+
+    fn press(agent: &mut AgentView, code: crossterm::event::KeyCode) {
+        let key = crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+        let _ = agent.handle_input(&Event::Key(key), &ActionRegistry::defaults());
+    }
+
+    /// Keyboard `y` across blocks copies what the highlight shows: a hidden thinking block between the endpoints never reaches the clipboard.
+    #[test]
+    fn keyboard_y_across_a_hidden_neighbour_copies_only_the_visible_lines() {
+        use crossterm::event::KeyCode;
+        let show_thinking = crate::appearance::cache::load_show_thinking_blocks();
+        crate::appearance::cache::set_show_thinking_blocks(false);
+        let mut agent = make_agent();
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("alpha"));
+        agent
+            .scrollback
+            .push_block(RenderBlock::thinking("HIDDEN_THOUGHT stays private"));
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("bravo"));
+        agent.vim_mode = true;
+        agent.active_pane = AgentPane::Scrollback;
+        let area = Rect::new(0, 0, 60, 24);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        let _ = agent.draw(
+            area,
+            &mut buf,
+            &ActionRegistry::defaults(),
+            &mut crate::scrollback::render::ScratchBuffer::new(),
+            None,
+            false,
+            crate::app::agent_view::BannerSlotParams::none(),
+            &crate::app::bundle::BundleState::default(),
+            false,
+            false,
+            &mut Vec::new(),
+            crate::app::agent_view::AppRenderParams::default(),
+        );
+        agent.scrollback.set_selected(Some(0));
+        press(&mut agent, KeyCode::Char('v'));
+        for _ in 0..20 {
+            if agent
+                .persistent_text_selection
+                .and_then(|s| s.head_range)
+                .is_some_and(|(entry, _)| entry == 2)
+            {
+                break;
+            }
+            press(&mut agent, KeyCode::Down);
+        }
+        crate::clipboard::test_support::capture_text_copies();
+        press(&mut agent, KeyCode::Char('y'));
+        let copies = crate::clipboard::test_support::take_text_copies();
+        crate::appearance::cache::set_show_thinking_blocks(show_thinking);
+        assert_eq!(copies, vec!["alpha\nbravo".to_string()]);
+    }
+
+    /// alpha / hidden thinking / bravo, drawn; returns the agent with the thinking toggle off and the prior toggle value.
+    fn agent_with_hidden_thought_between(middle: Vec<RenderBlock>) -> (AgentView, bool) {
+        let show_thinking = crate::appearance::cache::load_show_thinking_blocks();
+        crate::appearance::cache::set_show_thinking_blocks(false);
+        let mut agent = make_agent();
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("alpha"));
+        for block in middle {
+            agent.scrollback.push_block(block);
+        }
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("bravo"));
+        agent.pane_areas.scrollback = Rect::new(0, 0, 80, 30);
+        agent.active_pane = AgentPane::Scrollback;
+        let _ = render_agent_scrollback(&mut agent, 80, 30);
+        (agent, show_thinking)
+    }
+
+    /// Mouse drag across a hidden thinking block copies only the visible entries, through mouse-up to the clipboard.
+    #[test]
+    fn drag_across_a_hidden_thinking_block_copies_only_the_visible_entries() {
+        let (mut agent, show_thinking) =
+            agent_with_hidden_thought_between(vec![RenderBlock::thinking(
+                "HIDDEN_THOUGHT stays private",
+            )]);
+        let from = text_pos(&agent, "alpha", 0);
+        let to = text_pos(&agent, "bravo", 4);
+        let _ = drag_between(&mut agent, from, to);
+        crate::clipboard::test_support::capture_text_copies();
+        let _ = agent.handle_input(
+            &Event::Mouse(mouse_up(to.0, to.1)),
+            &ActionRegistry::defaults(),
+        );
+        let copies = crate::clipboard::test_support::take_text_copies();
+        crate::appearance::cache::set_show_thinking_blocks(show_thinking);
+        assert_eq!(copies, vec!["alpha\nbravo".to_string()]);
+    }
+
+    /// A drag that autoscrolled past the screen still copies the off-screen text of visible entries, and still skips hidden thinking.
+    #[test]
+    fn autoscrolled_drag_copies_off_screen_visible_text_but_not_hidden_thinking() {
+        let (mut agent, show_thinking) = agent_with_hidden_thought_between(vec![
+            RenderBlock::thinking("FIRST_HIDDEN_THOUGHT"),
+            RenderBlock::agent_message("middle words here"),
+            RenderBlock::thinking("SECOND_HIDDEN_THOUGHT"),
+        ]);
+        let from = text_pos(&agent, "alpha", 0);
+        let to = text_pos(&agent, "bravo", 4);
+        let _ = drag_between(&mut agent, from, to);
+        // Every block scrolled out of the frame before mouse-up
+        agent.last_scrollback_selection_model = ResolvedSelectionModel::default();
+        crate::clipboard::test_support::capture_text_copies();
+        assert!(agent.finish_text_drag(), "the drag copies");
+        let copies = crate::clipboard::test_support::take_text_copies();
+        crate::appearance::cache::set_show_thinking_blocks(show_thinking);
+        assert_eq!(copies, vec!["alpha\nmiddle words here\nbravo".to_string()]);
+    }
+
+    /// Drag alpha -> bravo across a truncated group of six collapsed `!` commands (max_visible 3) and release.
+    /// `invalidate` drops the layout cache between the drag and mouse-up, as an entry update before the next draw does.
+    /// Returns what reached the clipboard and the on-screen text of the span.
+    fn truncated_group_drag_copy(invalidate: bool) -> (Vec<String>, String) {
+        let mut agent = make_agent();
+        let mut appearance = agent.scrollback.appearance().clone();
+        appearance.scrollback.display.group_max_visible = 3;
+        agent.scrollback.set_appearance(appearance.clone());
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("alpha"));
+        for command in [
+            "hidden_cmd_0",
+            "hidden_cmd_1",
+            "hidden_cmd_2",
+            "shown_cmd_3",
+            "shown_cmd_4",
+            "shown_cmd_5",
+        ] {
+            agent.scrollback.push_plain_tool_row(command);
+        }
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("bravo"));
+        agent.pane_areas.scrollback = Rect::new(0, 0, 80, 30);
+        agent.active_pane = AgentPane::Scrollback;
+        let _ = render_agent_scrollback(&mut agent, 80, 30);
+        assert!(
+            agent.scrollback.entry_content_hidden_by_group(2),
+            "setup: the group is truncated"
+        );
+        let from = text_pos(&agent, "alpha", 0);
+        let to = text_pos(&agent, "bravo", 4);
+        let drag = drag_between(&mut agent, from, to);
+        let on_screen = reconstruct_cross_range_selection_text_with_boundaries(
+            &agent.last_scrollback_selection_model,
+            &agent.last_scrollback_selection_boundaries,
+            drag.anchor,
+            drag.head,
+        )
+        .expect("on-screen text");
+        if invalidate {
+            agent.scrollback.set_appearance(appearance);
+            assert!(agent.scrollback.get_cached_entry_layouts().is_none());
+        }
+        crate::clipboard::test_support::capture_text_copies();
+        let _ = agent.handle_input(
+            &Event::Mouse(mouse_up(to.0, to.1)),
+            &ActionRegistry::defaults(),
+        );
+        (
+            crate::clipboard::test_support::take_text_copies(),
+            on_screen,
+        )
+    }
+
+    /// A drag across a truncated command group copies what the fold shows: never the commands behind the "N more" header or at height 0.
+    #[test]
+    fn drag_across_a_truncated_command_group_copies_only_what_the_fold_shows() {
+        let (copies, on_screen) = truncated_group_drag_copy(false);
+        assert_eq!(
+            on_screen,
+            "alpha\nRan 3 commands\nshown_cmd_3\nshown_cmd_4\nshown_cmd_5\nbravo"
+        );
+        assert_eq!(copies, vec![on_screen]);
+    }
+
+    /// A block drag released after the layout cache was dropped copies neither hidden thinking nor the commands behind a fold.
+    #[test]
+    fn block_drag_released_after_the_layout_was_dropped_copies_no_hidden_text() {
+        let show_thinking = crate::appearance::cache::load_show_thinking_blocks();
+        crate::appearance::cache::set_show_thinking_blocks(false);
+        let mut agent = make_agent();
+        let mut appearance = agent.scrollback.appearance().clone();
+        appearance.scrollback.display.group_max_visible = 3;
+        agent.scrollback.set_appearance(appearance.clone());
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("alpha"));
+        agent
+            .scrollback
+            .push_block(RenderBlock::thinking("HIDDEN_THOUGHT stays private"));
+        for command in [
+            "hidden_cmd_0",
+            "hidden_cmd_1",
+            "hidden_cmd_2",
+            "shown_cmd_3",
+            "shown_cmd_4",
+            "shown_cmd_5",
+        ] {
+            agent.scrollback.push_plain_tool_row(command);
+        }
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("bravo"));
+        agent.pane_areas.scrollback = Rect::new(0, 0, 80, 30);
+        agent.active_pane = AgentPane::Scrollback;
+        let _ = render_agent_scrollback(&mut agent, 80, 30);
+        agent.scrollback.set_appearance(appearance);
+        assert!(agent.scrollback.get_cached_entry_layouts().is_none());
+        agent.block_drag_selection = Some(crate::scrollback::text_selection::ActiveBlockDrag {
+            anchor_entry_idx: 0,
+            head_entry_idx: agent.scrollback.len() - 1,
+        });
+        crate::clipboard::test_support::capture_text_copies();
+        let _ = agent.finish_block_drag();
+        let copies = crate::clipboard::test_support::take_text_copies();
+        crate::appearance::cache::set_show_thinking_blocks(show_thinking);
+        assert_eq!(
+            copies,
+            vec![
+                "alpha\n\nRan 3 commands\n\nshown_cmd_3\n\nshown_cmd_4\n\nshown_cmd_5\n\nbravo"
+                    .to_string()
+            ]
+        );
+    }
+
+    /// With the layout cache dropped before mouse-up the fold is unknown, so the copy fails closed to the on-screen lines.
+    #[test]
+    fn drag_released_after_the_layout_was_dropped_still_hides_folded_commands() {
+        let (copies, on_screen) = truncated_group_drag_copy(true);
+        assert_eq!(
+            copies,
+            vec!["alpha\nRan 3 commands\nshown_cmd_3\nshown_cmd_4\nshown_cmd_5\nbravo".to_string()]
+        );
+        assert_eq!(copies, vec![on_screen]);
+    }
+
+    /// W-TUI-116: in vim mode `v` starts a line selection in the scrollback, Down twice extends it, `y` copies the three lines.
+    #[test]
+    fn keyboard_v_down_down_y_copies_three_scrollback_lines() {
+        use crossterm::event::KeyCode;
+        let mut agent = agent_with_range_lines(&[
+            (0, "one", None),
+            (1, "two", None),
+            (2, "three", None),
+            (3, "four", None),
+        ]);
+        agent.vim_mode = true;
+        agent.active_pane = AgentPane::Scrollback;
+        press(&mut agent, KeyCode::Char('v'));
+        let sel = agent
+            .persistent_text_selection
+            .expect("v starts a selection");
+        assert_eq!((sel.anchor.block_line_idx, sel.head.block_line_idx), (0, 0));
+        press(&mut agent, KeyCode::Down);
+        press(&mut agent, KeyCode::Down);
+        let sel = agent.persistent_text_selection.expect("Down extends it");
+        assert_eq!((sel.anchor.block_line_idx, sel.head.block_line_idx), (0, 2));
+        assert!(
+            !agent.tick_selection_highlight(),
+            "a keyboard selection stays painted while it is extended"
+        );
+        assert!(agent.toast.is_none());
+        press(&mut agent, KeyCode::Char('y'));
+        assert!(agent.keyboard_selection.is_none(), "y ends the selection");
+        assert!(agent.toast.is_some(), "y copies");
+        let sel = agent
+            .persistent_text_selection
+            .expect("the copied lines stay highlighted");
+        let hit = |e: SelectionEndpoint| RangeHit {
+            entry_idx: 0,
+            range_id: 0,
+            block_line_idx: e.block_line_idx,
+            col_within_range: e.col_within_range,
+        };
+        let drag = ActiveTextDrag {
+            anchor: hit(sel.anchor),
+            head: hit(sel.head),
+            kind: SelectionKind::Linear,
+            anchor_content_width: None,
+        };
+        let (text, _) = agent.reconstruct_drag_copy(&drag).expect("copy text");
+        assert_eq!(text, "one\ntwo\nthree");
+    }
+
+    /// Without vim mode `v` is typing: it never starts a selection.
+    #[test]
+    fn keyboard_v_without_vim_mode_starts_no_selection() {
+        let mut agent = agent_with_range_lines(&[(0, "one", None), (1, "two", None)]);
+        agent.vim_mode = false;
+        agent.active_pane = AgentPane::Scrollback;
+        press(&mut agent, crossterm::event::KeyCode::Char('v'));
+        assert!(agent.keyboard_selection.is_none());
+        assert!(agent.persistent_text_selection.is_none());
+    }
+
+    /// W-TUI-116 on a drawn transcript: the selection crosses blocks, copies every line it covers, and ends when focus leaves.
+    #[test]
+    fn keyboard_selection_crosses_blocks_on_a_drawn_transcript() {
+        use crossterm::event::KeyCode;
+        let mut agent = make_agent();
+        for word in ["alpha", "bravo", "charlie"] {
+            agent.scrollback.push_block(RenderBlock::user_prompt(word));
+        }
+        agent.vim_mode = true;
+        agent.active_pane = AgentPane::Scrollback;
+        let area = Rect::new(0, 0, 60, 24);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        let _ = agent.draw(
+            area,
+            &mut buf,
+            &ActionRegistry::defaults(),
+            &mut crate::scrollback::render::ScratchBuffer::new(),
+            None,
+            false,
+            crate::app::agent_view::BannerSlotParams::none(),
+            &crate::app::bundle::BundleState::default(),
+            false,
+            false,
+            &mut Vec::new(),
+            crate::app::agent_view::AppRenderParams::default(),
+        );
+        let last_entry = agent
+            .last_scrollback_selection_model
+            .ranges
+            .iter()
+            .map(|r| r.entry_idx)
+            .max()
+            .expect("the draw resolved selectable lines");
+        // `v` starts on the selected entry (the newest is selected after a push)
+        agent.scrollback.set_selected(Some(0));
+        press(&mut agent, KeyCode::Char('v'));
+        let anchor_entry = agent
+            .persistent_text_selection
+            .expect("v starts it")
+            .entry_idx;
+        assert_eq!(anchor_entry, 0);
+        for _ in 0..20 {
+            if agent
+                .persistent_text_selection
+                .and_then(|s| s.head_range)
+                .is_some_and(|(entry, _)| entry == last_entry)
+            {
+                break;
+            }
+            press(&mut agent, KeyCode::Down);
+        }
+        let sel = agent.persistent_text_selection.expect("selection held");
+        let (head_entry, _) = sel.head_range.expect("the selection crosses blocks");
+        assert!(head_entry > anchor_entry);
+        crate::clipboard::test_support::capture_text_copies();
+        press(&mut agent, KeyCode::Char('y'));
+        let copies = crate::clipboard::test_support::take_text_copies();
+        assert!(agent.toast.is_some(), "y copies");
+        assert_eq!(copies, vec!["alpha\nbravo\ncharlie".to_string()]);
+        press(&mut agent, KeyCode::Char('v'));
+        assert!(agent.keyboard_selection.is_some());
+        agent.set_active_pane(AgentPane::Prompt, true);
+        assert!(
+            agent.keyboard_selection.is_none(),
+            "leaving the scrollback ends it"
+        );
     }
 }

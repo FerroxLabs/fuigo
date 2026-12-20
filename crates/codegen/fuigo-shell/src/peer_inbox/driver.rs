@@ -59,8 +59,13 @@ pub(crate) fn default_admission(is_subagent: bool) -> Option<PeerAdmissionConfig
     )
 }
 
+pub(crate) fn direct_pager() -> bool {
+    DRIVER.get() == Some(&Driver::Pager)
+}
+
 fn arm_as(driver: Driver) {
-    if peer_messaging_enabled() {
+    // Either flag runs the host (F1 lane A); `default_admission` still opts sessions in only with peer messaging on.
+    if super::host::host_runs() {
         let _ = DRIVER.set(driver);
         super::host::global().arm(crate::util::fuigo_home::fuigo_home());
     }
@@ -131,6 +136,9 @@ pub(crate) struct RemoteAttachGuard(());
 /// Set the fact (the leader calls this where it installs the relay connection). Dropping the guard clears it.
 pub(crate) fn attach_remote() -> RemoteAttachGuard {
     adjust_attached(true);
+    if let Some(inbox) = super::host::global().inbox() {
+        inbox.directory().invalidate_machine_routes();
+    }
     RemoteAttachGuard(())
 }
 
@@ -350,5 +358,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The body of the top-level `fn` whose signature starts with `sig` (up to its closing `}` at column 0).
+    fn fn_body<'a>(text: &'a str, sig: &str) -> &'a str {
+        let at = text.find(sig).unwrap_or_else(|| panic!("{sig} not found"));
+        let len = text[at..].find("\n}\n").expect("fn end");
+        &text[at..at + len]
+    }
+
+    /// An entry point that starts an `MvpAgent` arms the host with no driver and serves the registry, as `fuigo -p` and
+    /// stdio do. It never arms as the pager or the leader.
+    fn assert_arms_without_a_driver(file: &str, text: &str, sig: &str) {
+        let body = fn_body(text, sig);
+        assert!(
+            body.contains("arm_peer_host()"),
+            "{file} {sig}: never arms the peer host"
+        );
+        assert!(
+            body.contains("serve_session_registry()"),
+            "{file} {sig}: never serves the registry"
+        );
+        assert!(
+            !body.contains("arm_peer_host_pager") && !body.contains("arm_peer_host_leader"),
+            "{file} {sig}: arms with a driver"
+        );
+    }
+
+    /// R-25 (b): `fuigo agent headless`.
+    #[test]
+    fn agent_headless_arms_without_a_driver_and_serves_the_registry() {
+        assert_arms_without_a_driver(
+            "app.rs",
+            include_str!("../agent/app.rs"),
+            "pub async fn run_headless(",
+        );
+    }
+
+    /// R-25 (c): `fuigo agent serve`.
+    #[test]
+    fn agent_serve_arms_without_a_driver_and_serves_the_registry() {
+        assert_arms_without_a_driver(
+            "server.rs",
+            include_str!("../agent/server.rs"),
+            "async fn run_persistent_agent(",
+        );
+        let stdio = fn_body(
+            include_str!("../agent/app.rs"),
+            "pub async fn run_stdio_agent(",
+        );
+        assert!(stdio.contains("arm_peer_host()") && !stdio.contains("arm_peer_host_pager"));
+    }
+
+    /// A process armed with no driver (headless, `agent serve`, stdio ACP) admits no session for inbound messages, even
+    /// with peer messaging on. Nothing in this test binary arms the pager or the leader, so `DRIVER` stays unset.
+    #[test]
+    fn a_driverless_process_admits_no_session() {
+        let _flag = crate::session::peer_message::force_peer_messaging_for_test(true);
+        assert!(DRIVER.get().is_none(), "a test armed a driver");
+        assert!(default_admission(false).is_none());
+        assert!(default_admission(true).is_none());
+        // The no-driver arm never sets one.
+        let arm = fn_body(include_str!("host.rs"), "pub fn arm_peer_host(");
+        assert!(!arm.contains("DRIVER") && !arm.contains("arm_as"), "{arm}");
     }
 }

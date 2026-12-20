@@ -25,6 +25,8 @@ use crate::client::{
 const STATIC_CLIENT_HEADERS: &[(&str, &str)] = &[
     ("content-type", "application/json"),
     ("accept", "text/event-stream"),
+    crate::client::OPENROUTER_ATTRIBUTION_HEADERS[0],
+    crate::client::OPENROUTER_ATTRIBUTION_HEADERS[1],
     (
         crate::client::ANTHROPIC_VERSION_HEADER,
         crate::client::ANTHROPIC_VERSION,
@@ -234,6 +236,31 @@ mod tests {
             );
         }
         req
+    }
+
+    #[test]
+    fn only_exact_openrouter_attribution_pairs_are_public() {
+        let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let url = "https://github.com/FerroxLabs/fuigo";
+        let title = "Fuigo";
+        clear_for_tests();
+        assert!(is_static_client_header("HTTP-Referer", url));
+        assert!(is_static_client_header("X-OpenRouter-Title", title));
+        assert!(!is_static_client_header("HTTP-Referer", title));
+        assert!(!is_static_client_header("X-OpenRouter-Title", url));
+        record_request(
+            &request("https://openrouter.ai/api/v1", &[("http-referer", url)]),
+            &[],
+        );
+        assert!(scrub(url) == url, "the public attribution URL was scrubbed");
+
+        clear_for_tests();
+        record_request(
+            &request("https://openrouter.ai/api/v1", &[("x-api-key", url)]),
+            &[],
+        );
+        assert!(scrub(url) == "<redacted>", "the credential value survived");
+        clear_for_tests();
     }
 
     #[test]

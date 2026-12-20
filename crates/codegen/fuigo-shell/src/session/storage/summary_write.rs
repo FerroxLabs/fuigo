@@ -43,7 +43,7 @@ impl CounterOp {
 /// Each `None` leaves the existing value unchanged (matches the legacy `update_current_model` behavior).
 #[derive(Debug, Clone)]
 pub(crate) struct ModelPatch {
-    pub model_id: acp::ModelId,
+    pub model_id: Option<acp::ModelId>,
     pub agent_name: Option<String>,
     pub reasoning_effort: Option<Option<ReasoningEffort>>,
     pub context_window: Option<Option<std::num::NonZeroU64>>,
@@ -75,6 +75,7 @@ pub(crate) struct SummaryPatch {
     pub chat_format_version: Option<u8>,
     pub trace_turn: Option<TraceTurnPatch>,
     pub model: Option<ModelPatch>,
+    pub initial_tools: Option<(String, crate::session::tool_policy::ToolPolicy)>,
     pub git_head: Option<GitHeadPatch>,
     pub collection_id: Option<String>,
     /// Set the session title unconditionally (last-writer-wins).
@@ -85,6 +86,9 @@ pub(crate) struct SummaryPatch {
     /// Used by automatic LLM title generation so it never overwrites a title the user set via `/rename`.
     /// Ignored when `generated_title` is also set.
     pub generated_title_if_absent: Option<String>,
+    /// A saved /btw answer on a session that is still an unused husk (no messages, no title): a short line from the question
+    /// goes into `session_summary` only, so lists show the session. `generated_title` stays empty for the first real prompt's title.
+    pub side_summary_if_husk: Option<String>,
     /// Overwrite an existing *auto* title with a freshly regenerated one, but never a manual `/rename`.
     /// Used by the early-session title refresh (turns 3 and 6).
     /// Ignored when `generated_title` (manual) is also set.
@@ -107,6 +111,15 @@ pub(crate) struct SummaryPatch {
     pub session_kind_if_absent: Option<String>,
     /// 1.0.36 item a: stamp the launch policy marker (set, never cleared).
     pub permission_policy: Option<fuigo_workspace::permission::launch_policy::PolicyBinding>,
+    /// R-98, R-103(2): record each missing instruction cutoff as the summary's `created_at` (the pre-upgrade behaviour).
+    pub rule_cutoffs_if_absent: bool,
+    /// R-103(3): a tree recreated for the session: its project cutoff becomes this copy time, for this root.
+    pub project_rules_copied: Option<(DateTime<Utc>, String)>,
+    pub model_pinned: Option<bool>,
+    /// R-132: whether the last model switch was automatic (`last_switch_auto`).
+    pub auto_window: Option<bool>,
+    /// F3-SNAP-14 (R-87): the session's approval mode (last-writer-wins).
+    pub permission_mode: Option<String>,
 }
 
 impl Summary {
@@ -153,9 +166,17 @@ impl Summary {
                 }
             }
         }
+        if let Some((name, tools)) = &patch.initial_tools {
+            self.agent_name = Some(name.clone());
+            self.session_tool_policy = tools.clone();
+        }
         if let Some(model) = &patch.model {
-            self.current_model_id = model.model_id.clone();
-            if let Some(agent_name) = &model.agent_name {
+            if let Some(model_id) = &model.model_id {
+                self.current_model_id = model_id.clone();
+            }
+            if let Some(agent_name) = &model.agent_name
+                && self.session_tool_policy.grant().is_none()
+            {
                 self.agent_name = Some(agent_name.clone());
             }
             if let Some(reasoning_effort) = &model.reasoning_effort {
@@ -188,6 +209,23 @@ impl Summary {
         if let Some(binding) = &patch.permission_policy {
             self.permission_policy = Some(binding.clone());
         }
+        if patch.rule_cutoffs_if_absent {
+            self.rules_cutoff.get_or_insert(self.created_at);
+            self.project_rules_cutoff.get_or_insert(self.created_at);
+        }
+        if let Some((at, root)) = &patch.project_rules_copied {
+            self.project_rules_cutoff = Some(*at);
+            self.project_rules_root = Some(root.clone());
+        }
+        if let Some(pinned) = patch.model_pinned {
+            self.model_pinned = pinned;
+        }
+        if let Some(auto) = patch.auto_window {
+            self.auto_window = auto;
+        }
+        if let Some(mode) = &patch.permission_mode {
+            self.permission_mode = Some(mode.clone());
+        }
         let mut absent_title_applied = false;
         if patch.reset_title_to_auto {
             // Gate on a real pin (`manual_title_opt`), not a stale flag over a blank `generated_title`
@@ -198,7 +236,9 @@ impl Summary {
                 // Blank both fields so `display_title()` is empty and `set_generated_title_if_absent` can adopt again
                 // A leftover pre-rename auto title in `session_summary` would otherwise pin display forever
                 self.session_summary.clear();
+                self.side_title = false;
             }
+            // A side line is no manual pin: its marker stays, so the next real title still replaces it
             self.title_is_manual = false;
             self.updated_at = now;
             return cleared_manual;
@@ -214,12 +254,21 @@ impl Summary {
             }
         } else if let Some(title) = &patch.generated_title_if_absent {
             // Auto-generated titles defer to any title already present, so a manual `/rename` is never overwritten by a racing LLM title
-            if self.display_title().trim().is_empty() {
-                self.set_title(title);
+            // A summary left by a saved side answer (no generated title, never pinned) is not a title: the first prompt's own replaces it
+            // The message count cannot tell them apart: a prompt's buffered counters are folded in before its title lands
+            if self.display_title().trim().is_empty() || self.side_title {
+                self.set_title_overwrite(title);
                 // Defensive: an adopted auto title is never manual.
                 self.title_is_manual = false;
                 absent_title_applied = true;
             }
+        }
+        if let Some(line) = &patch.side_summary_if_husk
+            && self.num_messages == 0
+            && self.display_title().trim().is_empty()
+        {
+            self.session_summary = line.clone();
+            self.side_title = true;
         }
         self.updated_at = now;
         absent_title_applied
@@ -228,6 +277,7 @@ impl Summary {
     /// Set `generated_title`, mirroring into `session_summary` while that field is still empty.
     /// Older clients that only read `session_summary` then see the title too.
     fn set_title(&mut self, title: &str) {
+        self.side_title = false;
         self.generated_title = Some(title.to_owned());
         if self.session_summary.is_empty() {
             self.session_summary = title.to_owned();
@@ -237,6 +287,7 @@ impl Summary {
     /// Replace an auto title with a refreshed one, updating the mirrored `session_summary` too so older clients that only read it see the new title.
     /// Only called for non-manual titles, so no manual `/rename` is overwritten.
     fn set_title_overwrite(&mut self, title: &str) {
+        self.side_title = false;
         self.generated_title = Some(title.to_owned());
         self.session_summary = title.to_owned();
     }
@@ -398,6 +449,14 @@ fn read_modify_write(
     patch: &SummaryPatch,
 ) -> io::Result<bool> {
     let mut summary = read_summary(summary_path)?;
+    if patch.initial_tools.is_some()
+        && !matches!(
+            summary.session_tool_policy,
+            crate::session::tool_policy::ToolPolicy::Pending
+        )
+    {
+        return Err(io::Error::other("session tool policy already initialized"));
+    }
     let absent_title_applied = summary.apply_patch(patch, Utc::now());
     write_summary_atomic(writer, summary_path, &summary)?;
     Ok(absent_title_applied)
@@ -489,9 +548,10 @@ mod tests {
     use tempfile::TempDir;
     use tokio::sync::Barrier;
 
+    /// A new session id each time: a process has one writer per id, so tests that share an id wait for each other.
     fn test_info() -> Info {
         Info {
-            id: acp::SessionId::new("concurrent-summary-test"),
+            id: acp::SessionId::new(format!("concurrent-summary-test-{}", uuid::Uuid::new_v4())),
             cwd: "/test".into(),
         }
     }
@@ -586,6 +646,62 @@ mod tests {
             .await
             .unwrap();
         (adapter, info, session_dir.join("summary.json"))
+    }
+
+    #[tokio::test]
+    async fn r330_interrupted_creation_and_concurrent_patches() {
+        use crate::session::tool_policy::ToolPolicy;
+        let dir = TempDir::new().unwrap();
+        let (adapter, info, path) = new_session(&dir).await;
+        let reopened = adapter
+            .init_session(&info, acp::ModelId::new("other"))
+            .await
+            .unwrap();
+        assert!(matches!(reopened.session_tool_policy, ToolPolicy::Pending));
+        let notices = fuigo_config::key_naming::NoticeScope::new();
+        assert!(
+            notices
+                .run(ToolPolicy::interrupted)
+                .has_empty_curated_toolset()
+        );
+        let notes = notices.notes();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("creation was interrupted"));
+        let writer = writer_of(&adapter, &info);
+        let stamp = SummaryPatch {
+            initial_tools: Some((
+                "custom".into(),
+                ToolPolicy::Restricted {
+                    denied: vec!["run_terminal_cmd".into()],
+                    grant: Arc::new(ToolPolicy::empty("custom").profile_grant().unwrap()),
+                },
+            )),
+            ..Default::default()
+        };
+        let other = writer.clone();
+        let patch = tokio::task::spawn_blocking(move || {
+            apply_patch_locked(
+                &other,
+                &SummaryPatch {
+                    generated_title: Some("parallel".into()),
+                    model: Some(ModelPatch {
+                        model_id: Some(acp::ModelId::new("other")),
+                        agent_name: Some("codex".into()),
+                        reasoning_effort: None,
+                        context_window: None,
+                    }),
+                    ..Default::default()
+                },
+            )
+        });
+        apply_patch_locked(&writer, &stamp).unwrap();
+        patch.await.unwrap().unwrap();
+        assert!(apply_patch_locked(&writer, &stamp).is_err());
+        let saved = read_summary(&path).unwrap();
+        assert_eq!(saved.generated_title.as_deref(), Some("parallel"));
+        assert_eq!(saved.agent_name.as_deref(), Some("custom"));
+        let grant = saved.session_tool_policy.grant().unwrap();
+        assert!(!grant.inject_default_tools && grant.declared_ids.is_empty());
     }
 
     /// Auto title generation writes (and reports `true`) when the session has no title yet, mirroring into `session_summary` for old clients.
@@ -1133,5 +1249,125 @@ mod tests {
         };
         assert_eq!(fresh.worktree_label.as_deref(), Some("fix-bug"));
         assert_eq!(std::fs::read(&summary_path).unwrap(), bytes_after_first);
+    }
+
+    fn side_entry(info: &Info, question: &str) -> crate::session::persistence::BtwEntry {
+        serde_json::from_value(serde_json::json!({
+            "btwSessionId": "btw-1",
+            "parentSessionId": info.id,
+            "askedAt": "2026-01-01T12:00:00Z",
+            "question": question,
+            "answer": "fine",
+            "model": "test-model",
+            "success": true,
+        }))
+        .unwrap()
+    }
+
+    /// Edits a summary in a test-owned directory; no session writer runs there.
+    fn edit_summary_file(path: &std::path::Path, edit: impl FnOnce(&mut serde_json::Value)) {
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        edit(&mut raw);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "test fixture: edits a summary in a test-owned directory; no session writer runs there"
+        )]
+        std::fs::write(path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    }
+
+    /// The side line is stored with a marker, so a restart (a fresh read of the file) still lets the real title replace it,
+    /// even after the first prompt's message count was written and before its title landed.
+    #[tokio::test]
+    async fn a_side_title_is_marked_on_disk_and_the_real_title_replaces_it_after_a_reload() {
+        let dir = TempDir::new().unwrap();
+        let (adapter, info, path) = new_session(&dir).await;
+        adapter
+            .append_btw(&info, &side_entry(&info, "what is the status?"))
+            .await
+            .unwrap();
+        let side = read_summary(&path).unwrap();
+        assert!(side.side_title);
+        assert_eq!(side.display_title(), "what is the status?");
+
+        edit_summary_file(&path, |raw| raw["num_messages"] = serde_json::json!(1));
+        let reloaded = read_summary(&path).unwrap();
+        assert!(!reloaded.has_real_title(), "the generator must still run");
+        assert!(
+            adapter
+                .set_generated_title_if_absent(&info, "Fix the build".into())
+                .await
+                .unwrap()
+        );
+        let titled = read_summary(&path).unwrap();
+        assert_eq!(titled.display_title(), "Fix the build");
+        assert!(!titled.side_title && titled.has_real_title());
+    }
+
+    /// A manual title clears the marker and is never replaced; a title that is not a side line (a pulled automatic one,
+    /// or any file written before the marker existed) is never replaced either.
+    #[tokio::test]
+    async fn only_a_marked_side_title_is_replaceable() {
+        let dir = TempDir::new().unwrap();
+        let (adapter, info, path) = new_session(&dir).await;
+        adapter
+            .append_btw(&info, &side_entry(&info, "side"))
+            .await
+            .unwrap();
+        adapter
+            .update_session_title(&info, "Mine".into())
+            .await
+            .unwrap();
+        let manual = read_summary(&path).unwrap();
+        assert!(!manual.side_title && manual.title_is_manual);
+        assert!(
+            !adapter
+                .set_generated_title_if_absent(&info, "Auto".into())
+                .await
+                .unwrap()
+        );
+
+        let dir = TempDir::new().unwrap();
+        let (adapter, info, path) = new_session(&dir).await;
+        edit_summary_file(&path, |raw| {
+            raw["session_summary"] = serde_json::json!("Pulled automatic title");
+        });
+        assert!(!read_summary(&path).unwrap().side_title);
+        assert!(
+            !adapter
+                .set_generated_title_if_absent(&info, "Other".into())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            read_summary(&path).unwrap().display_title(),
+            "Pulled automatic title"
+        );
+    }
+    /// `/rename --auto` on a session whose title is a side line has no manual pin to clear, so it keeps the marker
+    /// and the next real title still replaces the side line.
+    #[tokio::test]
+    async fn reset_to_auto_keeps_the_side_marker_when_no_manual_title_was_cleared() {
+        let dir = TempDir::new().unwrap();
+        let (adapter, info, path) = new_session(&dir).await;
+        adapter
+            .append_btw(&info, &side_entry(&info, "what is the status?"))
+            .await
+            .unwrap();
+        assert!(!adapter.reset_title_to_auto(&info).await.unwrap());
+        let after = read_summary(&path).unwrap();
+        assert!(after.side_title, "the marker must survive");
+        assert_eq!(after.display_title(), "what is the status?");
+
+        edit_summary_file(&path, |raw| raw["num_messages"] = serde_json::json!(1));
+        assert!(
+            adapter
+                .set_generated_title_if_absent(&info, "Fix the build".into())
+                .await
+                .unwrap()
+        );
+        let titled = read_summary(&path).unwrap();
+        assert_eq!(titled.display_title(), "Fix the build");
+        assert!(!titled.side_title);
     }
 }

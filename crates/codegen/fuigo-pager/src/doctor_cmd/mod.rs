@@ -9,6 +9,8 @@ mod human;
 mod json;
 mod report;
 
+pub(crate) use report::{SystemFacts, system_facts};
+
 pub const SCHEMA_VERSION: &str = "1";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, clap::Args)]
@@ -21,6 +23,10 @@ pub struct DoctorArgs {
     /// headers and environment values are left out.
     #[arg(long, conflicts_with = "json")]
     pub report: bool,
+    /// With `--report`: also save the report and a redacted trace of this folder's latest session as a ZIP under
+    /// ~/.fuigo/diagnostics/ (readable only by you). Nothing is uploaded.
+    #[arg(long, requires = "report")]
+    pub zip: bool,
     #[command(subcommand)]
     pub command: Option<DoctorCommand>,
 }
@@ -42,9 +48,10 @@ pub struct FixArgs {
 
 pub fn run(args: DoctorArgs) -> Result<()> {
     match args.command {
-        None if args.report => {
-            run_markdown_report(&mut fuigo_tty_utils::best_effort_stdout::display_stdout())
-        }
+        None if args.report => run_markdown_report(
+            args.zip,
+            &mut fuigo_tty_utils::best_effort_stdout::display_stdout(),
+        ),
         None => run_report(
             args.json,
             &mut fuigo_tty_utils::best_effort_stdout::display_stdout(),
@@ -60,22 +67,125 @@ pub fn run(args: DoctorArgs) -> Result<()> {
 
 pub fn run_with_writer(args: DoctorArgs, writer: &mut impl Write) -> Result<()> {
     match args.command {
-        None if args.report => run_markdown_report(writer),
+        None if args.report => run_markdown_report(args.zip, writer),
         None => run_report(args.json, writer),
         Some(_) => anyhow::bail!("Doctor fixes require interactive input and output."),
     }
 }
 
-/// `fuigo doctor --report`: the Markdown summary, printed and nothing else.
-fn run_markdown_report(writer: &mut impl Write) -> Result<()> {
+/// `fuigo doctor --report`: the Markdown summary, printed; with `--zip` also saved locally with a redacted trace.
+fn run_markdown_report(zip: bool, writer: &mut impl Write) -> Result<()> {
     let san = report::Sanitizer::from_env();
-    write!(writer, "{}", report::render(&report::collect(), &san))?;
+    let text = report::render(&report::collect(), &san);
+    write!(writer, "{text}")?;
+    if zip {
+        let dir = fuigo_dirs::fuigo_home().join("diagnostics");
+        let trace = latest_session_trace();
+        if let Err(why) = &trace {
+            fuigo_tty_utils::cli_eprintln!("No session trace in the ZIP ({why}); report only");
+        }
+        let (id, bytes) = match trace {
+            Ok((id, bytes)) => (Some(id), Some(bytes)),
+            Err(_) => (None, None),
+        };
+        let path = write_diagnostic_zip(&dir, &text, bytes.as_deref())?;
+        let with = id.map_or(String::new(), |id| {
+            format!(" with the trace of session {id}")
+        });
+        fuigo_tty_utils::cli_eprintln!(
+            "Saved {}{with} (local only; nothing was uploaded)",
+            fuigo_tty_utils::untrusted(path.display())
+        );
+    }
     Ok(())
+}
+
+/// The session `--zip` packs: any kind (headless runs count), never an unused husk, ordered like
+/// `most_recent_local_summary_for_cwd_in_view` (`last_active_at` else `updated_at`, then the smaller id).
+fn pick_zip_session(
+    summaries: Vec<fuigo_shell::session::persistence::Summary>,
+) -> Option<fuigo_shell::session::persistence::Summary> {
+    let key =
+        |s: &fuigo_shell::session::persistence::Summary| s.last_active_at.unwrap_or(s.updated_at);
+    summaries
+        .into_iter()
+        .filter(|s| !s.is_unused_optimistic_husk())
+        .min_by(|a, b| {
+            key(b)
+                .cmp(&key(a))
+                .then_with(|| a.info.id.0.as_ref().cmp(b.info.id.0.as_ref()))
+        })
+}
+
+/// The id and redacted trace archive (`fuigo trace --local`'s) of the session [`pick_zip_session`] picks in this folder.
+fn latest_session_trace() -> Result<(String, Vec<u8>), String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let cwd = cwd.to_str().ok_or("folder path is not UTF-8")?;
+    let summaries = fuigo_shell::session::persistence::local_summaries_for_cwd_sync(
+        cwd,
+        fuigo_shell::session::persistence::RecentSessionSelection::Any,
+    )
+    .map_err(|e| e.to_string())?;
+    let latest = pick_zip_session(summaries).ok_or("no session in this folder")?;
+    let id = latest.info.id.to_string();
+    let dir = crate::trace_cmd::find_session_dir(&id).map_err(|e| e.to_string())?;
+    let config = fuigo_shell::config::load_agent_config_disk_only().map_err(|e| e.to_string())?;
+    fuigo_shell::upload::install_upload_scrub();
+    let tar = crate::trace_cmd::build_session_tar(&dir, &id, &config).map_err(|e| e.to_string())?;
+    Ok((id, tar))
+}
+
+/// Write `report.md` and, when given, `trace.tar.gz` (already redacted) into a new owner-only ZIP under `dir`.
+fn write_diagnostic_zip(
+    dir: &Path,
+    report_md: &str,
+    trace: Option<&[u8]>,
+) -> Result<std::path::PathBuf> {
+    use anyhow::Context as _;
+    std::fs::create_dir_all(dir).with_context(|| format!("Failed to create {}", dir.display()))?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    // at-rest: outside-roots the ZIP lives in ~/.fuigo/diagnostics, not under sessions/ or logs/
+    let (path, file) = (0..100)
+        .find_map(|n| {
+            let name = if n == 0 {
+                format!("fuigo-diagnostics-{stamp}.zip")
+            } else {
+                format!("fuigo-diagnostics-{stamp}-{n}.zip")
+            };
+            let path = dir.join(name);
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            match options.open(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                other => Some(other.map(|f| (path.clone(), f)).map_err(|e| (path, e))),
+            }
+        })
+        .context("Failed to pick a free diagnostics file name")?
+        .map_err(|(path, e)| anyhow::anyhow!("Failed to create {}: {e}", path.display()))?;
+    let mut zip = zip::ZipWriter::new(file);
+    let stored = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .unix_permissions(0o600);
+    zip.start_file("report.md", stored)?;
+    zip.write_all(report_md.as_bytes())?;
+    if let Some(trace) = trace {
+        zip.start_file("trace.tar.gz", stored)?;
+        zip.write_all(trace)?;
+    }
+    zip.finish()?;
+    Ok(path)
 }
 
 fn run_report(json_output: bool, writer: &mut impl Write) -> Result<()> {
     let report = collect_report();
-    write_report(&report, json_output, writer)?;
+    write_report_with(
+        &report,
+        json_output,
+        &report::sandbox_config_warnings(),
+        writer,
+    )?;
     // The JSON report is a pinned contract; the hooks listing is for people, so it follows the human report only.
     if !json_output {
         write!(writer, "{}", human::format_hooks_section(&collect_hooks()))?;
@@ -136,8 +246,17 @@ fn write_report(
     json_output: bool,
     writer: &mut impl Write,
 ) -> Result<()> {
+    write_report_with(report, json_output, &[], writer)
+}
+
+fn write_report_with(
+    report: &DiagnosticReport,
+    json_output: bool,
+    sandbox_warnings: &[String],
+    writer: &mut impl Write,
+) -> Result<()> {
     if json_output {
-        json::write(report, writer)
+        json::write(report, sandbox_warnings, writer)
     } else {
         write!(writer, "{}", human::format(report))?;
         write!(

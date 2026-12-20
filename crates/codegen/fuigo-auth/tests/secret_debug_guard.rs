@@ -25,6 +25,18 @@ use regex::Regex;
 /// `path::Type[::Variant]::field` (path relative to the workspace root) → why the derived `Debug` is safe.
 const ALLOWED: &[(&str, &str)] = &[
     (
+        "crates/codegen/fuigo-pager/src/app/cli.rs::PagerArgs::api_key",
+        "`LaunchValue` implements a redacting Debug (`<redacted>`)",
+    ),
+    (
+        "crates/codegen/fuigo-pager/src/app/cli.rs::PagerArgs::auth_token",
+        "`LaunchValue` implements a redacting Debug (`<redacted>`)",
+    ),
+    (
+        "crates/codegen/fuigo-pager/src/slash/commands/provider.rs::Preset::extra_headers",
+        "a `&'static` table of compiled-in provider presets (only `anthropic-version`), never user input",
+    ),
+    (
         "crates/codegen/fuigo-workspace/src/sandbox/mod.rs::ModeStamp::env",
         "the value of the sandbox-mode switch (`off`/`observe`/`enforce`), not a credential",
     ),
@@ -161,7 +173,7 @@ impl Rules {
                 r"(?i)^(api_?key|bearer|token|secret|password|access_?token|refresh_?token|jwt|basic|credentials?)$",
             ),
             nonsecret_ty: re(
-                r"^(bool|u8|u16|u32|u64|usize|i32|i64|f32|f64|Option<(bool|u8|u16|u32|u64|usize|i32|i64)>|Duration|Instant|[A-Za-z_:]*CancellationToken|Option<[A-Za-z_:]*CancellationToken>|SentCredential)$",
+                r"^(bool|u8|u16|u32|u64|usize|i32|i64|f32|f64|Option<(bool|u8|u16|u32|u64|usize|i32|i64)>|Duration|Instant|[A-Za-z_:]*CancellationToken|Option<[A-Za-z_:]*CancellationToken>|SentCredential|(Option<)?(crate::app::actions::)?SecretKey>?)$",
             ),
             // `header`/`headers`/`env`/`envs` hold credentials only when they hold text (not a layout `Rect`, say).
             carrier: re(r"(?i)^(headers?|envs?)$"),

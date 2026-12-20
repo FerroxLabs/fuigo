@@ -29,6 +29,7 @@ pub(crate) async fn handle(
 ) -> Result<acp::ExtResponse, acp::Error> {
     match args.method.as_ref() {
         "fuigo/session/info" => handle_session_info(agent, args).await,
+        "fuigo/session/recently_blocked" => recently_blocked(agent, args).await,
         "fuigo/session/close" => handle_session_close(agent, args).await,
         "fuigo/session/list" => handle_session_list(agent, args).await,
         "fuigo/sessions/list" => handle_roster_list(agent, args).await,
@@ -61,6 +62,78 @@ struct SessionInfoRequest {
 #[derive(Deserialize)]
 struct RecentSessionsRequest {
     limit: usize,
+}
+
+async fn recently_blocked(
+    agent: &MvpAgent,
+    args: &acp::ExtRequest,
+) -> crate::extensions::ExtResult {
+    let req: SessionInfoRequest = crate::extensions::parse_params(args)?;
+    let id = req
+        .session_id
+        .ok_or_else(|| crate::acp_error::invalid_params("missing sessionId"))?;
+    let sid = acp::SessionId::new(id.as_str());
+    let session = agent
+        .session_handle_waiting_for_load(&sid)
+        .await
+        .ok_or_else(|| crate::acp_error::resource_not_found("session not found"))?;
+    let network = agent.recent_network_denials(&id);
+    // Policy targets and free-form reasons can contain a whole command or credentials.
+    let policy = session
+        .permission_handle
+        .recently_blocked()
+        .into_iter()
+        .map(|entry| (entry.at, entry.tool));
+    crate::extensions::to_raw_response(&blocked_summaries(policy, network))
+}
+
+fn blocked_summaries(
+    policy: impl Iterator<Item = (chrono::DateTime<chrono::Utc>, String)>,
+    network: Vec<(chrono::DateTime<chrono::Utc>, String)>,
+) -> Vec<String> {
+    let mut rows: Vec<_> = policy
+        .map(|(at, tool)| {
+            let tool = if tool.len() <= 64
+                && tool
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            {
+                tool.as_str()
+            } else {
+                "tool"
+            };
+            (at, format!("Policy denied {tool}"))
+        })
+        .chain(
+            network
+                .into_iter()
+                .map(|(at, endpoint)| (at, format!("Network denied {endpoint}"))),
+        )
+        .collect();
+    rows.sort_by_key(|(at, _)| *at);
+    rows.into_iter()
+        .rev()
+        .map(|(at, text)| format!("{} UTC  {text}", at.format("%H:%M:%S")))
+        .collect()
+}
+
+#[test]
+fn recently_blocked_merges_newest_first_and_omits_free_form_tool_text() {
+    let now = chrono::Utc::now();
+    let rows = blocked_summaries(
+        [
+            (now - chrono::Duration::seconds(2), "shell".into()),
+            (now, "run --private".into()),
+        ]
+        .into_iter(),
+        vec![(
+            now - chrono::Duration::seconds(1),
+            "example.test:443".into(),
+        )],
+    );
+    assert!(rows[0].ends_with("Policy denied tool"));
+    assert!(rows[1].ends_with("Network denied example.test:443"));
+    assert!(rows[2].ends_with("Policy denied shell"));
 }
 
 async fn handle_session_info(
@@ -141,13 +214,15 @@ async fn handle_session_close(
     #[serde(rename_all = "camelCase")]
     struct CloseRequest {
         session_id: String,
+        #[serde(rename = "_meta")]
+        meta: Option<acp::Meta>,
     }
 
     let req: CloseRequest = serde_json::from_str(args.params.get())
         .map_err(|e| crate::acp_error::invalid_params(format!("invalid params: {e}")))?;
 
     let sid = acp::SessionId::new(req.session_id);
-    let outcome = agent.close_active_session(&sid).await;
+    let outcome = agent.close_session_for(&sid, req.meta.as_ref()).await;
     tracing::info!(
         session_id = %sid.0,
         ?outcome,

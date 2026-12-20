@@ -79,6 +79,8 @@ pub fn merge_items_into_config(
             ImportableItem::McpServer { name, config } => mcp_servers.push((name, config)),
             // Hooks are written to .fuigo/hooks/ JSON files, not into config.toml.
             ImportableItem::Hook { .. } => {}
+            // Memory notes go to workspace memory through fuigo-memory, not into config.toml.
+            ImportableItem::MemoryNote { .. } => {}
             ImportableItem::PathEntry { kind, path } => match kind {
                 PathKind::Skill => skill_dirs.push(path.as_str()),
                 PathKind::Rule => rule_dirs.push(path.as_str()),

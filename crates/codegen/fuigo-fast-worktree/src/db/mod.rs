@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use fuigo_sqlite_journal::{BUSY_RETRY_BUDGET, JournalMode};
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -113,6 +113,39 @@ pub struct WorktreeRecord {
 }
 
 impl WorktreeRecord {
+    /// A path can be reused between the workflow's report and the user's removal command.
+    pub fn folder_identity(path: &Path) -> Option<serde_json::Value> {
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        let created = meta.created().ok();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(serde_json::json!([meta.dev(), meta.ino(), created]))
+        }
+        #[cfg(not(unix))]
+        created.map(|time| serde_json::json!(time))
+    }
+
+    pub fn workflow_copy_replaced(&self, path: &Path) -> bool {
+        self.metadata
+            .as_ref()
+            .is_some_and(|m| m.get("workflow_run_id").is_some())
+            && (self.path != path || !self.is_original_copy())
+    }
+
+    pub fn is_original_copy(&self) -> bool {
+        self.metadata
+            .as_ref()
+            .and_then(|m| m.get("folder_identity"))
+            .is_some_and(|expected| {
+                Self::folder_identity(&self.path).as_ref() == Some(expected)
+                    && dunce::canonicalize(&self.path).is_ok_and(|now| now == self.path)
+            })
+    }
+
     /// The user-facing label from `metadata.label`; empty labels are `None`.
     pub fn label(&self) -> Option<&str> {
         self.metadata
@@ -138,6 +171,83 @@ pub struct DbStats {
     pub alive_count: u64,
     pub dead_count: u64,
     pub db_file_bytes: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct HookWorktree {
+    pub path: PathBuf,
+    pub source_repo: PathBuf,
+    pub creation_cwd: Option<PathBuf>,
+    pub session_id: Option<String>,
+    created_at: i64,
+    folder_identity: Option<String>,
+}
+
+impl HookWorktree {
+    pub fn is_original_folder(&self) -> bool {
+        self.folder_identity.as_ref().is_some_and(|expected| {
+            dunce::canonicalize(&self.path).is_ok_and(|now| now == self.path)
+                && WorktreeRecord::folder_identity(&self.path)
+                    .is_some_and(|identity| &identity.to_string() == expected)
+        })
+    }
+}
+
+pub enum RemovalOwner {
+    Ordinary(WorktreeRecord),
+    Hook(HookWorktree),
+}
+
+#[derive(Debug)]
+pub(crate) struct HookPathOverlap(PathBuf);
+
+impl std::fmt::Display for HookPathOverlap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} overlaps a folder made by a WorktreeCreate hook",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for HookPathOverlap {}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    crate::nfs::dest_path_contains(a, b) || crate::nfs::dest_path_contains(b, a)
+}
+
+/// Keep the lexical spelling as well as the resolved paths. A replacement link
+/// must not hide an ownership row, and a missing leaf still has a canonical parent.
+fn hook_lookup_paths(path: &Path) -> Result<Vec<PathBuf>> {
+    let absolute: PathBuf = std::path::absolute(path)?.components().collect();
+    let canonical = match dunce::canonicalize(&absolute) {
+        Ok(path) => Some(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let mut paths = vec![absolute.clone()];
+    for ancestor in absolute.ancestors().skip(1) {
+        match dunce::canonicalize(ancestor) {
+            Ok(parent) => {
+                let suffix = absolute.strip_prefix(ancestor)?;
+                anyhow::ensure!(
+                    canonical.is_some()
+                        || !suffix
+                            .components()
+                            .any(|part| part == std::path::Component::ParentDir),
+                    "cannot verify WorktreeCreate ownership for unresolved path {}",
+                    path.display()
+                );
+                paths.push(parent.join(suffix));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    paths.extend(canonical);
+    Ok(paths)
 }
 
 pub struct WorktreeDb {
@@ -327,27 +437,189 @@ impl WorktreeDb {
             .execute_batch(schema::INIT_SQL)
             .context("failed to init worktree DB schema")?;
 
-        let stored: Option<String> = self
-            .conn
-            .query_row(schema::GET_META, ["schema_version"], |row| row.get(0))
-            .ok();
-
-        let needs_update = match stored {
-            None => true,
-            Some(v) => v.parse::<u32>().unwrap_or(0) < schema::SCHEMA_VERSION,
+        let schema_version = |conn: &Connection| -> Result<u32> {
+            use rusqlite::OptionalExtension;
+            let stored: Option<String> = conn
+                .query_row(schema::GET_META, ["schema_version"], |row| row.get(0))
+                .optional()?;
+            Ok(stored.and_then(|s| s.parse().ok()).unwrap_or_default())
         };
-        if needs_update {
-            self.conn.execute(
-                schema::UPSERT_META,
-                rusqlite::params!["schema_version", schema::SCHEMA_VERSION.to_string()],
-            )?;
+        if schema_version(&self.conn)? < schema::SCHEMA_VERSION {
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            let version = schema_version(&tx)?;
+            if version < schema::SCHEMA_VERSION {
+                if version < 2 {
+                    // A legacy folder without a recorded identity cannot be reused or removed.
+                    tx.execute(
+                        "ALTER TABLE hook_worktrees ADD COLUMN folder_identity TEXT",
+                        [],
+                    )?;
+                }
+                tx.execute(
+                    "ALTER TABLE hook_worktrees ADD COLUMN creation_cwd TEXT",
+                    [],
+                )?;
+                tx.execute(
+                    schema::UPSERT_META,
+                    rusqlite::params!["schema_version", schema::SCHEMA_VERSION.to_string()],
+                )?;
+            }
+            tx.commit()?;
         }
+        Ok(())
+    }
 
+    /// Keep hook folders out of the registry that authorizes removal, including in older binaries.
+    pub fn register_hook_path(
+        &self,
+        path: &Path,
+        source: &Path,
+        session: Option<&str>,
+    ) -> Result<()> {
+        self.register_hook_path_from(path, source, &dunce::canonicalize(source)?, session)
+    }
+
+    pub fn register_hook_path_from(
+        &self,
+        path: &Path,
+        source: &Path,
+        cwd: &Path,
+        session: Option<&str>,
+    ) -> Result<()> {
+        let path = dunce::canonicalize(path)?;
+        let source = dunce::canonicalize(source)?;
+        let identity = WorktreeRecord::folder_identity(&path)
+            .context("cannot identify WorktreeCreate folder")?
+            .to_string();
+        let mut grove = crate::nfs::candidate_data_dirs()
+            .into_iter()
+            .flat_map(|dir| crate::nfs::collect_identities(&dir, &[]).into_values())
+            .filter_map(|identity| identity.dest);
+        // Compare stored destinations as-is. Probing a wedged Grove mount can hang.
+        anyhow::ensure!(
+            !grove.any(|dest| paths_overlap(&path, &dest)),
+            "WorktreeCreate path overlaps a Grove worktree"
+        );
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let rows = self.list(&ListFilter {
+            include_dead: true,
+            ..Default::default()
+        })?;
+        anyhow::ensure!(
+            !rows.iter().any(|row| paths_overlap(&path, &row.path)),
+            "WorktreeCreate path overlaps a Fuigo worktree"
+        );
+        anyhow::ensure!(
+            !Self::hook_paths(&tx)?
+                .iter()
+                .any(|other| *other != path && paths_overlap(other, &path)),
+            "WorktreeCreate path overlaps another hook worktree"
+        );
+        let changed = tx.execute(
+            "INSERT INTO hook_worktrees (path, source_repo, session_id, created_at, folder_identity, creation_cwd)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(path) DO UPDATE SET session_id=excluded.session_id, created_at=excluded.created_at, creation_cwd=excluded.creation_cwd
+             WHERE source_repo=excluded.source_repo AND folder_identity=excluded.folder_identity",
+            rusqlite::params![path.to_str().context("invalid hook path")?, source.to_str().context("invalid hook source")?, session, now_epoch_secs(), identity, cwd.to_str().context("invalid hook creation cwd")?],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "WorktreeCreate path belongs to another workspace or the folder identity has changed"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn hook_paths(conn: &Connection) -> Result<Vec<PathBuf>> {
+        let mut stmt = conn.prepare("SELECT path FROM hook_worktrees")?;
+        Ok(stmt
+            .query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn ensure_no_hook_overlap(&self, path: &Path) -> Result<()> {
+        let owners = Self::hook_paths(&self.conn)?;
+        if !owners.is_empty() {
+            Self::check_hook_overlap(path, &hook_lookup_paths(path)?, &owners)?;
+        }
+        Ok(())
+    }
+
+    fn check_hook_overlap(path: &Path, spellings: &[PathBuf], owners: &[PathBuf]) -> Result<()> {
+        if spellings
+            .iter()
+            .any(|spelling| owners.iter().any(|owner| paths_overlap(owner, spelling)))
+        {
+            return Err(HookPathOverlap(path.to_path_buf()).into());
+        }
+        Ok(())
+    }
+
+    pub fn hook_path(&self, path: &Path) -> Result<Option<HookWorktree>> {
+        // Query each spelling even when Rust Path equality ignores a spelling difference.
+        for p in hook_lookup_paths(path)? {
+            if let Some(owner) = self.hook_path_exact(&p)? {
+                return Ok(Some(owner));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn worktree_for_removal(&self, path: &Path) -> Result<Option<RemovalOwner>> {
+        // Check both registries at each spelling so a replacement link cannot redirect removal.
+        for spelling in hook_lookup_paths(path)? {
+            if let Some(owner) = self.hook_path_exact(&spelling)? {
+                return Ok(Some(RemovalOwner::Hook(owner)));
+            }
+            if let Some(record) = queries::get_by_path(&self.conn, &spelling)? {
+                return Ok(Some(RemovalOwner::Ordinary(record)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn hook_path_exact(&self, path: &Path) -> Result<Option<HookWorktree>> {
+        use rusqlite::OptionalExtension;
+        Ok(self.conn.query_row(
+            "SELECT source_repo, session_id, created_at, folder_identity, creation_cwd FROM hook_worktrees WHERE path=?1",
+            [path.to_str().context("invalid hook path")?],
+            |row| {
+                Ok(HookWorktree {
+                    path: path.to_path_buf(),
+                    source_repo: PathBuf::from(row.get::<_, String>(0)?),
+                    session_id: row.get(1)?,
+                    created_at: row.get(2)?,
+                    folder_identity: row.get(3)?,
+                    creation_cwd: row.get::<_, Option<String>>(4)?.map(PathBuf::from),
+                })
+            },
+        ).optional()?)
+    }
+
+    pub fn drop_hook_path(&self, owner: &HookWorktree) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM hook_worktrees
+             WHERE path=?1 AND source_repo=?2 AND session_id IS ?3 AND created_at=?4 AND folder_identity IS ?5 AND creation_cwd IS ?6",
+            rusqlite::params![owner.path.to_str(), owner.source_repo.to_str(), owner.session_id, owner.created_at, owner.folder_identity, owner.creation_cwd.as_deref().and_then(Path::to_str)],
+        )?;
         Ok(())
     }
 
     pub fn register(&self, record: &WorktreeRecord) -> Result<()> {
-        queries::register(&self.conn, record)
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let owners = Self::hook_paths(&tx)?;
+        if !owners.is_empty() {
+            // Grove registry rebuild must never probe the mount itself.
+            let spellings = if crate::worktree::is_grove_strategy(&record.creation_mode) {
+                vec![record.path.clone()]
+            } else {
+                hook_lookup_paths(&record.path)?
+            };
+            Self::check_hook_overlap(&record.path, &spellings, &owners)?;
+        }
+        queries::register(&tx, record)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn unregister(&self, id: &str) -> Result<bool> {

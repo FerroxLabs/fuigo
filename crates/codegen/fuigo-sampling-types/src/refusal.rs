@@ -351,7 +351,9 @@ pub fn is_flux_routed(request_url: &reqwest::Url, configured_flux_base: Option<&
     let Some(host) = request_url.host_str().map(|h| h.trim_end_matches('.')) else {
         return false;
     };
-    host == "fluxrouter.ai"
+    // Refusals and spend tags also cover the wider router domain and configured hosts.
+    fuigo_extra_ca::fluxrouter::is_fluxrouter_url(request_url.as_str())
+        || host == "fluxrouter.ai"
         || host.ends_with(".fluxrouter.ai")
         || configured_flux_base
             .and_then(|base| reqwest::Url::parse(base).ok())
@@ -448,6 +450,10 @@ pub fn fuigo_upstream(status: u16, headers: &Value, body: &Value) -> UpstreamErr
         limit: slug(&e["limit"])
             .or_else(|| slug(&p["limit"]))
             .or_else(|| slug(&pe["limit"])),
+        limit_retry_after_s: [&e["retry_after"], &p["retry_after"], &pe["retry_after"]]
+            .into_iter()
+            .find_map(Value::as_u64)
+            .filter(|wait| *wait > 7200 && header(headers, "retry-after").is_none()),
         retry_after_s: header(headers, "retry-after")
             .and_then(Value::as_str)
             .and_then(header_wait)

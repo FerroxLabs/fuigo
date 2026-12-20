@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "E404",
+    "summary": "No match found for version 0.0.0-nope",
+    "detail": "The requested resource '@fuigo/linux-x64@0.0.0-nope' could not be found or you do not have permission to access it.\n\nNote that you can also install from a\ntarball, folder, http url, or git url."
+  }
+}

@@ -24,6 +24,7 @@ pub(crate) enum PeerRefusal {
     SessionClosed,
     /// A blocking `UserPromptSubmit` hook refused the message, or failed (decision 35). Maps to `rejected{policy_refused}`.
     Policy,
+    Remote(super::peer_admission::ReleaseOutcome),
 }
 
 /// Result of `deliver_peer_message`.
@@ -192,6 +193,10 @@ pub(crate) fn escape_body(s: &str) -> String {
 /// The text the model sees for one peer message: the fixed note, then exactly one `<cross-session-message>`.
 /// `from-name` is the sender's claim and appears only if it passes `is_valid_display_name`; otherwise it is empty.
 pub(crate) fn wrap_peer_message(envelope: &Envelope) -> String {
+    wrap_peer_message_from(envelope, &envelope.from.to_string())
+}
+
+pub(crate) fn wrap_peer_message_from(envelope: &Envelope, from: &str) -> String {
     let name = if is_valid_display_name(&envelope.from_name) {
         envelope.from_name.as_str()
     } else {
@@ -206,7 +211,7 @@ pub(crate) fn wrap_peer_message(envelope: &Envelope) -> String {
     format!(
         "{PEER_NOTE}\n<cross-session-message from=\"{from}\" from-ref=\"{from_ref}\" from-name=\"{name}\"{auto_title} \
 from-mode=\"{mode}\" message-id=\"{id}\" hop=\"{hop}\">\n{body}\n</cross-session-message>",
-        from = escape_attr(&envelope.from.to_string()),
+        from = escape_attr(from),
         from_ref = escape_attr(&envelope.from_ref),
         name = escape_attr(name),
         mode = escape_attr(&envelope.from_mode.to_wire()),

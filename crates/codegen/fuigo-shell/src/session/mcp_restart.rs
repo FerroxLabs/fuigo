@@ -38,6 +38,8 @@
 //!    On `false` mid-loop we emit one final [`crate::session::mcp_dispatcher::McpServerStatusReason::Disabled`] push and stop.
 //! 5. **Already-Empty**: see the [`fuigo_mcp::servers::ClientStateKind::Empty`] doc: a previous handshake exhausted attempts.
 //!    Recovery from `Empty` is via the explicit `Refresh` button, not auto-restart.
+//!    A server whose tool list is cached does not end there: exhaustion parks it ([`RestartActions::park_deferred`]),
+//!    and its next tool call makes one start attempt.
 //!    Enforced upstream: the liveness watcher emits `TransportClosed` only from `Ready` / `Initializing`, never from `Empty`.
 //!
 //! ### Check-order difference
@@ -195,6 +197,43 @@ pub(crate) trait RestartActions {
     /// Drop `server`'s tools from the bridge after stdio restart exhaustion, so the model stops calling a `not found` server.
     /// Default no-op for mocks.
     fn unregister_server_tools(&self, _server: &str) {}
+
+    /// F2 A2 (P-89): after exhaustion, keep `server`'s registered tools and install a client that starts it on the next
+    /// tool call. `false` when it cannot (no cached tool list, or the server is gone): the caller unregisters instead.
+    /// `cooling`: calls made in the next 60 s fail instead, as after a failed start.
+    async fn park_deferred(&self, server: &str, cooling: bool) -> bool;
+}
+
+/// F2 A2 (R-258 (6)): `server` was parked, a call started it, and it stopped right away. Park it again with the cool-down
+/// instead of running the ladder: that failed for it before, and would spawn it three more times for every call.
+pub(crate) async fn park_again(
+    actions: &dyn RestartActions,
+    session_id: &str,
+    server: &str,
+) -> bool {
+    if actions.is_in_shutting_down(server) || !actions.park_deferred(server, true).await {
+        return false;
+    }
+    push_parked(
+        actions,
+        session_id,
+        server,
+        "stopped right after its last start; a tool call made after 60s starts it again"
+            .to_string(),
+    );
+    true
+}
+
+fn push_parked(actions: &dyn RestartActions, session_id: &str, server: &str, detail: String) {
+    let mut payload = status_payload(
+        session_id,
+        server,
+        McpServerStatus::Ready,
+        McpServerStatusReason::RestartFailed,
+        Some(detail),
+    );
+    payload.deferred = true;
+    actions.push_status(&payload);
 }
 
 /// Decide whether to schedule an [`auto_restart_stdio`] task for the given event.
@@ -384,6 +423,18 @@ pub(crate) async fn auto_restart_stdio(
 
     // All three attempts failed; park the server
     record_exhausted(&server);
+    if actions.park_deferred(&server, false).await {
+        push_parked(
+            &*actions,
+            &session_id,
+            &server,
+            format!(
+                "exhausted after {} attempts; it starts again on the next tool call",
+                BACKOFF.len()
+            ),
+        );
+        return;
+    }
     push(
         &*actions,
         &session_id,
@@ -516,7 +567,17 @@ fn push(
     reason: McpServerStatusReason,
     detail: Option<String>,
 ) {
-    let payload = McpServerStatusPayload {
+    actions.push_status(&status_payload(session_id, server, status, reason, detail));
+}
+
+fn status_payload(
+    session_id: &str,
+    server: &str,
+    status: McpServerStatus,
+    reason: McpServerStatusReason,
+    detail: Option<String>,
+) -> McpServerStatusPayload {
+    McpServerStatusPayload {
         session_id: session_id.to_string(),
         name: server.to_string(),
         source: classify_source(server),
@@ -524,9 +585,11 @@ fn push(
         reason,
         detail,
         failure_kind: None,
+        auth_url: None,
+        request_id: None,
+        deferred: false,
         tools: None,
-    };
-    actions.push_status(&payload);
+    }
 }
 
 /// Serialize a [`McpServerStatusPayload`] and send it to the gateway as an ACP `fuigo/mcp/server_status` notification.
@@ -615,6 +678,8 @@ mod tests {
         respawn_outcomes: RefCell<std::collections::VecDeque<Result<(), String>>>,
         respawn_calls: RefCell<Vec<String>>,
         pushes: RefCell<Vec<McpServerStatusPayload>>,
+        /// What `park_deferred` answers: whether the server has a cached tool list.
+        parks: std::cell::Cell<bool>,
         /// Servers with an in-flight restart claim (mirrors the production `ShutdownState::in_flight_restart` set).
         /// Lets the dedup guard in `maybe_schedule_restart` be exercised.
         in_flight: RefCell<HashSet<String>>,
@@ -706,6 +771,9 @@ mod tests {
         fn unregister_server_tools(&self, server: &str) {
             self.unregister_calls.borrow_mut().push(server.to_string());
         }
+        async fn park_deferred(&self, _server: &str, _cooling: bool) -> bool {
+            self.parks.get()
+        }
     }
 
     fn dyn_actions(mock: Rc<MockActions>) -> Rc<dyn RestartActions> {
@@ -722,6 +790,41 @@ mod tests {
     {
         let local = tokio::task::LocalSet::new();
         local.run_until(f).await
+    }
+
+    /// F2 A2 (P-89): exhaustion with a cached tool list parks the server: its tools stay, and the last push says it is
+    /// ready and deferred. Without one, they are unregistered as before.
+    #[tokio::test(start_paused = true)]
+    async fn exhaustion_parks_a_cached_server_and_unregisters_an_uncached_one() {
+        for parks in [true, false] {
+            run_in_local(async {
+                let mock = Rc::new(MockActions::new());
+                mock.configure("svr");
+                mock.parks.set(parks);
+                for _ in 0..3 {
+                    mock.script_outcome(Err("down".into()));
+                }
+                auto_restart_stdio(
+                    dyn_actions(mock.clone()),
+                    "sess-1".to_string(),
+                    "svr".to_string(),
+                    never_cancel(),
+                )
+                .await;
+                assert_eq!(mock.respawn_call_count(), 3);
+                let last = mock.pushes().last().cloned().expect("a final push");
+                assert_eq!(last.reason, McpServerStatusReason::RestartFailed);
+                assert_eq!(last.deferred, parks);
+                let (status, unregistered) = if parks {
+                    (McpServerStatus::Ready, 0)
+                } else {
+                    (McpServerStatus::Unavailable, 1)
+                };
+                assert_eq!(last.status, status);
+                assert_eq!(mock.unregister_calls.borrow().len(), unregistered);
+            })
+            .await;
+        }
     }
 
     /// Contract: with all 3 attempts failing, respawn is called at `t=1s`, `t=5s`, `t=21s`.

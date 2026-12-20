@@ -36,6 +36,55 @@ struct RenderState {
     frozen_pre_wrap_count: usize,
     /// Number of post-wrap lines produced by the frozen prefix.
     frozen_wrapped_count: usize,
+    /// `finish()` was called and its full parse has not run yet (W-TUI-82).
+    /// Replay finishes every message at once; the parse runs on first use instead, so off-screen history never parses.
+    finish_pending: bool,
+}
+
+impl RenderState {
+    /// Run a deferred `finish()` parse before anything reads or extends the renderer.
+    fn settle(&mut self) {
+        if self.finish_pending {
+            self.finish_pending = false;
+            full_finish(&mut self.renderer);
+        }
+    }
+}
+
+/// Upper bound on the `[Copy]` rows of an unparsed reply, read from its markdown source (W-TUI-82).
+/// Each fence line counts as half a block, a table delimiter row as one table, and any indented line as one indented block.
+fn source_copy_row_estimate(src: &str) -> usize {
+    let (mut fences, mut tables, mut indented) = (0usize, 0usize, false);
+    for line in src.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fences += 1;
+        } else if t.contains('|') && t.contains('-') && t.chars().all(|c| "|-: ".contains(c)) {
+            tables += 1;
+        } else if line.starts_with("    ") || line.starts_with('\t') {
+            indented = true;
+        }
+    }
+    fences.div_ceil(2) + tables + usize::from(indented)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Full `finish` parses run on this thread (W-TUI-82 test counter).
+    static FULL_FINISH_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Full `finish` parses run on this thread so far (W-TUI-82 tests).
+#[cfg(test)]
+pub(crate) fn full_finish_parses() -> usize {
+    FULL_FINISH_PARSES.with(|c| c.get())
+}
+
+/// The renderer's full end-of-stream parse.
+fn full_finish(renderer: &mut StreamingMarkdownRenderer) {
+    #[cfg(test)]
+    FULL_FINISH_PARSES.with(|c| c.set(c.get() + 1));
+    renderer.finish(Some(get_syntect()));
 }
 
 /// Shared markdown content with generation-tracked word-wrap cache.
@@ -84,8 +133,9 @@ impl MarkdownContent {
     ///
     /// When `max_table_width` is `Some(w)`, tables are constrained to fit within `w` display columns.
     /// Useful for pre-rendering markdown before the final display width is known (e.g., plan preview).
+    /// A single newline keeps its line break, as upstream renders replies (W-TUI-21).
     pub fn new_with_table_width(text: impl Into<String>, max_table_width: Option<usize>) -> Self {
-        Self::new_inner(text, max_table_width, true)
+        Self::new_inner(text, max_table_width, false)
     }
 
     /// Create source-faithful content: CommonMark soft breaks are preserved as line breaks instead of collapsing to spaces.
@@ -109,7 +159,7 @@ impl MarkdownContent {
         renderer.push(&expanded);
         // finish() (not render()) so the streaming LaTeX-delimiter normalizer flushes any trailing held-back delimiter bytes
         // This is a complete, one-shot document
-        renderer.finish(Some(get_syntect()));
+        full_finish(&mut renderer);
         Self {
             state: RefCell::new(RenderState {
                 renderer,
@@ -120,6 +170,7 @@ impl MarkdownContent {
                 cache_joiners: Vec::new(),
                 frozen_pre_wrap_count: 0,
                 frozen_wrapped_count: 0,
+                finish_pending: false,
             }),
             current_raw: false,
             generation: 1,
@@ -129,9 +180,12 @@ impl MarkdownContent {
 
     /// Create empty for streaming.
     pub fn streaming() -> Self {
+        let mut renderer = StreamingMarkdownRenderer::new(md_style::style(), true);
+        // Single newlines keep their line break, like the one-shot form (W-TUI-21).
+        renderer.set_collapse_soft_breaks(false);
         Self {
             state: RefCell::new(RenderState {
-                renderer: StreamingMarkdownRenderer::new(md_style::style(), true),
+                renderer,
                 cache_width: 0,
                 cache_generation: 0,
                 cache_theme: theme_cache::render_key(),
@@ -139,6 +193,7 @@ impl MarkdownContent {
                 cache_joiners: Vec::new(),
                 frozen_pre_wrap_count: 0,
                 frozen_wrapped_count: 0,
+                finish_pending: false,
             }),
             current_raw: false,
             generation: 0,
@@ -150,8 +205,9 @@ impl MarkdownContent {
     pub fn push_chunk(&mut self, chunk: &str) {
         let expanded = fuigo_pager_render::appearance::expand_tabs(chunk);
         self.original.push_str(chunk);
-        self.state
-            .get_mut()
+        let state = self.state.get_mut();
+        state.settle();
+        state
             .renderer
             .push_and_render(&expanded, Some(get_syntect()));
         self.generation += 1;
@@ -163,18 +219,27 @@ impl MarkdownContent {
     pub fn push_chunk_deferred(&mut self, chunk: &str) {
         let expanded = fuigo_pager_render::appearance::expand_tabs(chunk);
         self.original.push_str(chunk);
-        self.state.get_mut().renderer.push(&expanded);
+        let state = self.state.get_mut();
+        state.settle();
+        state.renderer.push(&expanded);
         self.generation += 1;
     }
 
     /// Finish streaming: full re-render for correctness.
+    /// The parse is deferred to first use (W-TUI-82): replay finishes every message, and most are never drawn.
     pub fn finish(&mut self) {
         let state = self.state.get_mut();
-        state.renderer.finish(Some(get_syntect()));
+        state.finish_pending = true;
         // finish() does a full re-render; reset frozen tracking so the next ensure_wrapped re-wraps everything from the new output
         state.frozen_pre_wrap_count = 0;
         state.frozen_wrapped_count = 0;
         self.generation += 1;
+    }
+
+    /// Borrow the render state after any deferred `finish()` parse has run.
+    fn settled(&self) -> std::cell::Ref<'_, RenderState> {
+        self.state.borrow_mut().settle();
+        self.state.borrow()
     }
 
     /// Get the source markdown text, tabs included.
@@ -187,7 +252,7 @@ impl MarkdownContent {
     /// Tab expansion keeps every line break, so a block's body lines are the same source lines in the original text.
     /// Each body line is matched to the tail of its original line whose expansion equals it.
     pub fn code_block_texts(&self) -> Vec<String> {
-        let state = self.state.borrow();
+        let state = self.settled();
         let view = state.renderer.view();
         let expanded_src = state.renderer.source();
         if !self.original.contains('\t') || self.original.len() == expanded_src.len() {
@@ -229,7 +294,7 @@ impl MarkdownContent {
     /// Code block lines come out with the tabs the author wrote, not the spaces they are drawn with.
     pub fn rendered_plain_text(&self) -> String {
         let bodies = self.code_block_texts();
-        let state = self.state.borrow();
+        let state = self.settled();
         let view = state.renderer.view();
         let mut texts: Vec<String> = view
             .lines
@@ -259,7 +324,7 @@ impl MarkdownContent {
     /// Each entry maps a pre-wrap rendered line to the source line it came from.
     /// Used for cursor stability when toggling raw/pretty mode.
     pub fn line_source_map(&self) -> Vec<usize> {
-        self.state.borrow().renderer.view().line_source_map.to_vec()
+        self.settled().renderer.view().line_source_map.to_vec()
     }
 
     /// Get the pre-wrap rendered lines (before word wrapping).
@@ -267,41 +332,69 @@ impl MarkdownContent {
     /// Returns cloned lines from the markdown renderer's current output.
     /// These are styled `Line<'static>` objects at their natural width, suitable for feeding into a ListPane which handles its own wrapping.
     pub fn pre_wrap_lines(&self) -> Vec<Line<'static>> {
-        self.state.borrow().renderer.view().lines.to_vec()
+        self.settled().renderer.view().lines.to_vec()
     }
 
     /// Access the pre-wrap hyperlink targets via a closure, avoiding allocation.
     pub fn with_hyperlinks<R>(&self, f: impl FnOnce(&[fuigo_markdown::HyperlinkTarget]) -> R) -> R {
-        let state = self.state.borrow();
+        let state = self.settled();
         f(state.renderer.view().hyperlinks)
     }
 
     /// Access the fenced code blocks of the current rendered output via a closure, avoiding allocation.
     pub fn with_code_blocks<R>(&self, f: impl FnOnce(&[fuigo_markdown::CodeBlockSpan]) -> R) -> R {
-        let state = self.state.borrow();
+        let state = self.settled();
         f(state.renderer.view().code_blocks)
     }
 
     /// The `[Copy]` rows this content earns: one per copyable fenced code block and per exportable table, in document order.
     pub fn copy_row_specs(&self) -> Vec<(std::ops::Range<usize>, super::mermaid_content::CopyRow)> {
         let bodies = self.code_block_texts();
-        let state = self.state.borrow();
+        let state = self.settled();
         let view = state.renderer.view();
         super::copy_rows::copy_row_specs(view.code_blocks, &bodies, view.tables)
     }
 
     /// How many `[Copy]` rows [`Self::copy_row_specs`] would return, without building their text.
+    /// Exact: a pending finish is parsed first, so whether a row exists is never decided from an estimate (R-102).
     pub fn copy_row_count(&self) -> usize {
-        let state = self.state.borrow();
+        if !self.may_have_copy_rows() {
+            return 0;
+        }
+        let state = self.settled();
         let view = state.renderer.view();
         super::copy_rows::copy_row_count(view.code_blocks, view.tables)
+    }
+
+    /// [`Self::copy_row_count`] for the off-screen height estimate only: a pending finish answers from the source, so the
+    /// first layout parses only measured replies (W-TUI-82). The measured output then uses the exact count.
+    pub fn copy_row_estimate(&self) -> usize {
+        if !self.may_have_copy_rows() {
+            return 0;
+        }
+        if self.state.borrow().finish_pending {
+            return source_copy_row_estimate(&self.original);
+        }
+        self.copy_row_count()
+    }
+
+    /// A copy row needs a code block (a fence, or an indented line) or a table (`|`); without one, the source answers
+    /// with no parse (W-TUI-82). Inline `code` is not a fence.
+    fn may_have_copy_rows(&self) -> bool {
+        let src = &self.original;
+        src.contains("```")
+            || src.contains("~~~")
+            || src.contains('|')
+            || src
+                .lines()
+                .any(|l| l.starts_with("    ") || l.starts_with('\t'))
     }
 
     pub fn with_table_copy_meta<R>(
         &self,
         f: impl FnOnce(&[fuigo_markdown::TableCopyMeta]) -> R,
     ) -> R {
-        let state = self.state.borrow();
+        let state = self.settled();
         f(state.renderer.view().tables)
     }
 
@@ -310,7 +403,7 @@ impl MarkdownContent {
     /// Avoids allocation (no source rebuild) so the caption path can call it every frame.
     /// The detection skeleton with the diagram source lives in [`mermaid_content`](Self::mermaid_content).
     pub fn mermaid_block_ranges(&self) -> Vec<std::ops::Range<usize>> {
-        let state = self.state.borrow();
+        let state = self.settled();
         super::mermaid_content::mermaid_block_ranges(&state.renderer.view())
     }
 
@@ -319,7 +412,7 @@ impl MarkdownContent {
     /// Call at construction/finish (never per streaming chunk) to capture the detected diagrams.
     /// Detection only; rendering is lazy, driven by the affordance row on click.
     pub fn mermaid_content(&self) -> super::mermaid_content::MermaidContent {
-        let state = self.state.borrow();
+        let state = self.settled();
         super::mermaid_content::MermaidContent::from_view(&state.renderer.view())
     }
 
@@ -360,6 +453,7 @@ impl MarkdownContent {
         if self.current_raw != raw {
             self.current_raw = raw;
             let state = self.state.get_mut();
+            state.settle();
             state.renderer.set_pretty(!raw);
             state.renderer.render(Some(get_syntect()));
             // set_pretty resets renderer frozen state
@@ -376,6 +470,7 @@ impl MarkdownContent {
     /// This turns streaming from O(N^2) total wrapping to ~O(N).
     fn ensure_wrapped(&self, width: usize) {
         let mut state = self.state.borrow_mut();
+        state.settle();
         let current_theme = theme_cache::render_key();
 
         // If the theme changed, update the renderer's style so the re-render below picks up the new colors
@@ -620,6 +715,53 @@ mod tests {
         let text1: String = out1.lines.iter().map(|l| l.content.to_string()).collect();
         let text2: String = out2.lines.iter().map(|l| l.content.to_string()).collect();
         assert_ne!(text1, text2);
+    }
+
+    /// W-TUI-82: replaying 200 messages (deferred chunks, then `finish`) runs no full parse until a message is first wrapped.
+    #[test]
+    fn w_tui_82_replay_finish_defers_full_parse_until_first_wrap() {
+        let parses = full_finish_parses;
+        let before = parses();
+        let mut replayed: Vec<MarkdownContent> = (0..200)
+            .map(|i| {
+                let mut md = MarkdownContent::streaming();
+                md.push_chunk_deferred(&format!("message **{i}**\n\nsecond paragraph"));
+                md
+            })
+            .collect();
+        for md in &mut replayed {
+            md.finish();
+        }
+        assert_eq!(parses() - before, 0, "finish alone parses nothing");
+
+        replayed[199].with_wrapped_lines(80, |wrapped| {
+            let text: Vec<String> = wrapped
+                .lines
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect();
+            assert_eq!(text, vec!["message 199", "", "second paragraph"]);
+        });
+        assert_eq!(
+            parses() - before,
+            1,
+            "the first wrap runs exactly one parse"
+        );
+        replayed[199].with_wrapped_lines(80, |_| ());
+        assert_eq!(parses() - before, 1, "and only once");
+    }
+
+    /// W-TUI-21: a single newline in a reply keeps its line break (upstream), for both the one-shot and the streamed form.
+    #[test]
+    fn w_tui_21_reply_keeps_single_newlines() {
+        let md = MarkdownContent::new("Line one\nLine two\nLine three");
+        md.with_wrapped_lines(80, |wrapped| assert_eq!(wrapped.lines.len(), 3));
+
+        let mut streamed = MarkdownContent::streaming();
+        streamed.push_chunk("Line one\nLine ");
+        streamed.push_chunk("two\nLine three");
+        streamed.finish();
+        streamed.with_wrapped_lines(80, |wrapped| assert_eq!(wrapped.lines.len(), 3));
     }
 
     #[test]

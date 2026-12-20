@@ -65,6 +65,7 @@ impl FireTicket {
     }
 }
 
+use fuigo_shell::extensions::prompt_meta::PromptText;
 /// An entry waiting in the queue to be sent to the agent.
 ///
 /// Each entry gets a monotonically increasing `id` for stable tracking.
@@ -75,7 +76,7 @@ pub struct QueuedPrompt {
     /// Monotonic ID, unique within this agent's session. Never reused.
     pub id: u64,
     /// The prompt text (or command text, e.g. "/compact").
-    pub text: String,
+    pub text: PromptText,
     /// Whether this is a prompt or a slash command.
     pub kind: QueueEntryKind,
     /// Optional separate payload for the wire. When `Some`, this is sent instead of `text`.
@@ -103,12 +104,13 @@ pub struct QueuedPrompt {
     /// Cron rows: the single-use ticket the shell put in the inject notification (`fireTicket`). It is echoed in the prompt id
     /// (`scheduler-fired-<ticket>`) so the shell can verify the fire; absent for a shell that predates tickets.
     pub fire_ticket: Option<FireTicket>,
+    pub file_fire: bool,
 }
 impl QueuedPrompt {
     /// Base row with every optional field at its default.
     /// Sites needing more use struct-update syntax, so adding a field is a one-site change:
     /// `QueuedPrompt { wire_blocks: …, ..QueuedPrompt::plain(id, text, kind) }`.
-    pub fn plain(id: u64, text: impl Into<String>, kind: QueueEntryKind) -> Self {
+    pub fn plain(id: u64, text: impl Into<PromptText>, kind: QueueEntryKind) -> Self {
         Self {
             id,
             text: text.into(),
@@ -123,6 +125,7 @@ impl QueuedPrompt {
             combined_texts: Vec::new(),
             side_question_minimal: false,
             fire_ticket: None,
+            file_fire: false,
         }
     }
     /// Whether the wire payload is exactly the display text.
@@ -134,7 +137,7 @@ impl QueuedPrompt {
     pub fn wire_matches_display(&self) -> bool {
         match self.wire_blocks.as_deref() {
             None => true,
-            Some([acp::ContentBlock::Text(t)]) => t.text == self.text,
+            Some([acp::ContentBlock::Text(t)]) => t.text == self.text.text,
             Some(_) => false,
         }
     }
@@ -193,6 +196,8 @@ pub enum BgTaskStatus {
     Done,
     /// Failed (non-zero exit, signal, timeout, OOM, etc.).
     Failed,
+    /// Killed on purpose (quit teardown, kill tool or UI), not a failure of the task itself.
+    Cancelled,
 }
 /// Central state for a single background task.
 ///
@@ -243,6 +248,10 @@ impl BgTaskState {
         let end = self.end_time.unwrap_or_else(SystemTime::now);
         end.duration_since(self.start_time)
             .unwrap_or(Duration::ZERO)
+    }
+    /// [`Self::elapsed`], or `None` for a task that is not running and has no recorded end (its duration is unknown).
+    pub fn known_elapsed(&self) -> Option<Duration> {
+        (self.status == BgTaskStatus::Running || self.end_time.is_some()).then(|| self.elapsed())
     }
     /// Replace `stdout` with `new_stdout`.
     ///
@@ -306,7 +315,8 @@ impl BgTaskState {
             output_file: snapshot.output_file.to_string_lossy().into_owned(),
             status,
             start_time: snapshot.start_time,
-            end_time: Some(snapshot.end_time.unwrap_or_else(SystemTime::now)),
+            // No end time in the snapshot means the real finish is unknown: stamping now would show a made-up duration
+            end_time: snapshot.end_time,
             exit_code: snapshot.exit_code,
             signal: snapshot.signal.clone(),
             stdout: String::new(),
@@ -363,6 +373,7 @@ pub struct ScheduledTaskInfo {
     pub human_schedule: String,
     pub created_at: std::time::Instant,
     pub next_fire_at: Option<String>,
+    pub paused: bool,
     /// Tag shown in the tasks pane (e.g. "loop", "check").
     pub tag: String,
     pub last_subagent_id: Option<String>,
@@ -673,6 +684,8 @@ pub struct DeferredModelSwitch {
     pub effort: Option<ReasoningEffort>,
     /// Displayed model at stash time, the rollback target (`Effect::SwitchModel.prev_model_id`) if the switch fails.
     pub prev_model_id: Option<acp::ModelId>,
+    /// Hook label (`"picker"` or `"command"`) the switch reports when it fires.
+    pub source: &'static str,
 }
 /// Cap on remembered prompts, shared by every recall list.
 pub const PROMPT_HISTORY_CAP: usize = 200;
@@ -804,7 +817,7 @@ pub struct AgentSession {
 /// Captured state for a prompt that has been sent but not yet acknowledged by any server activity. See `AgentSession::in_flight_prompt`.
 #[derive(Debug, Clone)]
 pub struct InFlightPrompt {
-    pub text: String,
+    pub text: PromptText,
     pub images: Vec<crate::prompt_images::PastedImage>,
     /// Primary (last) user-prompt block for restore/cancel.
     pub scrollback_entry: EntryId,
@@ -832,6 +845,11 @@ impl AgentSession {
     pub fn is_auto(&self) -> bool {
         self.auto_mode
     }
+    pub(super) fn machine_owner_report(&self) -> Option<(String, bool)> {
+        let session = self.session_id.as_ref()?;
+        Some((session.0.to_string(), self.is_yolo() || self.is_auto()))
+    }
+
     /// Per-session on purpose: the global `current_ui` mirror tracks the active tab, so a peeked or background agent may differ.
     pub fn permission_label(&self) -> crate::app::actions::PermissionLabel {
         use crate::app::actions::PermissionLabel;
@@ -862,6 +880,15 @@ impl AgentSession {
         scrollback: &mut ScrollbackState,
     ) -> bool {
         self.tracker.set_session_cwd(&self.cwd);
+        if let Some(id) = &self.session_id {
+            self.tracker.set_mcp_preview_session(id, &self.cwd);
+        }
+        if matches!(update, acp::SessionUpdate::AgentMessageChunk(_))
+            && let Some(prompt) = meta.prompt_id.as_ref().or(self.current_prompt_id.as_ref())
+        {
+            self.tracker
+                .note_assistant_text(prompt, self.current_prompt_id.as_deref());
+        }
         self.tracker.handle_update(update, meta, scrollback)
     }
     /// Start a new turn: set state to TurnRunning, prepare tracker.
@@ -918,6 +945,10 @@ impl AgentSession {
     pub fn set_compaction_activity(&mut self, activity: Option<TurnActivity>) {
         self.tracker.set_compaction_activity(activity);
     }
+    /// A compaction was announced (`AutoCompactStarted`) and has not ended.
+    pub fn compaction_announced(&self) -> bool {
+        self.tracker.compaction_announced()
+    }
     pub fn defer_compaction(
         &mut self,
         tokens_before: Option<u64>,
@@ -967,7 +998,7 @@ impl AgentSession {
     /// Push a plain prompt carrying the composer's recognized slash-token ranges (mid-text skill highlighting in the scrollback echo).
     pub fn enqueue_prompt_with_skill_tokens(
         &mut self,
-        text: String,
+        text: PromptText,
         skill_token_ranges: Vec<std::ops::Range<usize>>,
     ) -> u64 {
         self.enqueue_entry_at(text, QueueEntryKind::Prompt, false, skill_token_ranges)
@@ -977,7 +1008,7 @@ impl AgentSession {
     /// Sibling of [`enqueue_prompt`](Self::enqueue_prompt): same defaults, but `push_front` instead of `push_back`.
     /// Used by the `/fork` flow to inject the user's directive ahead of any prompts typed during the placeholder window, so the directive runs first.
     pub fn enqueue_prompt_front(&mut self, text: String) -> u64 {
-        self.enqueue_entry_at(text, QueueEntryKind::Prompt, true, Vec::new())
+        self.enqueue_entry_at(text.into(), QueueEntryKind::Prompt, true, Vec::new())
     }
     /// Requeue a failed plain prompt without dropping its attachments.
     pub fn enqueue_in_flight_prompt_front(&mut self, prompt: InFlightPrompt) -> u64 {
@@ -1024,7 +1055,7 @@ impl AgentSession {
         task_id: String,
         human_schedule: String,
     ) -> u64 {
-        self.enqueue_cron_prompt_with_ticket(text, task_id, human_schedule, None)
+        self.enqueue_cron_prompt_with_ticket(text, task_id, human_schedule, None, false)
     }
     /// [`Self::enqueue_cron_prompt`] carrying the shell's single-use fire ticket.
     pub fn enqueue_cron_prompt_with_ticket(
@@ -1033,25 +1064,27 @@ impl AgentSession {
         task_id: String,
         human_schedule: String,
         fire_ticket: Option<String>,
+        file_fire: bool,
     ) -> u64 {
         let id = self.next_queue_id;
         self.next_queue_id += 1;
         self.pending_prompts.push_back(QueuedPrompt {
             task_id: Some(task_id),
             human_schedule: Some(human_schedule),
-            fire_ticket: fire_ticket.map(FireTicket),
+            fire_ticket: fire_ticket.filter(|_| !file_fire).map(FireTicket),
+            file_fire,
             ..QueuedPrompt::plain(id, text, QueueEntryKind::Cron)
         });
         id
     }
     pub fn enqueue_entry(&mut self, text: String, kind: QueueEntryKind) -> u64 {
-        self.enqueue_entry_at(text, kind, false, Vec::new())
+        self.enqueue_entry_at(text.into(), kind, false, Vec::new())
     }
     /// Internal: push an entry with the given kind onto the front (`front == true`) or back (`front == false`) of the queue.
     /// Single source of truth for the `QueuedPrompt` defaults shared by `enqueue_entry` and `enqueue_prompt_front`.
     fn enqueue_entry_at(
         &mut self,
-        text: String,
+        text: PromptText,
         kind: QueueEntryKind,
         front: bool,
         skill_token_ranges: Vec<std::ops::Range<usize>>,
@@ -1093,12 +1126,12 @@ impl AgentSession {
             .zip(id_strings.iter())
             .map(|(p, id)| CombineGate {
                 id: id.as_str(),
-                is_plain_prompt: p.kind == QueueEntryKind::Prompt,
+                is_plain_prompt: p.kind == QueueEntryKind::Prompt && !p.text.is_literal(),
                 is_synthetic: false,
                 is_expanded_skill: !p.wire_matches_display(),
                 is_bash: p.kind == QueueEntryKind::BashCommand,
                 has_images: !p.images.is_empty(),
-                text: p.text.as_str(),
+                text: p.text.text.as_str(),
             })
             .collect();
         let n = combine_prefix_len(gates, &skip_refs).max(1);
@@ -1106,7 +1139,7 @@ impl AgentSession {
         if n == 1 {
             return Some(merged);
         }
-        let mut segments = vec![merged.text.clone()];
+        let mut segments = vec![merged.text.text.clone()];
         for _ in 1..n {
             let next = self
                 .pending_prompts
@@ -1114,7 +1147,7 @@ impl AgentSession {
                 .expect("prefix length checked");
             let shift =
                 join_texts(segments.iter().map(String::as_str)).len() + TEXT_SEPARATOR.len();
-            segments.push(next.text.clone());
+            segments.push(next.text.text.clone());
             merged
                 .chip_elements
                 .extend(next.chip_elements.into_iter().map(|c| ChipElement {
@@ -1127,7 +1160,7 @@ impl AgentSession {
             merged.task_id = None;
             merged.human_schedule = None;
         }
-        merged.text = join_texts(segments.iter().map(String::as_str));
+        merged.text = join_texts(segments.iter().map(String::as_str)).into();
         merged.skill_token_ranges.clear();
         merged.combined_texts = segments;
         Some(merged)
@@ -1159,6 +1192,34 @@ impl AgentSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// R-449: every update gives the tracker this session's MCP preview folder (`<session>/images`), and only on a
+    /// terminal that draws thumbnails.
+    #[test]
+    fn updates_give_the_tracker_the_session_preview_folder() {
+        use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+        let _modes = crate::theme::cache::pin_theme();
+        for (protocol, drawn) in [
+            (GraphicsProtocol::Kitty, true),
+            (GraphicsProtocol::None, false),
+        ] {
+            let _g = set_protocol_for_test(protocol);
+            let mut s = test_session();
+            s.session_id = Some(acp::SessionId::new("s-preview"));
+            s.cwd = PathBuf::from("/tmp/preview-cwd");
+            s.handle_update(
+                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new("hi")),
+                )),
+                &NotificationMeta::default(),
+                &mut ScrollbackState::new(),
+            );
+            let dir = s.tracker.mcp_preview_dir();
+            assert_eq!(dir.is_some(), drawn, "{protocol:?}");
+            if let Some(dir) = dir {
+                assert!(dir.ends_with("s-preview/images"), "{dir:?}");
+            }
+        }
+    }
     fn test_session() -> AgentSession {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         AgentSession {
@@ -1365,10 +1426,10 @@ mod tests {
         s.enqueue_prompt("first".into());
         s.enqueue_prompt("second".into());
         let p = s.dequeue_prompt().unwrap();
-        assert_eq!(p.text, "first");
+        assert_eq!(p.text.text, "first");
         assert_eq!(p.id, 0);
         let p = s.dequeue_prompt().unwrap();
-        assert_eq!(p.text, "second");
+        assert_eq!(p.text.text, "second");
         assert_eq!(p.id, 1);
         assert!(s.dequeue_prompt().is_none());
     }
@@ -1435,7 +1496,7 @@ mod tests {
         );
         assert_eq!(s.queue_len(), 1);
         let entry = s.dequeue_prompt().unwrap();
-        assert_eq!(entry.text, "check status");
+        assert_eq!(entry.text.text, "check status");
         assert_eq!(entry.kind, QueueEntryKind::Cron);
         assert_eq!(entry.task_id.as_deref(), Some("task-1"));
         assert_eq!(entry.human_schedule.as_deref(), Some("every 5 minutes"));
@@ -1446,7 +1507,7 @@ mod tests {
         s.enqueue_bash_command("ls -la".into());
         assert_eq!(s.queue_len(), 1);
         let entry = s.dequeue_prompt().unwrap();
-        assert_eq!(entry.text, "ls -la");
+        assert_eq!(entry.text.text, "ls -la");
         assert_eq!(entry.kind, QueueEntryKind::BashCommand);
     }
     #[test]
@@ -1458,16 +1519,16 @@ mod tests {
         s.enqueue_bash_command("pwd".into());
         let e1 = s.dequeue_prompt().unwrap();
         assert_eq!(e1.kind, QueueEntryKind::Prompt);
-        assert_eq!(e1.text, "prompt1");
+        assert_eq!(e1.text.text, "prompt1");
         let e2 = s.dequeue_prompt().unwrap();
         assert_eq!(e2.kind, QueueEntryKind::BashCommand);
-        assert_eq!(e2.text, "echo hi");
+        assert_eq!(e2.text.text, "echo hi");
         let e3 = s.dequeue_prompt().unwrap();
         assert_eq!(e3.kind, QueueEntryKind::Command);
-        assert_eq!(e3.text, "/compact");
+        assert_eq!(e3.text.text, "/compact");
         let e4 = s.dequeue_prompt().unwrap();
         assert_eq!(e4.kind, QueueEntryKind::BashCommand);
-        assert_eq!(e4.text, "pwd");
+        assert_eq!(e4.text.text, "pwd");
         assert!(s.dequeue_prompt().is_none());
     }
     #[test]
@@ -1528,7 +1589,7 @@ mod tests {
         assert_eq!(id, 0);
         assert_eq!(s.queue_len(), 1);
         let p = s.dequeue_prompt().unwrap();
-        assert_eq!(p.text, "first");
+        assert_eq!(p.text.text, "first");
         assert_eq!(p.kind, QueueEntryKind::Prompt);
         assert!(p.wire_blocks.is_none());
         assert!(p.images.is_empty());
@@ -1566,7 +1627,7 @@ mod tests {
         assert!(directive > user_b && user_b > user_a);
         assert_eq!(s.queue_len(), 3);
         let texts: Vec<String> =
-            std::iter::from_fn(|| s.dequeue_prompt().map(|p| p.text)).collect();
+            std::iter::from_fn(|| s.dequeue_prompt().map(|p| p.text.text)).collect();
         assert_eq!(texts, vec!["/fork directive", "user-a", "user-b"]);
     }
     #[test]
@@ -1577,7 +1638,7 @@ mod tests {
         let id2 = s.enqueue_prompt_front("c".into());
         assert_eq!((id0, id1, id2), (0, 1, 2));
         let texts: Vec<String> =
-            std::iter::from_fn(|| s.dequeue_prompt().map(|p| p.text)).collect();
+            std::iter::from_fn(|| s.dequeue_prompt().map(|p| p.text.text)).collect();
         assert_eq!(texts, vec!["c", "b", "a"]);
     }
     #[test]
@@ -1634,10 +1695,10 @@ mod tests {
         s.enqueue_bash_command("ls".into());
         let e1 = s.dequeue_prompt().unwrap();
         assert!(e1.wire_blocks.is_none());
-        assert_eq!(e1.text, "plain");
+        assert_eq!(e1.text.text, "plain");
         let e2 = s.dequeue_prompt().unwrap();
         assert!(e2.wire_blocks.is_some());
-        assert_eq!(e2.text, "/commit fix");
+        assert_eq!(e2.text.text, "/commit fix");
         let e3 = s.dequeue_prompt().unwrap();
         assert!(e3.wire_blocks.is_none());
         assert_eq!(e3.kind, QueueEntryKind::BashCommand);
@@ -1649,7 +1710,7 @@ mod tests {
         s.enqueue_prompt("second".into());
         s.enqueue_prompt("third".into());
         let merged = s.dequeue_combined_prompt(None).unwrap();
-        assert_eq!(merged.text, "first\n\nsecond\n\nthird");
+        assert_eq!(merged.text.text, "first\n\nsecond\n\nthird");
         assert_eq!(merged.combined_texts, vec!["first", "second", "third"]);
         assert_eq!(merged.kind, QueueEntryKind::Prompt);
         assert!(s.dequeue_prompt().is_none(), "all three must be consumed");
@@ -1661,11 +1722,11 @@ mod tests {
         s.enqueue_prompt("second".into());
         s.enqueue_bash_command("ls".into());
         let merged = s.dequeue_combined_prompt(None).unwrap();
-        assert_eq!(merged.text, "first\n\nsecond");
+        assert_eq!(merged.text.text, "first\n\nsecond");
         assert_eq!(s.queue_len(), 1, "the bash command must stay queued");
         let remaining = s.dequeue_prompt().unwrap();
         assert_eq!(remaining.kind, QueueEntryKind::BashCommand);
-        assert_eq!(remaining.text, "ls");
+        assert_eq!(remaining.text.text, "ls");
     }
     #[test]
     fn dequeue_combined_prompt_stops_at_command() {
@@ -1674,11 +1735,11 @@ mod tests {
         s.enqueue_prompt("second".into());
         s.enqueue_command("/compact".into());
         let merged = s.dequeue_combined_prompt(None).unwrap();
-        assert_eq!(merged.text, "first\n\nsecond");
+        assert_eq!(merged.text.text, "first\n\nsecond");
         assert_eq!(s.queue_len(), 1, "the slash command must stay queued");
         let remaining = s.dequeue_prompt().unwrap();
         assert_eq!(remaining.kind, QueueEntryKind::Command);
-        assert_eq!(remaining.text, "/compact");
+        assert_eq!(remaining.text.text, "/compact");
     }
     #[test]
     fn dequeue_combined_prompt_stops_at_cron() {
@@ -1687,19 +1748,22 @@ mod tests {
         s.enqueue_prompt("second".into());
         s.enqueue_cron_prompt("check status".into(), "task-1".into(), "every 5m".into());
         let merged = s.dequeue_combined_prompt(None).unwrap();
-        assert_eq!(merged.text, "first\n\nsecond");
+        assert_eq!(merged.text.text, "first\n\nsecond");
         assert_eq!(s.queue_len(), 1, "the cron entry must stay queued");
         let remaining = s.dequeue_prompt().unwrap();
         assert_eq!(remaining.kind, QueueEntryKind::Cron);
-        assert_eq!(remaining.text, "check status");
+        assert_eq!(remaining.text.text, "check status");
     }
     #[test]
     fn dequeue_combined_prompt_single_leading_prompt_returns_unchanged() {
         let mut s = test_session();
         s.enqueue_prompt("only".into());
         let merged = s.dequeue_combined_prompt(None).unwrap();
-        assert_eq!(merged.text, "only");
-        assert!(!merged.text.contains("\n\n"), "no merge means no separator");
+        assert_eq!(merged.text.text, "only");
+        assert!(
+            !merged.text.text.contains("\n\n"),
+            "no merge means no separator"
+        );
         assert!(s.dequeue_prompt().is_none());
     }
     #[test]
@@ -1709,14 +1773,14 @@ mod tests {
         s.enqueue_prompt("follow-up".into());
         let front = s.dequeue_combined_prompt(None).unwrap();
         assert_eq!(front.kind, QueueEntryKind::BashCommand);
-        assert_eq!(front.text, "ls");
+        assert_eq!(front.text.text, "ls");
         assert_eq!(
             s.queue_len(),
             1,
             "the trailing prompt must stay queued, not merged into the bash entry"
         );
         let remaining = s.dequeue_prompt().unwrap();
-        assert_eq!(remaining.text, "follow-up");
+        assert_eq!(remaining.text.text, "follow-up");
     }
     #[test]
     fn dequeue_combined_prompt_stops_before_row_under_edit() {
@@ -1727,7 +1791,7 @@ mod tests {
         let second_id = s.pending_prompts[1].id;
         let merged = s.dequeue_combined_prompt(Some(second_id)).unwrap();
         assert_eq!(
-            merged.text, "first",
+            merged.text.text, "first",
             "merge stops before the edited follower"
         );
         assert_eq!(
@@ -1740,7 +1804,7 @@ mod tests {
             next.id, second_id,
             "edited row preserved at the front, id intact"
         );
-        assert_eq!(next.text, "second");
+        assert_eq!(next.text.text, "second");
     }
     #[test]
     fn dequeue_combined_prompt_merges_up_to_row_under_edit() {
@@ -1750,11 +1814,11 @@ mod tests {
         s.enqueue_prompt("third".into());
         let third_id = s.pending_prompts[2].id;
         let merged = s.dequeue_combined_prompt(Some(third_id)).unwrap();
-        assert_eq!(merged.text, "first\n\nsecond");
+        assert_eq!(merged.text.text, "first\n\nsecond");
         assert_eq!(s.queue_len(), 1, "only the edited row stays queued");
         let next = s.dequeue_prompt().unwrap();
         assert_eq!(next.id, third_id, "edited row preserved, id intact");
-        assert_eq!(next.text, "third");
+        assert_eq!(next.text.text, "third");
     }
     #[test]
     fn dequeue_combined_prompt_stops_at_expanded_wire_prompt() {
@@ -1770,7 +1834,7 @@ mod tests {
         });
         s.enqueue_prompt("third".into());
         let merged = s.dequeue_combined_prompt(None).unwrap();
-        assert_eq!(merged.text, "first");
+        assert_eq!(merged.text.text, "first");
         assert_eq!(
             s.queue_len(),
             2,
@@ -1801,11 +1865,11 @@ mod tests {
             ..QueuedPrompt::plain(id1, "second!", QueueEntryKind::Prompt)
         });
         let merged = s.dequeue_combined_prompt(None).unwrap();
-        assert_eq!(merged.text, "first\n\nsecond!");
+        assert_eq!(merged.text.text, "first\n\nsecond!");
         assert_eq!(merged.chip_elements.len(), 2);
         assert_eq!(merged.chip_elements[0].range, 0..5);
         assert_eq!(merged.chip_elements[1].range, 9..13);
-        assert_eq!(&merged.text[9..13], "cond");
+        assert_eq!(&merged.text.text[9..13], "cond");
     }
     /// An image-bearing follower must not be folded in.
     /// Merging two image sets would require renumbering `[Image #N]` placeholders, which the merge does not do.
@@ -1837,7 +1901,7 @@ mod tests {
         s.enqueue_prompt("plain follow-up".into());
         let merged = s.dequeue_combined_prompt(None).unwrap();
         assert_eq!(
-            merged.text, "front [Image #1]",
+            merged.text.text, "front [Image #1]",
             "image-bearing follower must not merge in"
         );
         assert_eq!(
@@ -1852,7 +1916,7 @@ mod tests {
              (the run stops at the first ineligible entry, it doesn't skip past it)"
         );
         let next = s.dequeue_prompt().unwrap();
-        assert_eq!(next.text, "follower [Image #1]");
+        assert_eq!(next.text.text, "follower [Image #1]");
         assert_eq!(next.images.len(), 1);
     }
     #[test]
@@ -1861,7 +1925,7 @@ mod tests {
         s.enqueue_prompt_with_skill_tokens("hi /commit".into(), vec![3..10]);
         s.enqueue_prompt_with_skill_tokens("go /push now".into(), vec![3..8]);
         let merged = s.dequeue_combined_prompt(None).unwrap();
-        assert_eq!(merged.text, "hi /commit\n\ngo /push now");
+        assert_eq!(merged.text.text, "hi /commit\n\ngo /push now");
         assert!(merged.skill_token_ranges.is_empty());
         assert_eq!(
             merged.combined_texts,
@@ -1897,7 +1961,12 @@ mod tests {
         let mut tombstone =
             BgTaskState::tombstone_from_snapshot(&snapshot, BgTaskStatus::Done, None, false);
         assert_eq!(tombstone.status, BgTaskStatus::Done);
-        assert!(tombstone.end_time.is_some(), "end_time falls back to now");
+        assert!(tombstone.end_time.is_none(), "no end time is not invented");
+        assert_eq!(
+            tombstone.known_elapsed(),
+            None,
+            "a finished shell with no end time shows no duration"
+        );
         let mut fresh =
             BgTaskState::tombstone_from_snapshot(&snapshot, BgTaskStatus::Running, None, false);
         fresh.tool_call_id = "tc-1".into();

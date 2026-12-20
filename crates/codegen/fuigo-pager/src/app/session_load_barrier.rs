@@ -319,6 +319,8 @@ mod tests {
 
     fn loaded(id: usize, session: &str) -> TaskResult {
         TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
             agent_id: AgentId(id),
             session_id: sid(session),
             models: None,

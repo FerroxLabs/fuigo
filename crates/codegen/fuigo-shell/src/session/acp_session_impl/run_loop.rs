@@ -47,6 +47,47 @@ mod startup_dream_delay_tests {
         assert_eq!(startup_dream_delay(Some(" 5 ")), Duration::from_secs(5));
     }
 }
+#[cfg(test)]
+mod permission_mode_order_tests {
+    use super::{PermissionModeChange, SessionActor};
+
+    /// The lock `actor`'s mode changes and marker writes are ordered under.
+    fn order(actor: &SessionActor) -> &tokio::sync::Mutex<()> {
+        &actor.permission_mode_order
+    }
+
+    /// R-112 (2): the order is per session. One session holding its order (a slow session folder) never stalls another
+    /// session's mode change.
+    #[tokio::test(flavor = "current_thread")]
+    async fn one_sessions_order_never_stalls_another() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let actor = || async {
+                    let (gateway_tx, _grx) = tokio::sync::mpsc::unbounded_channel();
+                    let (persistence_tx, _prx) = tokio::sync::mpsc::unbounded_channel();
+                    crate::session::acp_session::support::create_test_actor(
+                        0,
+                        256_000,
+                        85,
+                        gateway_tx,
+                        persistence_tx,
+                    )
+                    .await
+                };
+                let (slow, other) = (actor().await, actor().await);
+                let _held = order(&slow).lock().await;
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    other.set_permission_mode(Some(PermissionModeChange::Yolo(true))),
+                )
+                .await
+                .expect("another session's mode change does not wait on this session's order");
+                assert!(other.permissions.is_yolo_mode());
+            })
+            .await;
+    }
+}
 /// Bound on joining a cancelled SessionStart hook task at session end.
 const DEFERRED_START_CANCEL_JOIN: std::time::Duration = std::time::Duration::from_millis(500);
 /// The SessionStart hook runs on its own local task so `session/new` and the first prompt do not
@@ -170,6 +211,7 @@ fn detach_session_end_hooks(
                     process_scope: Some(fuigo_tools::util::global_process_scope().clone()),
                     // Detached after the session ended: its MCP servers may be gone, so `mcp_tool` hooks fail open here.
                     mcp: None,
+                    model: None,
                 };
                 let results = fuigo_hooks::dispatcher::dispatch_non_blocking(
                     &registry,
@@ -400,6 +442,83 @@ impl StartupTasks {
         }
     }
 }
+/// F3-SNAP-14 (R-99): a change to a session's approval mode, as requested (the setter applies the pin and the Auto gate).
+pub(super) enum PermissionModeChange {
+    Yolo(bool),
+    Auto(bool),
+    /// An owner load flagged `fuigo/permissionModeFromCli`, after its mode was applied: stores the mode the session runs
+    /// in, `ask` included.
+    FromCli,
+}
+impl SessionActor {
+    /// F3-SNAP-14 (R-99): the one path that changes a session's effective approval mode. It applies `change` and stores
+    /// the mode the session then runs in (after the pin and the Auto gate) when the stored marker differs. `None` changes
+    /// nothing and stores the mode the session started in (a command-line flag, a headless resume, the default).
+    pub(super) async fn set_permission_mode(&self, change: Option<PermissionModeChange>) {
+        let at_start = change.is_none();
+        let explicit = matches!(change, Some(PermissionModeChange::FromCli))
+            || (at_start && self.startup_hints.explicit_permission_mode);
+        // R-106 (1): only the owner's spawn stores its start mode; a foreign load never loosens the stored one.
+        if at_start && self.startup_hints.foreign_start {
+            return;
+        }
+        let _order = self.permission_mode_order.lock().await;
+        match change {
+            Some(PermissionModeChange::Yolo(enabled)) => self.permissions.set_yolo_mode(enabled),
+            Some(PermissionModeChange::Auto(enabled)) => self.permissions.set_auto_mode(enabled),
+            Some(PermissionModeChange::FromCli) | None => {}
+        }
+        // A subagent runs under its parent's grant (`AllowAll` reads as always-approve) and is never resumed on its own.
+        if self.is_chat_kind || self.startup_hints.is_subagent {
+            return;
+        }
+        let mode = crate::session::persistence::effective_permission_mode(&self.permissions);
+        let stored = crate::session::persistence::stored_permission_mode(&self.session_info).await;
+        // No marker, and an older build's `default`, read as ask, except at the start of an explicit command-line mode
+        // (R-106 (2)), which stores even `ask` over them.
+        let stored_mode = if explicit {
+            stored.as_deref()
+        } else {
+            Some(
+                crate::session::persistence::restorable_permission_mode(stored.as_deref())
+                    .unwrap_or("ask"),
+            )
+        };
+        if stored_mode == Some(mode) {
+            return;
+        }
+        if let Err(e) =
+            crate::session::persistence::write_permission_mode_marker(&self.session_info, mode)
+                .await
+        {
+            tracing::warn!(session = %self.session_info.id.0, "could not record the session's approval mode: {e}");
+        }
+    }
+    async fn apply_yolo_mode(self: &Arc<Self>, enabled: bool) {
+        let was = self.permissions.is_yolo_mode();
+        self.set_permission_mode(Some(PermissionModeChange::Yolo(enabled)))
+            .await;
+        // Report the ACTUAL state, not the request
+        // Under the always-approve pin the manager clamps a requested ON to OFF
+        // Emitting `enabled` would then announce a turn-on that never happened
+        let actual = self.permissions.is_yolo_mode();
+        if let Some(enabled) = yolo_toggle_report(was, actual) {
+            self.emit_event(crate::session::events::Event::YoloToggled { enabled });
+        }
+    }
+    async fn apply_auto_mode(self: &Arc<Self>, enabled: bool) {
+        // Feature gate: a runtime request to enable auto is honored only when the feature is enabled
+        // A client notification can't bypass the gate
+        let enabled = enabled && crate::util::config::auto_permission_mode_enabled_from_disk();
+        self.set_permission_mode(Some(PermissionModeChange::Auto(enabled)))
+            .await;
+        if enabled {
+            self.wire_permission_auto_llm_classifier().await;
+        } else {
+            self.permissions.set_llm_side_query_wired(false);
+        }
+    }
+}
 pub(super) async fn run_session(
     session: Arc<SessionActor>,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
@@ -408,22 +527,31 @@ pub(super) async fn run_session(
     fs_notify_config: Option<ClientFsConfig>,
     codebase_indexes: std::sync::Arc<parking_lot::Mutex<CodebaseIndexManager>>,
     index_root: std::path::PathBuf,
-    fs_watch_caps: fs_watch::FsWatchCapabilities,
+    mut fs_watch_caps: fs_watch::FsWatchCapabilities,
 ) {
     // P189: link a subagent to its parent so a parked root quiesces the whole tree; forgets the session's park on exit.
     let _quiesce_guard = crate::session::quiesce::SessionGuard::new(
         session.session_info.id.0.as_ref(),
         session.startup_hints.parent_session_id.as_deref(),
     );
+    crate::session::workflow::manager::WorkflowManager::arm_limits(
+        &session.workflow_manager,
+        session.models_manager.clone(),
+    )
+    .await;
     session.announce_guard_kept_feature_off().await;
+    if let Some(reminder) =
+        super::reminders::startup_changed_files(session.startup_hints.run.as_ref())
+    {
+        session
+            .queue_changed_files_reminder(Some(reminder), None)
+            .await;
+    }
     let (completion_tx, mut completion_rx) =
         mpsc::unbounded_channel::<super::turn_task::TurnCompletionMsg>();
     let mut turn_end_queue = super::turn_end_hooks::TurnEndQueue::spawn(session.clone());
     tracing::debug!("fs_notify_config: {:?}", fs_notify_config);
     let mut replay_buffer = ReplayBuffer::new(session.buffering_settings.clone());
-    // P148: the config notices this session was sent, so a reload's `NotifyConfigNoticeIfNew` does not repeat one.
-    let mut told_config_notices: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
     let event_tx_for_flush_timer = session.event_tx.clone();
     let buffering_flush_interval = replay_buffer.max_wait_duration_ms();
     if let Some(buffering_flush_interval) = buffering_flush_interval {
@@ -459,7 +587,11 @@ pub(super) async fn run_session(
             }
         })
     });
-    let _fs_watch: Option<fs_watch::FsWatchHandle> = if fs_watch_caps.needs_watcher() {
+    fs_watch_caps.scheduler =
+        !session.startup_hints.is_subagent && session.scheduler_handle_live.get().is_some();
+    session.init_hook_watch(&mut fs_watch_caps);
+    let _stop_hook_watch = session.hook_watch.borrow().cancel.clone().drop_guard();
+    let _fs_watch: Option<fs_watch::FsWatchHandle> = if fs_watch_caps.needs_tree_watcher() {
         let deps = fs_watch::FsWatchDeps::from_session(
             &session,
             fs_notify_config.clone(),
@@ -472,7 +604,9 @@ pub(super) async fn run_session(
             deps,
         )))
     } else {
-        tracing::debug!("fs-notify: skipped (no consumers)");
+        if !fs_watch_caps.needs_watcher() {
+            tracing::debug!("fs-notify: skipped (no consumers)");
+        }
         None
     };
     {
@@ -543,8 +677,22 @@ pub(super) async fn run_session(
             } else {
                 None
             };
+        // R-137 (1): `tools/list_changed` re-lists run one at a time, off the dispatcher; a weak handle so this task
+        // does not keep the session alive.
+        let (relist_tx, mut relist_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        // R-144 (3): init queues a re-list here for a server whose `list_changed` arrived while it was still cached.
+        session.mcp_state.lock().await.relist_tx = Some(relist_tx.clone());
+        let relist_session = Arc::downgrade(&session);
         tokio::task::spawn_local(async move {
-            crate::session::mcp_dispatcher::run_dispatcher(
+            while let Some(server) = relist_rx.recv().await {
+                let Some(session) = relist_session.upgrade() else {
+                    break;
+                };
+                session.relist_mcp_server_tools(&server).await;
+            }
+        });
+        tokio::task::spawn_local(async move {
+            crate::session::mcp_dispatcher::run_dispatcher_with_relist(
                 dispatcher_session_id,
                 event_rx,
                 dispatcher_gateway,
@@ -552,6 +700,7 @@ pub(super) async fn run_session(
                 shutdown_state,
                 restart_actions,
                 dispatcher_cwd,
+                Some(relist_tx),
             )
             .await;
         });
@@ -586,6 +735,9 @@ pub(super) async fn run_session(
     let mut dream_task = DreamTask(None);
     tokio::pin!(dream_check_sleep);
     let mut deferred_start = DeferredStart::new();
+    // F3-SNAP-14 (R-99): a session that spawns, resumes or loads in a mode other than its stored one stores it before
+    // the first command, so the marker never lags the mode the session runs in.
+    session.set_permission_mode(None).await;
     loop {
         tokio::select! {
                 biased;
@@ -697,6 +849,7 @@ pub(super) async fn run_session(
                 }
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else {
+                        session.hook_watch.borrow_mut().stop();
                         // ── session_end (channel-closed path) ────────
                         // Queued reports first, so an earlier turn's report precedes the session-end `Stop`
                         // Hooks fire BEFORE memory auto-save
@@ -750,10 +903,12 @@ pub(super) async fn run_session(
                             // Detaching the handle is safe: the task lives on this session's `LocalSet` and is dropped when the session ends
                             // Dropping it cancels the `request_plan_approval` future and clears `awaiting` via the guard
                             // `resume_plan_approval` also self-guards against a concurrent or duplicate restore via `pending_interactions`
+                            // The hold is taken here, before the next command can queue and start a turn
+                            let hold = super::tool_calls::PlanRestoreHold::new(session.clone());
                             let s = session.clone();
                             let completion_tx = completion_tx.clone();
                             tokio::task::spawn_local(async move {
-                                s.resume_plan_approval(completion_tx).await;
+                                s.resume_plan_approval_held(completion_tx, hold).await;
                             });
                         }
                         SessionCommand::TitleRenamed { manual } => {
@@ -765,7 +920,7 @@ pub(super) async fn run_session(
                         SessionCommand::SetToolOverrides { overrides } => {
                             session.set_tool_overrides(overrides);
                         }
-                        SessionCommand::Prompt { prompt_id, prompt_blocks, prompt_mode, artifact_upload_ctx, client_identifier, screen_mode, verbatim, traceparent, json_schema, send_now, admission, origin, tool_overrides_update, respond_to, prompt_admitted, persist_ack, parsed_prompt_tx } => {
+                        SessionCommand::Prompt { prompt_id, prompt_blocks, prompt_mode, artifact_upload_ctx, client_identifier, screen_mode, verbatim, traceparent, json_schema, send_now, admission, origin, peer_terminal, tool_overrides_update, respond_to, prompt_admitted, persist_ack, parsed_prompt_tx } => {
                             let (actor_admitted, task_wake_fallback) = match admission {
                                 Some(admission) => {
                                     let fallback = session
@@ -832,7 +987,7 @@ pub(super) async fn run_session(
                                 .queue_input(QueueInputRequest {
                                     prompt_blocks,
                                     prompt_id,
-                                    input_origin: InputOrigin::new(origin),
+                                    input_origin: InputOrigin::new(origin).with_peer_terminal(peer_terminal),
                                     prompt_mode,
                                     trace_gcs_config,
                                     artifact_tracker,
@@ -886,11 +1041,13 @@ pub(super) async fn run_session(
                                 )
                                 .await;
                         }
-                        SessionCommand::PeerMessage { envelope, respond_to, slot: _slot, probe } => {
-                            let outcome = if probe {
+                        SessionCommand::PeerMessage { envelope, origin, respond_to, slot: _slot, probe } => {
+                            let outcome = if probe && origin.is_some() {
+                                crate::session::peer_admission::PeerSubmit::Invalid
+                            } else if probe {
                                 session.probe_peer_watch(*envelope).await
                             } else {
-                                session.submit_peer_message(*envelope, completion_tx.clone()).await
+                                session.submit_peer_message_with_origin(*envelope, origin, completion_tx.clone()).await
                             };
                             let _ = respond_to.send(outcome);
                         }
@@ -902,16 +1059,28 @@ pub(super) async fn run_session(
                             session.handle_session_mode(session_mode).await;
                             let _ = responds_to.send(());
                         }
-                        SessionCommand::SetSessionModel { sampling_config, use_concise, is_family_switch, apply_prompt_override, skip_prompt_rewrite, auto_compact_threshold_percent, context_window_selection, supported_context_windows, responds_to } => {
-                            let updated_model_id = session.handle_set_session_model(sampling_config, use_concise, is_family_switch, apply_prompt_override, skip_prompt_rewrite, auto_compact_threshold_percent, crate::session::ContextWindowSwitch { selection: context_window_selection, supported: supported_context_windows }).await;
+                        SessionCommand::SetSessionModel { sampling_config, use_concise, is_family_switch, apply_prompt_override, skip_prompt_rewrite, auto_compact_threshold, context_window_selection, supported_context_windows, auto, origin_auto, responds_to } => {
+                            let updated_model_id = session.handle_set_session_model(sampling_config, use_concise, is_family_switch, apply_prompt_override, skip_prompt_rewrite, auto_compact_threshold, crate::session::ContextWindowSwitch { selection: context_window_selection, supported: supported_context_windows, auto, origin_auto }).await;
                             let _ = responds_to.send(updated_model_id);
                         }
-                        SessionCommand::SetReasoningEffort { effort, responds_to } => {
-                            let result = session.handle_set_reasoning_effort(effort).await;
+                        // Off the actor loop: a switch hook may run up to its timeout, and cancels must still land.
+                        SessionCommand::PreModelSwitch { switch, responds_to } => {
+                            let session = session.clone();
+                            tokio::task::spawn_local(async move {
+                                let _ = responds_to.send(session.handle_pre_model_switch(switch).await);
+                            });
+                        }
+                        SessionCommand::PostModelSwitch { switch } => {
+                            let session = session.clone();
+                            tokio::task::spawn_local(async move { session.handle_post_model_switch(switch).await });
+                        }
+                        SessionCommand::SetReasoningEffort { effort, stands_in, responds_to } => {
+                            let result = session.handle_set_reasoning_effort(effort, stands_in).await;
                             let _ = responds_to.send(result);
                         }
                         SessionCommand::RebuildAgentForDefinition { definition, responds_to } => {
-                            let outcome = session.handle_rebuild_agent_for_definition(definition).await;
+                            let outcome = session.handle_rebuild_agent_for_definition(definition).await
+                                .map(|()| session.agent.borrow().tool_bridge().toolset().builtin_tool_names());
                             let _ = responds_to.send(outcome);
                         }
                         SessionCommand::OverrideModelName { model_name, extra_headers, context_window } => {
@@ -931,6 +1100,12 @@ pub(super) async fn run_session(
                                 // set_primary_model also adds to models_used.
                                 session.signals_handle().set_primary_model(&model_name);
                                 cfg.model = model_name.clone();
+                                session.compaction.density.take();
+                                // R-181: the lifetime belongs to the model entry, not to the session.
+                                cfg.prompt_cache_ttl = session
+                                    .models_manager
+                                    .catalog_entry(&model_name)
+                                    .and_then(|entry| entry.prompt_cache_ttl);
                                 cfg.extra_headers.extend(extra_headers);
                                 if let Some(cw) = context_window
                                     && session.compaction.context_window_override.is_none()
@@ -990,6 +1165,14 @@ pub(super) async fn run_session(
                                     .map_err(|e| e.to_string());
                                 let _ = respond_to.send(result);
                             }
+                        }
+                        SessionCommand::ControlScheduler { action, respond_to } => {
+                            let result = if session.startup_hints.is_subagent {
+                                Err("scheduler controls require the owning session".into())
+                            } else {
+                                action.execute(session.scheduler_handle_live.clone()).await
+                            };
+                            let _ = respond_to.send(result);
                         }
                         SessionCommand::DeleteScheduledTask { task_id, respond_to } => {
                             let result = session.tool_bridge_handle()
@@ -1079,6 +1262,11 @@ pub(super) async fn run_session(
                                     );
                                 }
                             }
+                        }
+                        SessionCommand::QueueChangedFiles { task_id, paths } => {
+                            // A "run now" fire has no paths and no reminder, but its run still ends with the next turn.
+                            let reminder = super::reminders::changed_files_reminder(&paths);
+                            session.queue_changed_files_reminder(reminder, Some(task_id)).await;
                         }
                         SessionCommand::InjectNotification { prompt_id, prompt_blocks, priority, source } => {
                             let is_turn_active = session
@@ -1189,7 +1377,7 @@ pub(super) async fn run_session(
                         }
                         SessionCommand::InterjectQueuedPrompt { id, expected_version, owner, new_text } => {
                             // Send-now: the handler promoted the row; cancel the running turn and start it.
-                            let send_now = session.handle_interject_queued_prompt(&id, expected_version, owner.as_deref(), new_text.as_deref()).await;
+                            let send_now = session.handle_interject_queued_prompt(&id, expected_version, owner.as_deref(), new_text).await;
                             // An unsettled cancel means another finalization owns the turn; its release will re-kick the queue.
                             let settled = if send_now.cancel_running_turn {
                                 session
@@ -1254,7 +1442,7 @@ pub(super) async fn run_session(
                         SessionCommand::CompactSession { user_context, respond_to } => {
                             let s = session.clone();
                             tokio::task::spawn_local(async move {
-                                let compact_session = s.run_compact(user_context).await;
+                                let compact_session = s.run_user_compact(user_context).await;
                                 let _ = respond_to.send(compact_session);
                             });
                         }
@@ -1317,30 +1505,44 @@ pub(super) async fn run_session(
                                 }
                             });
                         }
-                        SessionCommand::SetYoloMode { enabled } => {
-                            let was = session.permissions.is_yolo_mode();
-                            tracing::info!("Session received SetYoloMode: {}", enabled);
-                            session.permissions.set_yolo_mode(enabled);
-                            // Report the ACTUAL state, not the request
-                            // Under the always-approve pin the manager clamps a requested ON to OFF
-                            // Emitting `enabled` would then announce a turn-on that never happened
-                            let actual = session.permissions.is_yolo_mode();
-                            if let Some(enabled) = yolo_toggle_report(was, actual) {
-                                session.emit_event(crate::session::events::Event::YoloToggled { enabled });
+                        SessionCommand::SetSwitchAuto { auto } => {
+                            session.last_switch_auto.set(auto);
+                            if auto {
+                                session.cap_window_for_auto_switch().await;
                             }
                         }
+                        SessionCommand::SetYoloMode { enabled } => {
+                            tracing::info!("Session received SetYoloMode: {}", enabled);
+                            session.apply_yolo_mode(enabled).await;
+                        }
                         SessionCommand::SetAutoMode { enabled } => {
-                            // Feature gate: a runtime request to enable auto is honored only when the feature is enabled
-                            // A client notification can't bypass the gate
-                            let enabled = enabled
-                                && crate::util::config::auto_permission_mode_enabled_from_disk();
                             tracing::info!("Session received SetAutoMode: {}", enabled);
-                            session.permissions.set_auto_mode(enabled);
-                            if enabled {
-                                session.wire_permission_auto_llm_classifier().await;
-                            } else {
-                                session.permissions.set_llm_side_query_wired(false);
+                            session.apply_auto_mode(enabled).await;
+                        }
+                        SessionCommand::ApplyStoredPermissionMode => {
+                            // R-106 (1): a foreign load started this actor in its default without storing it; the
+                            // owner's load runs the stored mode. Read here, behind every mode change queued before.
+                            if session.startup_hints.foreign_start
+                                && let Some(mode) = crate::session::persistence::restorable_permission_mode(
+                                    crate::session::persistence::stored_permission_mode(&session.session_info)
+                                        .await
+                                        .as_deref(),
+                                )
+                            {
+                                session.apply_yolo_mode(mode == "always-approve").await;
+                                session.apply_auto_mode(mode == "auto").await;
                             }
+                        }
+                        SessionCommand::StorePermissionModeFromCli { yolo, auto } => {
+                            // R-124 (3): the flag's mode runs (each apply reports the actual state), then is stored.
+                            session.apply_yolo_mode(yolo).await;
+                            session.apply_auto_mode(auto).await;
+                            session.set_permission_mode(Some(PermissionModeChange::FromCli)).await;
+                        }
+                        SessionCommand::GetPermissionMode { respond_to } => {
+                            let _ = respond_to.send(crate::session::persistence::effective_permission_mode(
+                                &session.permissions,
+                            ));
                         }
                         SessionCommand::ResetPermissionState => {
                             session.permissions.reset_state();
@@ -1453,7 +1655,7 @@ pub(super) async fn run_session(
                                 });
                         }
                         SessionCommand::NoteInterruptedTurn { turn } => {
-                            session.push_system_reminder(&turn.model_reminder());
+                            session.push_or_queue_system_reminder(&turn.model_reminder());
                             tracing::info!(
                                 trace_turn = ?turn.trace_turn,
                                 prompt_id = %turn.prompt_id,
@@ -1470,20 +1672,16 @@ pub(super) async fn run_session(
                         SessionCommand::NotifyConfigNotice { notice } => {
                             // Not persisted: each session start announces what is refused now, so a replayed
                             // transcript never carries (and re-announces) a stale copy.
-                            told_config_notices.insert(notice.clone());
+                            session.mcp_merge.told.borrow_mut().insert(notice.clone());
                             session.send_fuigo_notification_transient(FuigoSessionUpdate::ConfigNotice {
                                 message: notice,
                             });
                         }
                         SessionCommand::NotifyConfigNoticeIfNew { notice } => {
-                            if told_config_notices.insert(notice.clone()) {
-                                session.send_fuigo_notification_transient(FuigoSessionUpdate::ConfigNotice {
-                                    message: notice,
-                                });
-                            }
+                            session.tell_config_notice(notice);
                         }
                         SessionCommand::ForgetConfigNotice { notice } => {
-                            told_config_notices.remove(&notice);
+                            session.mcp_merge.told.borrow_mut().remove(&notice);
                         }
                         SessionCommand::WriteSubagentRecord { rel, bytes } => {
                             crate::agent::subagent::write_routed_subagent_record(
@@ -1521,7 +1719,7 @@ pub(super) async fn run_session(
                         }
                         SessionCommand::QuiesceRelease { op, owed, reopen_spawns, kick, reminder } => {
                             if let Some(reminder) = reminder {
-                                session.push_system_reminder(&reminder);
+                                session.push_or_queue_system_reminder(&reminder);
                             }
                             // Grok r4 #4: a DIFFERENT park holds the session now (this release is stale): its
                             // owed work moves to that park and nothing is reopened, compacted or kicked.
@@ -1537,7 +1735,7 @@ pub(super) async fn run_session(
                             if family_compact {
                                 // Owed by a `set_model` while parked; the entry is Unparking, so the model gate is open.
                                 if session.history_has_model_minted_items().await {
-                                    session.run_family_switch_compact(None).await;
+                                    session.run_family_switch_compact().await;
                                 }
                             }
                             if kick {
@@ -1592,15 +1790,23 @@ pub(super) async fn run_session(
                         SessionCommand::SetClientMcpSeed { seed } => {
                             session.set_client_mcp_seed(seed);
                         }
+                        SessionCommand::FolderTrustChanged => {
+                            session.follow_folder_trust().await;
+                        }
+                        SessionCommand::ReloadMcpServers => {
+                            session.reseed_mcp_output_cap().await;
+                            // The merge can wait for the approvals store and the new servers for their handshakes:
+                            // beside the loop, so a Cancel is answered meanwhile. `McpMergeState::turn` keeps the order.
+                            session.reload_mcp_servers_beside();
+                        }
                         SessionCommand::UpdateMcpServers { mcp_servers, respond_to } => {
                             if session.startup_hints.is_subagent {
-                                tracing::debug!(
-                                    session_id = %session.session_info.id.0,
-                                    "Skipping UpdateMcpServers for subagent session",
-                                );
+                                // Children own only their agent's declarations, never the parent's full merge.
+                                session.remerge_child_servers(mcp_servers).await;
                                 let _ = respond_to.send(Ok(()));
                                 continue;
                             }
+                            let _turn = session.mcp_merge.turn.lock().await;
                             // The pushed merge is disk + client servers; the agent definition's own servers go back on top.
                             let mut mcp_servers = mcp_servers;
                             for notice in crate::session::agent_mcp::apply_agent_mcp_overlay(
@@ -1608,11 +1814,7 @@ pub(super) async fn run_session(
                                 session.agent.borrow().definition(),
                                 std::path::Path::new(&session.session_info.cwd),
                             ) {
-                                if told_config_notices.insert(notice.clone()) {
-                                    session.send_fuigo_notification_transient(FuigoSessionUpdate::ConfigNotice {
-                                        message: notice,
-                                    });
-                                }
+                                session.tell_config_notice(notice);
                             }
                             tracing::info!(
                                 "Updating MCP servers for session '{}' ({} servers)",
@@ -1639,16 +1841,13 @@ pub(super) async fn run_session(
                             .await;
                             let (diff, dispatch_event_tx) = {
                                 let mut mcp_state = session.mcp_state.lock().await;
-                                let diff = mcp_state.update_configs_diff(admission.servers());
+                                let diff = mcp_state.update_configs_diff(session.installable_mcp_servers(admission.servers()));
+                                session.notifications.client_caps.update_child_mcp_servers(&mcp_state.configs);
                                 let tx = mcp_state.client_event_tx();
                                 (diff, tx)
                             };
                             for notice in admission.notices {
-                                if told_config_notices.insert(notice.clone()) {
-                                    session.send_fuigo_notification_transient(FuigoSessionUpdate::ConfigNotice {
-                                        message: notice,
-                                    });
-                                }
+                                session.tell_config_notice(notice);
                             }
 
                             let Some(diff) = diff else {
@@ -1704,6 +1903,7 @@ pub(super) async fn run_session(
                                 server_name: server_name.clone(),
                                 enabled,
                             });
+                            let _turn = session.mcp_merge.turn.lock().await;
                             let mut configs = session.mcp_state.lock().await.configs.clone();
 
                             if enabled {
@@ -1731,8 +1931,8 @@ pub(super) async fn run_session(
                             }
 
                             // MC-03: the toggled-on object passes the gate like any other install, on the blocking pool
-                            // before the state lock (review Astra M4). The run loop handles one command at a time, so
-                            // nothing else rewrites `configs` between the copy above and the install below.
+                            // before the state lock (review Astra M4). The merge turn held above keeps anything else from
+                            // rewriting `configs` between the copy above and the install below.
                             let admission = crate::session::mcp_admission::admit_off_reactor(
                                 session.session_info.id.0.to_string(),
                                 configs,
@@ -1740,7 +1940,7 @@ pub(super) async fn run_session(
                             .await;
                             let (diff, dispatch_event_tx) = {
                                 let mut mcp_state = session.mcp_state.lock().await;
-                                let diff = mcp_state.update_configs_diff(admission.servers());
+                                let diff = mcp_state.update_configs_diff(session.installable_mcp_servers(admission.servers()));
                                 // Snapshot the dispatcher sender under the lock so the emit below survives any later mutation
                                 (diff, mcp_state.client_event_tx())
                             };
@@ -2005,12 +2205,7 @@ pub(super) async fn run_session(
                             });
                         }
                         SessionCommand::SnapshotMcpPool { respond_to } => {
-                            let mcp_state = session.mcp_state.lock().await;
-                            let pool = if mcp_state.owned_clients.is_empty() && mcp_state.shared_clients.is_empty() {
-                                None
-                            } else {
-                                Some(crate::session::mcp_servers::SharedMcpPool::from_state(&mcp_state))
-                            };
+                            let pool = crate::session::mcp_servers::SharedMcpPool::snapshot(&session.mcp_state).await;
                             let _ = respond_to.send(pool);
                         }
                         SessionCommand::SnapshotClientHooks { respond_to } => {
@@ -2082,10 +2277,10 @@ pub(super) async fn run_session(
                                 let _ = respond_to.send(entries);
                             });
                         }
-                        SessionCommand::McpAuthTrigger { server_name, respond_to } => {
+                        SessionCommand::McpAuthTrigger { server_name, request_id, respond_to } => {
                             let s = session.clone();
                             tokio::task::spawn_local(async move {
-                                let result = s.handle_mcp_auth_trigger(&server_name).await;
+                                let result = s.handle_mcp_auth_trigger(&server_name, request_id).await;
                                 let _ = respond_to.send(result);
                             });
                         }
@@ -2201,12 +2396,8 @@ pub(super) async fn run_session(
                                         let Some(registry) = s.hook_registry.borrow().clone() else {
                                             return;
                                         };
-                                        let ctx = s.hook_run_ctx();
-                                        let (results, context) =
-                                            fuigo_hooks::dispatcher::dispatch_session_start(
-                                                &registry, &envelope, &ctx,
-                                            )
-                                            .await;
+                                        let generation = s.hook_watch.borrow_mut().begin(false);
+                                        let (results, context) = s.run_change_hooks(&registry, &envelope, generation).await;
                                         if cancel.is_cancelled() {
                                             return;
                                         }
@@ -2333,7 +2524,7 @@ pub(super) async fn run_session(
                         SessionCommand::Interject { text, id, images } => {
                             // Broadcast to every attached client so every pane viewing this session renders the interjection block
                             // The originator dedups this echo by `id` against its optimistic local block; viewers render it
-                            session.broadcast_interjection(&text, id.as_deref());
+                            session.broadcast_interjection(&text.text, id.as_deref());
                             // Telemetry at enqueue (not drain) so it is recorded even when a cancel clears the buffer before the next drain point
                             session.events.emit(crate::session::events::Event::Interjected {
                                 source: crate::session::events::InterjectionSource::Direct,
@@ -2359,10 +2550,8 @@ pub(super) async fn run_session(
                             } else {
                                 session
                                     .queue_interjection_fallback_prompt(
-                                        text,
-                                        images,
+                                        PendingInterjection { text, attachments: images, ..Default::default() },
                                         true,
-                                        InterjectionAuthority::User,
                                     )
                                     .await;
                                 SessionActor::maybe_start_running_task(
@@ -2405,7 +2594,7 @@ pub(super) async fn run_session(
                             }
                             SessionActor::maybe_start_running_task(session.clone(), completion_tx.clone()).await;
                         }
-                        SessionCommand::WorkflowCompletionTurn { run_id, revision } => {
+                        SessionCommand::WorkflowCompletionTurn { run_id, revision, origin_prompt_id } => {
                             let state_suppressed = session.state.lock().await.notifications_suppressed;
                             let wake_suppressed = state_suppressed
                                 || session.goal_loop_active()
@@ -2428,15 +2617,18 @@ pub(super) async fn run_session(
                             let (respond_to, _) = tokio::sync::oneshot::channel();
                             {
                                 let mut state = session.state.lock().await;
-                                let workflow_wake_queued = state.pending_inputs.iter().any(|item| {
+                                let scopes = &session.tool_context.prompt_scope;
+                                let queued_wake = state.pending_inputs.iter().find(|item| {
                                     matches!(
                                         item.input_origin.as_prompt_origin(),
                                         super::PromptOrigin::WorkflowCompleted { .. }
                                     )
                                 });
-                                if workflow_wake_queued {
+                                if let Some(item) = queued_wake {
+                                    scopes.join_internal_origin(&item.prompt_id, origin_prompt_id);
                                     continue;
                                 }
+                                scopes.set_internal_origin(&prompt_id, origin_prompt_id);
                                 state.pending_inputs.push_back(InputItem {
                                     prompt_id,
                                     prompt_blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(prompt_text))],
@@ -2524,6 +2716,9 @@ pub(super) async fn run_session(
                             );
                         }
                         SessionCommand::Shutdown(kind) => {
+                            session.hook_watch.borrow_mut().stop();
+                            // A running idle compaction stops here and none starts later; nothing waits for it
+                            session.close_idle_compaction();
                             let end_timer = session_end::SessionEndTimer::new_shared();
                             shutdown_workflows(&session, &end_timer).await;
                             // Flush the actor-owned replay buffer so streamed chunks still pending at shutdown are committed to updates.jsonl
@@ -2594,6 +2789,7 @@ pub(super) async fn run_session(
                         completed_by_peer,
                     }) = maybe_completion
                     else {
+                        session.hook_watch.borrow_mut().stop();
                         // Completion channel closed: full feedback teardown so the final signal sync and upload drain still run
                         // Cancel alone does not force-sync; shutdown owns that
                         // No session-end hooks here, but the flush still precedes `shutdown_workflows`, which makes a queued report's entry durable

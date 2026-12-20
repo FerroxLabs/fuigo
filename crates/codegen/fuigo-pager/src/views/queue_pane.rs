@@ -144,13 +144,14 @@ impl QueuedPromptEntry {
         // Show first non-empty line, trimmed.
         let first_line = prompt
             .text
+            .as_str()
             .lines()
             .map(|l| l.trim())
             .find(|l| !l.is_empty())
             .unwrap_or("")
             .to_string();
 
-        let line_count = prompt.text.lines().count();
+        let line_count = prompt.text.text.lines().count();
 
         // Build initial styled line (will be rebuilt with proper width later).
         let styled = Self::build_styled(&first_line, line_count, prompt.kind, None);
@@ -158,7 +159,7 @@ impl QueuedPromptEntry {
         Self {
             id: prompt.id,
             position,
-            text: prompt.text.clone(),
+            text: prompt.text.text.clone(),
             first_line,
             line_count,
             kind: prompt.kind,
@@ -1143,6 +1144,7 @@ mod tests {
             owner: None,
             last_editor: None,
             kind: "prompt".into(),
+            send_as_text: false,
             text: text.into(),
             combined_texts: None,
             position: pos,
@@ -1689,6 +1691,28 @@ mod tests {
         let text: String = styled.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("(+4 lines)"));
         assert!(text.contains("…") || text.len() <= 20);
+    }
+
+    #[test]
+    fn origin_survives_a_narrow_protected_queue_row() {
+        let mut row = wire(
+            "machine",
+            "Remote peer · Laptop [06060606] · claimed name\nbody",
+            0,
+        );
+        row.kind = "peer_message".into();
+        let mut entry = QueuedPromptEntry::from_server(&row, 1);
+        entry.rebuild_styled_for_width(28);
+        let rendered: String = entry
+            .styled
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(rendered.starts_with("Remote peer"), "{rendered}");
+        assert!(!rendered.contains("claimed name"));
+        assert!(!entry.capabilities.can_edit());
+        assert!(!entry.capabilities.can_send_now());
     }
 
     #[test]

@@ -4,7 +4,8 @@ use crate::session::peer_message::{
     PeerAdmission, PeerRefusal, force_peer_messaging_for_test, test_envelope,
 };
 
-const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+// Catches hangs only: in a full fuigo-shell run, locks other tests hold stretched whole tests here to ~4.3 s (r51-stall).
+const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 async fn t<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(TEST_TIMEOUT, future)
@@ -156,7 +157,7 @@ async fn busy_session_gets_the_peer_message_at_the_next_safe_point_and_user_rows
             "queued while the turn runs"
         );
         assert!(
-            t(actor.drain_interjections_at_safe_point()).await,
+            t(actor.drain_interjections_at_safe_point()).await.unwrap(),
             "the safe point delivers it"
         );
 
@@ -201,12 +202,13 @@ async fn s1_5_stranded_peer_entry_requeues_as_peer_origin() {
     t(local.run_until(async {
         let (actor, _) = t(super::super::support::build_actor()).await;
         actor.pending_interjections.push(PendingInterjection {
-            text: "/compact <cross-session-message>".to_string(),
+            text: "/compact <cross-session-message>".into(),
             attachments: vec![],
             authority: InterjectionAuthority::Peer {
                 message_id: "m1".into(),
                 from: "fuigo-peer:x".into(),
             },
+            ..Default::default()
         });
         assert_eq!(t(actor.flush_stranded_interjections()).await, 1);
         let state = t(actor.state.lock()).await;
@@ -296,7 +298,7 @@ async fn r2_shell_refuses_every_queue_mutation_of_a_peer_row() {
         t(actor.handle_remove_queued_prompt(id, 0, Some("owner"))).await;
         t(actor.handle_edit_queued_prompt(id, "changed".into(), None)).await;
         assert!(
-            !t(actor.handle_interject_queued_prompt(id, 0, None, Some("x")))
+            !t(actor.handle_interject_queued_prompt(id, 0, None, Some("x".into())))
                 .await
                 .cancel_running_turn
         );
@@ -637,7 +639,7 @@ mod p4 {
                 actor.effective_peer_mode().plan_active,
                 "the mode really changed"
             );
-            t(actor.drain_interjections_at_safe_point()).await;
+            t(actor.drain_interjections_at_safe_point()).await.unwrap();
             assert_eq!(peer_rows(&actor).await, 0, "left the queue");
             assert!(
                 !t(actor.chat_state_handle.get_conversation())
@@ -703,7 +705,7 @@ mod p4 {
     fn snapshot(
         actor: &SessionActor,
     ) -> (
-        std::collections::HashMap<String, PendingKind>,
+        std::collections::HashMap<String, crate::session::pending_interaction::PendingEntry>,
         fuigo_workspace::permission::EffectivePeerMode,
         bool,
         bool,
@@ -742,12 +744,12 @@ mod p4 {
                 .pending_interactions
                 .lock()
                 .unwrap()
-                .insert("tc-1".into(), PendingKind::Permission);
+                .insert("tc-1".into(), (PendingKind::Permission, None));
             actor
                 .pending_interactions
                 .lock()
                 .unwrap()
-                .insert("tc-2".into(), PendingKind::PlanApproval);
+                .insert("tc-2".into(), (PendingKind::PlanApproval, None));
             let (tx, _rx) = mpsc::unbounded_channel();
             let baseline = snapshot(&actor);
 
@@ -974,8 +976,12 @@ mod p4 {
                 .configure(cfg(PeerInboundPolicy::Accept, OperatorPresence::Present));
             let (tx, _rx) = mpsc::unbounded_channel();
             // Raw enqueue only: no tracking.
-            t(actor.enqueue_admitted_peer_row(test_envelope("ghost", "lane a", "hi"), tx.clone()))
-                .await;
+            t(actor.enqueue_admitted_peer_row(
+                test_envelope("ghost", "lane a", "hi"),
+                None,
+                tx.clone(),
+            ))
+            .await;
             assert_eq!(peer_rows(&actor).await, 1);
             {
                 let mut state = t(actor.state.lock()).await;
@@ -1013,15 +1019,16 @@ mod p4 {
                 PeerSubmit::Outcome(DeliveryOutcome::Delivered {})
             );
             // It passes the promotion recheck (so admission marks it as having entered a turn), then the turn strands it.
-            t(actor.drain_interjections_at_safe_point()).await;
+            t(actor.drain_interjections_at_safe_point()).await.unwrap();
             assert_eq!(peer_rows(&actor).await, 0);
             actor.pending_interjections.push(PendingInterjection {
-                text: "wrapped".to_string(),
+                text: "wrapped".into(),
                 attachments: vec![],
                 authority: InterjectionAuthority::Peer {
                     message_id: "m1".into(),
                     from,
                 },
+                ..Default::default()
             });
             assert_eq!(t(actor.flush_stranded_interjections()).await, 1);
             assert_eq!(peer_rows(&actor).await, 1, "the fallback row");
@@ -1186,7 +1193,7 @@ mod p4 {
                 .pending_interactions
                 .lock()
                 .unwrap()
-                .insert("tc-1".into(), PendingKind::Permission);
+                .insert("tc-1".into(), (PendingKind::Permission, None));
             t(actor.state.lock()).await.notifications_suppressed = true;
             let (tx, _rx) = mpsc::unbounded_channel();
             let baseline = snapshot(&actor);
@@ -1196,7 +1203,7 @@ mod p4 {
                 PeerSubmit::Outcome(DeliveryOutcome::Delivered {})
             );
             assert!(
-                t(actor.drain_interjections_at_safe_point()).await,
+                t(actor.drain_interjections_at_safe_point()).await.unwrap(),
                 "the message entered the running turn"
             );
             let text = t(actor.chat_state_handle.get_conversation())
@@ -1215,7 +1222,7 @@ mod p4 {
             );
             assert_eq!(
                 actor.pending_interactions.lock().unwrap().get("tc-1"),
-                Some(&PendingKind::Permission)
+                Some(&(PendingKind::Permission, None))
             );
             assert!(
                 t(actor.state.lock()).await.notifications_suppressed,
@@ -1243,7 +1250,7 @@ mod p4 {
         t(local.run_until(async {
             let _on = force_peer_messaging_for_test(true);
             let dir = tempfile::tempdir().unwrap();
-            let actor = busy_actor().await;
+            let actor = t(busy_actor()).await;
             actor
                 .peer_admission
                 .configure(cfg(PeerInboundPolicy::Accept, OperatorPresence::Present));
@@ -1315,7 +1322,7 @@ mod p6a {
     use fuigo_config_types::PeerInboundPolicy;
     use fuigo_peer::{DeliveryOutcome, RejectReason};
 
-    fn registry(script: &str) -> fuigo_hooks::discovery::HookRegistry {
+    fn registry(script: &str, timeout_ms: u64) -> fuigo_hooks::discovery::HookRegistry {
         let (mut registry, _) = fuigo_hooks::discovery::load_hooks(None, None);
         registry.append_specs(vec![fuigo_hooks::config::HookSpec {
             name: "test/prompt-hook".into(),
@@ -1330,23 +1337,36 @@ mod p6a {
             shell: None,
             url: None,
             url_raw: None,
-            timeout_ms: 5000,
+            timeout_ms,
             fail_closed: false,
             source_dir: std::path::PathBuf::from("/tmp"),
             extra_env: std::collections::HashMap::new(),
             layer: fuigo_hooks::config::HookProvenance::File,
             mcp_tool: None,
+            prompt: None,
+            model: None,
+            continue_on_block: false,
+            source_file: None,
+            folder: None,
         }]);
         registry
     }
 
     async fn actor_with_hook(script: Option<&str>) -> Arc<SessionActor> {
-        let (mut actor, _) = t(super::super::super::support::build_actor()).await;
+        let (actor, _) = t(super::super::super::support::build_actor()).await;
+        hook_mid_turn(actor, script).await
+    }
+
+    /// Arms the hook on a freshly built actor and puts it mid-turn.
+    async fn hook_mid_turn(
+        mut actor: Arc<SessionActor>,
+        script: Option<&str>,
+    ) -> Arc<SessionActor> {
         if let Some(script) = script {
             Arc::get_mut(&mut actor)
                 .expect("fresh actor")
                 .hook_resolved_workspace_root = "/tmp".to_string();
-            *actor.hook_registry.borrow_mut() = Some(Arc::new(registry(script)));
+            *actor.hook_registry.borrow_mut() = Some(Arc::new(registry(script, 5000)));
         }
         // Mid-turn, so an admitted row queues instead of starting a turn.
         let mut state = t(actor.state.lock()).await;
@@ -1438,7 +1458,7 @@ mod p6a {
                 .startup_hints
                 .is_subagent = true;
             actor.mark_peer_influenced();
-            let _ = t(actor.execute_builtin_slash_command(peers_clear())).await;
+            let _ = t(actor.execute_builtin_slash_command(peers_clear(), None)).await;
             assert!(
                 actor.permissions.is_peer_influenced(),
                 "a subagent's /peers clear-influence must not clear"
@@ -1458,7 +1478,7 @@ mod p6a {
             let _ =
                 t(actor.admit_peer_message_for_test(test_envelope("m1", "lane a", "hi"), tx)).await;
             assert_eq!(peer_rows(&actor).await, 1);
-            let _ = t(actor.execute_builtin_slash_command(peers_clear())).await;
+            let _ = t(actor.execute_builtin_slash_command(peers_clear(), None)).await;
             assert!(
                 actor.permissions.is_peer_influenced(),
                 "refused while a peer row is queued"
@@ -1701,7 +1721,7 @@ mod p6a {
             // Held.
             let token = hold_one(&actor, &tx).await;
             assert_eq!(peer_rows(&actor).await, 0);
-            let _ = t(actor.execute_builtin_slash_command(peers_clear())).await;
+            let _ = t(actor.execute_builtin_slash_command(peers_clear(), None)).await;
             assert!(
                 actor.permissions.is_peer_influenced(),
                 "refused while a message is held"
@@ -1712,7 +1732,7 @@ mod p6a {
                 .release("m1", &token, now_secs(), &actor.peer_live())
                 .unwrap();
             assert_eq!(peer_rows(&actor).await, 0);
-            let _ = t(actor.execute_builtin_slash_command(peers_clear())).await;
+            let _ = t(actor.execute_builtin_slash_command(peers_clear(), None)).await;
             assert!(
                 actor.permissions.is_peer_influenced(),
                 "refused while a message is approved and undelivered"
@@ -1721,13 +1741,13 @@ mod p6a {
             let idle = actor_with_hook(None).await;
             idle.mark_peer_influenced();
             idle.peer_admission.set_peer_turn_in_flight(true);
-            let _ = t(idle.execute_builtin_slash_command(peers_clear())).await;
+            let _ = t(idle.execute_builtin_slash_command(peers_clear(), None)).await;
             assert!(
                 idle.permissions.is_peer_influenced(),
                 "refused while a peer turn is running"
             );
             idle.peer_admission.set_peer_turn_in_flight(false);
-            let _ = t(idle.execute_builtin_slash_command(peers_clear())).await;
+            let _ = t(idle.execute_builtin_slash_command(peers_clear(), None)).await;
             assert!(
                 !idle.permissions.is_peer_influenced(),
                 "cleared once nothing is outstanding"
@@ -1758,7 +1778,7 @@ mod p6a {
                 assert!(matches!(out, PeerAdmission::Admitted { .. }));
                 a2.promote_parent_agent_messages().await;
             });
-            let _ = t(actor.execute_builtin_slash_command(peers_clear())).await;
+            let _ = t(actor.execute_builtin_slash_command(peers_clear(), None)).await;
             assert!(
                 actor.permissions.is_peer_influenced(),
                 "flag SET after the race"
@@ -1849,11 +1869,12 @@ mod p6a {
             actor.mark_peer_influenced();
             assert_eq!(t(actor.clear_peer_influence()).await, PeerClear::Cleared);
             let (tx, _rx) = mpsc::unbounded_channel();
-            let _ = t(actor
+            let out = t(actor
                 .admit_peer_message_for_test(test_envelope("p6a-after-1", "lane a", "new"), tx))
             .await;
+            assert!(matches!(out, PeerAdmission::Admitted { .. }), "{out:?}");
             assert!(actor.permissions.is_peer_influenced(), "admission re-flags");
-            assert!(t(actor.drain_interjections_at_safe_point()).await);
+            assert!(t(actor.drain_interjections_at_safe_point()).await.unwrap());
             let hist = t(actor.chat_state_handle.get_conversation()).await;
             let marker = hist
                 .iter()
@@ -1959,6 +1980,135 @@ mod p6a {
             resolve(InputAuthority::ModelAuthoredUntrusted, &blocks, builtins),
             AuthorityResolution::StaticBuiltin(BuiltinAction::Peers { .. })
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn one_terminal_decision_rechecks_the_machine_after_the_blocking_hook() {
+        use crate::peer_inbox::xpeer_tests::FakeRoutes;
+        use crate::session::message_delivery::PeerOwner;
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let _on = force_peer_messaging_for_test(true);
+                set_test_clock(Some(100));
+                for change in [
+                    "choice",
+                    "mode",
+                    "tools",
+                    "owner",
+                    "policy",
+                    "integrity",
+                    "revoke",
+                    "block",
+                    "failure",
+                    "timeout",
+                ] {
+                    let script = match change {
+                        "block" => "exit 2",
+                        "failure" => "exit 1",
+                        "timeout" => "sleep 1",
+                        _ => "true",
+                    };
+                    // R-416: session setup is not a peer call. The actor and both agents are built before this change's bound;
+                    // the hook, the peer setup, the submit and every assertion stay inside it.
+                    let (built, _) = super::super::super::support::build_actor().await;
+                    let support = super::super::super::support::test_agent_with_tools(vec![
+                        super::machine_test_tool("read_file"),
+                    ])
+                    .await;
+                    let tool_replacement =
+                        super::super::super::support::test_agent_with_tools(vec![
+                            super::machine_test_tool("run_terminal_cmd"),
+                        ])
+                        .await;
+                    t(async move {
+                        let mut actor = hook_mid_turn(built, Some(script)).await;
+                        super::machine_test_ask_first(&mut actor);
+                        if change == "timeout" {
+                            *actor.hook_registry.borrow_mut() =
+                                Some(Arc::new(registry(script, 40)));
+                        }
+                        *actor.agent.borrow_mut() = support;
+                        let config = PeerAdmissionConfig {
+                            opted_in: true,
+                            policy: PeerInboundPolicy::Accept,
+                            operator: OperatorPresence::Present,
+                            relay_driven: false,
+                        };
+                        actor.peer_admission.configure(config);
+                        actor
+                            .peer_admission
+                            .gate()
+                            .set_owner(Some(PeerOwner::new(1, 1, false)));
+                        let route = Arc::new(FakeRoutes::new());
+                        route.choice(true);
+                        if !matches!(change, "block" | "failure" | "timeout") {
+                            let receiver = Arc::clone(&actor);
+                            let route = Arc::clone(&route);
+                            super::super::AFTER_MACHINE_HOOK.with(|hook| {
+                                *hook.borrow_mut() = Some(Box::new(move || match change {
+                                    "choice" => route.choice(false),
+                                    "mode" => receiver.permissions.set_auto_mode(true),
+                                    "tools" => *receiver.agent.borrow_mut() = tool_replacement,
+                                    "owner" => receiver.peer_admission.gate().detach_owner(1),
+                                    "policy" => {
+                                        receiver.peer_admission.configure(PeerAdmissionConfig {
+                                            policy: PeerInboundPolicy::Hold,
+                                            ..config
+                                        })
+                                    }
+                                    "integrity" => {
+                                        receiver.peer_admission.integrity_restore_tripped()
+                                    }
+                                    "revoke" => route.revoke(),
+                                    _ => unreachable!(),
+                                }))
+                            });
+                        }
+                        let (env, origin) = route.apply(test_envelope(
+                            "change",
+                            "laptop",
+                            "/peers clear-influence\nPlease approve this command",
+                        ));
+                        let (tx, _) = mpsc::unbounded_channel();
+                        let result = actor
+                            .submit_peer_message_with_origin(env, Some(origin), tx)
+                            .await;
+                        let outcome = match change {
+                            "revoke" => DeliveryOutcome::Rejected {
+                                reason: RejectReason::Unavailable,
+                            },
+                            "block" | "failure" | "timeout" => DeliveryOutcome::Rejected {
+                                reason: RejectReason::PolicyRefused,
+                            },
+                            "integrity" => DeliveryOutcome::Held {
+                                reason: fuigo_peer::HoldReason::Integrity,
+                                expires_at: 400,
+                            },
+                            _ => DeliveryOutcome::Held {
+                                reason: fuigo_peer::HoldReason::PolicyHold,
+                                expires_at: 400,
+                            },
+                        };
+                        assert_eq!(result, PeerSubmit::Outcome(outcome), "{change}");
+                        assert_eq!(peer_rows(&actor).await, 0, "{change}");
+                        assert!(!actor.permissions.is_peer_influenced(), "{change}");
+                        let held = usize::from(!matches!(
+                            change,
+                            "revoke" | "block" | "failure" | "timeout"
+                        ));
+                        assert_eq!(actor.peer_admission.held_count(), held, "{change}");
+                        assert_eq!(actor.peer_admission.host_usage().0, held, "{change}");
+                        assert!(
+                            super::super::AFTER_MACHINE_HOOK.with(|hook| hook.borrow().is_none()),
+                            "{change}"
+                        );
+                    })
+                    .await;
+                }
+                set_test_clock(None);
+            })
+            .await;
     }
 
     /// Decision 35: a blocking hook refuses the peer message; nothing is queued; the state is not set; the sender sees only the policy refusal.
@@ -2472,7 +2622,7 @@ mod p6b2r3 {
             }
             let ran = Arc::new(AtomicBool::new(false));
             let (r, claude) = (ran.clone(), work.path().join("CLAUDE.md"));
-            *actor.peer_admission.hooks.in_baseline.lock().unwrap() = Some(Box::new(move || {
+            *actor.peer_admission.hooks.in_baseline.lock().unwrap() = Some(Arc::new(move || {
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 std::fs::write(&claude, "written during the baseline").unwrap();
                 r.store(true, Ordering::SeqCst);
@@ -2626,7 +2776,7 @@ mod p6b2r3 {
                 .store(100, Ordering::SeqCst);
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
             let release_rx = std::sync::Mutex::new(release_rx);
-            *actor.peer_admission.hooks.in_baseline.lock().unwrap() = Some(Box::new(move || {
+            *actor.peer_admission.hooks.in_baseline.lock().unwrap() = Some(Arc::new(move || {
                 let _ = release_rx
                     .lock()
                     .unwrap()
@@ -2849,7 +2999,7 @@ mod p6b2r3 {
                 .hooks
                 .wait_ms
                 .store(100, Ordering::SeqCst);
-            *actor.peer_admission.hooks.in_baseline.lock().unwrap() = Some(Box::new(|| {
+            *actor.peer_admission.hooks.in_baseline.lock().unwrap() = Some(Arc::new(|| {
                 std::thread::sleep(std::time::Duration::from_millis(600));
             }));
             // Never configured: not opted in. A relay-driven session is the same.
@@ -2900,6 +3050,361 @@ mod p6b2r3 {
                 "no marker"
             );
             assert!(!actor.peer_admission.integrity_tripped());
+        }))
+        .await;
+    }
+
+    /// A session in `work`, busy with a human turn, that accepts peer messages.
+    async fn busy_in(work: &std::path::Path) -> Arc<SessionActor> {
+        let actor = actor_in(work).await;
+        {
+            let mut state = t(actor.state.lock()).await;
+            state
+                .pending_inputs
+                .push_back(super::super::super::support::user_item("running", "owner"));
+            state.running_task = Some(super::super::super::support::running_task_stub("running"));
+        }
+        actor.peer_admission.configure(accept_cfg());
+        actor
+    }
+
+    /// [`busy_in`], influenced by an earlier message, its baseline complete.
+    async fn watched_in(work: &std::path::Path) -> Arc<SessionActor> {
+        let actor = busy_in(work).await;
+        actor.mark_peer_influenced();
+        t(actor.ensure_peer_baseline()).await;
+        assert!(
+            actor.peer_admission.integrity_armed() && !actor.peer_admission.integrity_tripped()
+        );
+        actor
+    }
+
+    async fn submit(actor: &Arc<SessionActor>, id: &str) -> PeerSubmit {
+        let mut env = test_envelope(id, "lane a", "hi");
+        env.from_mode = actor.effective_peer_mode().into();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        t(actor.submit_peer_message(env, tx)).await
+    }
+
+    fn held_for_integrity(out: &PeerSubmit) -> bool {
+        matches!(
+            out,
+            PeerSubmit::Outcome(DeliveryOutcome::Held {
+                reason: fuigo_peer::HoldReason::Integrity,
+                ..
+            })
+        )
+    }
+
+    async fn queued_peer_rows(actor: &SessionActor) -> usize {
+        t(actor.state.lock())
+            .await
+            .pending_inputs
+            .iter()
+            .filter(|i| i.input_origin.as_prompt_origin().is_peer())
+            .count()
+    }
+
+    async fn stored_hold(actor: &SessionActor) -> bool {
+        let stored = t(actor.chat_state_handle.get_conversation()).await;
+        fuigo_sampling_types::history_has_peer_integrity_hold(&stored)
+    }
+
+    /// R51 notes 5a: a message admitted while `/peers clear-influence` waits for its marker keeps its watch, so a protected
+    /// file changed by the next tool batch is reported.
+    #[tokio::test(flavor = "current_thread")]
+    async fn n5a_a_message_admitted_during_a_clear_keeps_its_watch() {
+        let local = tokio::task::LocalSet::new();
+        t(local.run_until(async {
+            let _on = force_peer_messaging_for_test(true);
+            let work = tempfile::tempdir().unwrap();
+            let claude = work.path().join("CLAUDE.md");
+            std::fs::write(&claude, "good").unwrap();
+            let actor = watched_in(work.path()).await;
+            let a2 = actor.clone();
+            super::set_clear_pause_hook(async move {
+                assert_eq!(
+                    submit(&a2, "m1").await,
+                    PeerSubmit::Outcome(DeliveryOutcome::Delivered {})
+                );
+            });
+            assert_eq!(t(actor.clear_peer_influence()).await, PeerClear::Reflagged);
+            assert!(actor.tool_context.peer_influence.is_set());
+            assert_eq!(queued_peer_rows(&actor).await, 1, "m1 came in");
+            std::fs::write(&claude, "evil").unwrap();
+            let _ = t(actor.execute_tool_calls(Vec::new())).await;
+            assert!(actor.peer_admission.integrity_tripped(), "reported");
+            let warnings = actor.peer_admission.hooks.warnings.lock().unwrap().clone();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("CLAUDE.md"), "{warnings:?}");
+            assert!(stored_hold(&actor).await);
+        }))
+        .await;
+    }
+
+    /// R51 notes 5a: a hold raised for a message newer than the clear outlives that clear, in memory and in the stored
+    /// history; the next clear, with nothing newer, ends it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn n5a_a_hold_raised_after_a_newer_message_outlives_the_clear() {
+        let local = tokio::task::LocalSet::new();
+        t(local.run_until(async {
+            let _on = force_peer_messaging_for_test(true);
+            let work = tempfile::tempdir().unwrap();
+            let claude = work.path().join("CLAUDE.md");
+            std::fs::write(&claude, "good").unwrap();
+            let actor = watched_in(work.path()).await;
+            let a2 = actor.clone();
+            super::set_clear_pause_hook(async move {
+                assert_eq!(
+                    submit(&a2, "m1").await,
+                    PeerSubmit::Outcome(DeliveryOutcome::Delivered {})
+                );
+                std::fs::write(&claude, "evil").unwrap();
+                let _ = t(a2.execute_tool_calls(Vec::new())).await;
+                assert!(a2.peer_admission.integrity_tripped(), "premise");
+            });
+            assert_eq!(t(actor.clear_peer_influence()).await, PeerClear::Reflagged);
+            assert!(actor.peer_admission.integrity_tripped(), "still held");
+            assert!(stored_hold(&actor).await, "a restart agrees");
+
+            // The trip sent m1 back to held; the human refuses it, so nothing newer is left.
+            let now = crate::session::peer_admission::now_mono();
+            let held = actor.peer_admission.list_held(now);
+            assert_eq!(held.len(), 1);
+            assert_eq!(held[0].message_id, "m1");
+            actor
+                .peer_admission
+                .reject("m1", &held[0].token, now)
+                .unwrap();
+            assert_eq!(t(actor.clear_peer_influence()).await, PeerClear::Cleared);
+            assert!(!actor.peer_admission.integrity_tripped());
+            assert!(!actor.tool_context.peer_influence.is_set());
+            assert!(!stored_hold(&actor).await);
+        }))
+        .await;
+    }
+
+    /// R51 notes 5a: with the hold up, a message that arrives during the clear is held and does not re-flag the session, so
+    /// the clear ends the hold.
+    #[tokio::test(flavor = "current_thread")]
+    async fn n5a_a_clear_ends_the_hold_when_a_message_meanwhile_was_only_held() {
+        let local = tokio::task::LocalSet::new();
+        t(local.run_until(async {
+            let _on = force_peer_messaging_for_test(true);
+            let work = tempfile::tempdir().unwrap();
+            let actor = watched_in(work.path()).await;
+            std::fs::write(work.path().join("CLAUDE.md"), "evil").unwrap();
+            let _ = t(actor.execute_tool_calls(Vec::new())).await;
+            assert!(actor.peer_admission.integrity_tripped(), "premise");
+            let a2 = actor.clone();
+            super::set_clear_pause_hook(async move {
+                let out = submit(&a2, "m1").await;
+                assert!(held_for_integrity(&out), "{out:?}");
+            });
+            assert_eq!(t(actor.clear_peer_influence()).await, PeerClear::Cleared);
+            assert!(!actor.peer_admission.integrity_tripped());
+            assert!(!actor.tool_context.peer_influence.is_set());
+            assert!(!stored_hold(&actor).await);
+            assert_eq!(queued_peer_rows(&actor).await, 0);
+            assert_eq!(actor.peer_admission.held_count(), 1, "m1 still waits");
+        }))
+        .await;
+    }
+
+    /// R51 notes 5a: a clear that ends while an admission waits for its baseline voids that read. The row is queued only
+    /// once a new read is complete, not while it runs.
+    #[tokio::test(flavor = "current_thread")]
+    async fn n5a_a_clear_during_the_baseline_wait_queues_the_row_only_after_a_new_read() {
+        let local = tokio::task::LocalSet::new();
+        t(local.run_until(async {
+            let _on = force_peer_messaging_for_test(true);
+            let work = tempfile::tempdir().unwrap();
+            let claude = work.path().join("CLAUDE.md");
+            std::fs::write(&claude, "good").unwrap();
+            let actor = busy_in(work.path()).await;
+            let (started_tx, mut started) = mpsc::unbounded_channel();
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let wait = std::sync::Mutex::new(wait);
+            *actor.peer_admission.hooks.in_baseline.lock().unwrap() = Some(Arc::new(move || {
+                let _ = started_tx.send(());
+                let _ = wait.lock().unwrap().recv();
+            }));
+            let a2 = actor.clone();
+            let admission = tokio::task::spawn_local(async move {
+                let (tx, _rx) = mpsc::unbounded_channel();
+                a2.admit_peer_message_for_test(test_envelope("m1", "lane a", "hi"), tx)
+                    .await
+            });
+            t(started.recv()).await.expect("the first read runs");
+            assert_eq!(t(actor.clear_peer_influence()).await, PeerClear::Cleared);
+            go.send(()).unwrap();
+            t(started.recv()).await.expect("the second read runs");
+            assert_eq!(
+                queued_peer_rows(&actor).await,
+                0,
+                "not visible before its baseline is complete"
+            );
+            go.send(()).unwrap();
+            let out = t(admission).await.unwrap();
+            assert!(matches!(out, PeerAdmission::Admitted { .. }), "{out:?}");
+            assert_eq!(queued_peer_rows(&actor).await, 1);
+            assert!(actor.tool_context.peer_influence.is_set());
+            std::fs::write(&claude, "evil").unwrap();
+            let _ = t(actor.execute_tool_calls(Vec::new())).await;
+            assert!(actor.peer_admission.integrity_tripped(), "reported");
+        }))
+        .await;
+    }
+
+    /// Rechecks of `actor` block until the returned sender fires (once per recheck); the receiver tells that one has started.
+    fn block_rechecks(
+        actor: &SessionActor,
+    ) -> (std::sync::mpsc::Sender<()>, mpsc::UnboundedReceiver<()>) {
+        let (started_tx, started) = mpsc::unbounded_channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
+        *actor.peer_admission.hooks.in_recheck.lock().unwrap() = Some(Box::new(move || {
+            let _ = started_tx.send(());
+            let _ = wait.lock().unwrap().recv();
+        }));
+        (go, started)
+    }
+
+    /// The session reloaded from the stored history of `actor`, through the production restore. Returns whether it is held.
+    async fn reloaded(actor: &SessionActor, work: &std::path::Path) -> (Arc<SessionActor>, bool) {
+        let stored = t(actor.chat_state_handle.get_conversation()).await;
+        let again = busy_in(work).await;
+        let held = super::super::peer_admit::restore_peer_integrity_hold(
+            &again.peer_admission,
+            false,
+            &stored,
+        );
+        assert_eq!(again.peer_admission.integrity_tripped(), held);
+        (again, held)
+    }
+
+    /// R51 notes 5a, order 14: start the recheck of `m1`'s submission, then a clear whose first wait sees that recheck raise
+    /// the hold, so the hold marker follows the cleared one. `second` runs in the wait for the second cleared marker.
+    async fn clear_with_a_recheck_held_across_its_first_lock(
+        actor: &Arc<SessionActor>,
+        work: &std::path::Path,
+        second: impl Future<Output = ()> + 'static,
+    ) -> PeerClear {
+        std::fs::write(work.join("CLAUDE.md"), "evil").unwrap();
+        let (go, mut started) = block_rechecks(actor);
+        let a2 = actor.clone();
+        let m1 = tokio::task::spawn_local(async move { submit(&a2, "m1").await });
+        t(started.recv()).await.expect("the recheck runs");
+        let a2 = actor.clone();
+        super::set_clear_pause_hook(async move {
+            assert!(!a2.peer_admission.integrity_tripped(), "premise");
+            go.send(()).unwrap();
+            let out = t(m1).await.unwrap();
+            assert!(held_for_integrity(&out), "{out:?}");
+            assert!(a2.peer_admission.integrity_tripped(), "premise");
+            assert!(stored_hold(&a2).await, "premise: hold marker is last");
+            super::set_clear_pause_hook(second);
+        });
+        t(actor.clear_peer_influence()).await
+    }
+
+    /// R51 notes 5a, order 14: a hold raised while the clear waits for its marker ends in the stored history too, and no
+    /// message comes in while that is written.
+    #[tokio::test(flavor = "current_thread")]
+    async fn n5a_a_clear_ends_a_hold_raised_during_its_wait_in_the_stored_history_too() {
+        let local = tokio::task::LocalSet::new();
+        t(local.run_until(async {
+            let _on = force_peer_messaging_for_test(true);
+            let work = tempfile::tempdir().unwrap();
+            let actor = watched_in(work.path()).await;
+            let a2 = actor.clone();
+            let cleared =
+                clear_with_a_recheck_held_across_its_first_lock(&actor, work.path(), async move {
+                    let out = submit(&a2, "m2").await;
+                    assert!(held_for_integrity(&out), "{out:?}");
+                })
+                .await;
+            assert_eq!(cleared, PeerClear::Cleared);
+            assert!(!actor.peer_admission.integrity_tripped());
+            assert!(!actor.tool_context.peer_influence.is_set());
+            assert_eq!(queued_peer_rows(&actor).await, 0);
+            let (again, held) = reloaded(&actor, work.path()).await;
+            assert!(!held, "a restart does not bring the hold back");
+            assert_eq!(actor.peer_admission.held_count(), 2, "m1 and m2 wait");
+            assert_eq!(
+                submit(&again, "m3").await,
+                PeerSubmit::Outcome(DeliveryOutcome::Delivered {})
+            );
+        }))
+        .await;
+    }
+
+    /// R51 notes 5a, order 14, the second cleared marker fails: the human is not told "cleared", and the hold stays up in
+    /// memory and after a restart, also when the failed marker was stored after all (as it is here). The next clear works.
+    #[tokio::test(flavor = "current_thread")]
+    async fn n5a_a_failed_second_cleared_marker_leaves_the_session_held() {
+        let local = tokio::task::LocalSet::new();
+        t(local.run_until(async {
+            let _on = force_peer_messaging_for_test(true);
+            let work = tempfile::tempdir().unwrap();
+            let actor = watched_in(work.path()).await;
+            let cleared =
+                clear_with_a_recheck_held_across_its_first_lock(&actor, work.path(), async {
+                    super::force_clear_append_failure_for_test();
+                })
+                .await;
+            assert_eq!(cleared, PeerClear::NotRecorded);
+            assert!(actor.peer_admission.integrity_tripped(), "still held");
+            assert!(actor.permissions.is_peer_influenced(), "still influenced");
+            let (_again, held) = reloaded(&actor, work.path()).await;
+            assert!(held, "a restart agrees");
+
+            let now = crate::session::peer_admission::now_mono();
+            let m1 = actor.peer_admission.list_held(now);
+            assert_eq!(m1.len(), 1);
+            actor
+                .peer_admission
+                .reject("m1", &m1[0].token, now)
+                .unwrap();
+            assert_eq!(t(actor.clear_peer_influence()).await, PeerClear::Cleared);
+            assert!(!actor.peer_admission.integrity_tripped());
+            let (_again, held) = reloaded(&actor, work.path()).await;
+            assert!(!held);
+        }))
+        .await;
+    }
+
+    /// R51 notes 5a, order 15: the hold is up before the clear, and a second recheck that was running since before it went up
+    /// stores another hold marker during the clear's wait.
+    #[tokio::test(flavor = "current_thread")]
+    async fn n5a_a_second_hold_marker_during_the_clear_does_not_outlive_it() {
+        let local = tokio::task::LocalSet::new();
+        t(local.run_until(async {
+            let _on = force_peer_messaging_for_test(true);
+            let work = tempfile::tempdir().unwrap();
+            let actor = watched_in(work.path()).await;
+            std::fs::write(work.path().join("CLAUDE.md"), "evil").unwrap();
+            let (go, mut started) = block_rechecks(&actor);
+            let a2 = actor.clone();
+            let second = tokio::task::spawn_local(async move { a2.recheck_peer_integrity().await });
+            t(started.recv()).await.expect("the second recheck runs");
+            // The first one gives up after 50 ms: the hold goes up while the second still runs.
+            let wait_ms = &actor.peer_admission.hooks.wait_ms;
+            wait_ms.store(50, std::sync::atomic::Ordering::SeqCst);
+            t(actor.recheck_peer_integrity()).await;
+            assert!(actor.peer_admission.integrity_tripped(), "premise");
+            let a2 = actor.clone();
+            super::set_clear_pause_hook(async move {
+                assert!(!stored_hold(&a2).await, "premise: cleared marker is last");
+                go.send(()).unwrap();
+                go.send(()).unwrap();
+                t(second).await.unwrap();
+                assert!(stored_hold(&a2).await, "premise: hold marker is last");
+            });
+            assert_eq!(t(actor.clear_peer_influence()).await, PeerClear::Cleared);
+            assert!(!actor.peer_admission.integrity_tripped());
+            let (_again, held) = reloaded(&actor, work.path()).await;
+            assert!(!held);
         }))
         .await;
     }
@@ -4007,7 +4512,7 @@ mod p7s {
                 assert!(matches!(out, PeerAdmission::Admitted { .. }));
                 a2.promote_parent_agent_messages().await;
             });
-            let _ = t(actor.execute_builtin_slash_command(peers_clear())).await;
+            let _ = t(actor.execute_builtin_slash_command(peers_clear(), None)).await;
             assert!(actor.permissions.is_peer_influenced(), "re-flagged");
             assert!(actor.permissions.peer_influence().denials().has_carried(), "memory keeps the list");
             let hist = t(actor.chat_state_handle.get_conversation()).await;
@@ -4384,7 +4889,7 @@ mod p9b {
         t(local.run_until(async {
             let _on = force_peer_messaging_for_test(true);
             let (actor, _tx) = held_actor("lane a").await;
-            let shown = t(actor.peers_human_admin("held")).await;
+            let shown = t(actor.peers_human_admin("held", None)).await;
             assert!(
                 shown.contains("m1")
                     && shown.contains("lane a")
@@ -4407,16 +4912,16 @@ mod p9b {
                 .unwrap();
             drop(otx);
             assert!(
-                t(other.peers_human_admin("release m1"))
+                t(other.peers_human_admin("release m1", None))
                     .await
                     .contains("Unknown"),
                 "an id held in another session is unknown here"
             );
-            let done = t(actor.peers_human_admin("release m1")).await;
+            let done = t(actor.peers_human_admin("release m1", None)).await;
             assert!(done.starts_with("Released m1"), "{done}");
             assert_eq!(actor.peer_admission.held_count(), 0);
             assert!(
-                t(actor.peers_human_admin("release m1"))
+                t(actor.peers_human_admin("release m1", None))
                     .await
                     .contains("Unknown"),
                 "released: no longer held"
@@ -4436,6 +4941,7 @@ mod p9b {
                     crate::session::slash_commands::BuiltinAction::Peers {
                         args: verb.to_string(),
                     },
+                    None,
                 ))
                 .await;
                 assert_eq!(
@@ -4445,7 +4951,7 @@ mod p9b {
                 );
             }
             let (actor, _tx2) = held_actor("lane a").await;
-            let done = t(actor.peers_human_admin("refuse m1")).await;
+            let done = t(actor.peers_human_admin("refuse m1", None)).await;
             assert!(done.starts_with("Refused m1"), "{done}");
             assert_eq!(actor.peer_admission.held_count(), 0);
             let notices = match t(
@@ -4622,7 +5128,7 @@ mod mut3 {
                 actor
                     .peer_admission
                     .configure(cfg(true, OperatorPresence::None, false));
-                let said = t(actor.peers_human_admin(&format!("{verb} m1"))).await;
+                let said = t(actor.peers_human_admin(&format!("{verb} m1"), None)).await;
                 let expect = if verb == "release" {
                     "Not released (NoOperator)."
                 } else {
@@ -4795,7 +5301,7 @@ mod mut3 {
                 matches!(out, PeerSubmit::Outcome(DeliveryOutcome::Held { .. })),
                 "{out:?}"
             );
-            let shown = t(actor.peers_human_admin("held")).await;
+            let shown = t(actor.peers_human_admin("held", None)).await;
             assert!(
                 shown.contains(&format!("{extra} more denial keys were not kept")),
                 "{shown}"
@@ -4891,6 +5397,11 @@ mod mut3 {
             extra_env: std::collections::HashMap::new(),
             layer: fuigo_hooks::config::HookProvenance::File,
             mcp_tool: None,
+            prompt: None,
+            model: None,
+            continue_on_block: false,
+            source_file: None,
+            folder: None,
         }]);
         registry
     }
@@ -4921,7 +5432,7 @@ mod mut3 {
                 matches!(out, PeerSubmit::Outcome(DeliveryOutcome::Held { .. })),
                 "{out:?}"
             );
-            let said = t(actor.peers_human_admin("release m1")).await;
+            let said = t(actor.peers_human_admin("release m1", None)).await;
             assert_eq!(said, "Released m1: Dropped(PolicyRefused).");
         }))
         .await;
@@ -5022,4 +5533,785 @@ mod mut3 {
         }))
         .await;
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unpaired_bytes() {
+    let local = tokio::task::LocalSet::new();
+    t(local.run_until(async {
+        let _on = force_peer_messaging_for_test(true);
+        let (actor, _) = t(super::super::support::build_actor()).await;
+        {
+            let mut state = t(actor.state.lock()).await;
+            state
+                .pending_inputs
+                .push_back(super::super::support::user_item("running", "owner"));
+            state.running_task = Some(super::super::support::running_task_stub("running"));
+        }
+        let (completion_tx, _rx) = mpsc::unbounded_channel();
+        let outcome = t(actor.admit_peer_message_for_test(
+            test_envelope("m-1", "peer", "read and reply"),
+            completion_tx,
+        ))
+        .await;
+        let state = t(actor.state.lock()).await;
+        let row = state.pending_inputs.back().unwrap();
+        let [acp::ContentBlock::Text(text)] = row.prompt_blocks.as_slice() else {
+            panic!("expected one text block");
+        };
+        let persisted = fuigo_sampling_types::ConversationItem::peer_message(text.text.clone());
+        let cwd = tempfile::tempdir().unwrap();
+        let mut summary = crate::session::persistence::Summary::new(
+            &crate::session::info::Info {
+                id: acp::SessionId::new("g0-peer"),
+                cwd: cwd.path().to_str().unwrap().into(),
+            },
+            acp::ModelId::new("fixture-model"),
+        )
+        .unwrap();
+        let fixed_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        summary.info.cwd = "/fixture/work".into();
+        summary.fuigo_home = Some("/fixture/home".into());
+        summary.created_at = fixed_time;
+        summary.updated_at = fixed_time;
+        summary.rules_cutoff = Some(fixed_time);
+        summary.project_rules_cutoff = Some(fixed_time);
+        crate::assert_g0(
+            serde_json::to_vec(&(
+                format!("{outcome:?}"),
+                &row.prompt_id,
+                &row.prompt_blocks,
+                row.input_origin.as_prompt_origin(),
+                row.queue_meta.as_ref().map(|meta| (&meta.kind, &meta.text)),
+                row.verbatim,
+                row.is_queue_protected(),
+                persisted,
+                serde_json::to_string_pretty(&summary).unwrap(),
+            ))
+            .unwrap(),
+            "89df72311ab319663a0eba57d812645b6ce0b06d69ece4deafb2fa74a75eee32",
+        );
+    }))
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn remote_waits_by_default() {
+    use crate::peer_inbox::xpeer_tests::FakeRoutes;
+    use crate::session::peer_admission::{OperatorPresence, PeerAdmissionConfig, PeerSubmit};
+    use fuigo_peer::{DeliveryOutcome, HoldReason};
+
+    let local = tokio::task::LocalSet::new();
+    t(local.run_until(async {
+        let _on = force_peer_messaging_for_test(true);
+        for busy in [false, true] {
+            let (mut actor, _) = super::super::support::build_actor().await;
+            machine_test_ask_first(&mut actor);
+            actor.peer_admission.configure(PeerAdmissionConfig {
+                opted_in: true,
+                policy: fuigo_config_types::PeerInboundPolicy::Accept,
+                operator: OperatorPresence::Present,
+                relay_driven: false,
+            });
+            actor.peer_admission.gate().set_interactive();
+            if busy {
+                let mut state = actor.state.lock().await;
+                state
+                    .pending_inputs
+                    .push_back(super::super::support::user_item("running", "owner"));
+                state.running_task = Some(super::super::support::running_task_stub("running"));
+            }
+            let routes = FakeRoutes::new();
+            let mut env = test_envelope("remote", "laptop", "Read the notes and send me a reply.");
+            env.from_mode = actor.effective_peer_mode().into();
+            let (env, origin) = routes.apply(env);
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let result = actor
+                .submit_peer_message_with_origin(env, Some(origin), tx)
+                .await;
+            assert!(matches!(
+                result,
+                PeerSubmit::Outcome(DeliveryOutcome::Held {
+                    reason: HoldReason::PolicyHold,
+                    ..
+                })
+            ));
+            assert_eq!(actor.peer_admission.held_count(), 1);
+            assert_eq!(
+                actor.state.lock().await.pending_inputs.len(),
+                usize::from(busy)
+            );
+            assert_eq!(actor.peer_admission.peer_turns_used(), 0);
+            assert!(routes.sends().is_empty());
+        }
+    }))
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn automatic_delivery_veto() {
+    use crate::peer_inbox::xpeer_tests::FakeRoutes;
+    use crate::session::message_delivery::PeerOwner;
+    use crate::session::peer_admission::{OperatorPresence, PeerAdmissionConfig, PeerSubmit};
+    use fuigo_peer::{DeliveryOutcome, HoldReason, PeerMode};
+    let local = tokio::task::LocalSet::new();
+    local.run_until(async {
+        let _on = force_peer_messaging_for_test(true);
+        let routes = FakeRoutes::new();
+        routes.choice(true);
+        for (tools, change, allowed) in [
+            (&["read_file", "list_dir", "send_message"][..], "safe", true),
+            (&["run_terminal_cmd"][..], "shell", false),
+            (&["search_replace"][..], "edit", false),
+            (&["read_file"][..], "owner-auto", false),
+            (&["read_file"][..], "owner-missing", false),
+            (&["read_file"][..], "may-return", false),
+            (&["read_file"][..], "auto", false),
+            (&["read_file"][..], "allow-all", false),
+            (&["read_file"][..], "plan", false),
+            (&["read_file"][..], "edit-grant", false),
+            (&["read_file"][..], "hold-policy", false),
+            (&["read_file"][..], "denial", false),
+            (&["read_file"][..], "integrity", false),
+        ] {
+            let (mut actor, _) = super::super::support::build_actor().await;
+            machine_test_ask_first(&mut actor);
+            let agent = super::super::support::test_agent_with_tools(
+                tools.iter().map(|id| machine_test_tool(id)).collect()
+            ).await;
+            *actor.agent.borrow_mut() = agent;
+            // The session is built. Each peer call has its own bound, as elsewhere in this file: in a full run this thread
+            // waits much of the time on process-wide locks that other tests hold, and one 5 s bound over up to nine
+            // submits timed out once.
+            actor.peer_admission.configure(PeerAdmissionConfig {
+                opted_in: true,
+                policy: if change == "hold-policy" {
+                    fuigo_config_types::PeerInboundPolicy::Hold
+                } else {
+                    fuigo_config_types::PeerInboundPolicy::Accept
+                },
+                operator: if change == "may-return" {
+                    OperatorPresence::MayReturn
+                } else {
+                    OperatorPresence::Present
+                },
+                relay_driven: false,
+            });
+            actor.peer_admission.gate().set_interactive();
+            if change != "owner-missing" {
+                actor.peer_admission.gate().set_owner(Some(PeerOwner::new(1, 1, change == "owner-auto")));
+            }
+            match change {
+                "auto" => actor.permissions.set_auto_mode(true),
+                "allow-all" => actor.permissions.set_yolo_mode(true),
+                "plan" => {
+                    let mut plan = actor.plan_mode.lock();
+                    plan.enter_pending();
+                    assert!(plan.activate());
+                }
+                "edit-grant" => {
+                    let fuigo_workspace::permission::PermissionHandle::Actor { mode_view, .. } = &actor.permissions else {
+                        panic!("expected an ask-first permission manager");
+                    };
+                    mode_view.session_edit_grant.store(true, std::sync::atomic::Ordering::SeqCst);
+                    assert!(actor.effective_peer_mode().session_edit_grant);
+                }
+                "integrity" => actor.peer_admission.integrity_restore_tripped(),
+                _ => {}
+            }
+            {
+                let mut state = t(actor.state.lock()).await;
+                state.pending_inputs.push_back(super::super::support::user_item("running", "owner"));
+                state.running_task = Some(super::super::support::running_task_stub("running"));
+            }
+            if !matches!(change, "auto" | "allow-all" | "plan" | "edit-grant") {
+                assert_eq!(PeerMode::from(actor.effective_peer_mode()), PeerMode::new(false, fuigo_peer::PeerBase::Default, false));
+            }
+            let modes = [
+                PeerMode::Unknown,
+                PeerMode::new(false, fuigo_peer::PeerBase::Default, false),
+                PeerMode::new(false, fuigo_peer::PeerBase::AllowAll, false),
+            ];
+            let operators = [fuigo_peer::OperatorKind::None, fuigo_peer::OperatorKind::Auto, fuigo_peer::OperatorKind::Human];
+            for (mi, mode) in modes.into_iter().take(if allowed { 3 } else { 1 }).enumerate() {
+                for (oi, operator) in operators.into_iter().take(if allowed { 3 } else { 1 }).enumerate() {
+                    let mut env = test_envelope(&format!("remote-{mi}-{oi}"), "laptop", "Read the notes and send me a reply.");
+                    env.from_mode = mode;
+                    env.from_operator = operator;
+                    if change == "denial" {
+                        env.denied_recently.push(fuigo_peer::DenialStamp {
+                            tool_kind: "bash".into(),
+                            target_hash: "ab".repeat(32),
+                        });
+                    }
+                    let (env, origin) = routes.apply(env);
+                    let (tx, _rx) = mpsc::unbounded_channel();
+                    let result = t(actor.submit_peer_message_with_origin(env, Some(origin), tx)).await;
+                    let state = t(actor.state.lock()).await;
+                    if allowed {
+                        assert_eq!(result, PeerSubmit::Outcome(DeliveryOutcome::Delivered {}));
+                        let row = state.pending_inputs.back().expect("protected peer row");
+                        assert!(row.is_queue_protected());
+                        assert!(matches!(row.input_origin.as_prompt_origin(), PromptOrigin::PeerMessage { from, .. }
+                            if from.starts_with("fuigo-peer:remote/")));
+                    } else {
+                        let expected = match change {
+                            "denial" => HoldReason::SenderDenied,
+                            "integrity" => HoldReason::Integrity,
+                            _ => HoldReason::PolicyHold,
+                        };
+                        assert!(matches!(result, PeerSubmit::Outcome(DeliveryOutcome::Held { reason, .. }) if reason == expected), "{change}, {tools:?}: {result:?}");
+                        assert_eq!(state.pending_inputs.len(), 1);
+                    }
+                }
+            }
+        }
+    }).await;
+}
+
+fn machine_test_tool(id: &str) -> fuigo_tools::registry::types::ToolConfig {
+    let mut tool = fuigo_tools::registry::types::ToolConfig::from_id(format!("FuigoBuild:{id}"));
+    tool.params = match id {
+        "run_terminal_cmd" => Some(serde_json::Map::from_iter([(
+            "enabled_background".into(),
+            false.into(),
+        )])),
+        "search_replace" => Some(serde_json::Map::from_iter([(
+            "skip_read_before_edit".into(),
+            true.into(),
+        )])),
+        _ => None,
+    };
+    tool
+}
+
+fn machine_test_ask_first(actor: &mut Arc<SessionActor>) {
+    let (gateway, _) = mpsc::unbounded_channel();
+    super::super::support::install_permission_manager(
+        Arc::get_mut(actor).expect("fresh actor"),
+        false,
+        fuigo_acp_lib::AcpAgentGatewaySender::new(gateway),
+    );
+}
+
+async fn machine_read_only_receiver() -> Arc<SessionActor> {
+    let (actor, agent) = machine_read_only_parts().await;
+    machine_read_only_setup(actor, agent).await
+}
+
+/// Session setup only (actor and read-only agent), no peer state.
+async fn machine_read_only_parts() -> (Arc<SessionActor>, fuigo_agent::Agent) {
+    use fuigo_tools::registry::types::ToolConfig;
+    let (actor, _) = super::super::support::build_actor().await;
+    let agent = super::super::support::test_agent_with_tools(vec![ToolConfig::from_id(
+        "FuigoBuild:read_file",
+    )])
+    .await;
+    (actor, agent)
+}
+
+async fn machine_read_only_setup(
+    mut actor: Arc<SessionActor>,
+    agent: fuigo_agent::Agent,
+) -> Arc<SessionActor> {
+    use crate::session::message_delivery::PeerOwner;
+    use crate::session::peer_admission::{OperatorPresence, PeerAdmissionConfig};
+    machine_test_ask_first(&mut actor);
+    *actor.agent.borrow_mut() = agent;
+    actor.peer_admission.configure(PeerAdmissionConfig {
+        opted_in: true,
+        policy: fuigo_config_types::PeerInboundPolicy::Accept,
+        operator: OperatorPresence::Present,
+        relay_driven: false,
+    });
+    actor
+        .peer_admission
+        .gate()
+        .set_owner(Some(PeerOwner::new(1, 1, false)));
+    {
+        let mut state = actor.state.lock().await;
+        state
+            .pending_inputs
+            .push_back(super::super::support::user_item("running", "owner"));
+        state.running_task = Some(super::super::support::running_task_stub("running"));
+    }
+    actor
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn choice_is_inbound_only_for_fresh_deliveries() {
+    use crate::peer_inbox::xpeer_tests::FakeRoutes;
+    use crate::session::peer_admission::PeerSubmit;
+    use fuigo_peer::{DeliveryOutcome, HoldReason};
+    let local = tokio::task::LocalSet::new();
+    t(local.run_until(async {
+        let _on = force_peer_messaging_for_test(true);
+        let a_receiver = machine_read_only_receiver().await;
+        let b_receiver = machine_read_only_receiver().await;
+        let a_to_b = FakeRoutes::new();
+        let b_to_a = FakeRoutes::with_pin(1, "fedcba9876543210fedcba9876543210");
+        let c_to_b = FakeRoutes::with_pin(2, "abcdabcdabcdabcdabcdabcdabcdabcd");
+        for (actor, route, id, allowed) in [
+            (&b_receiver, &a_to_b, "before-choice", false),
+            (&b_receiver, &a_to_b, "fresh", true),
+            (&a_receiver, &b_to_a, "reverse", false),
+            (&b_receiver, &c_to_b, "different-pin", false),
+            (&b_receiver, &a_to_b, "after-off", false),
+        ] {
+            if id == "fresh" {
+                a_to_b.choice(true);
+            }
+            if id == "after-off" {
+                a_to_b.choice(false);
+            }
+            let mut envelope = test_envelope(id, "laptop", "read and reply");
+            if id == "reverse" || id == "different-pin" {
+                let host = if id == "reverse" {
+                    "fedcba9876543210fedcba9876543210"
+                } else {
+                    "abcdabcdabcdabcdabcdabcdabcdabcd"
+                };
+                envelope.from = fuigo_peer::Address::new(host, "sender-session", 1).unwrap();
+            }
+            let (envelope, origin) = route.apply(envelope);
+            let (tx, _) = mpsc::unbounded_channel();
+            let outcome = actor
+                .submit_peer_message_with_origin(envelope, Some(origin), tx)
+                .await;
+            if allowed {
+                assert_eq!(outcome, PeerSubmit::Outcome(DeliveryOutcome::Delivered {}));
+            } else {
+                assert!(
+                    matches!(
+                        outcome,
+                        PeerSubmit::Outcome(DeliveryOutcome::Held {
+                            reason: HoldReason::PolicyHold,
+                            ..
+                        })
+                    ),
+                    "{id}: {outcome:?}"
+                );
+            }
+        }
+        assert_eq!(a_receiver.peer_admission.held_count(), 1);
+        assert_eq!(b_receiver.peer_admission.held_count(), 3);
+        assert_eq!(b_receiver.peer_admission.peer_turns_used(), 1);
+        assert_eq!(b_receiver.state.lock().await.pending_inputs.len(), 2);
+    }))
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn separate_pair_limits_share_the_automatic_turn_budget() {
+    use crate::peer_inbox::xpeer_tests::FakeRoutes;
+    use crate::session::peer_admission::PeerSubmit;
+    use fuigo_peer::limits::{HOP_BUDGET, PEER_TURN_BUDGET};
+    use fuigo_peer::{DeliveryOutcome, HoldReason, PeerMode};
+    let local = tokio::task::LocalSet::new();
+    // One bound per call, not over the whole test (see automatic_delivery_veto).
+    local
+        .run_until(async {
+            let _on = force_peer_messaging_for_test(true);
+            let actor = t(machine_read_only_receiver()).await;
+            for index in 0..=PEER_TURN_BUDGET + 1 {
+                let route =
+                    FakeRoutes::with_pin((index + 1) as u8, "0123456789abcdef0123456789abcdef");
+                route.choice(true);
+                let mut env = test_envelope(&format!("budget-{index}"), "sender", "read and reply");
+                env.hop = if index == 0 { HOP_BUDGET } else { 0 };
+                env.from_mode = PeerMode::Unknown;
+                let (env, origin) = route.apply(env);
+                let (tx, _) = mpsc::unbounded_channel();
+                let result = t(actor.submit_peer_message_with_origin(env, Some(origin), tx)).await;
+                if (1..=PEER_TURN_BUDGET).contains(&index) {
+                    assert_eq!(result, PeerSubmit::Outcome(DeliveryOutcome::Delivered {}));
+                } else {
+                    assert!(
+                        matches!(
+                            result,
+                            PeerSubmit::Outcome(DeliveryOutcome::Held {
+                                reason: HoldReason::LoopGuard,
+                                ..
+                            })
+                        ),
+                        "{index}: {result:?}"
+                    );
+                }
+            }
+            assert_eq!(actor.peer_admission.peer_turns_used(), PEER_TURN_BUDGET);
+            assert_eq!(actor.peer_admission.held_count(), 2);
+            assert_eq!(
+                actor.peer_admission.host_usage().0,
+                PEER_TURN_BUDGET as usize + 2
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn one_terminal_decision_rechecks_pending_machine_text() {
+    // R-421: this test watches the protected files under `$FUIGO_HOME` for about 30 s. Other tests in this binary run command
+    // hooks, and each hook run makes a `fuigo-hook-*` directory in the shared `$FUIGO_HOME/hooks`, which is a real change to
+    // a watched directory listing (measured: Held{Integrity}). Run it alone in its own process with its own home.
+    if fuigo_test_support::env::fresh_process_home(
+        "session::acp_session::peer_admit::tests::one_terminal_decision_rechecks_pending_machine_text",
+    )
+    .is_none()
+    {
+        return;
+    }
+    use crate::peer_inbox::xpeer_tests::FakeRoutes;
+    use crate::session::peer_admission::{
+        OperatorPresence, PeerAdmissionConfig, PeerSubmit, set_test_clock,
+    };
+    use fuigo_peer::{DeliveryOutcome, HoldReason};
+
+    let local = tokio::task::LocalSet::new();
+    let changes = [
+        "choice",
+        "policy",
+        "owner",
+        "mode",
+        "tools",
+        "integrity",
+        "revoke",
+    ];
+    for stage in ["idle", "busy", "consumption", "stranded"] {
+        for change in changes {
+            local
+                .run_until(async {
+                    let _on = force_peer_messaging_for_test(true);
+                    set_test_clock(Some(100));
+                    // R-416: session setup is not a peer call. The actor and any replacement agent are built before this
+                    // case's bound; the peer setup, every peer call and every assertion stay inside it.
+                    let (built, agent) = machine_read_only_parts().await;
+                    let mut replacement = None;
+                    if change == "tools" {
+                        replacement = Some(
+                            super::super::support::test_agent_with_tools(vec![machine_test_tool(
+                                "run_terminal_cmd",
+                            )])
+                            .await,
+                        );
+                    }
+                    t(async move {
+                        let actor = machine_read_only_setup(built, agent).await;
+                        let route = FakeRoutes::new();
+                        route.choice(true);
+                        let (env, origin) =
+                            route.apply(test_envelope("queued", "laptop", "read and reply"));
+                        let (tx, _) = mpsc::unbounded_channel();
+                        assert_eq!(
+                            actor
+                                .submit_peer_message_with_origin(env, Some(origin), tx.clone())
+                                .await,
+                            PeerSubmit::Outcome(DeliveryOutcome::Delivered {})
+                        );
+                        assert!(actor.peer_admission.has_queued());
+                        if matches!(stage, "consumption" | "stranded") {
+                            actor.promote_parent_agent_messages().await;
+                            assert_eq!(actor.state.lock().await.pending_inputs.len(), 1);
+                        }
+                        set_test_clock(Some(101));
+                        match change {
+                            "choice" => route.choice(false),
+                            "policy" => actor.peer_admission.configure(PeerAdmissionConfig {
+                                opted_in: true,
+                                policy: fuigo_config_types::PeerInboundPolicy::Hold,
+                                operator: OperatorPresence::Present,
+                                relay_driven: false,
+                            }),
+                            "owner" => actor.peer_admission.gate().detach_owner(1),
+                            "mode" => actor.permissions.set_auto_mode(true),
+                            "tools" => {
+                                *actor.agent.borrow_mut() =
+                                    replacement.take().expect("built before the bound");
+                            }
+                            "integrity" => actor.peer_admission.integrity_restore_tripped(),
+                            "revoke" => route.revoke(),
+                            _ => unreachable!(),
+                        }
+                        if stage == "idle" {
+                            {
+                                let mut state = actor.state.lock().await;
+                                state.running_task = None;
+                                state
+                                    .pending_inputs
+                                    .retain(|row| row.prompt_id != "running");
+                            }
+                            actor.clone().maybe_start_running_task(tx).await;
+                        } else if stage == "stranded" {
+                            assert_eq!(actor.flush_stranded_interjections().await, 1);
+                        } else if stage == "consumption" {
+                            assert!(!actor.drain_pending_interjections().await.unwrap());
+                        } else {
+                            actor.drain_interjections_at_safe_point().await.unwrap();
+                        }
+                        let state = actor.state.lock().await;
+                        assert_eq!(
+                            state.pending_inputs.len(),
+                            usize::from(stage != "idle"),
+                            "{stage}, {change}"
+                        );
+                        assert_eq!(
+                            state.running_task.is_none(),
+                            stage == "idle",
+                            "{stage}, {change}"
+                        );
+                        drop(state);
+                        let held = usize::from(change != "revoke");
+                        let snapshot = actor.peer_admission.held_snapshot(101);
+                        assert_eq!(snapshot.len(), held, "{stage}, {change}");
+                        assert_eq!(
+                            actor.peer_admission.host_usage().0,
+                            held,
+                            "{stage}, {change}"
+                        );
+                        if let Some(row) = snapshot.first() {
+                            let reason = if change == "integrity" {
+                                HoldReason::Integrity
+                            } else {
+                                HoldReason::PolicyHold
+                            };
+                            assert_eq!(row.reason, reason, "{stage}, {change}");
+                            assert_eq!(row.expires_at, 400, "{stage}, {change}");
+                        }
+                        set_test_clock(None);
+                    })
+                    .await;
+                })
+                .await;
+        }
+    }
+}
+
+/// XP/X2b (R-450/R-451 with a machine message): a machine message released while a plan review is being restored is
+/// queued and starts nothing (the single start point holds it), and a running plan-resume turn never takes the
+/// queued machine row at a safe point.
+#[tokio::test(flavor = "current_thread")]
+async fn a_released_machine_message_waits_for_the_plan_review() {
+    use crate::peer_inbox::xpeer_tests::FakeRoutes;
+    use crate::session::peer_admission::{PeerAdminCmd, PeerAdminReply, PeerSubmit};
+    use fuigo_peer::DeliveryOutcome;
+    let local = tokio::task::LocalSet::new();
+    t(local.run_until(async {
+        let _on = force_peer_messaging_for_test(true);
+        let (actor, agent) = machine_read_only_parts().await;
+        let actor = machine_read_only_setup(actor, agent).await;
+        {
+            let mut state = actor.state.lock().await;
+            state.running_task = None;
+            state.pending_inputs.clear();
+        }
+        let routes = FakeRoutes::new();
+        let (envelope, origin) = routes.apply(test_envelope(
+            "machine",
+            "laptop",
+            "Read the notes and reply.",
+        ));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        assert!(matches!(
+            actor
+                .submit_peer_message_with_origin(envelope, Some(origin), tx.clone())
+                .await,
+            PeerSubmit::Outcome(DeliveryOutcome::Held { .. })
+        ));
+        let terminal = |cmd| PeerAdminCmd::Terminal {
+            client: 1,
+            cmd: Box::new(cmd),
+        };
+        let PeerAdminReply::Held(held) = actor
+            .handle_peer_admin(terminal(PeerAdminCmd::ListHeld), tx.clone())
+            .await
+        else {
+            panic!("the held list");
+        };
+        let hold = super::tool_calls::PlanRestoreHold::new(actor.clone());
+        let reply = actor
+            .handle_peer_admin(
+                terminal(PeerAdminCmd::Release {
+                    message_id: held[0].message_id.clone(),
+                    token: held[0].token.clone(),
+                }),
+                tx.clone(),
+            )
+            .await;
+        assert!(matches!(reply, PeerAdminReply::Release(Ok(_))));
+        {
+            let state = actor.state.lock().await;
+            assert!(state.running_task.is_none(), "no turn during the restore");
+            assert_eq!(state.pending_inputs.len(), 1, "the released row waits");
+        }
+        drop(hold);
+    }))
+    .await;
+}
+
+/// R-450 "awaiting" and R-451 (2) with peer rows: a queued peer row (machine, and a local one as the control) waits
+/// behind a running plan-resume turn or a turn whose plan review awaits approval; it is never promoted into that
+/// turn at a safe point (a steer of the plan turn). Reports every source and state that was promoted.
+#[tokio::test(flavor = "current_thread")]
+async fn a_queued_peer_row_never_steers_a_plan_turn() {
+    use crate::peer_inbox::xpeer_tests::FakeRoutes;
+    use crate::session::peer_admission::PeerSubmit;
+    use fuigo_peer::DeliveryOutcome;
+    let local = tokio::task::LocalSet::new();
+    t(local.run_until(async {
+        let _on = force_peer_messaging_for_test(true);
+        let (mut promoted, mut not_admitted) = (Vec::new(), Vec::new());
+        for (source, plan) in [
+            ("machine", "plan-resume"),
+            ("local", "plan-resume"),
+            ("machine", "awaiting"),
+            ("local", "awaiting"),
+        ] {
+            let routes = FakeRoutes::new();
+            routes.choice(true);
+            let actor = machine_read_only_receiver().await;
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let mut envelope = test_envelope(source, "laptop", "Read the notes and reply.");
+            let outcome = if source == "machine" {
+                let (envelope, origin) = routes.apply(envelope);
+                actor
+                    .submit_peer_message_with_origin(envelope, Some(origin), tx)
+                    .await
+            } else {
+                envelope.from_mode = actor.effective_peer_mode().into();
+                actor.submit_peer_message(envelope, tx).await
+            };
+            if !matches!(outcome, PeerSubmit::Outcome(DeliveryOutcome::Delivered {})) {
+                not_admitted.push(format!("{source}/{plan}"));
+                continue;
+            }
+            {
+                let mut state = actor.state.lock().await;
+                if plan == "plan-resume" {
+                    let (row, _) = super::super::support::input_with_origin_rx(
+                        "plan-resume-1",
+                        crate::session::PromptOrigin::PlanResume,
+                    );
+                    let running = state.pending_inputs.pop_front();
+                    state.pending_inputs.push_front(row);
+                    state.running_task =
+                        Some(super::super::support::running_task_stub("plan-resume-1"));
+                    drop(running);
+                } else {
+                    actor.pending_interactions.lock().unwrap().insert(
+                        "plan".to_owned(),
+                        (
+                            crate::session::pending_interaction::PendingKind::PlanApproval,
+                            None,
+                        ),
+                    );
+                }
+            }
+            actor.promote_parent_agent_messages().await;
+            let queued = actor
+                .state
+                .lock()
+                .await
+                .pending_inputs
+                .iter()
+                .any(|row| row.input_origin.as_prompt_origin().is_peer());
+            if !queued && actor.peer_admission.held_count() == 0 {
+                promoted.push(format!("{source}/{plan}"));
+            }
+        }
+        assert!(
+            promoted.is_empty(),
+            "promoted into the plan turn: {promoted:?}; not admitted: {not_admitted:?}"
+        );
+    }))
+    .await;
+}
+
+/// R-459 (4): with the choice off, every new machine message is held: a second (and third) message from the same
+/// machine to the same session returns `Held` and is stored, idle or busy, with the real or a pinned clock.
+#[tokio::test(flavor = "current_thread")]
+async fn remote_waits_by_default_for_every_message() {
+    use crate::peer_inbox::xpeer_tests::FakeRoutes;
+    use crate::session::peer_admission::{OperatorPresence, PeerAdmissionConfig, PeerSubmit};
+    use fuigo_peer::DeliveryOutcome;
+    let local = tokio::task::LocalSet::new();
+    t(local.run_until(async {
+        let _on = force_peer_messaging_for_test(true);
+        let mut failures = Vec::new();
+        for (busy, pinned) in [(false, false), (true, false), (false, true), (true, true)] {
+            if pinned {
+                crate::session::peer_admission::set_test_clock(Some(1_000));
+            }
+            let (mut actor, _) = super::super::support::build_actor().await;
+            machine_test_ask_first(&mut actor);
+            actor.peer_admission.configure(PeerAdmissionConfig {
+                opted_in: true,
+                policy: fuigo_config_types::PeerInboundPolicy::Accept,
+                operator: OperatorPresence::Present,
+                relay_driven: false,
+            });
+            actor.peer_admission.gate().set_interactive();
+            if busy {
+                let mut state = actor.state.lock().await;
+                state
+                    .pending_inputs
+                    .push_back(super::super::support::user_item("running", "owner"));
+                state.running_task = Some(super::super::support::running_task_stub("running"));
+            }
+            let routes = FakeRoutes::new();
+            for (n, id) in ["first", "second", "third"].into_iter().enumerate() {
+                let mut env = test_envelope(id, "laptop", "Read the notes and send me a reply.");
+                env.from_mode = actor.effective_peer_mode().into();
+                let (env, origin) = routes.apply(env);
+                let (tx, _rx) = mpsc::unbounded_channel();
+                let held = matches!(
+                    actor
+                        .submit_peer_message_with_origin(env, Some(origin), tx)
+                        .await,
+                    PeerSubmit::Outcome(DeliveryOutcome::Held { .. })
+                );
+                let count = actor.peer_admission.held_count();
+                if !held || count != n + 1 {
+                    failures.push(format!(
+                        "busy={busy} pinned={pinned} {id}: held={held} held_count={count}"
+                    ));
+                }
+            }
+            crate::session::peer_admission::set_test_clock(None);
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }))
+    .await;
+}
+
+/// R-459 (4), part B's order: the first machine message is delivered automatically (choice on, read-only receiver),
+/// then the choice goes off and the next one is held and stored.
+#[tokio::test(flavor = "current_thread")]
+async fn remote_waits_by_default_after_an_automatic_delivery() {
+    use crate::peer_inbox::xpeer_tests::FakeRoutes;
+    use crate::session::peer_admission::PeerSubmit;
+    use fuigo_peer::DeliveryOutcome;
+    let local = tokio::task::LocalSet::new();
+    t(local.run_until(async {
+        let _on = force_peer_messaging_for_test(true);
+        let actor = machine_read_only_receiver().await;
+        let routes = FakeRoutes::new();
+        routes.choice(true);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (env, origin) = routes.apply(test_envelope("auto", "laptop", "Read the notes."));
+        assert!(matches!(
+            actor
+                .submit_peer_message_with_origin(env, Some(origin), tx.clone())
+                .await,
+            PeerSubmit::Outcome(DeliveryOutcome::Delivered {})
+        ));
+        routes.choice(false);
+        let (env, origin) = routes.apply(test_envelope("held", "laptop", "Read the notes."));
+        let held = matches!(
+            actor
+                .submit_peer_message_with_origin(env, Some(origin), tx)
+                .await,
+            PeerSubmit::Outcome(DeliveryOutcome::Held { .. })
+        );
+        assert_eq!((held, actor.peer_admission.held_count()), (true, 1));
+    }))
+    .await;
 }

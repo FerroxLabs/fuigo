@@ -14,11 +14,15 @@ use fuigo_acp_lib::AcpAgentGatewaySender as GatewaySender;
 
 use crate::extensions::notification::{SessionNotification, SessionUpdate as FuigoSessionUpdate};
 
-/// Shared per-session map of open reverse-requests, keyed by `tool_call_id`.
+/// Shared per-session map of open reverse-requests, keyed by `tool_call_id`: the kind, and the question or permission
+/// title when there is one (the cross-process registry shows it, capped).
 ///
 /// Mirrors the `current_prompt_id` signal on [`crate::session::handle::SessionHandle`].
 /// The same `Arc` is shared between the session actor (which mutates it) and the handle (which the roster reads synchronously).
-pub(crate) type PendingInteractions = Arc<Mutex<HashMap<String, PendingKind>>>;
+pub(crate) type PendingInteractions = Arc<Mutex<HashMap<String, PendingEntry>>>;
+
+/// One open request: its kind, and its question or permission title when there is one.
+pub(crate) type PendingEntry = (PendingKind, Option<String>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,12 +46,16 @@ pub(crate) fn has_parked_plan_approval(pending: &PendingInteractions) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .values()
-        .any(|k| *k == PendingKind::PlanApproval)
+        .any(|(k, _)| *k == PendingKind::PlanApproval)
 }
 
 /// Fire-and-forget broadcast of a session notification carrying a `sessionId` (so the routing layer fans it out to every subscriber).
 /// Never persisted.
-fn broadcast(gateway: &GatewaySender, session_id: &acp::SessionId, update: FuigoSessionUpdate) {
+pub(crate) fn broadcast(
+    gateway: &GatewaySender,
+    session_id: &acp::SessionId,
+    update: FuigoSessionUpdate,
+) {
     let notification = SessionNotification {
         session_id: session_id.clone(),
         update,
@@ -79,10 +87,11 @@ impl PendingInteractionGuard {
         session_id: acp::SessionId,
         tool_call_id: String,
         kind: PendingKind,
+        title: Option<String>,
     ) -> Self {
         {
             let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
-            map.insert(tool_call_id.clone(), kind);
+            map.insert(tool_call_id.clone(), (kind, title));
         }
         broadcast(
             &gateway,
@@ -141,11 +150,12 @@ mod tests {
                 acp::SessionId::new("sess-1"),
                 "call-1".to_string(),
                 PendingKind::Permission,
+                Some("Run cargo test".to_string()),
             );
             assert_eq!(reg.lock().unwrap().len(), 1);
             assert_eq!(
-                reg.lock().unwrap().get("call-1").copied(),
-                Some(PendingKind::Permission)
+                reg.lock().unwrap().get("call-1").cloned(),
+                Some((PendingKind::Permission, Some("Run cargo test".to_string())))
             );
         }
         assert!(reg.lock().unwrap().is_empty());
@@ -158,10 +168,10 @@ mod tests {
 
         reg.lock()
             .unwrap()
-            .insert("perm".to_string(), PendingKind::Permission);
+            .insert("perm".to_string(), (PendingKind::Permission, None));
         reg.lock()
             .unwrap()
-            .insert("q".to_string(), PendingKind::Question);
+            .insert("q".to_string(), (PendingKind::Question, None));
         assert!(
             !has_parked_plan_approval(&reg),
             "permission/question parks must not count as a parked approval"
@@ -169,7 +179,7 @@ mod tests {
 
         reg.lock()
             .unwrap()
-            .insert("plan".to_string(), PendingKind::PlanApproval);
+            .insert("plan".to_string(), (PendingKind::PlanApproval, None));
         assert!(has_parked_plan_approval(&reg));
 
         reg.lock().unwrap().remove("plan");
@@ -181,7 +191,7 @@ mod tests {
         let reg = new_registry();
         reg.lock()
             .unwrap()
-            .insert("plan".to_string(), PendingKind::PlanApproval);
+            .insert("plan".to_string(), (PendingKind::PlanApproval, None));
 
         let reg_poison = reg.clone();
         let _ = std::thread::spawn(move || {

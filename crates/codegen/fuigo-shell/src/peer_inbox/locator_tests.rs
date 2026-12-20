@@ -393,7 +393,7 @@ fn invalid_names_refused() {
 fn home_created_under_umask_002_is_private_and_accepted() {
     const CHILD: &str = "FUIGO_TEST_UMASK_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = fuigo_test_support::env::child_command()
             .args([
                 "--exact",
                 "peer_inbox::locator_tests::home_created_under_umask_002_is_private_and_accepted",

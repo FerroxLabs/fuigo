@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use fuigo_hooks::config::{HookSpec, parse_hook_file};
+use fuigo_hooks::error::HookError;
 use fuigo_hooks::event::HookEventName;
 
 use super::manifest::substitute_env_vars;
@@ -19,7 +20,7 @@ pub fn parse_plugin_hooks_contained(
     plugin_name: &str,
     plugin_root: &str,
     plugin_data: &str,
-) -> (Vec<HookSpec>, Vec<String>) {
+) -> (Vec<HookSpec>, Vec<HookError>) {
     parse_plugin_hooks_read(
         fuigo_dirs::contained::read_contained(hooks_path, contain_root),
         hooks_path,
@@ -35,16 +36,17 @@ fn parse_plugin_hooks_read(
     plugin_name: &str,
     plugin_root: &str,
     plugin_data: &str,
-) -> (Vec<HookSpec>, Vec<String>) {
+) -> (Vec<HookSpec>, Vec<HookError>) {
     let content = match read {
         Ok(c) => c,
-        Err(e) => {
+        Err(source) => {
+            tracing::warn!(plugin = plugin_name, error = %source, "failed to read plugin hooks file");
             return (
                 vec![],
-                vec![format!(
-                    "plugin {plugin_name}: failed to read hooks file {}: {e}",
-                    hooks_path.display()
-                )],
+                vec![HookError::ReadFile {
+                    path: hooks_path.to_path_buf(),
+                    source,
+                }],
             );
         }
     };
@@ -66,7 +68,7 @@ pub fn parse_plugin_hooks_from_value(
     plugin_name: &str,
     plugin_root: &str,
     plugin_data: &str,
-) -> (Vec<HookSpec>, Vec<String>) {
+) -> (Vec<HookSpec>, Vec<HookError>) {
     let content = serde_json::to_string(value).unwrap_or_default();
     // Use a synthetic path for parse_hook_file's source_dir (resolves relative commands).
     let synthetic_path = Path::new(plugin_root).join("plugin.json");
@@ -89,15 +91,16 @@ pub fn parse_plugin_hooks_from_value(
 /// Shared processing pipeline for plugin hooks (file-based or inline).
 ///
 /// Pre-filters unsupported events, parses via `parse_hook_file()`, injects plugin env vars, and namespaces hook names.
+/// Skips and parse problems come back as [`HookError`]s, the same load notes the other hook sources give (F4 B3).
 fn process_hooks_content(
     content: &str,
     source_path: &Path,
     plugin_name: &str,
     plugin_root: &str,
     plugin_data: &str,
-) -> (Vec<HookSpec>, Vec<String>) {
+) -> (Vec<HookSpec>, Vec<HookError>) {
     let (filtered_content, skipped_events) = prefilter_unsupported_events(content);
-    let mut warnings: Vec<String> = Vec::new();
+    let mut warnings: Vec<HookError> = Vec::new();
 
     for event in &skipped_events {
         tracing::info!(
@@ -105,17 +108,14 @@ fn process_hooks_content(
             event = event,
             "skipping unsupported hook event from plugin"
         );
-        warnings.push(format!(
-            "plugin {plugin_name}: skipped unsupported event '{event}'"
-        ));
+        warnings.push(HookError::unsupported_event(source_path, event));
     }
 
     let (mut specs, parse_errors) = parse_hook_file(&filtered_content, source_path);
 
-    for err in &parse_errors {
-        let msg = format!("plugin {plugin_name}: {err}");
-        tracing::warn!("{msg}");
-        warnings.push(msg);
+    for err in parse_errors {
+        tracing::warn!(plugin = plugin_name, "{err}");
+        warnings.push(err);
     }
 
     // Native `FUIGO_PLUGIN_*` vars plus their vendor-compat aliases.
@@ -311,7 +311,11 @@ mod tests {
             "/path/to/data"
         );
 
-        assert!(warnings.iter().any(|w| w.contains("FutureEvent")));
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.to_string().contains("FutureEvent"))
+        );
     }
 
     #[test]
@@ -362,7 +366,11 @@ mod tests {
 
         // PostToolUse is supported, FutureEvent is not
         assert_eq!(specs.len(), 1);
-        assert!(warnings.iter().any(|w| w.contains("FutureEvent")));
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.to_string().contains("FutureEvent"))
+        );
     }
 
     /// Regression: plugin path placeholders must resolve at load time, else the runner's pre-spawn env check refuses to run the hook.

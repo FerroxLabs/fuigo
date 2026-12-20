@@ -35,6 +35,8 @@ fn session_loaded_with_restore_shows_summary_in_scrollback() {
     let id = AgentId(0);
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
             attempt: 0,
             agent_id: id,
             session_id: acp::SessionId::new("sess-restore"),
@@ -252,7 +254,7 @@ fn session_title_hydration_sanitizes_and_caps_dirty_title() {
         }),
         &mut app,
     );
-    const PREFIX: &str = "ok]0;PWNED";
+    const PREFIX: &str = "ok";
     let expected = format!(
         "{PREFIX}{}",
         "é".repeat(MAX_TITLE_SCALARS - PREFIX.chars().count())
@@ -351,6 +353,8 @@ fn session_loaded_without_adoption_finishes_replayed_running_entries() {
     }
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
             attempt: 0,
             agent_id: id,
             session_id: acp::SessionId::new("sess-stuck"),
@@ -469,6 +473,8 @@ fn session_loaded_purges_replay_transient() {
     let before = test_support::calls();
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
             attempt: 0,
             agent_id: id,
             session_id: acp::SessionId::new("sess-purge"),
@@ -495,6 +501,8 @@ fn session_loaded_during_open_reload_window_defers_to_window() {
     app.agents.get_mut(&id).unwrap().begin_session_reload(1);
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
             attempt: 0,
             agent_id: id,
             session_id: acp::SessionId::new("sess-w"),
@@ -601,6 +609,8 @@ fn session_loaded_with_restore_failure_shows_warning_banner() {
     let id = AgentId(0);
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
             attempt: 0,
             agent_id: id,
             session_id: acp::SessionId::new("sess-fail"),
@@ -646,6 +656,8 @@ fn session_loaded_without_restore_no_summary() {
     let id = AgentId(0);
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
             attempt: 0,
             agent_id: id,
             session_id: acp::SessionId::new("sess-plain"),
@@ -688,6 +700,8 @@ fn session_loaded_without_restore_resets_restore_degree() {
     let id = AgentId(0);
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
             attempt: 0,
             agent_id: id,
             session_id: acp::SessionId::new("sess-r2"),
@@ -706,6 +720,8 @@ fn session_loaded_without_restore_resets_restore_degree() {
     );
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
             attempt: 0,
             agent_id: id,
             session_id: acp::SessionId::new("sess-r2"),
@@ -736,6 +752,8 @@ fn session_loaded_with_flag_emits_five_fetches_and_clears_flag() {
     }
     let effects = dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
             attempt: 0,
             agent_id: id,
             session_id: acp::SessionId::new("s"),
@@ -937,6 +955,8 @@ fn session_loaded_drains_pending_first_prompt_to_front() {
     app.agents.get_mut(&new_id).unwrap().session.session_id = Some("new-fork-sid".into());
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
             attempt: 0,
             agent_id: new_id,
             session_id: "new-fork-sid".into(),
@@ -953,7 +973,7 @@ fn session_loaded_drains_pending_first_prompt_to_front() {
         .session
         .pending_prompts
         .iter()
-        .map(|p| p.text.clone())
+        .map(|p| p.text.text.clone())
         .collect();
     assert_eq!(queue, vec!["user-typed prompt".to_string()]);
     assert!(
@@ -968,6 +988,8 @@ fn session_loaded_with_no_pending_first_prompt_does_not_enqueue() {
     let queue_before = app.agents[&id].session.pending_prompts.len();
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
             attempt: 0,
             agent_id: id,
             session_id: "test-session".into(),
@@ -1075,6 +1097,8 @@ fn session_loaded_clears_stale_running_entries() {
     );
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
             attempt: 0,
             agent_id: id,
             session_id: acp::SessionId::new("sess-stale"),
@@ -1112,6 +1136,8 @@ fn a_restored_transcript_stays_recallable_after_a_failed_fetch() {
     }
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
             attempt: 0,
             agent_id: id,
             session_id: acp::SessionId::new("sess-history"),
@@ -2530,7 +2556,9 @@ fn zero_hit_search_shows_empty_list_without_toast() {
 }
 /// Welcome-surface twin of the modal pick test: a content-only search hit must be pickable when the entries carry a matching fetch-query stamp.
 #[test]
+#[serial_test::serial(MEMORY_RELEASE_DEFER)]
 fn welcome_server_search_hit_with_unrelated_title_is_pickable() {
+    use crate::app::app_view::tests::paint_welcome_for_regression;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     let mut app = test_app();
@@ -2541,6 +2569,7 @@ fn welcome_server_search_hit_with_unrelated_title_is_pickable() {
     app.session_picker_state.set_query("hit");
     app.session_picker_entries_query = Some("hit".into());
     app.session_picker_state.selected = 0;
+    paint_welcome_for_regression(&mut app);
     let out = app.handle_input(&enter);
     assert!(
         matches!(
@@ -2554,6 +2583,7 @@ fn welcome_server_search_hit_with_unrelated_title_is_pickable() {
     app.session_picker_entries = Some(vec![e]);
     app.session_picker_state.set_query("hit");
     app.session_picker_state.selected = 0;
+    paint_welcome_for_regression(&mut app);
     let out = app.handle_input(&enter);
     assert!(
         !matches!(
@@ -4052,6 +4082,8 @@ fn load_and_restore_errors_are_shown_without_escape_sequences() {
 fn loaded_ok(app: &mut AppView, agent_id: AgentId, session: &str, attempt: u64) -> Vec<Effect> {
     dispatch(
         Action::TaskComplete(TaskResult::SessionLoaded {
+            restored_permission_mode: None,
+            plan_review_restoring: false,
             attempt,
             agent_id,
             session_id: acp::SessionId::new(session),
@@ -4076,7 +4108,7 @@ fn restore_failed(app: &mut AppView, agent_id: AgentId) {
     );
 }
 
-/// Round 3, finding 1: a side question held during a load is sent as a side question, never run as a compact
+/// A side question held during a load sends after the history snapshot and before the next queued prompt.
 #[test]
 fn held_btw_is_sent_as_a_side_question_when_the_load_succeeds() {
     let agent_0 = AgentId(0);
@@ -4095,6 +4127,18 @@ fn held_btw_is_sent_as_a_side_question_when_the_load_succeeds() {
     );
     dispatch(Action::SendPrompt("then do this".into()), &mut app);
     let effects = loaded_ok(&mut app, agent_0, "live-1", attempt);
+    assert!(
+        !effects.iter().any(|e| matches!(
+            e,
+            Effect::SendBtw { .. }
+                | Effect::SendPrompt { .. }
+                | Effect::SendPromptBlocks { .. }
+                | Effect::SendPromptNow { .. }
+                | Effect::Compact { .. }
+        )),
+        "the initial load must wait for the history snapshot: {effects:?}"
+    );
+    let effects = finish_btw_history(&mut app, &effects, Ok(Default::default()));
     let btw: Vec<usize> = effects
         .iter()
         .enumerate()
@@ -4112,13 +4156,107 @@ fn held_btw_is_sent_as_a_side_question_when_the_load_succeeds() {
         .iter()
         .enumerate()
         .filter_map(|(i, e)| match e {
-            Effect::SendPrompt { text, .. } if text == "then do this" => Some(i),
+            Effect::SendPrompt { text, .. } if text.text == "then do this" => Some(i),
             _ => None,
         })
         .collect();
     assert_eq!(1, prompts.len(), "{effects:?}");
     assert!(btw[0] < prompts[0], "queue order: {effects:?}");
     assert!(app.agents[&agent_0].session.pending_prompts.is_empty());
+}
+
+#[test]
+fn r376_btw_history_is_snapshotted_before_a_held_question_can_finish() {
+    use crate::views::btw_overlay::{BtwOverlayState, BtwSavedAnswer, BtwSavedHistory};
+
+    let id = AgentId(0);
+    let mut app = test_app();
+    let load = dispatch(Action::LoadSession("live-1".into(), None, false), &mut app);
+    dispatch(Action::SendPrompt("/btw new question".into()), &mut app);
+    let effects = loaded_ok(&mut app, id, "live-1", load_attempt_of(&load));
+    let reply = |request_id| {
+        Action::TaskComplete(TaskResult::BtwResponse {
+            agent_id: id,
+            result: Ok("new answer".into()),
+            request_id,
+        })
+    };
+    let mut snapshot = vec![BtwSavedAnswer {
+        question: "old question".into(),
+        answer: "old answer".into(),
+    }];
+    // Let the side question reply and append to disk immediately whenever told to send.
+    for effect in &effects {
+        if let Effect::SendBtw { request_id, .. } = effect {
+            dispatch(reply(*request_id), &mut app);
+            snapshot.push(BtwSavedAnswer {
+                question: "new question".into(),
+                answer: "new answer".into(),
+            });
+        }
+    }
+    let history = BtwSavedHistory {
+        answers: snapshot,
+        truncated: None,
+    };
+    for effect in finish_btw_history(&mut app, &effects, Ok(history)) {
+        if let Effect::SendBtw { request_id, .. } = effect {
+            dispatch(reply(request_id), &mut app);
+        }
+    }
+    let tabs = &app.agents[&id].btw_tabs;
+    assert_eq!(
+        tabs.len(),
+        2,
+        "the quickly answered question must appear once"
+    );
+    for (tab, expected) in tabs.iter().zip(["old question", "new question"]) {
+        assert!(
+            matches!(&tab.state, BtwOverlayState::Done { question, .. } if question == expected)
+        );
+    }
+}
+
+#[test]
+fn r404_btw_history_completion_does_not_retry_an_ordinary_prompt() {
+    let id = AgentId(0);
+    let mut app = test_app();
+    let load = dispatch(Action::LoadSession("live-1".into(), None, false), &mut app);
+    let effects = loaded_ok(&mut app, id, "live-1", load_attempt_of(&load));
+    app.agents
+        .get_mut(&id)
+        .unwrap()
+        .session
+        .enqueue_prompt("ordinary queued prompt".into());
+    let followup = finish_btw_history(&mut app, &effects, Ok(Default::default()));
+    assert!(followup.is_empty(), "{followup:?}");
+    assert_eq!(app.agents[&id].session.pending_prompts.len(), 1);
+}
+
+fn finish_btw_history(
+    app: &mut AppView,
+    effects: &[Effect],
+    result: Result<crate::views::btw_overlay::BtwSavedHistory, String>,
+) -> Vec<Effect> {
+    let (agent_id, binding_epoch) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::FetchBtwHistory {
+                agent_id,
+                binding_epoch,
+                ..
+            } => Some((*agent_id, *binding_epoch)),
+            _ => None,
+        })
+        .expect("resume fetches saved answers");
+    dispatch(
+        Action::TaskComplete(TaskResult::BtwHistoryLoaded {
+            agent_id,
+            binding_epoch,
+            result,
+        }),
+        app,
+    )
 }
 
 /// Round 3, finding 2: `/btw` typed on a restoring tab (no session id yet) is held, with or without an image
@@ -4162,7 +4300,7 @@ fn btw_during_a_remote_restore_is_held_and_returned_when_the_restore_fails() {
     }
 }
 
-/// Round 3, finding 2: the same held question is sent once as a side question when the restore succeeds
+/// A successful session load sends the held side question once even if reading side-answer history fails.
 #[test]
 fn btw_during_a_remote_restore_is_sent_once_when_the_load_succeeds() {
     let agent_0 = AgentId(0);
@@ -4180,6 +4318,18 @@ fn btw_during_a_remote_restore_is_sent_once_when_the_load_succeeds() {
         let typed = agent.prompt.text().to_owned();
         dispatch(Action::SendPrompt(typed), &mut app);
         let effects = loaded_ok(&mut app, agent_0, "far-1", attempt);
+        assert!(
+            !effects.iter().any(|e| matches!(
+                e,
+                Effect::SendBtw { .. }
+                    | Effect::SendPrompt { .. }
+                    | Effect::SendPromptBlocks { .. }
+                    | Effect::SendPromptNow { .. }
+                    | Effect::Compact { .. }
+            )),
+            "the initial load must wait for the history snapshot: {effects:?}"
+        );
+        let effects = finish_btw_history(&mut app, &effects, Err("history unavailable".into()));
         let sent: Vec<_> = effects
             .iter()
             .filter_map(|e| match e {
@@ -4291,7 +4441,7 @@ fn healthy_session_sends_everything_immediately() {
     );
     let effects = dispatch(Action::SendPrompt("hello".into()), &mut app);
     assert!(
-        matches!(effects.as_slice(), [Effect::SendPrompt { text, .. }] if text == "hello"),
+        matches!(effects.as_slice(), [Effect::SendPrompt { text, .. }] if text.text == "hello"),
         "{effects:?}"
     );
     let id = AgentId(0);
@@ -4388,6 +4538,17 @@ fn refused_resume_of_a_session_open_elsewhere_returns_to_the_own_session() {
             .iter()
             .any(|t| t.contains(HELD_ELSEWHERE)),
         "the refusal is shown where the user is"
+    );
+    assert!(
+        scrollback_text(&app, own)
+            .iter()
+            .any(|t| t == "To work on a copy instead: fuigo -r held-1 --fork-session"),
+        "the fork hint is shown under the refusal"
+    );
+    assert_eq!(
+        HELD_ELSEWHERE,
+        "This session is open in another Fuigo window. Close it there, or turn on the shared leader (`--leader`) to use it from several windows.",
+        "the refusal sentence is pinned"
     );
     assert_eq!(
         app.agents[&own]
@@ -4707,5 +4868,258 @@ fn cold_resume_from_dashboard_overlay_keeps_overlay_open() {
         app.dashboard.as_ref().unwrap().attached_agent,
         Some(new_id),
         "the overlay must follow the cold-resumed session"
+    );
+}
+
+/// W-TUI-16 (pin): a home search still in flight when the dashboard opens must not leave "Searching" stuck.
+/// The result lands on the welcome host even with the dashboard in front, and landing it drops the in-flight indicator.
+#[test]
+fn home_search_indicator_clears_when_the_result_lands_behind_the_dashboard() {
+    let mut app = test_app_with_agent();
+    app.chat_mode = true;
+    app.session_picker_state.set_query("abc");
+    let _ = dispatch(Action::ForceDeepSearch, &mut app);
+    assert!(app.session_picker_content_loading);
+    app.active_view = ActiveView::AgentDashboard;
+    let _ = dispatch(
+        Action::TaskComplete(TaskResult::SessionListLoaded {
+            host: SessionPickerHost::Welcome,
+            generation: app.session_picker_generation,
+            scope: ListScope::Cwd,
+            sessions: vec![make_conversation_entry("conv-1")],
+            partial: None,
+            seq: 1,
+            query: Some("abc".into()),
+        }),
+        &mut app,
+    );
+    assert!(
+        !app.session_picker_content_loading,
+        "a result landing behind the dashboard must drop the Searching indicator"
+    );
+}
+
+fn load_with_stored_mode(
+    app: &mut AppView,
+    sid: &str,
+    mode: Option<crate::app::actions::PermissionModeKind>,
+) -> Vec<Effect> {
+    dispatch(Action::LoadSession(sid.into(), None, false), app);
+    dispatch(
+        Action::TaskComplete(TaskResult::SessionLoaded {
+            attempt: 0,
+            agent_id: AgentId(0),
+            session_id: acp::SessionId::new(sid),
+            models: None,
+            code_restored: false,
+            restore_summary: None,
+            restore_degree: None,
+            running_prompt_id: None,
+            scheduler_background_loops: None,
+            restored_permission_mode: mode,
+            plan_review_restoring: false,
+        }),
+        app,
+    )
+}
+
+/// F3-SNAP-14 (R-87): a session resumed in a mode looser than the user's default runs in it and says so ("warn, don't
+/// refuse"). The saved setting and the next new session's mode stay the user's default.
+#[test]
+fn resume_in_looser_mode_shows_approvals_notice() {
+    use crate::app::actions::PermissionModeKind as K;
+    for (mode, yolo, auto) in [(K::AlwaysApprove, true, false), (K::Auto, false, true)] {
+        let mut app = test_app();
+        app.auto_mode_gate = true;
+        let saved = app.current_ui.permission_mode.clone();
+        load_with_stored_mode(&mut app, "sess-loose", Some(mode));
+        let agent = &app.agents[&AgentId(0)];
+        assert_eq!(
+            (agent.session.is_yolo(), agent.session.is_auto()),
+            (yolo, auto),
+            "{mode:?}"
+        );
+        let notice = format!("resumed with approvals: {}", mode.as_canonical());
+        assert!(
+            scrollback_text(&app, AgentId(0))
+                .iter()
+                .any(|t| t.contains(&notice)),
+            "{mode:?}: no notice"
+        );
+        assert!(!app.default_yolo, "{mode:?}");
+        assert_eq!(
+            app.current_ui.permission_mode, saved,
+            "{mode:?}: the saved mode is untouched"
+        );
+        let next = crate::app::event_loop::session_flags_for_effects(&mut app, &[]);
+        assert!(
+            !next.yolo_mode && !next.auto_mode,
+            "{mode:?}: a new session still gets the default"
+        );
+    }
+}
+
+/// F3-SNAP-14 trusted path: a resume in the default mode, or with nothing stored, shows nothing new and asks nothing
+/// new: the same scrollback and effects as before. Auto with its gate off is not applied and not announced.
+#[test]
+fn resume_in_default_mode_shows_nothing_new() {
+    use crate::app::actions::PermissionModeKind as K;
+    let run = |mode: Option<K>| {
+        let mut app = test_app();
+        let effects = load_with_stored_mode(&mut app, "sess-default", mode);
+        let agent = &app.agents[&AgentId(0)];
+        assert!(
+            !agent.session.is_yolo() && !agent.session.is_auto(),
+            "{mode:?}"
+        );
+        (scrollback_text(&app, AgentId(0)), effects.len())
+    };
+    let before = run(None);
+    assert!(
+        !before
+            .0
+            .iter()
+            .any(|t| t.contains("resumed with approvals"))
+    );
+    for mode in [Some(K::Default), Some(K::Ask)] {
+        assert_eq!(run(mode), before, "{mode:?}");
+    }
+    let mut app = test_app();
+    app.auto_mode_gate = false;
+    load_with_stored_mode(&mut app, "sess-gated", Some(K::Auto));
+    assert!(!app.agents[&AgentId(0)].session.is_auto());
+    assert!(
+        !scrollback_text(&app, AgentId(0))
+            .iter()
+            .any(|t| t.contains("resumed with approvals"))
+    );
+}
+
+/// F3-SNAP-14 (R-93): Shift+Tab on a tab resumed in Auto (window default ask) leaves Auto; it never stores Auto as the
+/// user's mode.
+#[test]
+fn shift_tab_on_restored_auto_tab_leaves_auto() {
+    use crate::app::actions::PermissionModeKind as K;
+    let mut app = test_app();
+    app.auto_mode_gate = true;
+    load_with_stored_mode(&mut app, "sess-auto", Some(K::Auto));
+    assert!(app.agents[&AgentId(0)].session.is_auto());
+    let effects = dispatch_confirmed(Action::CycleMode, &mut app);
+    assert!(
+        !app.agents[&AgentId(0)].session.is_auto(),
+        "the press leaves Auto"
+    );
+    assert!(
+        !effects.iter().any(|e| matches!(
+            e,
+            Effect::PersistPermissionMode {
+                canonical: "auto",
+                ..
+            }
+        )),
+        "Auto is not stored as the user's mode: {effects:?}"
+    );
+}
+
+/// F3-SNAP-14 (R-93, Fable H1): a session resumed in Auto runs in Auto in its own tab only. A tab switch never moves the
+/// window default (R-124 (1)), so `/new` keeps the user's default, and a second resumed Auto session still shows the
+/// notice.
+#[test]
+fn restored_auto_does_not_leak_to_new_after_tab_switch() {
+    use crate::app::actions::PermissionModeKind as K;
+    let mut app = test_app();
+    app.auto_mode_gate = true;
+    load_with_stored_mode(&mut app, "sess-auto", Some(K::Auto));
+    assert!(app.agents[&AgentId(0)].session.is_auto());
+    let next = crate::app::event_loop::session_flags_for_effects(&mut app, &[]);
+    assert!(
+        !next.auto_mode && !next.yolo_mode,
+        "/new after a tab switch starts in the user's default"
+    );
+    load_with_stored_mode(&mut app, "sess-auto-2", Some(K::Auto));
+    let notices = scrollback_text(&app, AgentId(0))
+        .iter()
+        .filter(|t| t.contains("resumed with approvals: auto"))
+        .count();
+    assert_eq!(
+        notices, 2,
+        "the second Auto resume is still looser than the default"
+    );
+}
+
+/// F3-SNAP-14 (R-99, Fable M3): a refused mode change for a tab not in view never copies the restored always-approve of
+/// the tab in view to the window default, so `/new` keeps the user's default.
+#[test]
+fn rollback_on_other_tab_keeps_restored_mode_out_of_window_default() {
+    use crate::app::actions::PermissionModeKind as K;
+    let mut app = test_app();
+    load_with_stored_mode(&mut app, "sess-restored-aa", Some(K::AlwaysApprove));
+    assert!(app.agents[&AgentId(0)].session.is_yolo());
+    assert!(!app.default_yolo);
+    let other = make_test_agent_session(&app, AgentId(1), "sess-other");
+    app.agents
+        .insert(AgentId(1), AgentView::new(other, ScrollbackState::new()));
+    dispatch(
+        Action::TaskComplete(TaskResult::PermissionModeRefused {
+            session_id: acp::SessionId::new("sess-other"),
+            rollback: "ask",
+            before: crate::app::actions::PermissionModeSnapshot {
+                tab: AgentId(1),
+                tab_restored: false,
+                default_yolo: false,
+                window_mode: None,
+                request: 0,
+            },
+            error: "not the owner".into(),
+        }),
+        &mut app,
+    );
+    assert!(
+        !app.default_yolo,
+        "the restored tab's always-approve is not the window default"
+    );
+    let next = crate::app::event_loop::session_flags_for_effects(&mut app, &[]);
+    assert!(!next.yolo_mode, "/new starts in the user's default");
+}
+
+/// F3-SNAP-14 (R-106 (3)): a load that lands inside an open reload window still shows the approvals notice; the notice is
+/// pushed before the load defers to the window, and it survives the window's successful finish.
+#[test]
+fn approvals_notice_survives_a_deferred_load() {
+    use crate::app::actions::PermissionModeKind as K;
+    let mut app = test_app();
+    dispatch(
+        Action::LoadSession("sess-deferred".into(), None, false),
+        &mut app,
+    );
+    let id = AgentId(0);
+    app.agents.get_mut(&id).unwrap().begin_session_reload(1);
+    dispatch(
+        Action::TaskComplete(TaskResult::SessionLoaded {
+            restored_permission_mode: Some(K::AlwaysApprove),
+            plan_review_restoring: false,
+            attempt: 0,
+            agent_id: id,
+            session_id: acp::SessionId::new("sess-deferred"),
+            models: None,
+            code_restored: false,
+            restore_summary: None,
+            restore_degree: None,
+            running_prompt_id: None,
+            scheduler_background_loops: None,
+        }),
+        &mut app,
+    );
+    let agent = app.agents.get_mut(&id).unwrap();
+    assert!(
+        agent.session_reload.is_some(),
+        "the load deferred to the window"
+    );
+    agent.finish_session_reload(1, true);
+    assert!(
+        scrollback_text(&app, id)
+            .iter()
+            .any(|t| t.contains("resumed with approvals: always-approve")),
+        "the deferred load still shows the notice"
     );
 }

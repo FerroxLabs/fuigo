@@ -814,6 +814,7 @@ fn collect_plugin_in(
                 hooks: None,
                 mcp_servers: None,
                 lsp_servers: None,
+                engines: None,
             }
         }
         Err(e) => {

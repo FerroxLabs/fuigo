@@ -97,9 +97,16 @@ pub(super) fn dispatch_cancel_turn(app: &mut AppView) -> Vec<Effect> {
     if let Some(subagent_id) = focused_subagent_kill {
         return dispatch_kill_subagent(app, subagent_id);
     }
+    cancel_top_level_turn(app, id, /* ask */ true)
+}
+
+/// Cancel the turn of top-level session `id` itself, whatever child view or subagent is focused. With `ask` and no
+/// saved preference, running subagents open the stop-subagents picker; without `ask` (the phone, R-441 (2)) the picker
+/// never opens: the saved preference decides, and without one the subagents stop too.
+pub(super) fn cancel_top_level_turn(app: &mut AppView, id: AgentId, ask: bool) -> Vec<Effect> {
     let ui_pref = effective_cancel_subagents_preference(None, &app.current_ui);
 
-    // Scoped agent borrow: extract decisions, then release before `do_cancel_turn`.
+    // Scoped agent borrow: extract decisions, then release before `cancel_agent_turn`.
     let preferred_cancel_subagents = {
         let Some(agent) = app.agents.get_mut(&id) else {
             return vec![];
@@ -171,6 +178,8 @@ pub(super) fn dispatch_cancel_turn(app: &mut AppView) -> Vec<Effect> {
             return vec![];
         } else if let Some(stop) = resolved_pref {
             Some(stop)
+        } else if !ask {
+            None
         } else {
             // Check all running subagents, not just those from the current turn.
             // This is broader than the old TUI (which filtered by parent_prompt_id), but intentional
@@ -197,8 +206,13 @@ pub(super) fn dispatch_cancel_turn(app: &mut AppView) -> Vec<Effect> {
         }
     };
 
-    do_cancel_turn(
-        app,
+    let cancel_rewind_enabled = app.cancel_rewind_enabled;
+    let Some(agent) = app.agents.get_mut(&id) else {
+        return vec![];
+    };
+    cancel_agent_turn(
+        agent,
+        cancel_rewind_enabled,
         preferred_cancel_subagents.unwrap_or(true),
         CancelOrigin::UserGesture,
     )
@@ -357,10 +371,14 @@ fn cancel_agent_turn(
         && let Some(stashed) = agent.session.in_flight_prompt.take()
     {
         agent.note_rewound_prompt(pid);
-        agent.prompt.set_text(&stashed.text);
+        if stashed.text.is_dictated() {
+            agent.prompt.set_dictated_text(&stashed.text.text);
+        } else {
+            agent.prompt.set_text(&stashed.text.text);
+        }
         agent.prompt.restore_chip_elements(&stashed.chip_elements);
         agent.prompt.set_images(stashed.images);
-        agent.prompt.set_cursor(stashed.text.len());
+        agent.prompt.set_cursor(stashed.text.text.len());
         for id in stashed.combined_scrollback_entries {
             agent.scrollback.remove_entry(id);
         }
@@ -377,13 +395,7 @@ fn cancel_agent_turn(
     agent.cancel_turn_view = None;
     agent.cancel_turn_buttons.clear();
     drain_permission_queue(agent);
-    agent.drop_parked_plan_request();
-    if let Some(mut pav) = agent.plan_approval_view.take() {
-        pav.send_stale_cancel();
-        agent.plan_next_comment_id = pav.next_comment_id;
-        agent.prompt.restore(pav.stashed_prompt);
-        agent.line_viewer = None;
-    }
+    agent.dismiss_turn_plan_review();
 
     let Some(session_id) = agent.session.session_id.clone() else {
         return vec![];
@@ -721,19 +733,24 @@ pub(crate) fn reconcile_overdue_turn_ends(app: &mut AppView) -> Option<Vec<Effec
         } else {
             crate::app::turn_completion::TurnStopReason::from(pending.stop_reason.as_deref())
         };
-        let event = crate::app::turn_completion::terminal_marker(
-            crate::app::turn_completion::TerminalMarkerInput {
-                stop,
-                elapsed_ms,
-                agent_result: pending.agent_result.as_deref(),
-                send_now_cancel,
-                cancel_trigger: pending.cancel_trigger.as_deref(),
-                cancellation_category: pending.cancellation_category.as_deref(),
-                error_kind: pending.error_kind,
-                verdicts: pending.verdicts.as_ref(),
-                error_banner_present: !was_cancelling
-                    && crate::app::dispatch::scrollback_has_recent_error_banner(&agent.scrollback),
-            },
+        let event = crate::app::turn_completion::with_turn_tokens(
+            crate::app::turn_completion::terminal_marker(
+                crate::app::turn_completion::TerminalMarkerInput {
+                    stop,
+                    elapsed_ms,
+                    agent_result: pending.agent_result.as_deref(),
+                    send_now_cancel,
+                    cancel_trigger: pending.cancel_trigger.as_deref(),
+                    cancellation_category: pending.cancellation_category.as_deref(),
+                    error_kind: pending.error_kind,
+                    verdicts: pending.verdicts.as_ref(),
+                    error_banner_present: !was_cancelling
+                        && crate::app::dispatch::scrollback_has_recent_error_banner(
+                            &agent.scrollback,
+                        ),
+                },
+            ),
+            pending.tokens,
         );
         crate::app::turn_completion::push_turn_terminal_marker(agent, event);
 

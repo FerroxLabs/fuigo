@@ -2246,3 +2246,59 @@ fn content_down_clears_stale_scrollbar_drag_latch() {
         "a later content Down must clear a stale scrollbar latch"
     );
 }
+
+// -- W-TUI-43 / W-TUI-46: selection follows the row, hidden or filtered ----------
+
+/// W-TUI-43: the rows change while the pane is not drawn (no `prepare_layout` runs), then a key press moves from the selected row, not from its old position.
+#[test]
+fn keyboard_selection_survives_items_changing_while_hidden() {
+    let mut items: Vec<TestItem> = (1..=3).map(TestItem::new).collect();
+    let mut state = ListPaneState::new(WrapMode::NoWrap, false);
+    state.prepare_layout(&items, 80, 10);
+    state.select_at(1, &items);
+    assert_eq!(state.selected_id(), Some(2));
+
+    items.insert(0, TestItem::new(9));
+    state.prepare_layout(&items, 80, 10);
+    state.select_next(&items);
+    assert_eq!(
+        state.selected_id(),
+        Some(3),
+        "Down from row 2 lands on row 3"
+    );
+}
+
+/// W-TUI-46: with a filter on, each visible row maps to its own item, and a click selects the row under the pointer.
+#[test]
+fn filtered_rows_stay_aligned_and_a_click_selects_the_row_under_the_pointer() {
+    let items = vec![
+        TestItem::new(0).with_text("alpha"),
+        TestItem::new(1).with_text("beta"),
+        TestItem::new(2).with_text("alphabet"),
+        TestItem::new(3).with_text("alpine"),
+    ];
+    let mut state = ListPaneState::new(WrapMode::NoWrap, false);
+    state.set_filter(Some(FilterMatcher::substring("alph")));
+    state.prepare_layout(&items, 80, 10);
+    assert_eq!(state.visible_count(), 2);
+    assert_eq!((state.to_physical(0), state.to_physical(1)), (0, 2));
+
+    let area = Rect::new(0, 0, 80, 10);
+    state.handle_mouse_event(
+        crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        1,
+        1,
+        area,
+        &items,
+    );
+    assert_eq!(
+        state.selected_id(),
+        Some(2),
+        "the second visible row is item 2"
+    );
+    assert_eq!(
+        state.selected_index(),
+        Some(1),
+        "the selection is a visible index"
+    );
+}

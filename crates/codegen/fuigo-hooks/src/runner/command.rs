@@ -83,11 +83,97 @@ fn hook_process_group(child: &tokio::process::Child) -> Option<Arc<ProcessGroup>
     Some(Arc::new(group))
 }
 
+fn create_hook_env_file() -> std::io::Result<(tempfile::NamedTempFile, tempfile::TempDir)> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("fuigo-hook-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    // The sandbox protects the Fuigo hooks tree even when the workspace is under Fuigo home.
+    let home = fuigo_config::fuigo_home();
+    let hooks = home.join("hooks");
+    std::fs::create_dir_all(&hooks)?;
+    let hooks = dunce::canonicalize(hooks)?;
+    if hooks != dunce::canonicalize(home)?.join("hooks") {
+        return Err(std::io::Error::other(
+            "hook env directory is outside the protected hooks tree",
+        ));
+    }
+    // One fixed private folder, so the peer integrity check can leave out exactly this name and nothing else in `hooks`.
+    let run = fuigo_config::ensure_hook_run_dir(&hooks)?;
+    if dunce::canonicalize(&run)? != hooks.join(fuigo_config::HOOK_RUN_DIR) {
+        return Err(std::io::Error::other(
+            "hook run directory is not a plain directory in the protected hooks tree",
+        ));
+    }
+    // at-rest: outside-roots private directory in the sandbox-protected hooks tree
+    let dir = builder.tempdir_in(run)?;
+    // at-rest: outside-roots private directory, removed at handler exit or cancellation
+    let file = tempfile::NamedTempFile::new_in(dir.path())?;
+    Ok((file, dir))
+}
+
+fn collect_exports(
+    file: tempfile::NamedTempFile,
+    mut result: HookRunnerResult,
+) -> HookRunnerResult {
+    use std::io::Read;
+    const LIMIT: u64 = 64 * 1024;
+    let mut body = String::new();
+    let mut dropped = false;
+    // Read the original handle even if the child replaced the path.
+    match file.as_file().take(LIMIT + 1).read_to_string(&mut body) {
+        Ok(0) => return result,
+        Ok(n) if n as u64 <= LIMIT => {}
+        _ => {
+            tracing::warn!("hook env file unreadable or larger than 64 KiB, ignoring it");
+            body.clear();
+            dropped = true;
+        }
+    }
+    match &mut result {
+        HookRunnerResult::Observed { changes, .. } => {
+            changes.exports = body;
+            changes.exports_dropped = dropped;
+            result
+        }
+        HookRunnerResult::Success | HookRunnerResult::Allow { .. } => {
+            let additional_context = match result {
+                HookRunnerResult::Allow {
+                    additional_context, ..
+                } => additional_context,
+                _ => None,
+            };
+            HookRunnerResult::Observed {
+                changes: super::ObserveChanges {
+                    exports: body,
+                    exports_dropped: dropped,
+                    ..Default::default()
+                },
+                additional_context,
+            }
+        }
+        _ => result,
+    }
+}
+
 pub async fn run_command_hook(
     spec: &HookSpec,
     envelope: &HookEventEnvelope,
     ctx: &RunContext<'_>,
     mode: GateKind,
+) -> (HookRunnerResult, Duration, Option<String>) {
+    run_command_hook_recording_env_file(spec, envelope, ctx, mode, &mut false).await
+}
+
+pub(super) async fn run_command_hook_recording_env_file(
+    spec: &HookSpec,
+    envelope: &HookEventEnvelope,
+    ctx: &RunContext<'_>,
+    mode: GateKind,
+    env_file_unavailable: &mut bool,
 ) -> (HookRunnerResult, Duration, Option<String>) {
     let start = Instant::now();
 
@@ -178,6 +264,19 @@ pub async fn run_command_hook(
     #[cfg(unix)]
     let env_root = Cow::Borrowed(ctx.workspace_root);
 
+    let env_file = if spec.handler_type == crate::config::HandlerType::Command
+        && super::accepts_changes(envelope.hook_event_name)
+    {
+        create_hook_env_file()
+            .inspect_err(|e| {
+                *env_file_unavailable = true;
+                tracing::warn!(%e, "could not create hook env file");
+            })
+            .ok()
+    } else {
+        None
+    };
+
     // Whether the child's PATH is set, for the spawn-failure log (recorded by the configurator).
     let mut path_set = false;
     let mut child = match fuigo_tools::util::ProcessScope::spawn_placed(
@@ -193,7 +292,11 @@ pub async fn run_command_hook(
             cmd.stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
-                .current_dir(ctx.workspace_root)
+                .current_dir(match envelope.hook_event_name {
+                    crate::event::HookEventName::CwdChanged
+                    | crate::event::HookEventName::FileChanged => &envelope.cwd,
+                    _ => ctx.workspace_root,
+                })
                 // SECURITY: extra_env is applied before the FUIGO_* identity vars so a hook cannot spoof them. It is applied
                 // after `apply_shell_environment_policy`, which strips `FUIGO_API_KEY` by name, so the key reaches this child
                 // only through `child_env`, i.e. when this hook's config names it (P70a).
@@ -204,6 +307,13 @@ pub async fn run_command_hook(
                 .env("FUIGO_WORKSPACE_ROOT", env_root.as_ref())
                 .env("CLAUDE_PROJECT_DIR", env_root.as_ref())
                 .kill_on_drop(true);
+            for name in ["FUIGO_ENV_FILE", "CLAUDE_ENV_FILE"] {
+                if let Some((file, _)) = &env_file {
+                    cmd.env(name, file.path());
+                } else {
+                    cmd.env_remove(name);
+                }
+            }
             path_set = fuigo_tools::util::spawn::child_path_is_set(cmd.as_std());
             Ok::<(), std::convert::Infallible>(())
         },
@@ -293,7 +403,7 @@ pub async fn run_command_hook(
 
     match result {
         Err(_) => (
-            HookRunnerResult::Failed(format!("timed out after {}ms", spec.timeout_ms)),
+            HookRunnerResult::TimedOut(format!("timed out after {}ms", spec.timeout_ms)),
             elapsed,
             None,
         ),
@@ -362,6 +472,11 @@ pub async fn run_command_hook(
                 super::gate_output_flaw(mode, &output.stdout, false, stdout_truncated),
                 exec_failure,
             );
+            let result = if let Some((file, _dir)) = env_file {
+                collect_exports(file, result)
+            } else {
+                result
+            };
             (result, elapsed, system_message)
         }
     }
@@ -392,7 +507,14 @@ pub(crate) fn parse_hook_output(
                 )
             }
         }
-        GateKind::Tool => parse_blocking_result(stdout, stderr, exit_code, hook_name, elapsed),
+        GateKind::Tool => {
+            let (result, elapsed) =
+                parse_blocking_result(stdout, stderr, exit_code, hook_name, elapsed);
+            (
+                super::refuse_switch_rewrite(envelope, stdout, hook_name, result),
+                elapsed,
+            )
+        }
         GateKind::Stop => parse_stop_result(stdout, stderr, exit_code, hook_name, elapsed),
         GateKind::PostTool => {
             parse_post_tool_use_result(stdout, stderr, exit_code, hook_name, elapsed)
@@ -404,6 +526,10 @@ pub(crate) fn parse_hook_output(
         ),
         GateKind::Compact => (
             super::compact_result(stdout, stderr, exit_code, hook_name),
+            elapsed,
+        ),
+        GateKind::Provide => (
+            super::provide_result(stdout, exit_code, true, hook_name),
             elapsed,
         ),
     }
@@ -2554,6 +2680,11 @@ mod tests {
                 extra_env: std::collections::HashMap::new(),
                 layer: crate::config::HookProvenance::File,
                 mcp_tool: None,
+                prompt: None,
+                model: None,
+                continue_on_block: false,
+                source_file: None,
+                folder: None,
             };
         use crate::config::HandlerType;
         assert_eq!(
@@ -2600,6 +2731,11 @@ mod tests {
             extra_env: std::collections::HashMap::new(),
             layer: crate::config::HookProvenance::File,
             mcp_tool: None,
+            prompt: None,
+            model: None,
+            continue_on_block: false,
+            source_file: None,
+            folder: None,
         }
     }
 
@@ -2873,6 +3009,128 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn env_file_is_offered_to_command_handlers_only() {
+        use crate::event::HookEventName::*;
+        let mut envelope = make_envelope();
+        envelope.hook_event_name = SessionStart;
+        use crate::config::HandlerType;
+        for kind in [
+            HandlerType::Http,
+            HandlerType::McpTool,
+            HandlerType::Prompt,
+            HandlerType::Agent,
+        ] {
+            let mut spec = make_shell_spec(r#"test -z "$FUIGO_ENV_FILE$CLAUDE_ENV_FILE""#);
+            spec.handler_type = kind;
+            // Even a misrouted spec must not receive the command-only channel.
+            let (probe, _, _) =
+                run_command_hook(&spec, &envelope, &make_ctx(), GateKind::Observe).await;
+            assert!(matches!(probe, HookRunnerResult::Success));
+            let result = crate::runner::run_hook(&spec, &envelope, &make_ctx(), GateKind::Observe)
+                .await
+                .0;
+            assert!(matches!(result, HookRunnerResult::Failed(_)));
+            let json = envelope.to_hook_json().to_string();
+            assert!(!json.contains("CLAUDE_ENV_FILE") && !json.contains("FUIGO_ENV_FILE"));
+        }
+        for event in [SessionStart, CwdChanged, FileChanged, Notification] {
+            let script = if event == Notification {
+                r#"test -z "$FUIGO_ENV_FILE$CLAUDE_ENV_FILE""#
+            } else {
+                r#"test -f "$FUIGO_ENV_FILE" && test "$FUIGO_ENV_FILE" = "$CLAUDE_ENV_FILE""#
+            };
+            let mut envelope = make_envelope();
+            envelope.hook_event_name = event;
+            let (result, _, _) = run_command_hook(
+                &make_shell_spec(script),
+                &envelope,
+                &make_ctx(),
+                GateKind::Observe,
+            )
+            .await;
+            assert!(matches!(result, HookRunnerResult::Success), "{event}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn env_file_is_deleted_when_the_handler_exits_and_capped_at_64kb() {
+        use std::os::unix::fs::PermissionsExt;
+        let (file, dir) = create_hook_env_file().unwrap();
+        assert_eq!(
+            file.as_file().metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            dir.path().metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let mut envelope = make_envelope();
+        envelope.hook_event_name = crate::event::HookEventName::SessionStart;
+        let mut last = String::new();
+        for bytes in [65536, 65537] {
+            let path = dir.path().join("path");
+            let spec = make_shell_spec(&format!(
+                r#"printf %s "$CLAUDE_ENV_FILE" > '{}'; printf '%0{bytes}d' 1 > "$FUIGO_ENV_FILE""#,
+                path.display()
+            ));
+            let result = run_command_hook(&spec, &envelope, &make_ctx(), GateKind::Observe)
+                .await
+                .0;
+            let name = std::fs::read_to_string(path).unwrap();
+            assert!(!name.is_empty() && name != last);
+            assert!(!std::path::Path::new(&name).parent().unwrap().exists());
+            last = name;
+            if bytes == 65536 {
+                assert!(
+                    matches!(result, HookRunnerResult::Observed { changes, .. } if changes.exports.len() == bytes)
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    HookRunnerResult::Observed { changes, .. }
+                        if changes.exports.is_empty() && changes.exports_dropped
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn watch_paths_allow_only_absolute_paths_and_never_accept_exports_from_json() {
+        for event in [
+            crate::event::HookEventName::SessionStart,
+            crate::event::HookEventName::CwdChanged,
+            crate::event::HookEventName::FileChanged,
+        ] {
+            let mut envelope = make_envelope();
+            envelope.hook_event_name = event;
+            let path = std::env::temp_dir().join(".env");
+            for paths in [vec![path], Vec::new()] {
+                let mut input = paths.clone();
+                if !paths.is_empty() {
+                    input.push("relative".into());
+                }
+                let json = serde_json::json!({"watchPaths": input, "exports": "export FOO=x", "hookSpecificOutput": {"additionalContext": "context"}});
+                let result = PromptHookJson::observe_success(&envelope, &json.to_string());
+                let HookRunnerResult::Observed {
+                    changes,
+                    additional_context,
+                } = result
+                else {
+                    panic!("watchPaths ignored")
+                };
+                assert_eq!(changes.watch_paths, Some(paths));
+                assert!(changes.exports.is_empty());
+                assert_eq!(
+                    additional_context.is_some(),
+                    event == crate::event::HookEventName::SessionStart
+                );
+            }
+        }
+    }
+
     fn make_envelope() -> HookEventEnvelope {
         use crate::event::HookPayload;
         HookEventEnvelope {
@@ -2885,6 +3143,9 @@ mod tests {
             client_identifier: None,
             prompt_id: None,
             permission_mode: None,
+            run_kind: None,
+            run_id: None,
+            parent_session_id: None,
             payload: HookPayload::Stop {
                 reason: "test".into(),
                 stop_hook_active: false,
@@ -2901,6 +3162,7 @@ mod tests {
             workspace_root: "/tmp",
             process_scope: None,
             mcp: None,
+            model: None,
         }
     }
 
@@ -2909,6 +3171,7 @@ mod tests {
         RunContext {
             process_scope: Some(scope),
             mcp: None,
+            model: None,
             ..make_ctx()
         }
     }
@@ -2992,7 +3255,7 @@ mod tests {
         let ctx = make_ctx();
         let (result, _, _) = run_command_hook(&spec, &envelope, &ctx, GateKind::Observe).await;
         assert!(
-            matches!(&result, HookRunnerResult::Failed(msg) if msg.contains("timed out")),
+            matches!(&result, HookRunnerResult::TimedOut(msg) if msg.contains("timed out")),
             "expected a timeout failure, got {result:?}"
         );
     }
@@ -3074,6 +3337,7 @@ mod tests {
             workspace_root: &workspace,
             process_scope: None,
             mcp: None,
+            model: None,
         };
         let (result, _, _) = run_command_hook(&spec, &envelope, &ctx, GateKind::Observe).await;
 
@@ -3267,6 +3531,11 @@ mod tests {
             extra_env,
             layer: crate::config::HookProvenance::File,
             mcp_tool: None,
+            prompt: None,
+            model: None,
+            continue_on_block: false,
+            source_file: None,
+            folder: None,
         };
         let ctx = RunContext {
             workspace_root: "/nonexistent-u35-winenv-r2/workspace",
@@ -3316,6 +3585,11 @@ mod tests {
             extra_env,
             layer: crate::config::HookProvenance::File,
             mcp_tool: None,
+            prompt: None,
+            model: None,
+            continue_on_block: false,
+            source_file: None,
+            folder: None,
         };
 
         let envelope = make_envelope();

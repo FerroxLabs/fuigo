@@ -22,8 +22,7 @@ fn reexec_child(test_name: &str, env: &str) -> std::process::Output {
         .split_once("::")
         .map(|(_, rest)| rest)
         .unwrap_or_default();
-    let exe = std::env::current_exe().expect("current_exe");
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = fuigo_test_support::env::child_command();
     cmd.arg("--exact")
         .arg(format!("{filter}::{test_name}"))
         .arg("--nocapture")

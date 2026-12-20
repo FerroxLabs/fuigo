@@ -470,7 +470,7 @@ impl WorktreeBuilder {
                     session_id,
                     Some(wt_id),
                     metadata,
-                );
+                )?;
             }
         }
 
@@ -1485,14 +1485,14 @@ pub(crate) fn register_worktree(
     session_id: Option<String>,
     worktree_id: Option<String>,
     metadata: Option<serde_json::Value>,
-) {
+) -> Result<()> {
     use crate::db;
 
     let db = match db::WorktreeDb::open_default() {
         Ok(db) => db,
         Err(e) => {
             tracing::warn!(error = %e, "failed to open worktree DB for registration");
-            return;
+            return Ok(());
         }
     };
     // Same canonical path as discovery rebuild / WorktreeDb::get so macOS
@@ -1507,6 +1507,13 @@ pub(crate) fn register_worktree(
             .map(|root| dunce::canonicalize(&root).unwrap_or(root))
             .unwrap_or(source)
     };
+    let mut metadata = metadata;
+    if let Some(meta) = metadata
+        .as_mut()
+        .filter(|m| m.get("workflow_run_id").is_some())
+    {
+        meta["folder_identity"] = db::WorktreeRecord::folder_identity(&path).unwrap_or_default();
+    }
     let record = db::WorktreeRecord {
         id: worktree_id.unwrap_or_else(|| db::id_from_path(&path)),
         path,
@@ -1524,8 +1531,12 @@ pub(crate) fn register_worktree(
         metadata,
     };
     if let Err(e) = db.register(&record) {
+        if e.is::<db::HookPathOverlap>() {
+            return Err(e);
+        }
         tracing::warn!(error = %e, "failed to register worktree in DB");
     }
+    Ok(())
 }
 
 #[cfg(feature = "metadata")]

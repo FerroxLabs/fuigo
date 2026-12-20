@@ -310,12 +310,18 @@ impl ScrollbackEntry {
 
     /// Cheap wrapped-line estimate for the block's source text at `content_width`.
     ///
-    /// An APPROXIMATION: it ignores word boundaries, and for a markdown block it reflects the last rendered view.
+    /// An APPROXIMATION: it ignores word boundaries, and a markdown block is measured by its source, not its rendered view.
     /// On-screen entries are always measured exactly, so nothing depends on it being right.
     pub fn estimate_source_lines(&self, content_width: u16) -> u16 {
         let mut slot = self.cached_line_widths.borrow_mut();
         let widths = slot.get_or_insert_with(|| {
-            let Some(text) = self.block.searchable_text() else {
+            // Markdown source, not `searchable_text`'s rendered text, so off-screen replies are never parsed (W-TUI-82)
+            let text = match &self.block {
+                RenderBlock::AgentMessage(b) => Some(b.copy_text(true)),
+                RenderBlock::Thinking(b) => Some(b.copy_text(true)),
+                block => block.searchable_text(),
+            };
+            let Some(text) = text else {
                 return Vec::new();
             };
             // Renderers drop a single trailing newline.

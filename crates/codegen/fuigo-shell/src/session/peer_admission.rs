@@ -17,6 +17,9 @@ use fuigo_peer::{
 };
 use sha2::{Digest, Sha256};
 
+use super::message_delivery::PeerOwner;
+use crate::peer_inbox::xpeer::RemoteMessage;
+
 use super::peer_audit::{AuditCtx, Event as AuditEvent, Outcome as AuditOutcome};
 
 /// A message is identified by (sender address, message id): two senders may reuse an id.
@@ -24,6 +27,23 @@ pub type MsgKey = (String, String);
 
 pub fn msg_key(env: &Envelope) -> MsgKey {
     (env.from.to_string(), env.message_id.clone())
+}
+
+fn machine_sender(from: &str) -> bool {
+    from.starts_with("fuigo-peer:remote/")
+}
+
+pub(crate) fn message_key(env: &Envelope, remote: Option<&RemoteMessage>) -> MsgKey {
+    (
+        remote.map_or_else(|| env.from.to_string(), |origin| origin.from().to_owned()),
+        env.message_id.clone(),
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RemoteApproval {
+    owner: Option<(PeerOwner, u64)>,
+    tools: (u64, bool),
 }
 
 /// Rows that passed the start-of-turn recheck are remembered (not counted against the bounds) so a repeat check at the same
@@ -165,6 +185,8 @@ enum Qualification {
 
 #[derive(Clone)]
 struct HeldEntry {
+    remote: Option<RemoteMessage>,
+    token_owner: Option<(PeerOwner, u64)>,
     reason: HoldReason,
     envelope: Envelope,
     body_hash: String,
@@ -175,6 +197,27 @@ struct HeldEntry {
     ticket: Option<Ticket>,
     /// Other reasons that applied when a `sender_denied` hold was made (S7.2): the row shows them too.
     also: Vec<HoldReason>,
+}
+
+impl HeldEntry {
+    fn key(&self) -> MsgKey {
+        message_key(&self.envelope, self.remote.as_ref())
+    }
+
+    fn detail(&self, overflow: usize) -> Option<String> {
+        hold_detail(self.reason, &self.envelope, &self.also, overflow).or_else(|| {
+            self.remote.as_ref().map(|origin| {
+                if origin
+                    .current()
+                    .is_some_and(|grant| grant.deliver_without_asking)
+                {
+                    "Automatic delivery needs a session without command or edit tools.".to_owned()
+                } else {
+                    "Remote message · waiting for you".to_owned()
+                }
+            })
+        })
+    }
 }
 
 impl std::fmt::Debug for HeldEntry {
@@ -189,18 +232,28 @@ impl std::fmt::Debug for HeldEntry {
 
 #[derive(Debug, Clone)]
 struct Pending {
+    remote: Option<RemoteMessage>,
     envelope: Envelope,
     body_hash: String,
     deadline: u64,
     qualification: Qualification,
+    remote_approval: Option<RemoteApproval>,
+    remote_choice_revision: Option<u64>,
     /// The per-host reservation (S5.2). `None` once the row passed the start-of-turn recheck (not counted from then on).
     ticket: Option<Ticket>,
+}
+
+impl Pending {
+    fn key(&self) -> MsgKey {
+        message_key(&self.envelope, self.remote.as_ref())
+    }
 }
 
 /// One held message as a client sees it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HeldSummary {
     pub message_id: String,
+    pub remote: Option<fuigo_peer::host::RemoteDisplay>,
     /// The sender's address: with `message_id` the store key.
     pub from: String,
     pub from_ref: String,
@@ -255,6 +308,7 @@ pub enum NoticeKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerNotice {
+    pub remote: Option<fuigo_peer::host::RemoteDisplay>,
     pub message_id: String,
     /// The sender's address when the notice is about a held message (empty otherwise): with `message_id` the store key.
     pub from: String,
@@ -403,6 +457,8 @@ pub struct PeerAdmissionState {
         Mutex<Option<tokio::sync::mpsc::WeakUnboundedSender<super::commands::SessionCommand>>>,
     /// Where the baseline snapshot read on a blocking thread is parked (S6.6).
     baseline: Arc<Baseline>,
+    /// How many `integrity` hold markers this session queued for its stored history.
+    holds_stored: std::sync::atomic::AtomicU64,
     /// Test seams for the interleaving and panic tests (per state, so tests cannot affect each other).
     #[cfg(test)]
     pub(crate) hooks: Arc<TestHooks>,
@@ -412,7 +468,7 @@ pub struct PeerAdmissionState {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestHooks {
-    pub(crate) in_baseline: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    pub(crate) in_baseline: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub(crate) panic_baseline: std::sync::atomic::AtomicBool,
     pub(crate) panic_recheck: std::sync::atomic::AtomicBool,
     /// Overrides the bound on a baseline or recheck wait, in milliseconds (0 = the production value).
@@ -434,6 +490,23 @@ struct Baseline {
     /// The finished watch, the generation it began under, and whether the read panicked (then the watch is empty).
     slot: Mutex<Option<(super::peer_integrity::Watch, u64, bool)>>,
     done: tokio::sync::watch::Sender<u64>,
+}
+
+impl Baseline {
+    /// Hand over a finished read and wake the waiter. A read begun before a clear may finish last: it must not replace the
+    /// newer result, which the waiter would then never see.
+    fn finish(&self, watch: super::peer_integrity::Watch, generation: u64, panicked: bool) {
+        {
+            let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+            if slot
+                .as_ref()
+                .is_none_or(|(_, stored, _)| *stored <= generation)
+            {
+                *slot = Some((watch, generation, panicked));
+            }
+        }
+        self.done.send_modify(|n| *n = n.wrapping_add(1));
+    }
 }
 
 impl Default for PeerAdmissionState {
@@ -606,6 +679,99 @@ impl Inner {
         }
     }
 
+    fn remote_approval(&self) -> RemoteApproval {
+        RemoteApproval {
+            owner: self.gate.owner_stamp(),
+            tools: self.gate.tool_surface(),
+        }
+    }
+
+    fn remote_refusal(
+        &self,
+        inputs: &AdmissionInputs,
+        origin: &RemoteMessage,
+    ) -> Option<RejectReason> {
+        if !inputs.feature_on
+            || !self.config.opted_in
+            || self.config.relay_driven
+            || origin.current().is_none()
+        {
+            Some(RejectReason::Unavailable)
+        } else if inputs.policy == PeerInboundPolicy::Refuse {
+            Some(RejectReason::PolicyRefused)
+        } else {
+            None
+        }
+    }
+
+    fn remote_reasons(
+        &self,
+        inputs: &AdmissionInputs,
+        env: &Envelope,
+        origin: &RemoteMessage,
+        fresh: bool,
+    ) -> Vec<HoldReason> {
+        let approval = self.remote_approval();
+        // Automatic delivery needs `Present` (not MayReturn, X2a NOTE 6) AND a current local owner (§4.1). `Present` is a
+        // declaration the pager makes once per session and never takes back when the window closes; what proves a human
+        // at a window is the owner stamp below (a disconnect detaches the owner), so the owner check is never redundant.
+        let receiver_asks = inputs.operator == OperatorPresence::Present
+            && approval
+                .owner
+                .is_some_and(|(owner, _)| !owner.auto_answers())
+            && inputs.receiver_mode == PeerMode::new(false, fuigo_peer::PeerBase::Default, false)
+            && approval.tools.1;
+        let mut reasons = Vec::new();
+        if self.integrity.tripped() {
+            reasons.push(HoldReason::Integrity);
+        }
+        if !env.denied_recently.is_empty() || self.refused_senders.contains(&origin.sender_key()) {
+            reasons.push(HoldReason::SenderDenied);
+        }
+        if hop_exhausted(env.hop) || (fresh && self.budget.exhausted()) {
+            reasons.push(HoldReason::LoopGuard);
+        }
+        if !inputs.opted_in
+            || inputs.policy != PeerInboundPolicy::Accept
+            || !receiver_asks
+            || !origin
+                .current()
+                .is_some_and(|grant| grant.deliver_without_asking)
+        {
+            reasons.push(HoldReason::PolicyHold);
+        }
+        reasons
+    }
+
+    fn audit_remote<R: serde::Serialize>(
+        &mut self,
+        env: &Envelope,
+        origin: &RemoteMessage,
+        outcome: AuditOutcome,
+        reason: Option<&R>,
+    ) {
+        let ev =
+            AuditEvent::from_envelope(env, self.audit.to_session(), outcome, reason, now_secs())
+                .with_remote(origin.from());
+        self.audit.emit(ev);
+    }
+
+    fn remote_notice(&mut self, origin: &RemoteMessage, id: &str, kind: NoticeKind) {
+        let wire_kind = match kind {
+            NoticeKind::Released => Some(fuigo_peer::NoticeKind::Released),
+            NoticeKind::Refused(_) => Some(fuigo_peer::NoticeKind::Refused),
+            NoticeKind::Expired => Some(fuigo_peer::NoticeKind::Expired),
+            _ => None,
+        };
+        if let Some(kind) = wire_kind {
+            origin.send_notice(kind);
+        }
+        self.notice_from(origin.from(), id, kind);
+        if let Some(notice) = self.notices.back_mut() {
+            notice.remote = Some(origin.display());
+        }
+    }
+
     /// The S4 decision, then S6.6: once a protected file changed, every message that would be admitted or held is held with
     /// reason `integrity` (also when nobody can answer, for a row already accepted). Refusals stand.
     fn decide_live(&self, inputs: &AdmissionInputs) -> Decision {
@@ -697,8 +863,16 @@ impl Inner {
         if self.notices.len() >= NOTICE_RING {
             self.notices.pop_front();
         }
-        let told = self.gate.watches.on_session_notice(message_id, &kind);
+        let remote = fuigo_peer::host::parse_remote_target(from)
+            .ok()
+            .flatten()
+            .map(|(pair, _)| fuigo_peer::host::RemoteDisplay {
+                pair,
+                label: String::new(),
+            });
+        let told = remote.is_none() && self.gate.watches.on_session_notice(message_id, &kind);
         self.notices.push_back(PeerNotice {
+            remote,
             message_id: message_id.to_owned(),
             from: from.to_owned(),
             kind,
@@ -727,28 +901,77 @@ impl Inner {
             .partition(|h| h.deadline > now);
         self.held = live;
         for h in dead {
-            self.audit(&h.envelope, AuditOutcome::Expired);
-            self.notice_from(
-                &h.envelope.from.to_string(),
-                &h.envelope.message_id,
-                NoticeKind::Expired,
-            );
+            if let Some(origin) = &h.remote {
+                self.audit_remote(
+                    &h.envelope,
+                    origin,
+                    AuditOutcome::Expired,
+                    None::<&RejectReason>,
+                );
+                self.remote_notice(origin, &h.envelope.message_id, NoticeKind::Expired);
+            } else {
+                self.audit(&h.envelope, AuditOutcome::Expired);
+                self.notice_from(&h.key().0, &h.envelope.message_id, NoticeKind::Expired);
+            }
         }
     }
 
     fn usage(&self) -> (usize, usize) {
-        let envs = self
+        let envelopes = self
             .held
             .iter()
             .map(|h| &h.envelope)
             .chain(self.approved.iter().map(|p| &p.envelope))
-            .chain(self.queued.values().map(|p| &p.envelope));
-        envs.fold((0, 0), |(n, b), e| (n + 1, b + e.body.len()))
+            .chain(self.queued.values().map(|p| &p.envelope))
+            .chain(
+                self.in_flight
+                    .iter()
+                    .filter(|(_, pending)| pending.ticket.is_some())
+                    .map(|(_, pending)| &pending.envelope),
+            );
+        envelopes.fold((0, 0), |(n, b), env| (n + 1, b + env.body.len()))
+    }
+
+    fn remote_usage(&self) -> (usize, usize) {
+        self.held
+            .iter()
+            .filter(|h| h.remote.is_some())
+            .map(|h| h.envelope.body.len())
+            .chain(
+                self.approved
+                    .iter()
+                    .chain(self.queued.values())
+                    .chain(
+                        self.in_flight
+                            .iter()
+                            .filter(|(_, pending)| pending.ticket.is_some())
+                            .map(|(_, pending)| pending),
+                    )
+                    .filter(|p| p.remote.is_some())
+                    .map(|p| p.envelope.body.len()),
+            )
+            .fold((0, 0), |(n, b), size| (n + 1, b + size))
+    }
+
+    fn machine_id_collides(&self, key: &MsgKey) -> bool {
+        let conflicting = |other: &MsgKey| {
+            other.1 == key.1 && other != key && (machine_sender(&key.0) || machine_sender(&other.0))
+        };
+        self.held
+            .iter()
+            .map(HeldEntry::key)
+            .chain(self.approved.iter().map(Pending::key))
+            .any(|other| conflicting(&other))
+            || self.queued.keys().any(conflicting)
+            || self.in_flight.iter().any(|(other, _)| conflicting(other))
+            || self.sender_of.get(&key.1).is_some_and(|sender| {
+                sender != &key.0 && (machine_sender(sender) || machine_sender(&key.0))
+            })
     }
 
     fn knows(&self, k: &MsgKey) -> bool {
-        self.held.iter().any(|h| msg_key(&h.envelope) == *k)
-            || self.approved.iter().any(|p| msg_key(&p.envelope) == *k)
+        self.held.iter().any(|h| h.key() == *k)
+            || self.approved.iter().any(|p| p.key() == *k)
             || self.queued.contains_key(k)
             || self.in_flight.iter().any(|(kk, _)| kk == k)
     }
@@ -757,12 +980,12 @@ impl Inner {
     fn known_hash(&self, k: &MsgKey) -> Option<&str> {
         self.held
             .iter()
-            .find(|h| msg_key(&h.envelope) == *k)
+            .find(|h| h.key() == *k)
             .map(|h| h.body_hash.as_str())
             .or_else(|| {
                 self.approved
                     .iter()
-                    .find(|p| msg_key(&p.envelope) == *k)
+                    .find(|p| p.key() == *k)
                     .map(|p| p.body_hash.as_str())
             })
             .or_else(|| self.queued.get(k).map(|p| p.body_hash.as_str()))
@@ -818,9 +1041,13 @@ impl Inner {
         deadline: u64,
         reason: HoldReason,
         ticket: Option<Ticket>,
+        remote: Option<RemoteMessage>,
     ) {
-        let ticket = ticket.unwrap_or_else(|| self.ledger.force(envelope.body.len()));
+        let ticket =
+            ticket.unwrap_or_else(|| self.ledger.force_for(envelope.body.len(), remote.is_some()));
         self.held.push(HeldEntry {
+            remote,
+            token_owner: None,
             reason,
             envelope,
             body_hash: hash,
@@ -831,6 +1058,82 @@ impl Inner {
         });
     }
 
+    fn check_remote_pending(
+        &mut self,
+        mut p: Pending,
+        live: &Live,
+        now: u64,
+    ) -> Result<Pending, ReleaseOutcome> {
+        let Some(origin) = p.remote.as_ref() else {
+            tracing::error!("remote admission check on a row without a remote origin");
+            return Err(ReleaseOutcome::Dropped(RejectReason::Unavailable));
+        };
+        let inputs = self.inputs(live, &p.envelope);
+        let id = p.envelope.message_id.clone();
+        if p.deadline <= now {
+            self.audit_remote(
+                &p.envelope,
+                origin,
+                AuditOutcome::Expired,
+                None::<&RejectReason>,
+            );
+            self.remote_notice(origin, &id, NoticeKind::Expired);
+            return Err(ReleaseOutcome::Expired);
+        }
+        let refusal = self.remote_refusal(&inputs, origin).or_else(|| {
+            (body_hash(&p.envelope) != p.body_hash).then_some(RejectReason::Unavailable)
+        });
+        if let Some(reason) = refusal {
+            self.audit_remote(&p.envelope, origin, AuditOutcome::Refused, Some(&reason));
+            self.remote_notice(origin, &id, NoticeKind::Refused(reason));
+            return Err(ReleaseOutcome::Dropped(reason));
+        }
+        let mut reasons = self.remote_reasons(&inputs, &p.envelope, origin, false);
+        let same_owner = p.remote_approval.is_some_and(|snapshot| {
+            let current = self.remote_approval();
+            snapshot.owner.is_some() && snapshot.owner == current.owner
+        });
+        let eligible = match p.qualification {
+            Qualification::Direct => {
+                same_owner
+                    && reasons.is_empty()
+                    && p.remote_choice_revision == Some(origin.choice_revision())
+            }
+            Qualification::Released(snapshot) => {
+                inputs.opted_in
+                    && same_owner
+                    && p.remote_approval == Some(self.remote_approval())
+                    && snapshot.receiver_mode.known().is_some()
+                    && snapshot.receiver_mode.known() == inputs.receiver_mode.known()
+                    && snapshot.policy == inputs.policy
+                    && snapshot.operator == inputs.operator
+                    && !self.integrity.tripped()
+            }
+        };
+        if eligible {
+            return Ok(p);
+        }
+        if reasons.is_empty() {
+            reasons.push(HoldReason::PolicyHold);
+        }
+        let reason = reasons.remove(0);
+        let expires_at = wall_expiry(p.deadline, now);
+        self.audit_remote(&p.envelope, origin, AuditOutcome::Reheld, Some(&reason));
+        self.remote_notice(origin, &id, NoticeKind::Reheld);
+        self.hold(
+            p.envelope,
+            p.body_hash,
+            p.deadline,
+            reason,
+            p.ticket.take(),
+            p.remote,
+        );
+        if let Some(held) = self.held.last_mut() {
+            held.also = reasons;
+        }
+        Err(ReleaseOutcome::Reheld { expires_at })
+    }
+
     /// Decide whether `p` may enter a turn now; on failure move it back to held or drop it. `true` = enters.
     fn check_at_drain(
         &mut self,
@@ -838,6 +1141,9 @@ impl Inner {
         live: &Live,
         now: u64,
     ) -> Result<Pending, ReleaseOutcome> {
+        if p.remote.is_some() {
+            return self.check_remote_pending(p, live, now);
+        }
         // A row that was out of the count (passed a start recheck) is counted again while it is being judged.
         if p.ticket.is_none() {
             p.ticket = Some(self.ledger.force(p.envelope.body.len()));
@@ -879,7 +1185,7 @@ impl Inner {
             return Ok(p);
         }
         let id = p.envelope.message_id.clone();
-        let from = p.envelope.from.to_string();
+        let from = p.key().0;
         if p.deadline <= now {
             self.audit(&p.envelope, AuditOutcome::Expired);
             self.notice_from(&from, &id, NoticeKind::Expired);
@@ -889,7 +1195,14 @@ impl Inner {
             Decision::Hold(reason) if intact => {
                 let expires_at = wall_expiry(p.deadline, now);
                 self.audit_reheld(&p.envelope, reason);
-                self.hold(p.envelope, p.body_hash, p.deadline, reason, p.ticket.take());
+                self.hold(
+                    p.envelope,
+                    p.body_hash,
+                    p.deadline,
+                    reason,
+                    p.ticket.take(),
+                    None,
+                );
                 self.notice_from(&from, &id, NoticeKind::Reheld);
                 Err(ReleaseOutcome::Reheld { expires_at })
             }
@@ -1007,6 +1320,7 @@ impl PeerAdmissionState {
                 slot: Mutex::new(None),
                 done: tokio::sync::watch::channel(0).0,
             }),
+            holds_stored: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             hooks: Arc::default(),
         }
@@ -1081,39 +1395,124 @@ impl PeerAdmissionState {
     /// (S5.6), then the per-session and per-host store bounds (S5.2). A message refused by an earlier step costs nothing in a
     /// later one. With the flag off nothing is tracked.
     pub fn submit(&self, env: Envelope, now: u64, live: &Live) -> Submitted {
+        self.submit_with_origin(env, now, live, None)
+    }
+
+    pub(crate) fn submit_with_origin(
+        &self,
+        env: Envelope,
+        now: u64,
+        live: &Live,
+        remote: Option<RemoteMessage>,
+    ) -> Submitted {
+        if remote.is_some() {
+            self.gate.mark_machine_seen();
+        }
         let mut g = lock(&self.inner);
         g.sweep(now);
         let hash = body_hash(&env);
-        let (from, id) = msg_key(&env);
+        let key = message_key(&env, remote.as_ref());
+        if self.gate.machine_seen() && g.machine_id_collides(&key) {
+            let reason = RejectReason::Ambiguous;
+            match &remote {
+                Some(origin) => g.audit_remote(&env, origin, AuditOutcome::Refused, Some(&reason)),
+                None => g.audit_refused(&env, reason),
+            }
+            return Submitted::Done(DeliveryOutcome::Rejected { reason });
+        }
+        if let Some(origin) = &remote {
+            let inputs = g.inputs(live, &env);
+            let refusal =
+                if !g.gate.machine_available() || crate::peer_inbox::driver::remote_attached() {
+                    Some(RejectReason::Unavailable)
+                } else {
+                    g.remote_refusal(&inputs, origin)
+                };
+            if let Some(reason) = refusal {
+                g.audit_remote(&env, origin, AuditOutcome::Refused, Some(&reason));
+                return Submitted::Done(DeliveryOutcome::Rejected { reason });
+            }
+        }
         if live.feature_on {
-            match ingress(&self.host).admit(now, self.session, &env, &hash) {
+            let verdict = {
+                let mut host = ingress(&self.host);
+                match &remote {
+                    Some(origin) => host.admit_remote(
+                        now,
+                        self.session,
+                        origin.pair(),
+                        origin.from(),
+                        origin.wire_id(),
+                        env.body.len(),
+                        &hash,
+                    ),
+                    None => host.admit(now, self.session, &env, &hash),
+                }
+            };
+            match verdict {
                 IngressVerdict::Proceed => {}
                 IngressVerdict::Refuse(o) => {
-                    // too_large, rate_limited (pair or host), or an ambiguous id: one line, aggregated like any refusal.
                     if let DeliveryOutcome::Rejected { reason } = &o {
-                        g.audit_refused(&env, *reason);
+                        match &remote {
+                            Some(origin) => {
+                                g.audit_remote(&env, origin, AuditOutcome::Refused, Some(reason))
+                            }
+                            None => g.audit_refused(&env, *reason),
+                        }
                     }
                     return Submitted::Done(o);
                 }
-                // A message still held or queued here is answered from its current state below, as in packet 4.
-                IngressVerdict::Replay(o) => {
-                    if !g.knows(&(from.clone(), id.clone())) {
-                        // Answered from the replay memory: a duplicate, aggregated.
-                        g.audit_duplicate(&env);
-                        return Submitted::Done(o);
+                IngressVerdict::Replay(mut o) if !g.knows(&key) => {
+                    if remote.is_some()
+                        && matches!(o, DeliveryOutcome::Held { expires_at, .. } if expires_at <= wall_expiry(now, now))
+                    {
+                        o = DeliveryOutcome::Rejected {
+                            reason: RejectReason::Unavailable,
+                        };
                     }
+                    match &remote {
+                        Some(origin) => g.audit_remote(
+                            &env,
+                            origin,
+                            AuditOutcome::Duplicate,
+                            None::<&RejectReason>,
+                        ),
+                        None => g.audit_duplicate(&env),
+                    }
+                    return Submitted::Done(o);
                 }
+                IngressVerdict::Replay(_) => {}
             }
         }
-        let out = Self::store(&mut g, env, hash.clone(), now, live);
+        let out = Self::store(&mut g, env, hash.clone(), now, live, remote.clone());
         if live.feature_on {
             let recorded = match &out {
                 Submitted::Done(o) => o.clone(),
                 Submitted::Enqueue => DeliveryOutcome::Delivered {},
             };
-            ingress(&self.host).record(now, self.session, &from, &id, &hash, &recorded);
+            let mut host = ingress(&self.host);
+            match remote {
+                Some(origin) => host.record_remote(
+                    now,
+                    self.session,
+                    origin.from(),
+                    origin.wire_id(),
+                    &hash,
+                    &recorded,
+                ),
+                None => host.record(now, self.session, &key.0, &key.1, &hash, &recorded),
+            }
         }
         out
+    }
+
+    pub(crate) fn update_remote_outcome(&self, origin: &RemoteMessage, outcome: &DeliveryOutcome) {
+        ingress(&self.host).update_remote_outcome(
+            self.session,
+            origin.from(),
+            origin.wire_id(),
+            outcome,
+        );
     }
 
     /// Packet 11 (round 2): the admission gate for a watch-only send (empty body + `watch`). It costs the same ingress allowance
@@ -1161,7 +1560,17 @@ impl PeerAdmissionState {
         refuse(reason)
     }
 
-    fn store(g: &mut Inner, env: Envelope, hash: String, now: u64, live: &Live) -> Submitted {
+    fn store(
+        g: &mut Inner,
+        env: Envelope,
+        hash: String,
+        now: u64,
+        live: &Live,
+        remote: Option<RemoteMessage>,
+    ) -> Submitted {
+        if let Some(origin) = remote {
+            return Self::store_remote(g, env, hash, now, live, origin);
+        }
         let inputs = g.inputs(live, &env);
         let mut decision = g.decide_fresh(&inputs);
         if decision == Decision::Admit && (hop_exhausted(env.hop) || g.budget.exhausted()) {
@@ -1188,7 +1597,7 @@ impl PeerAdmissionState {
                 });
             }
             g.audit_duplicate(&env);
-            if let Some(h) = g.held.iter().find(|h| msg_key(&h.envelope) == key) {
+            if let Some(h) = g.held.iter().find(|h| h.key() == key) {
                 return Submitted::Done(DeliveryOutcome::Held {
                     reason: h.reason,
                     expires_at: wall_expiry(h.deadline, now),
@@ -1229,7 +1638,7 @@ impl PeerAdmissionState {
                         also.push(HoldReason::LoopGuard);
                     }
                 }
-                g.hold(env, hash, deadline, reason, Some(ticket));
+                g.hold(env, hash, deadline, reason, Some(ticket), None);
                 if let Some(h) = g.held.last_mut() {
                     h.also = also;
                 }
@@ -1244,6 +1653,9 @@ impl PeerAdmissionState {
                 g.queued.insert(
                     key,
                     Pending {
+                        remote: None,
+                        remote_approval: None,
+                        remote_choice_revision: None,
                         envelope: env,
                         body_hash: hash,
                         deadline,
@@ -1256,6 +1668,111 @@ impl PeerAdmissionState {
         }
     }
 
+    fn store_remote(
+        g: &mut Inner,
+        env: Envelope,
+        hash: String,
+        now: u64,
+        live: &Live,
+        origin: RemoteMessage,
+    ) -> Submitted {
+        let key = message_key(&env, Some(&origin));
+        let reject = |g: &mut Inner, reason| {
+            g.audit_remote(&env, &origin, AuditOutcome::Refused, Some(&reason));
+            Submitted::Done(DeliveryOutcome::Rejected { reason })
+        };
+        if let Some(first) = g.known_hash(&key) {
+            if first != hash {
+                return reject(g, RejectReason::Ambiguous);
+            }
+            g.audit_remote(
+                &env,
+                &origin,
+                AuditOutcome::Duplicate,
+                None::<&RejectReason>,
+            );
+            let outcome =
+                g.held
+                    .iter()
+                    .find(|h| h.key() == key)
+                    .map_or(DeliveryOutcome::Delivered {}, |h| DeliveryOutcome::Held {
+                        reason: h.reason,
+                        expires_at: wall_expiry(h.deadline, now),
+                    });
+            return Submitted::Done(outcome);
+        }
+        let (count, bytes) = g.usage();
+        let (remote_count, remote_bytes) = g.remote_usage();
+        if count >= MAX_MESSAGES_PER_SESSION
+            || bytes + env.body.len() > MAX_BODY_BYTES_PER_SESSION
+            || remote_count >= MAX_MESSAGES_PER_SESSION / 2
+            || remote_bytes + env.body.len() > MAX_BODY_BYTES_PER_SESSION / 2
+        {
+            return reject(g, RejectReason::Saturated);
+        }
+        let Ok(ticket) = g.ledger.reserve_for(env.body.len(), true) else {
+            return reject(g, RejectReason::Saturated);
+        };
+        let deadline = now + HOLD_EXPIRY_SECS;
+        let approval = g.remote_approval();
+        let choice_revision = origin.choice_revision();
+        let mut reasons = g.remote_reasons(&g.inputs(live, &env), &env, &origin, true);
+        if !reasons.is_empty() {
+            let reason = reasons.remove(0);
+            g.audit_remote(&env, &origin, AuditOutcome::Held, Some(&reason));
+            g.hold(env, hash, deadline, reason, Some(ticket), Some(origin));
+            if let Some(held) = g.held.last_mut() {
+                held.also = reasons;
+            }
+            return Submitted::Done(DeliveryOutcome::Held {
+                reason,
+                expires_at: wall_expiry(deadline, now),
+            });
+        }
+        g.audit_remote(&env, &origin, AuditOutcome::Admitted, None::<&RejectReason>);
+        g.budget.consume();
+        g.queued.insert(
+            key,
+            Pending {
+                remote_choice_revision: Some(choice_revision),
+                remote: Some(origin),
+                remote_approval: Some(approval),
+                envelope: env,
+                body_hash: hash,
+                deadline,
+                qualification: Qualification::Direct,
+                ticket: Some(ticket),
+            },
+        );
+        Submitted::Enqueue
+    }
+
+    pub(crate) fn pending_origin(&self, env: &Envelope) -> Option<RemoteMessage> {
+        lock(&self.inner)
+            .queued
+            .values()
+            .find(|pending| {
+                pending.envelope.message_id == env.message_id && pending.envelope.from == env.from
+            })
+            .and_then(|pending| pending.remote.clone())
+    }
+
+    pub(crate) fn check_remote_queue_commit(
+        &self,
+        key: &MsgKey,
+        now: u64,
+        live: &Live,
+    ) -> Result<(), ReleaseOutcome> {
+        let mut g = lock(&self.inner);
+        let pending = g
+            .queued
+            .remove(key)
+            .ok_or(ReleaseOutcome::Dropped(RejectReason::Unavailable))?;
+        let pending = g.check_at_drain(pending, live, now)?;
+        g.queued.insert(key.clone(), pending);
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn track_direct_for_test(&self, env: Envelope, now: u64) {
         let hash = body_hash(&env);
@@ -1264,6 +1781,9 @@ impl PeerAdmissionState {
         g.queued.insert(
             msg_key(&env),
             Pending {
+                remote: None,
+                remote_approval: None,
+                remote_choice_revision: None,
                 envelope: env,
                 body_hash: hash,
                 deadline: now + HOLD_EXPIRY_SECS,
@@ -1299,8 +1819,16 @@ impl PeerAdmissionState {
             return false;
         };
         if let Some((k, mut p)) = g.in_flight.remove(pos) {
-            // Counted again while it waits in the queue.
-            p.ticket = Some(g.ledger.force(p.envelope.body.len()));
+            if p.ticket.is_none() {
+                p.ticket = if p.remote.is_some() {
+                    g.ledger.reserve_for(p.envelope.body.len(), true).ok()
+                } else {
+                    Some(g.ledger.force(p.envelope.body.len()))
+                };
+                if p.ticket.is_none() {
+                    return false;
+                }
+            }
             g.queued.insert(k, p);
             g.in_flight_live = g.in_flight_live.saturating_sub(1);
         }
@@ -1316,6 +1844,17 @@ impl PeerAdmissionState {
         now: u64,
         live: &Live,
     ) -> Result<(), ReleaseError> {
+        self.release_as(message_id, token, now, live, None)
+    }
+
+    pub(crate) fn release_as(
+        &self,
+        message_id: &str,
+        token: &str,
+        now: u64,
+        live: &Live,
+        owner: Option<PeerOwner>,
+    ) -> Result<(), ReleaseError> {
         let mut g = lock(&self.inner);
         if !g.config.operator.can_answer() {
             return Err(ReleaseError::NoOperator);
@@ -1324,6 +1863,16 @@ impl PeerAdmissionState {
         // A remote client is attached: peer messaging is unavailable. The message stays held, nothing is released.
         if crate::peer_inbox::driver::remote_attached() {
             return Err(ReleaseError::Unavailable);
+        }
+        if let Some(origin) = &g.held[pos].remote {
+            let stamp = g.gate.owner_stamp().filter(|(who, _)| Some(*who) == owner);
+            if stamp.is_none() || g.held[pos].token_owner != stamp {
+                return Err(ReleaseError::Unavailable);
+            }
+            let inputs = g.inputs(live, &g.held[pos].envelope);
+            if g.remote_refusal(&inputs, origin).is_some() {
+                return Err(ReleaseError::Unavailable);
+            }
         }
         let held = g.held.remove(pos);
         let inputs = g.inputs(live, &held.envelope);
@@ -1341,21 +1890,35 @@ impl PeerAdmissionState {
             policy: inputs.policy,
             operator: inputs.operator,
         };
-        g.audit(&held.envelope, AuditOutcome::Released);
-        let detail = hold_detail(
-            HoldReason::SenderDenied,
-            &held.envelope,
-            &[],
-            g.carried_overflow,
-        )
-        .filter(|_| !held.envelope.denied_recently.is_empty());
-        g.notice_with(
-            &held.envelope.from.to_string(),
-            message_id,
-            NoticeKind::Released,
-            detail,
-        );
+        let remote_approval = held.remote.as_ref().map(|_| g.remote_approval());
+        if let Some(origin) = &held.remote {
+            g.audit_remote(
+                &held.envelope,
+                origin,
+                AuditOutcome::Released,
+                None::<&RejectReason>,
+            );
+            g.remote_notice(origin, message_id, NoticeKind::Released);
+        } else {
+            g.audit(&held.envelope, AuditOutcome::Released);
+            let detail = hold_detail(
+                HoldReason::SenderDenied,
+                &held.envelope,
+                &[],
+                g.carried_overflow,
+            )
+            .filter(|_| !held.envelope.denied_recently.is_empty());
+            g.notice_with(
+                &held.envelope.from.to_string(),
+                message_id,
+                NoticeKind::Released,
+                detail,
+            );
+        }
         g.approved.push_back(Pending {
+            remote: held.remote,
+            remote_approval,
+            remote_choice_revision: None,
             envelope: held.envelope,
             body_hash: held.body_hash,
             deadline: held.deadline,
@@ -1367,12 +1930,51 @@ impl PeerAdmissionState {
 
     /// Operator refuses a held message (same token rules as release).
     pub fn reject(&self, message_id: &str, token: &str, now: u64) -> Result<(), ReleaseError> {
+        self.reject_as(message_id, token, now, None)
+    }
+
+    pub(crate) fn reject_as(
+        &self,
+        message_id: &str,
+        token: &str,
+        now: u64,
+        owner: Option<PeerOwner>,
+    ) -> Result<(), ReleaseError> {
         let mut g = lock(&self.inner);
         if !g.config.operator.can_answer() {
             return Err(ReleaseError::NoOperator);
         }
         let pos = g.find_held(message_id, token, now)?;
+        if g.held[pos].remote.is_some() {
+            let stamp = g.gate.owner_stamp().filter(|(who, _)| Some(*who) == owner);
+            if crate::peer_inbox::driver::remote_attached()
+                || stamp.is_none()
+                || g.held[pos].token_owner != stamp
+            {
+                return Err(ReleaseError::Unavailable);
+            }
+        }
         let held = g.held.remove(pos);
+        if let Some(origin) = &held.remote {
+            self.update_remote_outcome(
+                origin,
+                &DeliveryOutcome::Rejected {
+                    reason: RejectReason::PolicyRefused,
+                },
+            );
+            g.audit_remote(
+                &held.envelope,
+                origin,
+                AuditOutcome::RejectedByOperator,
+                None::<&RejectReason>,
+            );
+            g.remote_notice(
+                origin,
+                message_id,
+                NoticeKind::Refused(RejectReason::PolicyRefused),
+            );
+            return Ok(());
+        }
         g.audit(&held.envelope, AuditOutcome::RejectedByOperator);
         g.notice_from(
             &held.envelope.from.to_string(),
@@ -1393,7 +1995,9 @@ impl PeerAdmissionState {
             let id = p.envelope.message_id.clone();
             match g.check_at_drain(p, live, now) {
                 Ok(p) => {
-                    g.budget.consume();
+                    if p.remote.is_none() {
+                        g.budget.consume();
+                    }
                     if matches!(p.qualification, Qualification::Released(_)) {
                         if g.released.len() >= RECEIVED_RING {
                             g.released.clear();
@@ -1401,7 +2005,7 @@ impl PeerAdmissionState {
                         g.released.insert(id.clone());
                     }
                     enter.push(p.envelope.clone());
-                    g.queued.insert(msg_key(&p.envelope), p);
+                    g.queued.insert(p.key(), p);
                     outcomes.push((id, ReleaseOutcome::Delivered));
                 }
                 Err(outcome) => outcomes.push((id, outcome)),
@@ -1422,7 +2026,12 @@ impl PeerAdmissionState {
                 .iter()
                 .position(|(k, _)| k == key)
                 .and_then(|pos| g.in_flight.remove(pos))
-                .map(|(_, p)| p),
+                .map(|(_, p)| {
+                    if p.remote.is_some() {
+                        g.in_flight_live = g.in_flight_live.saturating_sub(1);
+                    }
+                    p
+                }),
         };
         let Some(p) = tracked else {
             let ev = AuditEvent::from_key(
@@ -1443,7 +2052,9 @@ impl PeerAdmissionState {
         match g.check_at_drain(p, live, now) {
             Ok(mut p) => {
                 // Out of the count from here on (a running turn is not a stored message).
-                p.ticket = None;
+                if p.remote.is_none() {
+                    p.ticket = None;
+                }
                 if g.in_flight.len() >= IN_FLIGHT_RING {
                     g.in_flight.pop_front();
                 }
@@ -1453,6 +2064,14 @@ impl PeerAdmissionState {
             }
             Err(_) => false,
         }
+    }
+
+    /// R-443: the row that just passed [`Self::recheck_queued`] is a remote message delivered without asking (not one a
+    /// human released).
+    pub(crate) fn delivered_without_asking(&self, key: &MsgKey) -> bool {
+        lock(&self.inner).in_flight.iter().any(|(k, p)| {
+            k == key && p.remote.is_some() && matches!(p.qualification, Qualification::Direct)
+        })
     }
 
     /// Forget tracked rows whose queue row is gone (cancelled, removed): they no longer count against the bounds.
@@ -1473,6 +2092,9 @@ impl PeerAdmissionState {
         if !running {
             let mut g = lock(&self.inner);
             g.in_flight_live = 0;
+            for (_, pending) in &mut g.in_flight {
+                pending.ticket = None;
+            }
             *g.turn_conv
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -1579,16 +2201,28 @@ impl PeerAdmissionState {
     /// List held messages for a client that attached. Every call issues NEW tokens and kills the old ones (S4.6: a reconnecting
     /// client asks again).
     pub fn list_held(&self, now: u64) -> Vec<HeldSummary> {
+        self.list_held_as(now, None)
+    }
+
+    pub(crate) fn list_held_as(&self, now: u64, owner: Option<PeerOwner>) -> Vec<HeldSummary> {
         let mut g = lock(&self.inner);
         g.sweep(now);
         let overflow = g.carried_overflow;
+        let stamp = g.gate.owner_stamp().filter(|(who, _)| Some(*who) == owner);
         g.held
             .iter_mut()
             .map(|h| {
-                h.token = new_token();
+                let token = if h.remote.is_none() || stamp.is_some() {
+                    h.token = new_token();
+                    h.token_owner = stamp;
+                    h.token.clone()
+                } else {
+                    String::new()
+                };
                 HeldSummary {
+                    remote: h.remote.as_ref().map(RemoteMessage::display),
                     message_id: h.envelope.message_id.clone(),
-                    from: h.envelope.from.to_string(),
+                    from: h.key().0,
                     from_ref: h.envelope.from_ref.clone(),
                     from_name: h.envelope.from_name.clone(),
                     from_mode: h.envelope.from_mode.to_wire(),
@@ -1597,9 +2231,9 @@ impl PeerAdmissionState {
                         .chain(h.also.iter().copied())
                         .map(hold_name)
                         .collect(),
-                    detail: hold_detail(h.reason, &h.envelope, &h.also, overflow),
+                    detail: h.detail(overflow),
                     expires_at: wall_expiry(h.deadline, now),
-                    token: h.token.clone(),
+                    token,
                 }
             })
             .collect()
@@ -1614,8 +2248,9 @@ impl PeerAdmissionState {
         g.held
             .iter()
             .map(|h| HeldSummary {
+                remote: h.remote.as_ref().map(RemoteMessage::display),
                 message_id: h.envelope.message_id.clone(),
-                from: h.envelope.from.to_string(),
+                from: h.key().0,
                 from_ref: h.envelope.from_ref.clone(),
                 from_name: h.envelope.from_name.clone(),
                 from_mode: h.envelope.from_mode.to_wire(),
@@ -1624,7 +2259,7 @@ impl PeerAdmissionState {
                     .chain(h.also.iter().copied())
                     .map(hold_name)
                     .collect(),
-                detail: hold_detail(h.reason, &h.envelope, &h.also, overflow),
+                detail: h.detail(overflow),
                 expires_at: wall_expiry(h.deadline, now),
                 token: String::new(),
             })
@@ -1666,12 +2301,13 @@ impl PeerAdmissionState {
                 #[cfg(test)]
                 {
                     hooks.baseline_starts.fetch_add(1, Ordering::SeqCst);
-                    if let Some(h) = hooks
+                    // Not run under the lock: two reads can be inside the hook at once.
+                    let hook = hooks
                         .in_baseline
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .as_ref()
-                    {
+                        .clone();
+                    if let Some(h) = hook {
                         h();
                     }
                     if hooks.panic_baseline.swap(false, Ordering::SeqCst) {
@@ -1685,9 +2321,7 @@ impl PeerAdmissionState {
                 Ok(w) => (w, false),
                 Err(_) => (Default::default(), true),
             };
-            *baseline.slot.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some((watch, generation, panicked));
-            baseline.done.send_modify(|n| *n = n.wrapping_add(1));
+            baseline.finish(watch, generation, panicked);
         };
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
@@ -1732,7 +2366,8 @@ impl PeerAdmissionState {
     /// the wait timed out (fail closed: the hold is up, and a late result never lifts it). The blocking task may stay parked on
     /// a dead read; it holds no lock, and the tripped state starts no second one.
     pub(crate) async fn integrity_await_baseline(&self) -> Vec<super::peer_integrity::Change> {
-        let deadline = tokio::time::Instant::now() + self.integrity_wait_limit();
+        let mut deadline = tokio::time::Instant::now() + self.integrity_wait_limit();
+        let mut generation = lock(&self.inner).integrity.generation();
         let mut rx = self.baseline.done.subscribe();
         loop {
             if let Some(generation) = self.adopt_baseline() {
@@ -1754,13 +2389,18 @@ impl PeerAdmissionState {
                             generation,
                         );
                     }
-                    let generation = {
+                    {
                         let mut g = lock(&self.inner);
+                        if g.integrity.generation() != generation {
+                            // A clear ran meanwhile: what is being read now began later and gets its own full wait.
+                            generation = g.integrity.generation();
+                            deadline = tokio::time::Instant::now() + self.integrity_wait_limit();
+                            continue;
+                        }
                         if !g.integrity.trip_timeout() {
                             return Vec::new();
                         }
-                        g.integrity.generation()
-                    };
+                    }
                     return self.integrity_apply_changes(
                         vec![super::peer_integrity::Change::unreadable()],
                         generation,
@@ -1870,13 +2510,20 @@ impl PeerAdmissionState {
         lock(&self.inner).integrity.reset();
     }
 
-    #[cfg(test)]
     pub(crate) fn integrity_armed(&self) -> bool {
         lock(&self.inner).integrity.armed()
     }
 
     pub(crate) fn integrity_tripped(&self) -> bool {
         lock(&self.inner).integrity.tripped()
+    }
+
+    pub(crate) fn note_integrity_hold_stored(&self) {
+        self.holds_stored.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn integrity_holds_stored(&self) -> u64 {
+        self.holds_stored.load(Ordering::Relaxed)
     }
 
     /// Item 3: record that a stored peer-influenced session was resumed with the feature off and stays guarded.
@@ -1896,7 +2543,14 @@ impl PeerAdmissionState {
     /// S7.4: remember that a peer message was delivered into the session (the model may refuse it by id).
     pub(crate) fn note_delivered(&self, env: &Envelope) {
         let mut g = lock(&self.inner);
-        let (id, from) = (env.message_id.clone(), env.from.to_string());
+        let id = env.message_id.clone();
+        let from = g
+            .queued
+            .values()
+            .chain(g.in_flight.iter().map(|(_, p)| p))
+            .find(|p| p.envelope.message_id == id && p.envelope.from == env.from)
+            .and_then(|p| p.remote.as_ref())
+            .map_or_else(|| env.from.to_string(), |origin| origin.from().to_owned());
         if g.sender_of.insert(id.clone(), from.clone()).is_none() {
             if g.received.len() >= RECEIVED_RING
                 && let Some(old) = g.received.pop_front()
@@ -1972,7 +2626,14 @@ impl PeerAdmissionState {
         if !automatic {
             // Only the model's own decision holds the sender. The sender is just the envelope's claimed `from`, which any
             // same-user process can forge, so an automatic refusal never writes per-sender state (26-4/26-5 round 2).
-            g.refused_senders.insert(from.clone());
+            let sender = if fuigo_peer::host::parse_remote_target(&from)
+                .is_ok_and(|value| value.is_some())
+            {
+                format!("remote-{:x}", Sha256::digest(from.as_bytes()))
+            } else {
+                from.clone()
+            };
+            g.refused_senders.insert(sender);
             g.state_dirty = true;
         }
         let why = automatic.then_some("automatic");
@@ -2207,6 +2868,26 @@ impl PeerAdmissionState {
         lock(&self.inner).notice(message_id, NoticeKind::SentMessage(kind));
     }
 
+    pub(crate) fn record_sent_machine_notice(
+        &self,
+        message_id: &str,
+        kind: fuigo_peer::NoticeKind,
+        remote: fuigo_peer::host::RemoteDisplay,
+    ) {
+        let mut g = lock(&self.inner);
+        if g.notices.len() >= NOTICE_RING {
+            g.notices.pop_front();
+        }
+        g.notices.push_back(PeerNotice {
+            remote: Some(remote),
+            message_id: message_id.to_owned(),
+            from: String::new(),
+            kind: NoticeKind::SentMessage(kind),
+            detail: None,
+            told: false,
+        });
+    }
+
     /// Drop expired holds and report any notices recorded since the last call.
     /// Packet 11: record a notice about a sent message with the kind `None` meaning `outcome unknown`.
     pub(crate) fn record_sent_notice_opt(
@@ -2283,6 +2964,10 @@ pub fn set_test_clock(t: Option<u64>) {
 
 /// Commands the session handle sends to the actor for admission.
 pub enum PeerAdminCmd {
+    Terminal {
+        client: u64,
+        cmd: Box<PeerAdminCmd>,
+    },
     Submit(Box<Envelope>),
     Release {
         message_id: String,
@@ -2301,6 +2986,7 @@ pub enum PeerAdminCmd {
     SentNotice {
         message_id: String,
         kind: fuigo_peer::NoticeKind,
+        remote: Option<fuigo_peer::host::RemoteDisplay>,
     },
     /// Packet 11 (S9.4): a notice about a message this session sent, from the receiving host (`kind`) or from this host's own
     /// watch (`None` = `outcome unknown`). `target` is the target's address as the host recorded it. It is recorded like
@@ -2347,5 +3033,6 @@ impl Drop for TurnConvGuard {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // Packet 11: the watches bound to this turn fire now, once.
         self.1.watches.turn_ended();
+        self.1.unseal_turn_tools();
     }
 }

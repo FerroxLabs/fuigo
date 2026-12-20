@@ -41,7 +41,9 @@ async fn create_test_actor(
         finalization_gate: Default::default(),
         pending_inputs: VecDeque::new(),
         edit_holds: HashMap::new(),
+        withdrawn_ids: Vec::new(),
         pending_notifications: Vec::new(),
+        scheduled_file_reminders: Default::default(),
         notifications_suppressed: false,
         rewindable: false,
         front_message_committed: false,
@@ -68,6 +70,7 @@ async fn create_test_actor(
             reasoning_effort: None,
             stream_tool_calls: None,
             mtls_cert_dir: None,
+            prompt_cache_ttl: None,
             rate_limit_retry_threshold: None,
             reasoning_summary: None,
         },
@@ -91,6 +94,7 @@ async fn create_test_actor(
         )),
         transient_episode_start: std::cell::Cell::new(None),
         status_wake: Default::default(),
+        me: std::sync::Weak::new(),
         session_info: SessionInfo {
             id: acp::SessionId::new("test-auto-compact"),
             cwd: cwd.as_str().to_string(),
@@ -116,6 +120,7 @@ async fn create_test_actor(
         mcp_strategy: std::cell::Cell::new(McpInitStrategy::Blocking),
         delivery_tools: std::cell::RefCell::new(Vec::new()),
         attach_non_interactive: std::rc::Rc::new(std::cell::Cell::new(false)),
+        commands_on_client: false,
         chat_state_handle,
         unattributed_background_usage: std::sync::atomic::AtomicBool::new(false),
         turn_thought_text_emitted: std::sync::atomic::AtomicBool::new(false),
@@ -139,22 +144,29 @@ async fn create_test_actor(
         file_state_tracker: Arc::new(FileStateTracker::new()),
         rewind_pending_prompt: std::sync::Mutex::new(None),
         startup_hints: StartupHints::default(),
+        permission_mode_order: Default::default(),
         forked_tool_override: None,
         compaction: crate::session::compaction_config::CompactionConfig {
             threshold_percent: std::cell::Cell::new(threshold_percent),
+            threshold_source: std::cell::RefCell::new(threshold_percent.into()),
             force_compact: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             context_window_override: None,
             context_window_selection: Default::default(),
             count: std::sync::atomic::AtomicU64::new(0),
             auto_compact_suppressed: std::sync::atomic::AtomicU8::new(0),
             overflow_compactions_since_response: std::cell::Cell::new(0),
+            ineffective: Default::default(),
+            size_refused: Default::default(),
             previous_model: std::cell::Cell::new(None),
             compaction_mode: fuigo_chat_state::CompactionMode::Transcript,
             verbatim_input: true,
             tool_choice: crate::util::config::CompactionToolChoice::Auto,
             prefire: crate::session::compaction_config::PrefireState::default(),
             prefix_released: std::sync::atomic::AtomicBool::new(false),
-            validation_tokens_before: std::sync::atomic::AtomicU64::new(0),
+            density: Default::default(),
+            flux_cap: Default::default(),
+            cut_notice: Default::default(),
+            idle: Default::default(),
             cancel: Default::default(),
         },
         memory: crate::session::memory_state::SessionMemory {
@@ -263,15 +275,18 @@ async fn create_test_actor(
         head_holder_owed: std::cell::Cell::new(false),
         trust_reply_wait_armed: std::cell::Cell::new(false),
         start_reserved: std::rc::Rc::new(std::cell::Cell::new(false)),
+        plan_restore_holds: std::cell::Cell::new(0),
         owns_permission_manager: true,
         extension_registry: fuigo_agent_lifecycle::LocalExtensionRegistry::default(),
         last_announced_local_date: std::cell::Cell::new(chrono::Local::now().date_naive()),
         prefix_carries_fallback_date: std::cell::Cell::new(false),
         last_search_prompt_index: std::sync::atomic::AtomicI64::new(-1),
         last_api_request_at: std::sync::atomic::AtomicI64::new(0),
+        hook_watch: Default::default(),
         hook_registry: std::cell::RefCell::new(None),
         hook_registry_live: Default::default(),
         plugin_registry_live: Default::default(),
+        mcp_merge: Default::default(),
         scheduler_handle_live: Default::default(),
         turn_report: Default::default(),
         session_start_context: Default::default(),
@@ -295,9 +310,11 @@ async fn create_test_actor(
         title_refresh_task: std::cell::RefCell::new(None),
         title_refresh_generation: std::cell::Cell::new(0),
         next_title_refresh_idx: std::cell::Cell::new(0),
-        turn_summary_enabled: false,
-        title_refresh_enabled: false,
+        turn_summary_enabled: crate::session::post_turn_display::PostTurnGate::Off,
+        title_refresh_enabled: crate::session::post_turn_display::PostTurnGate::Off,
         last_sent_tool_specs: std::cell::RefCell::new(None),
+        code_mode: Default::default(),
+        last_switch_auto: std::cell::Cell::new(false),
         session_turn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         streaming_turn_capture: parking_lot::Mutex::new(StreamingTurnCapture::default()),
         turn_stream_drained: parking_lot::Mutex::new(std::collections::HashMap::new()),
@@ -321,8 +338,11 @@ async fn test_should_auto_compact_triggers_at_threshold() {
                 mpsc::unbounded_channel::<fuigo_acp_lib::AcpClientMessage>();
             let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel::<PersistenceMsg>();
             let actor = create_test_actor(85_000, 100_000, 85, gateway_tx, persistence_tx).await;
-            let result =
-                actor.should_auto_compact(85_000, std::num::NonZeroU64::new(100_000).unwrap());
+            let result = SessionActor::should_auto_compact(
+                85_000,
+                std::num::NonZeroU64::new(100_000).unwrap(),
+                actor.compaction.threshold(),
+            );
             assert!(result.is_some(), "Should trigger at exactly 85%");
             let info = result.unwrap();
             assert_eq!(info.tokens_used, 85_000);
@@ -340,8 +360,11 @@ async fn test_should_auto_compact_below_threshold() {
                 mpsc::unbounded_channel::<fuigo_acp_lib::AcpClientMessage>();
             let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel::<PersistenceMsg>();
             let actor = create_test_actor(84_000, 100_000, 85, gateway_tx, persistence_tx).await;
-            let result =
-                actor.should_auto_compact(84_000, std::num::NonZeroU64::new(100_000).unwrap());
+            let result = SessionActor::should_auto_compact(
+                84_000,
+                std::num::NonZeroU64::new(100_000).unwrap(),
+                actor.compaction.threshold(),
+            );
             assert!(result.is_none(), "Should NOT trigger at 84%");
         })
         .await;
@@ -358,6 +381,7 @@ async fn test_check_auto_compact_needed_uses_state() {
             let result = actor.check_auto_compact_needed().await;
             assert!(result.is_some(), "Should trigger at 90%");
             let info = result.unwrap();
+            let info = info.trigger;
             assert_eq!(info.percentage, 90);
         })
         .await;
@@ -413,9 +437,9 @@ async fn test_context_window_override_to_smaller_triggers_compact() {
         })
         .await;
 }
-/// `handle_model_metadata_update` must reject a smaller context_window from a response header and accept a larger one.
+/// R-64: a lower header is applied, a higher one never raises the window.
 #[tokio::test(flavor = "current_thread")]
-async fn test_response_header_context_window_downgrade_rejected() {
+async fn test_response_header_lowers_and_never_raises() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -433,11 +457,7 @@ async fn test_response_header_context_window_downgrade_rejected() {
                 })
                 .await;
             let cfg_after = actor.chat_state_handle.get_sampling_config().await.unwrap();
-            assert_eq!(
-                cfg_after.context_window.get(),
-                500_000,
-                "context_window must NOT be downgraded by response header"
-            );
+            assert_eq!(cfg_after.context_window.get(), 256_000);
             actor
                 .handle_model_metadata_update(crate::sampling::ResponseModelMetadata {
                     context_window: Some(1_000_000),
@@ -445,11 +465,92 @@ async fn test_response_header_context_window_downgrade_rejected() {
                     models_etag: None,
                 })
                 .await;
-            let cfg_upgraded = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            let cfg_raised = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            assert_eq!(cfg_raised.context_window.get(), 256_000);
+        })
+        .await;
+}
+/// A session on `model` at `base_url` with a 500000 window; `row` is the session's resolved row for that
+/// pair, if any.
+async fn r54_actor(model: &str, base_url: &str, row: Option<u64>) -> SessionActor {
+    let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel::<fuigo_acp_lib::AcpClientMessage>();
+    let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel::<PersistenceMsg>();
+    let actor = create_test_actor(200_000, 500_000, 85, gateway_tx, persistence_tx).await;
+    let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+    cfg.model = model.into();
+    cfg.base_url = base_url.into();
+    if let Some(w) = row {
+        let mut entry = crate::agent::config::ModelEntry::fallback(
+            model,
+            &crate::agent::config::EndpointsConfig::default(),
+        );
+        entry.info.base_url = base_url.into();
+        entry.info.context_window = std::num::NonZeroU64::new(w).unwrap();
+        entry.info.window_unknown = false;
+        actor.models_manager.insert_test_entry(model, entry);
+        cfg.context_window = std::num::NonZeroU64::new(w).unwrap();
+    }
+    actor.chat_state_handle.update_sampling_config(cfg);
+    actor
+}
+
+async fn r54_after_header(actor: &SessionActor, header: u64) -> u64 {
+    actor
+        .handle_model_metadata_update(crate::sampling::ResponseModelMetadata {
+            context_window: Some(header),
+            max_completion_tokens: None,
+            models_etag: None,
+        })
+        .await;
+    let cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+    cfg.context_window.get()
+}
+
+async fn r54_after_overflow(actor: &SessionActor, server: u64) -> u64 {
+    let cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+    actor
+        .context_window_after_overflow(&cfg, std::num::NonZeroU64::new(server).unwrap())
+        .get()
+}
+
+/// Astra R3 H3: an `x-grok-context-window` header never raises a Grok session (resolved at its 500000
+/// snapshot limit) to 1000000; it goes through the one setter (R-54(a)).
+#[tokio::test(flavor = "current_thread")]
+async fn r54_the_header_never_raises_a_window_above_its_known_limit() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let actor = r54_actor("grok-4.7", "https://api.x.ai/v1", None).await;
+            assert_eq!(r54_after_header(&actor, 1_000_000).await, 500_000);
+        })
+        .await;
+}
+
+/// R-54(a): the overflow window the server reports goes through the same setter.
+#[tokio::test(flavor = "current_thread")]
+async fn r54_the_overflow_window_never_exceeds_its_known_limit() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let actor = r54_actor("grok-4.7", "https://api.x.ai/v1", None).await;
+            assert_eq!(r54_after_overflow(&actor, 1_000_000).await, 500_000);
+        })
+        .await;
+}
+
+/// R-54(a): a session whose resolved row reports 100000 for its own pair is held there by a header or
+/// an overflow window of 1000000 (Astra R3 H2's row, at runtime).
+#[tokio::test(flavor = "current_thread")]
+async fn r54_header_and_overflow_never_exceed_the_pairs_own_report() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let actor = r54_actor("grok-4.7", "https://api.x.ai/v1", Some(100_000)).await;
+            assert_eq!(r54_after_header(&actor, 1_000_000).await, 100_000, "header");
             assert_eq!(
-                cfg_upgraded.context_window.get(),
-                1_000_000,
-                "context_window upgrade from response header must be accepted"
+                r54_after_overflow(&actor, 1_000_000).await,
+                100_000,
+                "overflow"
             );
         })
         .await;
@@ -486,7 +587,9 @@ async fn create_test_actor_with_memory(
         finalization_gate: Default::default(),
         pending_inputs: VecDeque::new(),
         edit_holds: HashMap::new(),
+        withdrawn_ids: Vec::new(),
         pending_notifications: Vec::new(),
+        scheduled_file_reminders: Default::default(),
         notifications_suppressed: false,
         rewindable: false,
         front_message_committed: false,
@@ -513,6 +616,7 @@ async fn create_test_actor_with_memory(
             reasoning_effort: None,
             stream_tool_calls: None,
             mtls_cert_dir: None,
+            prompt_cache_ttl: None,
             rate_limit_retry_threshold: None,
             reasoning_summary: None,
         },
@@ -540,6 +644,7 @@ async fn create_test_actor_with_memory(
         )),
         transient_episode_start: std::cell::Cell::new(None),
         status_wake: Default::default(),
+        me: std::sync::Weak::new(),
         session_info: SessionInfo {
             id: acp::SessionId::new("test-memory"),
             cwd: cwd.as_str().to_string(),
@@ -565,6 +670,7 @@ async fn create_test_actor_with_memory(
         mcp_strategy: std::cell::Cell::new(McpInitStrategy::Blocking),
         delivery_tools: std::cell::RefCell::new(Vec::new()),
         attach_non_interactive: std::rc::Rc::new(std::cell::Cell::new(false)),
+        commands_on_client: false,
         chat_state_handle,
         unattributed_background_usage: std::sync::atomic::AtomicBool::new(false),
         turn_thought_text_emitted: std::sync::atomic::AtomicBool::new(false),
@@ -585,22 +691,29 @@ async fn create_test_actor_with_memory(
         file_state_tracker: Arc::new(FileStateTracker::new()),
         rewind_pending_prompt: std::sync::Mutex::new(None),
         startup_hints: StartupHints::default(),
+        permission_mode_order: Default::default(),
         forked_tool_override: None,
         compaction: crate::session::compaction_config::CompactionConfig {
             threshold_percent: std::cell::Cell::new(threshold_percent),
+            threshold_source: std::cell::RefCell::new(threshold_percent.into()),
             force_compact: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             context_window_override: None,
             context_window_selection: Default::default(),
             count: std::sync::atomic::AtomicU64::new(0),
             auto_compact_suppressed: std::sync::atomic::AtomicU8::new(0),
             overflow_compactions_since_response: std::cell::Cell::new(0),
+            ineffective: Default::default(),
+            size_refused: Default::default(),
             previous_model: std::cell::Cell::new(None),
             compaction_mode: fuigo_chat_state::CompactionMode::Transcript,
             verbatim_input: true,
             tool_choice: crate::util::config::CompactionToolChoice::Auto,
             prefire: crate::session::compaction_config::PrefireState::default(),
             prefix_released: std::sync::atomic::AtomicBool::new(false),
-            validation_tokens_before: std::sync::atomic::AtomicU64::new(0),
+            density: Default::default(),
+            flux_cap: Default::default(),
+            cut_notice: Default::default(),
+            idle: Default::default(),
             cancel: Default::default(),
         },
         memory: crate::session::memory_state::SessionMemory {
@@ -722,15 +835,18 @@ async fn create_test_actor_with_memory(
         head_holder_owed: std::cell::Cell::new(false),
         trust_reply_wait_armed: std::cell::Cell::new(false),
         start_reserved: std::rc::Rc::new(std::cell::Cell::new(false)),
+        plan_restore_holds: std::cell::Cell::new(0),
         owns_permission_manager: true,
         extension_registry: fuigo_agent_lifecycle::LocalExtensionRegistry::default(),
         last_announced_local_date: std::cell::Cell::new(chrono::Local::now().date_naive()),
         prefix_carries_fallback_date: std::cell::Cell::new(false),
         last_search_prompt_index: std::sync::atomic::AtomicI64::new(-1),
         last_api_request_at: std::sync::atomic::AtomicI64::new(0),
+        hook_watch: Default::default(),
         hook_registry: std::cell::RefCell::new(None),
         hook_registry_live: Default::default(),
         plugin_registry_live: Default::default(),
+        mcp_merge: Default::default(),
         scheduler_handle_live: Default::default(),
         turn_report: Default::default(),
         session_start_context: Default::default(),
@@ -754,9 +870,11 @@ async fn create_test_actor_with_memory(
         title_refresh_task: std::cell::RefCell::new(None),
         title_refresh_generation: std::cell::Cell::new(0),
         next_title_refresh_idx: std::cell::Cell::new(0),
-        turn_summary_enabled: false,
-        title_refresh_enabled: false,
+        turn_summary_enabled: crate::session::post_turn_display::PostTurnGate::Off,
+        title_refresh_enabled: crate::session::post_turn_display::PostTurnGate::Off,
         last_sent_tool_specs: std::cell::RefCell::new(None),
+        code_mode: Default::default(),
+        last_switch_auto: std::cell::Cell::new(false),
         session_turn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         streaming_turn_capture: parking_lot::Mutex::new(StreamingTurnCapture::default()),
         turn_stream_drained: parking_lot::Mutex::new(std::collections::HashMap::new()),
@@ -1189,6 +1307,340 @@ async fn compaction_at_tokens_fixed_and_disabled() {
                 Some("367000"),
                 "fixed override sends the exact constant"
             );
+        })
+        .await;
+}
+
+/// R-48: a window the user set (`window_user`) is never moved by the header or the idle refresh; only a confirmed overflow lowers it (R-64, R-67).
+#[tokio::test(flavor = "current_thread")]
+async fn r48_a_user_window_is_never_moved_by_a_runtime_report() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let actor = r54_actor("user-model", "https://gw.example.com/v1", Some(300_000)).await;
+            let mut entry = actor.models_manager.models()["user-model"].clone();
+            entry.info.window_user = true;
+            actor.models_manager.insert_test_entry("user-model", entry);
+            let cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            let w = |n| std::num::NonZeroU64::new(n).unwrap();
+            assert_eq!(actor.runtime_window(&cfg, w(1_000_000)).get(), 300_000);
+            assert_eq!(actor.runtime_window(&cfg, w(100_000)).get(), 300_000);
+            assert_eq!(r54_after_header(&actor, 1_000_000).await, 300_000);
+            // an overflow is a hard fact: it lowers even a user's window (R-64)
+            assert_eq!(r54_after_overflow(&actor, 100_000).await, 100_000);
+        })
+        .await;
+}
+
+/// R-48 (idle refresh): a refreshed catalog that reports 1000000 or 100000 for a user's 300000 row leaves the window at 300000.
+#[tokio::test(flavor = "current_thread")]
+async fn r48_the_idle_refresh_never_moves_a_user_window() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let actor = resolved_actor(
+                r#"
+                [model.user-model]
+                model = "user-model"
+                base_url = "https://gw.example.com/v1"
+                context_window = 300000
+                "#,
+                "user-model",
+            )
+            .await;
+            let cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            for report in [1_000_000, 100_000] {
+                actor.apply_refreshed_metadata(&cfg, std::num::NonZeroU64::new(report), None);
+                let after = actor.chat_state_handle.get_sampling_config().await.unwrap();
+                assert_eq!(after.context_window.get(), 300_000);
+            }
+        })
+        .await;
+}
+
+fn nz(n: u64) -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(n).unwrap()
+}
+
+/// R-64, Astra H2: a Grok session at 500000 that gets a 100000 header drops to 100000.
+#[tokio::test(flavor = "current_thread")]
+async fn r64_a_lower_header_is_applied_to_a_non_user_window() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let actor = r54_actor("grok-4.7", "https://api.x.ai/v1", None).await;
+            assert_eq!(r54_after_header(&actor, 100_000).await, 100_000);
+            assert_eq!(r54_after_header(&actor, 400_000).await, 100_000);
+        })
+        .await;
+}
+
+/// R-64, Astra H1: the idle refresh never raises a non-user row resolved at 100000.
+#[tokio::test(flavor = "current_thread")]
+async fn r64_the_idle_refresh_never_raises_a_non_user_window() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let actor = r54_actor("grok-4.7", "https://api.x.ai/v1", Some(100_000)).await;
+            let cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            actor.apply_refreshed_metadata(&cfg, Some(nz(1_000_000)), None);
+            let after = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            assert_eq!(after.context_window.get(), 100_000);
+            actor.apply_refreshed_metadata(&cfg, Some(nz(50_000)), None);
+            let lowered = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            assert_eq!(lowered.context_window.get(), 50_000);
+        })
+        .await;
+}
+
+/// R-64: an overflow report never raises a non-user window.
+#[tokio::test(flavor = "current_thread")]
+async fn r64_an_overflow_never_raises_a_non_user_window() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let actor = r54_actor("some-model", "https://gw.example.com/v1", None).await;
+            let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            cfg.context_window = nz(100_000);
+            actor.chat_state_handle.update_sampling_config(cfg.clone());
+            assert_eq!(
+                actor.context_window_after_overflow(&cfg, nz(300_000)),
+                nz(100_000)
+            );
+            assert_eq!(
+                actor.context_window_after_overflow(&cfg, nz(60_000)),
+                nz(60_000)
+            );
+        })
+        .await;
+}
+
+/// R-64: a variant inherits its parent's limits: `flux-standard` (a `flux-auto` effort) stays at the 129024 floor
+/// whatever a header or refresh reports.
+#[tokio::test(flavor = "current_thread")]
+async fn r64_a_variant_inherits_its_parents_router_floor() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (actor, _events, _gateway) = resolved_actor_ex(
+                r#"
+                [model.flux-auto]
+                model = "flux-auto"
+                base_url = "https://gw.example.com/v1"
+                variants = [{ effort = "medium", model_id = "flux-standard" }]
+                [model.flux-standard]
+                model = "flux-standard"
+                base_url = "https://gw.example.com/v1"
+                "#,
+                "flux-standard",
+                200_000,
+            )
+            .await;
+            let cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            assert_eq!(cfg.context_window, nz(129_024));
+            assert_eq!(actor.runtime_window(&cfg, nz(1_000_000)), nz(129_024));
+            assert_eq!(r54_after_header(&actor, 1_000_000).await, 129_024);
+        })
+        .await;
+}
+
+/// R-64: a provider overflow is a hard fact, so it lowers even a user's window for this session, with one warning
+/// naming both numbers; the row (and so the config) is untouched, and a header never touches the user window.
+#[tokio::test(flavor = "current_thread")]
+async fn r64_an_overflow_lowers_a_user_window_for_the_session_with_one_warning() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (actor, mut event_rx, _gateway_rx) = resolved_actor_ex(
+                r#"
+                [model.user-model]
+                model = "user-model"
+                base_url = "https://gw.example.com/v1"
+                context_window = 1000000
+                "#,
+                "user-model",
+                200_000,
+            )
+            .await;
+            let cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            assert_eq!(r54_after_header(&actor, 272_000).await, 1_000_000);
+            let lowered = actor.overflow_window(&cfg, nz(272_000)).await;
+            assert_eq!(lowered, nz(272_000));
+            let mut again = cfg.clone();
+            again.context_window = lowered;
+            assert_eq!(
+                actor.overflow_window(&again, nz(272_000)).await,
+                nz(272_000)
+            );
+            let first = actor.overflow_warning(&cfg, lowered).expect("the lowering warns");
+            assert_eq!(
+                first,
+                "context_window 1000000 is above what user-model accepted; using 272000 for this session."
+            );
+            assert_eq!(actor.overflow_warning(&again, lowered), None);
+            // what the session emitted: exactly one chunk carries the warning
+            let mut sent = 0;
+            while let Ok(event) = event_rx.try_recv() {
+                if format!("{event:?}").contains("is above what user-model accepted") {
+                    sent += 1;
+                }
+            }
+            assert_eq!(sent, 1, "exactly one warning reaches the client");
+            assert_eq!(
+                actor.models_manager.models()["user-model"]
+                    .info
+                    .context_window,
+                nz(1_000_000)
+            );
+        })
+        .await;
+}
+
+/// Resolves `toml_src` through the real `resolve_model_list` and puts every resolved row into a real session
+/// that starts on `session_row` (R-67(3)), with `estimate` tokens staged.
+async fn resolved_actor_ex(
+    toml_src: &str,
+    session_row: &str,
+    estimate: u64,
+) -> (
+    SessionActor,
+    mpsc::UnboundedReceiver<SessionEvent>,
+    mpsc::UnboundedReceiver<fuigo_acp_lib::AcpClientMessage>,
+) {
+    let raw: toml::Value = toml::from_str(toml_src).unwrap();
+    let cfg = crate::agent::config::Config::new_from_toml_cfg(&raw).expect("config parses");
+    let resolved = crate::agent::config::resolve_model_list(&cfg, None);
+    let (gateway_tx, gateway_rx) = mpsc::unbounded_channel::<fuigo_acp_lib::AcpClientMessage>();
+    let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel::<PersistenceMsg>();
+    let (actor, event_rx) =
+        create_test_actor_ex(estimate, 500_000, 85, gateway_tx, persistence_tx).await;
+    let row = resolved[session_row].clone();
+    for (id, entry) in resolved {
+        actor.models_manager.insert_test_entry(id, entry);
+    }
+    let mut scfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+    scfg.model = row.info.model.clone();
+    scfg.base_url = row.info.base_url.clone();
+    scfg.context_window = row.info.context_window;
+    actor.chat_state_handle.update_sampling_config(scfg);
+    (actor, event_rx, gateway_rx)
+}
+
+async fn resolved_actor(toml_src: &str, session_row: &str) -> SessionActor {
+    resolved_actor_ex(toml_src, session_row, 200_000).await.0
+}
+
+/// R-67(1): two user rows name one wire model and endpoint (1000000 and 300000). The session on the larger row
+/// keeps its own window through a header and an idle refresh; the smaller row never leaks in.
+#[tokio::test(flavor = "current_thread")]
+async fn r67_two_user_rows_on_one_pair_keep_the_active_sessions_window() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let actor = resolved_actor(
+                r#"
+                [model.big]
+                model = "alias-model"
+                base_url = "https://gw.example.com/v1"
+                context_window = 1000000
+                [model.small]
+                model = "alias-model"
+                base_url = "https://gw.example.com/v1"
+                context_window = 300000
+                "#,
+                "big",
+            )
+            .await;
+            let cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            assert_eq!(cfg.context_window, nz(1_000_000));
+            assert_eq!(actor.runtime_window(&cfg, nz(500_000)), nz(1_000_000));
+            assert_eq!(r54_after_header(&actor, 500_000).await, 1_000_000);
+            actor.apply_refreshed_metadata(&cfg, Some(nz(2_000_000)), None);
+            let after = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            assert_eq!(after.context_window, nz(1_000_000));
+        })
+        .await;
+}
+
+/// R-67(2): a generic 400 that carries a smaller window header and a larger token estimate is not a confirmed
+/// overflow, so it leaves a user's window alone; a context-length error lowers it.
+#[tokio::test(flavor = "current_thread")]
+async fn r67_only_a_confirmed_overflow_lowers_a_user_window() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (actor, _events, _gateway) = resolved_actor_ex(
+                r#"
+                [model.user-model]
+                model = "user-model"
+                base_url = "https://gw.example.com/v1"
+                context_window = 1000000
+                "#,
+                "user-model",
+                214_000,
+            )
+            .await;
+            let actor = std::sync::Arc::new(actor);
+            let window = || async {
+                actor
+                    .chat_state_handle
+                    .get_sampling_config()
+                    .await
+                    .unwrap()
+                    .context_window
+            };
+            let mut generic = api_error_with_context_window(200_000);
+            generic.message = "bad request".into();
+            // the real error arm, with 214000 estimated tokens against the 200000 header
+            let _ = actor
+                .handle_sampling_failure(
+                    generic,
+                    0,
+                    transient_state(0, false),
+                    false,
+                    TurnParkState::Fresh,
+                )
+                .await;
+            assert_eq!(
+                window().await,
+                nz(1_000_000),
+                "a generic 400 never lowers a user window"
+            );
+            let confirmed = api_error_with_context_window(200_000);
+            let cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            let _ = actor
+                .lower_compaction_window(&confirmed, 200_000, cfg)
+                .await;
+            assert_eq!(window().await, nz(200_000));
+        })
+        .await;
+}
+
+/// R-68: a non-user session that shares its pair with a user row still takes a lower header; only a session whose
+/// own row is the user's keeps its window.
+#[tokio::test(flavor = "current_thread")]
+async fn r68_a_non_user_session_sharing_a_pair_with_a_user_row_takes_a_lower_header() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (actor, _events, _gateway) = resolved_actor_ex(
+                r#"
+                [model.plain]
+                model = "grok-4.7"
+                base_url = "https://api.x.ai/v1"
+                [model.pinned]
+                model = "grok-4.7"
+                base_url = "https://api.x.ai/v1"
+                context_window = 1000000
+                "#,
+                "plain",
+                200_000,
+            )
+            .await;
+            let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            cfg.context_window = nz(500_000);
+            actor.chat_state_handle.update_sampling_config(cfg);
+            assert_eq!(r54_after_header(&actor, 272_000).await, 272_000);
         })
         .await;
 }

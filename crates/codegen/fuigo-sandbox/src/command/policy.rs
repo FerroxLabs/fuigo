@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::canonical::{
     PathGlob, RootMoved, ServedRoot, canonical_path, contains_path, dedup_paths, fold_dots,
-    is_same_path, is_within, strip_within,
+    is_same_path, is_within, is_within_store, strip_within,
 };
 use crate::command::env::{EnvGlobs, InvalidEnvGlob};
 use crate::command::git_config::{GitConfigEnv, GitMetadataUnread};
@@ -99,7 +99,7 @@ impl DenyEntry {
     /// classification never reads as allowed a read the renderer would refuse to render.
     pub(crate) fn covers(&self, path: &Path) -> bool {
         match self {
-            DenyEntry::Path(root) => is_within(path, root),
+            DenyEntry::Path(root) => is_within_store(path, root),
             DenyEntry::Glob { root, tail } => {
                 let Some(glob) = PathGlob::new(tail, false) else {
                     return true;
@@ -113,10 +113,11 @@ impl DenyEntry {
     }
 }
 
-/// The kernel policy is always `Off` or `Proxy`: a network grant, including
+/// The kernel policy is `Off` or `Proxy` for every policy [`SandboxPolicy::build`] makes: a network grant, including
 /// "all hosts", is a decision the egress proxy's decider makes and never changes the kernel
 /// policy, so the control socket and the runtime sockets stay unreachable whatever the user
 /// allowed. Name resolution goes through the proxy too (the child never opens the resolver).
+/// `Unrestricted` is only the writes-only policy's ([`SandboxPolicy::writes_only`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NetworkPolicy {
@@ -125,6 +126,9 @@ pub enum NetworkPolicy {
     Proxy {
         port: u16,
     },
+    /// The network as an unsandboxed command has it: no proxy and no asks. The floor's sockets (the control socket
+    /// directory) stay connect-denied.
+    Unrestricted,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,6 +284,23 @@ impl SandboxPolicy {
     /// once a temporary directory's does; [`PolicyError::InvalidEnvGlob`] when the exclusion
     /// table does not compile.
     pub fn build(inputs: PolicyInputs<'_>) -> Result<SandboxPolicy, PolicyError> {
+        SandboxPolicy::check_pins(&inputs)?;
+        SandboxPolicy::build_at_pin(&inputs, false)
+    }
+
+    /// R-123 (2): the block-outside switch's hub policy, [`SandboxPolicy::build`] made
+    /// [`SandboxPolicy::writes_only`]. As in the main process, a switch write root whose git files cannot be read is
+    /// warned about once and keeps the floor entries it has, never refusing every command; an explicit `enforce`
+    /// ([`SandboxPolicy::build`]) still refuses.
+    ///
+    /// # Errors
+    /// As [`SandboxPolicy::build`].
+    pub fn build_switched(inputs: PolicyInputs<'_>) -> Result<SandboxPolicy, PolicyError> {
+        SandboxPolicy::check_pins(&inputs)?;
+        Ok(SandboxPolicy::build_at_pin(&inputs, true)?.writes_only(inputs.fuigo_home))
+    }
+
+    fn check_pins(inputs: &PolicyInputs<'_>) -> Result<(), PolicyError> {
         let spelled = inputs.workspace_root.spelled();
         if !spelled.is_absolute() {
             return Err(PolicyError::NotAbsolute {
@@ -290,12 +311,15 @@ impl SandboxPolicy {
         for dir in inputs.tmp_dirs {
             dir.check().map_err(PolicyError::TmpDirMoved)?;
         }
-        SandboxPolicy::build_at_pin(&inputs)
+        Ok(())
     }
 
     /// [`SandboxPolicy::build`] past the root's check: nothing from here resolves the root's
     /// spelling, so a link retargeted since the check moves no rule.
-    fn build_at_pin(inputs: &PolicyInputs<'_>) -> Result<SandboxPolicy, PolicyError> {
+    fn build_at_pin(
+        inputs: &PolicyInputs<'_>,
+        switched: bool,
+    ) -> Result<SandboxPolicy, PolicyError> {
         let protected_inputs = ProtectedInputs {
             workspace_root: inputs.workspace_root,
             fuigo_home: inputs.fuigo_home,
@@ -303,7 +327,23 @@ impl SandboxPolicy {
             control_socket_dir: inputs.control_socket_dir,
             git_env: inputs.git_env,
         };
-        let floor = protected::floor_with_unread(&protected_inputs);
+        let mut floor = protected::floor_with_unread(&protected_inputs);
+        // R-100 (3): a profile write root above the workspace (the block-outside switch's git root) gets the floor's git
+        // entries too: fuigo runs that repository's hooks and reads its config outside any sandbox
+        for repo_root in floored_write_roots(inputs.profile, inputs.workspace_root) {
+            let git = protected::git_floor_at(&protected_inputs, &repo_root);
+            floor.protected.extend(git.protected);
+            let unread: Vec<_> = git
+                .unread
+                .into_iter()
+                .filter(|unread| !floor.unread_git_metadata.contains(unread))
+                .collect();
+            if switched && !unread.is_empty() {
+                crate::git_write_deny::warn_git_floor_skipped(&repo_root, &unread);
+            } else {
+                floor.unread_git_metadata.extend(unread);
+            }
+        }
         let fuigo_home = canonical_path(inputs.fuigo_home);
         let own_session_dir = protected::own_session_dir(&protected_inputs);
         let deny = read_denies_for(inputs, &fuigo_home, own_session_dir)?;
@@ -333,6 +373,74 @@ impl SandboxPolicy {
         }
         Ok(policy)
     }
+
+    /// R-108 (1), "writes-only": the hub policy the block-outside switch engages (never an explicit `enforce`). Reads,
+    /// the network and the environment are as an unsandboxed command has them (no read denies, no proxy, nothing
+    /// stripped), and the fuigo home is writable; the floor's named entries (the git hooks and config, the secret
+    /// stores, the fuigo home's trust-boundary files and what fuigo runs from it) stay write-protected.
+    pub fn writes_only(mut self, fuigo_home: &Path) -> SandboxPolicy {
+        let fuigo_home = canonical_path(fuigo_home);
+        self.read = ReadPolicy::AllExcept { deny: Vec::new() };
+        self.network = NetworkPolicy::Unrestricted;
+        self.env = EnvPolicy::default();
+        // The fuigo home's tree entry goes. R-123 (1): the sessions tree stays fenced as a tree, its exception widened from
+        // the own command directory to the own session directory, so no other folder's session directory, present or
+        // future, can be written or swapped in by a rename; in the own one the authorization files stay protected by
+        // name, the future `permission_<client>.toml` and temp names too (R-115 (e))
+        let sessions = fuigo_config::sessions_root_in(&fuigo_home);
+        let authorization: Option<Vec<Protected>> =
+            ["*/sandbox_grants.toml*", "*/permission*.toml"]
+                .iter()
+                .map(|tail| super::protected::glob_under(&sessions, tail))
+                .collect();
+        let by_name = authorization.is_some();
+        self.protected = std::mem::take(&mut self.protected)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                // `except` is `<own session dir>/commands` ([`super::protected::session_command_dir`]); with no glob
+                // to name the own authorization files it stays that narrow
+                Protected::TreeExcept { tree, except } if tree == sessions && by_name => {
+                    let except = except.parent().map(Path::to_path_buf).unwrap_or(except);
+                    Some(Protected::TreeExcept { tree, except })
+                }
+                Protected::TreeExcept { tree, .. }
+                    if is_within(&tree, &fuigo_home) && tree != sessions =>
+                {
+                    None
+                }
+                entry => Some(entry),
+            })
+            .collect();
+        self.protected.extend(authorization.into_iter().flatten());
+        // R-130 (2): reads of the credential stores are as unsandboxed (R-108); writing them never is
+        self.protected
+            .extend(FUIGO_HOME_CREDENTIALS.iter().map(|(glob, file)| {
+                super::protected::glob_under(&fuigo_home, glob).unwrap_or_else(|| Protected::Path {
+                    path: fuigo_home.join(file),
+                })
+            }));
+        self.protected.sort();
+        self.protected.dedup();
+        self.write_roots.push(fuigo_home);
+        self.write_roots.sort();
+        dedup_paths(&mut self.write_roots);
+        self
+    }
+}
+
+/// The profile's absolute `read_write` roots that hold the workspace or are a git repo of their own (R-115 (d): a sibling
+/// extra root), canonical, the workspace itself left out.
+fn floored_write_roots(profile: &crate::SandboxProfile, root: &ServedRoot) -> Vec<PathBuf> {
+    profile
+        .read_write
+        .iter()
+        .filter(|path| path.is_absolute())
+        .map(|path| canonical_path(path))
+        .filter(|path| {
+            (is_within(root.real(), path) || path.join(".git").symlink_metadata().is_ok())
+                && !is_same_path(path, root.real())
+        })
+        .collect()
 }
 
 /// The floor plus the hook sources the process-wide profile write-denies (a `hooks-paths` entry
@@ -508,6 +616,18 @@ pub fn daemon_tmp_dirs() -> &'static [ServedRoot] {
     })
 }
 
+/// The fuigo home's credential stores, write-protected under writes-only (R-130 (2)): each as a glob that takes its
+/// lock and temp names too, and the file itself when the home cannot be spelled as a glob.
+const FUIGO_HOME_CREDENTIALS: [(&str, &str); 4] = [
+    ("auth*", "auth.json"),
+    ("credentials*", "credentials.json"),
+    ("mcp_credentials*", "mcp_credentials.json"),
+    (
+        "subscriptions/credentials*",
+        "subscriptions/credentials.json",
+    ),
+];
+
 /// The read denies every mode keeps ([`ReadPolicy::deny`]): the secret stores, the fuigo home's
 /// auth material and grant locks, the other workspaces' sessions, the profile's `deny` entries
 /// and the daemon's control-socket directory.
@@ -540,6 +660,17 @@ fn read_denies_for(
         root: fuigo_home.to_path_buf(),
         tail: (*glob).to_owned(),
     }));
+    for name in [
+        fuigo_config::REMOTE_PAIRING_DIR,
+        fuigo_config::REMOTE_AUTH_DIR,
+    ] {
+        let written = fuigo_home.join(name);
+        let resolved = canonical_path(&written);
+        if resolved != written {
+            deny.push(DenyEntry::Path(resolved));
+        }
+        deny.push(DenyEntry::Path(written));
+    }
     // The grant files' lock sidecars: a command able to open one could hold its `flock`
     deny.extend(
         [fuigo_home, &own_session_dir]

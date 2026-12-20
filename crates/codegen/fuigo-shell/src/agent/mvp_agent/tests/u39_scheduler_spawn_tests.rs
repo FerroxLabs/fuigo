@@ -33,6 +33,62 @@ async fn rs2_child_spawn_takes_the_live_scheduler_after_a_switch() {
         .await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn scheduler_control_routes_to_the_named_resident_session() {
+    use crate::extensions::task::{SchedulerControl, SchedulerControlRequest};
+    use crate::session::{ExtMethodResult, commands::SessionCommand};
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let agent = build_minimal_agent_for_tests();
+            let wanted = acp::SessionId::new("schedule-owner");
+            let other = acp::SessionId::new("another-session");
+            let (wanted_tx, mut wanted_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (other_tx, mut other_rx) = tokio::sync::mpsc::unbounded_channel();
+            for (sid, cmd_tx) in [(&wanted, wanted_tx), (&other, other_tx)] {
+                let mut handle = make_test_handle("test-model", false, None);
+                handle.info.id = sid.clone();
+                handle.cmd_tx = cmd_tx;
+                agent.insert_resident(sid, handle);
+            }
+            let request = SchedulerControlRequest {
+                session_id: wanted.0.to_string(),
+                control: SchedulerControl::Pause {
+                    id: "my-task".into(),
+                },
+            };
+            let request = acp::ExtRequest::new(
+                "fuigo/scheduler/control",
+                serde_json::value::to_raw_value(&request).unwrap().into(),
+            );
+            let (reply, ()) = tokio::join!(
+                crate::extensions::task::handle_scheduler(&agent, &request),
+                async {
+                    let command =
+                        tokio::time::timeout(std::time::Duration::from_secs(5), wanted_rx.recv())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    let SessionCommand::ControlScheduler { action, respond_to } = command else {
+                        panic!("expected scheduler control");
+                    };
+                    assert_eq!(
+                        action,
+                        SchedulerControl::Pause {
+                            id: "my-task".into()
+                        }
+                    );
+                    respond_to.send(Ok("paused".into())).unwrap();
+                }
+            );
+            let response: ExtMethodResult<String> =
+                serde_json::from_str(reply.unwrap().0.get()).unwrap();
+            assert_eq!(response.result.as_deref(), Some("paused"));
+            assert!(other_rx.try_recv().is_err());
+        })
+        .await;
+}
+
 /// RS1, park: after the zero-turn switch re-points the session's scheduler handle, park's pause reaches the scheduler
 /// that runs, not the cancelled one.
 #[test]

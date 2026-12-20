@@ -64,6 +64,8 @@ async fn recording_service(
         elicitation_tx: Arc::new(parking_lot::Mutex::new(None)),
         request_tracker: Default::default(),
         service_id: Default::default(),
+        pooled: false,
+        pool_runtime: None,
         progress: Default::default(),
         progress_generation: 0,
     };
@@ -371,6 +373,8 @@ async fn resilient_service(
         elicitation_tx: Arc::new(parking_lot::Mutex::new(None)),
         request_tracker: Default::default(),
         service_id: Default::default(),
+        pooled: false,
+        pool_runtime: None,
         progress: Default::default(),
         progress_generation: 0,
     };

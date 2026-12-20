@@ -42,6 +42,7 @@ pub(crate) struct HumanPromptContent {
     pub(crate) tool_overrides_update: Option<fuigo_sampling_types::ToolOverridesUpdate>,
     /// `PromptOrigin::User` for a client prompt; `SchedulerFired` only for a ticket-verified cron fire.
     pub(crate) origin: crate::session::PromptOrigin,
+    pub(crate) terminal: Option<u64>,
     pub(crate) respond_to: oneshot::Sender<crate::session::commands::PromptTurnResult>,
     pub(crate) parsed_prompt_tx:
         Option<oneshot::Sender<crate::session::commands::ParsedPromptInfo>>,
@@ -62,6 +63,7 @@ impl HumanPromptContent {
             send_now: false,
             admission: None,
             origin: self.origin,
+            peer_terminal: self.terminal,
             tool_overrides_update: self.tool_overrides_update,
             respond_to: self.respond_to,
             prompt_admitted: None,
@@ -110,15 +112,70 @@ pub(crate) fn delivery_operation(operation: ActiveAgentMessageOperation) -> Oper
 /// `rate_limited` without queueing, so a stalled actor cannot make the command channel grow without bound.
 pub(crate) const MAX_PEER_IN_FLIGHT: usize = 32;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PeerOwner {
+    pub(crate) client: u64,
+    pub(crate) generation: u64,
+    auto_answer: bool,
+}
+
+impl PeerOwner {
+    pub(crate) fn new(client: u64, generation: u64, auto_answer: bool) -> Self {
+        Self {
+            client,
+            generation,
+            auto_answer,
+        }
+    }
+
+    pub(crate) fn auto_answers(self) -> bool {
+        self.auto_answer
+    }
+}
+
 /// What the peer inbox may read about a session without asking its actor: whether it is opted in (set by the admission
 /// state when its configuration changes) and how many peer envelopes are in flight. Shared by the session's admission
 /// state, its handle and its directory entry.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct PeerGate {
     opted_in: std::sync::atomic::AtomicBool,
     in_flight: std::sync::atomic::AtomicUsize,
+    remote_in_flight: std::sync::atomic::AtomicUsize,
+    interactive: std::sync::atomic::AtomicBool,
+    machine_on: std::sync::atomic::AtomicBool,
+    owner: std::sync::Mutex<(Option<PeerOwnerBinding>, u64)>,
+    machine_seen: std::sync::atomic::AtomicBool,
+    tool_surface: std::sync::Mutex<Option<PeerToolSurface>>,
+    /// R-443: while a turn started by an automatically delivered remote message runs, the tools its admission approved
+    /// (client name to definition JSON). `None` for every other turn.
+    turn_tools: std::sync::Mutex<Option<std::collections::BTreeMap<String, String>>>,
     /// Packet 11: idle watches and hold notices for messages this session received (S9).
     pub(crate) watches: super::peer_watch::WatchBook,
+}
+
+impl std::fmt::Debug for PeerGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerGate")
+            .field("opted_in", &self.client_opted_in())
+            .field("in_flight", &self.in_flight())
+            .finish_non_exhaustive()
+    }
+}
+
+struct PeerOwnerBinding {
+    owner: PeerOwner,
+    leader: Option<(crate::leader::drivers::OwnerBoard, String)>,
+}
+
+fn turn_tool_key(def: &fuigo_tools::types::definition::ToolDefinition) -> String {
+    serde_json::to_string(def).unwrap_or_default()
+}
+
+struct PeerToolSurface {
+    toolset: std::sync::Weak<fuigo_tools::registry::types::FinalizedToolset>,
+    revision: u64,
+    fingerprint: u64,
+    safe: bool,
 }
 
 impl PeerGate {
@@ -142,36 +199,192 @@ impl PeerGate {
         self.in_flight.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    pub(crate) fn set_interactive(&self) {
+        self.interactive
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.machine_on
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn interactive(&self) -> bool {
+        self.interactive.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn remote_eligible(&self) -> bool {
+        self.machine_available() && self.is_opted_in()
+    }
+
+    pub(crate) fn machine_available(&self) -> bool {
+        self.interactive() && self.machine_on.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set_machine_off(&self) {
+        self.machine_on
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.set_owner(None);
+    }
+
+    pub(crate) fn owner(&self) -> Option<PeerOwner> {
+        self.owner_stamp().map(|(owner, _)| owner)
+    }
+
+    pub(crate) fn owner_stamp(&self) -> Option<(PeerOwner, u64)> {
+        let slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        let binding = slot.0.as_ref()?;
+        if let Some((board, session)) = &binding.leader
+            && board.owner_client(session).map(|id| id.0) != Some(binding.owner.client)
+        {
+            return None;
+        }
+        Some((binding.owner, slot.1))
+    }
+
+    pub(crate) fn set_owner(&self, owner: Option<PeerOwner>) {
+        self.bind_owner(owner, None);
+    }
+
+    pub(crate) fn bind_owner(
+        &self,
+        owner: Option<PeerOwner>,
+        leader: Option<(crate::leader::drivers::OwnerBoard, String)>,
+    ) {
+        let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.0.as_ref().map(|binding| binding.owner) != owner {
+            let Some(revision) = slot.1.checked_add(1) else {
+                slot.0 = None;
+                return;
+            };
+            slot.1 = revision;
+        }
+        if owner.is_some() {
+            self.set_interactive();
+        }
+        slot.0 = owner.map(|owner| PeerOwnerBinding { owner, leader });
+    }
+
+    pub(crate) fn detach_owner(&self, client: u64) {
+        let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if slot
+            .0
+            .as_ref()
+            .is_some_and(|binding| binding.owner.client == client)
+        {
+            slot.0 = None;
+        }
+    }
+
+    pub(crate) fn machine_seen(&self) -> bool {
+        self.machine_seen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_machine_seen(&self) {
+        self.machine_seen
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn tool_surface(&self) -> (u64, bool) {
+        self.tool_surface
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or((0, false), |surface| (surface.revision, surface.safe))
+    }
+
+    pub(crate) fn set_tool_surface(
+        &self,
+        toolset: Arc<fuigo_tools::registry::types::FinalizedToolset>,
+    ) {
+        let (safe, fingerprint) = toolset.peer_receiving_surface();
+        let toolset = Arc::downgrade(&toolset);
+        let mut locked = self.tool_surface.lock().unwrap_or_else(|e| e.into_inner());
+        if locked.as_ref().is_some_and(|surface| {
+            std::sync::Weak::ptr_eq(&surface.toolset, &toolset)
+                && surface.fingerprint == fingerprint
+        }) {
+            return;
+        }
+        let revision = locked
+            .as_ref()
+            .map_or(1, |surface| surface.revision.saturating_add(1));
+        *locked = Some(PeerToolSurface {
+            revision,
+            toolset,
+            fingerprint,
+            safe,
+        });
+    }
+
+    /// R-443: fix the running turn's tools to `defs`, the set the automatic-delivery check just approved.
+    pub(crate) fn seal_turn_tools(&self, defs: &[fuigo_tools::types::definition::ToolDefinition]) {
+        let sealed = defs
+            .iter()
+            .map(|def| (def.function.name.clone(), turn_tool_key(def)))
+            .collect();
+        // A seal already up keeps the earlier, narrower set (R-459 (3)).
+        self.turn_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(sealed);
+    }
+
+    pub(crate) fn unseal_turn_tools(&self) {
+        *self.turn_tools.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(crate) fn turn_tools_sealed(&self) -> bool {
+        self.turn_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Whether the running turn may offer or run `def`: always outside a sealed turn; inside one only a tool of the
+    /// approved set whose definition is unchanged (a changed definition counts as new).
+    pub(crate) fn turn_tool_approved(
+        &self,
+        def: &fuigo_tools::types::definition::ToolDefinition,
+    ) -> bool {
+        self.turn_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_none_or(|sealed| sealed.get(&def.function.name) == Some(&turn_tool_key(def)))
+    }
+
     /// Take one in-flight slot, or `None` at the cap. The slot is returned when the guard drops (also if the caller's
     /// future is dropped).
-    fn enter(self: &Arc<Self>) -> Option<PeerSlot> {
+    fn enter(self: &Arc<Self>, remote: bool) -> Option<PeerSlot> {
         use std::sync::atomic::Ordering::SeqCst;
-        let mut cur = self.in_flight.load(SeqCst);
-        loop {
-            if cur >= MAX_PEER_IN_FLIGHT {
-                return None;
-            }
-            match self
-                .in_flight
-                .compare_exchange(cur, cur + 1, SeqCst, SeqCst)
-            {
-                Ok(_) => return Some(PeerSlot(self.clone())),
-                Err(now) => cur = now,
-            }
+        let reserve = |counter: &std::sync::atomic::AtomicUsize, cap| {
+            counter
+                .fetch_update(SeqCst, SeqCst, |cur| (cur < cap).then_some(cur + 1))
+                .is_ok()
+        };
+        if remote && !reserve(&self.remote_in_flight, MAX_PEER_IN_FLIGHT / 2) {
+            return None;
         }
+        if !reserve(&self.in_flight, MAX_PEER_IN_FLIGHT) {
+            if remote {
+                self.remote_in_flight.fetch_sub(1, SeqCst);
+            }
+            return None;
+        }
+        Some(PeerSlot(Arc::clone(self), remote))
     }
 }
 
 /// One in-flight slot. It travels inside the session command, so it is freed when the ACTOR is done with the command (or
 /// the command is dropped unread), not when the caller gives up waiting: an abandoned send still counts while queued.
 #[derive(Debug)]
-pub struct PeerSlot(Arc<PeerGate>);
+pub struct PeerSlot(Arc<PeerGate>, bool);
 
 impl Drop for PeerSlot {
     fn drop(&mut self) {
-        self.0
-            .in_flight
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0.in_flight.fetch_sub(1, SeqCst);
+        if self.1 {
+            self.0.remote_in_flight.fetch_sub(1, SeqCst);
+        }
     }
 }
 
@@ -237,7 +450,7 @@ impl MessageDeliveryHandle {
         &self,
         envelope: fuigo_peer::Envelope,
     ) -> super::peer_admission::PeerSubmit {
-        self.hand_in_peer(envelope, false).await
+        self.hand_in_peer(envelope, false, None).await
     }
 
     /// Packet 11: a watch-only send (empty body + `watch`) goes through the same bounded hand-in and the same admission gate as a
@@ -246,13 +459,22 @@ impl MessageDeliveryHandle {
         &self,
         envelope: fuigo_peer::Envelope,
     ) -> super::peer_admission::PeerSubmit {
-        self.hand_in_peer(envelope, true).await
+        self.hand_in_peer(envelope, true, None).await
+    }
+
+    pub(crate) async fn deliver_machine_peer(
+        &self,
+        envelope: fuigo_peer::Envelope,
+        origin: crate::peer_inbox::xpeer::RemoteMessage,
+    ) -> super::peer_admission::PeerSubmit {
+        self.hand_in_peer(envelope, false, Some(origin)).await
     }
 
     async fn hand_in_peer(
         &self,
         envelope: fuigo_peer::Envelope,
         probe: bool,
+        origin: Option<crate::peer_inbox::xpeer::RemoteMessage>,
     ) -> super::peer_admission::PeerSubmit {
         use super::peer_admission::PeerSubmit;
         use super::peer_message::peer_messaging_enabled;
@@ -262,7 +484,7 @@ impl MessageDeliveryHandle {
             });
         }
         // Bounded hand-in: at the cap nothing is queued (the cap is per session, the counter is returned on drop).
-        let Some(slot) = self.gate.enter() else {
+        let Some(slot) = self.gate.enter(origin.is_some()) else {
             return PeerSubmit::Outcome(fuigo_peer::DeliveryOutcome::Rejected {
                 reason: fuigo_peer::RejectReason::RateLimited,
             });
@@ -272,6 +494,7 @@ impl MessageDeliveryHandle {
             .cmd_tx
             .send(SessionCommand::PeerMessage {
                 envelope: Box::new(envelope),
+                origin,
                 respond_to,
                 slot,
                 probe,
@@ -286,6 +509,15 @@ impl MessageDeliveryHandle {
     /// Record a typed notice about a message this session sent, in its notice ring. Fire and forget; nothing is stored
     /// with the flag off. The caller passes only an id it matched against its own sends.
     pub(crate) fn record_sent_notice(&self, message_id: &str, kind: fuigo_peer::NoticeKind) {
+        self.record_sent_notice_from(message_id, kind, None);
+    }
+
+    pub(crate) fn record_sent_notice_from(
+        &self,
+        message_id: &str,
+        kind: fuigo_peer::NoticeKind,
+        remote: Option<fuigo_peer::host::RemoteDisplay>,
+    ) {
         if !super::peer_message::peer_messaging_enabled() {
             return;
         }
@@ -294,6 +526,7 @@ impl MessageDeliveryHandle {
             cmd: super::peer_admission::PeerAdminCmd::SentNotice {
                 message_id: message_id.to_owned(),
                 kind,
+                remote,
             },
             respond_to,
         });
@@ -445,7 +678,9 @@ pub(crate) fn peer_test_notice_session(
         while let Some(cmd) = cmd_rx.recv().await {
             if let SessionCommand::PeerAdmission { cmd, .. } = cmd {
                 match cmd {
-                    super::peer_admission::PeerAdminCmd::SentNotice { message_id, kind } => {
+                    super::peer_admission::PeerAdminCmd::SentNotice {
+                        message_id, kind, ..
+                    } => {
                         let _ = seen_tx.send((message_id, kind));
                     }
                     super::peer_admission::PeerAdminCmd::SentNoticeWake {
@@ -464,6 +699,59 @@ pub(crate) fn peer_test_notice_session(
         MessageDeliveryHandle::new(cmd_tx, session_id.to_owned()).with_gate(opted_in_gate()),
         seen_rx,
     )
+}
+
+/// Test support (XP/X3, R-467 (1)): a session that runs the real admission `state` on every peer message (`live` as
+/// the session would pass it; admitted counts as delivered, no model) and reports each typed notice about a message it
+/// sent, so one double both receives and sends. Lives here so the `peer_inbox` sources never name the command type.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn peer_test_admission_session(
+    session_id: &str,
+    state: Arc<super::peer_admission::PeerAdmissionState>,
+    live: super::peer_admission::Live,
+) -> (
+    MessageDeliveryHandle,
+    mpsc::UnboundedReceiver<(String, fuigo_peer::NoticeKind)>,
+) {
+    use super::peer_admission::{PeerAdminCmd, PeerSubmit, Submitted, now_mono};
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
+    let (seen_tx, seen_rx) = mpsc::unbounded_channel();
+    let handle = MessageDeliveryHandle::new(cmd_tx, session_id.to_owned()).with_gate(state.gate());
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::PeerMessage {
+                    envelope,
+                    origin,
+                    respond_to,
+                    ..
+                } => {
+                    let outcome =
+                        match state.submit_with_origin(*envelope, now_mono(), &live, origin) {
+                            Submitted::Done(outcome) => outcome,
+                            Submitted::Enqueue => fuigo_peer::DeliveryOutcome::Delivered {},
+                        };
+                    let _ = respond_to.send(PeerSubmit::Outcome(outcome));
+                }
+                SessionCommand::PeerAdmission {
+                    cmd:
+                        PeerAdminCmd::SentNotice {
+                            message_id, kind, ..
+                        }
+                        | PeerAdminCmd::SentNoticeWake {
+                            message_id,
+                            kind: Some(kind),
+                            ..
+                        },
+                    ..
+                } => {
+                    let _ = seen_tx.send((message_id, kind));
+                }
+                _ => {}
+            }
+        }
+    });
+    (handle, seen_rx)
 }
 
 #[cfg(test)]

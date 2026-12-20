@@ -350,6 +350,15 @@ struct CallbackListener {
 /// overall deadline ends a login that is never completed.
 const MAX_PENDING_CALLBACKS: usize = 32;
 const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a new TUI sign-in waits for the port of the one it replaces.
+const CALLBACK_PORT_WAIT: Duration = Duration::from_secs(2);
+/// ChatGPT accepts this redirect port only.
+fn callback_port(provider: SubscriptionProvider) -> u16 {
+    match provider {
+        SubscriptionProvider::Chatgpt => 1455,
+        SubscriptionProvider::Xai => 0,
+    }
+}
 
 /// `EAFNOSUPPORT`: the host has no IPv6 at all (kernel booted without it, some containers).
 #[cfg(unix)]
@@ -532,15 +541,12 @@ pub struct LoginAttempt {
     verifier: String,
     authorize: String,
     client: TokenClient,
+    /// Set for a TUI sign-in: the store's sign-in number this attempt started at.
+    generation: Option<u64>,
 }
 impl LoginAttempt {
     pub async fn start(provider: SubscriptionProvider) -> Result<Self> {
-        let port = if provider == SubscriptionProvider::Chatgpt {
-            1455
-        } else {
-            0
-        };
-        Self::bind(provider, port).await
+        Self::bind(provider, callback_port(provider)).await
     }
     pub(super) async fn bind(provider: SubscriptionProvider, port: u16) -> Result<Self> {
         Self::bind_with(provider, port, TcpListener::bind).await
@@ -597,7 +603,29 @@ impl LoginAttempt {
             verifier: pkce.code_verifier,
             authorize: authorize.into(),
             client: TokenClient::new(provider)?,
+            generation: None,
         })
+    }
+    /// Supersede the sign-ins to this provider before this one, then start, waiting up to `wait` for the old one to free
+    /// the callback port. A later sign-out or sign-in supersedes this one.
+    pub(super) async fn start_superseding(
+        store: &SubscriptionStore,
+        provider: SubscriptionProvider,
+        port: u16,
+        wait: Duration,
+    ) -> Result<Self> {
+        let generation = store.supersede_sign_ins(provider);
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut attempt = loop {
+            match Self::bind(provider, port).await {
+                Err(SubscriptionError::Listener) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                result => break result?,
+            }
+        };
+        attempt.generation = Some(generation);
+        Ok(attempt)
     }
     /// Whether this attempt also listens on `[::1]`.
     #[cfg(test)]
@@ -657,7 +685,7 @@ impl LoginAttempt {
                 .exchange(&code, &self.verifier, &self.redirect)
                 .await?;
             let provider = credential.provider;
-            store.save(credential).await?;
+            store.save_at(credential, self.generation).await?;
             super::remember_signin_identity(provider, identity);
             Ok(())
         })
@@ -805,7 +833,13 @@ pub async fn sign_in_for_tui(
     code_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
 ) -> Result<()> {
     let store = default_store()?;
-    let attempt = LoginAttempt::start(provider).await?;
+    let attempt = LoginAttempt::start_superseding(
+        &store,
+        provider,
+        callback_port(provider),
+        CALLBACK_PORT_WAIT,
+    )
+    .await?;
     publish(attempt.authorization_url().to_owned());
     let _ = webbrowser::open(attempt.authorization_url());
     finish_for_tui(attempt, &store, code_rx, true).await

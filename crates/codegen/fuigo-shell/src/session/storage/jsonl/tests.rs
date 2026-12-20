@@ -6,9 +6,12 @@ use crate::session::storage::{CopySessionOptions, SessionUpdate};
 use crate::tools::todo::TodoState;
 use agent_client_protocol as acp;
 use tempfile::TempDir;
+/// One session id per test: the process has one writer per id, so tests that share an id wait for each other.
 fn create_test_info() -> Info {
+    let thread = std::thread::current();
+    let test = thread.name().and_then(|name| name.rsplit("::").next()).unwrap_or("main");
     Info {
-        id: acp::SessionId::new("test-session-123"),
+        id: acp::SessionId::new(format!("test-session-{test}")),
         cwd: "/test/workspace".to_string(),
     }
 }
@@ -33,6 +36,58 @@ fn create_test_notification() -> acp::SessionNotification {
 }
 fn create_test_plan_state() -> TodoState {
     TodoState::default()
+}
+#[tokio::test]
+async fn r376_btw_history_skips_oversized_and_unterminated_records() {
+    let temp_dir = TempDir::new().unwrap();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    let info = create_test_info();
+    let path = adapter.btw_history_file(&info);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let row = |answer: &str| serde_json::json!({
+        "btwSessionId": answer,
+        "parentSessionId": info.id,
+        "askedAt": "2026-01-01T12:00:00Z",
+        "question": "question",
+        "answer": answer,
+        "model": "test-model",
+        "success": true,
+    });
+    let mut file = std::fs::File::create(path).unwrap();
+    write!(file, "{}", row("oversized")).unwrap();
+    let padding = [b' '; 64 * 1024];
+    for _ in 0..1024 {
+        file.write_all(&padding).unwrap();
+    }
+    write!(file, "\n{}\n{}", row("complete"), row("unterminated")).unwrap();
+    drop(file);
+
+    let entries = adapter.read_btw_history(&info, 5).await.unwrap();
+    assert_eq!(entries.iter().map(|entry| entry.answer.as_str()).collect::<Vec<_>>(), ["complete"]);
+}
+#[tokio::test]
+async fn r404_btw_history_keeps_the_newest_questions_across_reply_order() {
+    let dir = TempDir::new().unwrap();
+    let adapter = JsonlStorageAdapter::with_root(dir.path().to_path_buf());
+    let info = create_test_info();
+    let path = adapter.btw_history_file(&info);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut file = std::fs::File::create(path).unwrap();
+    for day in [6, 3, 5, 2, 4, 1] {
+        let row = serde_json::json!({
+            "btwSessionId": format!("btw-{day}"),
+            "parentSessionId": info.id,
+            "askedAt": format!("2026-01-{day:02}T12:00:00Z"),
+            "question": format!("question {day}"),
+            "answer": "answer",
+            "model": "test-model",
+            "success": true,
+        });
+        writeln!(file, "{row}").unwrap();
+    }
+    let entries = adapter.read_btw_history(&info, 5).await.unwrap();
+    let questions: Vec<_> = entries.iter().map(|entry| entry.question.as_str()).collect();
+    assert_eq!(questions, ["question 2", "question 3", "question 4", "question 5", "question 6"]);
 }
 #[tokio::test]
 async fn write_compaction_segment_numbers_and_indexes_resume_safely() {
@@ -82,7 +137,7 @@ async fn update_current_model_persists_leaves_and_clears_reasoning_effort() {
     adapter
         .update_current_model_and_agent(
             &info,
-            &model,
+            Some(&model),
             None,
             Some(Some(ReasoningEffort::High)),
             None,
@@ -100,7 +155,7 @@ async fn update_current_model_persists_leaves_and_clears_reasoning_effort() {
             "model-only update must not wipe the persisted effort",
         );
     adapter
-        .update_current_model_and_agent(&info, &model, None, Some(None), None)
+        .update_current_model_and_agent(&info, Some(&model), None, Some(None), None)
         .await
         .unwrap();
     assert_eq!(
@@ -252,7 +307,11 @@ async fn workflow_run_manifest_round_trips_and_clear_tombstone_wins() {
     assert_eq!(loaded_v2.workflow_runs.len(), 1);
     assert_eq!(loaded_v2.workflow_runs[0].manifest.version, 2);
     adapter.delete_workflow_run_state(&info, "wf_restore").await.unwrap();
-    adapter.write_workflow_run_state(&info, &manifest).await.unwrap();
+    // F1 §3.2: a cleared run is never written, and an acknowledged write reports that instead of success.
+    assert_eq!(
+        adapter.write_workflow_run_state(&info, &manifest).await.unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
     assert!(run_dir.join("cleared").is_file());
     assert!(
             adapter
@@ -563,8 +622,11 @@ async fn test_subagent_notifications_round_trip() {
     let spawned = FuigoSessionNotification {
         session_id: acp::SessionId::new("parent-session"),
         update: FuigoSessionUpdateType::SubagentSpawned {
+            background: false,
+            worktree_path: None,
             subagent_id: "child-001".to_string(),
             parent_session_id: "parent-session".to_string(),
+            spawned_by: None,
             parent_prompt_id: Some("turn-123".to_string()),
             child_session_id: "child-001".to_string(),
             subagent_type: "general-purpose".to_string(),
@@ -577,6 +639,7 @@ async fn test_subagent_notifications_round_trip() {
             model: None,
             resumed_from: None,
             workflow_run_id: None,
+            tool_call_id: None,
         },
         meta: None,
     };
@@ -681,8 +744,11 @@ async fn test_subagent_spawned_resumed_roundtrip() {
     let spawned = FuigoSessionNotification {
         session_id: acp::SessionId::new("resume-parent"),
         update: FuigoSessionUpdateType::SubagentSpawned {
+            background: false,
+            worktree_path: None,
             subagent_id: "child-resumed".to_string(),
             parent_session_id: "resume-parent".to_string(),
+            spawned_by: None,
             parent_prompt_id: Some("turn-5".to_string()),
             child_session_id: "child-resumed".to_string(),
             subagent_type: "general-purpose".to_string(),
@@ -695,6 +761,7 @@ async fn test_subagent_spawned_resumed_roundtrip() {
             model: None,
             resumed_from: Some("source-agent-id".to_string()),
             workflow_run_id: None,
+            tool_call_id: None,
         },
         meta: None,
     };
@@ -1141,6 +1208,30 @@ async fn summary_provenance_survives_write_read_roundtrip() {
             Some("subagent_fork")
         );
 }
+/// R-116 (2): a model pin whose write fails stays pending, and the next summary write (not only a pick) lands it.
+#[tokio::test]
+async fn a_failed_model_pin_write_lands_with_the_next_summary_write() {
+    use crate::session::storage::summary_write::SummaryPatch;
+    let tmp = TempDir::new().unwrap();
+    let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
+    let info = Info {
+        id: acp::SessionId::new("r116-pin"),
+        cwd: "/test".to_string(),
+    };
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+    let path = adapter.session_dir(&info).join("summary.json");
+    let good = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"not json").unwrap();
+    let pin = SummaryPatch { model_pinned: Some(true), ..Default::default() };
+    assert!(adapter.apply_summary_patch(&info, pin).await.is_err(), "precondition: the pin write fails");
+    std::fs::write(&path, &good).unwrap();
+    let activity = SummaryPatch { record_activity: true, ..Default::default() };
+    adapter.apply_summary_patch(&info, activity).await.unwrap();
+    let on_disk: crate::session::persistence::Summary =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(on_disk.model_pinned, "the next summary write must land the failed pin");
+    super::summary_defer::forget(&adapter.session_dir(&info));
+}
 #[tokio::test]
 async fn summary_provenance_defaults_to_none() {
     let tmp = TempDir::new().unwrap();
@@ -1156,6 +1247,9 @@ async fn summary_provenance_defaults_to_none() {
 }
 #[tokio::test]
 async fn init_session_stamps_configured_profile_on_new_session() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
     let tmp = TempDir::new().unwrap();
     let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
     fuigo_sandbox::set_configured_profile("workspace");
@@ -1218,15 +1312,25 @@ fn write_test_summary(
         last_active_at,
         generated_title: None,
         title_is_manual: false,
+        side_title: false,
         worktree_label: None,
         agent_name: None,
+        workflow_child: None,
+        session_tool_policy: Default::default(),
         sandbox_profile: None,
+        sandbox_profile_explicit: false,
+        permission_mode: None,
         reasoning_effort: None,
         context_window: None,
         last_turn_summary: None,
         last_turn_summary_prompt_id: None,
         last_recap: None,
         permission_policy: None,
+        rules_cutoff: None,
+        project_rules_cutoff: None,
+        project_rules_root: None,
+        model_pinned: false,
+        auto_window: false,
     };
     let json = serde_json::to_vec_pretty(&summary).unwrap();
     std::fs::write(session_dir.join("summary.json"), json).unwrap();
@@ -1235,13 +1339,13 @@ fn write_test_summary(
 #[test]
 fn scan_session_dirs_returns_empty_for_explicit_mode() {
     let adapter = JsonlStorageAdapter::with_explicit_session_dir(PathBuf::from("/fake"));
-    assert!(adapter.scan_session_dirs(None).unwrap().is_empty());
+    assert_eq!(adapter.scan_session_dirs(None).unwrap(), (Vec::new(), 0));
 }
 #[test]
 fn scan_session_dirs_returns_empty_when_no_sessions_dir() {
     let tmp = TempDir::new().unwrap();
     let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
-    assert!(adapter.scan_session_dirs(None).unwrap().is_empty());
+    assert_eq!(adapter.scan_session_dirs(None).unwrap(), (Vec::new(), 0));
 }
 #[test]
 fn scan_session_dirs_finds_all_sessions() {
@@ -1251,7 +1355,7 @@ fn scan_session_dirs_finds_all_sessions() {
     write_test_summary(tmp.path(), &cwd, "s1", now, None, None, None);
     write_test_summary(tmp.path(), &cwd, "s2", now, None, None, None);
     let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
-    let dirs = adapter.scan_session_dirs(None).unwrap();
+    let (dirs, _) = adapter.scan_session_dirs(None).unwrap();
     assert_eq!(dirs.len(), 2);
 }
 #[test]
@@ -1263,10 +1367,10 @@ fn scan_session_dirs_filters_by_cwd() {
     write_test_summary(tmp.path(), &cwd_a, "s1", now, None, None, None);
     write_test_summary(tmp.path(), &cwd_b, "s2", now, None, None, None);
     let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
-    let a_dirs = adapter.scan_session_dirs(Some("/home/user/project-a")).unwrap();
+    let (a_dirs, _) = adapter.scan_session_dirs(Some("/home/user/project-a")).unwrap();
     assert_eq!(a_dirs.len(), 1);
     assert!(a_dirs[0].ends_with("s1"));
-    let all_dirs = adapter.scan_session_dirs(None).unwrap();
+    let (all_dirs, _) = adapter.scan_session_dirs(None).unwrap();
     assert_eq!(all_dirs.len(), 2);
 }
 #[test]
@@ -1279,7 +1383,7 @@ fn scan_session_dirs_skips_non_directory_entries() {
     std::fs::create_dir(cwd_dir.join("real-session")).unwrap();
     std::fs::write(cwd_dir.join("real-session/summary.json"), b"{}").unwrap();
     let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
-    let dirs = adapter.scan_session_dirs(None).unwrap();
+    let (dirs, _) = adapter.scan_session_dirs(None).unwrap();
     assert_eq!(dirs.len(), 1);
     assert!(dirs[0].ends_with("real-session"));
 }
@@ -2586,6 +2690,7 @@ async fn retry_after_lost_ack_converges_memory_and_disk_to_authoritative_item() 
             reasoning_effort: None,
             stream_tool_calls: None,
             mtls_cert_dir: None,
+            prompt_cache_ttl: None,
             rate_limit_retry_threshold: None,
             reasoning_summary: None,
         },
@@ -3372,7 +3477,7 @@ async fn a_rewind_holds_the_rewrite_lock_from_before_it_starts_until_it_is_done(
     // The rewind's own rewrite runs while it holds the lock (it does not wait for it); the lock is still held after.
     let before = std::fs::read(&path).unwrap();
     let undo = adapter
-        .rewrite_rewind_points_holding(&info, RewindPointsRewrite::TruncateFrom(2), None)
+        .rewrite_rewind_points_holding(&info, RewindPointsRewrite::TruncateFrom(2), vec![], None)
         .await
         .expect("the rewind's rewrite runs under its own lock");
     assert_eq!(undo.previous.as_deref(), Some(&before[..]), "what the file held before is kept");
@@ -3404,7 +3509,7 @@ async fn a_rewind_holds_the_rewrite_lock_from_before_it_starts_until_it_is_done(
     let after = other.lock_rewind_points_rewrite(&info).await.expect("released once the rewind is done");
     drop(after);
     let undo = adapter
-        .rewrite_rewind_points_holding(&info, RewindPointsRewrite::MergeFrom(1), None)
+        .rewrite_rewind_points_holding(&info, RewindPointsRewrite::MergeFrom(1), vec![], None)
         .await
         .expect("the rewrite works once the lock is free");
     adapter.end_rewind_points_rewrite(&info, undo, false).await.expect("done");
@@ -3430,7 +3535,7 @@ async fn a_put_back_does_not_join_an_unterminated_last_row_and_an_appended_row()
     assert_eq!(unterminated.pop(), Some(b'\n'));
     std::fs::write(&path, &unterminated).unwrap();
     let lock = adapter.lock_rewind_points_rewrite(&info).await.unwrap();
-    let undo = adapter.rewrite_rewind_points_holding(&info, RewindPointsRewrite::TruncateFrom(1), None).await.unwrap();
+    let undo = adapter.rewrite_rewind_points_holding(&info, RewindPointsRewrite::TruncateFrom(1), vec![], None).await.unwrap();
     adapter.append_rewind_point(&info, &RewindPoint::new(7)).await.unwrap();
     adapter.end_rewind_points_rewrite(&info, undo, true).await.expect("put back");
     drop(lock);
@@ -3676,4 +3781,87 @@ async fn rewriting_chat_history_with_the_same_items_is_skipped() {
     assert_ne!(ino(), first, "a changed history is written");
     let loaded = adapter.load_session(&info, crate::session::storage::Access::Reader).await.unwrap();
     assert_eq!(loaded.chat_history.len(), 2);
+}
+fn r420_info(id: &str) -> Info {
+    Info { id: acp::SessionId::new(id), ..create_test_info() }
+}
+fn r420_btw_entry(info: &Info, question: &str) -> crate::session::persistence::BtwEntry {
+    serde_json::from_value(serde_json::json!({
+        "btwSessionId": "btw-1",
+        "parentSessionId": info.id,
+        "askedAt": "2026-01-01T12:00:00Z",
+        "question": question,
+        "answer": "the answer",
+        "model": "test-model",
+        "success": true,
+    }))
+    .unwrap()
+}
+/// Whether the session shows in the recent list, the startup scan and the per-directory recent list's predicate.
+async fn r420_visible_everywhere(adapter: &JsonlStorageAdapter, info: &Info) -> [bool; 3] {
+    let id = info.id.0.as_ref();
+    let has = |list: &[crate::session::persistence::Summary]| list.iter().any(|s| s.info.id.0.as_ref() == id);
+    let startup = adapter
+        .list_sessions_sync(Some(&info.cwd), Some(crate::session::persistence::RecentSessionSelection::Interactive))
+        .unwrap()
+        .0;
+    let loaded = adapter.load_summary(info).await.unwrap();
+    [
+        has(&adapter.list_sessions_recent(10).await.unwrap()),
+        has(&startup),
+        !loaded.is_unused_optimistic_husk(),
+    ]
+}
+/// R-420 witness: a session whose only content is a saved side answer is not an unused husk after a restart.
+#[tokio::test]
+async fn r420_a_saved_side_answer_makes_the_session_visible_after_a_restart() {
+    let temp_dir = TempDir::new().unwrap();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    let info = r420_info("r420-visible");
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+    assert_eq!(r420_visible_everywhere(&adapter, &info).await, [false; 3]);
+    adapter.append_btw(&info, &r420_btw_entry(&info, "what is the status?")).await.unwrap();
+    assert_eq!(r420_visible_everywhere(&adapter, &info).await, [true; 3]);
+    let summary = adapter.load_summary(&info).await.unwrap();
+    assert_eq!(summary.num_messages, 0, "a side answer is not a message");
+    assert_eq!(summary.display_title(), "what is the status?");
+    assert!(summary.generated_title.is_none());
+    assert_eq!(adapter.read_btw_history(&info, 5).await.unwrap().len(), 1);
+}
+/// R-420 guards: a manual title is never overwritten, a used session is untouched, a titled one keeps its title.
+#[tokio::test]
+async fn r420_a_side_summary_never_replaces_a_real_title_or_marks_a_used_session() {
+    let temp_dir = TempDir::new().unwrap();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    let manual = r420_info("r420-manual");
+    adapter.init_session(&manual, default_model_id()).await.unwrap();
+    adapter.update_session_title(&manual, "Mine".into()).await.unwrap();
+    adapter.append_btw(&manual, &r420_btw_entry(&manual, "side")).await.unwrap();
+    let kept = adapter.load_summary(&manual).await.unwrap();
+    assert_eq!((kept.display_title(), kept.title_is_manual), ("Mine", true));
+    // An auto title arriving after a side answer on a manual session is refused too.
+    assert!(!adapter.set_generated_title_if_absent(&manual, "Auto".into()).await.unwrap());
+
+    let used = r420_info("r420-used");
+    adapter.init_session(&used, default_model_id()).await.unwrap();
+    adapter
+        .append_update(&used, &SessionUpdate::Acp(Box::new(create_test_notification())))
+        .await
+        .unwrap();
+    assert!(adapter.load_summary(&used).await.unwrap().num_messages > 0);
+    adapter.append_btw(&used, &r420_btw_entry(&used, "side")).await.unwrap();
+    assert_eq!(adapter.load_summary(&used).await.unwrap().session_summary, "");
+}
+/// R-420 guard: a failed summary write does not lose the saved answer.
+#[tokio::test]
+async fn r420_a_failed_summary_write_keeps_the_saved_answer() {
+    let temp_dir = TempDir::new().unwrap();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    let info = r420_info("r420-failed");
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+    let summary_path = adapter.btw_history_file(&info).parent().unwrap().join("summary.json");
+    std::fs::write(&summary_path, b"{ not json").unwrap();
+    adapter.append_btw(&info, &r420_btw_entry(&info, "q")).await.unwrap();
+    assert_eq!(std::fs::read(&summary_path).unwrap(), b"{ not json", "the summary write really failed");
+    assert_eq!(adapter.read_btw_history(&info, 5).await.unwrap().len(), 1);
 }

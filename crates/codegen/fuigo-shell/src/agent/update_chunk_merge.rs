@@ -501,7 +501,7 @@ fn merge_fuigo_chunks(
                 name: new_name,
                 arguments_delta: new_args,
             },
-        ) if same_tool_call(&prev_id, &new_id, prev_idx, new_idx) => {
+        ) if same_tool_call(&prev_id, &new_id, prev_idx, new_idx) && prev.meta == new.meta => {
             // Merge: concat arguments_delta, prefer the earlier id and name
             let merged_args = match (prev_args, new_args) {
                 (Some(mut a), Some(b)) => {
@@ -519,7 +519,8 @@ fn merge_fuigo_chunks(
                     name: prev_name.or(new_name),
                     arguments_delta: merged_args,
                 },
-                meta: None,
+                // The earlier chunk's pair: a joined chunk keeps the prompt id it was queued with.
+                meta: prev.meta,
             };
             (false, merged, None)
         }
@@ -1082,6 +1083,47 @@ mod tests {
             }
             other => panic!("expected ToolCallDeltaChunk, got {other:?}"),
         }
+    }
+
+    /// Joining chunks must not drop the prompt pair the first chunk was queued with.
+    #[test]
+    fn fuigo_joined_deltas_keep_the_queued_prompt_pair() {
+        let mut buf = ReplayBuffer::new(Some(settings(100, 1_000_000)));
+        let mut init = delta_chunk("s", Some("call_1"), 0, Some("read_file"), None);
+        init.meta = Some(json!({"promptId": "p1", "originPromptId": "o1"}));
+        let mut d1 = delta_chunk("s", None, 0, None, Some("{}"));
+        d1.meta = Some(json!({"promptId": "p1", "originPromptId": "o1"}));
+
+        assert!(buf.consume_chunk(init).is_none());
+        assert!(buf.consume_chunk(d1).is_none());
+        let SessionNotification::Fuigo(n) = buf.flush().expect("should have pending") else {
+            panic!("expected Fuigo");
+        };
+        assert_eq!(
+            n.meta,
+            Some(json!({"promptId": "p1", "originPromptId": "o1"}))
+        );
+    }
+
+    /// Chunks queued for different prompts never join: the joined chunk would name the first prompt for both.
+    #[test]
+    fn fuigo_deltas_of_different_prompts_do_not_join() {
+        let mut buf = ReplayBuffer::new(Some(settings(100, 1_000_000)));
+        let mut first = delta_chunk("s", Some("call_1"), 0, Some("read_file"), Some("a"));
+        first.meta = Some(json!({"promptId": "p1", "originPromptId": "p1"}));
+        let mut second = delta_chunk("s", None, 0, None, Some("b"));
+        second.meta = Some(json!({"promptId": "p2", "originPromptId": "p2"}));
+
+        assert!(buf.consume_chunk(first).is_none());
+        let (flushed, rest) = buf.consume_chunk(second).expect("must force-flush");
+        let SessionNotification::Fuigo(flushed) = flushed else {
+            panic!("expected Fuigo");
+        };
+        assert_eq!(
+            flushed.meta,
+            Some(json!({"promptId": "p1", "originPromptId": "p1"}))
+        );
+        assert!(matches!(rest, Some(SessionNotification::Fuigo(_))));
     }
 
     #[test]

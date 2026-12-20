@@ -68,6 +68,12 @@ pub(crate) enum FakeLeaderBehavior {
     /// A current-version, `control_v1` leader that answers every `GetLeaderInfo` with `claimed_pid` in the payload (a lie or a
     /// squatter's choice), whatever process really serves the pipe. Each client is served on its own task.
     ClaimsPid { claimed_pid: u32 },
+    /// R-468 F1: a `relaunch_v1` leader reporting `binary_version` that answers every `RelaunchForUpdate` with `Relaunching`
+    /// but keeps running, and counts the requests in `relaunches`. Each client is served on its own task.
+    CountsRelaunch {
+        binary_version: String,
+        relaunches: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    },
 }
 /// Handle for a running fake leader; cancelling stops the accept loop and any held-open connections, and removes the socket.
 pub(crate) struct FakeLeaderHandle {
@@ -107,6 +113,14 @@ pub(crate) async fn spawn_fake_leader(
                         let claimed_pid = *claimed_pid;
                         let cancel = cancel_clone.clone();
                         tokio::spawn(async move { serve_claims_pid(stream, claimed_pid, &cancel).await });
+                        continue;
+                    }
+                    if let FakeLeaderBehavior::CountsRelaunch { binary_version, relaunches } = &behavior {
+                        let (binary_version, relaunches) = (binary_version.clone(), relaunches.clone());
+                        let cancel = cancel_clone.clone();
+                        tokio::spawn(async move {
+                            serve_counts_relaunch(stream, binary_version, relaunches, &cancel).await
+                        });
                         continue;
                     }
                     if let FakeLeaderBehavior::NormalPerClient { versions, caps } = &behavior {
@@ -216,7 +230,7 @@ async fn serve_client(
             cancel.cancelled().await;
         }
         // Reached only through the concurrent path in `spawn_fake_leader`.
-        FakeLeaderBehavior::ClaimsPid { .. } => {
+        FakeLeaderBehavior::ClaimsPid { .. } | FakeLeaderBehavior::CountsRelaunch { .. } => {
             cancel.cancelled().await;
         }
         FakeLeaderBehavior::CloseAfterRegister => {
@@ -229,6 +243,56 @@ async fn serve_client(
                 &registered(true, &FakeVersions::current(), &fake_caps(true, false)),
             )
             .await;
+        }
+    }
+}
+
+/// Serve one client of [`FakeLeaderBehavior::CountsRelaunch`]: register, then count and accept every `RelaunchForUpdate`.
+async fn serve_counts_relaunch(
+    stream: super::transport::LeaderStream,
+    binary_version: String,
+    relaunches: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    cancel: &CancellationToken,
+) {
+    use super::protocol::{ControlCommand, ControlPayload};
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let register: Result<ClientMessage, _> = read_message(&mut reader).await;
+    if register.is_err() {
+        return;
+    }
+    let registered = ServerMessage::Registered {
+        client_id: 1,
+        ready: true,
+        leader_protocol_version: Some(LEADER_PROTOCOL_VERSION),
+        leader_binary_version: Some(binary_version.clone()),
+        leader_capabilities: Some(fake_caps(true, true)),
+    };
+    if write_message(&mut writer, &registered).await.is_err() {
+        return;
+    }
+    loop {
+        let message: Result<ClientMessage, _> = tokio::select! {
+            _ = cancel.cancelled() => return,
+            message = read_message(&mut reader) => message,
+        };
+        let Ok(message) = message else { return };
+        if let ClientMessage::Control {
+            request_id,
+            command: ControlCommand::RelaunchForUpdate { to_version },
+        } = message
+        {
+            relaunches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let reply = ServerMessage::ControlResult {
+                request_id,
+                result: Ok(ControlPayload::Relaunching {
+                    from_version: binary_version.clone(),
+                    to_version,
+                    grace_ms: 0,
+                }),
+            };
+            if write_message(&mut writer, &reply).await.is_err() {
+                return;
+            }
         }
     }
 }

@@ -61,7 +61,7 @@ fn render_settings(mut root: TomlValue, config: &Config) -> TomlValue {
 fn settings_view(
     path: &std::path::Path,
     current: fuigo_config::fs_atomic::Current<'_>,
-) -> Result<(TomlValue, Config)> {
+) -> Result<(SettingsFile, Config)> {
     // Only a missing file is an empty config. A hard read error (EACCES,
     // EIO) treated as empty would let the write replace a file this process
     // could not read, erasing every setting in it.
@@ -72,14 +72,24 @@ fn settings_view(
         )
     })?;
     let text = text.unwrap_or_default();
-    let root = parse_existing_config_toml(text).map_err(|parse_err| {
+    let unparseable = |parse_err: &dyn std::fmt::Display| {
         anyhow::anyhow!(
             "refusing to overwrite unparseable {}: {}; save a backup \
                  and fix the syntax error before retrying",
             path.display(),
             parse_err,
         )
-    })?;
+    };
+    let root = parse_existing_config_toml(text).map_err(|e| unparseable(&e))?;
+    // The save edits this document in place, so comments, ordering and keys
+    // the code does not model are kept (W-CLI-08). shortcut: `toml_edit` 0.22
+    // parses TOML 1.0 and the loader's `toml` 0.9 parses 1.1, so a file using
+    // 1.1-only syntax keeps the whole-section render it always had; drop the
+    // fallback when `toml_edit` moves to a 1.1 parser.
+    let file = match text.parse::<toml_edit::DocumentMut>() {
+        Ok(doc) => SettingsFile::Document(doc),
+        Err(_) => SettingsFile::Table(root),
+    };
     // A loader failure is not an empty config. Defaulting here meant a file
     // that parses as TOML but fails semantic validation (bad version
     // overrides, say) was rewritten from defaults, silently discarding every
@@ -87,7 +97,182 @@ fn settings_view(
     let loaded = fuigo_config::parse_user_config_layer(text).map_err(|e| {
         anyhow::anyhow!("refusing to rewrite config.toml: it could not be loaded ({e})")
     })?;
-    Ok((root, load_config_from_toml(&loaded)))
+    Ok((file, load_config_from_toml(&loaded)))
+}
+
+/// The user config file as a settings save edits it.
+enum SettingsFile {
+    Document(toml_edit::DocumentMut),
+    /// Parsed by `toml` only (TOML 1.1 syntax): rendered whole, as before W-CLI-08.
+    Table(TomlValue),
+}
+
+/// What a settings save writes: `doc` (the file as read) with only the keys
+/// `f` changed. `before` and `after` are serialized through [`render_settings`]
+/// (the one list of modeled sections); a key whose value differs is set, and a
+/// key is removed only when it was present before and is absent after (`f`
+/// cleared it). A key absent from both -- not modeled, or skipped on
+/// serialize, like a security key -- is never touched, also when its whole
+/// section is cleared (W-CLI-08).
+fn render_settings_edit(file: SettingsFile, before: &Config, after: &Config) -> Result<Vec<u8>> {
+    let serialized = |cfg| match render_settings(TomlValue::Table(TomlMap::new()), cfg) {
+        TomlValue::Table(t) => t,
+        _ => TomlMap::new(),
+    };
+    let (mut before, after) = (serialized(before), serialized(after));
+    pin_over_lower_tiers(&mut before, &after);
+    let mut doc = match file {
+        SettingsFile::Document(doc) => doc,
+        SettingsFile::Table(mut root) => {
+            if let TomlValue::Table(t) = &mut root {
+                apply_diff_to_map(t, &before, &after);
+            }
+            return Ok(toml::to_string_pretty(&root)?.into_bytes());
+        }
+    };
+    write_changed_keys(doc.as_table_mut(), false, &before, &after)?;
+    Ok(doc.to_string().into_bytes())
+}
+
+/// `ui` keys that always serialize, so an explicit choice equal to the code
+/// default is indistinguishable from "untouched". When a managed tier sets one
+/// to a different value, drop it from `before` so the save writes the user's
+/// value and it keeps winning over that tier (layer order: managed < user).
+fn pin_over_lower_tiers(
+    before: &mut TomlMap<String, TomlValue>,
+    after: &TomlMap<String, TomlValue>,
+) {
+    let tiers = [
+        crate::config::load_managed_config(),
+        crate::config::load_system_managed_config(),
+    ];
+    let (Some(TomlValue::Table(b)), Some(TomlValue::Table(a))) =
+        (before.get_mut("ui"), after.get("ui"))
+    else {
+        return;
+    };
+    for key in ["compact_mode", "max_thoughts_width", "fork_secondary_model"] {
+        let differs = tiers.iter().flatten().any(|t| {
+            t.get("ui")
+                .and_then(|u| u.get(key))
+                .is_some_and(|v| Some(v) != a.get(key))
+        });
+        if differs {
+            b.remove(key);
+        }
+    }
+}
+
+/// [`write_changed_keys`] for the TOML 1.1 fallback, which holds a plain table.
+fn apply_diff_to_map(
+    dst: &mut TomlMap<String, TomlValue>,
+    before: &TomlMap<String, TomlValue>,
+    after: &TomlMap<String, TomlValue>,
+) {
+    let empty = TomlMap::new();
+    for (key, new) in after {
+        let old = before.get(key);
+        if old == Some(new) {
+            continue;
+        }
+        if let TomlValue::Table(new) = new {
+            let old = match old {
+                Some(TomlValue::Table(old)) => old,
+                _ => &empty,
+            };
+            let slot = dst
+                .entry(key.clone())
+                .or_insert_with(|| TomlValue::Table(TomlMap::new()));
+            if !slot.is_table() {
+                *slot = TomlValue::Table(TomlMap::new());
+            }
+            if let TomlValue::Table(sub) = slot {
+                apply_diff_to_map(sub, old, new);
+            }
+        } else {
+            dst.insert(key.clone(), new.clone());
+        }
+    }
+    for (key, old) in before.iter().filter(|(k, _)| !after.contains_key(*k)) {
+        match (old, dst.get_mut(key)) {
+            (TomlValue::Table(old), Some(TomlValue::Table(sub))) => {
+                apply_diff_to_map(sub, old, &empty);
+            }
+            _ => {
+                dst.remove(key);
+            }
+        }
+    }
+}
+
+/// Apply the `before` -> `after` change to `dst`; `inline` says whether `dst`
+/// is an inline table (a new sub-table must then be inline too).
+fn write_changed_keys(
+    dst: &mut dyn toml_edit::TableLike,
+    inline: bool,
+    before: &TomlMap<String, TomlValue>,
+    after: &TomlMap<String, TomlValue>,
+) -> Result<()> {
+    for (key, new) in after {
+        let old = before.get(key);
+        if old == Some(new) {
+            continue;
+        }
+        if let TomlValue::Table(new) = new {
+            let empty = TomlMap::new();
+            let old = match old {
+                Some(TomlValue::Table(old)) => old,
+                _ => &empty,
+            };
+            if !dst.get(key).is_some_and(toml_edit::Item::is_table_like) {
+                let table = if inline {
+                    toml_edit::Item::Value(toml_edit::InlineTable::new().into())
+                } else {
+                    let mut table = toml_edit::Table::new();
+                    table.set_implicit(true);
+                    toml_edit::Item::Table(table)
+                };
+                dst.insert(key, table);
+            }
+            let Some(item) = dst.get_mut(key) else {
+                continue;
+            };
+            let inline = item.is_inline_table();
+            let Some(sub) = item.as_table_like_mut() else {
+                continue;
+            };
+            write_changed_keys(sub, inline, old, new)?;
+            continue;
+        }
+        let mut value: toml_edit::Value = new.to_string().parse()?;
+        match dst.get_mut(key) {
+            // Keep the spacing and any trailing comment of the line it replaces.
+            Some(toml_edit::Item::Value(existing)) => {
+                *value.decor_mut() = existing.decor().clone();
+                *existing = value;
+            }
+            _ => {
+                dst.insert(key, toml_edit::Item::Value(value));
+            }
+        }
+    }
+    for (key, old) in before.iter().filter(|(k, _)| !after.contains_key(*k)) {
+        match (old, dst.get_mut(key)) {
+            // A section that serializes empty now (every field cleared) loses
+            // only the keys it modeled; keys it does not model stay.
+            (TomlValue::Table(old), Some(item)) if item.is_table_like() => {
+                let inline = item.is_inline_table();
+                let Some(sub) = item.as_table_like_mut() else {
+                    continue;
+                };
+                write_changed_keys(sub, inline, old, &TomlMap::new())?;
+            }
+            _ => {
+                dst.remove(key);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Acquire the process-local [`SAVE_LOCK`] used by [`update_config`].
@@ -395,9 +580,10 @@ where
             // Unreadable: the locked cycle meets (and reports) the error.
             Err(_) => break,
         };
-        let (root, mut cfg) = settings_view(&path, snapshot.current())?;
+        let (file, mut cfg) = settings_view(&path, snapshot.current())?;
+        let before = cfg.clone();
         f(&mut cfg);
-        let contents = toml::to_string_pretty(&render_settings(root, &cfg))?.into_bytes();
+        let contents = render_settings_edit(file, &before, &cfg)?;
         let own = record.then(|| super::self_writes::sha256_hex(&contents));
         let committed = {
             let (path, lock_path) = (path.clone(), lock_path.clone());
@@ -445,9 +631,10 @@ where
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     };
-    let (root, mut cfg) = settings_view(&path, current)?;
+    let (file, mut cfg) = settings_view(&path, current)?;
+    let before = cfg.clone();
     f(&mut cfg);
-    let contents = toml::to_string_pretty(&render_settings(root, &cfg))?.into_bytes();
+    let contents = render_settings_edit(file, &before, &cfg)?;
     let own = record.then(|| super::self_writes::sha256_hex(&contents));
     tokio::task::spawn_blocking(move || {
         let _locks = (lock, guard);
@@ -457,6 +644,54 @@ where
     })
     .await
     .map_err(|e| anyhow::anyhow!("config write task failed: {e}"))??;
+    if let Some(h) = own {
+        super::self_writes::record_own_write(&h);
+    }
+    Ok(())
+}
+
+/// R-146 (4): put `[ui].permission_mode` back to `restore` after a change the user made was not applied, but only while
+/// the file still holds that change's `written` value, so a later save always wins. A user
+/// write like [`update_config_as_user`]: the bytes written go into the self-write ledger.
+pub async fn restore_ui_permission_mode(written: &str, restore: &str) -> Result<()> {
+    use fuigo_config::fs_atomic::Edit;
+    let path = user_config_path();
+    let shown = path.clone();
+    let (written, restore) = (written.to_owned(), restore.to_owned());
+    let own = edit_config_file(&path, move |current| {
+        let text = current_str(current)
+            .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", shown.display()))?;
+        let Some(text) = text else {
+            return Ok(Edit::Keep(None));
+        };
+        let mut root = parse_existing_config_toml(text).map_err(|e| {
+            anyhow::anyhow!("refusing to overwrite unparseable {}: {e}", shown.display())
+        })?;
+        let Some(ui) = root.get_mut("ui").and_then(TomlValue::as_table_mut) else {
+            return Ok(Edit::Keep(None));
+        };
+        if ui.get("permission_mode").and_then(TomlValue::as_str) != Some(written.as_str()) {
+            return Ok(Edit::Keep(None));
+        }
+        let contents = if let Ok(mut doc) = text.parse::<toml_edit::DocumentMut>() {
+            let mut change = TomlMap::new();
+            change.insert("permission_mode".into(), TomlValue::String(restore.clone()));
+            let table = doc["ui"]
+                .as_table_like_mut()
+                .ok_or_else(|| anyhow::anyhow!("expected a ui table"))?;
+            write_changed_keys(table, false, &TomlMap::new(), &change)?;
+            doc.to_string().into_bytes()
+        } else {
+            ui.insert("permission_mode".into(), TomlValue::String(restore.clone()));
+            toml::to_string_pretty(&root)?.into_bytes()
+        };
+        let hash = super::self_writes::sha256_hex(&contents);
+        Ok(Edit::Replace {
+            contents,
+            value: Some(hash),
+        })
+    })
+    .await?;
     if let Some(h) = own {
         super::self_writes::record_own_write(&h);
     }

@@ -43,6 +43,7 @@ fn bash(exit_code: i32) -> BashOutput {
         output_file: String::new(),
         total_bytes: 0,
         output_delta: None,
+        cwd_after: None,
         was_bare_echo: false,
     }
 }

@@ -173,6 +173,11 @@ pub const LOCKDOWN_UNSET: &[(&str, &str)] = &[
         "no allow list is stricter than none; deny outranks allow",
     ),
     ("permission.ask", "the deny-every-tool rule outranks ask"),
+    (
+        "permission.block_writes_outside_working_directories",
+        "the deny-every-tool rule already refuses every write",
+    ),
+    ("auto_mode.ask_tools", "auto mode is off"),
     ("auto_mode.prompt_type", "auto mode is off"),
     ("auto_mode.classifier_model", "auto mode is off"),
     ("auto_mode.classify_timeout_ms", "auto mode is off"),
@@ -193,6 +198,7 @@ pub const LOCKDOWN_UNSET: &[(&str, &str)] = &[
     ("toolset.bash.login_shell_capture", "Bash is denied"),
     ("toolset.bash.find_bfs", "Bash is denied"),
     ("toolset.bash.grep_ugrep", "Bash is denied"),
+    ("toolset.disabled", "only removes tools; tools are denied"),
     (
         "toolset.ask_user_question.timeout_enabled",
         "no stricter value; tools are denied",
@@ -208,6 +214,18 @@ pub const LOCKDOWN_UNSET: &[(&str, &str)] = &[
     (
         "mcp.max_output_bytes",
         "MCP servers are refused by the policy engine",
+    ),
+    (
+        "mcp.tool_cache",
+        "MCP servers are refused by the policy engine",
+    ),
+    (
+        "mcp.lazy_start",
+        "MCP servers are refused by the policy engine",
+    ),
+    (
+        "network.use_system_proxy",
+        "connection routing only; neither value lets a tool run",
     ),
     (
         "hooks.*",
@@ -653,10 +671,15 @@ pub const REQUIREMENTS_BOOL_FEATURES: &[&str] = &[
     "repo_status_in_system_prompt",
     "terminal_theme",
     "peer_messaging",
+    "machine_peers",
     "subagent_model_inheritance",
+    "dashboard_registry",
+    "rewind_shell_snapshots",
     "image_gen",
     "image_edit",
     "video_gen",
+    "remote_control",
+    "idle_compaction",
 ];
 
 /// P183 round 6: the `[features]` bools read from requirements outside the feature registry, by fuigo-shell `resolve/*`
@@ -796,16 +819,28 @@ pub(crate) const TYPED_PINS: &[(&str, PinType)] = &[
     ("toolset.bash.login_shell_capture", PinType::Bool),
     ("toolset.bash.find_bfs", PinType::Bool),
     ("toolset.bash.grep_ugrep", PinType::Bool),
+    ("toolset.disabled", PinType::StrArray),
     ("toolset.ask_user_question.timeout_enabled", PinType::Bool),
     ("toolset.ask_user_question.timeout_secs", PinType::Int),
     ("mcp.startup_timeout_sec", PinType::Int),
     ("mcp.max_output_bytes", PinType::Int),
+    ("mcp.tool_cache", PinType::Bool),
+    ("mcp.lazy_start", PinType::Bool),
+    ("network.use_system_proxy", PinType::Bool),
     // Round 7 (Grok r4 H1): `[permission]` as fuigo-workspace reads it
     ("permission.deny", PinType::StrArray),
     ("permission.allow", PinType::StrArray),
     ("permission.ask", PinType::StrArray),
     ("permission.rules", PinType::PermissionRules),
+    // 1.0.51 (W-SEC-05, W-SEC-08): tighten-only keys fuigo-workspace reads from every config layer
+    (
+        "permission.block_writes_outside_working_directories",
+        PinType::Bool,
+    ),
+    ("auto_mode.ask_tools", PinType::StrArray),
     // Round 7 (Grok r4 H2, M4): `[hooks]` events as fuigo-hooks decodes them
+    // `[hooks] prompt_model` is a setting, not an event; first match wins, so it stays above the wildcard (R-215)
+    ("hooks.prompt_model", PinType::Str),
     ("hooks.*", PinType::HookEvent),
     // Round 7 (Grok r4 M5): Sentry is initialized from this flag
     ("diagnostics.error_reporting", PinType::Bool),
@@ -2699,6 +2734,30 @@ mod tests {
         assert!(validate_requirements_from(Some(sys.path()), None, Ok(None), None).is_ok());
     }
 
+    /// R-215: `[hooks] prompt_model` in an admin or user policy file starts, beside an event; a wrong type names the key.
+    #[test]
+    fn hooks_prompt_model_is_a_string_not_an_event() {
+        let event =
+            "[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"a.sh\"\n";
+        for file in ["managed_config.toml", "requirements.toml"] {
+            let check = |text: String| {
+                let sys = tempfile::tempdir().unwrap();
+                std::fs::write(sys.path().join(file), text).unwrap();
+                validate_requirements_from(Some(sys.path()), None, Ok(None), None)
+            };
+            let good = check(format!("[hooks]\nprompt_model = \"fleet\"\n{event}"));
+            assert!(good.is_ok(), "{file}: {good:?}");
+            for bad in ["true", "3", "[]"] {
+                let err = check(format!("[hooks]\nprompt_model = {bad}\n{event}"))
+                    .expect_err(file)
+                    .to_string();
+                assert!(err.contains("hooks.prompt_model"), "{file} {bad}: {err}");
+            }
+            let err = check("[hooks]\nStop = \"a.sh\"\n".to_owned()).expect_err(file);
+            assert!(err.to_string().contains("hooks.Stop"), "{file}: {err}");
+        }
+    }
+
     /// P183 round 7 (THE SWEEP): one table-driven test over every typed pin ([`TYPED_PINS`] and both `[features]` bool
     /// lists). One document with every pin in a legal shape starts; that document with any single pin replaced by a value of
     /// the wrong type refuses (MDM and system file, naming the key), and so does a user layer that declares fail_closed.
@@ -3871,7 +3930,7 @@ minimum_version = "not-a-version"
     #[test]
     fn requirements_and_policy_sources_readers_give_the_same_verdict_p183r12() {
         use crate::policy_sources::{PolicyLayerTier as T, policy_sources_at};
-        let toml_docs: [(&str, bool); 9] = [
+        let toml_docs: [(&str, bool); 10] = [
             ("allow_managed_hooks_only = true\n", true),
             // a wrong-typed policy bool itself is accepted by the strict check on both paths (the engine then fails that key
             // closed to the engaging value); it is not a typed pin
@@ -3892,6 +3951,11 @@ minimum_version = "not-a-version"
                 false,
             ),
             (ENV_BOUND, false),
+            // W-CLI-28 (lane K): neither key is a typed pin; the engine fails the pin closed and the line reader is lenient
+            (
+                "allow_managed_status_line_only = \"no\"\n[status_line]\ntype = 1\n",
+                true,
+            ),
         ];
         for (name, tier) in [
             ("requirements.toml", T::SystemRequirements),
@@ -4359,4 +4423,49 @@ pub(crate) fn lockdown_notices_for_test(path: &Path) -> Vec<String> {
         .filter(|(p, _)| p == path)
         .map(|(_, m)| m.clone())
         .collect()
+}
+
+#[test]
+fn limit_failover_ignores_project_and_fuigo_config() {
+    const NAME: &str = "validation::limit_failover_ignores_project_and_fuigo_config";
+    if std::env::var_os("FUIGO_LIMIT_TEST_CHILD").is_some() {
+        let config = crate::config_layers::ConfigLayers::load()
+            .unwrap()
+            .effective_config_base();
+        assert_eq!(config["features"]["telemetry"].as_bool(), Some(false));
+        assert!(config.get("limits").is_none());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("repo");
+    std::fs::create_dir_all(project.join(".fuigo")).unwrap();
+    std::fs::write(
+        project.join(".fuigo/config.toml"),
+        "[limits]\nfailover_model='project'",
+    )
+    .unwrap();
+    assert!(
+        fuigo_test_support::env::child_command()
+            .args(["--exact", NAME])
+            .current_dir(project)
+            .env("FUIGO_LIMIT_TEST_CHILD", "1")
+            .env("FUIGO_HOME", dir.path())
+            .env(
+                "FUIGO_CONFIG",
+                r#"{"features":{"telemetry":false},"limits":{"failover_model":"overlay"}}"#
+            )
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn user_preset_slots_are_not_requirements_pins() {
+    for slot in 1..=10 {
+        for field in ["model", "effort", "permission_mode"] {
+            let path = ["presets".into(), slot.to_string(), field.into()];
+            assert!(pin_type(&path).is_none());
+        }
+    }
 }

@@ -48,6 +48,7 @@ fn test_actor_inner(
     let mut summary =
         crate::session::summary::SummaryGenerator::new(crate::session::summary::SummaryConfig {
             sampling_client,
+            auth_manager: None,
             model: String::new(),
             policy: Default::default(),
             session_id: info.id.to_string(),
@@ -72,6 +73,7 @@ fn test_actor_inner(
             search_index: crate::session::storage::search::SharedSearchIndex::never_indexed(),
             disk_full_tx,
             disk_full_notified: false,
+            save_failed_notified: Default::default(),
             retry_status_mirror: retry_status_mirror.clone(),
             dirty_files: Default::default(),
             pending_write_error: None,
@@ -1244,7 +1246,11 @@ async fn manual_rename_next_flush_does_not_revert_backend_title() {
         subagent_role: None,
         fork_context_source: None,
         subagent_depth: None,
+        agent_name: None,
+        workflow_child: None,
+        session_tool_policy: Default::default(),
         title_is_manual: None,
+        side_title: None,
     };
     let client =
         BackendClient::with_base_url(front.front(&server.origin())).with_auth_manager(auth);
@@ -1442,7 +1448,11 @@ async fn manual_after_auto_last_flush_is_manual() {
         subagent_role: None,
         fork_context_source: None,
         subagent_depth: None,
+        agent_name: None,
+        workflow_child: None,
+        session_tool_policy: Default::default(),
         title_is_manual: None,
+        side_title: None,
     };
     let client =
         BackendClient::with_base_url(front.front(&server.origin())).with_auth_manager(auth);
@@ -1556,7 +1566,11 @@ async fn auto_after_committed_manual_emits_no_set_title() {
         subagent_role: None,
         fork_context_source: None,
         subagent_depth: None,
+        agent_name: None,
+        workflow_child: None,
+        session_tool_policy: Default::default(),
         title_is_manual: None,
+        side_title: None,
     };
     let client =
         BackendClient::with_base_url(front.front(&server.origin())).with_auth_manager(auth);
@@ -1710,7 +1724,11 @@ async fn reset_title_to_auto_then_generated_title_is_adopted() {
         subagent_role: None,
         fork_context_source: None,
         subagent_depth: None,
+        agent_name: None,
+        workflow_child: None,
+        session_tool_policy: Default::default(),
         title_is_manual: Some(true),
+        side_title: None,
     };
     let client =
         BackendClient::with_base_url(front.front(&server.origin())).with_auth_manager(auth);
@@ -2806,4 +2824,206 @@ fn a_withheld_summary_is_still_listed() {
     .unwrap();
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert_eq!(listed[0].info.id, info.id);
+}
+
+/// F3-SNAP-13 (P-31): an append that fails for a reason other than a full disk tells the client once per file, on the
+/// `_fuigo` rail only (the standard-rail mirror would say the model request failed).
+#[tokio::test]
+async fn non_disk_full_append_failure_notifies_once_per_file() {
+    use crate::extensions::notification::RetryState;
+    let dir = tempfile::tempdir().unwrap();
+    let info = Info {
+        id: acp::SessionId::new("save-failed-once"),
+        cwd: "/test".into(),
+    };
+    let storage = Arc::new(JsonlStorageAdapter::with_update_append_probe(
+        dir.path().to_path_buf(),
+        |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+    ));
+    storage
+        .init_session(&info, default_model_id())
+        .await
+        .unwrap();
+    let (gateway_tx, mut gateway_rx) = mpsc::unbounded_channel::<fuigo_acp_lib::AcpClientMessage>();
+    let actor = test_actor_with_gateway(info.clone(), storage, GatewaySender::new(gateway_tx));
+    for text in ["one", "two"] {
+        actor
+            .handle
+            .tx
+            .send(PersistenceMsg::Update(neutral_update(&info, text)))
+            .unwrap();
+        assert!(flush_ack(&actor.handle).await.is_err());
+    }
+    assert!(!actor.handle.is_disk_full());
+    actor.stop().await;
+
+    let mut failed = Vec::new();
+    let mut standard_rail = 0;
+    while let Ok(msg) = gateway_rx.try_recv() {
+        match msg {
+            fuigo_acp_lib::AcpClientMessage::ExtNotification(args) => {
+                let v: serde_json::Value = serde_json::from_str(args.request.params.get()).unwrap();
+                failed.push(serde_json::from_value::<RetryState>(v["update"].clone()).unwrap());
+            }
+            fuigo_acp_lib::AcpClientMessage::SessionNotification(_) => standard_rail += 1,
+            _ => {}
+        }
+    }
+    match failed.as_slice() {
+        [
+            RetryState::Failed {
+                error_type,
+                message,
+                ..
+            },
+        ] => {
+            assert_eq!(error_type, "session_save_failed");
+            assert!(message.contains("updates.jsonl"), "{message}");
+        }
+        other => panic!("expected one save-failed notification, got {other:?}"),
+    }
+    assert_eq!(standard_rail, 0, "no standard-rail mirror");
+}
+
+/// R-268: a process that loads the session's file sends what the live process sends, turn for turn. The file still holds
+/// results the live process has cleared in memory (it is rewritten only after 1 MiB of them), the history is near half of
+/// the window, where counting those would decide differently, and the turns carry reminders.
+#[tokio::test]
+async fn a_session_loaded_from_its_file_sends_the_bytes_of_the_live_one() {
+    use crate::session::chat_persistence::ChannelChatPersistence;
+    use fuigo_chat_state::{
+        ChatPersistence, ChatStateActor, ChatStateHandle, NullChatPersistence, PruningConfig,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let info = Info {
+        id: acp::SessionId::new("r268-loaded-from-file"),
+        cwd: "/test".into(),
+    };
+    let storage = Arc::new(JsonlStorageAdapter::with_explicit_session_dir(
+        dir.path().to_path_buf(),
+    ));
+    storage
+        .init_session(&info, default_model_id())
+        .await
+        .unwrap();
+    let actor = test_actor(info, storage.clone());
+    let config = || fuigo_sampling_types::SamplingConfig {
+        context_window: std::num::NonZeroU64::new(50_000).unwrap(),
+        ..Default::default()
+    };
+    let spawn = |items: Vec<ConversationItem>, persistence: Box<dyn ChatPersistence>| {
+        ChatStateActor::spawn_with_pruning(
+            items,
+            config(),
+            PruningConfig::default(),
+            persistence,
+            mpsc::unbounded_channel().0,
+            tokio_util::sync::CancellationToken::new(),
+        )
+    };
+    let request = async |handle: &ChatStateHandle| {
+        let request = handle
+            .build_request(vec![], None, false, None, "c".into(), "r".into())
+            .await
+            .unwrap();
+        serde_json::to_value(request.items).unwrap()
+    };
+    let live = spawn(
+        vec![],
+        Box::new(ChannelChatPersistence::new(actor.handle.tx.clone())),
+    );
+    let (mut file_was_fuller, mut trimmed) = (false, false);
+    for turn in 0..30usize {
+        live.increment_prompt_index();
+        live.push_user_message(ConversationItem::user(format!("q{turn}")));
+        live.push_user_message(ConversationItem::system_reminder("a reminder"));
+        live.push_assistant_response(ConversationItem::assistant_tool_calls(vec![
+            fuigo_sampling_types::ToolCall {
+                id: format!("call_{turn}").into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+        ]));
+        live.push_tool_result(ConversationItem::tool_result(
+            format!("call_{turn}"),
+            "x".repeat(8_000),
+        ));
+        let sent = request(&live).await;
+        flush_ack(&actor.handle).await.unwrap();
+
+        let on_disk = storage
+            .load_chat_history_from_dir(dir.path(), None)
+            .unwrap();
+        file_was_fuller |= serde_json::to_value(&on_disk).unwrap()
+            != serde_json::to_value(live.get_conversation().await).unwrap();
+        trimmed |= sent.to_string().contains("[…trimmed…]");
+        // As `spawn.rs` resumes: the loaded history, then a restore with the replayed prompt index.
+        let loaded = spawn(on_disk, Box::new(NullChatPersistence));
+        let mut snapshot = loaded.snapshot().await.unwrap();
+        snapshot.prompt_index = turn + 1;
+        loaded.restore_snapshot(snapshot);
+        assert_eq!(request(&loaded).await, sent, "turn {turn}");
+    }
+    assert!(
+        file_was_fuller,
+        "the file held results the live one cleared"
+    );
+    assert!(trimmed, "requests were trimmed");
+    actor.stop().await;
+}
+
+/// R-420 witness, through the persistence actor: a saved side answer shows the session; the first real prompt's title still wins,
+/// even with its counters already folded in.
+#[tokio::test]
+async fn r420_side_answer_summary_does_not_block_the_first_prompts_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let info = Info {
+        id: acp::SessionId::new("r420-actor"),
+        cwd: "/test".into(),
+    };
+    let storage = Arc::new(JsonlStorageAdapter::with_explicit_session_dir(
+        dir.path().to_path_buf(),
+    ));
+    storage
+        .init_session(&info, default_model_id())
+        .await
+        .unwrap();
+    let actor = test_actor(info.clone(), storage);
+    let entry: crate::session::persistence::BtwEntry = serde_json::from_value(serde_json::json!({
+        "btwSessionId": "btw-1",
+        "parentSessionId": info.id,
+        "askedAt": "2026-01-01T12:00:00Z",
+        "question": "what is the status?",
+        "answer": "fine",
+        "model": "test-model",
+        "success": true,
+    }))
+    .unwrap();
+    actor.handle.tx.send(PersistenceMsg::Btw(entry)).unwrap();
+    flush_ack(&actor.handle).await.unwrap();
+    let read = || -> crate::session::persistence::Summary {
+        serde_json::from_slice(&std::fs::read(dir.path().join("summary.json")).unwrap()).unwrap()
+    };
+    let after_side = read();
+    assert!(!after_side.is_unused_optimistic_husk());
+    assert_eq!(after_side.display_title(), "what is the status?");
+    assert_eq!(after_side.num_messages, 0);
+
+    actor
+        .handle
+        .tx
+        .send(PersistenceMsg::Update(neutral_update(&info, "real prompt")))
+        .unwrap();
+    actor
+        .handle
+        .tx
+        .send(PersistenceMsg::GeneratedTitle("Fix the build".into()))
+        .unwrap();
+    flush_ack(&actor.handle).await.unwrap();
+    let after_prompt = read();
+    assert_eq!(after_prompt.display_title(), "Fix the build");
+    assert_eq!(after_prompt.session_summary, "Fix the build");
+    assert!(!after_prompt.title_is_manual);
+    actor.stop().await;
 }

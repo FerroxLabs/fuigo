@@ -18,6 +18,7 @@ fuigo-token-estimation = { workspace = true }
 minijinja = { version = "2", features = ["custom_syntax"] }
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 regex = { workspace = true }
+semver = { workspace = true }
 serde = { workspace = true }
 serde_yaml = { workspace = true }
 serde_json = { workspace = true }

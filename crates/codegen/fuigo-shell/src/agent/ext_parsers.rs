@@ -14,6 +14,17 @@ pub(super) fn parse_queue_edit_command(
     params: &serde_json::Value,
     owner: Option<String>,
 ) -> Option<SessionCommand> {
+    let edited_prompt = |text: &str| {
+        let text = text.to_owned();
+        let flag = |key: &str| params.get(key).and_then(serde_json::Value::as_bool) == Some(true);
+        if flag("sendAsText") && flag("dictated") {
+            crate::extensions::prompt_meta::PromptText::dictated(text)
+        } else if flag("sendAsText") {
+            crate::extensions::prompt_meta::PromptText::literal(text)
+        } else {
+            text.into()
+        }
+    };
     match method {
         "fuigo/queue/remove" => {
             let id = params.get("id").and_then(|v| v.as_str())?.to_string();
@@ -57,7 +68,7 @@ pub(super) fn parse_queue_edit_command(
                 .get("newText")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
-                .map(str::to_string);
+                .map(edited_prompt);
             Some(SessionCommand::InterjectQueuedPrompt {
                 id,
                 expected_version,
@@ -67,7 +78,7 @@ pub(super) fn parse_queue_edit_command(
         }
         "fuigo/queue/edit" => {
             let id = params.get("id").and_then(|v| v.as_str())?.to_string();
-            let new_text = params.get("newText").and_then(|v| v.as_str())?.to_string();
+            let new_text = edited_prompt(params.get("newText").and_then(|v| v.as_str())?);
             // `owner` is the resolved attribution
             // For edit it represents the most recent editor (recorded as `last_editor`), not the original enqueuer
             Some(SessionCommand::EditQueuedPrompt {
@@ -153,7 +164,7 @@ mod tests {
                 editor,
             }) => {
                 assert_eq!(id, "p9");
-                assert_eq!(new_text, "replacement text");
+                assert_eq!(new_text.text, "replacement text");
                 assert_eq!(editor.as_deref(), Some("fuigo-vscode"));
             }
             _ => panic!("expected EditQueuedPrompt"),
@@ -216,7 +227,10 @@ mod tests {
         });
         match parse_queue_edit_command("fuigo/queue/interject", &p, None) {
             Some(SessionCommand::InterjectQueuedPrompt { new_text, .. }) => {
-                assert_eq!(new_text.as_deref(), Some("edited"));
+                assert_eq!(
+                    new_text.as_ref().map(|text| text.text.as_str()),
+                    Some("edited")
+                );
             }
             _ => panic!("expected InterjectQueuedPrompt"),
         }

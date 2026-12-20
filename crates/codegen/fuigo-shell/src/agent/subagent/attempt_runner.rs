@@ -107,6 +107,7 @@ pub(super) async fn run_one_turn_attempt(
     }
     let turn_started_at = chrono::Utc::now().to_rfc3339();
     let _ = input.child_handle.cmd_tx.send(SessionCommand::Prompt {
+        peer_terminal: None,
         prompt_id: child_prompt_id.clone(),
         prompt_blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(
             input.task_prompt_text.to_owned(),

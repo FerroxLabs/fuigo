@@ -17,6 +17,7 @@ pub fn is_context_length_error(message: &str) -> bool {
         || m.contains("maximum allowed number of bytes")
         || (m.contains("current message") && m.contains("exceeds budget"))
         || is_anchored(&m, "request too large")
+        || is_anchored(&m, "exceeded model token limit")
         || has_size_slug(&m)
         || has_rendered_413_phrase(&m)
         || has_input_length_pair(&m)
@@ -89,6 +90,8 @@ mod tests {
             "compact failed: 413: Request too large",
             "API error (status 429 Too Many Requests): Request too large for model",
             "request_too_large: request rejected",
+            "exceeded model token limit: 262144",
+            "API error (status 400 Bad Request): exceeded model token limit: 262144",
         ] {
             assert!(is_context_length_error(msg), "should match: {msg}");
         }
@@ -103,6 +106,7 @@ mod tests {
             "metadata value exceeds the maximum allowed length (512 characters)",
             // Echoed prose: mid-sentence, no start/": " anchor.
             "invalid_request_error: field description says request too large sometimes",
+            "invalid_request_error: user quoted exceeded model token limit: 262144 in prose",
             // Echoed 413 reason phrases without a "413" in the message.
             "invalid_request_error: user note says the payload too large banner is confusing",
             "invalid_request_error: field description mentions a content too large warning",

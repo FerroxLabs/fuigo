@@ -1,8 +1,14 @@
+use std::io::Write as _;
+
 use anyhow::Result;
 use clap::Subcommand;
 use fuigo_shell::agent::config::Config as AgentConfig;
 use fuigo_shell::auth::{AuthManager, try_ensure_fresh_auth};
 use fuigo_shell::session::merge::MergedSession;
+use fuigo_shell::session::persistence::{
+    DeleteSessionError, MAX_TITLE_SCALARS, delete_session_history_with_confirmation,
+    sanitize_rename_title,
+};
 use fuigo_shell::util::fuigo_home::fuigo_home;
 #[derive(Debug, clap::Args, Clone)]
 pub struct SessionsArgs {
@@ -122,11 +128,7 @@ pub async fn run(args: SessionsArgs, agent_config: &AgentConfig) -> Result<()> {
                 resp.results.iter().map(|r| r.session_id.as_str()).collect();
 
             for hit in &resp.results {
-                let title = if hit.title.is_empty() {
-                    "(untitled)"
-                } else {
-                    &hit.title
-                };
+                let title = title_cell(&hit.title, MAX_TITLE_SCALARS);
                 let time = chrono::DateTime::from_timestamp(hit.updated_at_unix, 0)
                     .map(|dt| {
                         dt.with_timezone(&chrono::Local)
@@ -140,7 +142,10 @@ pub async fn run(args: SessionsArgs, agent_config: &AgentConfig) -> Result<()> {
                     hit.score,
                     fuigo_tty_utils::untrusted(time),
                     fuigo_tty_utils::untrusted(title),
-                    fuigo_tty_utils::untrusted(hit.snippet.as_deref().unwrap_or(""))
+                    fuigo_tty_utils::untrusted(listing_text(
+                        hit.snippet.as_deref().unwrap_or(""),
+                        usize::MAX
+                    ))
                 );
             }
 
@@ -153,11 +158,7 @@ pub async fn run(args: SessionsArgs, agent_config: &AgentConfig) -> Result<()> {
                 if local_ids.contains(r.session_id.as_str()) {
                     continue;
                 }
-                let title = if r.summary.is_empty() {
-                    "(untitled)"
-                } else {
-                    &r.summary
-                };
+                let title = title_cell(&r.summary, MAX_TITLE_SCALARS);
                 let time = chrono::DateTime::parse_from_rfc3339(&r.updated_at)
                     .map(|dt| {
                         dt.with_timezone(&chrono::Local)
@@ -165,13 +166,7 @@ pub async fn run(args: SessionsArgs, agent_config: &AgentConfig) -> Result<()> {
                             .to_string()
                     })
                     .unwrap_or_default();
-                let snippet: String = r
-                    .first_prompt
-                    .as_deref()
-                    .unwrap_or("")
-                    .chars()
-                    .take(80)
-                    .collect();
+                let snippet = listing_text(r.first_prompt.as_deref().unwrap_or(""), SNIPPET_CHARS);
                 fuigo_tty_utils::cli_println!(
                     "{} (remote)  {}\n  {}\n  {}",
                     fuigo_tty_utils::untrusted(&r.session_id),
@@ -194,14 +189,32 @@ pub async fn run(args: SessionsArgs, agent_config: &AgentConfig) -> Result<()> {
             // Pass `cwd = None` so the session is found by id regardless of which workspace it was created in
             // The local delete still uses the resolved per-session cwd
             // No search handle: the eviction inside prunes the row from another process's index, so a delete never needs one of its own
-            let deletion = fuigo_shell::session::persistence::delete_session_history(
-                &id,
-                None,
-                needs_remote,
-                auth_manager.clone(),
-                None,
-            )
-            .await?;
+            let delete = |confirmed| {
+                delete_session_history_with_confirmation(
+                    &id,
+                    None,
+                    needs_remote,
+                    auth_manager.clone(),
+                    None,
+                    confirmed,
+                )
+            };
+            let deletion = match delete(false).await {
+                Err(DeleteSessionError::OwnerUnknown) => {
+                    fuigo_tty_utils::cli_print!("{} [y/N] ", DeleteSessionError::OwnerUnknown);
+                    std::io::stdout().flush()?;
+                    let mut answer = String::new();
+                    if std::io::stdin().read_line(&mut answer)? == 0 {
+                        anyhow::bail!("Stdin closed before confirmation. Nothing was deleted.");
+                    }
+                    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                        fuigo_tty_utils::cli_println!("Cancelled.");
+                        return Ok(());
+                    }
+                    delete(true).await?
+                }
+                result => result?,
+            };
 
             if deletion.any_removed() {
                 fuigo_tty_utils::cli_println!(
@@ -218,6 +231,30 @@ pub async fn run(args: SessionsArgs, agent_config: &AgentConfig) -> Result<()> {
     }
 
     Ok(())
+}
+
+const LIST_SUMMARY_CHARS: usize = 50;
+/// Remote first-prompt snippets only; a local hit is already an FTS window around the match, kept whole.
+const SNIPPET_CHARS: usize = 80;
+
+/// The one cleaner for every title and snippet `sessions list` and `sessions search` print: whitespace runs (newlines
+/// included) become one space, then the session-title sanitizer drops escape sequences and controls, then the cap.
+fn listing_text(raw: &str, max_chars: usize) -> String {
+    let flat = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    sanitize_rename_title(&flat)
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+/// A search hit's title cell; blank after cleaning reads `(untitled)`.
+fn title_cell(raw: &str, max_chars: usize) -> String {
+    let title = listing_text(raw, max_chars);
+    if title.is_empty() {
+        "(untitled)".to_owned()
+    } else {
+        title
+    }
 }
 
 /// Print sessions grouped by worktree label, preserving the original table format with a `Label: <label>` header before each group.
@@ -248,18 +285,18 @@ fn print_sessions_grouped(sessions: &[MergedSession]) {
         fuigo_tty_utils::cli_println!("\n{}", fuigo_tty_utils::untrusted(label_line));
         fuigo_tty_utils::cli_println!("{header}");
         for s in members {
-            let first_line;
-            let summary: &str = if !s.summary.is_empty() {
-                &s.summary
-            } else if let Some(ref fp) = s.first_prompt
-                && let Some(line) = fp.lines().find(|l| !l.trim().is_empty())
-            {
-                first_line = line.trim().to_string();
-                &first_line
-            } else {
-                "(no summary)"
-            };
-            let truncated: String = summary.chars().take(50).collect();
+            let first_line = s
+                .first_prompt
+                .as_deref()
+                .and_then(|fp| fp.lines().find(|l| !l.trim().is_empty()))
+                .unwrap_or("");
+            let mut truncated = listing_text(&s.summary, LIST_SUMMARY_CHARS);
+            if truncated.is_empty() {
+                truncated = listing_text(first_line, LIST_SUMMARY_CHARS);
+            }
+            if truncated.is_empty() {
+                truncated = "(no summary)".to_owned();
+            }
             let created = &s.created_at[..s.created_at.len().min(10)];
             let updated = &s.updated_at[..s.updated_at.len().min(10)];
             fuigo_tty_utils::cli_println!(
@@ -279,5 +316,27 @@ fn print_sessions_grouped(sessions: &[MergedSession]) {
     }
     if let Some(members) = &none_group {
         print_group("(no label)", members);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// W-CLI-21: list and search clean titles and snippets through one function, escape sequences included.
+    #[test]
+    fn sessions_list_and_search_use_one_title_sanitizer() {
+        let dirty = "  \x1b[31mFix\x1b[0m the\nlogin\u{202e} bug ";
+        assert_eq!(listing_text(dirty, LIST_SUMMARY_CHARS), "Fix the login bug");
+        assert_eq!(title_cell(dirty, MAX_TITLE_SCALARS), "Fix the login bug");
+        assert_eq!(title_cell("\x1b[0m \n", MAX_TITLE_SCALARS), "(untitled)");
+        assert_eq!(listing_text("abcdef", 3), "abc");
+        assert_eq!(
+            listing_text(
+                "\x1b]8;;https://x.invalid\x1b\\link\x1b]8;;\x1b\\",
+                SNIPPET_CHARS
+            ),
+            "link"
+        );
     }
 }

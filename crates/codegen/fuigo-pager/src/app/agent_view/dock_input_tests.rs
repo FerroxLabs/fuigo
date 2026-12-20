@@ -408,6 +408,7 @@ fn dock_loop_meta_includes_cadence_and_next_trigger() {
             human_schedule: "every 30 minutes".into(),
             created_at: std::time::Instant::now(),
             next_fire_at: Some(next),
+            paused: false,
             tag: "loop".into(),
             last_subagent_id: None,
         },
@@ -566,6 +567,7 @@ fn dock_with_workflow() -> AgentView {
             human_schedule: "every 5m".into(),
             created_at: std::time::Instant::now(),
             next_fire_at: None,
+            paused: false,
             tag: "loop".into(),
             last_subagent_id: None,
         },
@@ -948,6 +950,7 @@ fn clicking_hover_stop_cancels_scheduled_loop() {
             human_schedule: "every 5m".into(),
             created_at: std::time::Instant::now(),
             next_fire_at: None,
+            paused: false,
             tag: "loop".into(),
             last_subagent_id: None,
         },
@@ -967,6 +970,102 @@ fn clicking_hover_stop_cancels_scheduled_loop() {
         outcome,
         InputOutcome::Action(Action::CancelScheduledTask(id)) if id == "loop-1"
     ));
+}
+
+#[test]
+fn scheduled_watcher_keys_route_pause_resume_and_run() {
+    use fuigo_shell::extensions::task::SchedulerControl;
+    let mut agent = make_agent();
+    agent.session.scheduled_tasks.insert(
+        "loop-1".into(),
+        crate::app::agent::ScheduledTaskInfo {
+            task_id: "loop-1".into(),
+            prompt: "check CI".into(),
+            human_schedule: "every 5m".into(),
+            created_at: std::time::Instant::now(),
+            next_fire_at: None,
+            paused: false,
+            tag: "loop".into(),
+            last_subagent_id: None,
+        },
+    );
+    agent.dock_shown = true;
+    agent.dock_on = true;
+    agent.dock_cursor = agent
+        .dock_items()
+        .iter()
+        .position(|item| matches!(item, DockItem::Row(Section::Watchers, _)))
+        .unwrap();
+    let press = |c| key(KeyCode::Char(c), KeyModifiers::NONE);
+    assert!(matches!(agent.handle_dock_key(&press('p')),
+        InputOutcome::Action(Action::ControlScheduler(SchedulerControl::Pause { id })) if id == "loop-1"));
+    agent
+        .session
+        .scheduled_tasks
+        .get_mut("loop-1")
+        .unwrap()
+        .paused = true;
+    assert!(matches!(agent.handle_dock_key(&press('p')),
+        InputOutcome::Action(Action::ControlScheduler(SchedulerControl::Resume { id })) if id == "loop-1"));
+    assert!(matches!(agent.handle_dock_key(&press('r')),
+        InputOutcome::Action(Action::ControlScheduler(SchedulerControl::Run { id })) if id == "loop-1"));
+}
+
+#[test]
+fn scheduled_row_keys_in_the_tasks_pane_route_pause_resume_and_run() {
+    use crate::views::tasks_pane::TaskEntry;
+    use fuigo_shell::extensions::task::SchedulerControl;
+    let registry = ActionRegistry::defaults();
+    let mut agent = make_agent();
+    agent.session.scheduled_tasks.insert(
+        "loop-1".into(),
+        crate::app::agent::ScheduledTaskInfo {
+            task_id: "loop-1".into(),
+            prompt: "check CI".into(),
+            human_schedule: "every 5m".into(),
+            created_at: std::time::Instant::now(),
+            next_fire_at: None,
+            paused: false,
+            tag: "loop".into(),
+            last_subagent_id: None,
+        },
+    );
+    agent.tasks.sync(
+        &Default::default(),
+        &Default::default(),
+        &agent.session.scheduled_tasks,
+        None,
+        &Default::default(),
+        &[],
+    );
+    for _ in 0..10 {
+        if matches!(
+            agent.tasks.selected_entry(),
+            Some(TaskEntry::Scheduled { .. })
+        ) {
+            break;
+        }
+        agent
+            .tasks
+            .handle_key(&key(KeyCode::Down, KeyModifiers::NONE));
+    }
+    assert!(matches!(
+        agent.tasks.selected_entry(),
+        Some(TaskEntry::Scheduled { task_id, .. }) if task_id == "loop-1"
+    ));
+    let press = |c| key(KeyCode::Char(c), KeyModifiers::NONE);
+    assert!(matches!(agent.handle_bg_tasks_key(&press('p'), &registry),
+        InputOutcome::Action(Action::ControlScheduler(SchedulerControl::Pause { id })) if id == "loop-1"));
+    agent
+        .session
+        .scheduled_tasks
+        .get_mut("loop-1")
+        .unwrap()
+        .paused = true;
+    assert!(matches!(agent.handle_bg_tasks_key(&press('p'), &registry),
+        InputOutcome::Action(Action::ControlScheduler(SchedulerControl::Resume { id })) if id == "loop-1"));
+    assert!(matches!(agent.handle_bg_tasks_key(&press('r'), &registry),
+        InputOutcome::Action(Action::ControlScheduler(SchedulerControl::Run { id })) if id == "loop-1"));
 }
 
 #[test]
@@ -2065,6 +2164,7 @@ fn click_opens_a_linked_loop_and_ignores_an_unlinked_one() {
             human_schedule: "every 5m".into(),
             created_at: std::time::Instant::now(),
             next_fire_at: None,
+            paused: false,
             tag: "loop".into(),
             last_subagent_id: Some("sa-child-1".into()),
         },

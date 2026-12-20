@@ -167,13 +167,14 @@ fn s1_6_a_body_at_the_cap_is_one_wrapper_and_one_byte_over_is_refused_by_validat
 }
 
 #[test]
-fn flag_is_off_by_default_and_the_test_hook_restores_it() {
-    assert!(!peer_messaging_enabled(), "peer_messaging defaults to off");
+fn flag_is_on_by_default_and_the_test_hook_restores_it() {
+    // F1 lane A: on by default since 1.0.51.
+    assert!(peer_messaging_enabled(), "peer_messaging defaults to on");
     {
-        let _on = force_peer_messaging_for_test(true);
-        assert!(peer_messaging_enabled());
+        let _off = force_peer_messaging_for_test(false);
+        assert!(!peer_messaging_enabled());
     }
-    assert!(!peer_messaging_enabled());
+    assert!(peer_messaging_enabled());
 }
 
 /// Round 2, item 3: every interpolated attribute value (including `hop`) is typed or escaped. No value can carry a raw `"`,
@@ -214,11 +215,12 @@ fn r2_no_attribute_value_can_carry_quote_angle_ampersand_or_newline() {
     assert!(out.contains("hop=\"4294967295\""), "{out}");
 }
 
-/// 8f finding 6: the managed pin beats the environment override and the config file; env works for tests; default off.
+/// 8f finding 6: the managed pin beats the environment override and the config file; env works for tests; default on (1.0.51).
 #[test]
-fn xs_p8f_flag_resolution_pin_then_env_then_config_then_default_off() {
+fn xs_p8f_flag_resolution_pin_then_env_then_config_then_default_on() {
     use fuigo_config_types::FeatureSources as S;
-    assert!(!super::resolve_peer_messaging(S::default()), "default off");
+    // F1 lane A: the default is on since 1.0.51; every tier still beats it.
+    assert!(super::resolve_peer_messaging(S::default()), "default on");
     assert!(
         !super::resolve_peer_messaging(S {
             config: Some(true),

@@ -18,7 +18,7 @@ steps:
     timeout_ms: 20000
   - action: paste_image_paths
     images: [corrupt_image]
-  - action: assert_contains
+  - action: wait_for_text
     text: "Image #1"
   - action: drop_text_prompt
     text: "Describe the image."

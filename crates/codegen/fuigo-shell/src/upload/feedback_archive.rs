@@ -886,7 +886,7 @@ mod tests {
         const KEY: &str = "p113-FAKE-held-first-party-key-5e1f";
         const LEGACY: &str = "p113-FAKE-held-legacy-key-8a2c";
         if std::env::var("P113_CHILD_TEST").as_deref() != Ok(NAME) {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = fuigo_test_support::env::child_command()
                 .arg(NAME)
                 .args(["--test-threads=1", "--nocapture"])
                 .env("P113_CHILD_TEST", NAME)

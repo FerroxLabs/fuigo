@@ -18,6 +18,12 @@ mod s1_outside_tests;
 #[path = "s1_generic_diff_tests.rs"]
 mod s1_generic_diff_tests;
 
+#[path = "w_sec_tests.rs"]
+mod w_sec_tests;
+
+#[path = "sessfence_tests.rs"]
+mod sessfence_tests;
+
 async fn decide(
     handle: &PermissionHandle,
     access: AccessKind,

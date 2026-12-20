@@ -137,6 +137,7 @@ fn collapsed_turn_marker_keeps_gap_from_collapsed_neighbors() {
     state.push_block(tool_block("wait two"));
     let marker = state.push_block(RenderBlock::session_event(SessionEvent::TurnCompleted {
         elapsed: Some(Duration::from_secs(3)),
+        tokens: None,
     }));
     state
         .get_by_id_mut(marker)
@@ -2320,4 +2321,140 @@ fn paint_window_extends_through_offscreen_verb_group_members() {
     );
     assert_eq!(content_y0, virtual_y[range.start]);
     assert_eq!(range.end, header + 50);
+}
+
+/// W-TUI-40: at narrow widths (12 to 20), after a bulk load of word-wrapping replies (estimated heights) and a verb group
+/// of long wrapped paths, every entry the layout measured holds its exact wrapped height, and the group header row is present.
+#[test]
+fn w_tui_40_narrow_widths_keep_wrapped_rows_and_group_header() {
+    let _theme = pin_theme();
+    crate::appearance::cache::set_group_tool_verbs(true);
+    crate::appearance::cache::set_show_thinking_blocks(false);
+    for width in 12u16..=20 {
+        let mut state = bulk_load_wrapping(40);
+        let header = state.len();
+        state.push_block(RenderBlock::read(
+            "/very/long/path/to/some/deeply/nested/file_name.rs",
+            None,
+        ));
+        state.push_block(RenderBlock::read("/another/long/path/b.rs", None));
+        state.push_block(RenderBlock::agent_message(
+            "after the run, another long wrapped line of prose",
+        ));
+        state.prepare_layout(width, 10);
+
+        let layouts = state.get_cached_entry_layouts().unwrap().to_vec();
+        assert!(
+            layouts[header].verb_group_header,
+            "width {width}: header present"
+        );
+        assert_eq!(layouts[header].height, 1, "width {width}: one header row");
+        assert_eq!(
+            layouts[header + 1].height,
+            0,
+            "width {width}: member folded"
+        );
+        let mut checked = 0;
+        for idx in (0..state.len()).filter(|&i| i < header || i > header + 1) {
+            if measured_at(&state, idx) {
+                checked += 1;
+                assert_eq!(
+                    layouts[idx].height,
+                    exact_height(&state, idx, width),
+                    "width {width}: entry {idx} measured height == exact wrapped height"
+                );
+            }
+        }
+        assert!(checked >= 2, "width {width}: the visible tail was measured");
+    }
+}
+
+/// W-TUI-82: a resume replays every reply as deferred chunks and then `finish_all_running`; that finish parses nothing.
+#[test]
+fn w_tui_82_replay_finish_all_running_defers_parses_to_layout() {
+    let _theme = pin_theme();
+    let parses = crate::scrollback::blocks::markdown_content::full_finish_parses;
+    let mut state = ScrollbackState::new();
+    state.begin_batch();
+    for i in 0..200 {
+        let id = state.push_block(RenderBlock::agent_message_streaming());
+        assert!(state.push_chunk_to_agent_deferred(id, &format!("reply **{i}**\nsecond line")));
+        state.running.insert(id);
+    }
+    let before = parses();
+    state.finish_all_running();
+    state.end_batch();
+    assert_eq!(parses() - before, 0, "finish_all_running parses nothing");
+    state.prepare_layout(80, 20);
+    let last = state.len() - 1;
+    assert_eq!(
+        state.get_cached_entry_height(last).unwrap(),
+        exact_height(&state, last, 80),
+        "a deferred reply still lays out exactly"
+    );
+}
+
+/// W-TUI-82 with fences and tables: the `[Copy]` row estimate for a pending finish reads the source, so a replayed
+/// reply holding a fenced block (4th) or a table (5th) is not parsed by the first layout unless it is measured.
+#[test]
+fn w_tui_82_fenced_and_table_replies_are_not_parsed_by_the_first_layout() {
+    let _theme = pin_theme();
+    let parses = crate::scrollback::blocks::markdown_content::full_finish_parses;
+    let mut state = ScrollbackState::new();
+    state.begin_batch();
+    for i in 0..200 {
+        let text = match i {
+            3 => "intro\n\n```rust\nlet a = 1;\n```\n".to_string(),
+            4 => "intro\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n".to_string(),
+            _ => format!("reply **{i}**\nsecond line"),
+        };
+        let id = state.push_block(RenderBlock::agent_message_streaming());
+        assert!(state.push_chunk_to_agent_deferred(id, &text));
+        state.running.insert(id);
+    }
+    let before = parses();
+    state.finish_all_running();
+    state.end_batch();
+    state.prepare_layout(80, 20);
+    assert!(!measured_at(&state, 3) && !measured_at(&state, 4));
+    let measured = (0..state.len()).filter(|&i| measured_at(&state, i)).count();
+    assert_eq!(
+        parses() - before,
+        measured,
+        "the fenced and table replies stay unparsed until measured"
+    );
+}
+
+/// W-TUI-82: replay plus the first layout parse no off-screen reply; only the on-screen entries the layout measures parse.
+/// The replies carry inline code, which is not a code block, so the `[Copy]` row count needs no parse either.
+#[test]
+fn w_tui_82_first_layout_parses_only_measured_replies() {
+    let _theme = pin_theme();
+    let parses = crate::scrollback::blocks::markdown_content::full_finish_parses;
+    let mut state = ScrollbackState::new();
+    state.begin_batch();
+    for i in 0..200 {
+        let id = state.push_block(RenderBlock::agent_message_streaming());
+        assert!(
+            state.push_chunk_to_agent_deferred(
+                id,
+                &format!("reply `{i}` with **bold**\nsecond line")
+            )
+        );
+        state.running.insert(id);
+    }
+    let before = parses();
+    state.finish_all_running();
+    state.end_batch();
+    state.prepare_layout(80, 20);
+    let measured = (0..state.len()).filter(|&i| measured_at(&state, i)).count();
+    assert!(
+        measured < 50,
+        "only the visible tail (plus overscan) is measured: {measured}"
+    );
+    assert_eq!(
+        parses() - before,
+        measured,
+        "replay and the first layout parse only the measured replies"
+    );
 }

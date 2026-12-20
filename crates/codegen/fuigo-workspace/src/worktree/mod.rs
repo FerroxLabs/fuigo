@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
+use fuigo_fast_worktree::db::RemovalOwner;
 use fuigo_fast_worktree::{BtrfsDelegate, IgnoredFilesMode, WorkingTreeMode, WorktreeBuilder};
 use git2::{DiffOptions, Oid, Repository};
 use serde::{Deserialize, Serialize};
@@ -1026,7 +1027,7 @@ pub fn touch_worktree_for_cwd(cwd: &str) {
 // ============================================================================
 
 /// Refuse a ref or typed name that git would parse as an option, before any path is resolved or work started.
-fn validate_request_operands(git_ref: Option<&str>, label: Option<&str>) -> Result<()> {
+pub fn validate_request_operands(git_ref: Option<&str>, label: Option<&str>) -> Result<()> {
     if let Some(git_ref) = git_ref {
         fuigo_fast_worktree::validate_git_ref(git_ref).map_err(|e| anyhow::anyhow!("{e}"))?;
     }
@@ -1070,6 +1071,7 @@ pub async fn prepare_worktree_creation(req: &CreateWorktreeRequest) -> PrepareWo
     if is_worktree_in_progress(&req.session_id).await {
         return PrepareWorktreeResult {
             response: Ok(CreateWorktreeResponse::Creating {
+                hook_owned: false,
                 session_id: req.session_id.clone(),
                 worktree_path: worktree_path.clone(),
                 source_git_root,
@@ -1084,6 +1086,7 @@ pub async fn prepare_worktree_creation(req: &CreateWorktreeRequest) -> PrepareWo
             .unwrap_or_default();
         return PrepareWorktreeResult {
             response: Ok(CreateWorktreeResponse::Exists {
+                hook_owned: false,
                 session_id: req.session_id.clone(),
                 worktree_path,
                 commit,
@@ -1108,6 +1111,7 @@ pub async fn prepare_worktree_creation(req: &CreateWorktreeRequest) -> PrepareWo
     // The async entrypoint owns it; `prepare` only reads it
     PrepareWorktreeResult {
         response: Ok(CreateWorktreeResponse::Creating {
+            hook_owned: false,
             session_id: req.session_id.clone(),
             worktree_path,
             source_git_root,
@@ -1439,11 +1443,22 @@ pub(crate) fn removal_refusal(
         ));
     }
     if exists {
+        if record.is_some_and(|record| record.workflow_copy_replaced(path)) {
+            return Some(format!(
+                "{shown}: the folder there is not the one Fuigo made; refusing to remove it"
+            ));
+        }
         let git_entry = canonical.join(".git");
         let bare = canonical.join("HEAD").is_file()
             && canonical.join("objects").is_dir()
             && canonical.join("refs").is_dir();
-        if git_entry.is_dir() || bare {
+        // A standalone copy has a `.git` folder of its own: Fuigo's record of it, at this very path and in its own
+        // folder, is what tells it from a repository of the user's.
+        let own_copy =
+            record.is_some_and(|r| {
+                r.path == canonical && r.source_repo != canonical && r.is_original_copy()
+            }) && fuigo_fast_worktree::path_under_managed_worktree_roots(&canonical, fuigo_home);
+        if bare || (git_entry.is_dir() && !own_copy) {
             return Some(format!(
                 "{shown} is a git repository, not a linked worktree; refusing to remove it"
             ));
@@ -1495,30 +1510,83 @@ pub(crate) fn removal_refusal(
     None
 }
 
+pub fn hook_removal_notice(path: &Path) -> String {
+    format!(
+        "Fuigo did not delete {}; a WorktreeCreate hook made it. Remove it yourself, or add a WorktreeRemove hook.",
+        path.display()
+    )
+}
+
+pub fn resolve_remove_worktree(
+    req: &RemoveWorktreeRequest,
+) -> Result<(String, Option<RemovalOwner>)> {
+    let (path, db) = match (&req.worktree_path, &req.id_or_path) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("exactly one of worktreePath or idOrPath must be set, not both")
+        }
+        (Some(path), None) => (path, open_db().ok()),
+        (None, Some(id)) => {
+            let db = open_db()?;
+            if !id.contains('/') {
+                // A stale candidate id must never fall back to a label or a relative path.
+                let candidate_id = id
+                    .strip_prefix("candidate-")
+                    .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok());
+                let record = if candidate_id {
+                    db.get_by_id(id)?
+                } else {
+                    db.get(id)?
+                };
+                if let Some(record) = record {
+                    return Ok((
+                        record.path.display().to_string(),
+                        Some(RemovalOwner::Ordinary(record)),
+                    ));
+                }
+                anyhow::ensure!(!candidate_id, "worktree not found: {id}");
+            }
+            (id, Some(db))
+        }
+        (None, None) => anyhow::bail!("either worktreePath or idOrPath must be set"),
+    };
+    let owner = match db {
+        Some(db) => db.worktree_for_removal(Path::new(path))?,
+        None => None,
+    };
+    let resolved = match &owner {
+        Some(RemovalOwner::Ordinary(record)) => req
+            .worktree_path
+            .clone()
+            .unwrap_or_else(|| record.path.display().to_string()),
+        Some(RemovalOwner::Hook(record)) => record.path.display().to_string(),
+        None => {
+            anyhow::ensure!(
+                req.worktree_path.is_some() || Path::new(path).exists(),
+                "worktree not found: {path}"
+            );
+            path.clone()
+        }
+    };
+    Ok((resolved, owner))
+}
+
 pub async fn remove_worktree(
     req: &RemoveWorktreeRequest,
     copy_context: &BackgroundCopyContext,
 ) -> Result<RemoveWorktreeResponse> {
-    let resolved = match (&req.worktree_path, &req.id_or_path) {
-        (Some(_), Some(_)) => {
-            anyhow::bail!("exactly one of worktreePath or idOrPath must be set, not both")
-        }
-        (Some(path), None) => path.clone(),
-        (None, Some(id)) => match resolve_worktree_by_id_or_path(id)? {
-            Some(p) => p.display().to_string(),
-            None => anyhow::bail!("worktree not found: {id}"),
-        },
-        (None, None) => anyhow::bail!("either worktreePath or idOrPath must be set"),
-    };
+    let (resolved, owner) = resolve_remove_worktree(req)?;
     let worktree_path = Path::new(&resolved);
+    let record = match owner {
+        Some(RemovalOwner::Hook(owner)) => anyhow::bail!("{}", hook_removal_notice(&owner.path)),
+        Some(RemovalOwner::Ordinary(record)) => Some(record),
+        None => None,
+    };
     let hand_deleted_source_repo: Option<std::path::PathBuf>;
 
     {
         let guarded = worktree_path.to_path_buf();
         let force = req.force;
-        let lookup = resolved.clone();
         let (refusal, source_repo) = tokio::task::spawn_blocking(move || {
-            let record = open_db().ok().and_then(|db| db.get(&lookup).ok().flatten());
             let refusal = removal_refusal(&guarded, force, record.as_ref(), &fuigo_home());
             // Only a folder that is already gone needs its git registration cleared by hand.
             let source_repo = record
@@ -1871,6 +1939,7 @@ pub async fn prepare_worktree_from_worktree(
     if is_worktree_in_progress(&req.new_session_id).await {
         return PrepareWorktreeResult {
             response: Ok(CreateWorktreeResponse::Creating {
+                hook_owned: false,
                 session_id: req.new_session_id.clone(),
                 worktree_path: worktree_path.clone(),
                 source_git_root: git_root_str,
@@ -1885,6 +1954,7 @@ pub async fn prepare_worktree_from_worktree(
             .unwrap_or_default();
         return PrepareWorktreeResult {
             response: Ok(CreateWorktreeResponse::Exists {
+                hook_owned: false,
                 session_id: req.new_session_id.clone(),
                 worktree_path,
                 commit,
@@ -1899,6 +1969,7 @@ pub async fn prepare_worktree_from_worktree(
     // The async entrypoint owns it; `prepare` only reads it
     PrepareWorktreeResult {
         response: Ok(CreateWorktreeResponse::Creating {
+            hook_owned: false,
             session_id: req.new_session_id.clone(),
             worktree_path,
             source_git_root: git_root_str,
@@ -2240,6 +2311,7 @@ pub async fn create_worktree_from_worktree_sync(
             .await
             .ok();
         return Ok(CreateWorktreeFromWorktreeResponse {
+            hook_owned: false,
             status: "exists".to_string(),
             new_session_id: req.new_session_id.clone(),
             worktree_path: worktree_path_str,
@@ -2357,6 +2429,7 @@ pub async fn create_worktree_from_worktree_sync(
     };
 
     Ok(CreateWorktreeFromWorktreeResponse {
+        hook_owned: false,
         status: "created".to_string(),
         new_session_id: req.new_session_id.clone(),
         worktree_path: report.worktree_path.to_string_lossy().to_string(),
@@ -2620,6 +2693,7 @@ pub async fn create_jj_workspace(
     if tokio::fs::metadata(&dest).await.is_ok() {
         let commit = jj_commit_id(Path::new(&dest)).await;
         return Ok(CreateWorktreeFromWorktreeResponse {
+            hook_owned: false,
             status: "exists".to_string(),
             new_session_id: req.new_session_id.clone(),
             worktree_path: dest,
@@ -2654,6 +2728,7 @@ pub async fn create_jj_workspace(
     tracing::info!(dest = %dest, commit = ?commit, "jj workspace created");
 
     Ok(CreateWorktreeFromWorktreeResponse {
+        hook_owned: false,
         status: "created".to_string(),
         new_session_id: req.new_session_id.clone(),
         worktree_path: dest,
@@ -2710,6 +2785,9 @@ pub struct ResumeSessionInWorktreeRequest {
     /// When set, the worktree is a clean checkout of this ref (dirty overlay is ignored).
     #[serde(default)]
     pub git_ref: Option<String>,
+    /// `/fork --at N`: keep prompts `0..=target_prompt_index` (0-based, inclusive) in the forked session. `None` copies everything.
+    #[serde(default)]
+    pub target_prompt_index: Option<usize>,
     /// The request's `_meta` (1.0.36 item a: the launch policy key and hash a governed source requires to fork).
     #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<serde_json::Map<String, serde_json::Value>>,
@@ -2719,6 +2797,8 @@ pub struct ResumeSessionInWorktreeRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResumeSessionInWorktreeResponse {
+    #[serde(default)]
+    pub hook_owned: bool,
     /// The *forked* session ID (not the original); load this in the worktree.
     pub session_id: String,
     pub worktree_path: String,
@@ -3911,6 +3991,47 @@ mod tests {
         async fn send_worktree_status(&self, progress: WorktreeStatus) {
             self.statuses.lock().unwrap().push(progress);
         }
+    }
+
+    #[tokio::test]
+    async fn r366_create_reports_hook_registration_conflict() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let _home = fuigo_test_support::FuigoHome::new();
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        let dest = temp.path().join("checkout");
+        std::fs::create_dir(&repo).unwrap();
+        fuigo_test_utils::git::init_git_repo(&repo);
+        std::fs::write(repo.join("tracked.txt"), "t").unwrap();
+        fuigo_test_utils::git::git_commit_all(&repo, "initial");
+        std::fs::create_dir(&dest).unwrap();
+        let db = open_db().unwrap();
+        db.register_hook_path(&dest, &repo, None).unwrap();
+        std::fs::remove_dir(&dest).unwrap();
+        let req = CreateWorktreeRequest {
+            source_path: repo.to_string_lossy().into_owned(),
+            worktree_path: Some(dest.to_string_lossy().into_owned()),
+            session_id: "r366-create".into(),
+            copy_mode: WorktreeCopyMode::Dirty,
+            git_ref: None,
+            copy_ignored_in_background: false,
+            ignored_skip_patterns: vec![],
+            worktree_type: None,
+            label: None,
+            grove_worktree: None,
+        };
+        let notifier = RecordingNotifier::default();
+        create_worktree_async(req, notifier.clone(), BackgroundCopyContext::new()).await;
+        let statuses = notifier.statuses.lock().unwrap();
+        assert!(
+            matches!(statuses.last(), Some(WorktreeStatus::Error { message, .. })
+                if message.contains("overlaps a folder made by a WorktreeCreate hook")),
+            "{statuses:?}"
+        );
+        assert!(db.hook_path(&dest).unwrap().is_some());
+        assert!(db.get(dest.to_str().unwrap()).unwrap().is_none());
     }
 
     fn run_ignored_copy_with(block_dest_file: bool) -> Vec<WorktreeStatus> {

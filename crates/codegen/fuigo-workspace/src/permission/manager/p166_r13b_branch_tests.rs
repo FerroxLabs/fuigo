@@ -471,7 +471,7 @@ fn p166_r13b_poisoned_parent_environment_is_ignored() {
     git(&tracked, &["commit", "-q", "-m", "m"]);
     let scratch = tempfile::tempdir().unwrap();
     let marker = scratch.path().join("marker");
-    let out = Command::new(std::env::current_exe().unwrap())
+    let out = fuigo_test_support::env::child_command()
         .args([
             "p166_r13b_poisoned_env_child",
             "--nocapture",

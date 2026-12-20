@@ -164,7 +164,11 @@ impl ChatStateActor {
                 commit,
                 reply,
             } => {
-                let result = if epoch != self.compaction_epoch || cancel.is_cancelled() {
+                let result = if epoch != self.compaction_epoch {
+                    Err(std::io::Error::other(
+                        crate::commands::StaleCompactionCandidate,
+                    ))
+                } else if cancel.is_cancelled() {
                     Err(std::io::Error::other(
                         "stale or cancelled compaction candidate",
                     ))
@@ -333,6 +337,32 @@ impl ChatStateActor {
                 }
                 let _ = reply.send(result);
             }
+            ChatStateCommand::ReplaceConversationForRewind {
+                epoch,
+                rewound,
+                reply,
+            } => {
+                let result = if epoch != self.compaction_epoch {
+                    Err(std::io::Error::other(crate::commands::HistoryMovedOn))
+                } else {
+                    // Hold serialization through the disk acknowledgement, as CommitCompaction does.
+                    match self
+                        .persistence
+                        .replace_history_and_ack(&rewound.items)
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err(std::io::Error::other(
+                            "chat history replacement acknowledgement lost",
+                        )),
+                    }
+                };
+                if result.is_ok() {
+                    self.apply_rewound_conversation(rewound);
+                    self.compaction_epoch = self.compaction_epoch.wrapping_add(1);
+                }
+                let _ = reply.send(result);
+            }
             ChatStateCommand::RepairHistory {
                 dry_run,
                 turn_active,
@@ -479,6 +509,9 @@ impl ChatStateActor {
             }
             ChatStateCommand::GetNotificationMeta { reply } => {
                 let _ = reply.send(self.get_notification_meta());
+            }
+            ChatStateCommand::SnapshotWithEpoch { reply } => {
+                let _ = reply.send((self.compaction_epoch, self.snapshot()));
             }
             ChatStateCommand::Snapshot { reply } => {
                 tracing::debug!(

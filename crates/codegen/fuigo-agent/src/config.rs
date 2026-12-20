@@ -2,6 +2,7 @@
 use crate::error::AgentBuildError;
 use crate::prompt::context::TemplateOverride;
 use crate::prompt::user_message::UserMessageTemplate;
+use fuigo_tool_types::SubagentCapabilityMode;
 use fuigo_tools::implementations::codex;
 use fuigo_tools::implementations::fuigo_build;
 use fuigo_tools::implementations::fuigo_build_concise;
@@ -525,6 +526,7 @@ fn opencode_toolset() -> ToolServerConfig {
             (&opencode::OpenCodeGlobTool).into(),
             (&opencode::OpenCodeTodoWriteTool).into(),
             (&opencode::OpenCodeSkillTool).into(),
+            task_tool_config(),
             kill_task_tool_config(),
             task_output_tool_config(),
         ],
@@ -713,9 +715,10 @@ pub struct AgentDefinition {
     #[serde(default = "default_fuigo_build_toolset")]
     pub tool_config: ToolServerConfig,
     /// Runtime capability mode that constrains which tool kinds the agent can use.
-    /// Applied during subagent spawn in `handle_subagent_request` by filtering the definition's `tool_config` before session creation.
+    /// Applied to subagents only: at spawn (`handle_subagent_request`) to `tool_config`, and for `read-only` again by the
+    /// builder to the finished tool list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capability_mode: Option<fuigo_tool_types::SubagentCapabilityMode>,
+    pub capability_mode: Option<SubagentCapabilityMode>,
     #[serde(default)]
     pub permission_mode: PermissionMode,
     #[serde(default)]
@@ -737,6 +740,10 @@ pub struct AgentDefinition {
     /// The agent's `tool_config` is then used verbatim with only the subagent strip applied.
     #[serde(default = "default_true")]
     pub inject_default_tools: bool,
+    /// The built agent reads, searches and lists files and has no other tool, now or later. Host-set only. Kept by a
+    /// harness rebuild.
+    #[serde(skip)]
+    pub only_reads_files: bool,
     /// Tool allowlist. Empty means inherit all. Also carries `Agent(type)` directives.
     #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub tools: Vec<String>,
@@ -781,6 +788,10 @@ pub struct AgentDefinition {
     pub session_tools_allowlist: Option<Vec<String>>,
     #[serde(skip)]
     pub session_tools_denylist: Option<Vec<String>>,
+    #[serde(skip)]
+    pub profile_grant: Option<std::sync::Arc<crate::profile::ProfileGrant>>,
+    #[serde(skip)]
+    pub creation_denied: Vec<String>,
     #[serde(skip)]
     pub prompt_body: Option<String>,
     #[serde(skip)]
@@ -1153,6 +1164,10 @@ impl MemoryScope {
     /// any parent of it) linked elsewhere on the machine is refused and the child gets no persistent memory, rather
     /// than reading and writing a store outside the repository.
     pub fn memory_dir_contained(self, agent_name: &str, project_cwd: &std::path::Path) -> bool {
+        // The name comes unchecked from the agent file or the `--agents` key.
+        if !crate::discovery::is_valid_agent_name(agent_name) {
+            return false;
+        }
         let resolved = self.resolve_dir(agent_name, project_cwd);
         if !resolved.is_project_scoped {
             return true;
@@ -1312,13 +1327,65 @@ fn default_true() -> bool {
 pub(crate) fn short_tool_name(id: &str) -> &str {
     id.rsplit(':').next().unwrap_or(id)
 }
-/// Whether an allow/deny `entry` refers to tool `id` (by full id or short name).
+fn file_tool_slot(id: &str) -> Option<&'static [&'static str; 2]> {
+    const FILE_TOOL_SLOTS: &[[&str; 2]] = &[
+        ["FuigoBuild:read_file", "FuigoBuildHashline:hashline_read"],
+        [
+            "FuigoBuild:search_replace",
+            "FuigoBuildHashline:hashline_edit",
+        ],
+        ["FuigoBuild:grep", "FuigoBuildHashline:hashline_grep"],
+    ];
+    FILE_TOOL_SLOTS.iter().find(|slot| slot.contains(&id))
+}
+/// Match full IDs and short names, including the equivalent standard or hashline file tool.
 pub(crate) fn tool_id_eq(entry: &str, id: &str) -> bool {
-    entry == id || entry == short_tool_name(id)
+    let matches = |tool: &str| entry == tool || entry == short_tool_name(tool);
+    matches(id) || file_tool_slot(id).is_some_and(|slot| slot.iter().copied().any(matches))
 }
 /// Whether any `list` entry refers to tool `id`.
 pub(crate) fn tool_id_matches(list: &[String], id: &str) -> bool {
     list.iter().any(|e| tool_id_eq(e, id))
+}
+/// What `[toolset] disabled` removes, as `disallowed_tools` entries, and the notes for names that remove nothing.
+/// A tool goes by its id or by the name the model sees (`spawn_subagent` for `task`).
+pub fn resolve_disabled_tools(names: &[String], own: &[ToolConfig]) -> (Vec<String>, Vec<String>) {
+    let registered = fuigo_tools::registry::types::ToolRegistryBuilder::new().known_tool_ids();
+    // The profile's tools, and what every session adds to them (`write`, `web_search`)
+    let own: Vec<ToolConfig> = own
+        .iter()
+        .cloned()
+        .chain(workspace_fuigo_build_toolset().tools)
+        .collect();
+    let (entries, unknown): (Vec<String>, Vec<String>) = names
+        .iter()
+        .map(|name| {
+            own.iter()
+                .find(|tc| tc.name_override.as_ref() == Some(name))
+                .map_or_else(|| name.clone(), |tc| short_tool_name(&tc.id).to_owned())
+        })
+        .partition(|name| {
+            AGENT_TASK_CLASSIFIER_RE.is_match(name)
+                // Run by the provider, so not in the registry
+                || name == "x_search"
+                || own.iter().any(|tc| tool_id_eq(name, &tc.id))
+                // No session of this build runs the OpenCode set (`bash`, `edit`), so those names would do nothing
+                || registered
+                    .iter()
+                    .any(|id| !id.starts_with("OpenCode:") && tool_id_eq(name, id))
+        });
+    let mut notes = Vec::new();
+    if !unknown.is_empty() {
+        let unknown: Vec<String> = unknown
+            .iter()
+            .map(|name| fuigo_config::config_override::tidy_note_text(name, 64))
+            .collect();
+        notes.push(format!(
+            "[toolset] disabled: no built-in tool is named {}; ignored.",
+            unknown.join(", ")
+        ));
+    }
+    (entries, notes)
 }
 impl AgentDefinition {
     /// Parse an agent definition from a Markdown file with YAML frontmatter.
@@ -1439,6 +1506,19 @@ impl AgentDefinition {
     }
 }
 impl AgentDefinition {
+    /// An explicitly empty tool list also excludes optional and hosted tools.
+    pub fn has_empty_curated_toolset(&self) -> bool {
+        !self.inject_default_tools && self.tool_config.tools.is_empty()
+    }
+
+    /// The built-in `explore` and `plan` reach the session's MCP servers although they are read-only; no other read-only
+    /// subagent does.
+    pub fn read_only_keeps_mcp(&self) -> bool {
+        matches!(
+            self.builtin_name,
+            Some(BuiltinAgentName::Explore | BuiltinAgentName::Plan)
+        )
+    }
     /// Whether `id` passes the session-operator clamp: denylist wins, then an unset allowlist allows all.
     pub(crate) fn session_tools_allowed(&self, id: &str) -> bool {
         if self
@@ -1456,7 +1536,10 @@ impl AgentDefinition {
     /// Hosted tools aren't in `tool_config`, so they're gated by name here.
     /// The gate is strict: no compat-name mapping or unresolved-entry fallback like the function path.
     pub(crate) fn hosted_tool_allowed(&self, id: &str) -> bool {
-        if tool_id_matches(&self.disallowed_tools, id) {
+        if self.only_reads_files
+            || self.has_empty_curated_toolset()
+            || tool_id_matches(&self.disallowed_tools, id)
+        {
             return false;
         }
         if !self.tools.is_empty() && !tool_id_matches(&self.tools, id) {
@@ -1500,19 +1583,8 @@ impl AgentDefinition {
         &mut self,
         file_tools: Vec<fuigo_tools::registry::types::ToolConfig>,
     ) {
-        const FILE_TOOL_SLOTS: &[[&str; 2]] = &[
-            ["FuigoBuild:read_file", "FuigoBuildHashline:hashline_read"],
-            [
-                "FuigoBuild:search_replace",
-                "FuigoBuildHashline:hashline_edit",
-            ],
-            ["FuigoBuild:grep", "FuigoBuildHashline:hashline_grep"],
-        ];
         for tool in self.tool_config.tools.iter_mut() {
-            let Some(slot) = FILE_TOOL_SLOTS
-                .iter()
-                .find(|slot| slot.contains(&tool.id.as_str()))
-            else {
+            let Some(slot) = file_tool_slot(&tool.id) else {
                 continue;
             };
             if let Some(replacement) = file_tools.iter().find(|ft| slot.contains(&ft.id.as_str())) {
@@ -1543,6 +1615,7 @@ impl AgentDefinition {
             discover_skills: true,
             inherit_skills: true,
             inject_default_tools: true,
+            only_reads_files: false,
             disallowed_tools: vec![],
             tools: vec![],
             effort: None,
@@ -1558,6 +1631,8 @@ impl AgentDefinition {
             allowed_subagent_types: None,
             session_tools_allowlist: None,
             session_tools_denylist: None,
+            profile_grant: None,
+            creation_denied: Vec::new(),
             model: ModelOverride::Inherit,
             completion_requirement: None,
             tool_overrides: None,
@@ -1597,6 +1672,7 @@ impl AgentDefinition {
     pub fn fuigo_build_plan_no_subagents() -> Self {
         Self {
             tool_config: fuigo_build_plan_no_subagents_toolset(),
+            creation_denied: vec![task_tool_config().id],
             ..Self::base(
                 BuiltinAgentName::FuigoBuildPlanNoSubagents,
                 "Fuigo agent with plan mode (no subagents).",
@@ -1644,6 +1720,7 @@ impl AgentDefinition {
         Self {
             description: fuigo_tool_types::EXPLORE_SUBAGENT.description.to_string(),
             tool_config: explore_toolset(),
+            capability_mode: Some(SubagentCapabilityMode::ReadOnly),
             permission_mode: PermissionMode::Plan,
             prompt_body: Some(subagent_prompts::EXPLORE_PROMPT.to_string()),
             inherit_skills: false,
@@ -1655,6 +1732,7 @@ impl AgentDefinition {
         Self {
             description: fuigo_tool_types::PLAN_SUBAGENT.description.to_string(),
             tool_config: plan_toolset(),
+            capability_mode: Some(SubagentCapabilityMode::ReadOnly),
             permission_mode: PermissionMode::Plan,
             prompt_body: Some(subagent_prompts::PLAN_PROMPT.to_string()),
             inherit_skills: false,
@@ -1757,6 +1835,33 @@ mod tests {
     }
     use super::*;
 
+    /// The name becomes a folder name under `agent-memory/`: a path in it would make another folder the agent's own.
+    /// Such an agent still loads; only its notes are withheld.
+    #[test]
+    fn an_agent_whose_name_is_a_path_loads_without_notes() {
+        let project = tempfile::tempdir().unwrap();
+        let contained =
+            |scope: MemoryScope, name: &str| scope.memory_dir_contained(name, project.path());
+        for name in [
+            "/work/repo",
+            "..",
+            ".",
+            "../../..",
+            "a/b",
+            r"a\b",
+            "C:x",
+            "",
+        ] {
+            let file = format!("---\nname: '{name}'\ndescription: t\nmemory: project\n---\n");
+            assert_eq!(AgentDefinition::parse(&file).unwrap().name, name);
+            for scope in [MemoryScope::User, MemoryScope::Project, MemoryScope::Local] {
+                assert!(!contained(scope, name), "{name} {scope:?}");
+            }
+        }
+        for name in ["reviewer", "code reviewer", "v1.2", "Prüfer"] {
+            assert!(contained(MemoryScope::Project, name), "{name}");
+        }
+    }
     /// Astra r4 High: project and local agent memory (`<project>/.fuigo/agent-memory{,-local}/<name>/MEMORY.md`) is
     /// read only from inside the project: a linked `MEMORY.md` or memory folder pointing elsewhere is not injected;
     /// an in-project link still is.

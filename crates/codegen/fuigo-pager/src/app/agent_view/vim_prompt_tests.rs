@@ -221,7 +221,7 @@ fn queued_prompt_edit_keeps_its_esc_in_normal_mode() {
     // Esc ends a queued-prompt edit (it is not a turn cancel), so vim does not swallow it
     a.prompt_mode = crate::app::agent_view::PromptMode::EditingQueued {
         id: 0,
-        original: String::new(),
+        original: String::new().into(),
         server_id: None,
         kind: crate::app::agent::QueueEntryKind::Prompt,
     };
@@ -288,4 +288,31 @@ fn turning_vim_off_returns_the_prompt_to_plain_insert() {
     type_keys(&mut a, "ab");
     assert_eq!(a.prompt.text(), "ab", "keys type again once vim is off");
     assert_eq!(a.prompt.vim_mode(), VimMode::Insert);
+}
+
+#[test]
+fn r419_vim_put_or_undo_brings_a_dictated_line_back_dictated() {
+    let _g = PromptVimGuard::set(true);
+    for restore in ["p", "P", "u"] {
+        let mut a = agent();
+        a.prompt.set_dictated_text("/always-approve");
+        let _ = esc(&mut a);
+        type_keys(&mut a, "dd");
+        assert_eq!(a.prompt.text(), "", "{restore}");
+        assert!(!a.prompt.dictated(), "{restore}");
+        type_keys(&mut a, restore);
+        // A linewise put below an empty line leaves that line above it.
+        assert_eq!(a.prompt.text().trim(), "/always-approve", "{restore}");
+        assert!(
+            a.prompt.dictated(),
+            "{restore}: the restored line lost its dictated mark"
+        );
+    }
+    // A typed line put back stays typed.
+    let mut a = agent();
+    type_keys(&mut a, "typed words");
+    let _ = esc(&mut a);
+    type_keys(&mut a, "ddp");
+    assert_eq!(a.prompt.text().trim(), "typed words");
+    assert!(!a.prompt.dictated());
 }

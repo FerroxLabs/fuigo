@@ -172,14 +172,17 @@ impl SessionActor {
     pub(super) async fn plan_read_dedupe_batch(
         &self,
         approved: &[PreparedToolCall],
+        skip_reads: bool,
     ) -> (Vec<Arc<Option<DedupePlan>>>, bool) {
-        let marker = self
-            .chat_state_handle
-            .get_last_compaction_prompt_index()
-            .await;
-        self.read_dedupe
-            .borrow_mut()
-            .observe_compaction_marker(marker);
+        if !skip_reads {
+            let marker = self
+                .chat_state_handle
+                .get_last_compaction_prompt_index()
+                .await;
+            self.read_dedupe
+                .borrow_mut()
+                .observe_compaction_marker(marker);
+        }
         let mutating = approved
             .iter()
             .any(|p| call_invalidates(&p.tool_name, p.is_read_only));
@@ -187,7 +190,10 @@ impl SessionActor {
             self.read_dedupe
                 .borrow_mut()
                 .invalidate_all("mutating tool call in batch");
-            return (approved.iter().map(|_| Arc::new(None)).collect(), true);
+        }
+        if mutating || skip_reads {
+            let no_plan = Arc::new(None);
+            return (vec![no_plan; approved.len()], mutating);
         }
         let mut plans = Vec::with_capacity(approved.len());
         let mut conversation: Option<Vec<ConversationItem>> = None;

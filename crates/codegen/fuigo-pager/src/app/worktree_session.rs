@@ -123,6 +123,7 @@ pub(crate) fn resume_worktree_params(
     spec: &WorktreeSpec,
     session_id: &str,
     restore_code: Option<bool>,
+    target_prompt_index: Option<usize>,
 ) -> serde_json::Value {
     let mut params = serde_json::json!({
         "sessionId": session_id,
@@ -137,6 +138,9 @@ pub(crate) fn resume_worktree_params(
         }
         if let Some(r) = &spec.git_ref {
             obj.insert("gitRef".into(), serde_json::Value::String(r.clone()));
+        }
+        if let Some(i) = target_prompt_index {
+            obj.insert("targetPromptIndex".into(), serde_json::json!(i));
         }
     }
     params
@@ -162,48 +166,40 @@ fn required_path(obj: &serde_json::Value, key: &str) -> Result<PathBuf, String> 
         .ok_or_else(|| format!("response missing {key}"))
 }
 
-/// Where the session opens inside a fresh worktree: the launch cwd's offset from the source git
-/// root, replayed under the worktree root. Without a reported root (or a cwd outside it) the
-/// session opens at the worktree root.
-pub(crate) fn worktree_session_cwd(
-    worktree_root: &Path,
-    source_git_root: Option<&str>,
-    source_cwd: &Path,
-) -> PathBuf {
-    let Some(git_root) = source_git_root else {
-        return worktree_root.to_path_buf();
-    };
-    let cwd_str = source_cwd.to_string_lossy();
-    match cwd_str.strip_prefix(git_root) {
-        Some(relative) => {
-            let relative = relative.trim_start_matches('/');
-            if relative.is_empty() {
-                worktree_root.to_path_buf()
-            } else {
-                worktree_root.join(relative)
-            }
-        }
-        None => worktree_root.to_path_buf(),
-    }
-}
-
 pub(crate) fn parse_create_response(
     raw: &str,
     source_cwd: &Path,
 ) -> Result<CreatedWorktree, String> {
     let result = ext_result(raw)?;
     let worktree_root = required_path(&result, "worktreePath")?;
-    let session_cwd = worktree_session_cwd(
+    let session_cwd = fuigo_workspace::session::git::effective_worktree_path(
         &worktree_root,
-        result.get("sourceGitRoot").and_then(|v| v.as_str()),
         source_cwd,
+        result
+            .get("sourceGitRoot")
+            .and_then(|v| v.as_str())
+            .map(Path::new),
     );
+    let session_cwd = check_hook_cwd(&result, &worktree_root, session_cwd)?;
     let copy_notice = copy_warnings_notice(&copy_warnings(&result));
     Ok(CreatedWorktree {
         worktree_root,
         session_cwd,
         copy_notice,
     })
+}
+
+fn check_hook_cwd(
+    result: &serde_json::Value,
+    root: &Path,
+    cwd: PathBuf,
+) -> Result<PathBuf, String> {
+    if result.get("hookOwned").and_then(|value| value.as_bool()) == Some(true) {
+        fuigo_workspace::session::git::contained_hook_worktree_cwd(root, &cwd)
+            .map_err(|error| error.to_string())
+    } else {
+        Ok(cwd)
+    }
 }
 
 /// Per-file copy problems the agent reported for a worktree it did create.
@@ -248,6 +244,7 @@ pub(crate) fn parse_resume_response(
         .and_then(|v| v.as_str())
         .map(PathBuf::from)
         .unwrap_or_else(|| worktree_root.clone());
+    let session_cwd = check_hook_cwd(&result, &worktree_root, session_cwd)?;
     let session_id = result
         .get("sessionId")
         .and_then(|v| v.as_str())
@@ -303,13 +300,16 @@ pub(crate) async fn create_worktree(
 
 /// Resume `session_id` into a fresh worktree; the agent restores the snapshot when asked.
 /// `local_miss` is the requested target when it missed locally, so the failure text can say so.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resume_session_into_worktree(
     acp_tx: &AcpAgentTx,
     source_cwd: &Path,
     spec: &WorktreeSpec,
     session_id: &str,
     restore_code: Option<bool>,
+    target_prompt_index: Option<usize>,
     local_miss: Option<&str>,
+    pinned_local: bool,
 ) -> Result<ResumedWorktree, WorktreeRpcError> {
     // Sanitize before appending the hint; the sanitizer collapses disk-full chains whole.
     let fail = |detail: &str| {
@@ -318,7 +318,17 @@ pub(crate) async fn resume_session_into_worktree(
             &sanitize_user_error(detail),
         ))
     };
-    let params = resume_worktree_params(source_cwd, spec, session_id, restore_code);
+    let mut params = resume_worktree_params(
+        source_cwd,
+        spec,
+        session_id,
+        restore_code,
+        target_prompt_index,
+    );
+    if pinned_local {
+        params["_meta"][fuigo_shell::session::persistence::PINNED_LOCAL_RESUME_META] =
+            serde_json::Value::Bool(true);
+    }
     let req = acp::ExtRequest::new(
         RESUME_METHOD,
         serde_json::value::to_raw_value(&params)
@@ -371,6 +381,23 @@ mod tests {
         got
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn r365_hook_checkout_rejects_escaping_replayed_cwd() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        let repo = base.join("repo");
+        let checkout = repo.join("checkout");
+        let source = repo.join("sub");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir(&source).unwrap();
+        std::os::unix::fs::symlink(&base, checkout.join("sub")).unwrap();
+        let raw = serde_json::json!({
+            "hookOwned":true, "worktreePath":checkout, "sourceGitRoot":repo
+        });
+        assert!(parse_create_response(&raw.to_string(), &source).is_err());
+    }
+
     #[test]
     fn spec_from_cli_flags() {
         assert_eq!(WorktreeSpec::from_cli(None, None), None);
@@ -410,15 +437,18 @@ mod tests {
     #[test]
     fn resume_params_omit_restore_code_when_unset() {
         let spec = WorktreeSpec::default();
-        let p = resume_worktree_params(Path::new("/repo"), &spec, "sid", None);
+        let p = resume_worktree_params(Path::new("/repo"), &spec, "sid", None, None);
         assert_eq!(j(&p, "sessionId"), "sid");
         assert_eq!(j(&p, "sourceCwd"), "/repo");
         assert_eq!(j(&p, "copyMode"), "dirty");
         assert!(p.get("restoreCode").is_none());
         assert!(p.get("worktreeType").is_some());
 
-        let p = resume_worktree_params(Path::new("/repo"), &spec, "sid", Some(true));
+        assert!(p.get("targetPromptIndex").is_none());
+
+        let p = resume_worktree_params(Path::new("/repo"), &spec, "sid", Some(true), Some(2));
         assert_eq!(j(&p, "restoreCode"), true);
+        assert_eq!(j(&p, "targetPromptIndex"), 2);
     }
 
     #[test]

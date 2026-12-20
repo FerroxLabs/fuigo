@@ -194,6 +194,10 @@ pub struct TextArea {
     elements: Vec<TextElement>,
     next_element_id: u64,
     kill_buffer: String,
+    /// Host mark the killed text had; a yank puts it back with the text.
+    kill_mark: u8,
+    /// Opaque host mark on the whole text (0 = none). Undo, redo, kill and yank carry it with the text.
+    mark: u8,
     undo: UndoState,
     /// Active selection (mouse drag). `None` when no selection.
     selection: Option<Selection>,
@@ -291,6 +295,7 @@ struct UndoEntry {
     text: String,
     cursor: usize,
     elements: Vec<TextElement>,
+    mark: u8,
 }
 
 /// What kind of mutation is being performed. Used for batching consecutive
@@ -442,6 +447,8 @@ impl TextArea {
             elements: Vec::new(),
             next_element_id: 0,
             kill_buffer: String::new(),
+            kill_mark: 0,
+            mark: 0,
             undo: UndoState::default(),
             selection: None,
             clipboard_provider: Box::new(InternalClipboard::default()),
@@ -562,6 +569,7 @@ impl TextArea {
             self.patch_wrap_cache(&replaced, inserted_len);
             if mutation_kind == Some(MutationKind::Kill) {
                 self.kill_buffer = plan.into_removed_text();
+                self.kill_mark = self.mark;
             }
         }
         if semantic_edit || !matches!(outcome, EditOutcome::Unchanged) {
@@ -677,6 +685,7 @@ impl TextArea {
         self.pre_mutate(MutationKind::Replace);
         let _ = self.text.apply_validated_plan(&plan);
         self.elements.clear();
+        self.mark = 0;
         let len = self.text.len();
         self.set_cursor_inner(cursor.min(len));
         self.wrap_cache.replace(None);
@@ -700,6 +709,20 @@ impl TextArea {
 
     pub fn text(&self) -> &str {
         self.text.text()
+    }
+
+    /// The host's mark on the current text; `set_text` resets it to 0.
+    pub fn mark(&self) -> u8 {
+        self.mark
+    }
+
+    pub fn set_mark(&mut self, mark: u8) {
+        self.mark = mark;
+    }
+
+    fn selection_is_whole_text(&self) -> bool {
+        self.selection_range()
+            .is_some_and(|range| range.start == 0 && range.end == self.text.len())
     }
 
     /// Cheap marker that changes whenever the text may have changed (edit, undo, redo, `set_text`); a cursor move leaves it alone.
@@ -1085,9 +1108,13 @@ impl TextArea {
             self.insert_str(text);
             return;
         }
+        let whole = self.selection_is_whole_text();
         self.begin_undo_group();
         self.delete_selection();
         self.insert_str(text);
+        if whole {
+            self.mark = 0;
+        }
         self.end_undo_group();
     }
 
@@ -2134,6 +2161,7 @@ impl TextArea {
                         && let Some(text) = self.selected_text()
                     {
                         self.kill_buffer = text;
+                        self.kill_mark = self.mark;
                     }
                     if self.delete_selection() {
                         return;
@@ -2274,6 +2302,7 @@ impl TextArea {
             text: self.text().to_owned(),
             cursor: self.cursor(),
             elements: self.elements.clone(),
+            mark: self.mark,
         }
     }
 
@@ -2281,6 +2310,7 @@ impl TextArea {
     fn restore(&mut self, entry: UndoEntry) {
         self.text = EditBuffer::from_parts(entry.text, entry.cursor);
         self.elements = entry.elements;
+        self.mark = entry.mark;
         self.wrap_cache.replace(None);
         self.preferred_col = None;
         // Note: next_element_id is intentionally NOT restored — it only increases.
@@ -2418,7 +2448,8 @@ impl TextArea {
                 // Only push if state actually changed.
                 let changed = checkpoint.text.as_str() != self.text()
                     || checkpoint.cursor != self.cursor()
-                    || checkpoint.elements.len() != self.elements.len();
+                    || checkpoint.elements.len() != self.elements.len()
+                    || checkpoint.mark != self.mark;
                 if changed {
                     self.undo.stack.push(checkpoint);
                     self.undo.redo.clear();
@@ -2561,6 +2592,7 @@ impl TextArea {
         }
         // Yank over a highlight replaces it as a single undo step.
         let replacing_selection = self.selection_range().is_some();
+        let whole = self.selection_is_whole_text();
         if replacing_selection {
             self.begin_undo_group();
             self.delete_selection();
@@ -2571,6 +2603,9 @@ impl TextArea {
             &text,
             Some(MutationKind::Insert),
         );
+        if whole || self.kill_mark != 0 {
+            self.mark = self.kill_mark;
+        }
         if replacing_selection {
             self.end_undo_group();
         }
@@ -3473,7 +3508,9 @@ impl TextArea {
             let x = sb_area.x;
             let y = sb_area.y + row;
             let src = &scratch[(x, y)];
-            let dst = &mut buf[(x, y)];
+            let Some(dst) = buf.cell_mut((x, y)) else {
+                break;
+            };
             let symbol = src.symbol();
             dst.set_symbol(symbol);
             if symbol == " " {
@@ -3491,12 +3528,17 @@ impl TextArea {
         lines: &[Range<usize>],
         range: std::ops::Range<usize>,
     ) {
+        // A card can be laid out past the end of a short terminal: paint only the part that is there.
+        let area = area.intersection(buf.area);
         let area_right = area.x + area.width; // exclusive right boundary
         let sel_range = self.selection_range();
 
         for (row, idx) in range.enumerate() {
             let r = &lines[idx];
             let y = area.y + row as u16;
+            if y >= area.bottom() {
+                break;
+            }
             let line_range = r.start..r.end;
 
             // Render the line segment-by-segment (plain text → element → plain text → …)

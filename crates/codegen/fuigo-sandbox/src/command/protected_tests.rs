@@ -78,6 +78,7 @@ fn protected_table_is_pinned() {
         "/opt/ws-fixture/u/.fuigo/managed_config.toml",
         "/opt/ws-fixture/u/.fuigo/requirements.toml",
         "/opt/ws-fixture/u/.fuigo/sandbox.toml",
+        "/opt/ws-fixture/u/.fuigo/mcp_approved_definitions.json",
         "/opt/ws-fixture/u/.fuigo/hooks",
         "/opt/ws-fixture/u/.fuigo/hooks-paths",
         "/opt/ws-fixture/u/.fuigo/sandbox_grants.toml",
@@ -105,6 +106,9 @@ fn protected_table_is_pinned() {
         "/opt/ws-fixture/u/.fuigo/lsp.json",
         "/opt/ws-fixture/u/.fuigo/extensions",
         "/opt/ws-fixture/u/.fuigo/pager.toml",
+        // the Remote pairing and sign-in stores (REM/R1)
+        "/opt/ws-fixture/u/.fuigo/remote",
+        "/opt/ws-fixture/u/.fuigo/auth-remote",
         // shell rc files and what they load: the next login runs them
         "/opt/ws-fixture/u/.bashrc",
         "/opt/ws-fixture/u/.bash_aliases",

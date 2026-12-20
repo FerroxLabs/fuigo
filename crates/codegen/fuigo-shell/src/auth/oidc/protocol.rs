@@ -447,6 +447,12 @@ fn refused_redirect(error: fuigo_extra_ca::dispatch::DispatchError) -> anyhow::E
 pub(super) fn clear_discovery_cache() {
     DISCOVERY_CACHE.write().clear();
 }
+/// Forget one issuer's cached document: a test's mock issuer can land on a loopback port, and so on the URL, that
+/// a finished test's issuer used.
+#[cfg(test)]
+pub(super) fn forget_cached_discovery(issuer: &str) {
+    DISCOVERY_CACHE.write().remove(issuer.trim_end_matches('/'));
+}
 pub(in crate::auth) struct Pkce {
     pub(in crate::auth) code_verifier: String,
     pub(in crate::auth) code_challenge: String,
@@ -1320,8 +1326,8 @@ mod tests {
         clear_discovery_cache();
         let hits = std::sync::Arc::new(AtomicU32::new(0));
         let hits_for_handler = hits.clone();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let issuer = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let (listener, issuer) =
+            crate::auth::oidc::test_helpers::bind_mock_issuer("127.0.0.1:0").await;
         let issuer_for_handler = issuer.clone();
         let app = axum::Router::new().route(
             "/.well-known/openid-configuration",

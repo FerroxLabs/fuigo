@@ -295,13 +295,145 @@ fn truncate_item_to_tokens(item: ConversationItem, max_tokens: u64) -> Conversat
         other => other,
     }
 }
+/// Room for the retained-tail truncation marker, whose byte count can exceed the generic reserve.
+const FIT_MARKER_RESERVE: usize = 80;
+const IMAGE_LEFT_OUT: &str = "[image left out to fit the compacted history]";
+
+/// Fit the unseen tail into `budget`. Tool result bodies shorten first, then images go (those of messages last), each
+/// omission named. Message text is never shortened: `None` when a tail with messages cannot fit without that.
+pub fn fit_unseen_tail(
+    mut tail: Vec<ConversationItem>,
+    budget: u64,
+) -> Option<Vec<ConversationItem>> {
+    use crate::estimate_request_tokens;
+    use fuigo_token_estimation::{BYTES_PER_TOKEN, IMAGE_TOKEN_ESTIMATE, estimate_tokens};
+    if estimate_request_tokens(&tail, &[]) <= budget {
+        return Some(tail);
+    }
+    let required = unseen_tail_min_tokens(&tail);
+    // Without messages the shortest form goes out even over budget, as before R-414.
+    let mut room = match budget.checked_sub(required) {
+        Some(room) => room,
+        None if tail.iter().any(is_unseen_message) => return None,
+        None => 0,
+    };
+    // Images of messages are kept first, then tool images in order; a kept image gives back its notice.
+    let part_notice = estimate_tokens(IMAGE_LEFT_OUT) + 1;
+    let order: Vec<usize> = (0..tail.len())
+        .filter(|&i| is_unseen_message(&tail[i]))
+        .chain((0..tail.len()).filter(|&i| !is_unseen_message(&tail[i])))
+        .collect();
+    let mut notices = vec![String::new(); tail.len()];
+    for i in order {
+        match &mut tail[i] {
+            ConversationItem::ToolResult(r) if !r.images.is_empty() => {
+                let count = r.images.len();
+                let notice = estimate_tokens(&result_notice(count)) + 1;
+                if room + notice >= count as u64 * IMAGE_TOKEN_ESTIMATE {
+                    room = room + notice - count as u64 * IMAGE_TOKEN_ESTIMATE;
+                    continue;
+                }
+                let keep = (room / IMAGE_TOKEN_ESTIMATE) as usize;
+                room -= keep as u64 * IMAGE_TOKEN_ESTIMATE;
+                r.images.truncate(keep);
+                notices[i] = result_notice(count - keep);
+            }
+            ConversationItem::User(u) => {
+                for part in &mut u.content {
+                    if !matches!(part, ContentPart::Image { .. }) {
+                        continue;
+                    }
+                    if room + part_notice >= IMAGE_TOKEN_ESTIMATE {
+                        room = room + part_notice - IMAGE_TOKEN_ESTIMATE;
+                    } else {
+                        *part = ContentPart::Text {
+                            text: IMAGE_LEFT_OUT.into(),
+                        };
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let spare_bytes = u128::from(room) * u128::from(BYTES_PER_TOKEN);
+    let extra = |r: &ToolResultItem| r.content.len().saturating_sub(FIT_MARKER_RESERVE) as u128;
+    let total_bytes = tail
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(r) => Some(extra(r)),
+            _ => None,
+        })
+        .sum::<u128>();
+    for (item, notice) in tail.iter_mut().zip(notices) {
+        let ConversationItem::ToolResult(r) = item else {
+            continue;
+        };
+        let limit = FIT_MARKER_RESERVE
+            + (spare_bytes * extra(r) / total_bytes.max(1)).min(extra(r)) as usize;
+        if let Some(truncated) = truncate_text_with_reserve(&r.content, limit, FIT_MARKER_RESERVE) {
+            r.content = truncated;
+        }
+        if !notice.is_empty() {
+            r.content = format!("{}{notice}", r.content).into();
+        }
+    }
+    Some(tail)
+}
+
+fn result_notice(dropped: usize) -> String {
+    format!("\n[{dropped} tool result images left out]")
+}
+
+/// The least [`fit_unseen_tail`] can shorten `tail` to: text that stays, a truncation marker per tool result, and a notice
+/// for every image as if all were left out. A tail with messages that needs more than its budget cannot be fitted.
+pub fn unseen_tail_min_tokens(tail: &[ConversationItem]) -> u64 {
+    use crate::estimate_item_tokens;
+    use fuigo_token_estimation::{BYTES_PER_TOKEN, estimate_tokens};
+    let marker_tokens = FIT_MARKER_RESERVE as u64 / BYTES_PER_TOKEN;
+    let part_notice = estimate_tokens(IMAGE_LEFT_OUT) + 1;
+    tail.iter()
+        .map(|item| match item {
+            ConversationItem::ToolResult(r) => {
+                let notice = if r.images.is_empty() {
+                    0
+                } else {
+                    estimate_tokens(&result_notice(r.images.len())) + 1
+                };
+                estimate_tokens(&r.content).min(marker_tokens) + notice
+            }
+            ConversationItem::User(u) => {
+                message_text_tokens(u)
+                    + part_notice
+                        * u.content
+                            .iter()
+                            .filter(|p| matches!(p, ContentPart::Image { .. }))
+                            .count() as u64
+            }
+            other => estimate_item_tokens(other),
+        })
+        .sum()
+}
+
+/// Whether `tail` holds text a compaction never shortens: then a tail over its minimum is refused, not sent.
+pub fn has_unseen_message(tail: &[ConversationItem]) -> bool {
+    tail.iter().any(is_unseen_message)
+}
+
 /// Char-boundary-safe prefix of `s` (incl. truncation marker) within `max_bytes`; `None` if `s` already fits.
 fn truncate_text_to_bytes(s: &str, max_bytes: usize) -> Option<std::sync::Arc<str>> {
+    const MARKER_RESERVE: usize = 64;
+    truncate_text_with_reserve(s, max_bytes, MARKER_RESERVE)
+}
+
+fn truncate_text_with_reserve(
+    s: &str,
+    max_bytes: usize,
+    marker_reserve: usize,
+) -> Option<std::sync::Arc<str>> {
     if s.len() <= max_bytes {
         return None;
     }
-    const MARKER_RESERVE: usize = 64;
-    let keep = max_bytes.saturating_sub(MARKER_RESERVE);
+    let keep = max_bytes.saturating_sub(marker_reserve);
     let mut end = keep.min(s.len());
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
@@ -437,6 +569,153 @@ pub fn is_real_user_turn(item: &ConversationItem) -> bool {
         _ => false,
     }
 }
+/// The unseen tail and which of the two items the compacted head holds ahead of the summary stayed in it.
+#[derive(Default)]
+pub struct UnseenTail {
+    pub items: Vec<ConversationItem>,
+    /// The last human turn is in `items`, so the head must not carry it a second time.
+    pub query_in_tail: bool,
+    /// The latest agent message is in `items`, so the head must not carry it a second time.
+    pub anchor_in_tail: bool,
+}
+
+/// Everything after the last sampled assistant turn, in order: its answered tool calls and their results, images extracted
+/// from them, drained interjections and agent or peer messages. Peer state markers stay out, the compacted history carries
+/// them. With `lossy_input` only the messages stay. System reminders stay (a hook's note, an extracted image), except a
+/// copy of `rebuilt_reminder`, the reminder this compaction puts in the head itself: carrying an earlier compaction's copy
+/// would repeat it. The head puts the last human turn (when `carried_query` holds it) and the latest agent
+/// message before the summary, so each leaves the tail only while no older message stays behind it; otherwise it stays in
+/// the tail, in place, and the head leaves it out. An older instruction then never follows a newer one.
+pub fn split_unseen_tail(
+    conversation: &[ConversationItem],
+    lossy_input: bool,
+    carried_query: Option<&str>,
+    rebuilt_reminder: Option<&str>,
+) -> UnseenTail {
+    let Some(start) = conversation.iter().rposition(|item| {
+        matches!(
+            item,
+            ConversationItem::Assistant(_)
+                | ConversationItem::Reasoning(_)
+                | ConversationItem::BackendToolCall(_)
+        )
+    }) else {
+        return UnseenTail::default();
+    };
+    let region = &conversation[start + 1..];
+    let carried = region
+        .iter()
+        .rposition(is_real_user_turn)
+        .filter(|&i| carried_query == Some(extract_user_query(&region[i].text_content()).as_str()));
+    let anchor = region.iter().rposition(|item| {
+        matches!(item, ConversationItem::User(u) if u.synthetic_reason == Some(SyntheticReason::AgentMessage))
+    });
+    let (mut head_carried, mut head_anchor) = (false, false);
+    for (i, _) in region
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| is_unseen_message(item))
+    {
+        if Some(i) == carried {
+            head_carried = true;
+        } else if Some(i) == anchor {
+            head_anchor = true;
+        } else {
+            break;
+        }
+    }
+    let mut items: Vec<_> = region
+        .iter()
+        .enumerate()
+        .filter(|&(i, item)| {
+            let in_head =
+                (head_carried && Some(i) == carried) || (head_anchor && Some(i) == anchor);
+            if in_head
+                || item.is_peer_influence_marker()
+                || is_rebuilt_reminder(item, rebuilt_reminder)
+            {
+                return false;
+            }
+            !lossy_input || is_unseen_message(item)
+        })
+        .map(|(_, item)| item.clone())
+        .collect();
+    if items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::ToolResult(_)))
+    {
+        items.insert(0, conversation[start].clone());
+        repair_history(&mut items);
+    }
+    UnseenTail {
+        items,
+        query_in_tail: carried.is_some() && !head_carried,
+        anchor_in_tail: anchor.is_some() && !head_anchor,
+    }
+}
+
+/// [`split_unseen_tail`] without the head flags, keeping every reminder.
+pub fn unseen_tail(
+    conversation: &[ConversationItem],
+    lossy_input: bool,
+    carried_query: Option<&str>,
+) -> Vec<ConversationItem> {
+    split_unseen_tail(conversation, lossy_input, carried_query, None).items
+}
+
+/// A system reminder with no image whose text is the compaction's own `rebuilt` reminder: the head carries that one.
+fn is_rebuilt_reminder(item: &ConversationItem, rebuilt: Option<&str>) -> bool {
+    let Some(rebuilt) = rebuilt else {
+        return false;
+    };
+    matches!(item, ConversationItem::User(u) if u.synthetic_reason == Some(SyntheticReason::SystemReminder)
+        && !u.content.iter().any(|p| matches!(p, ContentPart::Image { .. })))
+        && item.text_content() == rebuilt
+}
+
+fn message_text_tokens(u: &fuigo_sampling_types::UserItem) -> u64 {
+    u.content.iter().fold(0, |sum, p| match p {
+        ContentPart::Text { text } => sum + text.len() as u64,
+        ContentPart::Image { .. } => sum,
+    }) / fuigo_token_estimation::BYTES_PER_TOKEN
+}
+
+/// A human turn, drained interjection, or agent or peer message: text a compaction never shortens.
+fn is_unseen_message(item: &ConversationItem) -> bool {
+    is_real_user_turn(item)
+        || matches!(item, ConversationItem::User(u) if matches!(
+            u.synthetic_reason,
+            Some(SyntheticReason::Interjection | SyntheticReason::AgentMessage | SyntheticReason::PeerMessage)
+        ))
+}
+
+/// Append the fitted tail with the peer state markers moved after it, so a retained peer message cannot change the state
+/// the history restores to.
+pub fn append_unseen_tail(
+    history: &mut Vec<ConversationItem>,
+    tail: Vec<ConversationItem>,
+    source: &[ConversationItem],
+) {
+    if tail.is_empty() {
+        return;
+    }
+    let (markers, rest): (Vec<_>, Vec<_>) = std::mem::take(history)
+        .into_iter()
+        .partition(ConversationItem::is_peer_influence_marker);
+    *history = rest;
+    history.extend(tail);
+    history.extend(markers);
+    if !fuigo_sampling_types::history_is_peer_influenced(source)
+        && fuigo_sampling_types::history_is_peer_influenced(history)
+    {
+        history.push(ConversationItem::peer_influence_marker(false));
+        let carried = fuigo_sampling_types::history_peer_carried(source);
+        if !carried.is_empty() {
+            history.push(ConversationItem::peer_carried_denials_marker(&carried));
+        }
+    }
+}
+
 /// Extract all *real* user queries from a conversation, in order.
 ///
 /// "Real" means the item passes [`is_real_user_turn`] — it has no

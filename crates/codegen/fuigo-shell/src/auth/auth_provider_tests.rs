@@ -980,3 +980,51 @@ async fn p120_explicit_provider_variables_survive_the_secret_filter() {
         "the explicit prior token must reach the command"
     );
 }
+
+/// R-221 (4): what a helper prints may be a token, so a failed run is described by the command's name and its exit
+/// status only: nothing from stderr or stdout, and not the arguments.
+#[tokio::test]
+async fn a_failed_helper_is_described_without_its_output_or_arguments() {
+    for (command, args) in [
+        (
+            "SECRET=leaked-env sh -c 'echo leaked-stderr >&2; echo leaked-stdout; exit 7'",
+            None,
+        ),
+        (
+            "sh",
+            Some(vec![
+                "-c".to_owned(),
+                "echo leaked-stderr >&2; exit 7".to_owned(),
+                "leaked-arg".to_owned(),
+            ]),
+        ),
+        (
+            "sh",
+            Some(vec![
+                "-c".to_owned(),
+                r#"echo '{"access_token":"a","expires_in":"leaked-json"}'"#.to_owned(),
+            ]),
+        ),
+    ] {
+        let failing = AuthProviderRef::new(
+            "test-r221-stderr".to_owned(),
+            AuthProviderConfig {
+                command: command.to_owned(),
+                args: args.clone(),
+                ..Default::default()
+            },
+        );
+        let err = mint_provider_token(&failing, false, None)
+            .await
+            .err()
+            .expect("the helper failed");
+        let text = format!("{err:#} {err:?}");
+        assert!(!text.contains("leaked"), "{text}");
+        if command == "sh" {
+            assert!(text.contains("`sh`"), "{text}");
+        }
+        if !text.contains("JSON") {
+            assert!(text.contains('7'), "{text}");
+        }
+    }
+}

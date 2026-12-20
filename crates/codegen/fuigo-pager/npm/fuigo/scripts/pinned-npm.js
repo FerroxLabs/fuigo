@@ -92,6 +92,19 @@ function publicNpm(home, args, {cwd = home, extraEnv = {}, ...options} = {}) {
         {...options, cwd, env: pinnedEnv(home, extraEnv)});
 }
 
+/**
+ * The one package record in `npm pack --json` output. npm 10/11 print `[record]`; npm 12 prints
+ * `{"<package name>": record}`. Anything else (two records, an `{"error": ...}` body) throws.
+ */
+function packedRecord(stdout) {
+    const json = JSON.parse(stdout);
+    const records = Array.isArray(json) ? json : Object.values(json ?? {});
+    if (records.length !== 1 || typeof records[0]?.filename !== 'string') {
+        throw new Error(`unexpected npm pack --json output: ${String(stdout).slice(0, 300)}`);
+    }
+    return records[0];
+}
+
 const sha512Integrity = bytes => 'sha512-' + crypto.createHash('sha512').update(bytes).digest('base64');
 
 /**
@@ -102,7 +115,7 @@ const sha512Integrity = bytes => 'sha512-' + crypto.createHash('sha512').update(
 function fetchFromPublicRegistry(home, spec, dest) {
     const integrity = publicNpm(home, ['view', spec, 'dist.integrity'], {encoding: 'utf8'}).trim();
     if (!integrity) throw new Error(`${spec} has no dist.integrity on the registry`);
-    const [packed] = JSON.parse(publicNpm(home, ['pack', spec, '--ignore-scripts', '--json',
+    const packed = packedRecord(publicNpm(home, ['pack', spec, '--ignore-scripts', '--json',
         '--pack-destination', dest], {encoding: 'utf8'}));
     const file = path.join(dest, packed.filename);
     const bytes = fs.readFileSync(file);
@@ -111,4 +124,4 @@ function fetchFromPublicRegistry(home, spec, dest) {
     return {filename: packed.filename, path: file, integrity: got, bytes};
 }
 
-module.exports = {REGISTRY, WIN32_SYSTEM_VARS, WIN32_PROFILE_VARS, pinnedFlags, pinnedEnv, makeHome, publicNpm, sha512Integrity, fetchFromPublicRegistry};
+module.exports = {REGISTRY, WIN32_SYSTEM_VARS, WIN32_PROFILE_VARS, pinnedFlags, pinnedEnv, makeHome, publicNpm, packedRecord, sha512Integrity, fetchFromPublicRegistry};

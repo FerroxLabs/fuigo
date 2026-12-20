@@ -33,6 +33,7 @@ enabled = true                        # Enable or disable the server (default: t
 startup_timeout_sec = 30              # Server startup timeout, seconds (default: 30)
 tool_timeout_sec = 6000               # Per-tool-call timeout fallback, seconds (default: 6000)
 tool_timeouts = { slow_op = 120 }     # Per-tool timeout overrides, seconds
+lazy = true                           # Start on the first tool call (default: false); see Start on First Use
 ```
 
 > **Global startup-timeout override:** instead of setting `startup_timeout_sec`
@@ -60,6 +61,68 @@ tool_timeouts = { slow_op = 120 }     # Per-tool timeout overrides, seconds
 > Precedence: requirements.toml > env > repo `.fuigo/config.toml` >
 > user/managed config > default. Repo edits apply to running sessions in that
 > directory via config hot-reload.
+
+#### Share a local server between sessions
+
+Set `share = true` in the server's own `[mcp_servers.<name>]` table in
+`~/.fuigo/config.toml`. Eligible sessions on the same agent host can reuse one
+stdio process when their launch settings and account match. The session folder
+must be trusted, and it must be the folder the agent host runs in: a session
+in another folder runs the server privately, and `/mcps` says "Private —
+Launch folder differs". Approve the updated definition if prompted. Separate
+agents start separate servers: terminals share a server only when they all
+use one agent leader (`[cli] use_leader = true`) and work in its folder.
+
+```toml
+# ~/.fuigo/config.toml
+[mcp_servers.docs]
+command = "docs-mcp"
+args = ["--read-only"]
+share = true
+```
+
+Use this for trusted, noninteractive servers with one tool catalog, explicit
+credentials and no remembered per-session state. One process sees every
+caller's data. Choose a server that exits within about a second after stdin
+closes; Fuigo stops one that is still running after three seconds. Keep
+servers that need input forms, a configured working directory, a hidden login
+or a session ID private. Project settings, imports and remote transports stay
+private.
+
+Launchers such as `npx`, `uvx` and `docker run` can be shared. Sessions share
+the version that is already running. A shared process never changes once it
+has started. When its definition changes, Fuigo stops sending it new calls;
+calls already running can finish. A changed credential takes effect the next
+time a session prepares the server: the running process then stops taking new
+calls the same way. If the process exits or stops reading its input, calls
+that were still running fail once with an unknown outcome and are never sent
+again. After either, each session starts or joins a new process only after its
+own approval and checks pass; with `mcp_auto_restart = false` a server that
+exited stays down, as a private one does. If a shared process cannot be
+started or listed, the session starts its own private process as before. A
+definition that changes back to an earlier version stays private ("Launch
+changed") until the agent restarts.
+
+Each session keeps its own settings for its calls (model calls, hooks, direct
+calls and resource reads alike): its tool timeouts, image setting, permission
+mode and approvals. A subagent uses its parent's process under its parent's
+approval, with its parent's timeouts and image setting. Disabling the server or withdrawing its approval
+stops new calls at once; `/untrust`, logging out and switching accounts leave
+a running server as they leave a private one. Remove `share` or set it to
+`false` to return to private launches after reload. Saving a server from
+`/mcps` writes it without `share`, so add it back in `config.toml` to share
+again.
+
+`/mcps` says what happened to each server with `share = true`:
+
+- "Shared on this host": the sessions of your agent leader use one process.
+- "Shared within this agent — separate agents start separate servers": the
+  sessions of this terminal use one process; other terminals start their own.
+- "Shared through the parent session": a subagent uses its parent's process.
+- "Private — " and a reason, for example "Private — Unknown account" when you
+  are not signed in: the session runs its own process as before.
+
+Servers without `share = true` show no sharing text.
 
 ### HTTP/SSE Transport (Remote Server)
 
@@ -128,7 +191,20 @@ fuigo mcp disable github
 fuigo mcp doctor               # Check every configured server
 fuigo mcp doctor github        # Check one server
 fuigo mcp doctor --json        # Machine-readable output
+
+# Start a server and list its tools with their arguments
+fuigo mcp list-tools github
+fuigo mcp list-tools github --json
+
+# Sign in to an HTTP or SSE server
+fuigo mcp login linear
 ```
+
+`fuigo mcp list-tools` prints each tool as `name(required, optional?)` with the first line of its description. It also fills the server's [tool cache](#tool-cache), so the next session has those tools at once. `fuigo mcp login` signs in from the shell; see [MCP OAuth](#mcp-oauth).
+
+`doctor`, `list-tools` and `login` start only servers a session would start: not a disabled one, one your organization blocks, one [held until you approve it](#changed-servers-are-held-until-you-approve-them), or a project server in a folder you have not trusted. To trust the folder, run `fuigo --trust` in it once; `--trust` is an option of `fuigo` itself, not of `fuigo mcp`. `list-tools` and `login` also leave out servers from a vendor source you turned off (see [Compatibility](#compatibility)) and name that setting; `doctor` checks those servers too.
+
+`fuigo mcp remove` also deletes the server's tool cache. A running session follows `fuigo mcp enable` and `fuigo mcp disable` without a restart.
 
 The transport defaults to `stdio`; pass `--transport http` or `--transport sse` for remote servers.
 
@@ -219,6 +295,32 @@ The model has access to two built-in tools for working with MCP servers:
 - `search_tool` — Discover available integration tools across all enabled MCP servers. Use this to find tools by name or description.
 - `use_tool` — Call an integration tool discovered via `search_tool`. Specify the fully-qualified tool name (e.g., `github__create_issue`).
 
+### Tool Cache
+
+Fuigo keeps the tool list of each server defined in your own or a project's config under `~/.fuigo/mcp/tool-cache`. A new session offers those tools at once while the server is still connecting, then replaces them with the live list. A list is used only for the exact definition you approved. To turn the cache off:
+
+```toml
+# ~/.fuigo/config.toml
+[mcp]
+tool_cache = false   # default: true
+```
+
+### Start on First Use
+
+A local server (one with a `command`) can wait until one of its tools is called before its process starts. Set `lazy = true` on the server, or turn it on for every local server:
+
+```toml
+# ~/.fuigo/config.toml
+[mcp]
+lazy_start = true    # default: false; a server's own `lazy` wins
+```
+
+The first session still starts the server, because Fuigo needs its tool list in the [tool cache](#tool-cache). After that, its tools are listed at once and `/mcps` shows `idle (starts on first use)` until the server starts. The first call waits up to `startup_timeout_sec` for the process to start. Reading a resource or listing resources by server name also starts it. Listing all resources leaves idle servers alone. If that start fails, the call reports why, and calls in the next 60 seconds fail at once instead of trying again. `lazy` has no effect on remote servers, on servers supplied by a plugin or an ACP client, or with the tool cache off.
+
+A local server with a cached tool list also keeps its tools when it crashes and three automatic restarts fail: the next call to one of them tries once more. If the server stops again within a minute of that start, calls in the next 60 seconds fail at once.
+
+A server's `lazy` counts from the file that defines the server, so a folder you do not trust cannot change it for your own servers. When you stop trusting a folder, its MCP servers stop in all sessions of this Fuigo process, and a child agent that is already running drops the stopped servers' tools before its next request. Trusting the folder again brings the servers back in those sessions; a child agent that is already running does not get them back, only child agents started afterwards do. Idle servers cannot start. Disabling a server also blocks the next start, even before the configuration watcher reloads.
+
 ---
 
 ## Changed Servers Are Held Until You Approve Them
@@ -279,6 +381,22 @@ The Claude and Cursor MCP sources are scanned by default. To disable scanning fo
 ## MCP OAuth
 
 For MCP servers that require OAuth authentication, Fuigo handles the credential flow automatically. When an MCP server requests OAuth credentials, Fuigo opens a browser-based authorization flow and stores the resulting tokens for future use.
+
+You can also sign in from the shell with `fuigo mcp login <name>`. It prints the sign-in URL on standard error as well, for when no browser opens. The URL returns to a port on the machine that runs Fuigo, so on a remote machine forward that port or open the URL there. A running session uses the new token when it next connects to the server, or at once if it is waiting for the same sign-in. Servers of type `stdio` do not sign in.
+
+If the saved sign-in file (`~/.fuigo/mcp_credentials.json`) is damaged, or its path is a link loop, a directory or another user's file, the sign-in still completes: Fuigo keeps the old one beside it as `mcp_credentials.json.corrupt-<number>` and starts a new file. If Fuigo is only denied permission to read your own file, the sign-in fails and the file stays as it is.
+
+### Headers from a command
+
+An HTTP or SSE server can take its request headers from a command instead of OAuth, for example a company token tool:
+
+```toml
+[mcp_servers.internal]
+url = "https://mcp.example.com/mcp"
+headers_helper = "company-token --mcp-headers"
+```
+
+The command must print one JSON object of header names to string values, such as `{"Authorization": "Bearer ..."}`, within 10 seconds. It runs each time Fuigo connects and once more when the server rejects the sign-in. Its output is never logged or saved. For such a server, `fuigo mcp login` and the `/mcps` sign-in run the command again and never open a browser.
 
 ---
 
@@ -441,7 +559,7 @@ tail -f ~/.fuigo/logs/mcp/filesystem.stderr.log
 
 ### Viewing Server Status
 
-Use `fuigo inspect` to see all loaded MCP servers and their sources:
+Use `fuigo inspect` to see all loaded MCP servers and the file each one comes from:
 
 ```bash
 fuigo inspect          # Human-readable

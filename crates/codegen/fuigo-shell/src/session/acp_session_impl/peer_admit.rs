@@ -6,11 +6,13 @@
 
 use super::prompt_queue::PreparedDelivery;
 use super::*;
+use crate::peer_inbox::xpeer::RemoteMessage;
 use crate::session::peer_admission::{
-    Live, PeerAdminCmd, PeerAdminReply, PeerSubmit, ReleaseOutcome, Submitted, msg_key, now_mono,
+    Live, PeerAdminCmd, PeerAdminReply, PeerSubmit, ReleaseOutcome, Submitted, message_key,
+    now_mono,
 };
 use crate::session::peer_message::{
-    PeerAdmission, PeerRefusal, peer_messaging_enabled, wrap_peer_message,
+    PeerAdmission, PeerRefusal, peer_messaging_enabled, wrap_peer_message, wrap_peer_message_from,
 };
 use fuigo_peer::{DeliveryOutcome, RejectReason};
 
@@ -21,6 +23,7 @@ impl SessionActor {
     async fn enqueue_admitted_peer_row(
         self: &Arc<Self>,
         envelope: fuigo_peer::Envelope,
+        remote: Option<RemoteMessage>,
         completion_tx: mpsc::UnboundedSender<super::turn_task::TurnCompletionMsg>,
     ) -> PeerAdmission {
         if !peer_messaging_enabled() {
@@ -29,8 +32,21 @@ impl SessionActor {
         if envelope.validate().is_err() {
             return PeerAdmission::Refused(PeerRefusal::Invalid);
         }
+        let key = message_key(&envelope, remote.as_ref());
+        let check_remote = || {
+            self.peer_admission
+                .check_remote_queue_commit(&key, now_mono(), &self.peer_live())
+        };
         self.ensure_prefix_ready().await;
-        let wrapped = wrap_peer_message(&envelope);
+        if remote.is_some()
+            && let Err(outcome) = check_remote()
+        {
+            return PeerAdmission::Refused(PeerRefusal::Remote(outcome));
+        }
+        let wrapped = remote.as_ref().map_or_else(
+            || wrap_peer_message(&envelope),
+            |origin| wrap_peer_message_from(&envelope, origin.from()),
+        );
         let prompt_id = format!("peer-message-{}", envelope.message_id);
         // Decision 35: the blocking prompt hook runs on a real peer message, before anything is queued.
         if self
@@ -39,9 +55,15 @@ impl SessionActor {
         {
             return PeerAdmission::Refused(PeerRefusal::Policy);
         }
+        #[cfg(test)]
+        if remote.is_some()
+            && let Some(change) = AFTER_MACHINE_HOOK.with(|hook| hook.borrow_mut().take())
+        {
+            change();
+        }
         let input_origin = InputOrigin::new(super::PromptOrigin::PeerMessage {
             message_id: envelope.message_id.clone(),
-            from: envelope.from.to_string(),
+            from: key.0.clone(),
         });
         let prompt_blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(wrapped))];
         let queue_meta = crate::session::prompt_queue::QueueEntryMeta {
@@ -50,7 +72,13 @@ impl SessionActor {
             owner: None,
             last_editor: None,
             kind: "peer_message".to_string(),
-            text: Self::queue_text_from_blocks(&prompt_blocks),
+            text: {
+                let text = Self::queue_text_from_blocks(&prompt_blocks);
+                match &remote {
+                    Some(origin) => format!("{} · {text}", origin.display().heading()),
+                    None => text,
+                }
+            },
             combined_texts: None,
         };
         let (turn_result_tx, _turn_result_rx) = oneshot::channel();
@@ -78,14 +106,33 @@ impl SessionActor {
             send_now: false,
             traceparent: None,
         };
-        // S6.6: the baseline is complete before this text can be visible to the model; no state lock is held across the wait.
-        // Normally a no-op (the callers above ran it); if a clear raced in and the read now times out, the row is not queued.
-        self.ensure_peer_baseline().await;
-        if self.peer_admission.integrity_tripped() {
-            return PeerAdmission::Refused(PeerRefusal::Policy);
-        }
         {
-            let mut state = self.state.lock().await;
+            // S6.6: the baseline is complete before this text can be visible to the model; no state lock is held across the wait.
+            // Normally one pass that waits for nothing (the callers above ran it). A clear drops the watch under the state lock,
+            // so only a look under that lock tells whether one raced in: then the files are read again before the row is queued.
+            // If that read times out, the row is not queued.
+            let mut state = loop {
+                self.ensure_peer_baseline().await;
+                if remote.is_some() {
+                    self.recheck_peer_baseline().await;
+                }
+                let state = self.state.lock().await;
+                // Before the hold check: a machine message under a hold goes back to held instead of being refused.
+                if remote.is_some()
+                    && let Err(outcome) = check_remote()
+                {
+                    return PeerAdmission::Refused(PeerRefusal::Remote(outcome));
+                }
+                if self.peer_admission.integrity_tripped() {
+                    return PeerAdmission::Refused(PeerRefusal::Policy);
+                }
+                if self.peer_admission.integrity_armed()
+                    || self.startup_hints.is_subagent
+                    || !peer_messaging_enabled()
+                {
+                    break state;
+                }
+            };
             // S6.1: admitting a peer message makes the session peer-influenced (until a typed human command or a fresh
             // context). Set BEFORE the commit and under the same lock, so no state shows a queued row with the flag clear.
             self.mark_peer_influenced();
@@ -314,6 +361,8 @@ pub(super) fn peer_integrity_hold_from_history(
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum PeerClear {
     Cleared,
+    /// A peer message was admitted while the clear waited for its marker: the flag, the watch and the lists are kept.
+    Reflagged,
     Outstanding,
     NotRecorded,
 }
@@ -356,13 +405,18 @@ impl SessionActor {
     /// release the lock and wait for the append ack. A peer row admitted or promoted after the lock is released sets the flag
     /// again and its `peer_message` item is queued behind the marker on the same FIFO, so the stored order is marker, then peer
     /// item. If the append fails the flag is set again (fail closed).
+    ///
+    /// A recheck already running at (1) can raise the `integrity` hold during that wait, and its marker then follows the cleared
+    /// one. The cleared marker is stored again before the hold ends in memory: the hold is still up during that second wait, so
+    /// every message is held, and a failed append leaves the session held in memory and in the stored history.
     pub(super) async fn clear_peer_influence(&self) -> PeerClear {
         self.prune_peer_tracking().await;
-        let ack = {
-            let state = self.state.lock().await;
-            if self.peer_work_outstanding_locked(&state) {
-                return PeerClear::Outstanding;
-            }
+        let mut state = self.state.lock().await;
+        if self.peer_work_outstanding_locked(&state) {
+            return PeerClear::Outstanding;
+        }
+        loop {
+            let holds_stored = self.peer_admission.integrity_holds_stored();
             // `push_state_marker_and_ack` sends its command before its first await, so polling it once enqueues the marker
             // while the lock is held (ordering); the same future is awaited for the ack after the lock is released.
             let mut append = Box::pin(self.chat_state_handle.push_state_marker_and_ack(
@@ -375,54 +429,60 @@ impl SessionActor {
             }
             self.permissions.set_peer_influenced(false);
             self.tool_context.peer_influence.set(false);
-            (first, append)
-        };
-        #[cfg(test)]
-        run_clear_pause_hook().await;
-        let (first, append) = ack;
-        let acked = match first {
-            std::task::Poll::Ready(r) => r,
-            std::task::Poll::Pending => append.await,
-        };
-        #[cfg(test)]
-        let acked = if take_clear_append_failure() {
-            None
-        } else {
-            acked
-        };
-        if acked.is_none() {
-            self.mark_peer_influenced();
-            // The cleared marker may or may not be stored: history must agree with the kept lists either way.
-            self.rewrite_kept_peer_state().await;
-            return PeerClear::NotRecorded;
-        }
-        // S7.3, S7.4: the carried denials and the refused-sender holds end only now that the cleared marker is stored (on a failed
-        // append nothing changed). If a peer message re-flagged the session meanwhile, the carried list stays (fail closed).
-        let kept = {
-            let _state = self.state.lock().await;
-            if !self.tool_context.peer_influence.is_set() {
-                self.permissions.peer_influence().denials().clear_carried();
-                self.peer_admission.clear_peer_state();
-                false
+            drop(state);
+            #[cfg(test)]
+            run_clear_pause_hook().await;
+            let acked = match first {
+                std::task::Poll::Ready(r) => r,
+                std::task::Poll::Pending => append.await,
+            };
+            #[cfg(test)]
+            let acked = if take_clear_append_failure() {
+                None
             } else {
-                true
+                acked
+            };
+            if acked.is_none() {
+                self.mark_peer_influenced();
+                // The cleared marker may or may not be stored: history must agree with the kept lists either way.
+                self.rewrite_kept_peer_state().await;
+                return PeerClear::NotRecorded;
             }
-        };
-        if kept {
-            // The cleared marker is stored but memory kept the lists: store them again AFTER it (resume reads the last marker).
-            self.rewrite_kept_peer_state().await;
+            // S7.3, S7.4: the carried denials and the refused-sender holds end only now that the cleared marker is stored (on a failed
+            // append nothing changed). If a peer message re-flagged the session meanwhile, the carried list stays (fail closed).
+            state = self.state.lock().await;
+            if self.tool_context.peer_influence.is_set() {
+                break;
+            }
+            if self.peer_admission.integrity_holds_stored() != holds_stored {
+                // Flagged until the new marker is queued, under this same lock. Ends: a hold that is up starts no new recheck.
+                self.mark_peer_influenced();
+                continue;
+            }
+            self.permissions.peer_influence().denials().clear_carried();
+            self.peer_admission.clear_peer_state();
+            // S6.6: the human's clear ends the watch and the `integrity` hold. Not when a newer peer message re-flagged the
+            // session: its baseline is this watch, and a hold that is up now was raised after that message was queued (none
+            // is queued under a hold), so its marker follows the cleared one. Only the next clear ends those.
+            self.peer_admission.integrity_reset();
+            return PeerClear::Cleared;
         }
-        // S6.6: the human's clear ends the watch and the `integrity` hold.
-        self.peer_admission.integrity_reset();
-        PeerClear::Cleared
+        drop(state);
+        // The cleared marker is stored but memory kept the lists: store them again AFTER it (resume reads the last marker).
+        self.rewrite_kept_peer_state().await;
+        PeerClear::Reflagged
     }
 
     /// After a cleared marker whose clear did not take effect in memory: append the kept carried list and refused senders as a
     /// fresh `peer_carried_denials` marker, so the stored history never says "empty" while memory holds them. Nothing is
-    /// written when the lists are empty. A failed append marks the state dirty (retried at the next persist point).
+    /// written when the lists are empty. A failed append marks the state dirty (retried at the next persist point). A hold that
+    /// is still up is stored again for the same reason.
     async fn rewrite_kept_peer_state(&self) {
         if !peer_messaging_enabled() || self.startup_hints.is_subagent {
             return;
+        }
+        if self.peer_admission.integrity_tripped() {
+            self.store_integrity_hold().await;
         }
         let Some(state) = self.peer_admission.snapshot_peer_state() else {
             return;
@@ -551,12 +611,28 @@ impl SessionActor {
     /// `/peers held`, `/peers release <id>`, `/peers refuse <id>` (human-typed only; the caller has already refused a subagent).
     /// Goes through the same admission handler as the handle's release/reject, so the atomic recheck at drain decides delivery.
     /// Every text is built from typed fields; the sender's name is escaped and only shown when it is a valid display name.
-    pub(super) async fn peers_human_admin(&self, args: &str) -> String {
+    pub(super) async fn peers_human_admin(&self, args: &str, peer_terminal: Option<u64>) -> String {
         use crate::session::peer_admission::{PeerAdminCmd, PeerAdminReply};
         let mut it = args.split_whitespace();
         let (verb, id, extra) = (it.next().unwrap_or(""), it.next(), it.next());
+        let terminal = |cmd| {
+            let direct = crate::peer_inbox::driver::direct_pager()
+                && !crate::peer_inbox::driver::remote_attached();
+            if let Some(client) = peer_terminal.or(direct.then_some(0)) {
+                PeerAdminCmd::Terminal {
+                    client,
+                    cmd: Box::new(cmd),
+                }
+            } else {
+                cmd
+            }
+        };
         let list = || async {
-            match self.peer_admission.admin(PeerAdminCmd::ListHeld).await {
+            match self
+                .peer_admission
+                .admin(terminal(PeerAdminCmd::ListHeld))
+                .await
+            {
                 Some(PeerAdminReply::Held(h)) => Some(h),
                 _ => None,
             }
@@ -577,7 +653,8 @@ impl SessionActor {
                     ""
                 };
                 out.push_str(&format!(
-                    "\n  {id}  from \"{name}\" [{from_ref}]  reason: {reasons}{detail}  expires in {left}s",
+                    "\n  {remote}{id}  from \"{name}\" [{from_ref}]  reason: {reasons}{detail}  expires in {left}s",
+                    remote = r.remote.as_ref().map(|remote| format!("{} · ", remote.heading())).unwrap_or_default(),
                     id = crate::session::peer_message::escape_attr(&r.message_id),
                     name = crate::session::peer_message::escape_attr(name),
                     from_ref = crate::session::peer_message::escape_attr(&r.from_ref),
@@ -606,10 +683,10 @@ impl SessionActor {
         match verb {
             "release" => match self
                 .peer_admission
-                .admin(PeerAdminCmd::Release {
+                .admin(terminal(PeerAdminCmd::Release {
                     message_id: id.to_owned(),
                     token,
-                })
+                }))
                 .await
             {
                 Some(PeerAdminReply::Release(Ok(outcome))) => {
@@ -620,10 +697,10 @@ impl SessionActor {
             },
             _ => match self
                 .peer_admission
-                .admin(PeerAdminCmd::Reject {
+                .admin(terminal(PeerAdminCmd::Reject {
                     message_id: id.to_owned(),
                     token,
-                })
+                }))
                 .await
             {
                 Some(PeerAdminReply::Reject(Ok(()))) => {
@@ -719,6 +796,10 @@ impl SessionActor {
 
     /// The live facts admission reads: the flag and this session's current effective mode, read on every call.
     pub(super) fn peer_live(&self) -> Live {
+        let gate = self.peer_admission.gate();
+        if gate.machine_seen() {
+            gate.set_tool_surface(self.agent.borrow().tool_bridge().toolset());
+        }
         Live {
             feature_on: peer_messaging_enabled(),
             receiver_mode: self.effective_peer_mode().into(),
@@ -735,15 +816,29 @@ impl SessionActor {
         {
             return PeerAdminReply::Done;
         }
+        let (cmd, owner) = match cmd {
+            PeerAdminCmd::Terminal { client, cmd } => (
+                *cmd,
+                self.peer_admission
+                    .gate()
+                    .owner()
+                    .filter(|owner| owner.client == client),
+            ),
+            cmd => (cmd, None),
+        };
         self.prune_peer_tracking().await;
         match cmd {
+            PeerAdminCmd::Terminal { .. } => PeerAdminReply::Done,
             PeerAdminCmd::Submit(envelope) => {
                 PeerAdminReply::Submit(self.submit_peer_message(*envelope, completion_tx).await)
             }
             PeerAdminCmd::Release { message_id, token } => {
                 let (now, live) = (now_mono(), self.peer_live());
                 self.sync_carried_overflow();
-                match self.peer_admission.release(&message_id, &token, now, &live) {
+                match self
+                    .peer_admission
+                    .release_as(&message_id, &token, now, &live, owner)
+                {
                     Err(e) => PeerAdminReply::Release(Err(e)),
                     Ok(()) => {
                         let outcomes = self.drain_peer_approved(completion_tx).await;
@@ -756,12 +851,13 @@ impl SessionActor {
                     }
                 }
             }
-            PeerAdminCmd::Reject { message_id, token } => {
-                PeerAdminReply::Reject(self.peer_admission.reject(&message_id, &token, now_mono()))
-            }
+            PeerAdminCmd::Reject { message_id, token } => PeerAdminReply::Reject(
+                self.peer_admission
+                    .reject_as(&message_id, &token, now_mono(), owner),
+            ),
             PeerAdminCmd::ListHeld => {
                 self.sync_carried_overflow();
-                PeerAdminReply::Held(self.peer_admission.list_held(now_mono()))
+                PeerAdminReply::Held(self.peer_admission.list_held_as(now_mono(), owner))
             }
             PeerAdminCmd::HeldSnapshot => {
                 PeerAdminReply::Held(self.peer_admission.held_snapshot(now_mono()))
@@ -770,8 +866,17 @@ impl SessionActor {
                 self.peer_admission.configure(config);
                 PeerAdminReply::Done
             }
-            PeerAdminCmd::SentNotice { message_id, kind } => {
-                self.peer_admission.record_sent_notice(&message_id, kind);
+            PeerAdminCmd::SentNotice {
+                message_id,
+                kind,
+                remote,
+            } => {
+                if let Some(remote) = remote {
+                    self.peer_admission
+                        .record_sent_machine_notice(&message_id, kind, remote);
+                } else {
+                    self.peer_admission.record_sent_notice(&message_id, kind);
+                }
                 PeerAdminReply::Done
             }
             PeerAdminCmd::SentNoticeWake {
@@ -853,6 +958,16 @@ impl SessionActor {
         envelope: fuigo_peer::Envelope,
         completion_tx: mpsc::UnboundedSender<super::turn_task::TurnCompletionMsg>,
     ) -> PeerSubmit {
+        self.submit_peer_message_with_origin(envelope, None, completion_tx)
+            .await
+    }
+
+    pub(super) async fn submit_peer_message_with_origin(
+        self: &Arc<Self>,
+        envelope: fuigo_peer::Envelope,
+        origin: Option<RemoteMessage>,
+        completion_tx: mpsc::UnboundedSender<super::turn_task::TurnCompletionMsg>,
+    ) -> PeerSubmit {
         if !peer_messaging_enabled() {
             return PeerSubmit::Outcome(DeliveryOutcome::Rejected {
                 reason: RejectReason::Unavailable,
@@ -881,12 +996,20 @@ impl SessionActor {
         // (`integrity`) instead of parking the actor.
         self.ensure_peer_baseline().await;
         self.prune_peer_tracking().await;
+        if origin.is_some() {
+            self.peer_admission.gate().mark_machine_seen();
+        }
         let (now, live) = (now_mono(), self.peer_live());
-        let key = msg_key(&envelope);
-        match self.peer_admission.submit(envelope.clone(), now, &live) {
-            Submitted::Done(outcome) => PeerSubmit::Outcome(outcome),
+        let key = message_key(&envelope, origin.as_ref());
+        let result = match self.peer_admission.submit_with_origin(
+            envelope.clone(),
+            now,
+            &live,
+            origin.clone(),
+        ) {
+            Submitted::Done(outcome) => return PeerSubmit::Outcome(outcome),
             Submitted::Enqueue => match self
-                .enqueue_admitted_peer_row(envelope, completion_tx)
+                .enqueue_admitted_peer_row(envelope, origin.clone(), completion_tx)
                 .await
             {
                 PeerAdmission::Admitted { .. } => {
@@ -900,13 +1023,39 @@ impl SessionActor {
                         }),
                         PeerRefusal::Invalid => PeerSubmit::Invalid,
                         PeerRefusal::SessionClosed => PeerSubmit::SessionClosed,
+                        PeerRefusal::Remote(ReleaseOutcome::Reheld { expires_at }) => {
+                            let reason = self
+                                .peer_admission
+                                .held_snapshot(now_mono())
+                                .into_iter()
+                                .find(|hold| hold.message_id == key.1 && hold.from == key.0)
+                                .map_or(fuigo_peer::HoldReason::PolicyHold, |hold| hold.reason);
+                            PeerSubmit::Outcome(DeliveryOutcome::Held { reason, expires_at })
+                        }
+                        PeerRefusal::Remote(ReleaseOutcome::Dropped(reason)) => {
+                            PeerSubmit::Outcome(DeliveryOutcome::Rejected { reason })
+                        }
+                        PeerRefusal::Remote(_) => PeerSubmit::Outcome(DeliveryOutcome::Rejected {
+                            reason: RejectReason::Unavailable,
+                        }),
                         PeerRefusal::Policy => PeerSubmit::Outcome(DeliveryOutcome::Rejected {
                             reason: RejectReason::PolicyRefused,
                         }),
                     }
                 }
             },
+        };
+        if let Some(origin) = origin {
+            let unavailable = DeliveryOutcome::Rejected {
+                reason: RejectReason::Unavailable,
+            };
+            let outcome = match &result {
+                PeerSubmit::Outcome(outcome) => outcome,
+                _ => &unavailable,
+            };
+            self.peer_admission.update_remote_outcome(&origin, outcome);
         }
+        result
     }
 
     /// Packet 11: admission for a watch-only send. The same front door as `submit_peer_message` (not offered, integrity, size,
@@ -953,21 +1102,39 @@ impl SessionActor {
         let (now, live) = (now_mono(), self.peer_live());
         let (enter, mut outcomes) = self.peer_admission.drain(now, &live);
         for envelope in enter {
-            let key = msg_key(&envelope);
+            let remote = self.peer_admission.pending_origin(&envelope);
+            let key = message_key(&envelope, remote.as_ref());
             let id = envelope.message_id.clone();
-            if let PeerAdmission::Refused(why) = self
-                .enqueue_admitted_peer_row(envelope, completion_tx.clone())
-                .await
-            {
+            let admission = self
+                .enqueue_admitted_peer_row(envelope, remote.clone(), completion_tx.clone())
+                .await;
+            if let PeerAdmission::Refused(why) = admission {
                 self.peer_admission.untrack(&key);
                 let dropped = match why {
-                    PeerRefusal::Policy => RejectReason::PolicyRefused,
-                    _ => RejectReason::Unavailable,
+                    PeerRefusal::Policy => ReleaseOutcome::Dropped(RejectReason::PolicyRefused),
+                    PeerRefusal::Remote(outcome) => outcome,
+                    _ => ReleaseOutcome::Dropped(RejectReason::Unavailable),
                 };
                 for (oid, o) in outcomes.iter_mut() {
                     if *oid == id {
-                        *o = ReleaseOutcome::Dropped(dropped);
+                        *o = dropped;
                     }
+                }
+            }
+            if let Some(origin) = remote {
+                let outcome = match outcomes
+                    .iter()
+                    .find(|(other, _)| id == *other)
+                    .map(|(_, outcome)| outcome)
+                {
+                    Some(ReleaseOutcome::Delivered) => Some(DeliveryOutcome::Delivered {}),
+                    Some(ReleaseOutcome::Dropped(reason)) => {
+                        Some(DeliveryOutcome::Rejected { reason: *reason })
+                    }
+                    _ => None,
+                };
+                if let Some(outcome) = outcome {
+                    self.peer_admission.update_remote_outcome(&origin, &outcome);
                 }
             }
         }
@@ -1058,6 +1225,7 @@ impl SessionActor {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static AFTER_MACHINE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static AFTER_RESOURCE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -1097,7 +1265,7 @@ impl SessionActor {
         envelope.from_mode = self.effective_peer_mode().into();
         self.peer_admission
             .track_direct_for_test(envelope.clone(), now_mono());
-        self.enqueue_admitted_peer_row(envelope, completion_tx)
+        self.enqueue_admitted_peer_row(envelope, None, completion_tx)
             .await
     }
 }

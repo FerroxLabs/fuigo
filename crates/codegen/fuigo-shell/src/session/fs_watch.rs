@@ -228,6 +228,235 @@ async fn refresh_codebase_graph_after_head_change(
 
 // ── capabilities / deps / plan ────────────────────────────────────────────
 
+type PendingHookEvents = (
+    std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<PathBuf>>>,
+    mpsc::Sender<()>,
+);
+
+/// Explicit files need a separate subscription: the shared tree source excludes ignored paths.
+/// Watch parents so deletion and atomic replacement don't remove the watch.
+#[derive(Default)]
+pub(crate) struct HookWatch {
+    pub session: std::sync::Weak<SessionActor>,
+    pub cwd: PathBuf,
+    pub denied_noted: bool,
+    dropped_noted: bool,
+    env_unavailable_noted: bool,
+    pub(crate) trust_store_noted: bool,
+    pub cancel: tokio_util::sync::CancellationToken,
+    generation: u64,
+    applied: u64,
+    applied_exports: u64,
+    dynamic: Vec<PathBuf>,
+    files: std::collections::HashMap<PathBuf, bool>,
+    watcher: Option<crate::config::watcher::AccessFilteredWatcher>,
+    events: Option<PendingHookEvents>,
+}
+
+impl HookWatch {
+    pub(crate) fn begin(&mut self, moved: bool) -> u64 {
+        self.generation += 1;
+        if moved {
+            self.applied = self.generation;
+            self.applied_exports = self.generation;
+        }
+        self.generation
+    }
+
+    pub(crate) fn replace(&mut self, generation: u64, paths: Vec<PathBuf>) -> bool {
+        if generation < self.applied {
+            return false;
+        }
+        self.applied = generation;
+        self.dynamic = paths;
+        true
+    }
+
+    pub(crate) fn accept_exports(&mut self, generation: u64) -> bool {
+        if generation < self.applied_exports {
+            return false;
+        }
+        self.applied_exports = generation;
+        true
+    }
+
+    pub(crate) fn first_dropped_export_notice(&mut self) -> bool {
+        !std::mem::replace(&mut self.dropped_noted, true)
+    }
+
+    pub(crate) fn first_env_unavailable_notice(&mut self) -> bool {
+        !std::mem::replace(&mut self.env_unavailable_noted, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watching(&self) -> usize {
+        self.files.len()
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.cancel.cancel();
+        self.watcher = None;
+        self.events = None;
+    }
+
+    pub(crate) fn refresh(&mut self, registry: Option<&fuigo_hooks::discovery::HookRegistry>) {
+        use fuigo_hooks::event::HookEventName::FileChanged;
+        use notify::Watcher as _;
+        const MAX_PENDING_FILES: usize = 128;
+        if self.session.strong_count() == 0 || self.cancel.is_cancelled() {
+            return;
+        }
+        let mut files = std::collections::HashMap::new();
+        if let Some(registry) = registry.filter(|r| r.has_enabled_hooks_for_canonical(FileChanged))
+        {
+            let disabled = fuigo_hooks::trust::DisabledHooks::load();
+            let names = registry
+                .hooks_for(FileChanged)
+                .iter()
+                .filter(|s| !disabled.blocks(s))
+                .filter_map(|s| s.configured_matcher.as_deref())
+                .flat_map(|m| m.split('|'))
+                .filter(|name| Path::new(name).file_name() == Some(std::ffi::OsStr::new(name)));
+            for path in names
+                .map(|name| self.cwd.join(name))
+                .chain(self.dynamic.iter().cloned())
+            {
+                let path = path
+                    .parent()
+                    .and_then(|parent| {
+                        Some(dunce::canonicalize(parent).ok()?.join(path.file_name()?))
+                    })
+                    .unwrap_or(path);
+                files.insert(
+                    path.clone(),
+                    self.files
+                        .get(&path)
+                        .copied()
+                        .unwrap_or_else(|| path.exists()),
+                );
+            }
+        }
+        if files == self.files && (files.is_empty() || self.watcher.is_some()) {
+            return;
+        }
+        self.watcher = None;
+        self.files = files;
+        if self.files.is_empty() {
+            return;
+        }
+        let (pending, wake) = self.events.get_or_insert_with(|| {
+            let pending = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<
+                PathBuf,
+            >::new()));
+            let (wake, mut rx) = mpsc::channel(1);
+            let session = self.session.clone();
+            let cancel = self.cancel.clone();
+            let queue = pending.clone();
+            // The one worker bounds dispatch concurrency even across subscription refreshes.
+            tokio::task::spawn_local(async move {
+                let run = async {
+                    while rx.recv().await.is_some() {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        loop {
+                            let path = queue
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .pop_front();
+                            let Some(path) = path else { break };
+                            let Some(session) = session.upgrade() else {
+                                return;
+                            };
+                            let kind = session.hook_watch.borrow_mut().change(&path);
+                            if let Some(kind) = kind {
+                                session.file_changed(&path, kind).await;
+                            }
+                        }
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {}
+                    _ = run => {}
+                }
+            });
+            (pending, wake)
+        });
+        let (pending, wake) = (pending.clone(), wake.clone());
+        let subscribed: std::collections::HashSet<_> = self.files.keys().cloned().collect();
+        let dirs: std::collections::HashSet<_> =
+            self.files.keys().filter_map(|p| p.parent()).collect();
+        pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|path| subscribed.contains(path));
+        let mut watcher = match crate::config::watcher::AccessFilteredWatcher::new(
+            move |result: notify::Result<notify::Event>| match result {
+                Ok(event) => {
+                    let mut pending = pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for path in event.paths {
+                        if pending.len() == MAX_PENDING_FILES {
+                            break;
+                        }
+                        if subscribed.contains(&path) && !pending.contains(&path) {
+                            pending.push_back(path);
+                        }
+                    }
+                    if !pending.is_empty() {
+                        let _ = wake.try_send(());
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "FileChanged watch failed"),
+            },
+            notify::Config::default(),
+        ) {
+            Ok(watcher) => watcher,
+            Err(error) => {
+                tracing::warn!(%error, "could not start FileChanged watcher");
+                return;
+            }
+        };
+        for dir in dirs {
+            if let Err(error) = watcher.watch(dir, notify::RecursiveMode::NonRecursive) {
+                tracing::warn!(%error, "could not watch FileChanged directory");
+            }
+        }
+        self.watcher = Some(watcher);
+    }
+
+    fn change(&mut self, path: &Path) -> Option<&'static str> {
+        let existed = self.files.get_mut(path)?;
+        let exists = path.exists();
+        match (std::mem::replace(existed, exists), exists) {
+            (false, true) => Some("add"),
+            (true, false) => Some("unlink"),
+            (true, true) => Some("change"),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn scheduler_folders_gitignored(cwd: &Path, folders: &[PathBuf]) -> bool {
+    let Ok(repo) = git2::Repository::discover(cwd) else {
+        return false;
+    };
+    let Some(root) = repo.workdir() else {
+        return false;
+    };
+    let Ok(cwd) = dunce::canonicalize(cwd) else {
+        return false;
+    };
+    let root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let Ok(prefix) = cwd.strip_prefix(root) else {
+        return false;
+    };
+    folders.iter().any(|folder| {
+        repo.status_should_ignore(&prefix.join(folder).join(""))
+            .unwrap_or(false)
+    })
+}
+
 /// What the client wants from the watcher: pure, `Copy`, mode-independent.
 /// Whether a proxy/hub session actually spawns the watcher is gated at the call site, not here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -235,12 +464,18 @@ pub(crate) struct FsWatchCapabilities {
     pub client_notify: bool,
     pub hunk_tracking: bool,
     pub code_nav: bool,
+    pub file_changed_hooks: bool,
     pub git_head: bool,
+    pub scheduler: bool,
 }
 
 impl FsWatchCapabilities {
     pub(crate) fn needs_watcher(self) -> bool {
-        self.client_notify || self.hunk_tracking || self.code_nav || self.git_head
+        self.file_changed_hooks || self.needs_tree_watcher()
+    }
+
+    pub(crate) fn needs_tree_watcher(self) -> bool {
+        self.client_notify || self.hunk_tracking || self.code_nav || self.git_head || self.scheduler
     }
 
     pub(crate) fn none() -> Self {
@@ -252,6 +487,8 @@ impl FsWatchCapabilities {
             client_notify: inputs.client_notify,
             hunk_tracking: inputs.hunk_tracking,
             code_nav: inputs.code_nav,
+            file_changed_hooks: false,
+            scheduler: false,
             git_head: inputs.git_head_changed.unwrap_or(false),
         }
     }
@@ -281,6 +518,7 @@ pub(crate) struct FsWatchDeps {
     pub last_reported_branch: Arc<parking_lot::Mutex<Option<String>>>,
     /// A signal, not an entry point: `run_status_emitter` is the only consumer and decides whether the row is worth building.
     pub status_wake: Arc<tokio::sync::Notify>,
+    pub scheduler: crate::session::LiveSchedulerHandle,
 }
 
 impl FsWatchDeps {
@@ -302,6 +540,7 @@ impl FsWatchDeps {
             persistence_tx: session.notifications.persistence_tx.clone(),
             last_reported_branch: session.last_reported_branch.clone(),
             status_wake: session.status_wake.handle(),
+            scheduler: session.scheduler_handle_live.clone(),
         }
     }
 }
@@ -556,6 +795,7 @@ pub(crate) struct FsWatchPlan {
     index: Option<CodebaseIndex>,
     git_head: Option<GitHead>,
     fs_config: fuigo_fsnotify::FsConfig,
+    scheduler: Option<(crate::session::LiveSchedulerHandle, PathBuf)>,
     cwd: PathBuf,
 }
 
@@ -563,7 +803,13 @@ impl FsWatchPlan {
     pub(crate) fn build(caps: FsWatchCapabilities, deps: FsWatchDeps) -> Self {
         let cfg = deps.client_fs_config.unwrap_or_default();
         let mode = cfg.mode;
-        let fs_config = cfg.fs;
+        let mut fs_config = cfg.fs;
+        // Only the branch is wanted: watch the git metadata, not every directory of the tree
+        fs_config.git_only = caps.git_head
+            && !caps.client_notify
+            && !caps.hunk_tracking
+            && !caps.code_nav
+            && !caps.scheduler;
 
         let client_notify = caps.client_notify.then(|| ClientNotify {
             gateway: deps.gateway.clone(),
@@ -604,13 +850,36 @@ impl FsWatchPlan {
             index,
             git_head,
             fs_config,
+            scheduler: caps.scheduler.then(|| {
+                let root = dunce::canonicalize(&deps.cwd).unwrap_or_else(|_| deps.cwd.clone());
+                (deps.scheduler, root)
+            }),
             cwd: deps.cwd,
+        }
+    }
+
+    fn notify_scheduler(&self, paths: &[PathBuf]) {
+        use fuigo_tools::implementations::fuigo_build::scheduler::types::SchedulerCommand;
+        if let Some((scheduler, root)) = &self.scheduler
+            && let Some(handle) = scheduler.get()
+        {
+            // Stamped here, as the watcher hands the change over: the scheduler's grace after a run counts from this time.
+            let seen = chrono::Utc::now();
+            let paths = paths
+                .iter()
+                .filter_map(|path| path.strip_prefix(root).ok())
+                .map(Path::to_path_buf)
+                .collect::<Vec<_>>();
+            if !paths.is_empty() {
+                let _ = handle.0.send(SchedulerCommand::Event { paths, seen });
+            }
         }
     }
 
     // Phase subsets differ on purpose: replay excludes the hunk consumer, whose baselines the refresh pass reconciles instead
 
     async fn on_files_changed(&self, paths: &[PathBuf], kind: FsEventKind) {
+        self.notify_scheduler(paths);
         if let Some(h) = &self.hunk {
             h.on_change(paths, kind);
         }
@@ -623,6 +892,7 @@ impl FsWatchPlan {
     }
 
     async fn on_replayed_change(&self, paths: &[PathBuf], kind: FsEventKind) {
+        self.notify_scheduler(paths);
         if let Some(i) = &self.index {
             i.on_change(paths, kind);
         }
@@ -1092,6 +1362,7 @@ mod tests {
             |c: &mut FsWatchCapabilities| c.client_notify = true,
             |c: &mut FsWatchCapabilities| c.hunk_tracking = true,
             |c: &mut FsWatchCapabilities| c.code_nav = true,
+            |c: &mut FsWatchCapabilities| c.file_changed_hooks = true,
             |c: &mut FsWatchCapabilities| c.git_head = true,
         ] {
             let mut caps = FsWatchCapabilities::default();
@@ -1163,6 +1434,63 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "write a test-owned gitignore fixture"
+    )]
+    fn scheduler_warning_includes_repository_local_excludes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        std::fs::create_dir_all(repo.path().join("info")).unwrap();
+        std::fs::write(repo.path().join("info/exclude"), "cache/\n").unwrap();
+        assert!(scheduler_folders_gitignored(dir.path(), &["cache".into()]));
+        assert!(!scheduler_folders_gitignored(dir.path(), &["src".into()]));
+    }
+
+    #[test]
+    fn tree_change_callback_uses_relative_paths_and_the_live_scheduler() {
+        use fuigo_tools::implementations::fuigo_build::scheduler::types::{
+            SchedulerCommand, SchedulerHandle,
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let scheduler = crate::session::LiveSchedulerHandle::default();
+        let (persistence_tx, _persist) = mpsc::unbounded_channel();
+        let plan = FsWatchPlan::build(
+            FsWatchCapabilities {
+                git_head: true,
+                scheduler: true,
+                ..Default::default()
+            },
+            FsWatchDeps {
+                gateway: crate::test_support::lsp_runtime::test_gateway(),
+                session_id: "s".into(),
+                cwd: PathBuf::from("/repo"),
+                index_root: PathBuf::from("/repo"),
+                hunk_tracker: HunkTrackerHandle::noop(),
+                hunk_tracking_enabled: false,
+                codebase_indexes: Arc::new(parking_lot::Mutex::new(CodebaseIndexManager::new())),
+                client_fs_config: None,
+                persistence_tx,
+                last_reported_branch: Arc::new(parking_lot::Mutex::new(None)),
+                status_wake: Arc::default(),
+                scheduler: scheduler.clone(),
+            },
+        );
+        assert!(!plan.fs_config.git_only);
+        scheduler.set(Some(SchedulerHandle(tx)));
+        let before = chrono::Utc::now();
+        plan.notify_scheduler(&[
+            PathBuf::from("/repo/src/lib.rs"),
+            PathBuf::from("/elsewhere/lib.rs"),
+        ]);
+        assert!(
+            matches!(rx.try_recv().unwrap(), SchedulerCommand::Event { paths, seen }
+            if paths == [PathBuf::from("src/lib.rs")]
+                && seen >= before && seen <= chrono::Utc::now())
+        );
+    }
+
+    #[test]
     fn hunk_not_built_when_actor_disabled() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let deps = FsWatchDeps {
@@ -1177,6 +1505,7 @@ mod tests {
             persistence_tx: tx,
             last_reported_branch: Arc::new(parking_lot::Mutex::new(None)),
             status_wake: Arc::default(),
+            scheduler: Default::default(),
         };
         let plan = FsWatchPlan::build(
             FsWatchCapabilities {
@@ -1634,5 +1963,52 @@ mod tests {
             SettleAction::Defer => panic!("op is over; the refresh must fire"),
         }
         assert!(!debounce.active(), "single fire, nothing left armed");
+    }
+
+    /// L-211: a session that only tracks the git branch (`git_head` alone) must not hold an OS watch on every directory of the tree.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test code: fixture dirs in a test-owned temp dir; no product session writer runs there"
+    )]
+    #[tokio::test]
+    async fn git_head_only_plan_does_not_watch_every_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git/refs/heads")).unwrap();
+        std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        for i in 0..40 {
+            std::fs::create_dir_all(dir.path().join(format!("pkg{i}/src"))).unwrap();
+        }
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let deps = FsWatchDeps {
+            gateway: crate::test_support::lsp_runtime::test_gateway(),
+            session_id: "s".into(),
+            cwd: dir.path().to_path_buf(),
+            index_root: dir.path().to_path_buf(),
+            hunk_tracker: HunkTrackerHandle::noop(),
+            hunk_tracking_enabled: false,
+            codebase_indexes: Arc::new(parking_lot::Mutex::new(CodebaseIndexManager::new())),
+            client_fs_config: None,
+            persistence_tx: tx,
+            last_reported_branch: Arc::new(parking_lot::Mutex::new(None)),
+            status_wake: Arc::default(),
+            scheduler: Default::default(),
+        };
+        let plan = FsWatchPlan::build(
+            FsWatchCapabilities {
+                git_head: true,
+                ..Default::default()
+            },
+            deps,
+        );
+        let Ok(source) = fuigo_fsnotify::shared(dir.path().to_path_buf(), plan.fs_config.clone())
+        else {
+            eprintln!("skipping: OS watcher unavailable");
+            return;
+        };
+        let watches = source.os_watch_count();
+        assert!(
+            watches <= 8,
+            "git-head-only watcher holds {watches} OS watches for 81 directories"
+        );
     }
 }

@@ -29,7 +29,6 @@ use super::reap::{
 };
 use super::{CheckedDir, Disabled, update_locator, update_locator_rewriting};
 use crate::leader::peer_check::{PeerVerdict, Side, bind_private_with, verdict_for};
-use crate::session::peer_message::peer_messaging_enabled;
 
 /// How long a shutting-down host waits for its `exited` notices to be delivered (S9.2).
 pub(crate) const ANNOUNCE_BUDGET: Duration = Duration::from_secs(3);
@@ -313,7 +312,7 @@ impl PeerInbox {
         Self::start_with(
             home,
             StartOptions {
-                enabled: peer_messaging_enabled(),
+                enabled: super::host::host_runs(),
                 runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
             },
         )

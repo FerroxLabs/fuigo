@@ -67,6 +67,11 @@ fn project_agents_trusted(cwd: &Path) -> bool {
         .is_some_and(|trusted| trusted(cwd))
 }
 
+/// The installed folder-trust verdict for `cwd` as it is now; `None` without a host that decides trust.
+pub(crate) fn folder_trusted_now(cwd: &Path) -> Option<bool> {
+    PROJECT_AGENT_TRUST.get().map(|trusted| trusted(cwd))
+}
+
 /// Whether `name` is a single plain agent name that can be joined onto an agents directory.
 ///
 /// Rejects the empty name, `.` and `..`, any `/`, `\`, `:` or NUL, and anything `Path` does not read as exactly one
@@ -586,7 +591,7 @@ fn by_name_in_cwd_with_plugins_and_home(
             // Callable only when the plugin is enabled AND trusted: an untrusted plugin's frontmatter still carries
             // `promptMode` / `userMessageTemplate` and must never reach a harness. Listing stays in `plugin_agents`.
             match registry.get(plugin_name) {
-                Some(plugin) if plugin.enabled && plugin.trusted => {
+                Some(plugin) if registry.is_active(plugin) => {
                     for agent_dir in &plugin.agent_dirs {
                         if let Some(agent_file) = agent_file(agent_dir, agent_name)
                             && agent_file.is_file()
@@ -2189,6 +2194,8 @@ mod tests {
                 .iter()
                 .find(|a| a.qualified_name == "plug:reviewer")
                 .expect("metadata listing keeps untrusted plugin agents");
+            // The prefix is in the listing only: the definition's own name stays a plain folder name for its notes.
+            assert_eq!(reviewer.definition.name, "reviewer");
             assert!(reviewer.definition.prompt_body.is_none());
             assert_eq!(reviewer.definition.prompt_mode, PromptMode::Extend);
             assert!(matches!(

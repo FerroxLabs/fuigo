@@ -5,9 +5,10 @@
 //! `mode` (the sender's CLAIMED mode), `bytes` (body length), `outcome`, `reason`, `count`. Never the body, a name, a title, a
 //! token, a path or an address string.
 //!
-//! Ids are written RAW, not hashed: they are random identifiers (a 128-bit host id, a session id that is already a file name in
-//! the same home), the log's job is to be matched against transcripts and the other end's log, and a hash would defeat that
-//! while hiding nothing a reader of the home does not already have. Every string field is still restricted to
+//! Local ids are written RAW, not hashed: they are random identifiers (a 128-bit host id, a session id that is already a file
+//! name in the same home), the log's job is to be matched against transcripts and the other end's log, and a hash would defeat
+//! that while hiding nothing a reader of the home does not already have. A sender on another machine is the exception: its
+//! host and session ids are hashed with the pair reference (`Event::with_remote`). Every string field is still restricted to
 //! `[A-Za-z0-9._:-]`, 64 characters; anything else (a message id is peer-supplied text) is replaced by `sha256:` + 16 hex.
 //!
 //! Bounds (S8.2): the file is rotated to `peer-audit.jsonl.1` before it passes 8 MiB (minus 64 KiB headroom for racing writers),
@@ -181,6 +182,23 @@ impl Event {
         }
     }
 
+    /// A sender on another machine: its host and session ids are each written as SHA-256 hex of the raw pair reference
+    /// followed by the ASCII id (W-XPEER §6), never raw.
+    pub(crate) fn with_remote(mut self, sender: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        if let Ok(Some((pair, address))) = fuigo_peer::host::parse_remote_target(sender) {
+            let digest = |id: &str| {
+                let mut hash = Sha256::new();
+                hash.update(pair.0);
+                hash.update(id.as_bytes());
+                format!("{:x}", hash.finalize())
+            };
+            self.from_host = Some(digest(address.host_id()));
+            self.from_session = Some(digest(address.session_id()));
+        }
+        self
+    }
+
     /// For an event where only the tracking key (sender address string, message id) is at hand.
     pub(crate) fn from_key<R: Serialize>(
         key: &(String, String),
@@ -201,6 +219,7 @@ impl Event {
             outcome,
             reason: reason.and_then(reason_str),
         }
+        .with_remote(&key.0)
     }
 
     fn agg_key(&self) -> AggKey {

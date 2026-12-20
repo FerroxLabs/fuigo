@@ -362,9 +362,11 @@ pub async fn handle(
             let req = parse_params::<GitDiffsRequest>(args)?;
             let max_bytes = req.max_patch_bytes;
             let max_lines = req.max_patch_lines;
-            let git_root = resolve_git_root(agent, ops, req.git_root, req.session_id.as_ref())
-                .await
-                .ok();
+            let git_root = if req.git_root.is_some() || req.session_id.is_some() {
+                Some(resolve_git_root(agent, ops, req.git_root, req.session_id.as_ref()).await?)
+            } else {
+                None
+            };
             let op = GitDiffReq {
                 git_root,
                 paths: req.paths.clone(),

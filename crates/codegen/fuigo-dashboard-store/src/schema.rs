@@ -50,6 +50,11 @@ CREATE TABLE IF NOT EXISTS meta (
 ) STRICT;
 
 INSERT OR IGNORE INTO meta(id, grouping) VALUES (0, 'state');
+
+CREATE TABLE IF NOT EXISTS seen (
+    session_id          TEXT    PRIMARY KEY,
+    seen_change_unix_ms INTEGER NOT NULL
+) STRICT;
 ";
 
 pub(crate) fn read_user_version(conn: &rusqlite::Connection) -> Result<u32> {

@@ -615,3 +615,62 @@ fn plain_extract(path: &Path) -> io::Result<(String, u64)> {
     let len = text.len() as u64;
     Ok((text, len))
 }
+
+/// F3-SNAP-09 / SNAP-10 (L-290, L-324): a session with an empty transcript (an unused fork) and one whose imported copy has no
+/// date (`updated_at_unix == 0`) are both findable by title after a fresh launch reindex.
+#[tokio::test]
+async fn test_launch_indexes_empty_transcript_and_undated_session_by_title() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dir = tmp.path().join("t");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("fork1.jsonl"), "").unwrap();
+    std::fs::write(dir.join("undated.jsonl"), "some text").unwrap();
+    let db_path = search_db_path(tmp.path());
+    let mut source = transcript_source(
+        &dir,
+        &[("fork1", "forkedtitle"), ("undated", "undatedtitle")],
+    );
+    source.sessions[1].updated_at_unix = 0;
+    launch_reindex(tmp.path(), &source).await;
+    for (query, id) in [("forkedtitle", "fork1"), ("undatedtitle", "undated")] {
+        assert_eq!(search_session_ids(&db_path, query), [id], "{query}");
+    }
+}
+
+/// F3-SNAP-09 repro: `IndexableSession::updates_path == None` is documented as "indexed title-only", but `reindex_all`
+/// returns `UpsertOutcome::NoContent` without writing a row, so such a session is never searchable by title.
+#[tokio::test]
+async fn test_launch_indexes_session_without_transcript_path_by_title() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db_path = search_db_path(tmp.path());
+    let mut source = FakeSource::empty();
+    source.sessions.push(IndexableSession {
+        session_id: "nopath".to_string(),
+        cwd: "/ws".to_string(),
+        updated_at_unix: 1_700_000_000,
+        title: "nopathtitle".to_string(),
+        updates_path: None,
+    });
+    launch_reindex(tmp.path(), &source).await;
+    assert_eq!(search_session_ids(&db_path, "nopathtitle"), ["nopath"]);
+}
+
+async fn launch_reindex(root: &Path, source: &FakeSource) {
+    bootstrap_with_lease_inner(
+        root,
+        source,
+        plain_extract,
+        &Arc::new(BootstrapProgress::default()),
+        &TEST_TIMING,
+        BootstrapRole::Launch,
+    )
+    .await
+    .unwrap();
+}
+
+fn search_session_ids(db_path: &Path, query: &str) -> Vec<String> {
+    search_ids(db_path, query)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}

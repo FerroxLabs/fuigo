@@ -3,7 +3,7 @@
 //! A client-chosen prompt id never carries authority (see `PromptOrigin::from_client_prompt_id`). The one client-sent prompt
 //! the shell still treats as non-user is the pager's `/loop` fire, and only when it can prove the shell asked for it:
 //! when the shell emits `fuigo/scheduled_task_inject_prompt` it mints a random ticket ([`mint`]) and puts it in the
-//! notification (`fireTicket`). The pager sends the next prompt with id `scheduler-fired-<ticket>`; the ACP boundary calls
+//! notification (`fireTicket`) for time-based fires. File fires carry no ticket. The pager sends the next prompt with id `scheduler-fired-<ticket>`; the ACP boundary calls
 //! [`redeem`], which accepts a ticket once, for the session it was issued to, before it expires. Anything else (unknown,
 //! reused, expired, another session's, an old pager's plain `scheduler-fired-<uuid>`) is `PromptOrigin::UnverifiedScheduled`:
 //! the text runs as a model-authored prompt (no slash commands, no `@file` expansion, `UserPromptSubmit` enforced) and never

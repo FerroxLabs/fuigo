@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, HookSpec};
+use crate::config::{self, HandlerType, HookSpec};
 use crate::error::HookError;
 use crate::event::HookEventName;
 use crate::matcher::HookMatcher;
@@ -27,9 +27,12 @@ impl HookRegistry {
     /// Returns true when any enabled hook is registered for `event` or its alias spelling (reads the disabled-hooks file for non-managed specs).
     /// Managed-policy hooks always count as enabled (not user-disableable), matching `dispatcher::eligible_or_record_skip`.
     pub fn has_enabled_hooks_for_canonical(&self, event: HookEventName) -> bool {
+        let canonical = event.canonical();
+        if self.hooks_for(canonical).is_empty() && canonical != HookEventName::SubagentStop {
+            return false;
+        }
         let disabled = crate::trust::DisabledHooks::load();
         let enabled = |specs: &[HookSpec]| specs.iter().any(|s| !disabled.blocks(s));
-        let canonical = event.canonical();
         enabled(self.hooks_for(canonical))
             || (canonical == HookEventName::SubagentStop
                 && enabled(self.hooks_for(HookEventName::SubagentEnd)))
@@ -53,9 +56,21 @@ impl HookRegistry {
         self.hooks.values().map(|v| v.len()).sum()
     }
 
+    /// Add hooks from another source (a plugin, an agent). A `prompt` or `agent` hook that is already here is not added
+    /// again: each run of it is paid for.
     pub fn append_specs(&mut self, specs: Vec<HookSpec>) {
         for spec in specs {
-            self.hooks.entry(spec.event).or_default().push(spec);
+            let twin = spec.prompt.as_ref().and_then(|_| {
+                let key = content_key(&spec);
+                self.hooks
+                    .values_mut()
+                    .flatten()
+                    .find(|kept| kept.prompt.is_some() && content_key(kept) == key)
+            });
+            match twin {
+                Some(kept) => merge_duplicate(kept, spec),
+                None => self.hooks.entry(spec.event).or_default().push(spec),
+            }
         }
     }
 
@@ -123,7 +138,7 @@ impl HookRegistry {
         for specs in self.hooks.values_mut() {
             for spec in specs.iter_mut() {
                 if let Some(ref pattern) = spec.configured_matcher {
-                    match HookMatcher::new(pattern) {
+                    match HookMatcher::for_event(spec.event, pattern) {
                         Ok(m) => spec.matcher = Some(m),
                         Err(e) => {
                             tracing::warn!(
@@ -155,8 +170,9 @@ pub enum HookSource<'a> {
 pub fn load_hooks_from_sources(
     global_sources: &[HookSource<'_>],
     project_sources: &[HookSource<'_>],
+    folder: &Path,
 ) -> (HookRegistry, Vec<HookError>) {
-    let (specs, errors) = collect_specs_from_sources(global_sources, project_sources);
+    let (specs, errors) = collect_specs_from_sources(global_sources, project_sources, folder);
     let registry = registry_from_specs_deduped(specs);
     tracing::info!(
         total_hooks = registry.len(),
@@ -179,10 +195,12 @@ pub fn load_hooks_from_sources(
 /// Load hook specs from global and project sources WITHOUT deduplicating.
 /// A caller can combine them with specs from other origins (e.g. config layers) and run a single dedup pass.
 /// Global specs are prefixed `global/` and project specs `project/`.
+/// `folder` is the folder whose trust admitted `project_sources`; every project spec carries it ([`HookSpec::folder`]).
 /// Global specs precede project specs so a later first-wins dedup keeps the global copy of an identical duplicate.
 pub fn collect_specs_from_sources(
     global_sources: &[HookSource<'_>],
     project_sources: &[HookSource<'_>],
+    folder: &Path,
 ) -> (Vec<HookSpec>, Vec<HookError>) {
     tracing::debug!(
         global_sources = global_sources.len(),
@@ -225,6 +243,7 @@ pub fn collect_specs_from_sources(
         );
         for spec in &mut specs {
             spec.name = format!("{}{}", crate::config::PROJECT_HOOK_PREFIX, spec.name);
+            spec.folder = Some(folder.to_path_buf());
         }
         tracing::debug!(
             source = ?source,
@@ -238,9 +257,70 @@ pub fn collect_specs_from_sources(
     (all_specs, all_errors)
 }
 
+/// What makes two hooks the same: (canonical event, command_raw, url_raw or what stands in for it, configured_matcher).
+fn content_key(spec: &HookSpec) -> (HookEventName, String, String, String) {
+    (
+        spec.event.canonical(),
+        spec.command_raw.clone().unwrap_or_default(),
+        // An `mcp_tool` handler has neither, so its target stands in (two different tools are two hooks).
+        spec.url_raw.clone().unwrap_or_else(|| {
+            // A `prompt` or `agent` handler has none of them, so all that decides how it runs does (R-222), its timeout
+            // included. JSON keeps the parts apart.
+            if let Some(prompt) = &spec.prompt {
+                return serde_json::json!([
+                    spec.handler_type.as_str(),
+                    prompt,
+                    spec.model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|model| !model.is_empty()),
+                    // An agent hook always goes on.
+                    spec.continue_on_block && spec.handler_type == HandlerType::Prompt,
+                    spec.timeout_ms
+                ])
+                .to_string();
+            }
+            spec.mcp_tool
+                .as_ref()
+                .map(|t| serde_json::to_string(t).unwrap_or_default())
+                .unwrap_or_default()
+        }),
+        spec.configured_matcher.clone().unwrap_or_default(),
+    )
+}
+
+/// `spec` repeats `kept`: the copy with the higher authority stays, the earlier one when they are equal.
+fn merge_duplicate(kept: &mut HookSpec, mut spec: HookSpec) {
+    // Whichever copy is kept, an opt-in to `failClosed` on either one survives: dropping it would turn a gate its owner
+    // asked to fail closed back into one that fails open.
+    let fail_closed = kept.fail_closed | spec.fail_closed;
+    // A hook that also comes from outside the folder does not depend on the folder's trust.
+    let folder = kept.folder.take().filter(|_| spec.folder.is_some());
+    if spec.layer.authority_rank() > kept.layer.authority_rank() {
+        tracing::debug!(
+            hook_name = %spec.name,
+            replaced = %kept.name,
+            "hooks: higher-authority copy of a duplicate hook wins over the earlier lower-tier copy"
+        );
+        // Keep specs under their own event key when the duplicate pair used alias spellings (SubagentStop vs SubagentEnd)
+        spec.event = kept.event;
+        *kept = spec;
+    } else {
+        tracing::debug!(
+            hook_name = %spec.name,
+            event = %spec.event,
+            matcher = ?spec.configured_matcher,
+            "hooks: skipping duplicate hook (same content + matcher already loaded from earlier source)"
+        );
+    }
+    kept.fail_closed = fail_closed;
+    kept.folder = folder;
+}
+
 /// Build a registry from specs, deduping on (canonical event, command_raw, url_raw, configured_matcher) so a hook from several origins runs once.
+/// Where a handler has neither a command nor a url, what it calls stands in for the url.
 /// Earlier specs win, so callers place higher-authority first.
-/// `timeout_ms`/`extra_env` are intentionally excluded from the key.
+/// `timeout_ms`/`extra_env` are intentionally excluded from the key, except that a model hook's key has its timeout.
 ///
 /// Exception: the copy with the highest [`HookProvenance::authority_rank`] wins regardless of arrival order.
 /// Otherwise a byte-identical hook in a user-writable layer (which loads earlier) would shadow the root-owned copy's provenance.
@@ -251,18 +331,7 @@ pub fn registry_from_specs_deduped(specs: Vec<HookSpec>) -> HookRegistry {
     let mut seen_content: HashMap<(HookEventName, String, String, String), (HookEventName, usize)> =
         HashMap::new();
     for spec in specs {
-        let key = (
-            spec.event.canonical(),
-            spec.command_raw.clone().unwrap_or_default(),
-            // An `mcp_tool` handler has neither, so its target stands in (two different tools are two hooks).
-            spec.url_raw.clone().unwrap_or_else(|| {
-                spec.mcp_tool
-                    .as_ref()
-                    .map(|t| serde_json::to_string(t).unwrap_or_default())
-                    .unwrap_or_default()
-            }),
-            spec.configured_matcher.clone().unwrap_or_default(),
-        );
+        let key = content_key(&spec);
         match seen_content.get(&key) {
             None => {
                 let event_specs = hooks.entry(spec.event).or_default();
@@ -270,34 +339,8 @@ pub fn registry_from_specs_deduped(specs: Vec<HookSpec>) -> HookRegistry {
                 event_specs.push(spec);
             }
             Some(&(kept_event, kept_idx)) => {
-                let kept = hooks.get_mut(&kept_event).and_then(|v| v.get_mut(kept_idx));
-                // Whichever copy is kept, an opt-in to `failClosed` on either one survives: dropping it would turn a
-                // gate its owner asked to fail closed back into one that fails open.
-                let duplicate_fail_closed = spec.fail_closed;
-                if let Some(kept) = kept
-                    && spec.layer.authority_rank() > kept.layer.authority_rank()
-                {
-                    tracing::debug!(
-                        hook_name = %spec.name,
-                        replaced = %kept.name,
-                        "hooks: higher-authority copy of a duplicate hook wins over the earlier lower-tier copy"
-                    );
-                    let mut spec = spec;
-                    // Keep specs under their own event key when the duplicate pair used alias spellings (SubagentStop vs SubagentEnd)
-                    spec.event = kept_event;
-                    spec.fail_closed |= kept.fail_closed;
-                    *kept = spec;
-                } else {
-                    if let Some(kept) = hooks.get_mut(&kept_event).and_then(|v| v.get_mut(kept_idx))
-                    {
-                        kept.fail_closed |= duplicate_fail_closed;
-                    }
-                    tracing::debug!(
-                        hook_name = %spec.name,
-                        event = %spec.event,
-                        matcher = ?spec.configured_matcher,
-                        "hooks: skipping duplicate hook (same content + matcher already loaded from earlier source)"
-                    );
+                if let Some(kept) = hooks.get_mut(&kept_event).and_then(|v| v.get_mut(kept_idx)) {
+                    merge_duplicate(kept, spec);
                 }
             }
         }
@@ -313,7 +356,7 @@ pub fn load_hooks(
 ) -> (HookRegistry, Vec<HookError>) {
     let global: Vec<HookSource<'_>> = global_dir.into_iter().map(HookSource::Directory).collect();
     let project: Vec<HookSource<'_>> = project_dir.into_iter().map(HookSource::Directory).collect();
-    load_hooks_from_sources(&global, &project)
+    load_hooks_from_sources(&global, &project, project_dir.unwrap_or(Path::new("")))
 }
 
 /// `may_name_saved_key`: project sources never name the saved API key (P118); a global source's FILE may only when its
@@ -529,6 +572,9 @@ mod tests {
             HookEventName::UserPromptSubmit,
             HookEventName::PermissionRequest,
             HookEventName::PreCompact,
+            HookEventName::PostToolBatch,
+            HookEventName::WorktreeCreate,
+            HookEventName::PreModelSwitch,
         ]
         .into_iter()
         .collect();
@@ -733,7 +779,7 @@ mod tests {
         .unwrap();
 
         let (registry, errors) =
-            load_hooks_from_sources(&[HookSource::SettingsFile(&settings)], &[]);
+            load_hooks_from_sources(&[HookSource::SettingsFile(&settings)], &[], Path::new("/"));
         assert!(errors.is_empty(), "errors: {errors:?}");
         assert_eq!(registry.len(), 1);
     }
@@ -745,6 +791,7 @@ mod tests {
                 "/nonexistent/settings.json",
             ))],
             &[],
+            Path::new("/"),
         );
         assert!(errors.is_empty());
         assert!(registry.is_empty());
@@ -757,7 +804,7 @@ mod tests {
         std::fs::write(&settings, r#"{"theme": "dark", "model": "grok-3"}"#).unwrap();
 
         let (registry, errors) =
-            load_hooks_from_sources(&[HookSource::SettingsFile(&settings)], &[]);
+            load_hooks_from_sources(&[HookSource::SettingsFile(&settings)], &[], Path::new("/"));
         assert!(errors.is_empty());
         assert!(registry.is_empty());
     }
@@ -783,6 +830,7 @@ mod tests {
                 HookSource::Directory(&hooks_dir),
             ],
             &[],
+            Path::new("/"),
         );
         assert!(errors.is_empty(), "errors: {errors:?}");
         assert_eq!(registry.len(), 2);
@@ -811,6 +859,7 @@ mod tests {
         let (registry, errors) = load_hooks_from_sources(
             &[HookSource::SettingsFile(&global_settings)],
             &[HookSource::SettingsFile(&project_settings)],
+            Path::new("/"),
         );
         assert!(errors.is_empty());
         let hooks = registry.hooks_for(HookEventName::PreToolUse);
@@ -841,6 +890,11 @@ mod tests {
             extra_env: std::collections::HashMap::new(),
             layer,
             mcp_tool: None,
+            prompt: None,
+            model: None,
+            continue_on_block: false,
+            source_file: None,
+            folder: None,
         };
         use crate::config::HookProvenance;
         for (first, second) in [
@@ -863,6 +917,109 @@ mod tests {
             spec("two", HookProvenance::File, false),
         ]);
         assert!(!registry.hooks_for(HookEventName::PreToolUse)[0].fail_closed);
+    }
+
+    /// R-222: a model hook is a duplicate only of one that runs exactly the same, so no gate vanishes behind a near twin.
+    #[test]
+    fn model_hooks_are_duplicates_only_when_they_run_the_same() {
+        let load = |handlers: &[serde_json::Value]| {
+            let specs = handlers.iter().flat_map(|handler| {
+                let hooks = serde_json::json!({ "PreToolUse": [{ "hooks": [handler] }] });
+                let (specs, errors) = crate::config::parse_hooks_from_value(&hooks, "file");
+                assert!(errors.is_empty(), "{errors:?}");
+                specs
+            });
+            registry_from_specs_deduped(specs.collect())
+        };
+        let base = serde_json::json!({ "type": "prompt", "prompt": "a", "model": "m" });
+        let twin = |key: &str, value: serde_json::Value| {
+            let mut twin = base.clone();
+            twin[key] = value;
+            twin
+        };
+        for other in [
+            twin("prompt", "b".into()),
+            twin("type", "agent".into()),
+            twin("model", "n".into()),
+            twin("model", serde_json::Value::Null),
+            twin("continueOnBlock", true.into()),
+            twin("timeout", 7.into()),
+        ] {
+            let registry = load(&[base.clone(), other.clone()]);
+            assert_eq!(
+                registry.hooks_for(HookEventName::PreToolUse).len(),
+                2,
+                "{other}"
+            );
+        }
+        // Parts that would join to the same text.
+        let split = |prompt: &str, model: &str| serde_json::json!({ "type": "prompt", "prompt": prompt, "model": model });
+        let registry = load(&[split("a\",\"b", "c"), split("a", "b\",\"c")]);
+        assert_eq!(registry.hooks_for(HookEventName::PreToolUse).len(), 2);
+
+        // `continueOnBlock` does nothing for an agent hook, and an empty model is no model.
+        let agent = serde_json::json!({ "type": "agent", "prompt": "a" });
+        for (key, value) in [("continueOnBlock", true.into()), ("model", " ".into())] {
+            let mut twin = agent.clone();
+            twin[key] = value;
+            let registry = load(&[agent.clone(), twin]);
+            assert_eq!(registry.hooks_for(HookEventName::PreToolUse).len(), 1);
+        }
+
+        // The same hook from two files runs, and is paid for, once; a wish to fail closed on either copy is kept.
+        let registry = load(&[base.clone(), twin("onFailure", "block".into())]);
+        let hooks = registry.hooks_for(HookEventName::PreToolUse);
+        assert_eq!(hooks.len(), 1);
+        assert!(hooks[0].fail_closed);
+    }
+
+    /// A plugin's hooks join the registry after the files': its copy of a model hook must not run, and cost, again.
+    #[test]
+    fn an_appended_twin_of_a_model_hook_runs_once() {
+        use crate::config::HookProvenance as P;
+        let load = |event: &str, handler: &str, layer: P, name: &str| {
+            let (key, text) = match handler {
+                "command" => ("command", "true"),
+                _ => ("prompt", "a"),
+            };
+            let hook = serde_json::json!({ "type": handler, key: text });
+            let hooks = serde_json::json!({ event: [{ "matcher": "x", "hooks": [hook] }] });
+            let (mut specs, errors) = crate::config::parse_hooks_from_value(&hooks, name);
+            assert!(errors.is_empty(), "{errors:?}");
+            specs[0].layer = layer;
+            specs
+        };
+        for handler in ["prompt", "agent"] {
+            // The copy with the higher authority stays; a file and a plugin are equal, so the one already there does.
+            for (first, second, kept) in [
+                (P::File, P::Plugin, "one"),
+                (P::Plugin, P::Requirements, "two"),
+                (P::Requirements, P::Plugin, "one"),
+            ] {
+                let mut registry =
+                    registry_from_specs_deduped(load("PreToolUse", handler, first, "one"));
+                let mut twin = load("PreToolUse", handler, second, "two");
+                twin[0].fail_closed = true;
+                registry.append_specs(twin);
+                let hooks = registry.hooks_for(HookEventName::PreToolUse);
+                assert_eq!(hooks.len(), 1, "{handler} {first:?} {second:?}");
+                assert!(hooks[0].name.starts_with(kept), "{}", hooks[0].name);
+                assert!(hooks[0].fail_closed, "an opt-in on either copy is kept");
+            }
+            // Two spellings of one event.
+            let mut registry =
+                registry_from_specs_deduped(load("SubagentStop", handler, P::File, "one"));
+            registry.append_specs(load("SubagentEnd", handler, P::Plugin, "two"));
+            assert_eq!(registry.len(), 1, "{handler}");
+            // Another event is another hook.
+            registry.append_specs(load("Stop", handler, P::Plugin, "two"));
+            assert_eq!(registry.len(), 2, "{handler}");
+        }
+        // Other handlers are appended as before.
+        let mut registry =
+            registry_from_specs_deduped(load("PreToolUse", "command", P::File, "one"));
+        registry.append_specs(load("PreToolUse", "command", P::Plugin, "two"));
+        assert_eq!(registry.len(), 2);
     }
 
     /// A byte-identical duplicate must not shadow a managed hook's provenance.
@@ -889,6 +1046,11 @@ mod tests {
             extra_env: std::collections::HashMap::new(),
             layer,
             mcp_tool: None,
+            prompt: None,
+            model: None,
+            continue_on_block: false,
+            source_file: None,
+            folder: None,
         };
         use crate::config::HookProvenance;
 
@@ -960,6 +1122,11 @@ mod tests {
             extra_env: std::collections::HashMap::new(),
             layer: crate::config::HookProvenance::Requirements,
             mcp_tool: None,
+            prompt: None,
+            model: None,
+            continue_on_block: false,
+            source_file: None,
+            folder: None,
         };
         let mut registry = HookRegistry::default();
         registry.append_specs(vec![spec.clone()]);
@@ -1009,6 +1176,7 @@ mod tests {
                 HookSource::SettingsFile(&cursor_settings),
             ],
             &[],
+            Path::new("/"),
         );
         assert!(errors.is_empty());
         let hooks = registry.hooks_for(HookEventName::SessionStart);
@@ -1040,7 +1208,7 @@ mod tests {
         .unwrap();
 
         let (registry, errors) =
-            load_hooks_from_sources(&[HookSource::SettingsFile(&settings)], &[]);
+            load_hooks_from_sources(&[HookSource::SettingsFile(&settings)], &[], Path::new("/"));
         assert!(errors.is_empty());
         assert_eq!(
             registry
@@ -1075,6 +1243,7 @@ mod tests {
                 HookSource::SettingsFile(&claude_settings),
             ],
             &[],
+            Path::new("/"),
         );
         assert!(errors.is_empty());
         let hooks = registry.hooks_for(HookEventName::SessionStart);
@@ -1103,7 +1272,7 @@ mod tests {
         .unwrap();
 
         let (registry, errors) =
-            load_hooks_from_sources(&[HookSource::SettingsFile(&settings)], &[]);
+            load_hooks_from_sources(&[HookSource::SettingsFile(&settings)], &[], Path::new("/"));
         assert!(errors.is_empty());
         assert_eq!(registry.hooks_for(HookEventName::SessionStart).len(), 1);
         assert_eq!(registry.hooks_for(HookEventName::SessionEnd).len(), 1);
@@ -1156,8 +1325,11 @@ mod tests {
         )
         .unwrap();
 
-        let (registry, errors) =
-            load_hooks_from_sources(&[HookSource::SettingsFile(&claude_settings)], &[]);
+        let (registry, errors) = load_hooks_from_sources(
+            &[HookSource::SettingsFile(&claude_settings)],
+            &[],
+            Path::new("/"),
+        );
         assert!(errors.is_empty(), "errors: {errors:?}");
         assert_eq!(registry.len(), 1);
     }
@@ -1187,6 +1359,11 @@ mod tests {
             extra_env: Default::default(),
             layer: crate::config::HookProvenance::File,
             mcp_tool: None,
+            prompt: None,
+            model: None,
+            continue_on_block: false,
+            source_file: None,
+            folder: None,
         }
     }
 
@@ -1283,6 +1460,7 @@ mod tests {
                 HookSource::Directory(&hooks),
                 HookSource::Directory(&sub_hooks),
             ],
+            Path::new("/"),
         );
         // Hook names carry the file stem (commands are redacted in Debug): only `own.json` may load.
         let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
@@ -1293,7 +1471,8 @@ mod tests {
         );
 
         // A global (user) source follows links.
-        let (global, _) = collect_specs_from_sources(&[HookSource::SettingsFile(&settings)], &[]);
+        let (global, _) =
+            collect_specs_from_sources(&[HookSource::SettingsFile(&settings)], &[], Path::new("/"));
         assert!(
             !global.is_empty(),
             "a global source's link must still be followed"

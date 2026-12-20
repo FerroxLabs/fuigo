@@ -98,27 +98,38 @@
         );
     }
 
+    /// R-481: the agent keeps sending `currentModelId` (the process default, for older clients); a 1.0.53 pager reads only the
+    /// catalog, so an update naming another model changes neither the app default nor any session's model.
     #[test]
-    fn models_update_adopts_broadcast_when_app_current_missing_from_catalog() {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = AppView::new(
-            tx,
-            ModelState::default(),
-            Vec::new(),
-            crate::render::draw::EscapeWriter::disconnected(),
-        );
+    fn models_update_never_takes_a_current_model_from_the_broadcast() {
+        let mut app = make_app_with_agent("sess-1");
         let old = acp::ModelId::new(std::sync::Arc::from("opus"));
         app.models.available.insert(old.clone(), make_model_info("opus"));
         app.models.current = Some(old);
+        seed_models(&mut app.agents[0], "grok-3", &["grok-3"]);
 
         let notif = make_models_update_notif("grok-4", &["grok-3", "grok-4"]);
-        handle_models_update(&notif, &mut app);
+        assert!(handle_models_update(&notif, &mut app));
 
-        assert_eq!(
-            app.models.current.as_ref().map(|id| id.0.as_ref()),
-            Some("grok-4"),
-            "app-level current adopts the broadcast default when dropped from the catalog"
-        );
+        assert_eq!(app.models.current_model_id_str(), Some("opus"));
+        assert_eq!(app.agents[0].session.models.current_model_id_str(), Some("grok-3"));
+        assert!(app.models.available.contains_key(&acp::ModelId::new(std::sync::Arc::from("grok-4"))));
+    }
+
+    /// An update without `currentModelId` still refreshes the catalog for the app and every session.
+    #[test]
+    fn models_update_without_a_current_model_refreshes_the_catalog() {
+        let mut app = make_app_with_agent("sess-1");
+        let raw = serde_json::value::to_raw_value(&serde_json::json!({
+            "availableModels": [make_model_info("grok-3"), make_model_info("grok-4")],
+        }))
+        .unwrap();
+        let notif = acp::ExtNotification::new("fuigo/models/update", std::sync::Arc::from(raw));
+        assert!(handle_models_update(&notif, &mut app));
+
+        let id = acp::ModelId::new(std::sync::Arc::from("grok-4"));
+        assert!(app.models.available.contains_key(&id));
+        assert!(app.agents[0].session.models.available.contains_key(&id));
     }
 
     #[test]

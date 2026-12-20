@@ -13,7 +13,9 @@
 //! This module exposes the same interface as the `cpal` backend (`spawn_pcm_capture`, `capture_pcm_for_duration`, `CaptureHandle`).
 //! That keeps the pipeline and probe backend-agnostic.
 
-use std::io::Read;
+use std::ffi::OsStr;
+use std::io::{self, Read};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -128,17 +130,54 @@ fn candidate_recorders(
     recorders
 }
 
-/// Whether `name` resolves to an executable regular file on any `PATH` entry (so a stray non-executable file can't shadow a working recorder).
+fn audio_paths<'a>(path: &'a OsStr, name: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(move |dir| dir.join(name))
+}
+
+pub(super) fn spawn_on_path<T>(
+    name: &str,
+    mut spawn: impl FnMut(PathBuf) -> io::Result<T>,
+) -> io::Result<T> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut failure = io::Error::new(io::ErrorKind::NotFound, format!("{name} not found on PATH"));
+    // Keep the basename from PATH because pw-cat selects its mode from argv[0].
+    for program in audio_paths(&path, name) {
+        match spawn(program) {
+            Ok(child) => return Ok(child),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => failure = e,
+        }
+    }
+    Err(failure)
+}
+
 fn binary_on_path(name: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| {
-        dir.join(name)
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    audio_paths(&path, name).any(|program| {
+        program
             .metadata()
-            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
+fn spawn_recorder(name: &str, args: &[impl AsRef<OsStr>]) -> io::Result<Child> {
+    spawn_on_path(name, |program| {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // The recorder must not share the pager's controlling TTY.
+        fuigo_tty_utils::detach_std_command(&mut cmd);
+        #[allow(clippy::disallowed_methods)] // bounded probe or owned by the capture handle
+        cmd.spawn()
     })
 }
 
@@ -147,14 +186,7 @@ fn binary_on_path(name: &str) -> bool {
 /// A probe that can't run, or outlives [`PW_HELP_TIMEOUT`], counts as "no `--raw`".
 /// That only demotes `pw-record`, never blocks it (see [`candidate_recorders`]).
 fn pw_record_supports_raw() -> bool {
-    let mut cmd = Command::new("pw-record");
-    cmd.arg("--help")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    fuigo_tty_utils::detach_std_command(&mut cmd);
-    #[allow(clippy::disallowed_methods)] // short-lived probe, bounded and reaped below
-    let Ok(mut child) = cmd.spawn() else {
+    let Ok(mut child) = spawn_recorder("pw-record", &["--help"]) else {
         return false;
     };
 
@@ -238,17 +270,7 @@ fn first_success<T>(
 /// Spawn one recorder and confirm it survives [`START_GRACE`].
 /// On early exit the error carries the child's stderr (e.g. `unrecognized option '--raw'`) for the toast and fallback.
 fn try_spawn(recorder: Recorder, sample_rate: u32) -> Result<Child, String> {
-    let mut cmd = Command::new(recorder.program());
-    cmd.args(recorder.args(sample_rate))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // setsid detach via the sanctioned helper (workspace subprocess rule)
-    // The recorder writes to a pipe and must not share the pager's controlling TTY
-    fuigo_tty_utils::detach_std_command(&mut cmd);
-    #[allow(clippy::disallowed_methods)] // recorder owned by the capture handle, killed on stop
-    let mut child = cmd
-        .spawn()
+    let mut child = spawn_recorder(recorder.program(), &recorder.args(sample_rate))
         .map_err(|e| format!("failed to start {}: {e}", recorder.program()))?;
 
     match wait_through_grace(&mut child) {

@@ -306,6 +306,10 @@ impl UserPromptBlock {
         let unsent_style = theme
             .fg(theme.text_secondary)
             .add_modifier(Modifier::DIM | Modifier::CROSSED_OUT);
+        // URLs get the link style (W-TUI-29); the OSC 8 click target is added by the render pass's URL scan
+        let link_style = text_style
+            .fg(theme.link_fg)
+            .add_modifier(Modifier::UNDERLINED);
         let mut styled_ranges: Vec<(Range<usize>, Style)> = self
             .skill_token_ranges
             .iter()
@@ -314,6 +318,11 @@ impl UserPromptBlock {
                 self.unsent_image_ranges()
                     .into_iter()
                     .map(|r| (r, unsent_style)),
+            )
+            .chain(
+                crate::render::osc8::url_ranges(&self.text)
+                    .into_iter()
+                    .map(|r| (r, link_style)),
             )
             .collect();
         styled_ranges.sort_by_key(|(r, _)| (r.start, r.end));
@@ -793,6 +802,27 @@ mod tests {
         assert_eq!(spans.len(), 2);
         assert_eq!(spans[1].content.as_ref(), "/pr-workflow");
         assert_eq!(spans[1].style.fg, Some(theme.accent_skill));
+    }
+
+    /// W-TUI-29: a URL in a user row carries the link style (link colour, underlined); the text around it does not.
+    #[test]
+    fn w_tui_29_url_in_user_row_has_link_style() {
+        let _theme = crate::theme::cache::pin_theme();
+        let block = UserPromptBlock::new("see https://example.com/abc now");
+        let lines = block.wrap_prompt_lines(80, None, true, false);
+        assert_eq!(lines.len(), 1);
+
+        let theme = Theme::current();
+        let spans = &lines[0].content.spans;
+        let url = spans
+            .iter()
+            .find(|s| s.content.as_ref() == "https://example.com/abc")
+            .unwrap_or_else(|| panic!("URL is its own span: {spans:?}"));
+        assert_eq!(url.style.fg, Some(theme.link_fg));
+        assert!(url.style.add_modifier.contains(Modifier::UNDERLINED));
+        let after = spans.last().unwrap();
+        assert_eq!(after.content.as_ref(), " now");
+        assert!(!after.style.add_modifier.contains(Modifier::UNDERLINED));
     }
 
     #[test]

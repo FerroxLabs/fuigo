@@ -67,11 +67,16 @@ pub(crate) struct RewindJournal {
     /// Length of `updates.jsonl` when the rewind started: its `RewindMarker` can only be after that.
     #[serde(default)]
     updates_len: Option<u64>,
+    /// What the rewind left at the files it wrote before this journal (R-65 (1)): an undo keeps it, since those writes
+    /// stay. A journal without it (an older Fuigo) undoes as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rewound: Vec<fuigo_workspace::session::file_state::RewoundIdentity>,
 }
 
 impl RewindJournal {
     pub(super) fn new(
         rewrite: RewindPointsRewrite,
+        rewound: &[fuigo_workspace::session::file_state::RewoundIdentity],
         previous: &[u8],
         written: &[u8],
         conversation: Option<RewindConversation>,
@@ -110,6 +115,7 @@ impl RewindJournal {
             chat_after,
             marker_created_at,
             updates_len,
+            rewound: rewound.to_vec(),
         })
     }
 
@@ -125,9 +131,9 @@ impl RewindJournal {
 
     fn target(&self) -> usize {
         match self.rewrite {
-            RewindPointsRewrite::TruncateFrom(index) | RewindPointsRewrite::MergeFrom(index) => {
-                index
-            }
+            RewindPointsRewrite::TruncateFrom(index)
+            | RewindPointsRewrite::MergeFrom(index)
+            | RewindPointsRewrite::Identities(index) => index,
         }
     }
 }
@@ -233,10 +239,16 @@ fn points_state(journal: &RewindJournal, current: Option<&[u8]>, copy: &[u8]) ->
     };
     // Rows can be appended after either content. A truncation writes the first rows of the copy, so a file that still
     // starts with the whole copy also starts with what was written: the longer of the two decides. A rewrite that
-    // changed nothing (what was written is the copy) counts as a swap that landed.
-    let starts_as_copy = current.starts_with(copy);
+    // changed nothing (what was written is the copy) counts as a swap that landed. A put-back that landed holds the copy
+    // with what the rewind wrote recorded on it (R-65 (1)).
+    let noted = fuigo_workspace::session::file_state::note_rewound_in_bytes(copy, &journal.rewound);
+    let copy_len = [copy, noted.as_slice()]
+        .into_iter()
+        .find(|start| current.starts_with(start))
+        .map(<[u8]>::len);
+    let starts_as_copy = copy_len.is_some();
     let starts_as_written = journal.points_written.is_prefix_of(current);
-    if starts_as_written && (!starts_as_copy || journal.points_written.len >= copy.len() as u64) {
+    if starts_as_written && copy_len.is_none_or(|len| journal.points_written.len >= len as u64) {
         let start = usize::try_from(journal.points_written.len).unwrap_or(usize::MAX);
         return Points::Rewritten {
             appended: current.get(start..).unwrap_or_default().to_vec(),
@@ -670,6 +682,19 @@ fn reconcile_locked(
     tracing::warn!(session_id = %info.id, ?target, decided, "found the leftover of a rewind that did not finish");
     Some(match decision {
         Decision::Undo { restore } => {
+            // R-65 (1): the files the rewind wrote stay written, so the rows it undoes to record what it left there.
+            let restore = match journal.as_ref().map(|j| j.rewound.as_slice()) {
+                Some(rewound) if !rewound.is_empty() => {
+                    let rows = restore
+                        .as_deref()
+                        .or(current.as_deref())
+                        .unwrap_or_default();
+                    let noted =
+                        fuigo_workspace::session::file_state::note_rewound_in_bytes(rows, rewound);
+                    (noted != rows).then_some(noted).or(restore)
+                }
+                _ => restore,
+            };
             if let Some(bytes) = restore
                 && let Err(error) = rel(files, &files.points)
                     .and_then(|points| writer.replace_atomic_sync(points, &bytes))
@@ -702,9 +727,13 @@ fn reconcile_locked(
                 }
                 marker_note = " The rewind was also recorded in the transcript (updates.jsonl), where it was missing.";
             }
+            let what = match journal.rewrite {
+                RewindPointsRewrite::Identities(_) => "stopped part way",
+                _ => "went through",
+            };
             format!(
-                "An earlier rewind of this session to prompt #{} went through, but Fuigo stopped before it had \
-                 cleaned up.{marker_note}{}",
+                "An earlier rewind of this session to prompt #{} {what}, but Fuigo stopped before it had cleaned \
+                 up.{marker_note}{}",
                 journal.target(),
                 cleanup(files, info, writer)
             )
@@ -745,7 +774,7 @@ fn undone_notice(journal: Option<&RewindJournal>) -> String {
             " Files that rewind had already restored may hold their earlier contents; running the same rewind again \
              finishes it."
         }
-        RewindPointsRewrite::MergeFrom(_) => "",
+        RewindPointsRewrite::MergeFrom(_) | RewindPointsRewrite::Identities(_) => "",
     };
     let what = if journal.chat_after.is_some() {
         "before it rewound the conversation, so it did not happen: the conversation is as it was"

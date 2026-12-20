@@ -85,6 +85,8 @@ impl SessionActor {
     }
     pub(super) async fn handle_session_mode(&self, session_mode_id: acp::SessionModeId) {
         use fuigo_tools::types::SessionMode;
+        // The new mode's instructions are read into the history and written back: no idle commit in between.
+        let _idle_hold = self.hold_idle_work().await;
         // The ACP edge refuses these; an id from persisted state or an internal sender is ignored the same way, leaving
         // the prompt mode, the plan tracker and the agent untouched.
         if !fuigo_tools::types::is_supported_mode_id(session_mode_id.0.as_ref()) {

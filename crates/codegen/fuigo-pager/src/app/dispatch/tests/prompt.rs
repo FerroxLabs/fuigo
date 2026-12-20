@@ -795,7 +795,7 @@ fn send_prompt_produces_effect_and_clears_input() {
 
     // Prompt is enqueued and immediately drained (agent was idle).
     assert_eq!(effects.len(), 1);
-    assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text == "hello"));
+    assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text.text == "hello"));
     assert!(app.agents[&id].prompt.text().is_empty());
     assert!(app.agents[&id].session.state.is_turn_running());
     assert_eq!(app.agents[&id].scrollback.len(), 1);
@@ -843,7 +843,7 @@ fn send_prompt_mid_text_skill_token_carries_ranges() {
             skill_token_ranges,
             ..
         } => {
-            assert_eq!(text, "great /pr-workflow all good now");
+            assert_eq!(text.text, "great /pr-workflow all good now");
             assert_eq!(skill_token_ranges, &vec![6..18]);
         }
         other => panic!("expected SendPrompt, got {other:?}"),
@@ -1003,7 +1003,7 @@ fn chip_submit_while_enqueued_clears_follow_up_chips() {
     assert!(
         !effects
             .iter()
-            .any(|e| matches!(e, Effect::SendPrompt { text, .. } if text == "Summarize")),
+            .any(|e| matches!(e, Effect::SendPrompt { text, .. } if text.text == "Summarize")),
         "chip must be enqueued, not immediate-sent, got {effects:?}"
     );
     // The chips are cleared on the enqueue path too
@@ -1028,7 +1028,7 @@ fn send_prompt_while_running_queues_without_drain() {
         Effect::SendPrompt {
             text, prompt_id, ..
         } => {
-            assert_eq!(text, "queued");
+            assert_eq!(text.text, "queued");
             prompt_id.clone()
         }
         other => panic!("expected immediate SendPrompt, got {other:?}"),
@@ -1065,7 +1065,7 @@ fn send_prompt_while_running_queues_on_server_when_follow_up_steer() {
     assert!(
         matches!(
             effects.as_slice(),
-            [Effect::SendPrompt { text, .. }] if text == "steer me"
+            [Effect::SendPrompt { text, .. }] if text.text == "steer me"
         ),
         "Steer should server-queue, not interject yet, got {effects:?}"
     );
@@ -1248,7 +1248,7 @@ fn turn_end_drains_next_queued_prompt() {
         Effect::SendPrompt {
             text, prompt_id, ..
         } => {
-            assert_eq!(text, "second");
+            assert_eq!(text.text, "second");
             prompt_id.clone()
         }
         other => panic!("expected immediate SendPrompt, got {other:?}"),
@@ -1260,7 +1260,7 @@ fn turn_end_drains_next_queued_prompt() {
         id,
         crate::app::acp_handler::PendingRunningAdoption {
             prompt_id: pid_second.clone(),
-            text: Some("second".to_string()),
+            text: Some("second".into()),
             combined_texts: None,
             kind: "prompt".to_string(),
             turn_ended: false,
@@ -1400,7 +1400,7 @@ fn multiple_queued_prompts_drain_one_per_turn() {
 
     // Turn end: drain "b" and FetchBilling
     let effects = dispatch(end_turn(), &mut app);
-    assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text == "b"));
+    assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text.text == "b"));
     assert!(matches!(
         &effects[1],
         Effect::FetchBilling { silent: true, .. }
@@ -1409,7 +1409,7 @@ fn multiple_queued_prompts_drain_one_per_turn() {
 
     // Turn end: drain "c" and FetchBilling
     let effects = dispatch(end_turn(), &mut app);
-    assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text == "c"));
+    assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text.text == "c"));
     assert!(matches!(
         &effects[1],
         Effect::FetchBilling { silent: true, .. }
@@ -1647,6 +1647,7 @@ fn turn_end_with_shared_queue_does_not_fetch_prompt_suggestion() {
                 owner: None,
                 last_editor: None,
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: "queued server-side".into(),
                 position: 0,
                 combined_texts: None,
@@ -2239,7 +2240,7 @@ fn turn_complete_notification_suppressed_when_queue_non_empty() {
         id,
         crate::app::acp_handler::PendingRunningAdoption {
             prompt_id: pid_second,
-            text: Some("second".to_string()),
+            text: Some("second".into()),
             combined_texts: None,
             kind: "prompt".to_string(),
             turn_ended: false,
@@ -2349,6 +2350,7 @@ fn cancel_hands_queue_to_agent_without_reordering() {
                 owner: None,
                 last_editor: None,
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: "two".into(),
                 position: 0,
                 combined_texts: None,
@@ -2359,6 +2361,7 @@ fn cancel_hands_queue_to_agent_without_reordering() {
                 owner: None,
                 last_editor: None,
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: "three".into(),
                 position: 1,
                 combined_texts: None,
@@ -2367,8 +2370,10 @@ fn cancel_hands_queue_to_agent_without_reordering() {
         running_prompt_id: Some("q1".into()),
 
         running_text: None,
+        running_send_as_text: None,
         running_kind: None,
         running_combined_texts: None,
+        withdrawn_ids: None,
     });
 
     // Post-broadcast the queue is exactly [q2, q3] in order; q1 is now the running turn, nothing resurrects or reorders
@@ -2408,6 +2413,7 @@ fn rekeyed_broadcast_reconciles_optimistic_echo_by_text() {
             owner: None,
             last_editor: None,
             kind: "prompt".into(),
+            send_as_text: false,
             text: "run the tests".into(),
             position: 0,
             combined_texts: None,
@@ -2415,8 +2421,10 @@ fn rekeyed_broadcast_reconciles_optimistic_echo_by_text() {
         running_prompt_id: None,
 
         running_text: None,
+        running_send_as_text: None,
         running_kind: None,
         running_combined_texts: None,
+        withdrawn_ids: None,
     });
 
     let rows = app.shared_prompt_queue(&sid).cloned().unwrap_or_default();
@@ -2440,6 +2448,7 @@ fn rekeyed_broadcast_reconciles_optimistic_echo_by_text() {
             owner: None,
             last_editor: None,
             kind: "prompt".into(),
+            send_as_text: false,
             text: "second message".into(),
             position: 0,
             combined_texts: None,
@@ -2447,8 +2456,10 @@ fn rekeyed_broadcast_reconciles_optimistic_echo_by_text() {
         running_prompt_id: None,
 
         running_text: None,
+        running_send_as_text: None,
         running_kind: None,
         running_combined_texts: None,
+        withdrawn_ids: None,
     });
     app.apply_queue_changed(QueueChanged {
         session_id: sid.clone(),
@@ -2456,8 +2467,10 @@ fn rekeyed_broadcast_reconciles_optimistic_echo_by_text() {
         running_prompt_id: Some("shell-id-2".into()),
 
         running_text: None,
+        running_send_as_text: None,
         running_kind: None,
         running_combined_texts: None,
+        withdrawn_ids: None,
     });
     assert!(
         app.shared_prompt_queue(&sid).is_none(),
@@ -2474,6 +2487,7 @@ fn rekeyed_broadcast_reconciles_optimistic_echo_by_text() {
             owner: None,
             last_editor: None,
             kind: "prompt".into(),
+            send_as_text: false,
             text: "third message".into(),
             position: 0,
             combined_texts: None,
@@ -2481,8 +2495,10 @@ fn rekeyed_broadcast_reconciles_optimistic_echo_by_text() {
         running_prompt_id: None,
 
         running_text: None,
+        running_send_as_text: None,
         running_kind: None,
         running_combined_texts: None,
+        withdrawn_ids: None,
     });
     app.push_optimistic_prompt_echo(&sid, "pager-id-3", "third message", "prompt");
     app.apply_queue_changed(QueueChanged {
@@ -2491,8 +2507,10 @@ fn rekeyed_broadcast_reconciles_optimistic_echo_by_text() {
         running_prompt_id: Some("shell-id-3".into()),
 
         running_text: None,
+        running_send_as_text: None,
         running_kind: None,
         running_combined_texts: None,
+        withdrawn_ids: None,
     });
     assert!(
         app.shared_prompt_queue(&sid).is_none(),
@@ -2609,7 +2627,7 @@ fn cancel_with_queued_prompt_drains_on_completion() {
     );
 
     assert_eq!(effects.len(), 2);
-    assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text == "queued"));
+    assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text.text == "queued"));
     assert!(matches!(
         &effects[1],
         Effect::FetchBilling { silent: true, .. }
@@ -2655,7 +2673,7 @@ fn send_prompt_stashes_in_flight_for_restore() {
         .in_flight_prompt
         .as_ref()
         .expect("in-flight prompt should be stashed");
-    assert_eq!(stash.text, "hello world");
+    assert_eq!(stash.text.text, "hello world");
     assert!(stash.images.is_empty());
 }
 
@@ -2692,14 +2710,167 @@ fn cancel_with_multiple_queued_prompts_drains_only_front_prompt() {
     );
 
     assert_eq!(effects.len(), 2);
-    assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text == "queued-1"));
+    assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text.text == "queued-1"));
     assert!(matches!(
         &effects[1],
         Effect::FetchBilling { silent: true, .. }
     ));
     assert!(app.agents[&id].session.state.is_turn_running());
     assert_eq!(app.agents[&id].session.queue_len(), 1);
-    assert_eq!(app.agents[&id].session.pending_prompts[0].text, "queued-2");
+    assert_eq!(
+        app.agents[&id].session.pending_prompts[0].text.text,
+        "queued-2"
+    );
+}
+
+/// All system lines in the agent's scrollback, oldest first.
+fn system_lines(app: &AppView, id: AgentId) -> Vec<String> {
+    let sb = &app.agents[&id].scrollback;
+    (0..sb.len())
+        .filter_map(|i| match sb.get(i).map(|e| &e.block) {
+            Some(RenderBlock::System(sys)) => Some(sys.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// W-TUI-14 (R-428): a user cancel drops the queued `/compact` with one line; the queued prompt still drains
+#[test]
+fn user_cancel_removes_queued_compact_and_drains_prompt() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+
+    dispatch(Action::SendPrompt("first".into()), &mut app);
+    assert!(app.agents[&id].session.state.is_turn_running());
+    app.agents
+        .get_mut(&id)
+        .unwrap()
+        .session
+        .enqueue_command("/compact".into());
+    enqueue_local(&mut app, id, "queued");
+    assert_eq!(app.agents[&id].session.queue_len(), 2);
+
+    dispatch(Action::CancelTurn, &mut app);
+    assert!(app.agents[&id].session.state.is_cancelling());
+
+    let effects = dispatch(
+        Action::TaskComplete(TaskResult::PromptResponse {
+            agent_id: id,
+            result: Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)),
+            http_status: None,
+            verdicts: None,
+            prompt_id: None,
+        }),
+        &mut app,
+    );
+
+    assert!(
+        !effects.iter().any(|e| matches!(e, Effect::Compact { .. })),
+        "a cancelled turn must not start the queued /compact, got {effects:?}"
+    );
+    assert!(
+        matches!(&effects[0], Effect::SendPrompt { text, .. } if text.text == "queued"),
+        "the queued prompt still drains, got {effects:?}"
+    );
+    assert!(app.agents[&id].session.state.is_turn_running());
+    assert_eq!(app.agents[&id].session.queue_len(), 0);
+    let notices: Vec<String> = system_lines(&app, id)
+        .into_iter()
+        .filter(|l| l.contains("/compact"))
+        .collect();
+    assert_eq!(
+        notices,
+        vec!["Queued /compact removed: the turn was cancelled.".to_string()]
+    );
+}
+
+/// W-TUI-14 (R-428): a turn that ends on its own keeps the queued `/compact`, and it starts
+#[test]
+fn normal_turn_end_still_runs_queued_compact() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+
+    dispatch(Action::SendPrompt("first".into()), &mut app);
+    app.agents
+        .get_mut(&id)
+        .unwrap()
+        .session
+        .enqueue_command("/compact".into());
+
+    let effects = dispatch(
+        Action::TaskComplete(TaskResult::PromptResponse {
+            agent_id: id,
+            result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
+            http_status: None,
+            verdicts: None,
+            prompt_id: None,
+        }),
+        &mut app,
+    );
+
+    assert!(
+        effects.iter().any(|e| matches!(e, Effect::Compact { .. })),
+        "the queued /compact runs after a normal end, got {effects:?}"
+    );
+    assert_eq!(app.agents[&id].session.queue_len(), 0);
+    assert!(
+        !system_lines(&app, id)
+            .iter()
+            .any(|l| l.contains("Queued /compact removed")),
+        "no removal line after a normal end"
+    );
+}
+
+/// W-TUI-65: the `/compact` outcome line lands above a prompt typed while it ran
+#[test]
+fn compact_outcome_line_precedes_prompt_typed_during_compaction() {
+    use crate::app::dispatch::queue::maybe_drain_queue;
+
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent.session.enqueue_command("/compact".into());
+    let drain = maybe_drain_queue(agent, &mut app.pending_image_notices);
+    assert!(matches!(drain.effects.as_slice(), [Effect::Compact { .. }]));
+
+    // Typed while the compaction runs: held in the queue, no turn starts
+    let effects = dispatch(Action::SendPrompt("typed during compact".into()), &mut app);
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::SendPrompt { .. })),
+        "the prompt must wait for the compaction, got {effects:?}"
+    );
+
+    let effects = dispatch(
+        Action::TaskComplete(TaskResult::CompactComplete {
+            agent_id: id,
+            result: Ok(()),
+        }),
+        &mut app,
+    );
+    assert!(
+        effects.iter().any(
+            |e| matches!(e, Effect::SendPrompt { text, .. } if text.text == "typed during compact")
+        ),
+        "the held prompt drains after the outcome, got {effects:?}"
+    );
+
+    let sb = &app.agents[&id].scrollback;
+    let position = |want: fn(&RenderBlock) -> bool| {
+        (0..sb.len()).find(|&i| sb.get(i).is_some_and(|e| want(&e.block)))
+    };
+    let outcome = position(|b| {
+        matches!(b, RenderBlock::SessionEvent(ev) if matches!(ev.event, SessionEvent::CompactCompleted { .. }))
+    })
+    .expect("the /compact outcome line is in scrollback");
+    let typed =
+        position(|b| matches!(b, RenderBlock::UserPrompt(p) if p.text == "typed during compact"))
+            .expect("the typed prompt's row is in scrollback");
+    assert!(
+        outcome < typed,
+        "outcome line (index {outcome}) must precede the typed prompt (index {typed})"
+    );
 }
 
 #[test]
@@ -2746,8 +2917,14 @@ fn cancel_drain_is_blocked_when_editing_front_prompt() {
     ));
     assert!(app.agents[&id].session.state.is_idle());
     assert_eq!(app.agents[&id].session.queue_len(), 2);
-    assert_eq!(app.agents[&id].session.pending_prompts[0].text, "queued-1");
-    assert_eq!(app.agents[&id].session.pending_prompts[1].text, "queued-2");
+    assert_eq!(
+        app.agents[&id].session.pending_prompts[0].text.text,
+        "queued-1"
+    );
+    assert_eq!(
+        app.agents[&id].session.pending_prompts[1].text.text,
+        "queued-2"
+    );
 }
 
 /// An IDLE bash submit is UNCHANGED: local enqueue and drain (no optimistic shared-queue echo).
@@ -2986,6 +3163,7 @@ fn p152_a_lost_queued_prompt_is_reported_not_dropped() {
                     owner: None,
                     last_editor: None,
                     kind: "prompt".into(),
+                    send_as_text: false,
                     text: "queued during the outage".into(),
                     position: 0,
                     combined_texts: None,
@@ -3066,6 +3244,7 @@ fn queued_error_system_texts(error: &str, queued_text: &str) -> Vec<String> {
                 owner: None,
                 last_editor: None,
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: queued_text.into(),
                 position: 0,
                 combined_texts: None,
@@ -3330,6 +3509,632 @@ fn slash_compact_with_context_enqueues_command() {
     ));
 }
 
+mod unknown_slash {
+    use super::*;
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    const ID: AgentId = AgentId(0);
+
+    #[test]
+    fn runs_locally_preserves_slash_and_exit_detection() {
+        use crate::app::dispatch::prompt::runs_locally;
+        assert!(runs_locally(" /x"));
+        assert!(runs_locally("exit"));
+        assert!(!runs_locally("plain text"));
+    }
+
+    fn sync(app: &mut AppView, commands: &[acp::AvailableCommand]) {
+        let agent = get_active_agent_mut(app).unwrap();
+        agent
+            .prompt
+            .sync_acp_commands(commands, None, &agent.session.models);
+    }
+
+    fn synced() -> AppView {
+        let mut app = test_app_with_agent();
+        sync(&mut app, &[]);
+        app
+    }
+
+    fn enter(app: &mut AppView) -> Vec<Effect> {
+        let text = get_active_agent_mut(app)
+            .unwrap()
+            .prompt
+            .try_send()
+            .unwrap();
+        dispatch(Action::SendPrompt(text), app)
+    }
+
+    fn hint(app: &mut AppView, text: &str) {
+        let agent = get_active_agent_mut(app).unwrap();
+        agent.toast = None;
+        agent.prompt.set_text(text);
+        agent.prompt.set_cursor(text.len());
+        assert!(enter(app).is_empty());
+        let agent = get_active_agent(app).unwrap();
+        assert_eq!(agent.prompt.text(), text);
+        assert!(agent.session.pending_prompts.is_empty());
+        assert!(
+            agent
+                .toast
+                .as_ref()
+                .unwrap()
+                .0
+                .starts_with("Unknown command /")
+        );
+    }
+
+    fn assert_sent(effects: &[Effect], expected: &str) {
+        assert!(matches!(effects, [Effect::SendPrompt { text, .. }] if text.text == expected));
+    }
+
+    fn press_enter(app: &mut AppView) -> Vec<Effect> {
+        app.registry = crate::actions::ActionRegistry::non_vscode_for_test();
+        get_active_agent_mut(app)
+            .unwrap()
+            .set_active_pane(ActivePane::Prompt, true);
+        let outcome = app.handle_input(&Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        let crate::app::app_view::InputOutcome::Action(action) = outcome else {
+            panic!("Enter must submit the composer: {outcome:?}");
+        };
+        dispatch(action, app)
+    }
+
+    #[test]
+    fn r358_advertised_hooks_trust_submits_on_first_enter_without_completion() {
+        let mut app = synced();
+        sync(
+            &mut app,
+            &[acp::AvailableCommand::new("hooks-trust", "Trust hooks")],
+        );
+        let agent = get_active_agent_mut(&mut app).unwrap();
+        assert!(
+            !agent
+                .prompt
+                .slash_controller
+                .registry()
+                .triggers()
+                .iter()
+                .any(|row| row.canonical == "hooks-trust")
+        );
+        agent.prompt.set_text("/hooks-trust");
+        assert_sent(&press_enter(&mut app), "/hooks-trust");
+    }
+
+    #[test]
+    fn r358_recognition_matches_dispatch_case_and_keeps_restrictions() {
+        let mut app = synced();
+        app.screen_mode = crate::app::ScreenMode::Fullscreen;
+        let text = "/RENAME sample title";
+        get_active_agent_mut(&mut app)
+            .unwrap()
+            .prompt
+            .set_text(text);
+        assert!(press_enter(&mut app).is_empty());
+        assert_eq!(get_active_agent(&app).unwrap().prompt.text(), text);
+        assert!(
+            agent_toast(&app)
+                .unwrap()
+                .starts_with("Unknown command /RENAME.")
+        );
+
+        let agent = get_active_agent_mut(&mut app).unwrap();
+        agent.set_restricted_commands(&["imagine".into()]);
+        agent.prompt.set_text("/IMAGINE sample");
+        assert!(press_enter(&mut app).is_empty());
+        assert!(get_active_agent(&app).unwrap().question_view.is_some());
+    }
+
+    #[tokio::test]
+    async fn r358_confirmed_text_is_literal_on_the_wire() {
+        use fuigo_acp_lib::AcpAgentMessage;
+
+        for server_queue in [false, true] {
+            let mut app = synced();
+            app.screen_mode = crate::app::ScreenMode::Fullscreen;
+            app.leader_mode = server_queue;
+            let text = "/hooks-trust";
+            if server_queue {
+                get_active_agent_mut(&mut app)
+                    .unwrap()
+                    .adopt_running_prompt("running".into());
+            }
+            get_active_agent_mut(&mut app)
+                .unwrap()
+                .prompt
+                .set_text(text);
+            assert!(press_enter(&mut app).is_empty());
+            assert!(
+                agent_toast(&app)
+                    .unwrap()
+                    .starts_with("Unknown command /hooks-trust.")
+            );
+            let mut effects = press_enter(&mut app);
+            assert_eq!(effects.len(), 1);
+            let AcpAgentMessage::Prompt(args) = request_from_effect(effects.remove(0)).await else {
+                panic!("expected ACP prompt");
+            };
+            let [acp::ContentBlock::Text(block)] = args.request.prompt.as_slice() else {
+                panic!("expected a text prompt");
+            };
+            assert_eq!(block.text, text);
+            assert_eq!(
+                block.meta.as_ref().and_then(|meta| meta.get("sendAsText")),
+                Some(&serde_json::Value::Bool(true))
+            );
+        }
+    }
+
+    async fn request_from_effect(effect: Effect) -> fuigo_acp_lib::AcpAgentMessage {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = tokio::task::JoinSet::new();
+        crate::app::effects::execute(
+            effect,
+            &mut tasks,
+            &tx,
+            std::path::Path::new("."),
+            &crate::app::effects::SessionFlags::default(),
+            &progress_tx,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .expect("expected an ACP request")
+    }
+
+    #[tokio::test]
+    async fn r360_unchanged_queued_edit_interjects_as_text() {
+        use crate::app::app_view::InputOutcome;
+
+        let mut app = synced();
+        app.screen_mode = crate::app::ScreenMode::Fullscreen;
+        app.leader_mode = false;
+        let agent = get_active_agent_mut(&mut app).unwrap();
+        agent.adopt_running_prompt("running".into());
+        agent.prompt.set_text("/hooks-trust");
+        assert!(press_enter(&mut app).is_empty());
+        assert!(
+            agent_toast(&app)
+                .unwrap()
+                .starts_with("Unknown command /hooks-trust.")
+        );
+        assert!(press_enter(&mut app).is_empty());
+
+        let agent = get_active_agent_mut(&mut app).unwrap();
+        let [row] = agent.session.pending_prompts.make_contiguous() else {
+            panic!("expected a local queued row");
+        };
+        let row_id = row.id;
+        agent.sync_queue_pane();
+        agent.set_active_pane(ActivePane::Queue, true);
+        agent.queue.list_state.select_by_id(row_id);
+        app.handle_input(&Event::Key(KeyEvent::new(
+            KeyCode::Char('e'),
+            KeyModifiers::NONE,
+        )));
+        assert!(matches!(
+            get_active_agent(&app).unwrap().prompt_mode,
+            crate::app::agent_view::PromptMode::EditingQueued { .. }
+        ));
+
+        let InputOutcome::Action(action) = app.handle_input(&Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::CONTROL,
+        ))) else {
+            panic!("Ctrl+Enter must interject the edited row");
+        };
+        let [effect] = dispatch(action, &mut app).try_into().ok().unwrap();
+        let fuigo_acp_lib::AcpAgentMessage::ExtMethod(args) = request_from_effect(effect).await
+        else {
+            panic!("expected an ACP interjection");
+        };
+        assert_eq!(args.request.method.as_ref(), "fuigo/interject");
+        let params: serde_json::Value = serde_json::from_str(args.request.params.get()).unwrap();
+        assert_eq!(params["text"], "/hooks-trust");
+        assert_eq!(params["content"][0]["_meta"]["sendAsText"], true);
+    }
+
+    #[test]
+    fn r360_confirmed_prompt_keeps_literal_intent_while_image_persists() {
+        if crate::test_util::rerun_without_ambient_ssh() {
+            return;
+        }
+        let mut app = synced();
+        app.screen_mode = crate::app::ScreenMode::Fullscreen;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.png");
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([1, 0, 0, 255]))
+            .save(&path)
+            .unwrap();
+        let agent = get_active_agent_mut(&mut app).unwrap();
+        agent.session.cwd = dir.path().to_path_buf();
+        agent.set_active_pane(ActivePane::Prompt, true);
+        agent.prompt.set_text("/r360-workflow ");
+        agent.prompt.set_cursor(agent.prompt.text().len());
+        agent.handle_input(
+            &Event::Paste(path.display().to_string()),
+            &crate::actions::ActionRegistry::defaults(),
+        );
+        let (agent_id, mut image, images_dir) = std::mem::take(&mut agent.pending_effects)
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::PersistPromptImage {
+                    agent_id,
+                    image,
+                    images_dir,
+                } => Some((agent_id, image, images_dir)),
+                _ => None,
+            })
+            .expect("the image must be waiting for persistence");
+
+        assert!(press_enter(&mut app).is_empty());
+        assert!(
+            agent_toast(&app)
+                .unwrap()
+                .starts_with("Unknown command /r360-workflow.")
+        );
+        assert!(press_enter(&mut app).is_empty());
+        assert!(app.agents[&ID].deferred_send.is_some());
+
+        sync(
+            &mut app,
+            &[acp::AvailableCommand::new("r360-workflow", "Run workflow")],
+        );
+        crate::prompt_images::persist_to_session(&mut image, &images_dir).unwrap();
+        let effects = dispatch(
+            Action::TaskComplete(TaskResult::PromptImagePersisted { agent_id, image }),
+            &mut app,
+        );
+        std::fs::remove_dir_all(images_dir).unwrap();
+        let [Effect::SendPromptBlocks { blocks, .. }] = effects.as_slice() else {
+            panic!("expected automatic prompt delivery, got {effects:?}");
+        };
+        assert!(matches!(
+            blocks.as_slice(),
+            [acp::ContentBlock::Text(text), acp::ContentBlock::Image(_)]
+                if text.text.trim() == "/r360-workflow [Image #1]"
+        ));
+        assert!(fuigo_shell::extensions::prompt_meta::send_as_text(blocks));
+    }
+
+    #[test]
+    fn r364_edited_deferred_literal_prompt_requires_confirmation() {
+        if crate::test_util::rerun_without_ambient_ssh() {
+            return;
+        }
+        let mut app = synced();
+        app.screen_mode = crate::app::ScreenMode::Fullscreen;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.png");
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([1, 0, 0, 255]))
+            .save(&path)
+            .unwrap();
+        let agent = get_active_agent_mut(&mut app).unwrap();
+        agent.session.cwd = dir.path().to_path_buf();
+        agent.set_active_pane(ActivePane::Prompt, true);
+        agent.prompt.set_text("/unknown ");
+        agent.prompt.set_cursor(agent.prompt.text().len());
+        agent.handle_input(
+            &Event::Paste(path.display().to_string()),
+            &crate::actions::ActionRegistry::defaults(),
+        );
+        let (agent_id, mut image, images_dir) = std::mem::take(&mut agent.pending_effects)
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::PersistPromptImage {
+                    agent_id,
+                    image,
+                    images_dir,
+                } => Some((agent_id, image, images_dir)),
+                _ => None,
+            })
+            .expect("the image must be waiting for persistence");
+
+        assert!(press_enter(&mut app).is_empty());
+        assert!(
+            agent_toast(&app)
+                .unwrap()
+                .starts_with("Unknown command /unknown.")
+        );
+        assert!(press_enter(&mut app).is_empty());
+        assert!(matches!(
+            &app.agents[&ID].deferred_send,
+            Some(crate::app::agent_view::AgentDeferredSend::SendPrompt(prompt))
+                if prompt.is_literal() && prompt.text.trim_end() == "/unknown [Image #1]"
+        ));
+
+        app.handle_input(&Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        )));
+        let agent = get_active_agent_mut(&mut app).unwrap();
+        let edited = "/unknown [Image #1] x";
+        assert_eq!(agent.prompt.text(), edited);
+        agent.toast = None;
+
+        crate::prompt_images::persist_to_session(&mut image, &images_dir).unwrap();
+        let effects = dispatch(
+            Action::TaskComplete(TaskResult::PromptImagePersisted { agent_id, image }),
+            &mut app,
+        );
+        std::fs::remove_dir_all(images_dir).unwrap();
+        assert!(
+            effects.is_empty(),
+            "the edited draft was sent before reconfirmation"
+        );
+        let agent = &app.agents[&ID];
+        assert_eq!(agent.prompt.text(), edited);
+        assert!(agent.session.pending_prompts.is_empty());
+        let toast = agent_toast(&app).unwrap();
+        assert!(toast.starts_with("Unknown command /unknown."));
+        assert!(toast.ends_with("Press Enter again to send it as text."));
+    }
+
+    #[tokio::test]
+    async fn r360_escape_clear_disarms_the_draft() {
+        use crate::app::app_view::InputOutcome;
+
+        let mut app = synced();
+        app.screen_mode = crate::app::ScreenMode::Fullscreen;
+        let text = "/hooks-trust";
+        get_active_agent_mut(&mut app)
+            .unwrap()
+            .prompt
+            .set_text(text);
+        assert!(press_enter(&mut app).is_empty());
+        assert!(
+            agent_toast(&app)
+                .unwrap()
+                .starts_with("Unknown command /hooks-trust.")
+        );
+
+        let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.handle_input(&esc), InputOutcome::Changed));
+        let InputOutcome::Action(action @ Action::ClearPrompt) = app.handle_input(&esc) else {
+            panic!("Esc Esc must clear the draft");
+        };
+        assert!(dispatch(action, &mut app).is_empty());
+        assert!(get_active_agent(&app).unwrap().prompt.text().is_empty());
+
+        get_active_agent_mut(&mut app).unwrap().toast = None;
+        for ch in text.chars() {
+            app.handle_input(&Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        assert!(press_enter(&mut app).is_empty());
+        assert!(
+            agent_toast(&app)
+                .unwrap()
+                .starts_with("Unknown command /hooks-trust.")
+        );
+        let [effect] = press_enter(&mut app).try_into().ok().unwrap();
+        let fuigo_acp_lib::AcpAgentMessage::Prompt(args) = request_from_effect(effect).await else {
+            panic!("expected an ACP prompt");
+        };
+        let [acp::ContentBlock::Text(block)] = args.request.prompt.as_slice() else {
+            panic!("expected a text block");
+        };
+        assert_eq!(block.text, text);
+        assert_eq!(
+            block.meta.as_ref().and_then(|meta| meta.get("sendAsText")),
+            Some(&serde_json::Value::Bool(true))
+        );
+    }
+
+    #[test]
+    fn suggests_top_visible_match_without_submitting() {
+        let mut app = test_app_with_agent();
+        app.screen_mode = crate::app::ScreenMode::Fullscreen;
+        sync(&mut app, &[acp::AvailableCommand::new("commit", "Commit")]);
+        hint(&mut app, "/comit");
+        assert_eq!(
+            agent_toast(&app).unwrap(),
+            "Unknown command /comit. Did you mean /commit? Press Enter again to send it as text."
+        );
+    }
+
+    #[test]
+    fn minimal_omits_invisible_match_and_uses_scrollback() {
+        let mut app = synced();
+        app.screen_mode = crate::app::ScreenMode::Minimal;
+        let agent = app.agents.get_mut(&ID).unwrap();
+        agent.prompt.set_screen_mode(app.screen_mode);
+        agent.set_dashboard_visible(true);
+        agent.prompt.set_text("/dashboar");
+        assert!(enter(&mut app).is_empty());
+        assert!(agent_toast(&app).is_none());
+        assert_eq!(
+            last_system_text(&app, ID),
+            "Unknown command /dashboar. Press Enter again to send it as text."
+        );
+    }
+
+    #[test]
+    fn second_enter_sends_original_text_once() {
+        let mut app = synced();
+        hint(&mut app, "/comit  message");
+        assert_sent(&enter(&mut app), "/comit  message");
+        assert!(app.agents[&ID].prompt.text().is_empty());
+        hint(&mut app, "/comit  message");
+    }
+
+    #[test]
+    fn edit_requires_a_fresh_hint() {
+        let mut app = synced();
+        hint(&mut app, "/comit");
+        hint(&mut app, "/comit edited");
+    }
+
+    #[test]
+    fn paste_requires_a_fresh_hint() {
+        let mut app = synced();
+        hint(&mut app, "/comit");
+        let agent = app.agents.get_mut(&ID).unwrap();
+        agent.set_active_pane(ActivePane::Prompt, true);
+        agent.handle_input(
+            &crossterm::event::Event::Paste(" more".into()),
+            &app.registry,
+        );
+        assert_eq!(agent.prompt.text(), "/comit more");
+        agent.toast = None;
+        assert!(enter(&mut app).is_empty());
+        assert!(
+            agent_toast(&app)
+                .unwrap()
+                .starts_with("Unknown command /comit.")
+        );
+    }
+
+    #[test]
+    fn same_text_on_another_tab_needs_its_own_hint() {
+        let mut app = test_app_with_two_agents();
+        sync(&mut app, &[]);
+        hint(&mut app, "/comit");
+        switch_to_agent(&mut app, AgentId(1), SwitchCause::Picker);
+        sync(&mut app, &[]);
+        hint(&mut app, "/comit");
+        switch_to_agent(&mut app, ID, SwitchCause::Picker);
+        assert!(enter(&mut app).is_empty());
+        assert_eq!(get_active_agent(&app).unwrap().prompt.text(), "/comit");
+    }
+
+    #[test]
+    fn catalog_update_disarms_confirmation_and_dispatches_the_advertised_command() {
+        let mut app = synced();
+        hint(&mut app, "/comit  message");
+        sync(
+            &mut app,
+            &[acp::AvailableCommand::new("comit", "Late command")],
+        );
+        // ACP dispatch normalizes spacing after a recognized command.
+        assert_sent(&enter(&mut app), "/comit message");
+    }
+
+    #[test]
+    fn first_catalog_even_if_empty_enables_hints() {
+        let mut app = test_app_with_agent();
+        assert_sent(&dispatch_send_prompt(&mut app, "/comit".into()), "/comit");
+        sync(&mut app, &[]);
+        hint(&mut app, "/comit");
+    }
+
+    #[test]
+    fn path_and_non_command_tokens_pass_through() {
+        for text in ["/tmp/x.log shows a panic", "/foo.bar", "/café", "/"] {
+            let mut app = synced();
+            assert_sent(&dispatch_send_prompt(&mut app, text.into()), text);
+        }
+        hint(&mut synced(), " /plugin:wrong_name-2 arg");
+    }
+
+    #[test]
+    fn late_acp_name_dispatches_normally() {
+        let mut app = synced();
+        sync(
+            &mut app,
+            &[acp::AvailableCommand::new("comit", "Late command")],
+        );
+        assert_sent(
+            &dispatch_send_prompt(&mut app, "/comit  message".into()),
+            "/comit message",
+        );
+        hint(&mut app, "/comitt");
+    }
+
+    #[test]
+    fn hidden_names_and_aliases_keep_their_dispatch_behavior() {
+        for text in ["/dashboard", "/agents-dashboard"] {
+            let mut app = synced();
+            app.agents
+                .get_mut(&ID)
+                .unwrap()
+                .set_dashboard_visible(false);
+            assert_sent(&dispatch_send_prompt(&mut app, text.into()), text);
+            hint(&mut app, "/dashboar");
+        }
+    }
+
+    #[test]
+    fn restricted_command_still_opens_the_notice() {
+        let mut app = synced();
+        app.agents
+            .get_mut(&ID)
+            .unwrap()
+            .set_restricted_commands(&["imagine".into()]);
+        hint(&mut app, "/imagne");
+        assert!(dispatch_send_prompt(&mut app, "/imagine".into()).is_empty());
+        assert!(app.agents[&ID].question_view.is_some());
+    }
+
+    #[test]
+    fn streaming_dictation_edit_requires_confirmation_of_the_combined_prompt() {
+        use crate::app::app_view::{VoiceState, VoiceTarget};
+
+        let mut app = synced();
+        app.screen_mode = crate::app::ScreenMode::Fullscreen;
+        hint(&mut app, "/comit");
+        app.voice_config.stt_mode = fuigo_voice::SttMode::Streaming;
+        app.voice_state = VoiceState::Recording {
+            session: 1,
+            hold: false,
+            target: VoiceTarget::Agent(ID),
+            interim: Some("this file".into()),
+            submit_snapshot: None,
+        };
+
+        assert!(press_enter(&mut app).is_empty());
+        assert_eq!(app.agents[&ID].prompt.text(), "/comit this file");
+        assert!(
+            agent_toast(&app)
+                .unwrap()
+                .starts_with("Unknown command /comit.")
+        );
+        let effects = press_enter(&mut app);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::SendPrompt { text, .. }] if text.as_str() == "/comit this file" && text.is_literal()
+        ));
+    }
+
+    #[test]
+    fn follow_up_sends_literally_and_disarms_the_draft() {
+        let mut app = synced();
+        hint(&mut app, "/comit");
+        let effects = dispatch(Action::SubmitFollowUp("/comit".into()), &mut app);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::SendPrompt { text, .. }] if text.as_str() == "/comit" && text.is_literal()
+        ));
+        assert_eq!(app.agents[&ID].prompt.text(), "/comit");
+        hint(&mut app, "/comit");
+    }
+
+    #[test]
+    fn edited_queue_row_runs_and_disarms_the_draft() {
+        let mut app = synced();
+        hint(&mut app, "/comit");
+        enqueue_local(&mut app, ID, "old row");
+        let local_id = app.agents[&ID].session.pending_prompts[0].id;
+        let effects = dispatch(
+            Action::RunEditedQueuedCommand {
+                local_id,
+                server: None,
+                text: "/compact".into(),
+            },
+            &mut app,
+        );
+        assert!(matches!(effects.as_slice(), [Effect::Compact { .. }]));
+        assert_eq!(app.agents[&ID].prompt.text(), "/comit");
+        hint(&mut app, "/comit");
+    }
+}
+
 #[test]
 fn slash_unknown_command_passthrough_enqueues_prompt() {
     let mut app = test_app_with_agent();
@@ -3338,7 +4143,9 @@ fn slash_unknown_command_passthrough_enqueues_prompt() {
     let effects = dispatch(Action::SendPrompt("/unknown-cmd arg1".into()), &mut app);
     // An unknown slash command passes through and is enqueued as a prompt
     assert_eq!(effects.len(), 1);
-    assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text == "/unknown-cmd arg1"));
+    assert!(
+        matches!(&effects[0], Effect::SendPrompt { text, .. } if text.text == "/unknown-cmd arg1")
+    );
     assert!(app.agents[&id].prompt.text().is_empty());
 }
 
@@ -3350,7 +4157,7 @@ fn non_slash_prompt_still_works() {
 
     let effects = dispatch(Action::SendPrompt("hello world".into()), &mut app);
     assert_eq!(effects.len(), 1);
-    assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text == "hello world"));
+    assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text.text == "hello world"));
     assert!(app.agents[&id].prompt.text().is_empty());
 }
 
@@ -3394,6 +4201,7 @@ fn submit_question_answers_cancel_clears_local_modal_and_restores_prompt() {
         QuestionViewState::new("local-fork".into(), vec![q], stashed).with_local_kind(
             LocalQuestionKind::Fork {
                 directive: Some("dropped-on-cancel".into()),
+                at_turn: None,
             },
         ),
     );
@@ -3496,6 +4304,99 @@ fn prompt_history_loaded_refreshes_open_history_search_with_current_query() {
     assert!(!agent.session.prompt_history_loading);
 
     agent.prompt.history_search.deactivate();
+}
+
+/// Image paths pasted one after another attach at once, while every write into the session directory is still held.
+/// The write fsyncs: run on the event loop it froze the composer, and the next paste, for as long as the disk took.
+#[test]
+fn pasted_image_paths_attach_while_the_session_write_is_held() {
+    use crossterm::event::Event;
+    if crate::test_util::rerun_without_ambient_ssh() {
+        return;
+    }
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let dir = tempfile::tempdir().unwrap();
+    let registry = crate::actions::ActionRegistry::defaults();
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent.session.cwd = dir.path().to_path_buf();
+    agent.set_active_pane(ActivePane::Prompt, true);
+    let images_dir = crate::prompt_images::session_images_dir(
+        agent.session.session_id.as_ref(),
+        &agent.session.cwd,
+    )
+    .expect("the session is bound");
+
+    for n in 1..=3u8 {
+        let path = dir.path().join(format!("img_{n}.png"));
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([n, 0, 0, 255]))
+            .save(&path)
+            .unwrap();
+        agent.handle_input(&Event::Paste(path.display().to_string()), &registry);
+        assert!(agent.prompt.text().contains(&format!("[Image #{n}]")));
+    }
+    assert!(
+        !images_dir.exists(),
+        "the paste handler wrote to the session directory on the event loop"
+    );
+    let expected: Vec<_> = agent
+        .prompt
+        .images
+        .iter()
+        .map(|image| crate::prompt_images::load_for_send(image).expect("sendable while held"))
+        .collect();
+
+    // Enter before the writes land: the send waits and keeps the draft
+    let held = std::mem::take(&mut agent.pending_effects);
+    let text = agent.prompt.text().to_owned();
+    assert!(dispatch(Action::SendPrompt(text), &mut app).is_empty());
+    assert_eq!(app.agents[&id].prompt.images.len(), 3);
+
+    // Release the held writes; the last one releases the send
+    let mut sent = Vec::new();
+    for effect in held {
+        if let Effect::PersistPromptImage {
+            agent_id,
+            mut image,
+            images_dir,
+        } = effect
+        {
+            assert!(sent.is_empty(), "sent before every write landed");
+            crate::prompt_images::persist_to_session(&mut image, &images_dir).unwrap();
+            sent = dispatch(
+                Action::TaskComplete(TaskResult::PromptImagePersisted { agent_id, image }),
+                &mut app,
+            );
+        }
+    }
+    let blocks = sent
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::SendPromptBlocks { blocks, .. } => Some(blocks),
+            _ => None,
+        })
+        .expect("the held send goes out");
+    let sent_images: Vec<_> = blocks
+        .iter()
+        .filter_map(|block| match block {
+            acp::ContentBlock::Image(image) => Some(image),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent_images.len(), 3);
+    for (image, (bytes, _)) in sent_images.into_iter().zip(expected) {
+        use base64::Engine as _;
+        assert_eq!(
+            image.data,
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        );
+        let uri = image.uri.as_deref().expect("a session uri");
+        assert!(
+            uri.starts_with(&format!("file://{}", images_dir.display())),
+            "the message must name the session copy, got {uri}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(images_dir.parent().unwrap());
 }
 
 /// Paste-then-immediate-send race (agent prompt): Enter fires before the deferred probe completes and the Cmd+V'd image must not be dropped.
@@ -3758,7 +4659,7 @@ fn prompt_before_the_session_binds_is_queued() {
         "precondition: session not bound yet"
     );
 
-    let effects = dispatch_send_prompt_inner(&mut app, "fix the bug".into(), true, false, false);
+    let effects = dispatch_send_prompt_inner(&mut app, "fix the bug".into(), true, false);
 
     assert_eq!(
         app.agents[&id].session.queue_len(),
@@ -3790,7 +4691,7 @@ fn minimal_mode_blocks_fullscreen_pane_slash_command() {
     app.screen_mode = crate::app::ScreenMode::Minimal;
     let before = agent_scrollback_len(&app);
     // `/find` drives the deleted interactive scrollback pane.
-    let effects = dispatch_send_prompt(&mut app, "/find foo".to_string());
+    let effects = dispatch_send_prompt(&mut app, "/find foo".into());
     assert!(
         effects.is_empty(),
         "a gated command must not produce effects, got: {effects:?}"
@@ -3815,7 +4716,7 @@ fn minimal_mode_blocks_fullscreen_pane_slash_command() {
 fn fullscreen_mode_blocks_minimal_only_slash_command() {
     let mut app = test_app_with_agent();
     app.screen_mode = crate::app::ScreenMode::Fullscreen;
-    let effects = dispatch_send_prompt(&mut app, "/expand".to_string());
+    let effects = dispatch_send_prompt(&mut app, "/expand".into());
     assert!(effects.is_empty(), "got: {effects:?}");
     let refusal = last_system_text(&app, AgentId(0));
     assert_eq!(
@@ -3829,7 +4730,7 @@ fn fullscreen_mode_blocks_minimal_only_slash_command() {
 fn mode_switcher_in_its_own_mode_says_you_are_already_there() {
     let mut app = test_app_with_agent();
     app.screen_mode = crate::app::ScreenMode::Minimal;
-    let effects = dispatch_send_prompt(&mut app, "/minimal".to_string());
+    let effects = dispatch_send_prompt(&mut app, "/minimal".into());
     assert!(effects.is_empty(), "got: {effects:?}");
     assert_eq!(
         last_system_text(&app, AgentId(0)),
@@ -3843,7 +4744,7 @@ fn mode_switcher_in_its_own_mode_says_you_are_already_there() {
 fn non_minimal_mode_allows_fullscreen_pane_slash_command() {
     let mut app = test_app_with_agent();
     app.screen_mode = crate::app::ScreenMode::Inline;
-    let _ = dispatch_send_prompt(&mut app, "/find foo".to_string());
+    let _ = dispatch_send_prompt(&mut app, "/find foo".into());
     assert!(
         !scrollback_has_system_text(&app, AgentId(0), "isn't available"),
         "the gate must not fire outside minimal mode"
@@ -3855,7 +4756,7 @@ fn minimal_mode_allows_mode_agnostic_slash_command() {
     let mut app = test_app_with_agent();
     app.screen_mode = crate::app::ScreenMode::Minimal;
     // `/help` is a minimal-native command (opens the command palette).
-    let _ = dispatch_send_prompt(&mut app, "/help".to_string());
+    let _ = dispatch_send_prompt(&mut app, "/help".into());
     assert!(
         !scrollback_has_system_text(&app, AgentId(0), "isn't available"),
         "denylist default must keep mode-agnostic commands available"
@@ -3928,6 +4829,41 @@ fn count_completed_markers(app: &AppView, id: AgentId) -> usize {
             )
         })
         .count()
+}
+
+/// W-TUI-78: a finished turn's row shows the turn's tokens (`_meta.usage` input plus output over every model call).
+#[test]
+fn w_tui_78_finished_turn_shows_its_token_count() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    dispatch(Action::SendPrompt("first".into()), &mut app);
+    let mut meta = serde_json::Map::new();
+    meta.insert(
+        "usage".into(),
+        serde_json::json!({"inputTokens": 12_000, "outputTokens": 345, "totalTokens": 12_345, "modelCalls": 3}),
+    );
+    let _ = dispatch(
+        Action::TaskComplete(TaskResult::PromptResponse {
+            agent_id: id,
+            result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn).meta(Some(meta))),
+            http_status: None,
+            verdicts: None,
+            prompt_id: None,
+        }),
+        &mut app,
+    );
+    let agent = &app.agents[&id];
+    let row = (0..agent.scrollback.len())
+        .find_map(|i| match agent.scrollback.entry(i).map(|e| &e.block) {
+            Some(RenderBlock::SessionEvent(ev))
+                if matches!(ev.event, SessionEvent::TurnCompleted { .. }) =>
+            {
+                Some(ev.event.message())
+            }
+            _ => None,
+        })
+        .expect("the finished turn has its row");
+    assert!(row.ends_with(" · 12.3k tokens"), "got: {row:?}");
 }
 
 /// A cancelled `PromptResponse` for the running turn, optionally stamped `_meta.cancelTrigger`.
@@ -4187,6 +5123,7 @@ fn plain_send_during_pending_subagent_wait_keeps_confirmed_queue_row_reachable()
                 owner: None,
                 last_editor: None,
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: HELD.into(),
                 position: 0,
                 combined_texts: None,
@@ -4651,6 +5588,7 @@ fn local_drain_holds_while_server_row_queued() {
             owner: None,
             last_editor: None,
             kind: "prompt".into(),
+            send_as_text: false,
             text: "server-owned next".into(),
             position: 0,
             combined_texts: None,
@@ -5128,6 +6066,88 @@ mod prompt_history_recording_tests {
         );
 
         assert_eq!(history(&app), ["/rename payment retries"]);
+    }
+
+    /// R-221 (2): a key typed into `/provider` is in no recall list, through the real submit path; ordinary
+    /// `/provider` commands are.
+    #[test]
+    fn a_key_typed_into_provider_stays_out_of_the_history() {
+        for typed in [
+            "/provider openai sk\x2dproj-pasted0123456789abcdef",
+            concat!(
+                "/provider gateway https://gw.example/v1 gsk_",
+                "pasted0123456789abcdef"
+            ),
+            "/provider sk\x2dproj-pasted0123456789abcdef",
+            "/provider gateway https://gw.example/v1?key=pasted0123456789",
+            "/provider gateway https://u:pasted0123456789@gw.example/v1",
+            "/provider gateway https://gw.example/v1 hunter2pasted",
+            "please /provider openai sk\x2dproj-pasted0123456789abcdef",
+        ] {
+            let mut app = test_app_with_agent();
+            dispatch(Action::SendPrompt(typed.into()), &mut app);
+            assert!(history(&app).is_empty(), "{typed}: {:?}", history(&app));
+            assert!(
+                !app.agents[&AgentId(0)].prompt.text().contains("pasted"),
+                "{typed}: and the composer is empty"
+            );
+        }
+        for typed in [
+            "/provider",
+            "/provider openai gpt-4o",
+            "/provider gateway https://gw.example/v1 GW_KEY",
+            "/provider vertex google/some-model my-project us-central1",
+        ] {
+            let mut app = test_app_with_agent();
+            dispatch(Action::SendPrompt(typed.into()), &mut app);
+            assert_eq!(history(&app), [typed]);
+        }
+    }
+
+    /// R-237 (2): no shape gives these away; the configuration does. What it stores as a credential, and the value of a
+    /// variable it names, is refused in every place of the line, not repeated, and in no recall list.
+    #[test]
+    fn a_secret_the_config_knows_is_refused_and_stays_out_of_the_history() {
+        let Some(home) = fuigo_test_support::env::fresh_process_home(
+            "app::dispatch::tests::prompt::prompt_history_recording_tests::a_secret_the_config_knows_is_refused_and_stays_out_of_the_history",
+        ) else {
+            return;
+        };
+        let _key = crate::test_util::EnvVarGuard::set("CORP_KEY", "0b9d-corp-value");
+        let _short = crate::test_util::EnvVarGuard::set("SHORT_KEY", "gpt-4o");
+        let path = home.as_path().join("config.toml");
+        let text = "[model_providers.corp]\nbase_url = \"https://corp.example/v1\"\nenv_key = \"CORP_KEY\"\n\
+                    [model_providers.short]\nbase_url = \"https://short.example/v1\"\nenv_key = \"SHORT_KEY\"\n\
+                    [model_providers.held]\nbase_url = \"https://held.example/v1\"\napi_key = \"held-provider-value\"\n\
+                    extra_headers = { x-team = \"held-header-value\" }\n\
+                    [model.m]\nmodel_provider = \"held\"\napi_key = \"held-model-value\"\n";
+        std::fs::write(&path, text).unwrap();
+        for secret in [
+            "0b9d-corp-value",
+            "held-provider-value",
+            "held-header-value",
+            "held-model-value",
+        ] {
+            for typed in [
+                format!("/provider corp {secret}"),
+                format!("/provider {secret}"),
+                format!("/provider corp https://corp.example/{secret}"),
+            ] {
+                let mut app = test_app_with_agent();
+                let effects = dispatch(Action::SendPrompt(typed.clone()), &mut app);
+                assert!(effects.is_empty(), "{typed}: {effects:?}");
+                assert!(history(&app).is_empty(), "{typed}: {:?}", history(&app));
+                let shown = format!("{:?}", app.agents[&AgentId(0)].scrollback);
+                assert!(!shown.contains(secret), "{typed}: {shown}");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        // Under 8 characters it is no secret worth a refusal: the model of that name is bound.
+        let mut app = test_app_with_agent();
+        let effects = dispatch(Action::SendPrompt("/provider corp gpt-4o".into()), &mut app);
+        assert_eq!(effects.len(), 1, "{effects:?}");
+        assert_eq!(history(&app), ["/provider corp gpt-4o"]);
     }
 
     /// The shell returns prompts it was sent, including ones the local list already holds.
@@ -5879,7 +6899,7 @@ fn send_now_from_composer(app: &mut AppView, id: AgentId, typed: &str) -> (Strin
     agent.prompt.set_text("");
     let effects = dispatch(
         Action::SendPromptNow {
-            text: text.clone(),
+            text: text.clone().into(),
             images,
             chip_elements,
             image_notice: None,
@@ -5906,16 +6926,16 @@ fn send_now_image_and_chip_come_back_on_cancel() {
         other => panic!("expected SendPromptNow effect, got {other:?}"),
     };
     let agent = app.agents.get_mut(&id).unwrap();
-    assert!(agent.send_now_attachments.contains_key(&prompt_id));
+    assert!(agent.pending_prompt_payloads.contains_key(&prompt_id));
     crate::app::dispatch::queue::apply_turn_start_shim(
         agent,
         prompt_id,
-        Some(text.clone()),
+        Some(text.clone().into()),
         "prompt",
         None,
     );
     assert!(
-        agent.send_now_attachments.is_empty(),
+        agent.pending_prompt_payloads.is_empty(),
         "the adoption takes the payload"
     );
 
@@ -5952,7 +6972,7 @@ fn send_now_without_images_cancels_to_plain_text() {
     };
     let agent = app.agents.get_mut(&id).unwrap();
     assert!(
-        agent.send_now_attachments.is_empty(),
+        agent.pending_prompt_payloads.is_empty(),
         "nothing to keep for a text-only send"
     );
     crate::app::dispatch::queue::apply_turn_start_shim(
@@ -5999,7 +7019,7 @@ fn failed_send_now_requeues_image_with_its_chip() {
 
     let agent = &app.agents[&id];
     let row = agent.session.pending_prompts.front().expect("requeued");
-    assert_eq!(row.text, text);
+    assert_eq!(row.text.text, text);
     assert_eq!(row.images.len(), 1, "the image is requeued");
     assert!(
         row.chip_elements
@@ -6012,7 +7032,7 @@ fn failed_send_now_requeues_image_with_its_chip() {
         row.wire_blocks.is_none(),
         "the drain rebuilds the blocks from the same payload"
     );
-    assert!(agent.send_now_attachments.is_empty());
+    assert!(agent.pending_prompt_payloads.is_empty());
 }
 
 fn rewind_to(app: &mut AppView, id: AgentId, target: usize, prompt_text: &str) {
@@ -6029,6 +7049,9 @@ fn rewind_to(app: &mut AppView, id: AgentId, target: usize, prompt_text: &str) {
                 mode: Some("conversation_only".into()),
                 prompt_text: Some(prompt_text.into()),
                 context_tokens: None,
+                not_restored: vec![],
+                head_moved: None,
+                unchecked: vec![],
             },
         }),
         app,
@@ -6161,7 +7184,7 @@ fn send_now_marks_sent_image_on_its_block() {
     crate::app::dispatch::queue::apply_turn_start_shim(
         agent,
         prompt_id,
-        Some(text),
+        Some(text.into()),
         "prompt",
         None,
     );
@@ -6196,7 +7219,7 @@ fn send_now_block_painted_at_adoption_shows_sent_image_as_sent() {
     crate::app::dispatch::queue::apply_turn_start_shim(
         agent,
         prompt_id,
-        Some(text.clone()),
+        Some(text.clone().into()),
         "prompt",
         None,
     );

@@ -295,10 +295,22 @@ async fn setup_persistent_server_with_agent(
     mpsc::UnboundedReceiver<String>,
 ) {
     let sock_path = temp.path().join("test.sock");
+    let control = default_test_control_state(&sock_path);
+    setup_machine_test_server(sock_path, control).await
+}
+
+async fn setup_machine_test_server(
+    sock_path: PathBuf,
+    control_state: LeaderServerControlState,
+) -> (
+    PathBuf,
+    CancellationToken,
+    mpsc::UnboundedSender<String>,
+    mpsc::UnboundedReceiver<String>,
+) {
     let (acp_tx, acp_rx) = mpsc::unbounded_channel();
     let (response_tx, response_rx) = mpsc::unbounded_channel();
     let cancel = CancellationToken::new();
-    let control_state = default_test_control_state(&sock_path);
 
     let sock_clone = sock_path.clone();
     let cancel_clone = cancel.clone();
@@ -769,7 +781,7 @@ async fn ping_pong() {
     let _: ServerMessage = read_message(&mut reader).await.unwrap();
 
     // Ping
-    write_message(&mut writer, &ClientMessage::Ping)
+    write_message(&mut writer, &ClientMessage::Ping { xpeer_v1: false })
         .await
         .unwrap();
 
@@ -1563,6 +1575,171 @@ fn inject_capabilities_adds_user_message_echo_when_it_is_the_only_capability() {
         "a pager that states nothing else must still get live user-message echo, \
          not the process-wide initialize default"
     );
+}
+
+/// R-449 (a): a Ghostty pager and an IDE on one leader session. The session saves previews while the pager is on
+/// it, whichever attached last; an IDE alone does not ask for them. (No client is ever sent a path: the tool output
+/// carries none, see fuigo-tools `assert_no_path_in`.)
+#[test]
+fn a_session_saves_previews_while_any_client_on_it_draws_them() {
+    let key = crate::session::notifications::CLIENT_INLINE_IMAGE_PREVIEWS_META;
+    let ghostty = ClientCapabilities {
+        inline_image_previews: true,
+        ..Default::default()
+    };
+    let ide = ClientCapabilities::default();
+    let injected = |caps: &ClientCapabilities, others_draw: bool| {
+        let payload = format!(
+            r#"{{"jsonrpc":"2.0","method":"{}","id":1,"params":{{"cwd":"/tmp","sessionId":"s1"}}}}"#,
+            AGENT_METHOD_NAMES.session_load
+        );
+        let mut json = pv(&payload);
+        inject_session_request_context(
+            &mut json,
+            &session_request_caps(caps, others_draw),
+            "",
+            ClientId(1),
+        );
+        json["params"]["_meta"].get(key).cloned()
+    };
+    assert_eq!(injected(&ghostty, false), Some(serde_json::json!(true)));
+    assert_eq!(
+        injected(&ide, true),
+        Some(serde_json::json!(true)),
+        "an IDE attaching after the pager keeps the pager's thumbnails"
+    );
+    assert_eq!(injected(&ghostty, true), Some(serde_json::json!(true)));
+    assert_eq!(injected(&ide, false), None, "an IDE alone saves nothing");
+}
+
+/// R-449 review (Opus F4, Grok note 4): the predicate the select loop stamps session requests with, and the
+/// disconnect clear uses: another subscriber that draws counts; `me`, a subscriber that does not draw, and a session
+/// with no subscribers do not.
+#[test]
+fn others_draw_previews_counts_only_other_drawing_subscribers() {
+    let (me, ghostty, ide) = (ClientId(1), ClientId(2), ClientId(3));
+    let draws = |c: ClientId| c == me || c == ghostty;
+    let subs = |ids: &[ClientId]| ids.iter().copied().collect::<HashSet<_>>();
+    assert!(others_draw_previews(
+        Some(&subs(&[me, ghostty, ide])),
+        me,
+        draws
+    ));
+    assert!(
+        !others_draw_previews(Some(&subs(&[me, ide])), me, draws),
+        "me does not count"
+    );
+    assert!(!others_draw_previews(Some(&subs(&[ide])), ide, draws));
+    assert!(!others_draw_previews(None, me, draws));
+}
+
+/// R-449 review (Grok notes 2 and 4), through a live leader: an IDE that attaches after a Ghostty pager is stamped to
+/// keep saving previews; when a drawing client leaves while another drawing client stays, nothing changes; when the
+/// last drawing client leaves an IDE behind, the agent is told the session stops saving them.
+#[tokio::test]
+async fn the_last_drawing_client_leaving_stops_the_sessions_previews() {
+    let temp = TempDir::new().unwrap();
+    let sock_path = temp.path().join("test.sock");
+    let (acp_tx, mut acp_rx) = mpsc::unbounded_channel();
+    let (_response_tx, response_rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let control_state = default_test_control_state(&sock_path);
+    let sock_clone = sock_path.clone();
+    let cancel_clone = cancel.clone();
+    tokio::spawn(async move {
+        let _ = run_leader_server(
+            sock_clone,
+            acp_tx,
+            response_rx,
+            cancel_clone,
+            true,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            AgentActivity::default(),
+            watch::channel(true).1,
+            watch::channel(false).0,
+            watch::channel(super::super::protocol::ShutdownReason::Manual).0,
+            None,
+            control_state,
+        )
+        .await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut next_method = async |method: &str| loop {
+        let line = tokio::time::timeout(Duration::from_secs(5), acp_rx.recv())
+            .await
+            .expect("the agent should be told")
+            .expect("channel should not be closed");
+        let json: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        if json["method"].as_str().map(|m| m.trim_start_matches('_')) == Some(method) {
+            return json;
+        }
+    };
+    let key = crate::session::notifications::CLIENT_INLINE_IMAGE_PREVIEWS_META;
+    let load = format!(
+        r#"{{"jsonrpc":"2.0","method":"{}","id":2,"params":{{"cwd":"/tmp","sessionId":"s1","mcpServers":[]}}}}"#,
+        AGENT_METHOD_NAMES.session_load
+    );
+    let init = r#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":1}}"#;
+    let attach = async |draws: bool| {
+        let stream = LeaderStream::connect(&sock_path).await.unwrap();
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        write_message(
+            &mut writer,
+            &ClientMessage::Register {
+                client_type: "test-client".into(),
+                mode: ClientMode::Stdio,
+                capabilities: ClientCapabilities {
+                    inline_image_previews: draws,
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let _: ServerMessage = read_message(&mut reader).await.unwrap();
+        for payload in [init, load.as_str()] {
+            write_message(
+                &mut writer,
+                &ClientMessage::Acp {
+                    payload: payload.into(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        (reader, writer)
+    };
+    let ghostty = attach(true).await;
+    next_method("initialize").await;
+    next_method(AGENT_METHOD_NAMES.session_load).await;
+    let ide = attach(false).await;
+    next_method("initialize").await;
+    let stamped = next_method(AGENT_METHOD_NAMES.session_load).await;
+    assert_eq!(
+        stamped["params"]["_meta"][key], true,
+        "an IDE attaching after the pager keeps the pager's thumbnails: {stamped}"
+    );
+    let second_ghostty = attach(true).await;
+    next_method("initialize").await;
+    next_method(AGENT_METHOD_NAMES.session_load).await;
+
+    let client_gone = InternalMethod::ClientGone.name();
+    for (client, previews_off) in [
+        (ghostty, serde_json::json!([])),
+        (second_ghostty, serde_json::json!(["s1"])),
+        (ide, serde_json::json!([])),
+    ] {
+        let (reader, mut writer) = client;
+        write_message(&mut writer, &ClientMessage::Disconnect)
+            .await
+            .unwrap();
+        drop((reader, writer));
+        let gone = next_method(client_gone).await;
+        assert_eq!(gone["params"]["previewsOff"], previews_off, "{gone}");
+    }
+    cancel.cancel();
 }
 
 #[test]
@@ -3514,6 +3691,76 @@ async fn high_throughput_replay_no_drops() {
         "All {REPLAY_COUNT} replay notifications must arrive, got {received}"
     );
 
+    cancel.cancel();
+}
+
+/// R-158: the agent learns which connection an `initialize` came from, and that the connection is gone.
+#[tokio::test]
+async fn initialized_client_is_named_to_the_agent_and_reported_gone() {
+    let temp = TempDir::new().unwrap();
+    let sock_path = temp.path().join("test.sock");
+    let (acp_tx, mut acp_rx) = mpsc::unbounded_channel();
+    let (_response_tx, response_rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let control_state = default_test_control_state(&sock_path);
+
+    let sock_clone = sock_path.clone();
+    let cancel_clone = cancel.clone();
+    tokio::spawn(async move {
+        let _ = run_leader_server(
+            sock_clone,
+            acp_tx,
+            response_rx,
+            cancel_clone,
+            true,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            AgentActivity::default(),
+            watch::channel(true).1,
+            watch::channel(false).0,
+            watch::channel(super::super::protocol::ShutdownReason::Manual).0,
+            None, // use LEADER_VERSION constant
+            control_state,
+        )
+        .await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (reader, mut writer) = connect_and_register(&sock_path, "test-client").await;
+    let msg = r#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":1,"_meta":{"fuigo/postTurnDisplay":true,"fuigo/leaderConnectionId":999}}}"#;
+    write_message(
+        &mut writer,
+        &ClientMessage::Acp {
+            payload: msg.into(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut next = async || {
+        let line = tokio::time::timeout(Duration::from_secs(5), acp_rx.recv())
+            .await
+            .expect("the agent should be told")
+            .expect("channel should not be closed");
+        serde_json::from_str::<serde_json::Value>(&line).expect("should be valid JSON")
+    };
+    let init = next().await;
+    let connection = init["params"]["_meta"]["fuigo/leaderConnectionId"].clone();
+    assert!(
+        connection.is_u64() && connection != 999,
+        "stamped by the leader: {init}"
+    );
+    assert_eq!(init["params"]["_meta"]["fuigo/postTurnDisplay"], true);
+
+    write_message(&mut writer, &ClientMessage::Disconnect)
+        .await
+        .unwrap();
+    drop((reader, writer));
+    let gone = next().await;
+    assert_eq!(
+        gone["method"].as_str().and_then(|m| m.strip_prefix('_')),
+        Some(InternalMethod::ClientGone.name()),
+    );
+    assert_eq!(gone["params"]["connectionId"], connection);
     cancel.cancel();
 }
 
@@ -6487,7 +6734,7 @@ async fn p161_inbound_frame_survives_an_outbound_write_winning_the_session_selec
     assert!(matches!(registered, ServerMessage::Registered { .. }));
 
     // Send the length prefix and half the body of a Ping, then let the session's read consume them and park.
-    let body = serde_json::to_vec(&ClientMessage::Ping).unwrap();
+    let body = serde_json::to_vec(&ClientMessage::Ping { xpeer_v1: false }).unwrap();
     let mut frame = (body.len() as u32).to_be_bytes().to_vec();
     frame.extend_from_slice(&body);
     let (head, tail) = frame.split_at(4 + body.len() / 2);
@@ -6515,7 +6762,7 @@ async fn p161_inbound_frame_survives_an_outbound_write_winning_the_session_selec
     // Finish the interrupted Ping and send a second one: both must be answered.
     writer.write_all(tail).await.unwrap();
     writer.flush().await.unwrap();
-    write_message(&mut writer, &ClientMessage::Ping)
+    write_message(&mut writer, &ClientMessage::Ping { xpeer_v1: false })
         .await
         .unwrap();
     let mut pongs = 0;
@@ -8016,4 +8263,186 @@ async fn duplicate_cancels_do_not_exhaust_the_reserve_at_the_final_cap() {
     wait_depth(&sink, 1).await;
     assert_eq!(sink.depth(), 1);
     cancel.cancel();
+}
+
+/// R-221 (3): a remote client never runs a credential helper by force. Its forced model refresh becomes the ordinary one.
+#[test]
+fn a_relay_model_refresh_is_never_forced() {
+    for method in ["fuigo/models/list", "_fuigo/models/list"] {
+        let line = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": method,
+            "params": { "refresh": "force", "provider": "corp" },
+        })
+        .to_string();
+        let out: serde_json::Value =
+            serde_json::from_str(&stamp_relay_connection_identity(&line)).unwrap();
+        assert_eq!(out["params"]["refresh"], "revalidate", "{out}");
+        assert!(out["params"].get("provider").is_none(), "{out}");
+    }
+}
+
+#[tokio::test]
+async fn owner_and_server_differ_over_real_leader_ipc() {
+    use super::super::protocol::{ClientXpeer, ServerXpeer};
+    use crate::peer_inbox::{directory::PeerDirectory, xpeer_tests::FakeRoutes};
+    use crate::session::message_delivery::peer_test_session;
+    use fuigo_peer::{HostId, Op, Reply};
+
+    async fn next_packet(reader: &mut tokio::io::ReadHalf<LeaderStream>) -> ServerMessage {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let message: ServerMessage = read_message(reader).await.unwrap();
+                if matches!(message, ServerMessage::Pong | ServerMessage::Xpeer(_)) {
+                    return message;
+                }
+            }
+        })
+        .await
+        .expect("leader handoff reply")
+    }
+
+    async fn probe(
+        reader: &mut tokio::io::ReadHalf<LeaderStream>,
+        writer: &mut tokio::io::WriteHalf<LeaderStream>,
+    ) -> u64 {
+        write_message(writer, &ClientMessage::Ping { xpeer_v1: true })
+            .await
+            .unwrap();
+        let ServerMessage::Xpeer(ServerXpeer::Ready { generation, .. }) = next_packet(reader).await
+        else {
+            panic!("eligible pager handshake")
+        };
+        generation
+    }
+
+    let temp = TempDir::new().unwrap();
+    let socket = temp.path().join("machine.sock");
+    let mut control = default_test_control_state(&socket);
+    let directory = PeerDirectory::new(HostId::new("fedcba9876543210fedcba9876543210").unwrap());
+    control.test_machine_dir = Arc::downgrade(&directory);
+    let origin = FakeRoutes::new().install(&directory);
+    let session = "machine-session";
+    let (handle, _) = peer_test_session(session, None);
+    let gate = Arc::clone(handle.peer_gate());
+    directory.register(session, handle, "Local", "ref").unwrap();
+    let (socket, cancel, response_tx, mut acp_rx) =
+        setup_machine_test_server(socket, control).await;
+    let _stop = cancel.drop_guard();
+    let (mut owner_rx, mut owner_tx) = connect_and_register(&socket, "fuigo-pager").await;
+    let (mut server_rx, mut server_tx) = connect_and_register(&socket, "fuigo-pager").await;
+    write_message(&mut owner_tx, &ClientMessage::Ping { xpeer_v1: false })
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_packet(&mut owner_rx).await,
+        ServerMessage::Pong
+    ));
+    let owner = probe(&mut owner_rx, &mut owner_tx).await;
+    let service = probe(&mut server_rx, &mut server_tx).await;
+    assert_ne!(owner, service);
+    write_message(
+        &mut server_tx,
+        &ClientMessage::Xpeer(ClientXpeer::OfferService {
+            generation: service,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(next_packet(&mut server_rx).await, ServerMessage::Xpeer(ServerXpeer::Serve { generation, .. }) if generation == service)
+    );
+    write_message(
+        &mut owner_tx,
+        &ClientMessage::Xpeer(ClientXpeer::OfferService { generation: owner }),
+    )
+    .await
+    .unwrap();
+    load_session(&mut owner_tx, session).await;
+    complete_load(&mut acp_rx, &response_tx).await;
+    let _ = next_acp_payload(&mut owner_rx).await;
+    for (writer, reader, generation, auto_answer) in [
+        (&mut owner_tx, &mut owner_rx, owner, false),
+        (&mut server_tx, &mut server_rx, service, true),
+    ] {
+        write_message(
+            writer,
+            &ClientMessage::Xpeer(ClientXpeer::Owner {
+                generation,
+                session: session.into(),
+                on: true,
+                auto_answer,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe(reader, writer).await, generation);
+    }
+    assert!(gate.interactive());
+    assert_eq!(gate.owner().map(|owner| owner.auto_answers()), Some(false));
+    write_message(
+        &mut server_tx,
+        &ClientMessage::Xpeer(ClientXpeer::Inbound {
+            generation: service,
+            id: 1,
+            origin: origin.clone(),
+            op: Box::new(Op::List { page: 0 }),
+        }),
+    )
+    .await
+    .unwrap();
+    let ServerMessage::Xpeer(ServerXpeer::Check {
+        id,
+        origin: requested,
+        ..
+    }) = next_packet(&mut server_rx).await
+    else {
+        panic!("fresh check before list")
+    };
+    assert_eq!(origin, requested);
+    let grant = directory.machine_grant(&origin);
+    write_message(
+        &mut owner_tx,
+        &ClientMessage::Xpeer(ClientXpeer::Checked {
+            generation: owner,
+            id,
+            grant: grant.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    write_message(
+        &mut server_tx,
+        &ClientMessage::Xpeer(ClientXpeer::Checked {
+            generation: service,
+            id,
+            grant,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(next_packet(&mut server_rx).await, ServerMessage::Xpeer(ServerXpeer::Result { id: 1, reply: Reply::List { rows, .. }, .. }) if rows.len() == 1)
+    );
+    write_message(&mut server_tx, &ClientMessage::Disconnect)
+        .await
+        .unwrap();
+    assert!(
+        matches!(next_packet(&mut owner_rx).await, ServerMessage::Xpeer(ServerXpeer::Serve { generation, .. }) if generation == owner)
+    );
+    assert!(directory.machine_grant(&origin).is_none());
+    assert_eq!(gate.owner().map(|owner| owner.auto_answers()), Some(false));
+    write_message(
+        &mut owner_tx,
+        &ClientMessage::Xpeer(ClientXpeer::Owner {
+            generation: owner,
+            session: session.into(),
+            on: false,
+            auto_answer: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(probe(&mut owner_rx, &mut owner_tx).await, owner);
+    assert!(gate.interactive());
+    assert!(!gate.remote_eligible());
 }

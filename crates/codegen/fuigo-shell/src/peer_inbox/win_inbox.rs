@@ -31,7 +31,6 @@ use super::win_logic::{
 use super::win_pipe::{self, WinPeerInbox};
 use super::win_watch::{self, PipeProber};
 use super::{CheckedDir, Disabled, read_locator, update_locator, update_locator_rewriting};
-use crate::session::peer_message::peer_messaging_enabled;
 
 /// How long a shutting-down host waits for its `exited` notices to be delivered (S9.2).
 pub(crate) const ANNOUNCE_BUDGET: Duration = Duration::from_secs(3);
@@ -281,7 +280,7 @@ impl PeerInbox {
         Self::start_with(
             home,
             StartOptions {
-                enabled: peer_messaging_enabled(),
+                enabled: super::host::host_runs(),
                 #[cfg(test)]
                 trusted_ancestors: 0,
             },

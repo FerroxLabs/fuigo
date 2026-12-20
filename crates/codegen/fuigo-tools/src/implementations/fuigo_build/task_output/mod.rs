@@ -229,7 +229,9 @@ pub(crate) fn background_bash_requires_exprs() -> Vec<Expr<ToolRequirement>> {
             .to_string(),
         if_params: None,
     });
-    vec![fuigo_build_bash, fuigo_build_concise_bash, opencode_bash]
+    let mut arms = vec![fuigo_build_bash, fuigo_build_concise_bash, opencode_bash];
+    arms.push(Expr::Value(ToolRequirement::tool_kind(ToolKind::Monitor)));
+    arms
 }
 
 /// Shared `requires_expr` for both `get_task_output` and `wait_tasks`.

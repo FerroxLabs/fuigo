@@ -69,8 +69,9 @@ pub use display_char::{
     Delim, UNTRUSTED_MAX_COLUMNS, Untrusted, UntrustedStdoutData, bracketed, cap_display_middle,
     capped, curly_quoted, delimited, display_width, escape_unsafe_display, is_unsafe_display_char,
     is_unsafe_title_char, quoted, replace_unsafe_display, scrub_log_record, scrub_model_text,
-    scrub_terminal_text, scrub_unsafe_display, scrub_unsafe_title, scrub_unsafe_title_with,
-    single_quoted, strip_loose_tags, untrusted, untrusted_stdout_data,
+    scrub_terminal_text, scrub_unsafe_display, scrub_unsafe_display_keep_text, scrub_unsafe_title,
+    scrub_unsafe_title_with, single_quoted, strip_escape_sequences, strip_loose_tags, untrusted,
+    untrusted_stdout_data,
 };
 
 mod process_scope;
@@ -853,6 +854,44 @@ impl ProcessGroupId {
     }
 }
 
+/// Check for exit without reaping, while a Unix group id is still pinned by its leader.
+pub fn exited_unreaped(child: &tokio::process::Child) -> bool {
+    #[cfg(unix)]
+    {
+        let Some(pid) = child.id() else { return true };
+        // SAFETY: waitid writes to a valid siginfo_t and WNOWAIT leaves wait ownership with Tokio.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            if libc::waitid(
+                libc::P_PID,
+                libc::id_t::from(pid),
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            ) != 0
+            {
+                return false;
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                info.si_pid() != 0
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                info.si_pid != 0
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: the borrowed child owns the process handle throughout this nonblocking poll.
+        child.raw_handle().is_some_and(|handle| unsafe {
+            WaitForSingleObject(HANDLE(handle), 0) == WAIT_OBJECT_0
+        })
+    }
+}
+
 /// Process-tree teardown handle.
 ///
 /// - Unix: holds the validated group-leader id ([`ProcessGroupId`]); dispatches
@@ -875,6 +914,7 @@ pub struct ProcessGroup {
     /// Set for a shell that owns a terminal, whose job-control children only
     /// die if the shell is asked to hang up first.
     hangup_first: bool,
+    disarmed: std::sync::Mutex<bool>,
 }
 
 #[cfg(windows)]
@@ -889,6 +929,7 @@ impl ProcessGroup {
             Ok(Self {
                 leader: None,
                 hangup_first: false,
+                disarmed: std::sync::Mutex::new(false),
             })
         }
         #[cfg(windows)]
@@ -924,6 +965,7 @@ impl ProcessGroup {
             Ok(Self {
                 job,
                 hangup_first: false,
+                disarmed: std::sync::Mutex::new(false),
             })
         }
     }
@@ -1002,6 +1044,23 @@ impl ProcessGroup {
     }
 
     pub fn kill(&self) -> io::Result<()> {
+        self.signal_group(false)
+    }
+
+    /// Serialize the final signal with any scope sweep that already upgraded its Weak.
+    pub fn kill_before_reap(&self) -> io::Result<()> {
+        self.signal_group(true)
+    }
+
+    fn signal_group(&self, last: bool) -> io::Result<()> {
+        let mut disarmed = self
+            .disarmed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *disarmed {
+            return Ok(());
+        }
+        *disarmed = last;
         #[cfg(unix)]
         {
             self.killpg_unix(nix::sys::signal::Signal::SIGKILL)

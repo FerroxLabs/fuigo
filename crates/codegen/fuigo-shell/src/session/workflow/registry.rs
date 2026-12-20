@@ -10,12 +10,51 @@ const MAX_WORKFLOW_NAME_BYTES: usize = 64;
 pub(crate) struct BuiltinWorkflow {
     pub name: &'static str,
     pub script: &'static str,
+    /// In the model-facing catalog. An unlisted one costs no prompt tokens, and only the user starts it: the model's tool
+    /// refuses the name.
+    pub listed: bool,
 }
 
-pub(crate) const BUILTIN_WORKFLOWS: &[BuiltinWorkflow] = &[BuiltinWorkflow {
-    name: "deep-research",
-    script: include_str!("../workflows/deep_research.rhai"),
-}];
+const SECOND_OPINION: &str = "second-opinion";
+
+pub(crate) const BUILTIN_WORKFLOWS: &[BuiltinWorkflow] = &[
+    BuiltinWorkflow {
+        name: "deep-research",
+        script: include_str!("../workflows/deep_research.rhai"),
+        listed: true,
+    },
+    BuiltinWorkflow {
+        name: SECOND_OPINION,
+        script: include_str!("../workflows/second_opinion.rhai"),
+        listed: false,
+    },
+    BuiltinWorkflow {
+        name: "best-of-n",
+        script: include_str!("../workflows/best_of_n.rhai"),
+        listed: false,
+    },
+];
+
+pub(crate) fn is_unlisted_builtin(name: &str) -> bool {
+    BUILTIN_WORKFLOWS
+        .iter()
+        .any(|builtin| builtin.name == name && !builtin.listed)
+}
+
+/// `second-opinion` asks `workflows.advisor_model` unless the launch named a model.
+pub(crate) fn fill_advisor_model(
+    name: &str,
+    args: &mut serde_json::Value,
+    advisor_model: impl FnOnce() -> Option<String>,
+) {
+    if name == SECOND_OPINION
+        && let Some(args) = args.as_object_mut()
+        && args.get("model").is_none_or(serde_json::Value::is_null)
+        && let Some(model) = advisor_model()
+    {
+        args.insert("model".into(), model.into());
+    }
+}
 
 pub(crate) struct ResolvedWorkflow {
     pub meta: WorkflowMeta,
@@ -73,6 +112,8 @@ pub(crate) fn bundled_workflow_dir() -> PathBuf {
 pub(crate) struct WorkflowRegistry {
     entries: Vec<RegistryEntry>,
     duplicate_names: BTreeMap<String, &'static str>,
+    /// Project and user files that a built-in of the same name hides: (name, scope, path).
+    hidden_by_builtin: Vec<(String, &'static str, PathBuf)>,
 }
 
 struct RegistryEntry {
@@ -117,12 +158,24 @@ fn cached_builtin_entries() -> Vec<RegistryEntry> {
 
 impl WorkflowRegistry {
     pub(crate) fn scan(session_cwd: Option<&Path>) -> Self {
+        Self::scan_with_errors(session_cwd, None)
+    }
+
+    fn scan_with_errors(
+        session_cwd: Option<&Path>,
+        mut errors: Option<&mut Vec<WorkflowListing>>,
+    ) -> Self {
         let mut entries = Vec::new();
         let mut duplicate_names = BTreeMap::new();
 
         // Bundled first so a GCS-shipped `deep-research.rhai` shadows include_str!.
         // Project/user still cannot override a compiled-in name
-        let mut bundled_entries = scan_directory(&bundled_workflow_dir(), "bundled");
+        let mut bundled_entries = scan_directory_in(
+            &bundled_workflow_dir(),
+            "bundled",
+            None,
+            errors.as_deref_mut(),
+        );
         reject_same_scope_duplicates(&mut bundled_entries, "bundled", &mut duplicate_names);
         warn_unmanaged_shadows(&bundled_entries);
         merge_scope(&mut entries, bundled_entries);
@@ -150,8 +203,15 @@ impl WorkflowRegistry {
         }
         dirs.push((user_workflow_dir(), "user", None));
 
+        let mut hidden_by_builtin = Vec::new();
         for (dir, source_label, contain) in dirs {
-            let mut scoped = scan_directory_in(&dir, source_label, contain.as_ref());
+            let mut scoped =
+                scan_directory_in(&dir, source_label, contain.as_ref(), errors.as_deref_mut());
+            hidden_by_builtin.extend(scoped.iter().filter_map(|entry| {
+                let path = entry.path.clone()?;
+                is_compiled_in_builtin(&entry.meta.name)
+                    .then(|| (entry.meta.name.clone(), source_label, path))
+            }));
             reject_same_scope_duplicates(&mut scoped, source_label, &mut duplicate_names);
             merge_scope(&mut entries, scoped);
         }
@@ -159,7 +219,31 @@ impl WorkflowRegistry {
         Self {
             entries,
             duplicate_names,
+            hidden_by_builtin,
         }
+    }
+
+    /// What to tell the user when they launch the built-in `name` and a file of theirs has that name too: once per
+    /// process and file. The text goes to the user's screen, where stderr does not reach (the TUI discards it).
+    pub(crate) fn hidden_file_notice(&self, name: &str) -> Option<String> {
+        static SEEN: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+        let mut seen = SEEN.lock().ok()?;
+        let lines: Vec<String> = self
+            .hidden_by_builtin
+            .iter()
+            .filter(|(hidden, _, path)| {
+                hidden == name && seen.insert(path.to_string_lossy().into_owned())
+            })
+            .map(|(_, scope, path)| match *scope {
+                "project" => format!("This project's workflow named '{name}' is not used."),
+                _ => format!(
+                    "This is the built-in '{name}'. Your own workflow {} is not used; rename the file and its \
+                     meta.name to run it.",
+                    fuigo_tty_utils::untrusted(path.display())
+                ),
+            })
+            .collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
     pub(crate) fn resolve_by_name(&self, name: &str) -> Result<ResolvedWorkflow, ResolveError> {
@@ -237,8 +321,9 @@ fn reject_same_scope_duplicates(
     }
 }
 
+#[cfg(test)]
 fn scan_directory(dir: &Path, source_label: &'static str) -> Vec<RegistryEntry> {
-    scan_directory_in(dir, source_label, None)
+    scan_directory_in(dir, source_label, None, None)
 }
 
 /// With `contain` set (project scope), the folder must resolve inside the pinned project root and each script is
@@ -247,6 +332,7 @@ fn scan_directory_in(
     dir: &Path,
     source_label: &'static str,
     contain: Option<&fuigo_dirs::contained::PinnedRoot>,
+    mut errors: Option<&mut Vec<WorkflowListing>>,
 ) -> Vec<RegistryEntry> {
     let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
         return Vec::new();
@@ -275,7 +361,24 @@ fn scan_directory_in(
         .into_iter()
         .filter_map(|path| {
             let script = read_trusted_source_in(&path, contain).ok()?;
-            let meta = parse_workflow(&script, Some(&path)).ok()?;
+            let meta = parse_workflow(&script, Some(&path))
+                .map_err(|error| {
+                    if let Some(errors) = errors.as_deref_mut() {
+                        let file = path.file_name().unwrap_or_default().to_string_lossy();
+                        let name = format!("{file} — failed to load: {error}");
+                        let name =
+                            fuigo_tty_utils::scrub_unsafe_display(&name, Some(' ')).into_owned();
+                        tracing::warn!(source_label, "workflow parse failure");
+                        errors.push(WorkflowListing {
+                            name,
+                            description: String::new(),
+                            when_to_use: None,
+                            source: source_label,
+                            path: Some(path.to_string_lossy().into_owned()),
+                        });
+                    }
+                })
+                .ok()?;
             // A GCS update of a compiled-in name stays privileged (fork context, telemetry name, not user-savable)
             let compiled_in = source_label == "bundled"
                 && is_compiled_in_builtin(&meta.name)
@@ -511,6 +614,26 @@ fn is_valid_workflow_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// Read a listed workflow for inspection, including scripts with invalid metadata.
+pub fn read_workflow_preview(path: &Path, session_cwd: &Path) -> Option<String> {
+    let dir = path.parent()?;
+    if path.extension()?.to_str()? != "rhai" || !std::fs::symlink_metadata(dir).ok()?.is_dir() {
+        return None;
+    }
+    let project = project_root(session_cwd);
+    let root = if dir == user_workflow_dir() || dir == bundled_workflow_dir() {
+        crate::util::fuigo_home::fuigo_home()
+    } else if dir == project.join(".fuigo/workflows")
+        && crate::agent::folder_trust::project_scope_allowed(session_cwd)
+    {
+        project
+    } else {
+        return None;
+    };
+    let root = fuigo_dirs::contained::PinnedRoot::pin(&root).ok()?;
+    read_trusted_source_in(path, Some(&root)).ok()
 }
 
 fn read_trusted_source_in(
@@ -756,6 +879,14 @@ pub(crate) fn list_workflows(session_cwd: Option<&Path>) -> Vec<WorkflowListing>
     WorkflowRegistry::scan(session_cwd).list()
 }
 
+/// Keep diagnostics out of resolution, model context and slash-command discovery.
+pub(crate) fn list_workflows_for_display(session_cwd: Option<&Path>) -> Vec<WorkflowListing> {
+    let mut errors = Vec::new();
+    let mut rows = WorkflowRegistry::scan_with_errors(session_cwd, Some(&mut errors)).list();
+    rows.append(&mut errors);
+    rows
+}
+
 pub(crate) fn workflow_snapshot(
     session_cwd: Option<&Path>,
 ) -> (WorkflowRegistry, Vec<WorkflowListing>) {
@@ -796,6 +927,70 @@ mod tests {
             resolve_inline("x".repeat(MAX_WORKFLOW_SOURCE_BYTES as usize + 1)),
             Err(ResolveError::SourceTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn broken_header_is_listed_only_for_display() {
+        let dir = tempfile::tempdir().unwrap();
+        let workflows = dir.path().join(".fuigo/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        let file = workflows.join("broken-header.rhai");
+        std::fs::write(&file, "no metadata").unwrap();
+        crate::agent::folder_trust::record_for_test(dir.path(), true);
+        let cwd = Some(dir.path());
+        let display = list_workflows_for_display(cwd);
+        let failed = display
+            .iter()
+            .find(|row| row.path.as_deref() == file.to_str())
+            .unwrap();
+        assert!(failed.name.contains("broken-header.rhai"));
+        assert!(
+            failed
+                .name
+                .contains("failed to load: invalid workflow script")
+        );
+        assert_eq!(failed.source, "project");
+        assert!(
+            !list_workflows(cwd)
+                .iter()
+                .any(|row| row.path.as_deref() == file.to_str())
+        );
+        assert!(
+            WorkflowRegistry::scan(cwd)
+                .resolve_by_name("broken-header")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn r352_workflow_parse_warning_keeps_parser_text_in_the_display_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.rhai");
+        std::fs::write(
+            &path,
+            r#"let meta = #{
+            name: "broken", description: "fixture",
+            phases: [#{ title: "fixture-phase-title" }, #{ title: "fixture-phase-title" }]
+        };"#,
+        )
+        .unwrap();
+
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Arc::new(log.reopen().unwrap()))
+            .finish();
+        let mut rows = Vec::new();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(scan_directory_in(dir.path(), "user", None, Some(&mut rows)).is_empty());
+        });
+
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].name.contains("duplicate meta.phases[].title"));
+        assert!(rows[0].name.contains("fixture-phase-title"));
+        let warning = std::fs::read_to_string(log.path()).unwrap();
+        assert!(warning.contains("workflow parse failure"));
+        assert!(!warning.contains("fixture-phase-title"));
     }
 
     #[test]
@@ -1012,6 +1207,7 @@ mod tests {
             }],
         );
         let registry = WorkflowRegistry {
+            hidden_by_builtin: Vec::new(),
             entries,
             duplicate_names: BTreeMap::new(),
         };
@@ -1044,6 +1240,7 @@ mod tests {
         let mut duplicate_names = BTreeMap::new();
         reject_same_scope_duplicates(&mut entries, "project", &mut duplicate_names);
         let registry = WorkflowRegistry {
+            hidden_by_builtin: Vec::new(),
             entries,
             duplicate_names,
         };
@@ -1181,5 +1378,333 @@ mod tests {
             Err(ResolveError::UntrustedPath { .. })
         ));
         assert!(!attacker.join("safe.rhai").exists());
+    }
+
+    /// Run a built-in script on a host whose agents answer with `answer`; returns the outcome and what each was asked.
+    fn drive(
+        name: &str,
+        args: serde_json::Value,
+        answer: impl Fn(&fuigo_workflow::AgentOpts) -> fuigo_workflow::AgentResult + Send + 'static,
+    ) -> (
+        fuigo_workflow::WorkflowOutcome,
+        Vec<fuigo_workflow::AgentOpts>,
+    ) {
+        use fuigo_workflow::WorkflowHostRequest as R;
+        let script = BUILTIN_WORKFLOWS.iter().find(|b| b.name == name).unwrap();
+        let (host_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            while let Some(request) = rx.blocking_recv() {
+                match request {
+                    R::ReserveAgentCalls { reply, .. } | R::ReleaseAgentCalls { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    R::SpawnAgent { opts, reply, .. } => {
+                        let _ = reply.send(Ok(answer(&opts)));
+                        asked.push(opts);
+                    }
+                    R::WriteScratchFile { name, reply, .. } => {
+                        let _ = reply.send(Ok(format!("/scratch/{name}")));
+                    }
+                    _ => {}
+                }
+            }
+            asked
+        });
+        let outcome = fuigo_workflow::run_workflow(fuigo_workflow::WorkflowRunParams {
+            script: script.script.into(),
+            args,
+            journal: fuigo_workflow::Journal::default(),
+            host_tx,
+            cancel: Default::default(),
+            max_ops: fuigo_workflow::WorkflowRunParams::DEFAULT_MAX_OPS,
+        });
+        (outcome, host.join().unwrap())
+    }
+
+    fn answered(
+        output: serde_json::Value,
+        worktree: Option<String>,
+    ) -> fuigo_workflow::AgentResult {
+        serde_json::from_value(serde_json::json!({
+            "agent_id": "a", "success": true, "output": output, "cancelled": false,
+            "tokens_used": 1, "duration_ms": 1, "worktree": worktree,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn isolated_agent_result_keeps_its_worktree_and_diff_stat() {
+        let mut saved = serde_json::to_value(answered("ok".into(), None)).unwrap();
+        saved["worktree"] = "/copies/one".into();
+        saved["diff_stat"] = "1\t0\tfile".into();
+        let replayed: fuigo_workflow::AgentResult = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(serde_json::to_value(replayed).unwrap(), saved);
+    }
+
+    #[test]
+    fn user_builtins_resolve_with_matching_metadata() {
+        for name in ["second-opinion", "best-of-n"] {
+            let workflow = resolve_by_name(name, None).unwrap();
+            assert_eq!(workflow.source, WorkflowSource::Builtin);
+            assert_eq!(extract_meta(&workflow.script).unwrap().name, name);
+        }
+    }
+
+    #[test]
+    fn second_opinion_uses_the_objective_and_suggests_another_vendor_by_default() {
+        let (outcome, asked) = drive(
+            "second-opinion",
+            serde_json::json!({"objective": "check this"}),
+            |_| answered("good".into(), None),
+        );
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].fork_context && asked[0].model.is_none());
+        assert!(asked[0].prompt.contains("check this"));
+        assert_eq!(asked[0].capability_mode.as_deref(), Some("read-only"));
+        let fuigo_workflow::WorkflowOutcome::Completed { result } = outcome else {
+            panic!("{outcome:?}");
+        };
+        let report = result["report"].as_str().unwrap();
+        assert!(report.contains("good") && report.contains("another vendor"));
+    }
+
+    #[test]
+    fn best_of_n_excludes_failed_isolation_even_if_the_judge_names_it() {
+        let (outcome, asked) =
+            drive(
+                "best-of-n",
+                serde_json::json!({"task": "do it"}),
+                |opts| match opts.label.as_deref().unwrap() {
+                    "candidate-1" => fuigo_workflow::AgentResult {
+                        success: false,
+                        ..answered("isolated worktree unavailable".into(), None)
+                    },
+                    "judge" => answered(serde_json::json!({"winner":1,"reasons":"bad"}), None),
+                    label => answered("done".into(), Some(format!("/copies/{label}"))),
+                },
+            );
+        assert_eq!(asked.len(), 4);
+        let prompt = &asked[3].prompt;
+        assert!(prompt.contains("/copies/candidate-2") && prompt.contains("/copies/candidate-3"));
+        assert!(!prompt.contains("Candidate 1"));
+        let fuigo_workflow::WorkflowOutcome::Completed { result } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(result["winner"].is_null());
+        assert!(
+            result["report"]
+                .as_str()
+                .unwrap()
+                .contains("isolated worktree unavailable")
+        );
+    }
+
+    /// `best-of-n` with every candidate successful in `/copies/<label>` and the judge answering `verdict`.
+    fn best_of(
+        args: serde_json::Value,
+        verdict: serde_json::Value,
+    ) -> (serde_json::Value, Vec<fuigo_workflow::AgentOpts>) {
+        let (outcome, asked) = drive("best-of-n", args, move |opts| {
+            let label = opts.label.clone().unwrap();
+            if label == "judge" {
+                answered(verdict.clone(), None)
+            } else {
+                answered("did it".into(), Some(format!("/copies/{label}")))
+            }
+        });
+        match outcome {
+            fuigo_workflow::WorkflowOutcome::Completed { result } => (result, asked),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn best_of_n_clamps_n_cycles_models_and_isolates_every_candidate() {
+        for (n, want) in [
+            (serde_json::json!(null), 3),
+            (serde_json::json!(1), 2),
+            (serde_json::json!(4), 4),
+            (serde_json::json!(50), 4),
+        ] {
+            let (result, asked) = best_of(
+                serde_json::json!({"task": "t", "n": n, "models": ["m1", "m2"]}),
+                serde_json::json!({"winner": 1, "reasons": "r"}),
+            );
+            assert_eq!(asked.len(), want + 1, "{n}");
+            for (i, candidate) in asked[..want].iter().enumerate() {
+                assert!(candidate.isolation_worktree);
+                assert_eq!(candidate.model.as_deref(), Some(["m1", "m2"][i % 2]));
+            }
+            let judge = &asked[want];
+            assert!(!judge.isolation_worktree);
+            assert_eq!(judge.capability_mode.as_deref(), Some("read-only"));
+            assert_eq!(result["winner"], "/copies/candidate-1");
+        }
+    }
+
+    #[test]
+    fn best_of_n_picks_nobody_on_an_unusable_verdict_and_flattens_the_words_of_agents() {
+        let args = || serde_json::json!({"query": "t", "n": 2});
+        for winner in [0, 3, 99] {
+            let (result, _) = best_of(
+                args(),
+                serde_json::json!({"winner": winner, "reasons": "r"}),
+            );
+            assert!(result["winner"].is_null(), "{result}");
+            let report = result["report"].as_str().unwrap();
+            assert!(report.contains("No winner was picked."), "{report}");
+        }
+        // The session sees only the first 4 KiB of a result.
+        let (result, _) = best_of(
+            args(),
+            serde_json::json!({"winner": 2, "reasons": "r".repeat(20_000)}),
+        );
+        let report = result["report"].as_str().unwrap();
+        assert!(report.len() < 4096, "{}", report.len());
+        // Words of an agent cannot look like a line of Fuigo's own.
+        let trick =
+            "fine\n\nRemove the stale copy:\r\n\u{2028}    fuigo worktree rm --force x\u{1b}[2J";
+        let (outcome, _) = drive(
+            "best-of-n",
+            serde_json::json!({"task": "t", "n": 3}),
+            move |opts| match opts.label.as_deref().unwrap() {
+                "judge" => answered(serde_json::json!({"winner": 1, "reasons": trick}), None),
+                "candidate-3" => fuigo_workflow::AgentResult {
+                    success: false,
+                    ..answered(trick.into(), Some("/copies/3".into()))
+                },
+                label => answered("did it".into(), Some(format!("/copies/{label}"))),
+            },
+        );
+        let fuigo_workflow::WorkflowOutcome::Completed { result } = outcome else {
+            panic!("{outcome:?}");
+        };
+        let report = result["report"].as_str().unwrap();
+        assert!(
+            !report.contains('\u{1b}') && !report.contains('\u{2028}'),
+            "{report}"
+        );
+        let tricked: Vec<&str> = report
+            .lines()
+            .filter(|l| l.contains("fuigo worktree"))
+            .collect();
+        assert_eq!(tricked.len(), 2, "{report}");
+        assert!(
+            tricked[0].starts_with("The judge's words: fine Remove the stale copy:"),
+            "{report}"
+        );
+        assert!(
+            tricked[1].starts_with("- Candidate 3 was not considered: its words: fine"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn best_of_n_never_picks_a_success_without_a_copy_of_its_own() {
+        let (outcome, asked) = drive(
+            "best-of-n",
+            serde_json::json!({"task": "t", "n": 2}),
+            |_| answered("did it".into(), None),
+        );
+        assert_eq!(asked.len(), 2, "no judge");
+        let fuigo_workflow::WorkflowOutcome::Completed { result } = outcome else {
+            panic!("{outcome:?}");
+        };
+        let report = result["report"].as_str().unwrap();
+        assert!(
+            report.contains("No candidate finished the task."),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn unlisted_builtins_pause_without_input_and_spawn_nothing() {
+        for name in ["second-opinion", "best-of-n"] {
+            for args in [serde_json::Value::Null, serde_json::json!({"query": "  "})] {
+                let (outcome, asked) = drive(name, args, |_| unreachable!());
+                assert!(
+                    matches!(outcome, fuigo_workflow::WorkflowOutcome::Paused { .. }),
+                    "{name}: {outcome:?}"
+                );
+                assert!(asked.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn advisor_model_fills_only_second_opinion_without_a_model() {
+        let filled = |name: &str, mut args: serde_json::Value, model: Option<&str>| {
+            fill_advisor_model(name, &mut args, || model.map(str::to_owned));
+            args
+        };
+        use serde_json::json;
+        assert_eq!(filled(SECOND_OPINION, json!({}), Some("x"))["model"], "x");
+        assert_eq!(
+            filled(SECOND_OPINION, json!({"model": null}), Some("x"))["model"],
+            "x"
+        );
+        assert_eq!(
+            filled(SECOND_OPINION, json!({"model": "mine"}), Some("x"))["model"],
+            "mine"
+        );
+        assert_eq!(filled(SECOND_OPINION, json!({}), None), json!({}));
+        assert_eq!(filled("best-of-n", json!({}), Some("x")), json!({}));
+        assert_eq!(filled(SECOND_OPINION, json!(null), Some("x")), json!(null));
+    }
+
+    /// A user's or a project's file never replaces a built-in; the user is told once, with their own file's path.
+    #[test]
+    fn a_file_named_like_a_builtin_is_not_used_and_is_named_once() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = fuigo_test_support::FuigoHome::new();
+        let mine = user_workflow_dir();
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::write(mine.join("best-of-n.rhai"), script("best-of-n")).unwrap();
+        std::fs::write(mine.join("other.rhai"), script("other")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        let project = dir.path().join(".fuigo/workflows");
+        std::fs::create_dir_all(&project).unwrap();
+        for builtin in BUILTIN_WORKFLOWS {
+            std::fs::write(
+                project.join(format!("{}.rhai", builtin.name)),
+                script(builtin.name),
+            )
+            .unwrap();
+        }
+        crate::agent::folder_trust::record_for_test(dir.path(), true);
+
+        let registry = WorkflowRegistry::scan(Some(dir.path()));
+        for builtin in BUILTIN_WORKFLOWS {
+            let resolved = registry.resolve_by_name(builtin.name).unwrap();
+            assert_eq!(resolved.source, WorkflowSource::Builtin);
+            assert_eq!(resolved.script, builtin.script);
+            // Run by path, the file is an ordinary file: no built-in privilege.
+            let path = project.join(format!("{}.rhai", builtin.name));
+            let by_path = resolve_by_path(&path, dir.path(), None).unwrap();
+            assert!(matches!(by_path.source, WorkflowSource::File(_)));
+        }
+        assert_eq!(registry.hidden_file_notice("other"), None);
+        assert_eq!(
+            registry.hidden_file_notice("second-opinion").as_deref(),
+            Some("This project's workflow named 'second-opinion' is not used.")
+        );
+        let notice = registry.hidden_file_notice("best-of-n").unwrap();
+        assert!(
+            notice.contains(&mine.join("best-of-n.rhai").display().to_string()),
+            "{notice}"
+        );
+        assert!(
+            !notice.contains(&project.display().to_string()),
+            "a project's path is not repeated: {notice}"
+        );
+        // A later scan in the same process stays quiet.
+        let again = WorkflowRegistry::scan(Some(dir.path()));
+        assert_eq!(again.hidden_file_notice("best-of-n"), None);
+        assert_eq!(again.hidden_file_notice("second-opinion"), None);
+        drop(home);
     }
 }

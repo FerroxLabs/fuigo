@@ -265,17 +265,17 @@ async fn stdio_untrusted_file_read_never_surfaces_nested_agents_md() {
     );
 }
 
-/// Pins the user guide: even in a trusted folder a file read does not surface a nested AGENTS.md
-/// (runtime discovery is not wired into the tool registry).
+/// Pins the user guide (CLI/C2 touch-activated instructions, R-61): in a trusted git folder a file read loads the
+/// nested AGENTS.md of the folder it touches, which existed before the session started.
 #[tokio::test(flavor = "current_thread")]
-async fn stdio_trusted_file_read_does_not_surface_nested_agents_md() {
+async fn stdio_trusted_file_read_surfaces_nested_agents_md() {
     let (nested, read_back, diag) = stdio_nested_read(true).await;
     assert!(
         read_back > 0,
         "the read result never reached the model, so the check proves nothing\n{diag}"
     );
-    assert_eq!(
-        nested, 0,
-        "a file read surfaced a nested AGENTS.md; the user guide says it does not\n{diag}"
+    assert!(
+        nested > 0,
+        "a trusted file read did not surface the nested AGENTS.md; the user guide says it does\n{diag}"
     );
 }

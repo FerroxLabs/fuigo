@@ -8,7 +8,7 @@
 #![cfg(unix)]
 
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[derive(Clone, Copy, Debug)]
 enum Out {
@@ -40,7 +40,8 @@ fn run(args: &[&str], stdout: Out, stderr: Out) -> std::process::Output {
     let dir = tempfile::tempdir().expect("tempdir");
     let (out, out_reader) = attach(stdout);
     let (err, err_reader) = attach(stderr);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_fuigo-workspace-server"));
+    let mut command =
+        fuigo_test_support::env::clean_command(env!("CARGO_BIN_EXE_fuigo-workspace-server"));
     command
         .args(args)
         .current_dir(dir.path())

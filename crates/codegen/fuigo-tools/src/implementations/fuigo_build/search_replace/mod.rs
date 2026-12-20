@@ -368,43 +368,52 @@ async fn handle_new_file_creation(
             old_string_name
         )));
     }
-    if let Err(e) = fs.write_file(path, input.new_string.as_bytes()).await {
-        return Ok(match e.io_error_kind() {
-            Some(std::io::ErrorKind::NotFound) => {
-                let display_dcwd = display_cwd_or_cwd(cwd, display_cwd);
-                let display_path = display_dcwd.join(&input.file_path);
-                let msg = crate::util::format_not_found_error(
-                    &display_path,
-                    path,
-                    cwd,
-                    &display_dcwd,
-                    hints_enabled,
-                )
-                .await;
-                SearchReplaceOutput::FileNotFound(msg)
-            }
-            Some(std::io::ErrorKind::AlreadyExists) => SearchReplaceOutput::InvalidInput(format!(
-                "Error: cannot create {}. A component of the path already exists as a file where a directory is expected.",
-                input.file_path
-            )),
-            Some(std::io::ErrorKind::InvalidFilename) => {
-                SearchReplaceOutput::FilenameTooLong(format!(
-                    "Error: file name exceeds the {NAME_MAX}-character limit. \
+    let identity = match fs
+        .write_file_identity(path, input.new_string.as_bytes())
+        .await
+    {
+        Ok(identity) => identity,
+        Err(e) => {
+            return Ok(match e.io_error_kind() {
+                Some(std::io::ErrorKind::NotFound) => {
+                    let display_dcwd = display_cwd_or_cwd(cwd, display_cwd);
+                    let display_path = display_dcwd.join(&input.file_path);
+                    let msg = crate::util::format_not_found_error(
+                        &display_path,
+                        path,
+                        cwd,
+                        &display_dcwd,
+                        hints_enabled,
+                    )
+                    .await;
+                    SearchReplaceOutput::FileNotFound(msg)
+                }
+                Some(std::io::ErrorKind::AlreadyExists) => {
+                    SearchReplaceOutput::InvalidInput(format!(
+                        "Error: cannot create {}. A component of the path already exists as a file where a directory is expected.",
+                        input.file_path
+                    ))
+                }
+                Some(std::io::ErrorKind::InvalidFilename) => {
+                    SearchReplaceOutput::FilenameTooLong(format!(
+                        "Error: file name exceeds the {NAME_MAX}-character limit. \
                      Please use a shorter file name.",
-                ))
-            }
-            _ => SearchReplaceOutput::InvalidInput(format!(
-                "Error: failed to write {}: {e}",
-                input.file_path
-            )),
-        });
-    }
+                    ))
+                }
+                _ => SearchReplaceOutput::InvalidInput(format!(
+                    "Error: failed to write {}: {e}",
+                    input.file_path
+                )),
+            });
+        }
+    };
     notification_handle.send_file_written(FileWritten {
         tool_call_id: tool_call_id.to_string(),
         absolute_path: path.to_path_buf(),
         content: input.new_string.clone(),
         previous_content: prior.previous_content(),
         is_new_file: prior.is_new_file(),
+        identity,
     });
     let tool_output_for_prompt = format!(
         "The file {} has been created successfully.",
@@ -816,29 +825,35 @@ async fn handle_replacement(
     } else {
         new_text.clone()
     };
-    if let Err(e) = fs.write_file(path, write_text.as_bytes()).await {
-        return Ok(match e.io_error_kind() {
-            Some(std::io::ErrorKind::AlreadyExists) => SearchReplaceOutput::InvalidInput(format!(
-                "Error: cannot write {}. A component of the path already exists as a file where a directory is expected.",
-                input.file_path
-            )),
-            Some(std::io::ErrorKind::InvalidFilename) => {
-                SearchReplaceOutput::FilenameTooLong(format!(
-                    "Error: file name exceeds the {NAME_MAX}-character limit. Please use a shorter file name."
-                ))
-            }
-            _ => SearchReplaceOutput::InvalidInput(format!(
-                "Error: failed to write {}: {e}",
-                input.file_path
-            )),
-        });
-    }
+    let identity = match fs.write_file_identity(path, write_text.as_bytes()).await {
+        Ok(identity) => identity,
+        Err(e) => {
+            return Ok(match e.io_error_kind() {
+                Some(std::io::ErrorKind::AlreadyExists) => {
+                    SearchReplaceOutput::InvalidInput(format!(
+                        "Error: cannot write {}. A component of the path already exists as a file where a directory is expected.",
+                        input.file_path
+                    ))
+                }
+                Some(std::io::ErrorKind::InvalidFilename) => {
+                    SearchReplaceOutput::FilenameTooLong(format!(
+                        "Error: file name exceeds the {NAME_MAX}-character limit. Please use a shorter file name."
+                    ))
+                }
+                _ => SearchReplaceOutput::InvalidInput(format!(
+                    "Error: failed to write {}: {e}",
+                    input.file_path
+                )),
+            });
+        }
+    };
     notification_handle.send_file_written(FileWritten {
         tool_call_id: tool_call_id.to_string(),
         absolute_path: path.to_path_buf(),
         content: write_text.clone(),
         previous_content: Some(old_text.clone()),
         is_new_file: false,
+        identity,
     });
     let edits = build_edit_details(
         &new_text,
@@ -1853,6 +1868,40 @@ mod tests {
                 assert!(!fw.is_new_file);
             }
             other => panic!("Expected FileWritten notification, got {:?}", other),
+        }
+    }
+    /// R-65 (3), Fable R4 M5: an edit and a new file report what the write left at the path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_write_reports_what_it_left_at_the_path() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("test.txt"), "hello\n").unwrap();
+        for (file, old, new) in [("test.txt", "hello", "goodbye"), ("new.txt", "", "fresh\n")] {
+            let (handle, mut rx) = ToolNotificationHandle::channel();
+            let mut resources = test_resources(tmp.path());
+            resources.insert(NotificationHandle(handle));
+            resources.insert(Params(SearchReplaceParams {
+                skip_read_before_edit: true,
+                empty_old_string_does_not_override: false,
+                ..Default::default()
+            }));
+            fuigo_tool_runtime::Tool::run(
+                &SearchReplaceTool,
+                test_ctx(resources.into_shared()),
+                make_input(file, old, new),
+            )
+            .await
+            .unwrap();
+            let Ok(crate::notification::types::ToolNotification::FileWritten(fw)) = rx.try_recv()
+            else {
+                panic!("{file}: a FileWritten notification");
+            };
+            assert!(fw.identity.is_some(), "{file}");
+            assert_eq!(
+                fw.identity,
+                crate::notification::types::FileIdentity::of(&tmp.path().join(file)),
+                "{file}"
+            );
         }
     }
     #[tokio::test]

@@ -1,3 +1,4 @@
+pub(crate) mod copies;
 pub(crate) mod host_service;
 pub(crate) mod listing;
 pub(crate) mod manager;

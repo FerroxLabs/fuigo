@@ -16,6 +16,11 @@ pub(crate) fn resolve_catalog_key(
         .map(|(key, _)| acp::ModelId::new(key.clone()))
 }
 
+/// Whether `models` has `id` as a model of its own, by key or by the id it sends.
+pub(crate) fn catalog_names_model(models: &IndexMap<String, ModelEntry>, id: &str) -> bool {
+    models.contains_key(id) || models.values().any(|entry| entry.info.model == id)
+}
+
 /// Catalog key for a persisted session model id, restricted to **selectable** entries.
 pub(crate) fn selectable_catalog_key_for_persisted(
     models: &IndexMap<String, ModelEntry>,
@@ -35,6 +40,48 @@ pub(crate) fn selectable_catalog_key_for_persisted(
     resolve_catalog_key(models, id).filter(|key| available.contains_key(key))
 }
 
+/// What a session whose model is no longer selectable moves to (W-CLI-07). Decided the same way at load and when a
+/// catalog update drops the model of a live session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Fallback {
+    /// Still selectable, under this catalog key (a routing slug maps to its key).
+    Keep(acp::ModelId),
+    /// The catalog is empty (a fetch may still be in flight): keep the model, unverified.
+    Unverified,
+    /// The first available model of the same family (`fuigo-build` or not).
+    SameFamily(acp::ModelId),
+    /// No same-family model: the session is blocked until its model returns. Carries the model it is left on.
+    Blocked(acp::ModelId),
+}
+
+/// The [`Fallback`] for a session on `current`.
+pub(crate) fn fallback_for_unavailable(
+    current: &acp::ModelId,
+    models: &IndexMap<String, ModelEntry>,
+    available: &IndexMap<acp::ModelId, acp::ModelInfo>,
+) -> Fallback {
+    if let Some(key) = selectable_catalog_key_for_persisted(models, available, current) {
+        return Fallback::Keep(key);
+    }
+    if available.is_empty() {
+        return Fallback::Unverified;
+    }
+    let is_fuigo_build = current.0.starts_with("fuigo-build");
+    match available
+        .keys()
+        .find(|id| id.0.starts_with("fuigo-build") == is_fuigo_build)
+    {
+        Some(same_family) => Fallback::SameFamily(same_family.clone()),
+        None => Fallback::Blocked(
+            available
+                .keys()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| current.clone()),
+        ),
+    }
+}
+
 /// A "campaign-only" preferred flip: the default changed and either side's value is an active campaign default.
 pub(crate) fn is_campaign_only_flip(
     old_preferred: &Option<String>,
@@ -50,6 +97,20 @@ pub(crate) fn is_campaign_only_flip(
         || old_preferred
             .as_ref()
             .is_some_and(|p| campaign_defaults.contains(p))
+}
+
+/// The default model the user chose: `-m`, `FUIGO_DEFAULT_MODEL` or the config default. A remote or campaign default is not
+/// the user's choice.
+pub(crate) fn explicit_default_model(cfg: &config::Config) -> Option<String> {
+    let pref = config::resolve_string_flag(
+        cfg.default_model_override.as_deref(),
+        "FUIGO_DEFAULT_MODEL",
+        cfg.models.default.as_deref(),
+        None,
+    )?;
+    let campaign =
+        cfg.models.default_is_campaign_driven && pref.source == config::ConfigSource::Config;
+    (!campaign).then_some(pref.value)
 }
 
 /// Pick the default model: CLI > env > config > remote-settings hint, falling back to the first visible model, then the bundled default.

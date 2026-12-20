@@ -865,7 +865,7 @@ async fn prepare_grep(
     // policy both ways). Ripgrep prints `--json` records for a directory search and `RgJsonStream` drops every record
     // of a file the policy matcher denies, before any line or head-limit accounting. (An explicit FILE search prints no
     // path and was judged above.) Cost: ripgrep still reads denied files; their results are discarded.
-    let result_filter = crate::util::read_deny::ResultFilter::new(&cwd, &deny_read_globs);
+    let result_filter = crate::util::read_deny::ResultFilter::new(&cwd, &workdir, &deny_read_globs);
     let with_context = input.context.unwrap_or(0) > 0
         || input.before_context.unwrap_or(0) > 0
         || input.after_context.unwrap_or(0) > 0;
@@ -3286,6 +3286,27 @@ mod tests {
         .await;
     }
 
+    /// W-SEC-20: a search rooted at `/proc`, at a symlink to it, or over a workspace linking into it returns no process
+    /// private file, with no rules (Astra R2 scenario: cwd a repo, root `/proc`).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_proc_root_returns_no_process_private_file() {
+        crate::util::read_deny::fixture::check_process_roots(|cwd, root, pattern| async move {
+            let mut resources = Resources::new();
+            resources.insert(Cwd(cwd));
+            let mut input = make_grep_input(&pattern);
+            input.path = Some(root);
+            input.glob = Some("comm".to_string());
+            input.output_mode = Some(OutputMode::Content);
+            let out =
+                fuigo_tool_runtime::Tool::run(&GrepTool, test_ctx(resources.into_shared()), input)
+                    .await
+                    .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        })
+        .await;
+    }
+
     /// P198 r2: with an empty rule list the output is byte-identical to the output with no rule object at all.
     #[cfg(unix)]
     #[tokio::test]
@@ -3430,5 +3451,41 @@ mod tests {
         assert!(text.contains("1:needle found"), "{text}");
         assert!(text.contains("the matches above are partial"), "{text}");
         assert_eq!(out.exit_code, -1);
+    }
+
+    /// A denied folder's files stay out of the output in every spelling macOS accepts, of the folder and of its parent.
+    #[cfg(target_os = "macos")]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test code: fixtures in a test-owned temp dir"
+    )]
+    #[tokio::test]
+    async fn macos_spellings_hide_a_denied_folder() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        for dir in ["ws", "Top", "Top/Secret", "Top/Open"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("Top/Secret/hidden.env"), "FAKE_HIDDEN").unwrap();
+        std::fs::write(root.join("Top/Open/shown.env"), "FAKE").unwrap();
+        let deny = vec![format!("{}/Top/Secret/**", root.display())];
+        let mut dirs = crate::util::path_match::macos_spellings(&root.join("Top"));
+        let ordinary = dirs[0].clone();
+        for denied in ["Top/Secret", "Top/Secret/hidden.env"] {
+            dirs.extend(crate::util::path_match::macos_spellings(&root.join(denied)));
+        }
+        for dir in dirs {
+            let out = grep_all_modes(
+                root.join("ws"),
+                Some(dir.to_str().unwrap().to_owned()),
+                Some(deny.clone()),
+            )
+            .await;
+            assert!(!out.contains("FAKE_HIDDEN"), "{dir:?}: {out}");
+            assert!(
+                out.contains("shown.env") || dir != ordinary,
+                "{dir:?}: {out}"
+            );
+        }
     }
 }

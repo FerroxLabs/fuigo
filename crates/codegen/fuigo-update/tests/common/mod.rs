@@ -135,9 +135,14 @@ pub fn can_exec_shell_scripts() -> bool {
         .unwrap_or(false)
 }
 
-/// A small real executable: exits 0 for `--version`, so the smoke-test passes.
+/// Body of a fake release binary named `fuigo-<version>-<os>-<arch>`: prints `fuigo <version>` (taken from its own
+/// file name) and exits 0, so the smoke test's version check passes for whatever version it was downloaded as.
+pub const SELF_VERSION_SCRIPT: &[u8] =
+    b"#!/bin/sh\nn=${0##*/}; v=${n#fuigo-}; echo \"fuigo ${v%-*-*}\"; exit 0\n";
+
+/// A small real executable that passes the smoke test ([`SELF_VERSION_SCRIPT`]).
 pub fn small_good_artifact() -> Vec<u8> {
-    b"#!/bin/sh\nexit 0\n".to_vec()
+    SELF_VERSION_SCRIPT.to_vec()
 }
 
 /// Backdate every file in `FUIGO_HOME/downloads` by ~2 hours.

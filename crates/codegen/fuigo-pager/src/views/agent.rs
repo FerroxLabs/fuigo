@@ -32,6 +32,7 @@ pub enum ActivePane {
     Todo,
     Queue,
     Prompt,
+    Btw,
     Tasks,
     Catalog,
     /// Consolidated panel dock above the prompt (experimental `FUIGO_DOCK_V2`).
@@ -116,6 +117,8 @@ pub struct AgentViewLayoutParams {
     /// The rail needs the scrollbar's gutter geometry, so a disabled scrollbar forces this to 0.
     pub timeline_width: u16,
     pub prompt_height: u16,
+    /// The prompt slot holds a permission card: on a short terminal its rows come before the transcript's minimum.
+    pub permission_card: bool,
     pub tasks_height: u16,
     pub catalog_height: u16,
     pub todo_height: u16,
@@ -194,6 +197,7 @@ impl AgentViewLayout {
             scrollbar_cfg,
             timeline_width,
             prompt_height,
+            permission_card,
             tasks_height,
             catalog_height,
             todo_height,
@@ -253,7 +257,12 @@ impl AgentViewLayout {
         }
         let status_gap = if top_vpad == 0 { 0u16 } else { 1 };
         constraints.push(Constraint::Length(status_gap));
-        constraints.push(Constraint::Min(SCROLLBACK_MIN_ROWS));
+        let scrollback_min = if permission_card && area.height <= SHORT_TERMINAL_ROWS {
+            0
+        } else {
+            SCROLLBACK_MIN_ROWS
+        };
+        constraints.push(Constraint::Min(scrollback_min));
         if btw_height > 0 {
             constraints.push(Constraint::Length(1));
             constraints.push(Constraint::Length(btw_height));
@@ -911,7 +920,7 @@ pub fn build_hints(
             ));
             hints
         }
-        ActivePane::Catalog => vec![],
+        ActivePane::Catalog | ActivePane::Btw => vec![],
         ActivePane::Scrollback if scrollback_search.is_some() => {
             let mut hints = Vec::new();
             if vim_mode {

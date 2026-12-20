@@ -811,20 +811,64 @@ impl LengthPolicy {
     }
 }
 
-/// Local accounting purpose. Never serialized into a provider prompt or request.
+/// What a model call is for. Never part of a request body; a Flux-routed request carries [`Self::wire_tag`] in a
+/// header (R-160).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestPurpose {
     Work,
     Completion,
     Title,
+    /// Stored in the local receipt as `title`, as before the split.
+    #[serde(rename = "title")]
+    TitleRefresh,
     Recap,
+    /// Stored in the local receipt as `recap`, as before the split.
+    #[serde(rename = "recap")]
+    TurnSummary,
     Compaction,
     Memory,
     Verification,
     GoalControl,
+    /// The web search tool's own request, which does not pass through the sampler.
+    WebSearch,
     #[default]
     Unknown,
+}
+
+impl RequestPurpose {
+    /// Comma-separated spend tags, read by the Flux gateway (R-160).
+    pub const SPEND_TAGS_HEADER: &str = "x-litellm-tags";
+
+    pub fn spend_tags(self, is_subagent: bool) -> String {
+        let agent = if is_subagent { "subagent" } else { "main" };
+        format!("fuigo-purpose:{},fuigo-agent:{agent}", self.wire_tag())
+    }
+
+    /// A side call whose budget refusal ends nothing, so it is never reported as a denial.
+    pub fn is_optional(self) -> bool {
+        matches!(
+            self,
+            Self::Title | Self::TitleRefresh | Self::Recap | Self::TurnSummary
+        )
+    }
+
+    /// The value of the `fuigo-purpose` tag: a closed list of fixed words without commas.
+    pub fn wire_tag(self) -> &'static str {
+        match self {
+            Self::Work | Self::Completion => "answer",
+            Self::Title => "title",
+            Self::TitleRefresh => "title_refresh",
+            Self::Recap => "recap",
+            Self::TurnSummary => "turn_summary",
+            Self::Compaction => "compaction",
+            Self::Memory => "memory",
+            Self::Verification => "verification",
+            Self::GoalControl => "goal",
+            Self::WebSearch => "web_search",
+            Self::Unknown => "other",
+        }
+    }
 }
 
 #[cfg(test)]
@@ -858,9 +902,11 @@ mod request_purpose_tests {
 /// A complete conversation request that can be sent to either API.
 #[derive(Debug, Clone, Default)]
 pub struct ConversationRequest {
+    /// Local (input estimate, known model window); never serialized.
+    pub input_estimate_and_window: Option<(u64, u64)>,
     /// Local execution authority, cloned across sampler retries and never serialized.
     pub execution_admission: Option<std::sync::Arc<dyn crate::ExecutionAdmission>>,
-    /// Local-only accounting label; unknown is deliberately not inferred as work.
+    /// Accounting label, never in the body; unknown is deliberately not inferred as work.
     pub purpose: RequestPurpose,
     /// The conversation items (messages)
     pub items: Vec<ConversationItem>,
@@ -903,6 +949,8 @@ pub struct ConversationRequest {
     /// `text.verbosity` on the Responses backend; `None` leaves the server default.
     /// The shell sets `Low` for OpenAI-family models (part of the cached prefix, so it stays constant per session).
     pub text_verbosity: Option<crate::TextVerbosity>,
+    /// Prompt-cache lifetime; the sampler client sets it from its own model configuration.
+    pub prompt_cache_ttl: Option<crate::PromptCacheTtl>,
     /// Omit `reasoning.summary` on the Responses backend.
     /// Set for non-interactive sessions (`fuigo -p`, SDK): nothing displays the summary, so it is pure output spend.
     pub suppress_reasoning_summary: bool,
@@ -911,7 +959,11 @@ pub struct ConversationRequest {
 impl ConversationRequest {
     /// Strip every image; returns the stripped URLs.
     pub fn strip_images(&mut self) -> Vec<Arc<str>> {
-        strip_images_where(&mut self.items, |_| true)
+        let stripped = strip_images_where(&mut self.items, |_| true);
+        if !stripped.is_empty() {
+            self.input_estimate_and_window = None;
+        }
+        stripped
     }
 }
 
@@ -1955,6 +2007,19 @@ pub fn reasoning_item_text(r: &rs::ReasoningItem) -> String {
         }
     }
     parts.join("\n")
+}
+
+/// `reasoning_item_text(r).len()` without building the text.
+pub fn reasoning_item_text_len(r: &rs::ReasoningItem) -> usize {
+    let content = r.content.as_deref().unwrap_or_default();
+    let summary_bytes: usize = r
+        .summary
+        .iter()
+        .map(|rs::SummaryPart::SummaryText(t)| t.text.len())
+        .sum();
+    let content_bytes: usize = content.iter().map(|c| c.text.len()).sum();
+    let separators = (r.summary.len() + content.len()).saturating_sub(1);
+    summary_bytes + content_bytes + separators
 }
 
 /// Sentinel `ReasoningItem.id` marking an Anthropic `redacted_thinking` block.
@@ -4745,6 +4810,33 @@ mod tests {
     }
 
     // ========== strip_images tests ==========
+
+    // Round 1 clears the tuple on the first, text-only strip, so this test fails there.
+    #[test]
+    fn fluxfit2_image_strip_invalidates_only_a_changed_request() {
+        let size = Some((210_000, 200_000));
+        let mut req = ConversationRequest::from_items(vec![ConversationItem::user("text")]);
+        req.input_estimate_and_window = size;
+        let original = format!("{:?}", req.items);
+        assert!(req.strip_images().is_empty());
+        assert_eq!(format!("{:?}", req.items), original);
+        assert_eq!(
+            req.input_estimate_and_window, size,
+            "a no-op keeps the estimate"
+        );
+
+        req.items[0].add_image("data:image/png;base64,AAAA".to_string());
+        assert_eq!(req.strip_images().len(), 1);
+        assert_eq!(
+            req.input_estimate_and_window, None,
+            "removed images invalidate it"
+        );
+        assert!(req.strip_images().is_empty());
+        assert_eq!(
+            req.input_estimate_and_window, None,
+            "a retry cannot restore it"
+        );
+    }
 
     #[test]
     fn test_strip_images_removes_user_images() {

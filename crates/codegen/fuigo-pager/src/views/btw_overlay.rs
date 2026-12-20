@@ -2,7 +2,7 @@
 //!
 //! Renders as a compact bordered panel above the prompt input box, below the scrollback.
 //! Shows the question and a loading indicator until the response arrives.
-//! The panel then stays on screen until the user presses Esc, at which point the content is persisted to scrollback as a collapsed `BtwBlock`.
+//! Closing a completed tab folds its answer into scrollback as a collapsed `BtwBlock`.
 
 use crate::render::SafeBuf;
 use ratatui::buffer::Buffer;
@@ -23,11 +23,30 @@ use crate::theme::Theme;
 /// Synthetic entry index for btw overlay selection (never collides with real scrollback).
 pub const BTW_OVERLAY_ENTRY_IDX: usize = usize::MAX;
 
+pub(crate) struct BtwTab {
+    pub request_id: Option<uuid::Uuid>,
+    pub state: BtwOverlayState,
+    pub unread: bool,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct BtwSavedHistory {
+    pub answers: Vec<BtwSavedAnswer>,
+    /// Older peers sent the answers oldest first and omitted this field.
+    pub truncated: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct BtwSavedAnswer {
+    pub question: String,
+    pub answer: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum BtwOverlayState {
     /// Waiting for the shell to respond.
     Loading { question: String },
-    /// Response received; stays on screen until Esc.
+    /// Response received; kept until the tab or minimal panel closes.
     Done {
         question: String,
         /// Rendered markdown content (same renderer as regular agent messages).
@@ -43,10 +62,19 @@ pub enum BtwOverlayState {
 impl BtwOverlayState {
     /// Build a `Done` state, rendering `response` as markdown via the same [`MarkdownContent`] renderer used for regular agent messages.
     /// The inline panel thus shows formatted tables, headings, lists, etc.
+    /// The one display filter for side questions and answers, live and restored alike: hidden and bidi characters go,
+    /// while newlines, tabs, Markdown and emoji sequences stay.
     pub fn done(question: String, response: String) -> Self {
+        let clean = |text: String| -> String {
+            let text =
+                fuigo_tty_utils::strip_loose_tags(&fuigo_tty_utils::strip_escape_sequences(&text));
+            text.chars()
+                .filter(|&c| matches!(c, '\n' | '\t') || !fuigo_tty_utils::is_unsafe_title_char(c))
+                .collect()
+        };
         Self::Done {
-            question,
-            content: Box::new(MarkdownContent::new(response)),
+            question: clean(question),
+            content: Box::new(MarkdownContent::new(clean(response))),
             scroll_offset: 0,
         }
     }
@@ -474,9 +502,101 @@ pub fn render_btw_panel(
     }
 }
 
+/// Paint the tab strip into the bottom border, keeping the visible tab inside the strip at narrow widths.
+pub(crate) fn render_btw_tabs(
+    buf: &mut Buffer,
+    area: Rect,
+    tabs: &[BtwTab],
+    active: usize,
+    focused: bool,
+) {
+    if tabs.is_empty() || area.width < 12 || area.height < 3 {
+        return;
+    }
+    let theme = Theme::current();
+    let normal = Style::default().fg(theme.gray).bg(theme.bg_base);
+    let selected = normal.fg(theme.accent_user).add_modifier(Modifier::BOLD);
+    let unread = normal.fg(theme.accent_assistant);
+
+    let digits = tabs.len().to_string().len();
+    let tab_width = digits + 3;
+    let available = usize::from(area.width - 4);
+    let hint = if focused { "[x]" } else { "[F4]" };
+    let hint = if available >= tab_width + hint.len() {
+        hint
+    } else {
+        ""
+    };
+    let arrows = focused && tabs.len() > 1 && available >= tab_width + hint.len() + 2;
+    let capacity = ((available - 2 * usize::from(arrows) - hint.len()) / tab_width).max(1);
+    let start = active
+        .saturating_sub(capacity / 2)
+        .min(tabs.len().saturating_sub(capacity));
+    let mut spans = Vec::new();
+    if arrows {
+        spans.push(Span::styled("←", normal));
+    }
+    for (index, tab) in tabs.iter().enumerate().skip(start).take(capacity) {
+        let number = index + 1;
+        if index == active {
+            spans.push(Span::styled(format!("[{number:>digits$}] "), selected));
+        } else {
+            spans.push(Span::styled(format!(" {number:>digits$} "), normal));
+            spans.push(if tab.unread {
+                Span::styled("●", unread)
+            } else {
+                Span::raw(" ")
+            });
+        }
+    }
+    if arrows {
+        spans.push(Span::styled("→", normal));
+    }
+    spans.push(Span::styled(hint, normal));
+    buf.set_line(
+        area.x + 2,
+        area.bottom() - 1,
+        &Line::from(spans),
+        available as u16,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_strip_paints_only_unread_answers_with_the_assistant_accent() {
+        let tabs = [true, false, false].map(|unread| BtwTab {
+            request_id: None,
+            state: BtwOverlayState::done("q".into(), "answer".into()),
+            unread,
+        });
+        let area = Rect::new(0, 0, 40, 4);
+        let mut buf = Buffer::empty(area);
+        render_btw_tabs(&mut buf, area, &tabs, 1, true);
+
+        let dots: Vec<_> = buf
+            .content
+            .iter()
+            .filter(|cell| cell.symbol() == "●")
+            .collect();
+        assert_eq!(dots.len(), 1);
+        assert_eq!(dots[0].fg, Theme::current().accent_assistant);
+        let bottom: String = (0..area.width)
+            .map(|x| buf[(x, area.bottom() - 1)].symbol())
+            .collect();
+        assert!(bottom.contains("[2]"));
+        assert!(bottom.contains("[x]"));
+
+        let area = Rect::new(0, 0, 12, 4);
+        let mut buf = Buffer::empty(area);
+        render_btw_tabs(&mut buf, area, &tabs, 1, false);
+        let bottom: String = (0..area.width)
+            .map(|x| buf[(x, area.bottom() - 1)].symbol())
+            .collect();
+        assert!(bottom.contains("[F4]"));
+    }
 
     /// Markdown body range id (`MARKDOWN_BODY_RANGE`); `/btw` hits and copy share it.
     const BTW_OVERLAY_RANGE_ID: u16 = 0;
@@ -574,6 +694,23 @@ mod tests {
             .map(|i| format!("line{i:02}"))
             .collect::<Vec<_>>()
             .join("  \n")
+    }
+
+    #[test]
+    fn r415_done_filters_hidden_characters_in_question_and_answer() {
+        let family = "\u{1f468}\u{200d}\u{1f469}";
+        let state = BtwOverlayState::done(
+            "q\u{202e}x\u{200b}y".to_string(),
+            format!("a\u{202e}b\u{feff}c\n\t**bold** {family}"),
+        );
+        let BtwOverlayState::Done {
+            question, content, ..
+        } = &state
+        else {
+            panic!("done state expected");
+        };
+        assert_eq!(question, "qxy");
+        assert_eq!(content.text(), format!("abc\n\t**bold** {family}"));
     }
 
     #[test]
@@ -726,6 +863,68 @@ mod tests {
         assert!(!model_2.ranges.is_empty());
         assert_eq!(model_0.ranges[0].lines[0].block_line_idx, 0);
         assert_eq!(model_2.ranges[0].lines[0].block_line_idx, 2);
+    }
+
+    #[test]
+    fn r404_btw_entity_cannot_reach_painted_or_copied_text() {
+        use crate::scrollback::text_selection::{
+            ActiveTextDrag, RangeHit, reconstruct_selection_text,
+        };
+
+        let state = done_with_scroll("before&#x202E;after", 0);
+        let buf = render_to_buffer(&state, 40, 4);
+        assert!(row_text(&buf, 40, 1).contains("beforeafter"));
+        let model = state.full_selection_model(36);
+        let anchor = RangeHit {
+            entry_idx: BTW_OVERLAY_ENTRY_IDX,
+            range_id: BTW_OVERLAY_RANGE_ID,
+            block_line_idx: 0,
+            col_within_range: 0,
+        };
+        let drag = ActiveTextDrag {
+            anchor,
+            head: RangeHit {
+                col_within_range: 11,
+                ..anchor
+            },
+            kind: Default::default(),
+            anchor_content_width: None,
+        };
+        assert_eq!(
+            reconstruct_selection_text(&model, &drag).as_deref(),
+            Some("beforeafter")
+        );
+    }
+
+    #[test]
+    fn r415_btw_decoded_zero_width_entities_cannot_reach_painted_or_copied_text() {
+        use crate::scrollback::text_selection::{
+            ActiveTextDrag, RangeHit, reconstruct_selection_text,
+        };
+
+        let state = done_with_scroll("a&#x200B;b&#xFEFF;c&#xAD;d", 0);
+        let buf = render_to_buffer(&state, 40, 4);
+        assert!(row_text(&buf, 40, 1).contains("abcd"));
+        let model = state.full_selection_model(36);
+        let anchor = RangeHit {
+            entry_idx: BTW_OVERLAY_ENTRY_IDX,
+            range_id: BTW_OVERLAY_RANGE_ID,
+            block_line_idx: 0,
+            col_within_range: 0,
+        };
+        let drag = ActiveTextDrag {
+            anchor,
+            head: RangeHit {
+                col_within_range: 3,
+                ..anchor
+            },
+            kind: Default::default(),
+            anchor_content_width: None,
+        };
+        assert_eq!(
+            reconstruct_selection_text(&model, &drag).as_deref(),
+            Some("abcd")
+        );
     }
 
     #[test]

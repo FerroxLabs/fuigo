@@ -426,6 +426,9 @@ fn backward_compat_meta_without_snapshot_ref() {
 /// Canonical running-status `SubagentMeta`; tests override only the fields under test via `..base_meta()`.
 fn base_meta() -> SubagentMeta {
     SubagentMeta {
+        workflow_owned: false,
+        workflow_run_id: None,
+        child_guard: None,
         subagent_id: "sa".into(),
         parent_session_id: "parent".into(),
         child_session_id: "child".into(),
@@ -445,9 +448,11 @@ fn base_meta() -> SubagentMeta {
         persona: None,
         resumed_from: None,
         child_cwd: None,
+        hook_worktree_path: None,
         worktree_path: None,
         snapshot_ref: None,
         effective_model_id: None,
+capability_mode: None,
     }
 }
 /// Minimal completed-status meta for the snapshot-ref persistence tests.
@@ -1080,6 +1085,7 @@ fn resume_source_worktree_reuse() {
         subagent_type: "general-purpose".into(),
         persona: None,
         model_id: None,
+capability_mode: None,
     };
     let worktree = source_with_worktree.worktree_path.clone();
     assert_eq!(
@@ -1098,6 +1104,7 @@ fn resume_source_worktree_reuse() {
         subagent_type: "general-purpose".into(),
         persona: None,
         model_id: None,
+capability_mode: None,
     };
     assert!(
             source_without_worktree.worktree_path.is_none(),
@@ -1154,6 +1161,7 @@ fn resume_inherited_cwd_requires_existing_non_worktree_dir() {
         subagent_type: "general-purpose".into(),
         persona: None,
         model_id: None,
+capability_mode: None,
     };
     assert_eq!(
             resume_inherited_cwd(Some(&present)),
@@ -1185,6 +1193,7 @@ fn select_override_cwd_resume_never_falls_through_to_request_cwd() {
         subagent_type: "general-purpose".into(),
         persona: None,
         model_id: None,
+capability_mode: None,
     };
     assert_eq!(select_override_cwd(Some(&source), Some("/x")), None);
 }
@@ -1978,6 +1987,7 @@ fn resume_rejects_conflicting_subagent_type() {
         subagent_type: "general-purpose".into(),
         persona: None,
         model_id: None,
+capability_mode: None,
     };
     let request_type = "explore";
     assert_ne!(
@@ -1996,6 +2006,7 @@ fn resume_rejects_conflicting_persona() {
         subagent_type: "general-purpose".into(),
         persona: Some("implementer".into()),
         model_id: None,
+capability_mode: None,
     };
     let request_persona = Some("reviewer".to_string());
     let conflict = request_persona.as_deref() != source.persona.as_deref();
@@ -2012,6 +2023,7 @@ fn resume_allows_matching_identity() {
         subagent_type: "general-purpose".into(),
         persona: Some("implementer".into()),
         model_id: Some("grok-3".into()),
+capability_mode: None,
     };
     assert_eq!("general-purpose", source.subagent_type);
     assert_eq!(Some("implementer"), source.persona.as_deref());
@@ -2028,6 +2040,7 @@ fn resume_identity_does_not_gate_on_model() {
         subagent_type: "general-purpose".into(),
         persona: None,
         model_id: Some("grok-3".into()),
+capability_mode: None,
     };
     assert!(
             fuigo_subagent_resolution::validate_resume_identity(
@@ -2061,6 +2074,7 @@ fn durable_meta_roundtrips_effective_model_id() {
         turns: Some(1),
         child_cwd: Some("/workspace".into()),
         effective_model_id: Some("grok-3".into()),
+        capability_mode: Some(fuigo_tool_types::SubagentCapabilityMode::ReadOnly),
         ..base_meta()
     };
     write_subagent_meta_at(&dir, &meta);
@@ -2071,6 +2085,15 @@ fn durable_meta_roundtrips_effective_model_id() {
             Some("grok-3"),
             "model ID should round-trip through meta.json"
         );
+    assert_eq!(
+            loaded.capability_mode,
+            Some(fuigo_tool_types::SubagentCapabilityMode::ReadOnly),
+            "a resume after a restart keeps the limit"
+        );
+    let mut old: serde_json::Value = serde_json::from_str(&data).unwrap();
+    old.as_object_mut().unwrap().retain(|key, _| !key.to_lowercase().contains("capability"));
+    let old: SubagentMeta = serde_json::from_value(old).unwrap();
+    assert_eq!(old.capability_mode, None, "a record of an older version still loads");
     let _ = std::fs::remove_dir_all(&dir);
 }
 #[test]
@@ -2099,8 +2122,11 @@ fn provenance_carries_resumed_from() {
 #[test]
 fn notification_subagent_spawned_includes_resumed_from() {
     let notification = SessionUpdate::SubagentSpawned {
+        background: false,
+        worktree_path: None,
         subagent_id: "sa-resumed".into(),
         parent_session_id: "parent".into(),
+        spawned_by: None,
         parent_prompt_id: Some("prompt-1".into()),
         child_session_id: "child-resumed".into(),
         subagent_type: "general-purpose".into(),
@@ -2113,6 +2139,7 @@ fn notification_subagent_spawned_includes_resumed_from() {
         model: None,
         resumed_from: Some("prev-agent-id".into()),
         workflow_run_id: None,
+        tool_call_id: None,
     };
     let json = serde_json::to_value(&notification).unwrap();
     assert_eq!(json["resumed_from"], "prev-agent-id");
@@ -2120,8 +2147,11 @@ fn notification_subagent_spawned_includes_resumed_from() {
     assert_eq!(json["role"], serde_json::Value::Null);
     assert_eq!(json["model"], serde_json::Value::Null);
     let fresh = SessionUpdate::SubagentSpawned {
+        background: false,
+        worktree_path: None,
         subagent_id: "sa-fresh".into(),
         parent_session_id: "p".into(),
+        spawned_by: None,
         parent_prompt_id: None,
         child_session_id: "c".into(),
         subagent_type: "explore".into(),
@@ -2134,6 +2164,7 @@ fn notification_subagent_spawned_includes_resumed_from() {
         model: None,
         resumed_from: None,
         workflow_run_id: None,
+        tool_call_id: None,
     };
     let json = serde_json::to_value(&fresh).unwrap();
     assert!(json.get("resumed_from").is_none());
@@ -3252,7 +3283,7 @@ fn make_test_skill(
         has_user_specified_description: false,
         paths: None,
         body: None,
-        content_root: None,
+        ..Default::default()
     }
 }
 #[test]
@@ -3310,7 +3341,7 @@ async fn wf5_subagent_progress_keeps_spawn_prompt_after_next_prompt_starts() {
             let registry = std::sync::Arc::new(ps::PromptScopeRegistry::default());
             ps::register_session("wf5-parent", &registry);
             registry.begin_turn(&PromptScope::client("wf5-p1"));
-            let scope = ps::bind_subagent("wf5-parent", Some("wf5-p1"), "wf5-sub");
+            let scope = ps::bind_subagent("wf5-parent", Some("wf5-p1"), None, "wf5-sub");
             registry.begin_turn(&PromptScope::client("wf5-p2"));
             let signals = SessionSignalsHandle::new();
             signals.increment_turn();
@@ -3537,4 +3568,22 @@ mod withheld_bit_routes {
             assert!(!bit(&trusted.conversation), "a trusted parent's child has no bit");
         }
     }
+}
+
+#[tokio::test]
+async fn hook_worktree_kept_when_meta_field_is_cleared_but_row_exists() {
+    if fuigo_test_support::env::rerun_in_own_process() { return; }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let temp = tempfile::tempdir().unwrap();
+    let (repo, _) = fuigo_test_utils::git::seed_repo_with_remote(temp.path());
+    let tree = temp.path().join("checkout");
+    fuigo_test_utils::git::run_git(&repo, &["worktree", "add", "--detach", tree.to_str().unwrap()]);
+    let meta = temp.path().join("meta");
+    write_subagent_meta_at(&meta, &snapshot_test_meta("hook-kept"));
+    session::worktree::open_db().unwrap().register_hook_path(&tree, &repo, None).unwrap();
+    let disposal = crate::agent::subagent::handle_request::dispose_worktree_after_completion(
+        &tree, &repo, &SubagentRecords::fixture(&meta), "completed", "hook-kept",
+    ).await;
+    assert!(disposal.snapshot_ref().is_none() && tree.is_dir());
+    assert!(git2::Repository::open(repo).unwrap().find_reference("refs/fuigo/subagents/hook-kept").is_err());
 }

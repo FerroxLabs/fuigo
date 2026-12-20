@@ -34,6 +34,7 @@ fn detector_entry(
         auth_provider: None,
         api_base_url: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
     }
 }
 
@@ -513,6 +514,36 @@ async fn make_debug_actor(
     let log_path = tmp.path().join("debug.jsonl");
     arm_debug_log(&mut actor, log_path.clone());
     (Arc::new(actor), tmp, log_path)
+}
+
+/// R-217: an `agent` hook's child is never classified, even when every other session is.
+#[tokio::test(flavor = "current_thread")]
+async fn a_hook_agent_is_never_classified() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            for (subagent_type, hook_agent, classified) in [
+                ("general-purpose", false, true),
+                (crate::agent::subagent::HOOK_AGENT_TYPE, false, true),
+                (crate::agent::subagent::HOOK_AGENT_TYPE, true, false),
+            ] {
+                let (mut actor, _tmp, log_path) =
+                    make_debug_actor(LazinessDetectorPerModelConfig {
+                        enabled: true,
+                        max_nudges_per_session: 1,
+                        idle_threshold_ms: Some(0),
+                        min_confidence: None,
+                        include_reasoning: None,
+                    })
+                    .await;
+                let hints = &mut Arc::get_mut(&mut actor).unwrap().startup_hints;
+                hints.subagent_type = Some(subagent_type.to_owned());
+                hints.hook_agent = hook_agent;
+                SessionActor::maybe_fire_laziness_check(actor.clone()).await;
+                assert_eq!(log_path.exists(), classified, "{subagent_type}");
+            }
+        })
+        .await;
 }
 
 /// Dev-flag contract gate 1: `cfg.enabled = false` MUST NOT short-circuit when `laziness_debug_log = Some(_)`.

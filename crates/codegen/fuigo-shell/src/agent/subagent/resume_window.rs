@@ -17,6 +17,18 @@ pub(super) struct ResumeWindowPolicy {
 }
 
 impl ResumeWindowPolicy {
+    pub(super) fn new(
+        context_window: u64,
+        threshold: &crate::session::AutoCompactThreshold,
+        parent_non_interactive: bool,
+    ) -> Self {
+        Self {
+            context_window,
+            auto_compact_threshold_percent: threshold
+                .effective(context_window, parent_non_interactive),
+        }
+    }
+
     pub(super) fn token_limit(&self) -> u64 {
         // Transcript estimate omits spawn prelude; never admit above the auto-compact threshold.
         let fit_percent =

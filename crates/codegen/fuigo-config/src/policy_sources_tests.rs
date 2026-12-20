@@ -572,3 +572,104 @@ fn managed_hooks_only_pin_follows_the_process_environment() {
         None => unsafe { std::env::remove_var(MANAGED_HOOKS_ONLY_ENV) },
     }
 }
+
+/// W-CLI-28 (lane K): the managed status line comes from an admin layer only; the pin tightens from any layer.
+#[test]
+fn managed_status_line_pins_and_ignores_user_line() {
+    let d = dirs();
+    let none = resolve_managed_status_line(&sources(&d, None));
+    assert!(none.line.is_none() && !none.pin.is_disabled(), "{none:?}");
+
+    // `$FUIGO_HOME/managed_config.toml` is user-writable (the managed-config endpoint writes it): never the line
+    write(
+        &d.home,
+        "managed_config.toml",
+        "[status_line]\ntype = \"command\"\ncommand = \"echo user\"\n",
+    );
+    let user_only = resolve_managed_status_line(&sources(&d, None));
+    assert!(user_only.line.is_none(), "{user_only:?}");
+    assert!(!user_only.pin.is_disabled());
+
+    let admin = write(
+        &d.sys,
+        "managed_config.toml",
+        "allow_managed_status_line_only = true\n[status_line]\ntype = \"command\"\ncommand = \"echo admin\"\n",
+    );
+    let m = resolve_managed_status_line(&sources(&d, None));
+    let (path, line) = m.line.expect("admin line");
+    assert_eq!(path, admin);
+    assert_eq!(line["command"], "echo admin");
+    assert_eq!(
+        m.pin,
+        PolicyPin::Disabled {
+            source: admin,
+            ownership: PolicyLayerOwnership::Admin,
+        }
+    );
+
+    // A broken admin layer engages the pin (fail closed) and contributes no line
+    let d = dirs();
+    write(&d.sys, "requirements.toml", "not toml = = =\n");
+    let broken = resolve_managed_status_line(&sources(&d, None));
+    assert!(broken.line.is_none());
+    assert!(broken.pin.is_disabled());
+}
+
+const ADMIN_LINE: &str = "allow_managed_status_line_only = true\n[status_line]\ntype = \"command\"\ncommand = \"echo admin\"\n";
+
+/// R-129 (1): an unreadable higher admin source ends the search; a valid lower tier never supplies the line.
+#[test]
+fn a_bad_higher_admin_source_never_falls_through_to_a_lower_tier() {
+    let d = dirs();
+    write(&d.sys, "requirements.toml", "not toml = = =\n");
+    write(&d.sys, "managed_config.toml", ADMIN_LINE);
+    let m = resolve_managed_status_line(&sources(&d, None));
+    assert!(m.line.is_none(), "{m:?}");
+    assert!(m.pin.is_disabled());
+
+    // The MDM tier outranks both files
+    let d = dirs();
+    write(&d.sys, "managed_config.toml", ADMIN_LINE);
+    let bad_mdm = policy_sources_at(
+        Some(&d.sys),
+        Some(&d.home),
+        None,
+        Some(Err("broken".into())),
+    );
+    assert!(resolve_managed_status_line(&bad_mdm).line.is_none());
+
+    // A higher admin layer that merely has no line still lets the lower tier supply it
+    let d = dirs();
+    write(
+        &d.sys,
+        "requirements.toml",
+        "allow_managed_hooks_only = true\n",
+    );
+    let admin = write(&d.sys, "managed_config.toml", ADMIN_LINE);
+    let m = resolve_managed_status_line(&sources(&d, None));
+    assert_eq!(m.line.expect("lower tier line").0, admin);
+}
+
+/// R-129 (3): the MDM tier and the Claude `managed-settings.json` tier each supply the line and the pin.
+#[test]
+fn mdm_and_claude_json_tiers_supply_the_managed_status_line() {
+    let d = dirs();
+    let mdm: toml::Value = toml::from_str(ADMIN_LINE).unwrap();
+    let s = policy_sources_at(Some(&d.sys), Some(&d.home), None, Some(Ok(mdm)));
+    let m = resolve_managed_status_line(&s);
+    assert_eq!(m.line.expect("mdm line").1["command"], "echo admin");
+    assert!(m.pin.is_disabled());
+
+    let d = dirs();
+    let vendor = write(
+        &d.sys,
+        "managed-settings.json",
+        r#"{"allowManagedStatusLineOnly": true, "status_line": {"type": "command", "command": "echo claude"}}"#,
+    );
+    let m = resolve_managed_status_line(&sources(&d, Some(&vendor)));
+    assert_eq!(
+        m.line.expect("claude json line").1["command"],
+        "echo claude"
+    );
+    assert!(m.pin.is_disabled());
+}

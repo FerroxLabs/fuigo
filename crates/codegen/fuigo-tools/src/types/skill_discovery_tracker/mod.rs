@@ -18,7 +18,7 @@ use crate::implementations::skills::types::SkillInfo;
 use crate::types::compat::CompatConfig;
 
 use conditional::ConditionalSkills;
-use listing::{DEFAULT_SKILL_TOOL_NAME, SKILL_BUDGET_CONTEXT_PERCENT, format_announcement};
+use listing::{DEFAULT_SKILL_TOOL_NAME, SKILL_BUDGET_CONTEXT_PERCENT};
 
 pub use listing::{XmlRenderMode, format_announcement_xml, format_compaction_skill_listing};
 
@@ -50,6 +50,8 @@ pub struct SkillListingSnapshot {
     /// budget pressure the names-only tier can drop trailing entries from
     /// `text` while they remain counted here.
     pub skill_count: usize,
+    /// Token estimates for rendered skill rows, excluding shared wrappers and overflow notices.
+    pub costs: Vec<(String, u64)>,
 }
 
 /// Conversation/UI side-effects the session must perform after a skill update.
@@ -232,7 +234,15 @@ fn render_listing(
     skills: &[SkillInfo],
     announced: &mut HashSet<String>,
     params: &ListingRenderParams<'_>,
+    costs: Option<&mut Vec<(String, u64)>>,
 ) -> Option<String> {
+    let listing = listing::SkillListing::new(
+        skills,
+        announced,
+        params.real_prefix,
+        params.display_prefix,
+        params.use_xml_format,
+    );
     if params.use_xml_format {
         // Same envelope as the startup preamble, so startup and
         // mid-session listings share one structure.
@@ -243,23 +253,14 @@ fn render_listing(
              Use the {read_tool} tool with the provided absolute path to fetch full contents.\">\n"
         );
         let envelope_close = "</available_skills>\n</agent_skills>";
-        format_announcement_xml(
-            skills,
-            announced,
-            params.real_prefix,
-            params.display_prefix,
-            // The XML format is only enabled by templates that request it.
-            XmlRenderMode::Verbatim,
-        )
-        .map(|rows| format!("{envelope_open}{rows}{envelope_close}"))
+        listing
+            .render_xml_verbatim(costs)
+            .map(|rows| format!("{envelope_open}{rows}{envelope_close}"))
     } else {
-        format_announcement(
-            skills,
-            announced,
-            params.real_prefix,
-            params.display_prefix,
-            params.budget,
+        listing.render(
+            params.budget.unwrap_or(listing::DEFAULT_CHAR_BUDGET),
             params.skill_tool_name,
+            costs,
         )
     }
 }
@@ -450,7 +451,8 @@ impl SkillManager {
         };
         let skills = skills_owned.as_deref().unwrap_or(&self.discovered_skills);
 
-        let mut system_reminder = render_listing(skills, &mut announced, &self.render_params());
+        let mut system_reminder =
+            render_listing(skills, &mut announced, &self.render_params(), None);
         if let Some(text) = system_reminder.as_ref() {
             let hash = listing_content_hash(text);
             if self.last_emitted_listing_hash == Some(hash) {
@@ -520,10 +522,17 @@ impl SkillManager {
         // A throwaway set keeps `self.announced_names` untouched and, once
         // filled by the renderer's filter pass, counts the qualifying skills.
         let mut qualified = HashSet::new();
-        let text = render_listing(&skills, &mut qualified, &self.render_params())?;
+        let mut costs = Vec::new();
+        let text = render_listing(
+            &skills,
+            &mut qualified,
+            &self.render_params(),
+            Some(&mut costs),
+        )?;
         Some(SkillListingSnapshot {
             text,
             skill_count: qualified.len(),
+            costs,
         })
     }
 
@@ -1680,6 +1689,45 @@ mod tests {
                 .system_reminder
                 .unwrap();
             assert_eq!(snapshot.text, injected, "xml={xml}");
+        }
+    }
+
+    #[test]
+    fn listing_costs_exclude_overflow_and_use_the_rendered_row() {
+        let mut mgr = SkillManager::new();
+        mgr.seed(
+            None,
+            None,
+            vec![
+                make_skill("alpha", "/s/alpha/SKILL.md"),
+                make_skill("beta", "/s/beta/SKILL.md"),
+            ],
+            None,
+            None,
+            None,
+        );
+        mgr.listing_budget_chars =
+            Some("The following skills are available for use:\n\n- alpha".len());
+        let snapshot = mgr.listing_snapshot().unwrap();
+        assert_eq!(snapshot.skill_count, 2);
+        assert!(snapshot.text.contains("1 more skills"));
+        assert_eq!(
+            snapshot.costs,
+            vec![(
+                "alpha".to_string(),
+                fuigo_token_estimation::estimate_tokens("- alpha")
+            )]
+        );
+        mgr.set_xml_format(true);
+        let xml = mgr.listing_snapshot().unwrap();
+        assert_eq!(xml.costs.len(), 2);
+        for (name, cost) in xml.costs {
+            let row = xml
+                .text
+                .split_inclusive('\n')
+                .find(|row| row.contains(&format!("/{name}/")))
+                .unwrap();
+            assert_eq!(cost, fuigo_token_estimation::estimate_tokens(row));
         }
     }
 }

@@ -103,6 +103,15 @@ pub enum HookEvent {
     // Compaction
     PreCompact,
     PostCompact,
+    // Loop, filesystem, worktree and model events (F4)
+    PostToolBatch,
+    CwdChanged,
+    FileChanged,
+    WorktreeCreate,
+    WorktreeRemove,
+    PreModelSwitch,
+    PostModelSwitch,
+    PreSkillShellCommand,
     /// An event added after this client was built: it keeps one unrecognized name from blanking
     /// the whole list. Lossy on re-serialize, so only deserialize through this type.
     #[serde(other)]
@@ -137,6 +146,14 @@ impl HookEvent {
             | Self::SubagentStop
             | Self::PreCompact
             | Self::PostCompact
+            | Self::PostToolBatch
+            | Self::CwdChanged
+            | Self::FileChanged
+            | Self::WorktreeCreate
+            | Self::WorktreeRemove
+            | Self::PreModelSwitch
+            | Self::PostModelSwitch
+            | Self::PreSkillShellCommand
             | Self::Unknown => false,
         }
     }
@@ -161,6 +178,14 @@ impl std::fmt::Display for HookEvent {
             Self::SubagentStop => write!(f, "Subagent Stop"),
             Self::PreCompact => write!(f, "Pre-Compact"),
             Self::PostCompact => write!(f, "Post-Compact"),
+            Self::PostToolBatch => write!(f, "Post-Tool Batch"),
+            Self::CwdChanged => write!(f, "Cwd Changed"),
+            Self::FileChanged => write!(f, "File Changed"),
+            Self::WorktreeCreate => write!(f, "Worktree Create"),
+            Self::WorktreeRemove => write!(f, "Worktree Remove"),
+            Self::PreModelSwitch => write!(f, "Pre-Model Switch"),
+            Self::PostModelSwitch => write!(f, "Post-Model Switch"),
+            Self::PreSkillShellCommand => write!(f, "Pre-Skill Shell Command"),
             Self::Unknown => write!(f, "Unknown"),
         }
     }
@@ -171,6 +196,12 @@ impl std::fmt::Display for HookEvent {
 pub enum HookHandlerType {
     Command,
     Http,
+    McpTool,
+    Prompt,
+    Agent,
+    /// A handler type added after this client was built (deserialize only, like [`HookEvent::Unknown`]).
+    #[serde(other)]
+    Unknown,
 }
 
 /// Plugin hook status -- derived from trust + has_hooks + has_inline_hooks_only.
@@ -231,7 +262,9 @@ pub struct HookInfo {
     pub name: String,
     /// Event type this hook runs on.
     pub event: HookEvent,
-    /// Handler type.
+    /// Handler type within 1.0.50's values (`command` or `http`; `mcp_tool`, `prompt` and `agent` report as `command`),
+    /// so a 1.0.50 pager, whose type had no fallback, still decodes the list. The real type is `handler_kind`; read
+    /// [`HookInfo::effective_handler_type`].
     pub handler_type: HookHandlerType,
     /// Raw matcher pattern from config (for display). None = matches all tools.
     /// Maps from `HookSpec.configured_matcher` (not the compiled regex).
@@ -262,6 +295,25 @@ pub struct HookInfo {
     /// What `/hooks` and `fuigo doctor` show beside the hook: where it came from and whether it can run.
     #[serde(default)]
     pub health: HookHealthInfo,
+    /// The file the hook was defined in, by name only (never the path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    /// The start of a `prompt` or `agent` hook's instruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_preview: Option<String>,
+    /// A `prompt` or `agent` hook's model, as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The real handler type, when the shell sends it (absent from 1.0.50 shells).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler_kind: Option<HookHandlerType>,
+}
+
+impl HookInfo {
+    /// The hook's handler type: `handler_kind` when the shell sent it, else the legacy `handler_type`.
+    pub fn effective_handler_type(&self) -> HookHandlerType {
+        self.handler_kind.unwrap_or(self.handler_type)
+    }
 }
 
 /// Whether a hook can run, as `/hooks` and `fuigo doctor` list it.
@@ -825,9 +877,15 @@ mod tests {
             pinned: false,
             removable: true,
             health: HookHealthInfo::default(),
+            source_file: Some("settings.json".into()),
+            prompt_preview: None,
+            model: None,
+            handler_kind: None,
         };
         let json = serde_json::to_string(&hook).unwrap();
         assert!(json.contains("handlerType"));
+        assert!(json.contains("\"sourceFile\":\"settings.json\""));
+        assert!(!json.contains("promptPreview"));
         assert!(json.contains("timeoutMs"));
         assert!(json.contains("sourceDir"));
         // Verify roundtrip.
@@ -997,12 +1055,42 @@ mod tests {
             (HookEvent::SubagentStop, r#""subagent_stop""#),
             (HookEvent::PreCompact, r#""pre_compact""#),
             (HookEvent::PostCompact, r#""post_compact""#),
+            (HookEvent::PostToolBatch, r#""post_tool_batch""#),
+            (HookEvent::CwdChanged, r#""cwd_changed""#),
+            (HookEvent::FileChanged, r#""file_changed""#),
+            (HookEvent::WorktreeCreate, r#""worktree_create""#),
+            (HookEvent::WorktreeRemove, r#""worktree_remove""#),
+            (HookEvent::PreModelSwitch, r#""pre_model_switch""#),
+            (HookEvent::PostModelSwitch, r#""post_model_switch""#),
+            (
+                HookEvent::PreSkillShellCommand,
+                r#""pre_skill_shell_command""#,
+            ),
         ] {
             let json = serde_json::to_string(&event).unwrap();
             assert_eq!(json, expected, "HookEvent::{event:?} serialized wrong");
             let parsed: HookEvent = serde_json::from_str(&json).unwrap();
             assert_eq!(event, parsed);
         }
+    }
+
+    /// F4 (c): the handler type gains `mcp_tool`, `prompt` and `agent`, and a later one reads as `Unknown`.
+    #[test]
+    fn hook_handler_type_wire_names_and_unknown_fallback() {
+        for (ty, wire) in [
+            (HookHandlerType::Command, r#""command""#),
+            (HookHandlerType::Http, r#""http""#),
+            (HookHandlerType::McpTool, r#""mcp_tool""#),
+            (HookHandlerType::Prompt, r#""prompt""#),
+            (HookHandlerType::Agent, r#""agent""#),
+        ] {
+            assert_eq!(serde_json::to_string(&ty).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<HookHandlerType>(wire).unwrap(), ty);
+        }
+        assert_eq!(
+            serde_json::from_str::<HookHandlerType>(r#""wasm""#).unwrap(),
+            HookHandlerType::Unknown
+        );
     }
 
     /// A newer shell can name an event this build has never heard of. Both readers must fall back

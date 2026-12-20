@@ -62,6 +62,28 @@ pub(in crate::app::dispatch) fn dispatch_sessions_confirm_close(
     remove_agent_and_cleanup(app, closed_id);
     effects
 }
+/// Tasks-pane `x` on a fork: a turn still running there is stopped first (the `session/cancel` Ctrl+C sends), so a closed tab never keeps spending.
+pub(in crate::app::dispatch) fn dispatch_close_fork_tab(
+    app: &mut AppView,
+    fork: AgentId,
+) -> Vec<Effect> {
+    let closes = app.agents.len() > 1;
+    let mut effects: Vec<Effect> = app
+        .agents
+        .get_mut(&fork)
+        .filter(|agent| closes && agent.cancel_turn_applies())
+        .and_then(|agent| {
+            let session_id = agent.session.session_id.clone()?;
+            Some(crate::app::dispatch::turn::emit_cancel_turn(
+                agent, session_id, /* cancel_subagents */ true,
+                /* rewind_prompt_id */ None,
+            ))
+        })
+        .into_iter()
+        .collect();
+    effects.extend(dispatch_sessions_confirm_close(app, fork));
+    effects
+}
 /// Rename the current session via fuigo/session/rename.
 ///
 /// Produces Effect::RenameSession which spawns an async ACP ext request.

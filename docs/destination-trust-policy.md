@@ -79,7 +79,7 @@ change with its own packet. No current consumer is known.
 | Call site | Decides | Class | Verdict |
 |---|---|---|---|
 | `fuigo-sampler` `SamplingClient::new` → `IdentityDisclosure::for_destination` → `apply_identity_headers` and `FuigoRequestHeaders::apply` | `x-fuigo-{user,deployment,agent}-id`, `-client-version`, `-client-identifier` on inference | FluxRouter-operated | correct |
-| `fuigo-sampler` cache-bypass body field; `fuigo-tools` `web_search/client.rs:178` | FluxRouter-only request fields Fuigo adds by itself | FluxRouter host (`is_fluxrouter_url`, scheme-agnostic: only "will the host understand it" matters) | correct |
+| `fuigo-sampler` cache-bypass body field; `fuigo-tools` `web_search/client.rs:178` | FluxRouter-only request fields Fuigo adds by itself | FluxRouter API host or declared loopback forwarder (`is_fluxrouter_url`), independent of identity disclosure | correct |
 | `fuigo-shell` `auth/backend/fuigo.rs` `may_receive_session`, `credential_provider`, `fuigo-voice`, `fuigo-pager` voice | session bearer | configured (`is_fuigo_api_bearer_url`) | correct |
 | `fuigo-shell` `agent/config.rs` `env_api_key_may_be_sent_to` | `FUIGO_API_KEY` | configured (`is_configured_api_origin`) | correct |
 | `fuigo-shell` `SessionTokenAuthGate::new` (`sampler_turn.rs`), `session_bearer_resolver` (`agent/subagent/mod.rs`) | session token on the live turn / subagent under an `Unknown` BYOK status | delivery, `session_delivery::session_may_reach` (P42; was the broad matcher) | correct since P42 |
@@ -87,6 +87,7 @@ change with its own packet. No current consumer is known.
 | `fuigo-shell` `auth/credential_provider.rs` `embedding_session_credentials` | session credential on embeddings | configured, delivery (`is_fuigo_api_bearer_url`) | correct |
 | `fuigo-shell` `agent/config.rs` `response_include_extensions` | `no_inline_citations` Responses include | configured (`is_trusted_fuigo_https_url`) | unchanged and **recorded, not certified**: sent when the effective model entry says `supports_backend_search`. That flag is model metadata (from a catalogue, possibly inherited, or a `[model.*]` override) and is not bound to the current destination: an override can change `base_url` and keep the flag. Nothing verifies that the destination accepts the field. It carries no identity and no credential, so neither class strictly governs it. |
 | `fuigo-shell` `agent/config.rs` `inject_url_derived_headers` → `x-fuigo-client-mode` | two-valued behaviour flag | neither (ungated) | correct, explained in place (P15-R) |
+| `fuigo-sampler` `dispatch_request` → `append_spend_tags`, and `fuigo-shell` `tag_web_search` for the web search tool → `x-litellm-tags` | call purpose and `main`/`subagent`, fixed words only | neither: `refusal::is_flux_routed` on the request's own URL | not an identity header; a redirect may carry it on, accepted because it holds nothing private |
 
 ## Session-token delivery: one predicate (P42)
 

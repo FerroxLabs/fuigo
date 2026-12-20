@@ -75,9 +75,9 @@ pub(crate) fn build_screen_mode_relaunch_args(
     session_id: &str,
     want_minimal: bool,
 ) -> Vec<OsString> {
-    let mut iter = current_args
+    let args = current_args.into_iter().map(|a| a.as_ref().to_os_string());
+    let mut iter = fuigo_shell::auth::redacted_argv(args, true)
         .into_iter()
-        .map(|a| a.as_ref().to_os_string())
         .peekable();
     // Drop argv[0] (binary path); the caller supplies the exe separately
     let _ = iter.next();
@@ -141,7 +141,10 @@ pub(crate) fn build_screen_mode_relaunch_args(
         ) {
             if let Some(next) = iter.peek() {
                 let ns = next.to_string_lossy();
-                if !ns.starts_with('-') {
+                if !ns.starts_with('-')
+                    || (matches!(s.as_ref(), "--resume" | "-r")
+                        && super::session_title_resolve::negative_resume_rank(&ns).is_some())
+                {
                     let _ = iter.next();
                 }
             }
@@ -215,7 +218,18 @@ pub(crate) fn exec_screen_mode_relaunch(session_id: &str, want_minimal: bool) ->
     let args = build_screen_mode_relaunch_args(std::env::args_os(), session_id, want_minimal);
 
     let mut cmd = std::process::Command::new(&exe);
+    #[cfg(unix)]
+    if let Some(credential) = fuigo_shell::auth::launch_credential() {
+        credential.append_exec_args(&mut cmd)?;
+    }
+    #[cfg(windows)]
+    if fuigo_shell::auth::launch_credential().is_some() {
+        return Err(io::Error::other(
+            "cannot pass launch credentials to a child process",
+        ));
+    }
     cmd.args(&args);
+
     // Force mode resolution even when config.toml has the opposite preference.
     cmd.env(FUIGO_SCREEN_MODE_ENV, screen_mode_env_value(want_minimal));
 
@@ -417,6 +431,23 @@ mod tests {
     }
 
     #[test]
+    fn relaunch_never_replays_launch_literals_or_consumed_streams() {
+        let marker = uuid::Uuid::new_v4().to_string();
+        let argv = args(&[
+            "fuigo",
+            "--api-key",
+            &marker,
+            &format!("--auth-token={marker}"),
+            "--api-key-file=-",
+            "--auth-token-file",
+            "/dev/stdin",
+            "--debug",
+        ]);
+        let rebuilt = build_screen_mode_relaunch_args(argv, "id", true);
+        assert!(as_strs(&rebuilt) == ["--debug", "--resume", "id", "--minimal"]);
+    }
+
+    #[test]
     fn adds_minimal_and_resume() {
         let out = build_screen_mode_relaunch_args(args(&["fuigo", "--no-leader"]), "abc", true);
         assert_eq!(
@@ -579,6 +610,21 @@ mod tests {
             as_strs(&out),
             vec!["--no-leader", "--resume", "sid", "--minimal"]
         );
+    }
+
+    #[test]
+    fn strips_negative_resume_ranks() {
+        for (resume, minimal, mode) in [
+            (&["-r", "-2"][..], true, "--minimal"),
+            (&["--resume=-1"][..], false, "--fullscreen"),
+        ] {
+            let out = build_screen_mode_relaunch_args(
+                args(&[&["fuigo"][..], resume, &["--no-leader"]].concat()),
+                "sid",
+                minimal,
+            );
+            assert_eq!(as_strs(&out), vec!["--no-leader", "--resume", "sid", mode]);
+        }
     }
 
     #[test]

@@ -8,6 +8,29 @@
 
 use std::time::Duration;
 
+use fuigo_shell::leader::{PairRef, RemoteDisplay};
+
+pub const MACHINE_DELIVERY_CHECKBOX: &str = "Deliver messages from this machine without asking";
+pub const MACHINE_DELIVERY_WARNING: &str = "The other machine’s agent can then have this session read files in its folder and send them back without asking you. This can spend money even while you’re away. This applies to every opted-in session here. Sessions that can run commands or edit files without asking still hold messages. For now, only sessions with a limited set of reading and messaging tools can receive them automatically.";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MachineChoice {
+    pub pair: PairRef,
+    pub generation: u64,
+    pub enabled: bool,
+}
+
+impl MachineChoice {
+    pub fn checkbox(&self) -> String {
+        let marker = if self.enabled { 'x' } else { ' ' };
+        format!("[{marker}] {MACHINE_DELIVERY_CHECKBOX}")
+    }
+
+    pub fn warning(&self) -> &'static str {
+        MACHINE_DELIVERY_WARNING
+    }
+}
+
 /// Fixed label of every preview row: it says where the text came from.
 pub const PEER_ROW_LABEL: &str = "Message from another session";
 /// Fixed sentence of the hold dialog.
@@ -52,7 +75,7 @@ pub(crate) fn force_peer_ui_for_test(on: bool) -> FlagGuard {
     FlagGuard(FLAG_OVERRIDE.with(|c| c.replace(Some(on))))
 }
 
-/// `features.peer_messaging` as the TUI sees it: requirements pin, environment, user config, default off.
+/// `features.peer_messaging` as the TUI sees it: requirements pin, environment, user config, default on.
 /// (The remote tier is not read by the pager; a remote-only enablement leaves the TUI in today's shape.)
 pub fn peer_ui_enabled() -> bool {
     #[cfg(test)]
@@ -203,9 +226,36 @@ pub fn preview_row_for_wrapped(wrapped: &str) -> Option<String> {
     parse_delivered(wrapped).map(|m| preview_row_text(&m))
 }
 
+pub fn preview_row_for_peer_record(wrapped: &str) -> Option<String> {
+    let row = preview_row_for_wrapped(wrapped)?;
+    let from = wrapped
+        .split_once("<cross-session-message")
+        .and_then(|(_, tail)| tail.split_once('>'))
+        .and_then(|(outer, _)| attr(outer, "from"))
+        .map(unescape_entities);
+    match from.as_deref().and_then(|from| {
+        fuigo_shell::leader::parse_remote_target(from)
+            .ok()
+            .flatten()
+    }) {
+        Some((pair, address)) => {
+            let remote =
+                fuigo_shell::leader::machine_peer_display(pair, &address).unwrap_or_else(|| {
+                    RemoteDisplay {
+                        pair,
+                        label: String::new(),
+                    }
+                });
+            Some(format!("{} · {row}", remote.heading()))
+        }
+        _ => Some(row),
+    }
+}
+
 /// One held message, as the hold row and the dialog show it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerHold {
+    pub remote: Option<RemoteDisplay>,
     pub message_id: String,
     pub from_name: String,
     pub from_ref: String,
@@ -338,6 +388,15 @@ pub fn held_row_text(h: &PeerHold, now_secs: u64) -> String {
         ref_field(&h.from_ref),
         h.reasons_text()
     );
+    if let Some(remote) = &h.remote {
+        s = format!("{} · {s}", remote.heading());
+        if let Some(detail) = &h.detail
+            && !h.reasons.iter().any(|r| r == "sender_denied")
+        {
+            s.push_str("; ");
+            s.push_str(&text_field(detail, LINE_COLS));
+        }
+    }
     if let Some(d) = h.denial_text(LINE_COLS) {
         s.push_str("; ");
         s.push_str(&d);
@@ -565,6 +624,13 @@ impl PeerHoldDialog {
             ),
             width,
         )];
+        if let Some(remote) = &h.remote {
+            v.insert(0, fit_line(&remote.heading(), width));
+            v.insert(
+                1,
+                fit_line("Delivery can start a paid turn and use tools.", width),
+            );
+        }
         v.push(q("Sender mode (its claim): ", &h.sender_mode, REASON_COLS));
         // 12b: the wire does not carry this session's own mode or the body; an empty field is left out, never invented.
         if !h.own_mode.is_empty() {

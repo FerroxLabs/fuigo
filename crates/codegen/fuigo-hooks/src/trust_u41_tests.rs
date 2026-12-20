@@ -13,7 +13,8 @@ fn project_hook(root: &Path) -> HookSpec {
     std::fs::create_dir_all(&claude).unwrap();
     let settings = claude.join("settings.json");
     std::fs::write(&settings, GUARD).unwrap();
-    let (registry, errors) = load_hooks_from_sources(&[], &[HookSource::SettingsFile(&settings)]);
+    let (registry, errors) =
+        load_hooks_from_sources(&[], &[HookSource::SettingsFile(&settings)], Path::new("/"));
     assert!(errors.is_empty());
     let hooks = registry.hooks_for(HookEventName::PreToolUse);
     assert_eq!(hooks.len(), 1);
@@ -62,7 +63,8 @@ fn user_and_global_hooks_keep_their_bare_name() {
     let dir = tempfile::tempdir().unwrap();
     let settings = dir.path().join("g.json");
     std::fs::write(&settings, GUARD).unwrap();
-    let (registry, _) = load_hooks_from_sources(&[HookSource::SettingsFile(&settings)], &[]);
+    let (registry, _) =
+        load_hooks_from_sources(&[HookSource::SettingsFile(&settings)], &[], Path::new("/"));
     let g = registry.hooks_for(HookEventName::PreToolUse)[0].clone();
     assert!(g.name.starts_with("global/"));
     assert_eq!(disable_key(&g), g.name);

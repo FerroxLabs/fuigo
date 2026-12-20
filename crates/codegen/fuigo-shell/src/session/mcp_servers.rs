@@ -18,7 +18,28 @@ use fuigo_mcp::servers as inner;
 
 pub(crate) use crate::session::mcp_admission::AdmittedMcpLaunch;
 
-fn resolve_overrides(
+/// Capture project provenance at admission, then read the live verdict at spawn.
+pub(crate) fn stdio_start_check(
+    cwd: std::path::PathBuf,
+    launches: &[AdmittedMcpLaunch],
+    mut owned: std::collections::HashSet<String>,
+) -> inner::DeferredStartCheck {
+    for launch in launches {
+        if crate::util::config::mcp_approvals::is_from_folder(launch.server()) {
+            owned.insert(launch.name().to_owned());
+        }
+    }
+    std::sync::Arc::new(move |server| {
+        if owned.contains(server) && !crate::agent::folder_trust::project_scope_allowed(&cwd) {
+            return Some("the folder that defines it is no longer trusted".to_string());
+        }
+        crate::util::config::disabled_mcp_server_names(&cwd)
+            .contains(server)
+            .then(|| "the server is disabled".to_string())
+    })
+}
+
+pub(crate) fn resolve_overrides(
     server_name: &str,
     cwd: Option<&Path>,
 ) -> Option<inner::McpClientTimeoutOverrides> {
@@ -78,14 +99,24 @@ pub(crate) async fn start_mcp_server(
 ) -> Result<inner::McpClient, inner::McpError> {
     let overrides = resolve_overrides(admitted.name(), cwd);
     let oauth = admitted.oauth(byo_config).cloned();
-    inner::start_mcp_server(
+    let digest = launch_digest(&admitted);
+    let client = inner::start_mcp_server(
         admitted.into_server(),
         overrides.as_ref(),
         meta_config,
         oauth.as_ref(),
         ctx,
     )
-    .await
+    .await?;
+    if let Some(digest) = digest {
+        client.set_launch_digest(digest);
+    }
+    Ok(client)
+}
+
+/// R-149 (1): the admission-stamp digest an admitted launch carries; it travels with the client built from it.
+fn launch_digest(admitted: &AdmittedMcpLaunch) -> Option<String> {
+    crate::util::config::mcp_approvals::read_stamp(admitted.server()).map(|stamp| stamp.digest)
 }
 
 /// Build all pending MCP clients for one init pass as a single merged list.
@@ -154,7 +185,11 @@ pub(crate) async fn start_mcp_servers(
             }
         }
     }
-    inner::start_mcp_servers(
+    let digests: HashMap<String, String> = mcp_servers
+        .iter()
+        .filter_map(|s| Some((s.name().to_string(), launch_digest(s)?)))
+        .collect();
+    let results = inner::start_mcp_servers(
         mcp_servers
             .into_iter()
             .map(AdmittedMcpLaunch::into_server)
@@ -164,5 +199,11 @@ pub(crate) async fn start_mcp_servers(
         &oauth_map,
         ctx,
     )
-    .await
+    .await;
+    for client in results.iter().flatten() {
+        if let Some(digest) = digests.get(client.server_name()) {
+            client.set_launch_digest(digest.clone());
+        }
+    }
+    results
 }

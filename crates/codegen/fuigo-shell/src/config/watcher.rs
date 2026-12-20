@@ -54,7 +54,7 @@ impl notify::Watcher for AccessFilteredWatcher {
 }
 
 /// `new_debouncer` equivalent that builds the debouncer on top of [`AccessFilteredWatcher`] instead of the raw `RecommendedWatcher`.
-fn new_filtered_debouncer<F: notify_debouncer_mini::DebounceEventHandler>(
+pub(crate) fn new_filtered_debouncer<F: notify_debouncer_mini::DebounceEventHandler>(
     timeout: Duration,
     event_handler: F,
 ) -> Result<Debouncer<AccessFilteredWatcher>, notify::Error> {

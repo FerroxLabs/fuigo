@@ -34,6 +34,45 @@ pub enum HeadlessPrompt {
 }
 
 impl HeadlessPrompt {
+    pub fn from_launch(args: &crate::app::PagerArgs) -> anyhow::Result<Option<Self>> {
+        use base64::Engine as _;
+        use fuigo_shell::session::placeholder_images::{
+            MAX_PLACEHOLDER_IMAGE_BYTES, load_canonical_placeholder_image,
+        };
+
+        let prompt = Self::from_args(
+            args.single.as_deref(),
+            args.prompt_json.as_deref(),
+            args.prompt_file.as_deref(),
+        )?;
+        if args.images.is_empty() {
+            return Ok(prompt);
+        }
+        let mut blocks = prompt
+            .ok_or_else(|| anyhow::anyhow!("--image requires a prompt"))?
+            .into_content_blocks();
+        for path in &args.images {
+            let error =
+                |e: &dyn std::fmt::Display| anyhow::anyhow!("--image '{}': {e}", path.display());
+            let canonical = dunce::canonicalize(path).map_err(|e| error(&e))?;
+            let parent = canonical
+                .parent()
+                .ok_or_else(|| error(&"expected an image file"))?;
+            let loaded = load_canonical_placeholder_image(
+                &canonical,
+                &[parent.to_owned()],
+                MAX_PLACEHOLDER_IMAGE_BYTES,
+            )
+            .map_err(|e| error(&e))?;
+            let data = base64::engine::general_purpose::STANDARD.encode(loaded.data);
+            blocks.push(acp::ContentBlock::Image(
+                acp::ImageContent::new(data, loaded.mime_type)
+                    .uri(format!("file://{}", canonical.display())),
+            ));
+        }
+        Ok(Some(Self::Blocks(blocks)))
+    }
+
     /// Build from mutually-exclusive CLI prompt args. `None` means interactive mode.
     pub fn from_args(
         single: Option<&str>,
@@ -135,7 +174,7 @@ fn parse_prompt_json(json_str: &str) -> anyhow::Result<Vec<acp::ContentBlock>> {
 }
 
 /// Parse a comma-separated list into a vec, or None if empty.
-pub(crate) fn parse_comma_list(s: Option<&str>) -> Option<Vec<String>> {
+pub fn parse_comma_list(s: Option<&str>) -> Option<Vec<String>> {
     s.and_then(|s| {
         let v: Vec<String> = s
             .split(',')
@@ -272,6 +311,36 @@ pub(crate) fn apply_agent_flag(
 #[cfg(test)]
 mod bom_tests {
     use super::*;
+
+    #[test]
+    fn image_flag_appends_image_blocks_with_file_uri() {
+        use crate::app::cli::PagerArgs;
+        use clap::Parser as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.png");
+        image::RgbImage::new(1, 1).save(&path).unwrap();
+        let file = path.to_str().unwrap();
+        let args =
+            PagerArgs::try_parse_from(["fuigo", "-p", "look", "--image", file, "--image", file])
+                .unwrap();
+        let blocks = HeadlessPrompt::from_launch(&args)
+            .unwrap()
+            .unwrap()
+            .into_content_blocks();
+        assert!(matches!(&blocks[0], acp::ContentBlock::Text(text) if text.text == "look"));
+        assert_eq!(blocks.len(), 3);
+        for block in &blocks[1..] {
+            let acp::ContentBlock::Image(image) = block else {
+                panic!("expected image")
+            };
+            assert_eq!(image.mime_type, "image/png");
+            assert_eq!(
+                image.uri.as_deref(),
+                Some(format!("file://{}", dunce::canonicalize(&path).unwrap().display()).as_str())
+            );
+            assert!(!image.data.is_empty());
+        }
+    }
 
     const BOM: &str = "\u{feff}";
 

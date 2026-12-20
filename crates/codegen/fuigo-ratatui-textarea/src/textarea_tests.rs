@@ -6730,3 +6730,54 @@ fn text_revision_changes_on_text_edits_and_not_on_cursor_moves() {
     t.set_text("other");
     assert_ne!(t.text_revision(), r0);
 }
+
+#[test]
+fn mark_follows_the_text_through_undo_redo_kill_and_yank() {
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let mut t = TextArea::new();
+    t.set_text("spoken words");
+    t.set_cursor(12);
+    t.set_mark(1);
+    t.input(ctrl('u'));
+    t.set_mark(0);
+    assert_eq!((t.text(), t.mark()), ("", 0));
+    t.input(ctrl('y'));
+    assert_eq!(
+        (t.text(), t.mark()),
+        ("spoken words", 1),
+        "yank brings the mark back"
+    );
+    t.input(ctrl('u'));
+    t.set_mark(0);
+    assert!(t.undo());
+    assert_eq!(
+        (t.text(), t.mark()),
+        ("spoken words", 1),
+        "undo brings the mark back"
+    );
+    assert!(t.redo());
+    assert_eq!(
+        (t.text(), t.mark()),
+        ("", 0),
+        "redo restores the unmarked state"
+    );
+    t.set_text("x");
+    assert_eq!(t.mark(), 0, "set_text clears the mark");
+
+    // Typed text over a whole-text selection drops the mark; over part of it the mark stays.
+    t.set_text("spoken");
+    t.set_mark(1);
+    t.set_selection(0, 3);
+    t.input(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    assert_eq!((t.text(), t.mark()), ("aken", 1));
+    t.set_selection(0, 4);
+    t.input(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+    assert_eq!((t.text(), t.mark()), ("b", 0));
+
+    // Unmarked kills yank as before.
+    t.set_text("typed");
+    t.set_cursor(5);
+    t.input(ctrl('u'));
+    t.input(ctrl('y'));
+    assert_eq!((t.text(), t.mark()), ("typed", 0));
+}

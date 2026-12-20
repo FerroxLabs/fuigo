@@ -137,7 +137,7 @@ pub(crate) fn validate_deny_glob(glob: &str) -> anyhow::Result<()> {
 }
 
 /// Push `c` as a regex literal, escaping it when it is a regex metacharacter.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, feature = "enforce", unix)))]
 fn push_escaped_regex_literal(out: &mut String, c: char) {
     if matches!(
         c,
@@ -149,7 +149,7 @@ fn push_escaped_regex_literal(out: &mut String, c: char) {
 }
 
 /// Regex-escape every character of a literal path segment.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, feature = "enforce", unix)))]
 fn escape_regex_literal_str(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
@@ -162,7 +162,7 @@ fn escape_regex_literal_str(s: &str) -> String {
 /// Dialect: `**/`->`(.*/)?`, `**`->`.*`, `*`->`[^/]*`, `?`->`[^/]`.
 /// `[...]` classes are copied, with a leading `!`/`^` becoming regex negation `[^…]`; all other literal text is regex-escaped.
 /// Only the class subset `validate_deny_glob` accepts reaches here, so it always matches globset.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, feature = "enforce", unix)))]
 fn glob_tail_to_regex(tail: &str) -> String {
     let mut out = String::new();
     let mut chars = tail.chars().peekable();
@@ -250,7 +250,7 @@ fn glob_to_seatbelt_regexes(workspace: &Path, glob: &str) -> Vec<String> {
 /// The anchored Seatbelt regex body for the glob `tail` below the one spelling `root`, with no
 /// aliasing: the caller decides which spellings of the root to cover. `None` for a root that is
 /// not UTF-8.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, feature = "enforce", unix)))]
 pub(crate) fn anchored_glob_regex(root: &Path, tail: &str) -> Option<String> {
     let escaped_root = escape_regex_literal_str(root.to_str()?);
     // Avoid a double slash when the root is `/`.
@@ -260,7 +260,7 @@ pub(crate) fn anchored_glob_regex(root: &Path, tail: &str) -> Option<String> {
 
 /// Wrap a finished regex body in a Seatbelt `(regex #"…")` filter, escaping the SBPL string delimiter and rejecting control chars.
 /// Fail-closed: returns `None` for an inexpressible pattern so the caller errors rather than emitting a rule that silently targets the wrong path.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, feature = "enforce", unix)))]
 pub(crate) fn seatbelt_regex_filter(regex: &str) -> Option<String> {
     if regex.chars().any(|c| c.is_control()) {
         return None;

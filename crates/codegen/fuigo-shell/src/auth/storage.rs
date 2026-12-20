@@ -55,6 +55,16 @@ fn resolve_auth_json_path(fuigo_auth_path: Option<String>, fuigo_home: &Path) ->
 }
 
 pub fn read_auth_json(auth_file: &Path) -> std::io::Result<AuthStore> {
+    read_auth_json_with(auth_file, true)
+}
+
+/// [`read_auth_json`] for a caller that takes the store's contents as proof of a sign-out: a blank file (a crash or
+/// disk-full artifact; every sign-out writes at least `{}`) is an `InvalidData` error here, never an empty store.
+pub(crate) fn read_auth_json_strict(auth_file: &Path) -> std::io::Result<AuthStore> {
+    read_auth_json_with(auth_file, false)
+}
+
+fn read_auth_json_with(auth_file: &Path, blank_is_empty: bool) -> std::io::Result<AuthStore> {
     let mut file = File::open(auth_file)?;
     let mut contents = String::new();
     file.read_to_string(&mut contents)?;
@@ -72,6 +82,12 @@ pub fn read_auth_json(auth_file: &Path) -> std::io::Result<AuthStore> {
     // Empty files are valid (recover from prior crash/partial write).
     let trimmed = contents.trim();
     if trimmed.is_empty() {
+        if !blank_is_empty {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "auth.json is blank",
+            ));
+        }
         return Ok(AuthStore::new());
     }
 
@@ -202,6 +218,20 @@ fn write_auth_json_with(
     auth_store: &AuthStore,
     atomic: fn(&Path, &AuthStore) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    if let Some(launch) = super::launch_credential()
+        && auth_store.values().any(|auth| {
+            launch.contains(&auth.key)
+                || auth
+                    .refresh_token
+                    .as_deref()
+                    .is_some_and(|token| launch.contains(token))
+        })
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Launch credentials cannot be saved.",
+        ));
+    }
     match atomic(auth_file, auth_store) {
         Err(e) if e.kind() == std::io::ErrorKind::StorageFull => {
             tracing::warn!(
@@ -525,8 +555,9 @@ fn store_api_key_locked(path: &Path, api_key: &str, _flock: &AuthFileLock) -> st
 
 /// Remove the `fuigo::api_key` scope from auth.json.
 ///
-/// Same locking as [`store_api_key`]: the cross-process lock is held from the read through the write (or the delete
-/// of the emptied file), bounded by `AUTH_LOCK_TIMEOUT`, and never skipped. Nothing to clear when auth.json is absent.
+/// Same locking as [`store_api_key`]: the cross-process lock is held from the read through the write, bounded by
+/// `AUTH_LOCK_TIMEOUT`, and never skipped. Nothing to clear when auth.json is absent. An emptied store is written as
+/// `{}`, never deleted, so another process still sees a sign-out done earlier.
 pub fn clear_api_key(fuigo_home: &Path) -> std::io::Result<()> {
     let path = auth_json_path(fuigo_home);
     if !path.exists() {
@@ -562,22 +593,19 @@ fn clear_api_key_locked(path: &Path, _flock: &AuthFileLock) -> std::io::Result<(
     let _state = auth_state_lock();
     // Only a missing file is "already cleared": an unreadable or unparsable store may still hold the key, and the
     // caller drops its in-memory copy only on `Ok`.
-    let mut map = match read_auth_json(path) {
+    // Strict: a blank file is never rewritten as `{}` (which other processes read as a sign-out).
+    let mut map = match read_auth_json_strict(path) {
         Ok(map) => map,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        // A blank file holds no key: clear it in memory too, write nothing.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData && read_auth_json(path).is_ok() => {
+            return Ok(());
+        }
         Err(e) => return Err(e),
     };
     map.remove(API_KEY_SCOPE);
-    if map.is_empty() {
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    } else {
-        write_auth_json(path, &map)?;
-    }
-    Ok(())
+    // Written even when empty: a deleted file would read as a disk glitch and hide an earlier sign-out (R-96).
+    write_auth_json(path, &map)
 }
 
 /// A temp file left by a crash is only removed by logout once it is older than this, so a write in flight in another

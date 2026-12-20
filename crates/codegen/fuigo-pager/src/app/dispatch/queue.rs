@@ -78,7 +78,7 @@ pub(super) fn push_server_queue_echo(
     agent_id: AgentId,
     session_id: &str,
     prompt_id: &str,
-    text: &str,
+    text: fuigo_shell::extensions::prompt_meta::PromptText,
     kind: &str,
 ) {
     app.push_optimistic_prompt_echo(session_id, prompt_id, text, kind);
@@ -262,7 +262,7 @@ pub(crate) fn maybe_release_queued_prompt_into_turn(
         agent.session.session_id.as_ref().map(|s| s.0.as_ref()),
         Some(serde_json::json!({
             "remaining_in_queue": agent.session.pending_prompts.len(),
-            "prompt_len": queued.text.len(),
+            "prompt_len": queued.text.text.len(),
         })),
     );
     super::interject::dispatch_interject_on(app, id, queued.text, queued.images)
@@ -273,6 +273,16 @@ pub(crate) fn maybe_release_queued_prompt_into_turn(
 ///
 /// `notices` is `AppView::pending_image_notices`: a queued image that cannot be read is reported there.
 pub(super) fn maybe_drain_queue(agent: &mut AgentView, notices: &mut Vec<String>) -> QueueDrain {
+    // Keep side questions in queue order until the history snapshot has finished.
+    if (agent.btw_history_pending || agent.btw_history_retry)
+        && agent
+            .session
+            .pending_prompts
+            .front()
+            .is_some_and(|row| row.kind == crate::app::agent::QueueEntryKind::SideQuestion)
+    {
+        return QueueDrain::blocked();
+    }
     let mut effects = drain_front_side_questions(agent);
     let mut drain = maybe_drain_queue_rows(agent, notices);
     effects.append(&mut drain.effects);
@@ -319,8 +329,9 @@ fn send_held_side_question(
 ) -> Vec<Effect> {
     let question = row
         .text
+        .text
         .strip_prefix("/btw ")
-        .unwrap_or(&row.text)
+        .unwrap_or(&row.text.text)
         .to_owned();
     super::notes::start_side_question(
         agent,
@@ -350,6 +361,18 @@ fn maybe_drain_queue_rows(agent: &mut AgentView, notices: &mut Vec<String>) -> Q
 
     if !agent.session.state.is_idle() {
         log_blocked("turn_running", sid);
+        return QueueDrain::blocked();
+    }
+    // A plan under review is the user's to resolve: a turn started now would end by closing it (notes and composer
+    // dropped, the shell told `cancelled`, which starts a revise). The row waits; an abandon drains it, approve and
+    // revise start a turn whose end does. A review the shell is still restoring after a load holds the same way, and so
+    // does the `plan-resume-*` turn a restored review's decision starts, until its end.
+    if agent.plan_approval_view.is_some()
+        || agent.parked_plan_request.is_some()
+        || agent.plan_review_restoring
+        || agent.plan_resume_pending
+    {
+        log_blocked("plan_review_open", sid);
         return QueueDrain::blocked();
     }
     // Hold the drain during an in-flight model switch
@@ -428,7 +451,7 @@ fn maybe_drain_queue_rows(agent: &mut AgentView, notices: &mut Vec<String>) -> Q
         Some(serde_json::json!({
             "kind": queued.kind.as_label(),
             "remaining_in_queue": agent.session.pending_prompts.len(),
-            "prompt_len": queued.text.len(),
+            "prompt_len": queued.text.text.len(),
         })),
     );
     // qtrace: a local drip-feed drain promotes this prompt to the running turn client-side (renders a scrollback block and sets current_prompt_id)
@@ -441,7 +464,7 @@ fn maybe_drain_queue_rows(agent: &mut AgentView, notices: &mut Vec<String>) -> Q
         remaining = agent.session.pending_prompts.len(),
         shared_queue_len = agent.shared_queue.len(),
         session = session_id.0.as_ref(),
-        text = %queued.text.chars().take(48).collect::<String>(),
+        text = %queued.text.text.chars().take(48).collect::<String>(),
         "draining prompt LOCALLY as a new running turn",
     );
 
@@ -480,14 +503,14 @@ fn maybe_drain_queue_rows(agent: &mut AgentView, notices: &mut Vec<String>) -> Q
                 (first_idx, last_id, all_ids)
             } else {
                 let block = if is_skill {
-                    RenderBlock::skill_prompt(&queued.text)
+                    RenderBlock::skill_prompt(&queued.text.text)
                 } else if !queued.skill_token_ranges.is_empty() {
                     RenderBlock::user_prompt_with_skill_tokens(
-                        &queued.text,
+                        &queued.text.text,
                         queued.skill_token_ranges.clone(),
                     )
                 } else {
-                    RenderBlock::user_prompt(&queued.text)
+                    RenderBlock::user_prompt(&queued.text.text)
                 };
                 let id = agent.scrollback.push_block(block);
                 (agent.scrollback.len().saturating_sub(1), id, vec![id])
@@ -509,7 +532,7 @@ fn maybe_drain_queue_rows(agent: &mut AgentView, notices: &mut Vec<String>) -> Q
                 });
                 agent.remember_sent_prompt_attachments(
                     &combined_entries,
-                    &queued.text,
+                    &queued.text.text,
                     &queued.images,
                     &queued.chip_elements,
                 );
@@ -524,11 +547,12 @@ fn maybe_drain_queue_rows(agent: &mut AgentView, notices: &mut Vec<String>) -> Q
                 // Annotate the first text block's meta with the display text
                 // The pager can then reconstruct the clean prompt on session restore (replay)
                 // Without the annotation, replay shows the raw skill instructions instead of the user-facing display text
+                queued.text.stamp(&mut blocks);
                 if let Some(acp::ContentBlock::Text(tb)) = blocks.first_mut() {
                     let map = tb.meta.get_or_insert_with(acp::Meta::new);
                     map.insert(
                         user_prompt_meta::DISPLAY_TEXT.into(),
-                        serde_json::Value::String(queued.text),
+                        serde_json::Value::String(queued.text.text),
                     );
                     if is_skill {
                         map.insert(
@@ -554,7 +578,7 @@ fn maybe_drain_queue_rows(agent: &mut AgentView, notices: &mut Vec<String>) -> Q
                 // Orphans come from a paste in a previous session and the like
                 // Token ranges are not stamped here: the builder rewrites the text (placeholder stripping), which would shift byte offsets
                 let build = crate::prompt_images::build_content_blocks_with_workspace_report(
-                    queued.text,
+                    queued.text.text.clone(),
                     queued.images,
                     Some(std::path::Path::new(&agent.session.cwd)),
                 );
@@ -572,6 +596,7 @@ fn maybe_drain_queue_rows(agent: &mut AgentView, notices: &mut Vec<String>) -> Q
                     let map = tb.meta.get_or_insert_with(acp::Meta::new);
                     fuigo_prompt_queue::stamp_combined_display_texts(map, &combined_segs);
                 }
+                queued.text.stamp(&mut blocks);
                 vec![Effect::SendPromptBlocks {
                     agent_id,
                     session_id,
@@ -581,13 +606,12 @@ fn maybe_drain_queue_rows(agent: &mut AgentView, notices: &mut Vec<String>) -> Q
             } else if multi {
                 // Stamp combinedDisplayTexts so reload paints multi-bubble
                 // No skillTokenRanges: dequeue_combined_prompt clears them on every combined drain (multi paints plain per-segment bubbles)
-                let mut tb = acp::TextContent::new(queued.text);
-                let map = tb.meta.get_or_insert_with(acp::Meta::new);
-                fuigo_prompt_queue::stamp_combined_display_texts(map, &combined_segs);
+                let mut meta = acp::Meta::new();
+                fuigo_prompt_queue::stamp_combined_display_texts(&mut meta, &combined_segs);
                 vec![Effect::SendPromptBlocks {
                     agent_id,
                     session_id,
-                    blocks: vec![acp::ContentBlock::Text(tb)],
+                    blocks: vec![queued.text.into_block(Some(meta))],
                     prompt_id,
                 }]
             } else {
@@ -618,7 +642,7 @@ fn maybe_drain_queue_rows(agent: &mut AgentView, notices: &mut Vec<String>) -> Q
                 .scrollback
                 .push_block(RenderBlock::session_event(SessionEvent::CompactStarted));
 
-            let user_context = crate::slash::parse_invocation(&queued.text).and_then(|inv| {
+            let user_context = crate::slash::parse_invocation(&queued.text.text).and_then(|inv| {
                 let args = inv.args.trim();
                 if inv.token == "compact" && !args.is_empty() {
                     Some(args.to_string())
@@ -654,7 +678,7 @@ fn maybe_drain_queue_rows(agent: &mut AgentView, notices: &mut Vec<String>) -> Q
                 effects: vec![Effect::SendBashCommand {
                     agent_id,
                     session_id,
-                    command: queued.text,
+                    command: queued.text.text,
                     prompt_id,
                 }],
                 page_flip_entry: None,
@@ -675,23 +699,27 @@ fn maybe_drain_queue_rows(agent: &mut AgentView, notices: &mut Vec<String>) -> Q
             agent.session.current_prompt_id = Some(prompt_id.clone());
             let prompt_entry_id = agent
                 .scrollback
-                .push_block(RenderBlock::cron_prompt(&queued.text));
+                .push_block(RenderBlock::cron_prompt(&queued.text.text));
             agent.turn_started_at = Some(Instant::now());
 
             let prompt_idx = agent.scrollback.len().saturating_sub(1);
             let flip = page_flip_on_send();
             agent.scrollback.follow_new_turn(Some(prompt_idx), flip);
 
-            let framed_text = format_cron_prompt(
-                &queued.text,
-                queued.task_id.as_deref().unwrap_or("unknown"),
-                queued.human_schedule.as_deref().unwrap_or("unknown"),
-            );
+            let framed_text = if queued.file_fire {
+                queued.text.text.clone()
+            } else {
+                format_cron_prompt(
+                    &queued.text.text,
+                    queued.task_id.as_deref().unwrap_or("unknown"),
+                    queued.human_schedule.as_deref().unwrap_or("unknown"),
+                )
+            };
 
             let mut meta_map = serde_json::Map::new();
             meta_map.insert(
                 user_prompt_meta::DISPLAY_TEXT.into(),
-                serde_json::Value::String(queued.text),
+                serde_json::Value::String(queued.text.text),
             );
             meta_map.insert(
                 user_prompt_meta::DISPLAY_AS_CRON.into(),
@@ -953,7 +981,7 @@ pub(crate) fn arm_send_now_and_paint(agent: &mut AgentView, id: &str, new_text: 
 pub(crate) fn apply_turn_start_shim(
     agent: &mut AgentView,
     prompt_id: String,
-    text: Option<String>,
+    text: Option<fuigo_shell::extensions::prompt_meta::PromptText>,
     kind: &str,
     combined_texts: Option<Vec<String>>,
 ) -> Option<EntryId> {
@@ -963,6 +991,7 @@ pub(crate) fn apply_turn_start_shim(
     // `attached_as_viewer` must then flip back to true even if this pane has sent prompts before (the flag is not a one-way latch)
     // That drives `handle_prompt_complete` and the viewer chrome correctly
     let adopted_from_other_client = !agent.is_self_originated_prompt(&prompt_id);
+    let display_text = text.as_ref().map(|prompt| prompt.as_str());
     // Sticky pin and still-armed send-now expect (not cleared on adopt; the cancel rail may still need it)
     // Either covers adopt-before-cancel
     let skip_entry_top = agent
@@ -985,7 +1014,7 @@ pub(crate) fn apply_turn_start_shim(
         skip_entry_top,
         prev_current_prompt_id = agent.session.current_prompt_id.as_deref().unwrap_or(""),
         shared_queue_len = agent.shared_queue.len(),
-        text = %text.as_deref().unwrap_or("").chars().take(48).collect::<String>(),
+        text = %display_text.unwrap_or("").chars().take(48).collect::<String>(),
         "adopting server-driven running turn (turn-start shim)",
     );
     let send_now_paint = agent.send_now_painted_blocks.contains_key(&prompt_id)
@@ -1017,14 +1046,14 @@ pub(crate) fn apply_turn_start_shim(
             agent.bash_turn = true;
             (None, false)
         }
-        "cron" => (text.as_deref().map(RenderBlock::cron_prompt), false),
+        "cron" => (display_text.map(RenderBlock::cron_prompt), false),
         _ if multi_segments.is_some() => (None, true),
-        _ => (text.as_deref().map(RenderBlock::user_prompt), true),
+        _ => (display_text.map(RenderBlock::user_prompt), true),
     };
 
     debug_assert!(
         multi_segments.is_some()
-            || display_block.is_some() == shim_renders_own_user_block(kind, text.as_deref()),
+            || display_block.is_some() == shim_renders_own_user_block(kind, display_text),
         "shim_renders_own_user_block must mirror apply_turn_start_shim's display_block"
     );
 
@@ -1032,8 +1061,8 @@ pub(crate) fn apply_turn_start_shim(
         let (prompt_idx, first_id, last_id, all_ids) =
             paint_or_reuse_combined_user_bubbles(agent, &segments);
         if rewindable {
-            let restore = text.clone().unwrap_or_else(|| {
-                fuigo_prompt_queue::join_texts(segments.iter().map(String::as_str))
+            let restore = text.unwrap_or_else(|| {
+                fuigo_prompt_queue::join_texts(segments.iter().map(String::as_str)).into()
             });
             let earlier = all_ids.into_iter().filter(|id| *id != last_id).collect();
             // An adopted turn arrives with text only, never the original attachments, so a Ctrl+C rewind restores just the joined text
@@ -1067,11 +1096,11 @@ pub(crate) fn apply_turn_start_shim(
                 let RenderBlock::UserPrompt(ub) = &agent.scrollback.entry(idx)?.block else {
                     return None;
                 };
-                if text.as_deref() != Some(ub.text.as_str()) && !edited {
+                if display_text != Some(ub.text.as_str()) && !edited {
                     agent.scrollback.remove_entry(id);
                     // The adoption's text is the one now on screen: the pending echo
                     // must follow it, or the stale paint text would swallow the wrong echo.
-                    match text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                    match display_text.map(str::trim).filter(|t| !t.is_empty()) {
                         Some(fresh) => {
                             agent
                                 .send_now_echo_pending
@@ -1085,8 +1114,7 @@ pub(crate) fn apply_turn_start_shim(
                 }
                 // Drop an unarmed echo's duplicate copy of this prompt
                 // Blocks claimed by other pending send-nows are excluded (identical stacked texts)
-                if let Some((_, dup)) = text
-                    .as_deref()
+                if let Some((_, dup)) = display_text
                     .and_then(|t| trailing_user_prompt_matching(agent, t, claim_interjection))
                     && dup != id
                     && !agent
@@ -1102,7 +1130,7 @@ pub(crate) fn apply_turn_start_shim(
         );
         let reused_echo = map_painted.is_none();
         let already_painted = map_painted.or_else(|| {
-            text.as_deref()
+            display_text
                 .and_then(|t| trailing_user_prompt_matching(agent, t, claim_interjection))
                 // Never claim a block owned by another pending send-now.
                 .filter(|(_, id)| !agent.send_now_painted_blocks.values().any(|(v, _)| v == id))
@@ -1123,14 +1151,16 @@ pub(crate) fn apply_turn_start_shim(
             let id = agent.scrollback.push_block(block);
             (agent.scrollback.len().saturating_sub(1), id)
         };
-        if rewindable && let Some(text) = text {
-            // The rewind restore must match the on-screen (possibly edited) block text, not the adoption's stale mirror text
-            let restore_text = match agent.scrollback.entry(prompt_idx).map(|e| &e.block) {
-                Some(RenderBlock::UserPrompt(ub)) if ub.text != text => ub.text.clone(),
-                _ => text,
-            };
-            // A send-now from this client still holds its images and chips; chip ranges only fit the text they were taken on
-            let (images, chip_elements) = match agent.send_now_attachments.remove(&prompt_id) {
+        if rewindable && let Some(mut text) = text {
+            // Keep the text displayed by the adopted block, including any edit.
+            if let Some(RenderBlock::UserPrompt(ub)) =
+                agent.scrollback.entry(prompt_idx).map(|e| &e.block)
+                && ub.text != text.text
+            {
+                text = text.edited(ub.text.clone());
+            }
+            // A prompt from this client can still carry its attachments and confirmation through adoption.
+            let (images, chip_elements) = match agent.pending_prompt_payloads.remove(&prompt_id) {
                 Some(sent) => {
                     // A block first painted here (no dispatch paint) shows its sent images as sent from the start
                     crate::scrollback::blocks::mark_entry_images_sent(
@@ -1138,7 +1168,8 @@ pub(crate) fn apply_turn_start_shim(
                         prompt_entry_id,
                         &sent.sent_image_numbers,
                     );
-                    let chips = if sent.text == restore_text {
+                    let same_text = sent.text.text == text.text;
+                    let chips = if same_text {
                         sent.chip_elements
                     } else {
                         Vec::new()
@@ -1149,12 +1180,12 @@ pub(crate) fn apply_turn_start_shim(
             };
             agent.remember_sent_prompt_attachments(
                 &[prompt_entry_id],
-                &restore_text,
+                &text.text,
                 &images,
                 &chip_elements,
             );
             agent.session.in_flight_prompt = Some(crate::app::agent::InFlightPrompt {
-                text: restore_text,
+                text,
                 images,
                 scrollback_entry: prompt_entry_id,
                 combined_scrollback_entries: Vec::new(),
@@ -1183,8 +1214,8 @@ pub(crate) fn apply_turn_start_shim(
     };
 
     agent.turn_started_at = Some(Instant::now());
-    // The turn started: a send-now payload the branches above did not adopt has nothing left to restore into
-    agent.send_now_attachments.remove(&prompt_id);
+    // The turn started: a payload the branches above did not adopt has nothing left to restore into
+    agent.pending_prompt_payloads.remove(&prompt_id);
 
     // After the echo-skip above; mirror the live-arm transitions the flush bypasses.
     agent.flush_pending_adoption_updates(&prompt_id);
@@ -1193,6 +1224,7 @@ pub(crate) fn apply_turn_start_shim(
     }
     if let Some(commands) = agent.session.tracker.take_pending_acp_commands() {
         agent.session.available_commands = commands;
+        agent.prompt.disarm_unknown_slash();
         agent.session.available_commands_generation += 1;
     }
     if let Some(tools) = agent.session.tracker.take_pending_acp_tools() {
@@ -1244,18 +1276,22 @@ pub(super) fn dispatch_queue_interject_shared(
     app: &mut AppView,
     id: String,
     expected_version: u64,
-    new_text: Option<String>,
+    new_text: Option<fuigo_shell::extensions::prompt_meta::PromptText>,
 ) -> Vec<Effect> {
     match active_agent_session_id(app) {
         Some(session_id) => {
             with_active_agent(app, |agent| {
                 // Edited override is user-typed text; keep it Ctrl+R recallable.
                 if let Some(text) = &new_text {
-                    agent.record_prompt_in_history(text);
+                    agent.record_prompt_in_history(&text.text);
                 }
                 agent.release_hook_block_hold();
                 agent.note_self_originated_prompt(&id);
-                arm_send_now_and_paint(agent, &id, new_text.as_deref());
+                arm_send_now_and_paint(
+                    agent,
+                    &id,
+                    new_text.as_ref().map(|prompt| prompt.text.as_str()),
+                );
             });
             vec![Effect::QueueInterject {
                 session_id,
@@ -1368,10 +1404,15 @@ pub(super) fn dispatch_run_edited_queued_command(
         }
     };
     if sends {
+        // Typed text, like `SendPrompt`: a bare `/model <name>` is a command, not a picker pick
+        super::router::set_switch_source(Some("command"));
         effects.extend(super::prompt::dispatch_send_prompt_inner(
-            app, text, /* consume_input */ false, /* literal */ false,
+            app,
+            text.into(),
+            /* consume_input */ false,
             /* is_follow_up */ false,
         ));
+        super::router::set_switch_source(None);
     }
     // The edit lock is released either way, so a command that starts no turn (or a refusal that keeps the row) must not strand the queue
     // This matches the plain save's `DrainQueue`
@@ -1533,7 +1574,10 @@ mod tests {
         ));
         assert!(app.agents[&id].session.state.is_idle());
         assert_eq!(app.agents[&id].session.queue_len(), 2);
-        assert_eq!(app.agents[&id].session.pending_prompts[0].text, "second");
+        assert_eq!(
+            app.agents[&id].session.pending_prompts[0].text.text,
+            "second"
+        );
     }
 
     #[test]
@@ -1558,13 +1602,16 @@ mod tests {
         // Turn ends: drains "second" (front, not being edited) plus FetchBilling
         let effects = dispatch(end_turn(), &mut app);
         assert_eq!(effects.len(), 2);
-        assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text == "second"));
+        assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text.text == "second"));
         assert!(matches!(
             &effects[1],
             Effect::FetchBilling { silent: true, .. }
         ));
         assert_eq!(app.agents[&id].session.queue_len(), 1);
-        assert_eq!(app.agents[&id].session.pending_prompts[0].text, "third");
+        assert_eq!(
+            app.agents[&id].session.pending_prompts[0].text.text,
+            "third"
+        );
     }
 
     // Edited row that resolved to a pager builtin
@@ -1594,6 +1641,7 @@ mod tests {
                 owner: None,
                 last_editor: None,
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: "what is the default".into(),
                 position: 0,
                 combined_texts: None,
@@ -1605,6 +1653,27 @@ mod tests {
             id: "p1".into(),
             expected_version: 2,
         })
+    }
+
+    #[test]
+    fn an_edited_queued_bare_model_switch_reports_command() {
+        let mut app = test_app_with_agent();
+        let id = AgentId(0);
+        let model_id = acp::ModelId::new(std::sync::Arc::from("plain-x"));
+        let info = acp::ModelInfo::new(model_id.clone(), "Plain X".to_string());
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .session
+            .models
+            .available
+            .insert(model_id, info);
+        let effects = run_edited_queued_command(&mut app, 0, None, "/model plain-x");
+        let source = effects.iter().find_map(|e| match e {
+            Effect::SwitchModel { source, .. } => Some(*source),
+            _ => None,
+        });
+        assert_eq!(source, Some("command"), "{effects:?}");
     }
 
     #[test]
@@ -1666,7 +1735,7 @@ mod tests {
         assert!(
             matches!(
                 effects.as_slice(),
-                [Effect::SendBtw { .. }, Effect::SendPrompt { text, .. }] if text == "behind"
+                [Effect::SendBtw { .. }, Effect::SendPrompt { text, .. }] if text.text == "behind"
             ),
             "expected the command then the next row's turn"
         );
@@ -1753,7 +1822,7 @@ mod tests {
 
         assert!(effects.is_empty());
         assert_eq!(
-            app.agents[&id].session.pending_prompts[0].text, "what is the default",
+            app.agents[&id].session.pending_prompts[0].text.text, "what is the default",
             "the row survives with its pre-edit text"
         );
         assert!(last_system_text(&app, id).contains("already in fullscreen"));
@@ -1772,7 +1841,7 @@ mod tests {
         assert!(
             matches!(
                 effects.as_slice(),
-                [Effect::SendPrompt { text, .. }] if text == "what is the default"
+                [Effect::SendPrompt { text, .. }] if text.text == "what is the default"
             ),
             "expected the kept row to drain"
         );
@@ -1853,7 +1922,7 @@ mod tests {
         // DrainQueue pops and sends
         let effects = dispatch(Action::DrainQueue, &mut app);
         assert_eq!(effects.len(), 1);
-        assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text == "queued"));
+        assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text.text == "queued"));
         assert_eq!(app.agents[&id].session.queue_len(), 0);
     }
 
@@ -1983,7 +2052,7 @@ mod tests {
             ] => {
                 assert_eq!(session_id.0.as_ref(), "test-session");
                 assert_eq!(id, "p1");
-                assert_eq!(new_text, "new body");
+                assert_eq!(new_text.text, "new body");
             }
             other => panic!("expected QueueEdit, got {other:?}"),
         }
@@ -2036,7 +2105,10 @@ mod tests {
                 assert_eq!(session_id.0.as_ref(), "test-session");
                 assert_eq!(id, "p1");
                 assert_eq!(*expected_version, 5);
-                assert_eq!(new_text.as_deref(), Some("edited body"));
+                assert_eq!(
+                    new_text.as_ref().map(|text| text.text.as_str()),
+                    Some("edited body")
+                );
             }
             other => panic!("expected single QueueInterject with newText, got {other:?}"),
         }
@@ -2067,6 +2139,7 @@ mod tests {
             owner: None,
             last_editor: None,
             kind: "prompt".into(),
+            send_as_text: false,
             text: "flush me".into(),
             position: 0,
             combined_texts: None,
@@ -2112,6 +2185,7 @@ mod tests {
             owner: None,
             last_editor: None,
             kind: "prompt".into(),
+            send_as_text: false,
             text: "flush me".into(),
             position: 0,
             combined_texts: None,
@@ -2136,13 +2210,8 @@ mod tests {
         let agent = app.agents.get_mut(&id).unwrap();
         let before = agent.scrollback.len();
 
-        let page_flip_entry = apply_turn_start_shim(
-            agent,
-            "p1".to_string(),
-            Some("ls -la".to_string()),
-            "bash",
-            None,
-        );
+        let page_flip_entry =
+            apply_turn_start_shim(agent, "p1".to_string(), Some("ls -la".into()), "bash", None);
 
         assert!(page_flip_entry.is_none());
         assert!(agent.bash_turn, "bash adoption must set bash_turn");
@@ -2243,13 +2312,7 @@ mod tests {
         let mut app = test_app_with_agent();
         let agent = app.agents.get_mut(&AgentId(0)).unwrap();
         agent.apply_follow_ups("resp-1".into(), vec!["a".into()]);
-        apply_turn_start_shim(
-            agent,
-            "p9".to_string(),
-            Some("hi".to_string()),
-            "prompt",
-            None,
-        );
+        apply_turn_start_shim(agent, "p9".to_string(), Some("hi".into()), "prompt", None);
         assert!(agent.follow_ups.is_none(), "turn adoption must clear chips");
     }
 
@@ -2265,13 +2328,7 @@ mod tests {
 
         // The shim adopts turn p9 (viewer: "p9" is not self-originated)
         // It clears the shown chips but keeps the seen ring and sets current_prompt_id = "p9"
-        apply_turn_start_shim(
-            agent,
-            "p9".to_string(),
-            Some("hi".to_string()),
-            "prompt",
-            None,
-        );
+        apply_turn_start_shim(agent, "p9".to_string(), Some("hi".into()), "prompt", None);
         assert!(agent.attached_as_viewer, "p9 is a viewer-adopted turn");
         assert!(agent.follow_ups.is_none(), "turn adoption clears chips");
         assert!(
@@ -2314,7 +2371,7 @@ mod tests {
         apply_turn_start_shim(
             agent,
             "p-self".to_string(),
-            Some("hi".to_string()),
+            Some("hi".into()),
             "prompt",
             None,
         );
@@ -2361,7 +2418,7 @@ mod tests {
         apply_turn_start_shim(
             agent2,
             "p2".to_string(),
-            Some("hello world".to_string()),
+            Some("hello world".into()),
             "prompt",
             None,
         );
@@ -2493,7 +2550,7 @@ mod tests {
         assert_eq!(user_prompt_count(agent, "second"), 1);
         assert_eq!(user_prompt_count(agent, "first\n\nsecond"), 0);
         assert_eq!(
-            agent.session.in_flight_prompt.as_ref().unwrap().text,
+            agent.session.in_flight_prompt.as_ref().unwrap().text.text,
             "first\n\nsecond"
         );
     }
@@ -2564,6 +2621,7 @@ mod tests {
                 owner: None,
                 last_editor: None,
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: "ty".into(),
                 position: 0,
                 combined_texts: None,
@@ -2609,6 +2667,7 @@ mod tests {
                 owner: None,
                 last_editor: None,
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: "idle row".into(),
                 position: 0,
                 combined_texts: None,
@@ -2634,6 +2693,7 @@ mod tests {
                 owner: None,
                 last_editor: None,
                 kind: "bash".into(),
+                send_as_text: false,
                 text: "ls -la".into(),
                 position: 0,
                 combined_texts: None,
@@ -2679,6 +2739,7 @@ mod tests {
         agent.scrollback.push_block(RenderBlock::session_event(
             crate::scrollback::blocks::SessionEvent::TurnCompleted {
                 elapsed: Some(std::time::Duration::from_secs(2)),
+                tokens: None,
             },
         ));
         agent
@@ -2802,6 +2863,7 @@ mod tests {
                 owner: None,
                 last_editor: None,
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: "original".into(),
                 position: 0,
                 combined_texts: None,
@@ -2972,6 +3034,7 @@ mod tests {
             owner: None,
             last_editor: None,
             kind: "prompt".into(),
+            send_as_text: false,
             text: "held".into(),
             position: 0,
             combined_texts: None,
@@ -3161,11 +3224,11 @@ mod tests {
         let effects = dispatch(Action::DrainQueue, &mut app);
         assert_eq!(effects.len(), 1);
         assert!(
-            matches!(&effects[0], Effect::SendPrompt { text, .. } if text == "p3-edited"),
+            matches!(&effects[0], Effect::SendPrompt { text, .. } if text.text == "p3-edited"),
             "should send the edited prompt"
         );
         assert_eq!(app.agents[&id].session.queue_len(), 1);
-        assert_eq!(app.agents[&id].session.pending_prompts[0].text, "p4");
+        assert_eq!(app.agents[&id].session.pending_prompts[0].text.text, "p4");
     }
 
     #[test]
@@ -3525,6 +3588,7 @@ mod tests {
             owner: None,
             last_editor: None,
             kind: "bash".into(),
+            send_as_text: false,
             text: "server bash".into(),
             position: 0,
             combined_texts: None,
@@ -3558,6 +3622,7 @@ mod tests {
                 owner: None,
                 last_editor: None,
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: "send now payload".into(),
                 position: 0,
                 combined_texts: None,
@@ -3568,6 +3633,7 @@ mod tests {
                 owner: None,
                 last_editor: None,
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: "genuine held".into(),
                 position: 1,
                 combined_texts: None,
@@ -3608,6 +3674,7 @@ mod tests {
                 owner: None,
                 last_editor: None,
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: "second held".into(),
                 position: 2,
                 combined_texts: None,
@@ -3645,6 +3712,7 @@ mod tests {
             owner: None,
             last_editor: None,
             kind: "prompt".into(),
+            send_as_text: false,
             text: "send now payload".into(),
             position: 0,
             combined_texts: None,

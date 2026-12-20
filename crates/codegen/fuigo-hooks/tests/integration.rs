@@ -24,11 +24,14 @@ fn pre_tool_use_envelope(tool_name: &str) -> HookEventEnvelope {
         client_identifier: None,
         prompt_id: None,
         permission_mode: None,
+        run_kind: None,
+        run_id: None,
+        parent_session_id: None,
         payload: HookPayload::PreToolUse {
             tool_name: tool_name.into(),
             tool_use_id: "call-1".into(),
             tool_input: serde_json::json!({"command": "echo hello"}),
-            tool_input_truncated: false,
+            tool_input_truncated: Default::default(),
             subagent_type: None,
             origin: None,
             peer_influenced: None,
@@ -47,6 +50,9 @@ fn session_start_envelope() -> HookEventEnvelope {
         client_identifier: None,
         prompt_id: None,
         permission_mode: None,
+        run_kind: None,
+        run_id: None,
+        parent_session_id: None,
         payload: HookPayload::SessionStart {
             source: "new".into(),
             model_id: None,
@@ -73,6 +79,7 @@ async fn hook_deny_via_exit_code_only() {
         workspace_root: dir.path().to_str().unwrap(),
         process_scope: None,
         mcp: None,
+        model: None,
     };
 
     let pre_result =
@@ -104,6 +111,7 @@ async fn hook_fail_open_on_crash() {
         workspace_root: dir.path().to_str().unwrap(),
         process_scope: None,
         mcp: None,
+        model: None,
     };
 
     let pre_result =
@@ -139,6 +147,7 @@ async fn matcher_filters_tool_name() {
         workspace_root: dir.path().to_str().unwrap(),
         process_scope: None,
         mcp: None,
+        model: None,
     };
 
     let pre_result = dispatcher::dispatch_pre_tool_use(
@@ -173,6 +182,7 @@ async fn non_blocking_dispatch() {
         workspace_root: dir.path().to_str().unwrap(),
         process_scope: None,
         mcp: None,
+        model: None,
     };
 
     let results = dispatcher::dispatch_non_blocking(
@@ -213,6 +223,7 @@ async fn first_deny_stops_chain() {
         workspace_root: dir.path().to_str().unwrap(),
         process_scope: None,
         mcp: None,
+        model: None,
     };
 
     let pre_result = dispatcher::dispatch_pre_tool_use(
@@ -247,6 +258,7 @@ async fn hook_receives_stdin_envelope() {
         workspace_root: dir.path().to_str().unwrap(),
         process_scope: None,
         mcp: None,
+        model: None,
     };
 
     let pre_result =
@@ -266,6 +278,9 @@ fn make_envelope(event: HookEventName, payload: HookPayload) -> HookEventEnvelop
         client_identifier: None,
         prompt_id: None,
         permission_mode: None,
+        run_kind: None,
+        run_id: None,
+        parent_session_id: None,
         payload,
     }
 }
@@ -288,7 +303,7 @@ async fn new_event_types_fire_and_receive_correct_envelope() {
                 tool_name: "run_terminal_cmd".into(),
                 tool_use_id: "call-1".into(),
                 tool_input: serde_json::json!({"command": "bad_cmd"}),
-                tool_input_truncated: false,
+                tool_input_truncated: Default::default(),
                 error: "command not found".into(),
                 duration_ms: Some(7),
                 is_interrupt: false,
@@ -310,7 +325,7 @@ async fn new_event_types_fire_and_receive_correct_envelope() {
                 tool_name: "run_terminal_cmd".into(),
                 tool_use_id: "call-2".into(),
                 tool_input: serde_json::json!({"command": "rm -rf /"}),
-                tool_input_truncated: false,
+                tool_input_truncated: Default::default(),
             },
             assertions: vec![
                 ("hookEventName", "permission_denied".into()),
@@ -382,13 +397,133 @@ async fn new_event_types_fire_and_receive_correct_envelope() {
                 ("cancelTrigger", "ctrl_c".into()),
             ],
         },
+        // F4/H1: the eight new events. The gate events (PostToolBatch, WorktreeCreate, PreModelSwitch) run at their own
+        // gate below; PreSkillShellCommand loads with its note and never fires.
+        Case {
+            event_name: HookEventName::CwdChanged,
+            json_key: "CwdChanged",
+            payload: HookPayload::CwdChanged {
+                old_cwd: "/a".into(),
+                new_cwd: "/b".into(),
+            },
+            assertions: vec![
+                ("hook_event_name", "CwdChanged".into()),
+                ("old_cwd", "/a".into()),
+                ("new_cwd", "/b".into()),
+            ],
+        },
+        Case {
+            event_name: HookEventName::FileChanged,
+            json_key: "FileChanged",
+            payload: HookPayload::FileChanged {
+                file_path: "/repo/.envrc".into(),
+                event: "change".into(),
+            },
+            assertions: vec![
+                ("hook_event_name", "FileChanged".into()),
+                ("file_path", "/repo/.envrc".into()),
+                ("event", "change".into()),
+            ],
+        },
+        Case {
+            event_name: HookEventName::WorktreeRemove,
+            json_key: "WorktreeRemove",
+            payload: HookPayload::WorktreeRemove {
+                worktree_path: "/wt/fix-login".into(),
+            },
+            assertions: vec![
+                ("hook_event_name", "WorktreeRemove".into()),
+                ("worktree_path", "/wt/fix-login".into()),
+            ],
+        },
+        Case {
+            event_name: HookEventName::PostModelSwitch,
+            json_key: "PostModelSwitch",
+            payload: HookPayload::ModelSwitch {
+                from_model: "a".into(),
+                to_model: "b".into(),
+                requested_model: "b".into(),
+                source: "auto".into(),
+                context_tokens: 10,
+            },
+            assertions: vec![
+                ("hook_event_name", "PostModelSwitch".into()),
+                ("from_model", "a".into()),
+                ("source", "auto".into()),
+            ],
+        },
+        Case {
+            event_name: HookEventName::PostToolBatch,
+            json_key: "PostToolBatch",
+            payload: HookPayload::PostToolBatch {
+                tool_calls: vec![PostToolBatchCall {
+                    tool_name: "read_file".into(),
+                    tool_input: serde_json::json!({"path": "a"}),
+                    tool_use_id: "call-1".into(),
+                    tool_response: serde_json::json!("text"),
+                }],
+            },
+            assertions: vec![
+                ("hook_event_name", "PostToolBatch".into()),
+                (
+                    "tool_calls",
+                    serde_json::json!([{
+                        "tool_name": "read_file",
+                        "tool_input": {"path": "a"},
+                        "tool_use_id": "call-1",
+                        "tool_response": "text"
+                    }]),
+                ),
+            ],
+        },
+        Case {
+            event_name: HookEventName::WorktreeCreate,
+            json_key: "WorktreeCreate",
+            payload: HookPayload::WorktreeCreate {
+                name: "fix-login".into(),
+            },
+            assertions: vec![
+                ("hook_event_name", "WorktreeCreate".into()),
+                ("name", "fix-login".into()),
+            ],
+        },
+        Case {
+            event_name: HookEventName::PreModelSwitch,
+            json_key: "PreModelSwitch",
+            payload: HookPayload::ModelSwitch {
+                from_model: "a".into(),
+                to_model: "b".into(),
+                requested_model: "b".into(),
+                source: "command".into(),
+                context_tokens: 10,
+            },
+            assertions: vec![
+                ("hook_event_name", "PreModelSwitch".into()),
+                ("to_model", "b".into()),
+                ("source", "command".into()),
+            ],
+        },
+        // Never fires, so its payload is never built (this one is unused).
+        Case {
+            event_name: HookEventName::PreSkillShellCommand,
+            json_key: "PreSkillShellCommand",
+            payload: HookPayload::WorktreeCreate {
+                name: "unused".into(),
+            },
+            assertions: vec![],
+        },
     ];
 
     for case in &cases {
         let dir = tempfile::tempdir().unwrap();
         let output_file = dir.path().join("output.json");
 
-        let cmd = format!("cat > {}", output_file.display());
+        // A WorktreeCreate hook must print the path it made.
+        let cmd = if case.event_name == HookEventName::WorktreeCreate {
+            format!("cat > {}; echo /tmp/wt-made", output_file.display())
+        } else {
+            format!("cat > {}", output_file.display())
+        };
         let hook_json = serde_json::json!({
             "hooks": {
                 (case.json_key): [
@@ -399,6 +534,16 @@ async fn new_event_types_fire_and_receive_correct_envelope() {
         write_hook(dir.path(), "hook.json", &hook_json.to_string());
 
         let (registry, errors) = load_hooks(Some(dir.path()), None);
+        if case.event_name == HookEventName::PreSkillShellCommand {
+            // It loads, with the note that it never fires: Fuigo skills run no injected shell lines.
+            let text: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+            assert!(
+                matches!(text.as_slice(), [note] if note.contains(fuigo_hooks::error::NEVER_FIRES_MARK)),
+                "{text:?}"
+            );
+            assert_eq!(registry.hooks_for(case.event_name).len(), 1);
+            continue;
+        }
         assert!(
             errors.is_empty(),
             "{}: load errors: {errors:?}",
@@ -412,15 +557,48 @@ async fn new_event_types_fire_and_receive_correct_envelope() {
             workspace_root: dir.path().to_str().unwrap(),
             process_scope: None,
             mcp: None,
+            model: None,
         };
 
-        // PreCompact is a gate (it may block a compaction), so it has its own dispatcher.
+        // PreCompact is a gate (it may block a compaction), so it has its own dispatcher. The new gate events get theirs
+        // with their fire sites, so their hook runs here at the event's own gate.
+        let gate = case.event_name.traits().gate;
         let results = if case.event_name == HookEventName::PreCompact {
             dispatcher::dispatch_pre_compact(&registry, &envelope, &ctx)
                 .await
                 .results
-        } else {
+        } else if gate == GateKind::Observe {
             dispatcher::dispatch_non_blocking(&registry, case.event_name, &envelope, &ctx).await
+        } else {
+            use fuigo_hooks::result::HookRunResult;
+            use fuigo_hooks::runner::HookRunnerResult;
+            let spec = &registry.hooks_for(case.event_name)[0];
+            let (result, elapsed, http_info, system_message) =
+                fuigo_hooks::runner::run_hook(spec, &envelope, &ctx, gate).await;
+            if case.event_name == HookEventName::WorktreeCreate {
+                assert!(
+                    matches!(&result, HookRunnerResult::Provided { path, by_command: true } if path == Path::new("/tmp/wt-made")),
+                    "{result:?}"
+                );
+            }
+            let hook_name = spec.name.clone();
+            match result {
+                HookRunnerResult::Failed(error) | HookRunnerResult::TimedOut(error) => {
+                    vec![HookRunResult::Failed {
+                        hook_name,
+                        error,
+                        elapsed,
+                        http_info,
+                        system_message,
+                    }]
+                }
+                _ => vec![HookRunResult::Success {
+                    hook_name,
+                    elapsed,
+                    http_info,
+                    system_message,
+                }],
+            }
         };
 
         assert_eq!(
@@ -503,6 +681,7 @@ async fn runner_injected_vars_override_extra_env_at_spawn() {
         workspace_root: real_workspace,
         process_scope: None,
         mcp: None,
+        model: None,
     };
 
     let result =
@@ -618,6 +797,7 @@ async fn direct_exec_command_with_env_var_resolves_at_load_time() {
         workspace_root: dir.path().to_str().unwrap(),
         process_scope: None,
         mcp: None,
+        model: None,
     };
     let result =
         dispatcher::dispatch_pre_tool_use(&registry, &pre_tool_use_envelope("read_file"), &ctx)
@@ -682,6 +862,7 @@ async fn http_hook_url_env_expansion_end_to_end() {
         workspace_root: dir.path().to_str().unwrap(),
         process_scope: None,
         mcp: None,
+        model: None,
     };
     let pre_result =
         dispatcher::dispatch_pre_tool_use(&registry, &pre_tool_use_envelope("read_file"), &ctx)
@@ -750,19 +931,24 @@ async fn lenient_parsing_with_mixed_claude_events() {
     write_hook(dir.path(), "mixed.json", &hook_json.to_string());
 
     let (registry, errors) = load_hooks(Some(dir.path()), None);
-    assert!(errors.is_empty(), "errors: {errors:?}");
+    // F4/H1 (B3): each skipped event is reported, not only traced.
+    let text = errors.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+    assert_eq!(errors.len(), 1, "errors: {text:?}");
+    assert!(text[0].contains("TaskCreated"), "errors: {text:?}");
     assert_eq!(registry.hooks_for(HookEventName::PreToolUse).len(), 1);
     assert_eq!(
         registry.hooks_for(HookEventName::PostToolUseFailure).len(),
         1
     );
     assert_eq!(registry.hooks_for(HookEventName::PreCompact).len(), 1);
+    assert_eq!(registry.hooks_for(HookEventName::FileChanged).len(), 1);
 
     let ctx = RunContext {
         session_id: "test",
         workspace_root: dir.path().to_str().unwrap(),
         process_scope: None,
         mcp: None,
+        model: None,
     };
     let result = dispatcher::dispatch_pre_tool_use(
         &registry,

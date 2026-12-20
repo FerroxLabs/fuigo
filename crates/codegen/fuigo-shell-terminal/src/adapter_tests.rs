@@ -1169,3 +1169,603 @@ async fn u37_client_terminal_create_is_judged_as_the_local_runner_judges() {
         assert_eq!(last_create(), Some(want), "{path}");
     }
 }
+
+#[tokio::test]
+async fn batch_kill_settles_an_acp_terminal_even_if_create_was_in_flight() {
+    use fuigo_acp_lib::AcpClientMessage;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let adapter = Arc::new(AcpTerminalAdapter::new(
+        GatewaySender::new(tx),
+        acp::SessionId::new("batch"),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let request = background_request(dir.path().join("output.log"));
+    let runner = adapter.clone();
+    let task = tokio::spawn(
+        fuigo_tools::batch::FOREGROUND_ONLY.scope((), async move { runner.run(request).await }),
+    );
+    let Some(AcpClientMessage::CreateTerminal(create)) = rx.recv().await else {
+        panic!("missing terminal/create");
+    };
+    task.abort();
+    assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+
+    let task = tokio::spawn(async move {
+        adapter.settle_foreground_commands_by_owner("owner-1").await;
+    });
+    let _ = create
+        .response_tx
+        .send(Ok(acp::CreateTerminalResponse::new("late")));
+    let Some(AcpClientMessage::KillTerminalCommand(kill)) = rx.recv().await else {
+        panic!("missing terminal/kill");
+    };
+    assert_eq!(kill.request.terminal_id.0.as_ref(), "late");
+    let _ = kill.response_tx.send(Ok(acp::KillTerminalResponse::new()));
+    let Some(AcpClientMessage::ReleaseTerminal(release)) = rx.recv().await else {
+        panic!("missing terminal/release");
+    };
+    assert_eq!(release.request.terminal_id.0.as_ref(), "late");
+    assert!(!task.is_finished());
+    let _ = release
+        .response_tx
+        .send(Ok(acp::ReleaseTerminalResponse::new()));
+    task.await.unwrap();
+}
+
+/// A parent batch and a subagent's batch each hold a client terminal on the shared adapter; returns the terminals
+/// the batch-end kill (`by_owner`) or the session-wide cancel kill stops.
+async fn terminals_killed_at_parent_batch_end(by_owner: bool) -> Vec<String> {
+    use fuigo_acp_lib::AcpClientMessage;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let adapter = Arc::new(AcpTerminalAdapter::new(
+        GatewaySender::new(tx),
+        acp::SessionId::new("shared"),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let mut runs = Vec::new();
+    for owner in ["parent", "sub-a"] {
+        let mut request = background_request(dir.path().join(format!("{owner}.log")));
+        request.owner_session_id = Some(owner.into());
+        let runner = adapter.clone();
+        runs.push(tokio::spawn(
+            fuigo_tools::batch::FOREGROUND_ONLY.scope((), async move { runner.run(request).await }),
+        ));
+        let Some(AcpClientMessage::CreateTerminal(create)) = rx.recv().await else {
+            panic!("missing terminal/create");
+        };
+        let _ = create
+            .response_tx
+            .send(Ok(acp::CreateTerminalResponse::new(format!(
+                "{owner}-term"
+            ))));
+        let Some(AcpClientMessage::WaitForTerminalExit(wait)) = rx.recv().await else {
+            panic!("missing terminal/wait_for_exit");
+        };
+        // Keep the exit wait pending: the command is still running.
+        std::mem::forget(wait);
+    }
+
+    let killer = adapter.clone();
+    let kill = tokio::spawn(async move {
+        if by_owner {
+            killer.settle_foreground_commands_by_owner("parent").await;
+        } else {
+            killer.kill_foreground_commands().await;
+        }
+    });
+    let mut killed = Vec::new();
+    while !kill.is_finished() {
+        let message = tokio::select! {
+            message = rx.recv() => message.expect("gateway open"),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+        };
+        match message {
+            AcpClientMessage::KillTerminalCommand(kill) => {
+                killed.push(kill.request.terminal_id.0.to_string());
+                let _ = kill.response_tx.send(Ok(acp::KillTerminalResponse::new()));
+            }
+            AcpClientMessage::ReleaseTerminal(release) => {
+                let _ = release
+                    .response_tx
+                    .send(Ok(acp::ReleaseTerminalResponse::new()));
+            }
+            _ => {}
+        }
+    }
+    kill.await.unwrap();
+    for run in runs {
+        run.abort();
+    }
+    killed
+}
+
+#[tokio::test]
+async fn parent_batch_end_kills_only_its_own_acp_terminal() {
+    assert_eq!(
+        terminals_killed_at_parent_batch_end(true).await,
+        ["parent-term"],
+        "a subagent's terminal on the shared adapter must survive the parent's batch end"
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Unanswered {
+    Create,
+    Kill,
+    Release,
+}
+
+/// A batch command's client never answers `stalled`. Returns how long the batch-end settle waited, the gateway,
+/// and the held `terminal/create` when that is the unanswered request.
+async fn settle_with_unanswered(
+    stalled: Unanswered,
+) -> (
+    Duration,
+    tokio::sync::mpsc::UnboundedReceiver<fuigo_acp_lib::AcpClientMessage>,
+    Option<fuigo_acp_lib::AcpArgs<acp::CreateTerminalRequest>>,
+) {
+    use fuigo_acp_lib::AcpClientMessage;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let adapter = Arc::new(AcpTerminalAdapter::new(
+        GatewaySender::new(tx),
+        acp::SessionId::new("stalled"),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let request = background_request(dir.path().join("output.log"));
+    let runner = adapter.clone();
+    let run = tokio::spawn(
+        fuigo_tools::batch::FOREGROUND_ONLY.scope((), async move { runner.run(request).await }),
+    );
+    let Some(AcpClientMessage::CreateTerminal(create)) = rx.recv().await else {
+        panic!("missing terminal/create");
+    };
+    let mut held = Vec::new();
+    let create = if let Unanswered::Create = stalled {
+        Some(create)
+    } else {
+        let _ = create
+            .response_tx
+            .send(Ok(acp::CreateTerminalResponse::new("running")));
+        let Some(AcpClientMessage::WaitForTerminalExit(wait)) = rx.recv().await else {
+            panic!("missing terminal/wait_for_exit");
+        };
+        held.push(wait);
+        None
+    };
+    // The batch ended: its driver dropped the command's waiter.
+    run.abort();
+
+    let started = tokio::time::Instant::now();
+    let settle = adapter.settle_foreground_commands_by_owner("owner-1");
+    tokio::pin!(settle);
+    let settled = {
+        let answer = async {
+            loop {
+                match rx.recv().await.expect("gateway open") {
+                    AcpClientMessage::KillTerminalCommand(kill) => {
+                        if let Unanswered::Kill = stalled {
+                            std::mem::forget(kill);
+                        } else {
+                            let _ = kill.response_tx.send(Ok(acp::KillTerminalResponse::new()));
+                        }
+                    }
+                    AcpClientMessage::ReleaseTerminal(release) => {
+                        if let Unanswered::Release = stalled {
+                            std::mem::forget(release);
+                        } else {
+                            let _ = release
+                                .response_tx
+                                .send(Ok(acp::ReleaseTerminalResponse::new()));
+                        }
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        };
+        let answer = std::pin::pin!(answer);
+        tokio::time::timeout(fuigo_tools::batch::END_BOUND * 4, async {
+            tokio::select! {
+                () = &mut settle => {}
+                () = answer => {}
+            }
+        })
+        .await
+    };
+    assert!(
+        settled.is_ok(),
+        "{stalled:?}: the batch end waited on a client that never answers"
+    );
+    drop(held);
+    (started.elapsed(), rx, create)
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_end_does_not_wait_past_its_bound_on_an_unanswered_create() {
+    use fuigo_acp_lib::AcpClientMessage;
+
+    let (waited, mut rx, create) = settle_with_unanswered(Unanswered::Create).await;
+    assert!(waited <= fuigo_tools::batch::END_BOUND, "waited {waited:?}");
+
+    // The client answers after the batch ended: that terminal is killed and released then.
+    let _ = create
+        .expect("held terminal/create")
+        .response_tx
+        .send(Ok(acp::CreateTerminalResponse::new("late")));
+    let Some(AcpClientMessage::KillTerminalCommand(kill)) = rx.recv().await else {
+        panic!("a late terminal must be killed");
+    };
+    assert_eq!(kill.request.terminal_id.0.as_ref(), "late");
+    let _ = kill.response_tx.send(Ok(acp::KillTerminalResponse::new()));
+    let Some(AcpClientMessage::ReleaseTerminal(release)) = rx.recv().await else {
+        panic!("a late terminal must be released");
+    };
+    assert_eq!(release.request.terminal_id.0.as_ref(), "late");
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_end_does_not_wait_past_its_bound_on_an_unanswered_kill() {
+    let (waited, ..) = settle_with_unanswered(Unanswered::Kill).await;
+    assert!(waited <= fuigo_tools::batch::END_BOUND, "waited {waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_end_does_not_wait_past_its_bound_on_an_unanswered_release() {
+    let (waited, ..) = settle_with_unanswered(Unanswered::Release).await;
+    assert!(waited <= fuigo_tools::batch::END_BOUND, "waited {waited:?}");
+}
+
+/// Starts `owner`'s command on the shared adapter (a batch command when `batch`) and keeps its exit wait pending, so
+/// it is a running command. Returns the run's task.
+async fn start_running_command(
+    adapter: &Arc<AcpTerminalAdapter>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<fuigo_acp_lib::AcpClientMessage>,
+    dir: &std::path::Path,
+    owner: &str,
+    id: &str,
+    batch: bool,
+) -> tokio::task::JoinHandle<Result<TerminalRunResult, ComputerError>> {
+    use fuigo_acp_lib::AcpClientMessage;
+
+    let mut request = background_request(dir.join(format!("{id}.log")));
+    request.owner_session_id = Some(owner.into());
+    let runner = adapter.clone();
+    let run = if batch {
+        tokio::spawn(
+            fuigo_tools::batch::FOREGROUND_ONLY.scope((), async move { runner.run(request).await }),
+        )
+    } else {
+        tokio::spawn(async move { runner.run(request).await })
+    };
+    let Some(AcpClientMessage::CreateTerminal(create)) = rx.recv().await else {
+        panic!("missing terminal/create");
+    };
+    let _ = create
+        .response_tx
+        .send(Ok(acp::CreateTerminalResponse::new(id.to_string())));
+    let Some(AcpClientMessage::WaitForTerminalExit(wait)) = rx.recv().await else {
+        panic!("missing terminal/wait_for_exit");
+    };
+    // Keep the exit wait pending: the command is still running.
+    std::mem::forget(wait);
+    run
+}
+
+/// Answers every kill and release the adapter sends until `call` finishes; returns the killed terminal ids.
+async fn killed_by(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<fuigo_acp_lib::AcpClientMessage>,
+    call: impl std::future::Future<Output = ()>,
+) -> Vec<String> {
+    use fuigo_acp_lib::AcpClientMessage;
+
+    let mut killed = Vec::new();
+    let mut call = std::pin::pin!(call);
+    loop {
+        tokio::select! {
+            () = &mut call => break,
+            message = rx.recv() => match message.expect("gateway open") {
+                AcpClientMessage::KillTerminalCommand(kill) => {
+                    killed.push(kill.request.terminal_id.0.to_string());
+                    let _ = kill.response_tx.send(Ok(acp::KillTerminalResponse::new()));
+                }
+                AcpClientMessage::ReleaseTerminal(release) => {
+                    let _ = release.response_tx.send(Ok(acp::ReleaseTerminalResponse::new()));
+                }
+                other => panic!("unexpected {other:?}"),
+            },
+        }
+    }
+    killed
+}
+
+/// R-427: the owner kill used when a batch was ending reaches only this owner's ordinary foreground command; a batch
+/// terminal, another session's command, and a normal Stop's kill are left as they are.
+#[tokio::test(start_paused = true)]
+async fn after_batch_kill_reaches_only_the_owners_ordinary_command() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let adapter = Arc::new(AcpTerminalAdapter::new(
+        GatewaySender::new(tx),
+        acp::SessionId::new("shared"),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let mut runs = Vec::new();
+    for (owner, id, batch) in [
+        ("parent", "parent-batch", true),
+        ("parent", "parent-later", false),
+        ("sub-a", "sub-later", false),
+    ] {
+        runs.push(start_running_command(&adapter, &mut rx, dir.path(), owner, id, batch).await);
+    }
+
+    let a = adapter.clone();
+    let settled = killed_by(&mut rx, async move {
+        a.settle_foreground_commands_by_owner("parent").await;
+    })
+    .await;
+    assert_eq!(
+        settled,
+        ["parent-batch"],
+        "a batch end must not reach ordinary commands"
+    );
+
+    let a = adapter.clone();
+    let after = killed_by(&mut rx, async move {
+        a.kill_foreground_commands_after_batch("parent").await;
+    })
+    .await;
+    assert_eq!(
+        after,
+        ["parent-later"],
+        "only this owner's ordinary command"
+    );
+
+    // A subagent's normal Stop (the by-owner kill) sends nothing to the client terminal, as before.
+    let a = adapter.clone();
+    let by_owner = killed_by(&mut rx, async move {
+        a.kill_foreground_commands_by_owner("sub-a").await;
+    })
+    .await;
+    assert!(by_owner.is_empty(), "{by_owner:?}");
+    let a = adapter.clone();
+    let forgotten = killed_by(&mut rx, async move {
+        a.kill_foreground_commands_after_batch("sub-a").await;
+    })
+    .await;
+    assert!(
+        forgotten.is_empty(),
+        "a stopped subagent's command is no longer remembered: {forgotten:?}"
+    );
+
+    let a = adapter.clone();
+    let normal = killed_by(&mut rx, async move { a.kill_foreground_commands().await }).await;
+    assert!(
+        normal.is_empty(),
+        "a normal Stop kills no ordinary client command: {normal:?}"
+    );
+    for run in runs {
+        run.abort();
+    }
+}
+
+/// R-427: the kill and the release go out together, so a client that never answers the kill still gets the release.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_kill_does_not_hold_back_the_release() {
+    use fuigo_acp_lib::AcpClientMessage;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let adapter = Arc::new(AcpTerminalAdapter::new(
+        GatewaySender::new(tx),
+        acp::SessionId::new("shared"),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let run = start_running_command(&adapter, &mut rx, dir.path(), "parent", "held", true).await;
+    let a = adapter.clone();
+    let settle = tokio::spawn(async move { a.settle_foreground_commands_by_owner("parent").await });
+    let Some(AcpClientMessage::KillTerminalCommand(kill)) = rx.recv().await else {
+        panic!("missing terminal/kill");
+    };
+    // Never answered.
+    std::mem::forget(kill);
+    let released = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
+    assert!(
+        matches!(released, Ok(Some(AcpClientMessage::ReleaseTerminal(_)))),
+        "the release must not wait for the kill's answer"
+    );
+    settle.await.unwrap();
+    run.abort();
+}
+
+/// R-427: a late create whose id a newer running command already holds is left alone.
+#[tokio::test(start_paused = true)]
+async fn a_late_create_with_an_id_in_use_leaves_the_newer_command_alone() {
+    use fuigo_acp_lib::AcpClientMessage;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let adapter = Arc::new(AcpTerminalAdapter::new(
+        GatewaySender::new(tx),
+        acp::SessionId::new("shared"),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let mut request = background_request(dir.path().join("batch.log"));
+    request.owner_session_id = Some("parent".into());
+    let runner = adapter.clone();
+    let batch = tokio::spawn(
+        fuigo_tools::batch::FOREGROUND_ONLY.scope((), async move { runner.run(request).await }),
+    );
+    let Some(AcpClientMessage::CreateTerminal(late)) = rx.recv().await else {
+        panic!("missing terminal/create");
+    };
+    batch.abort();
+    let a = adapter.clone();
+    // The batch ended with its create unanswered.
+    a.settle_foreground_commands_by_owner("parent").await;
+
+    // The client reuses the id for the step's next, running command.
+    let run = start_running_command(&adapter, &mut rx, dir.path(), "parent", "dup", false).await;
+    let _ = late
+        .response_tx
+        .send(Ok(acp::CreateTerminalResponse::new("dup")));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "the late create killed or released the newer command that holds its id"
+    );
+    run.abort();
+}
+
+/// Starts an ordinary (not batch) command of `owner-1` whose `terminal/create` the client holds, then aborts the run
+/// as a turn abort does. Returns the held create.
+async fn aborted_with_create_unanswered(
+    adapter: &Arc<AcpTerminalAdapter>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<fuigo_acp_lib::AcpClientMessage>,
+    dir: &std::path::Path,
+) -> fuigo_acp_lib::AcpArgs<acp::CreateTerminalRequest> {
+    use fuigo_acp_lib::AcpClientMessage;
+
+    let request = background_request(dir.join("ordinary.log"));
+    let runner = adapter.clone();
+    let run = tokio::spawn(async move { runner.run(request).await });
+    let Some(AcpClientMessage::CreateTerminal(create)) = rx.recv().await else {
+        panic!("missing terminal/create");
+    };
+    run.abort();
+    assert!(matches!(run.await, Err(error) if error.is_cancelled()));
+    create
+}
+
+/// A batch ended while an ordinary command's create was unanswered: when the client answers, the command is killed
+/// and released, as a batch's own creates are.
+#[tokio::test(start_paused = true)]
+async fn an_ordinary_create_unanswered_at_a_batch_end_is_killed_once_answered() {
+    use fuigo_acp_lib::AcpClientMessage;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let adapter = Arc::new(AcpTerminalAdapter::new(
+        GatewaySender::new(tx),
+        acp::SessionId::new("shared"),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let held = aborted_with_create_unanswered(&adapter, &mut rx, dir.path()).await;
+
+    let a = adapter.clone();
+    let mut after =
+        Box::pin(async move { a.kill_foreground_commands_after_batch("owner-1").await });
+    // The first poll marks the create; the answer then finds it marked.
+    assert!(futures::poll!(after.as_mut()).is_pending());
+    let after = tokio::spawn(after);
+    let _ = held
+        .response_tx
+        .send(Ok(acp::CreateTerminalResponse::new("late")));
+    let Some(AcpClientMessage::KillTerminalCommand(kill)) = rx.recv().await else {
+        panic!("a late ordinary command must be killed");
+    };
+    assert_eq!(kill.request.terminal_id.0.as_ref(), "late");
+    let _ = kill.response_tx.send(Ok(acp::KillTerminalResponse::new()));
+    let Some(AcpClientMessage::ReleaseTerminal(release)) = rx.recv().await else {
+        panic!("a late ordinary command must be released");
+    };
+    assert_eq!(release.request.terminal_id.0.as_ref(), "late");
+    let _ = release
+        .response_tx
+        .send(Ok(acp::ReleaseTerminalResponse::new()));
+    after.await.unwrap();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Stopped {
+    Normal,
+    Subagent,
+    Nothing,
+}
+
+/// R-427 (2): without a batch ending, the late answer to an ordinary command's create sends nothing, as on main.
+#[tokio::test(start_paused = true)]
+async fn an_ordinary_create_unanswered_without_a_batch_end_sends_nothing() {
+    for stopped in [Stopped::Normal, Stopped::Subagent, Stopped::Nothing] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let adapter = Arc::new(AcpTerminalAdapter::new(
+            GatewaySender::new(tx),
+            acp::SessionId::new("shared"),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let held = aborted_with_create_unanswered(&adapter, &mut rx, dir.path()).await;
+        match stopped {
+            Stopped::Normal => adapter.kill_foreground_commands().await,
+            Stopped::Subagent => adapter.kill_foreground_commands_by_owner("owner-1").await,
+            Stopped::Nothing => {}
+        }
+        let _ = held
+            .response_tx
+            .send(Ok(acp::CreateTerminalResponse::new("late")));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "{stopped:?}: a request went out for the late command"
+        );
+        if !matches!(stopped, Stopped::Nothing) {
+            // A stopped command is no longer remembered: a later batch end does not reach it.
+            adapter
+                .kill_foreground_commands_after_batch("owner-1")
+                .await;
+            assert!(
+                rx.try_recv().is_err(),
+                "{stopped:?}: the stopped command was killed later"
+            );
+        }
+    }
+}
+
+/// A late create whose id belongs to a running background command leaves that command alone.
+#[tokio::test(start_paused = true)]
+async fn a_late_create_with_the_id_of_a_background_command_leaves_it_alone() {
+    use fuigo_acp_lib::AcpClientMessage;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let adapter = Arc::new(AcpTerminalAdapter::new(
+        GatewaySender::new(tx),
+        acp::SessionId::new("shared"),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let mut request = background_request(dir.path().join("batch.log"));
+    request.owner_session_id = Some("parent".into());
+    let runner = adapter.clone();
+    let batch = tokio::spawn(
+        fuigo_tools::batch::FOREGROUND_ONLY.scope((), async move { runner.run(request).await }),
+    );
+    let Some(AcpClientMessage::CreateTerminal(late)) = rx.recv().await else {
+        panic!("missing terminal/create");
+    };
+    batch.abort();
+    // The batch ended with its create unanswered.
+    adapter.settle_foreground_commands_by_owner("parent").await;
+
+    // The client reuses the id for a background command, which keeps running.
+    let background = adapter.clone();
+    let output = dir.path().join("background.log");
+    let started =
+        tokio::spawn(async move { background.run_background(background_request(output)).await });
+    let Some(AcpClientMessage::CreateTerminal(create)) = rx.recv().await else {
+        panic!("missing terminal/create for the background command");
+    };
+    let _ = create
+        .response_tx
+        .send(Ok(acp::CreateTerminalResponse::new("dup")));
+    started.await.unwrap().expect("background command starts");
+
+    let _ = late
+        .response_tx
+        .send(Ok(acp::CreateTerminalResponse::new("dup")));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The background command's own watcher may be asking for its exit; only a kill or release would be wrong.
+    while let Ok(message) = rx.try_recv() {
+        assert!(
+            !matches!(
+                message,
+                AcpClientMessage::KillTerminalCommand(_) | AcpClientMessage::ReleaseTerminal(_)
+            ),
+            "the late create killed or released the background command that holds its id"
+        );
+    }
+}

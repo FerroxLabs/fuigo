@@ -95,7 +95,7 @@ pub(crate) fn load_saved_api_key(
     fuigo_home: &std::path::Path,
     api_key_auth_disabled: bool,
 ) -> bool {
-    if api_key_auth_disabled || read_fuigo_api_key_env().is_ok() {
+    if crate::auth::is_launch_run() || api_key_auth_disabled || read_fuigo_api_key_env().is_ok() {
         return false;
     }
     let Some(api_key) = crate::auth::read_api_key(fuigo_home) else {
@@ -212,6 +212,9 @@ fn runtime_api_key() -> Option<String> {
 /// The key saved in `auth.json` and held in memory (P70, [`STORED_API_KEY`]) is read where the environment copy of it
 /// used to be found: after the environment, or ahead of it for a `setApiKey` key.
 pub(crate) fn read_fuigo_api_key_env() -> Result<String, std::env::VarError> {
+    if let Some(launch) = crate::auth::launch_credential() {
+        return launch.api_key.clone().ok_or(std::env::VarError::NotPresent);
+    }
     first_party_key(true, read_environment_key).ok_or(std::env::VarError::NotPresent)
 }
 
@@ -243,6 +246,9 @@ pub fn flux_key_env_var_in_use() -> Option<&'static str> {
 /// client (`fuigo/getApiKey`): a key a client supplied over ACP is never echoed back (P08), while the user's saved key
 /// is returned exactly as when it sat in `FUIGO_API_KEY` (P70).
 pub(crate) fn read_fuigo_api_key_echoable() -> Result<String, std::env::VarError> {
+    if crate::auth::is_launch_run() {
+        return Err(std::env::VarError::NotPresent);
+    }
     first_party_key(false, read_environment_key).ok_or(std::env::VarError::NotPresent)
 }
 
@@ -1024,6 +1030,7 @@ mod tests {
                 transport_type: None,
                 bearer_token_env_var: Some(FUIGO_API_KEY_ENV_VAR.into()),
                 bearer_token_file: None,
+                headers_helper: None,
                 headers: None,
                 oauth_client_id: None,
                 oauth_client_secret_env_var: None,
@@ -1036,6 +1043,8 @@ mod tests {
             tool_timeout_sec: None,
             tool_timeouts: None,
             expose_image_base64: None,
+            lazy: None,
+            share: None,
             untrusted_source: false,
             campaign_source: false,
         };

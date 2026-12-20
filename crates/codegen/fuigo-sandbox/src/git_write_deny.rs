@@ -326,6 +326,8 @@ fn system_configs(
 pub(crate) struct GitEntries {
     pub protected: Vec<GitProtectedPath>,
     pub unread: Vec<GitMetadataUnread>,
+    /// The part of `unread` that came from scanning each extra write root that is its own repo (R-115 (1)).
+    pub extra_root_unread: Vec<(PathBuf, Vec<GitMetadataUnread>)>,
 }
 
 /// `..` and `.` folded lexically (no filesystem access).
@@ -421,62 +423,86 @@ pub(crate) fn git_entries_in(
         user_home: user_home.map(Path::to_path_buf),
         ..GitScan::default()
     };
-    let workspace = [ws.to_path_buf()];
-    let dot_git = ws.join(".git");
-    // The entry point itself: a link there would be re-pointed to other metadata
-    scan.add_link_nodes(&dot_git);
-    match std::fs::metadata(&dot_git) {
-        Ok(meta) if meta.is_file() => {
-            scan.protect(&dot_git, GitPathKind::File, "");
-            if let Some(git_dir) = scan.pointer_target(&dot_git, ws, Some("gitdir: ")) {
-                // A missing pointer (a submodule or `--separate-git-dir` checkout has none) is
-                // denied where it can be, never created empty: git refuses an empty `commondir`
-                for file in WORKTREE_POINTER_FILES {
-                    let pointer = git_dir.join(file);
-                    scan.protect(&pointer, required_if_present(&pointer), "");
-                }
-                let common = scan.pointer_target(&git_dir.join("commondir"), &git_dir, None);
-                match common {
-                    // A linked worktree: its own git directory holds only `config.worktree`
-                    Some(common) => {
-                        let enabled = scan.worktree_config_enabled(&common.join("config"));
-                        scan.protect(
-                            &git_dir.join(WORKTREE_CONFIG),
-                            worktree_config_kind(enabled),
-                            "",
-                        );
-                        scan.git_dir_entries(&common);
-                        scan.hooks_path_entries(&common, &workspace, user_home);
-                        scan.hooks_path_in(&git_dir.join(WORKTREE_CONFIG), &workspace, user_home);
-                        scan.present_submodules(&git_dir, &workspace, user_home);
-                        scan.present_submodules(&common, &workspace, user_home);
+    // R-115 (1): an extra write root that is its own git repo gets the same floor as the workspace repo
+    let ws_canon = canonical_path(ws);
+    let mut repos = vec![ws.to_path_buf()];
+    repos.extend(
+        write_roots
+            .iter()
+            .filter(|root| root.join(".git").symlink_metadata().is_ok())
+            .filter(|root| canonical_path(root) != ws_canon)
+            .cloned(),
+    );
+    let mut extra_root_unread = Vec::new();
+    for (index, ws) in repos.iter().map(PathBuf::as_path).enumerate() {
+        let unread_before = scan.unread.len();
+        let workspace = [ws.to_path_buf()];
+        let dot_git = ws.join(".git");
+        // The entry point itself: a link there would be re-pointed to other metadata
+        scan.add_link_nodes(&dot_git);
+        match std::fs::metadata(&dot_git) {
+            Ok(meta) if meta.is_file() => {
+                scan.protect(&dot_git, GitPathKind::File, "");
+                if let Some(git_dir) = scan.pointer_target(&dot_git, ws, Some("gitdir: ")) {
+                    // A missing pointer (a submodule or `--separate-git-dir` checkout has none) is
+                    // denied where it can be, never created empty: git refuses an empty `commondir`
+                    for file in WORKTREE_POINTER_FILES {
+                        let pointer = git_dir.join(file);
+                        scan.protect(&pointer, required_if_present(&pointer), "");
                     }
-                    // A submodule or separate-git-dir checkout: the git directory is a whole one
-                    None => {
-                        scan.git_dir_entries(&git_dir);
-                        scan.hooks_path_entries(&git_dir, &workspace, user_home);
-                        scan.present_submodules(&git_dir, &workspace, user_home);
+                    let common = scan.pointer_target(&git_dir.join("commondir"), &git_dir, None);
+                    match common {
+                        // A linked worktree: its own git directory holds only `config.worktree`
+                        Some(common) => {
+                            let enabled = scan.worktree_config_enabled(&common.join("config"));
+                            scan.protect(
+                                &git_dir.join(WORKTREE_CONFIG),
+                                worktree_config_kind(enabled),
+                                "",
+                            );
+                            scan.git_dir_entries(&common);
+                            scan.hooks_path_entries(&common, &workspace, user_home);
+                            scan.hooks_path_in(
+                                &git_dir.join(WORKTREE_CONFIG),
+                                &workspace,
+                                user_home,
+                            );
+                            scan.present_submodules(&git_dir, &workspace, user_home);
+                            scan.present_submodules(&common, &workspace, user_home);
+                        }
+                        // A submodule or separate-git-dir checkout: the git directory is a whole one
+                        None => {
+                            scan.git_dir_entries(&git_dir);
+                            scan.hooks_path_entries(&git_dir, &workspace, user_home);
+                            scan.present_submodules(&git_dir, &workspace, user_home);
+                        }
                     }
                 }
             }
-        }
-        Ok(meta) if meta.is_dir() => {
-            let git_dir = canonical_path(&dot_git);
-            // An ordinary git directory has no `commondir`; `git_dir_entries` denies creating one
-            // (macOS; Linux cannot bind a name that does not exist)
-            scan.present_submodules(&git_dir, &workspace, user_home);
-            scan.git_dir_entries(&git_dir);
-            scan.hooks_path_entries(&git_dir, &workspace, user_home);
-            // An existing `commondir` sends git to another directory for config and hooks
-            if let Some(common) = scan.pointer_target(&git_dir.join("commondir"), &git_dir, None) {
-                scan.git_dir_entries(&common);
-                scan.hooks_path_entries(&common, &workspace, user_home);
-                scan.present_submodules(&common, &workspace, user_home);
+            Ok(meta) if meta.is_dir() => {
+                let git_dir = canonical_path(&dot_git);
+                // An ordinary git directory has no `commondir`; `git_dir_entries` denies creating one
+                // (macOS; Linux cannot bind a name that does not exist)
+                scan.present_submodules(&git_dir, &workspace, user_home);
+                scan.git_dir_entries(&git_dir);
+                scan.hooks_path_entries(&git_dir, &workspace, user_home);
+                // An existing `commondir` sends git to another directory for config and hooks
+                if let Some(common) =
+                    scan.pointer_target(&git_dir.join("commondir"), &git_dir, None)
+                {
+                    scan.git_dir_entries(&common);
+                    scan.hooks_path_entries(&common, &workspace, user_home);
+                    scan.present_submodules(&common, &workspace, user_home);
+                }
             }
+            // No repository at start: nothing of the workspace layout (accepted limit, module doc)
+            _ => {}
         }
-        // No repository at start: nothing of the workspace layout (accepted limit, module doc)
-        _ => {}
+        if index > 0 && scan.unread.len() > unread_before {
+            extra_root_unread.push((ws.to_path_buf(), scan.unread[unread_before..].to_vec()));
+        }
     }
+    let workspace = [ws.to_path_buf()];
     // Git also honours a `core.hooksPath` in the system and global configs, in every checkout
     let mut inherited_anchors = workspace.to_vec();
     inherited_anchors.extend(scan.checkouts.iter().cloned());
@@ -531,6 +557,7 @@ pub(crate) fn git_entries_in(
     GitEntries {
         protected: out,
         unread,
+        extra_root_unread,
     }
 }
 
@@ -1588,19 +1615,64 @@ fn config_value(chars: &mut std::str::Chars<'_>) -> Option<String> {
     }
 }
 
+/// The one warning, main process and hub alike (R-123 (2)), for a switch write root whose git files cannot be read: it
+/// names those files, since what goes unprotected is the hooks path they may set; the entries already found stay.
+pub(crate) fn warn_git_floor_skipped<T: std::fmt::Display>(root: &Path, skipped: &[T]) {
+    crate::warn_once(
+        format!("git-floor-skipped:{}", root.display()),
+        format!(
+            "warning: sandbox: these git files of {} cannot be read, so a hooks path they set is not protected: {}",
+            root.display(),
+            skipped
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+    );
+}
+
 /// The git write-deny for a sandbox whose writable roots are `write_roots`, resolved against this
 /// process's home and environment. Fails closed on anything unread.
 pub(crate) fn resolve_git_write_deny(
     workspace: &Path,
     write_roots: &[PathBuf],
 ) -> anyhow::Result<Vec<GitProtectedPath>> {
+    resolve_git_write_deny_with(workspace, write_roots, crate::switch_write_roots())
+}
+
+/// [`resolve_git_write_deny`] with the switch's extra roots given (R-115 (b)): under the switch a root of its own
+/// whose git metadata cannot be read loses its floor with one warning instead of stopping startup; any other
+/// unread file, and every root of an explicit profile, still fails closed.
+pub(crate) fn resolve_git_write_deny_with(
+    workspace: &Path,
+    write_roots: &[PathBuf],
+    switch_roots: &[PathBuf],
+) -> anyhow::Result<Vec<GitProtectedPath>> {
     let home = fuigo_dirs::home_dir();
-    let got = git_entries_in(
+    let mut got = git_entries_in(
         workspace,
         home.as_deref(),
         write_roots,
         &GitConfigEnv::from_host(),
     );
+    for (root, skipped) in std::mem::take(&mut got.extra_root_unread) {
+        // R-130 (4), Fable R3 M2: one root however it is spelled
+        let canonical = canonical_path(&root);
+        if switch_roots
+            .iter()
+            .any(|switch| canonical_path(switch) == canonical)
+        {
+            // R-130 (3), Fable R3 M3: drop only this root's own records, so a file the workspace (or another root)
+            // also recorded still fails closed
+            for gone in &skipped {
+                if let Some(at) = got.unread.iter().rposition(|unread| unread == gone) {
+                    got.unread.remove(at);
+                }
+            }
+            warn_git_floor_skipped(&root, &skipped);
+        }
+    }
     if !got.unread.is_empty() {
         let detail = got
             .unread

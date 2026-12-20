@@ -1,4 +1,5 @@
 use super::*;
+use crate::extensions::prompt_meta::{PromptText, send_as_text};
 use fuigo_agent_lifecycle::ShutdownPolicy;
 
 /// Outcome of a queue send-now request ([`SessionActor::handle_interject_queued_prompt`]).
@@ -22,7 +23,7 @@ pub(super) enum PromotedResolution {
 /// Running-turn display fields for `fuigo/queue/changed` (clients paint turn-start UI).
 pub(super) struct RunningPromptDisplay {
     pub id: String,
-    pub text: String,
+    pub text: PromptText,
     pub kind: String,
     pub combined_texts: Option<Vec<String>>,
 }
@@ -211,7 +212,7 @@ impl SessionActor {
             (trace_gcs_config, artifact_tracker)
         };
 
-        if let crate::session::PromptOrigin::SubagentCompleted { subagent_id } =
+        if let crate::session::PromptOrigin::SubagentCompleted { subagent_id, .. } =
             input_origin.as_prompt_origin()
         {
             self.mark_completions_reported(&[subagent_id]).await;
@@ -347,7 +348,10 @@ impl SessionActor {
                 && Some(queued.prompt_id.as_str()) != running_front_id.as_deref()
         });
         let auto_send_now = turn_running && blocked_in_wait && !held_user_queue;
-        let send_now = item.is_queue_editable() && (send_now || auto_send_now);
+        // A running plan turn (the user's approve or revise of a restored review) is never jumped: the row waits (R-451).
+        let send_now = item.is_queue_editable()
+            && (send_now || auto_send_now)
+            && !Self::plan_resume_running(&state);
         let front_awaiting_commit_now = Self::front_awaiting_commit(&state);
         let cancel_running_turn =
             send_now && Self::send_now_cancels_running_turn(&state, goal_active);
@@ -358,6 +362,7 @@ impl SessionActor {
                 .may_ride_as_interjection()
             && turn_running
             && goal_active
+            && !send_as_text(&item.prompt_blocks)
             && Self::extract_bash_command(&item.prompt_blocks).is_none();
         if merge_into_goal {
             self.enqueue_prompt_as_planner_steering(&item);
@@ -471,6 +476,7 @@ impl SessionActor {
                 owner: meta.owner.clone(),
                 last_editor: meta.last_editor.clone(),
                 kind: meta.kind.clone(),
+                send_as_text: send_as_text(&item.prompt_blocks),
                 text: meta.text.clone(),
                 combined_texts: meta.combined_texts.clone(),
                 position: out.len(),
@@ -507,9 +513,11 @@ impl SessionActor {
         let meta = item.queue_meta.as_ref();
         RunningPromptDisplay {
             id: item.prompt_id.clone(),
-            text: meta
-                .map(|m| m.text.clone())
-                .unwrap_or_else(|| Self::queue_text_from_blocks(&item.prompt_blocks)),
+            text: PromptText::from_blocks(
+                meta.map(|m| m.text.clone())
+                    .unwrap_or_else(|| Self::queue_text_from_blocks(&item.prompt_blocks)),
+                &item.prompt_blocks,
+            ),
             kind: meta
                 .map(|m| m.kind.clone())
                 .unwrap_or_else(|| "prompt".to_string()),
@@ -529,17 +537,28 @@ impl SessionActor {
                 e.position = i;
             }
         }
-        let (running_text, running_kind, running_combined_texts) = match running {
-            Some(r) => (Some(r.text), Some(r.kind), r.combined_texts),
-            None => (None, None, None),
-        };
+        let (running_text, running_send_as_text, running_kind, running_combined_texts) =
+            match running {
+                Some(r) => {
+                    let send_as_text = r.text.is_literal();
+                    (
+                        Some(r.text.text),
+                        Some(send_as_text),
+                        Some(r.kind),
+                        r.combined_texts,
+                    )
+                }
+                None => (None, None, None, None),
+            };
         let payload = crate::session::prompt_queue::QueueChanged {
             session_id: self.session_info.id.0.to_string(),
             entries,
             running_prompt_id: running_id,
             running_text,
+            running_send_as_text,
             running_kind,
             running_combined_texts,
+            withdrawn_ids: Some(state.withdrawn_ids.clone()),
         };
         tracing::debug!(
             target: "qtrace",
@@ -606,7 +625,22 @@ impl SessionActor {
     }
 
     fn send_now_cancels_running_turn(state: &State, goal_active: bool) -> bool {
-        state.running_prompt_id().is_some() && !goal_active && !Self::front_awaiting_commit(state)
+        state.running_prompt_id().is_some()
+            && !goal_active
+            && !Self::front_awaiting_commit(state)
+            && !Self::plan_resume_running(state)
+    }
+
+    /// Whether the running turn is the plan turn a restored review's decision started. By its stored origin: a client
+    /// can name a prompt `plan-resume-*`, but its origin is `User`.
+    fn plan_resume_running(state: &State) -> bool {
+        state.pending_inputs.front().is_some_and(|front| {
+            state.running_prompt_id() == Some(front.prompt_id.as_str())
+                && matches!(
+                    front.input_origin.as_prompt_origin(),
+                    crate::session::PromptOrigin::PlanResume
+                )
+        })
     }
 
     /// True when the next drainable user row (FIFO, non-synthetic, not the running front) is free of a live edit hold.
@@ -689,6 +723,7 @@ impl SessionActor {
                 None,
             );
         }
+        let mut text = PromptText::from_blocks(String::new(), &prompt_blocks);
         let mut text_parts = Vec::new();
         let mut attachments = Vec::new();
         for block in prompt_blocks {
@@ -703,7 +738,7 @@ impl SessionActor {
                 _ => {}
             }
         }
-        let text = text_parts.join("\n\n");
+        text.text = text_parts.join("\n\n");
         let image_count = attachments.len() as u32;
         // The row's origin, not the drain point, decides whose words these are.
         // A parent-agent message is `InputAuthority::ModelAuthoredUntrusted`; it
@@ -755,8 +790,9 @@ impl SessionActor {
             text: text.clone(),
             attachments,
             authority,
+            dispatches: input_origin.dispatches,
         });
-        self.broadcast_interjection(&text, Some(&prompt_id));
+        self.broadcast_interjection(&text.text, Some(&prompt_id));
         self.events
             .emit(crate::session::events::Event::Interjected {
                 source,
@@ -839,7 +875,15 @@ impl SessionActor {
         self.demote_unqualified_peer_rows(&mut state, false);
         // P189 A2: while the session (or its root) is parking or parked, a peer row is NOT promoted into the turn
         // the park waits for: a peer could otherwise keep that turn alive for ever. It stays queued for unpark.
-        let hold_peers = crate::session::quiesce::is_tree_holding(self.session_info.id.0.as_ref());
+        // R-460 (1): nor into a plan-resume turn, a turn whose plan approval is parked, or during a restore (R-451: nothing
+        // steers a plan turn). The row waits and `maybe_start_running_task` runs it after, as R-450 does for every queued turn.
+        let plan_review_parked = crate::session::pending_interaction::has_parked_plan_approval(
+            &self.pending_interactions,
+        );
+        let hold_peers = crate::session::quiesce::is_tree_holding(self.session_info.id.0.as_ref())
+            || Self::plan_resume_running(&state)
+            || plan_review_parked
+            || self.plan_restore_holds.get() > 0;
         let mut promoted = Vec::new();
         while let Some(pos) = state.pending_inputs.iter().position(|item| {
             item.prompt_id != running_id
@@ -906,6 +950,7 @@ impl SessionActor {
     /// Stops (does not skip over) at:
     /// - a non-editable or protected row (its queue mutation policy pins it);
     /// - a bash row (bash stays FIFO);
+    /// - a confirmed literal row (interjection fallback would lose that intent);
     /// - a send-now row ("cancel and run next" must not become "continue with an interjection");
     /// - a row under an edit hold (it would inject the text as it was before the edit);
     /// - a row with a different `queue_meta.owner` than the running prompt (leader mode: another client's next-turn row stays queued);
@@ -918,6 +963,10 @@ impl SessionActor {
         let Some(running_id) = running_front_id.as_deref() else {
             return;
         };
+        // The plan turn of a restored review's decision takes no queued row as a steer: they wait behind it (R-451).
+        if Self::plan_resume_running(&state) {
+            return;
+        }
         let running_owner = state
             .pending_inputs
             .iter()
@@ -941,6 +990,7 @@ impl SessionActor {
                 .and_then(|meta| meta.owner.as_deref());
             if !item.is_queue_editable()
                 || Self::extract_bash_command(&item.prompt_blocks).is_some()
+                || send_as_text(&item.prompt_blocks)
                 || item.send_now
                 || state.edit_holds.contains_key(&item.prompt_id)
                 || item_owner != running_owner.as_deref()
@@ -988,6 +1038,15 @@ impl SessionActor {
         }));
     }
 
+    /// Remember that `id` left the queue without running.
+    fn note_withdrawn(state: &mut State, id: String) {
+        // shortcut: only the last 64 are repeated, enough for a client that reconnects; raise it if one can miss more
+        const KEPT: usize = 64;
+        state.withdrawn_ids.push(id);
+        let extra = state.withdrawn_ids.len().saturating_sub(KEPT);
+        state.withdrawn_ids.drain(..extra);
+    }
+
     /// Returns whether a row was actually removed.
     pub(super) async fn handle_remove_queued_prompt(
         &self,
@@ -1004,6 +1063,7 @@ impl SessionActor {
                 .position(|item| item.editable_queue_meta_matches(id, expected_version, owner))
         {
             if let Some(item) = state.pending_inputs.remove(pos) {
+                Self::note_withdrawn(&mut state, item.prompt_id);
                 Self::respond_removed_prompt(item.respond_to);
             }
             removed = true;
@@ -1045,7 +1105,7 @@ impl SessionActor {
         id: &str,
         expected_version: u64,
         owner: Option<&str>,
-        new_text: Option<&str>,
+        new_text: Option<PromptText>,
     ) -> SendNowOutcome {
         let mut state = self.state.lock().await;
         let running_front_id = state.running_prompt_id().map(str::to_string);
@@ -1070,11 +1130,14 @@ impl SessionActor {
         {
             mutated = true;
             // Client-edited text wins (LWW).
-            if let Some(new_text) = new_text.filter(|t| !t.trim().is_empty()) {
-                Self::apply_queued_prompt_edit(&mut item, new_text.to_string(), owner);
+            if let Some(new_text) = new_text.filter(|t| !t.text.trim().is_empty()) {
+                Self::apply_queued_prompt_edit(&mut item, new_text, owner);
             }
+            // A running plan turn is never steered by a queue row either (R-451): it waits behind it.
             let merge_into_goal = turn_running
                 && goal_active
+                && !Self::plan_resume_running(&state)
+                && !send_as_text(&item.prompt_blocks)
                 && item
                     .input_origin
                     .as_prompt_origin()
@@ -1110,7 +1173,7 @@ impl SessionActor {
                 })),
             );
         } else if let Some(new_text) = new_text
-            && !new_text.trim().is_empty()
+            && !new_text.text.trim().is_empty()
             && !running_is_row
             && let Some(item) = state
                 .pending_inputs
@@ -1119,7 +1182,7 @@ impl SessionActor {
         {
             // The send-now no-opped but the row is still queued: keep the edit as an LWW write so it isn't silently lost
             // Stale versions get no fallback (LWW); the running turn is never edited
-            Self::apply_queued_prompt_edit(item, new_text.to_string(), owner);
+            Self::apply_queued_prompt_edit(item, new_text, owner);
             mutated = true;
             tracing::info!(
                 queued_id = %id,
@@ -1223,6 +1286,7 @@ impl SessionActor {
             if keep {
                 kept.push_back(item);
             } else {
+                Self::note_withdrawn(&mut state, item.prompt_id);
                 Self::respond_removed_prompt(item.respond_to);
                 cleared_any = true;
             }
@@ -1251,12 +1315,12 @@ impl SessionActor {
     pub(super) async fn handle_edit_queued_prompt(
         &self,
         id: &str,
-        new_text: String,
+        new_text: PromptText,
         editor: Option<&str>,
     ) -> bool {
         let mut state = self.state.lock().await;
         let mut should_broadcast = false;
-        if new_text.trim().is_empty() {
+        if new_text.text.trim().is_empty() {
             tracing::debug!(queued_id = %id, "queue edit no-op: empty newText");
         } else if Self::is_running_prompt(&state, id) {
             // Locked first: the promoter sets `running_task` under this lock
@@ -1400,6 +1464,7 @@ impl SessionActor {
             is_plain_prompt: is_plain_prompt
                 && has_text
                 && !non_text_non_image
+                && !send_as_text(&item.prompt_blocks)
                 && item.tool_overrides_update.is_none(),
             is_synthetic: item.input_origin.is_synthetic(),
             is_expanded_skill,
@@ -1500,7 +1565,18 @@ impl SessionActor {
     /// This mirrors how the pager edits its local rows.
     /// Other non-text blocks are still dropped: an explicit retype is a fresh prompt body.
     /// The `displayText` meta is left unset so the queue text shown to other clients is exactly what the editor typed (no stale skill expansion).
-    fn apply_queued_prompt_edit(item: &mut InputItem, new_text: String, editor: Option<&str>) {
+    fn apply_queued_prompt_edit(item: &mut InputItem, new_text: PromptText, editor: Option<&str>) {
+        let prompt = if new_text.is_literal() {
+            new_text
+        } else {
+            let old_text = item
+                .queue_meta
+                .as_ref()
+                .map(|meta| meta.text.clone())
+                .unwrap_or_default();
+            PromptText::from_blocks(old_text, &item.prompt_blocks).edited(new_text.text)
+        };
+        let new_text = prompt.text.clone();
         // A bash row executes `extract_bash_command`'s meta value, not the block text
         // Rebuild the meta with the edited text or the edit demotes the row to a plain model prompt
         let meta = Self::extract_bash_command(&item.prompt_blocks)
@@ -1515,9 +1591,7 @@ impl SessionActor {
                     .cloned()
                     .expect("PromptBlockMeta serializes to object")
             });
-        let mut blocks = vec![acp::ContentBlock::Text(
-            acp::TextContent::new(new_text.clone()).meta(meta),
-        )];
+        let mut blocks = vec![prompt.into_block(meta)];
         blocks.extend(
             std::mem::take(&mut item.prompt_blocks)
                 .into_iter()

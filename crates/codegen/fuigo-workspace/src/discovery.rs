@@ -352,6 +352,7 @@ mod tests {
     }
 
     // Discovery also scans the real `~/.fuigo`, so fixtures use test-unique names.
+    // R-61(2): a `globs:`/`paths:` rule is held for touch activation, so the start-up list carries an always-on rule.
     #[tokio::test]
     async fn discover_agents_md_receives_normalized_rule_content() {
         let tmp = tempfile::tempdir().unwrap();
@@ -359,7 +360,7 @@ mod tests {
         fs::create_dir_all(&rules_dir).unwrap();
         fs::write(
             rules_dir.join("xyzzy-discover-agents-md-test.md"),
-            "---\nglobs: [\"*.rs\"]\n---\nUse tabs, not spaces.\n",
+            "---\nalwaysApply: true\n---\nUse tabs, not spaces.\n",
         )
         .unwrap();
 
@@ -378,7 +379,7 @@ mod tests {
             "rule body must survive: {content}"
         );
         assert!(
-            !content.contains("globs:"),
+            !content.contains("alwaysApply:"),
             "YAML frontmatter must be stripped: {content}"
         );
     }

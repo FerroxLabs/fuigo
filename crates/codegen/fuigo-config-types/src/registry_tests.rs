@@ -61,6 +61,7 @@ fn registered_settings() {
                 ("FUIGO_COMPACTION_VERBATIM_INPUT", true),
             ),
             ("two_pass_compaction", ("FUIGO_TWO_PASS_COMPACTION", true)),
+            ("idle_compaction", ("FUIGO_IDLE_COMPACTION", true)),
             ("backend_tools", ("FUIGO_BACKEND_SEARCH", true)),
             ("auto_wake", ("FUIGO_AUTO_WAKE", true)),
             (
@@ -76,12 +77,61 @@ fn registered_settings() {
                 ("FUIGO_REPO_STATUS_IN_SYSTEM_PROMPT", true),
             ),
             ("terminal_theme", ("FUIGO_TERMINAL_THEME", false)),
-            ("peer_messaging", ("FUIGO_PEER_MESSAGING", false)),
+            ("peer_messaging", ("FUIGO_PEER_MESSAGING", true)),
+            ("machine_peers", ("FUIGO_MACHINE_PEERS", false)),
             (
                 "subagent_model_inheritance",
                 ("FUIGO_SUBAGENT_MODEL_INHERITANCE", false),
             ),
+            ("dashboard_registry", ("FUIGO_DASHBOARD_REGISTRY", true)),
+            (
+                "rewind_shell_snapshots",
+                ("FUIGO_REWIND_SHELL_SNAPSHOTS", true),
+            ),
+            ("remote_control", ("FUIGO_REMOTE", false)),
         ]),
+    );
+}
+
+/// F1 lane A: peer messaging is on by default, and the session registry is its own key, on by default, with no remote tier.
+#[test]
+fn f1a_peer_messaging_and_dashboard_registry_default_on() {
+    let row = |key: &str| FEATURES.iter().find(|spec| spec.key == key);
+    let peer = row("peer_messaging").expect("peer_messaging row");
+    assert!(peer.default_enabled, "peer_messaging defaults on");
+    let registry = row("dashboard_registry").expect("dashboard_registry row");
+    assert!(registry.default_enabled, "dashboard_registry defaults on");
+    assert_eq!(registry.path, "features.dashboard_registry");
+    assert_eq!(registry.env, "FUIGO_DASHBOARD_REGISTRY");
+    assert!(registry.remote.is_none(), "local-only: no remote tier");
+    // A pin of false beats an env "on", as for every feature.
+    let pinned_off = registry.id.resolve(FeatureSources {
+        pin: Some(false),
+        env: Some(true),
+        ..FeatureSources::default()
+    });
+    assert!(!pinned_off.value);
+}
+
+/// R-14: the dashboard key is not the cloud `[cli] session_registry` key: no `session_registry` feature row or env exists,
+/// so neither key can read the other.
+#[test]
+fn r14_dashboard_registry_is_independent_of_the_cloud_session_registry_key() {
+    assert!(
+        FEATURES
+            .iter()
+            .all(|spec| spec.key != "session_registry" && spec.env != "FUIGO_SESSION_REGISTRY")
+    );
+    let row = FEATURES
+        .iter()
+        .find(|spec| spec.key == "dashboard_registry")
+        .expect("row");
+    assert_eq!(row.path, "features.dashboard_registry");
+    assert_eq!(row.env, "FUIGO_DASHBOARD_REGISTRY");
+    assert!(
+        Feature::DashboardRegistry
+            .resolve(FeatureSources::default())
+            .value
     );
 }
 
@@ -105,6 +155,7 @@ fn every_registered_feature_reads_its_own_remote_setting() {
             Feature::CancelRewind => settings.cancel_rewind_enabled = Some(value),
             Feature::CompactionVerbatimInput => settings.compaction_verbatim_input = Some(value),
             Feature::TwoPassCompaction => settings.two_pass_compaction_enabled = Some(value),
+            Feature::IdleCompaction => settings.idle_compaction_enabled = Some(value),
             Feature::AutoWake => settings.auto_wake_enabled = Some(value),
             Feature::SubagentWorktreeSnapshot => {
                 settings.subagent_worktree_snapshot_enabled = Some(value)
@@ -117,7 +168,11 @@ fn every_registered_feature_reads_its_own_remote_setting() {
             Feature::BackendTools
             | Feature::TerminalTheme
             | Feature::PeerMessaging
-            | Feature::SubagentModelInheritance => {
+            | Feature::SubagentModelInheritance
+            | Feature::DashboardRegistry
+            | Feature::RewindShellSnapshots
+            | Feature::MachinePeers
+            | Feature::RemoteControl => {
                 assert!(spec.remote.is_none(), "{} grew a remote tier", spec.key);
                 continue;
             }
@@ -245,4 +300,22 @@ fn every_registry_feature_is_a_requirements_bool_pin_p183r5() {
             spec.key
         );
     }
+}
+
+#[test]
+fn machine_peers_defaults_off_and_requirements_win() {
+    let feature = Feature::MachinePeers;
+    assert!(!feature.resolve(FeatureSources::default()).value);
+    assert_eq!(feature.path(), "features.machine_peers");
+    assert_eq!(feature.env(), "FUIGO_MACHINE_PEERS");
+    assert!(
+        !feature
+            .resolve(FeatureSources {
+                pin: Some(false),
+                env: Some(true),
+                config: Some(true),
+                remote: None,
+            })
+            .value
+    );
 }

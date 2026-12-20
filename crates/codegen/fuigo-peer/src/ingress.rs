@@ -95,7 +95,7 @@ impl PeerTurnBudget {
 pub struct HostLedger {
     max_messages: usize,
     max_bytes: usize,
-    used: Mutex<(usize, usize)>,
+    used: Mutex<(usize, usize, usize, usize)>,
 }
 
 impl Default for HostLedger {
@@ -113,42 +113,68 @@ impl HostLedger {
         Self {
             max_messages,
             max_bytes,
-            used: Mutex::new((0, 0)),
+            used: Mutex::new((0, 0, 0, 0)),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, (usize, usize)> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (usize, usize, usize, usize)> {
         self.used.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Reserve room for one message of `bytes`; the reservation frees itself when the [`Ticket`] drops.
     pub fn reserve(self: &Arc<Self>, bytes: usize) -> Result<Ticket, HostSaturated> {
+        self.reserve_for(bytes, false)
+    }
+
+    pub fn reserve_for(
+        self: &Arc<Self>,
+        bytes: usize,
+        remote: bool,
+    ) -> Result<Ticket, HostSaturated> {
         let mut u = self.lock();
         if u.0 + 1 > self.max_messages || u.1.saturating_add(bytes) > self.max_bytes {
             return Err(HostSaturated);
         }
-        u.0 += 1;
-        u.1 += bytes;
-        Ok(Ticket {
-            ledger: Arc::clone(self),
-            bytes,
-        })
+        if remote
+            && (u.2 >= self.max_messages / 2 || u.3.saturating_add(bytes) > self.max_bytes / 2)
+        {
+            return Err(HostSaturated);
+        }
+        Ok(self.take(&mut u, bytes, remote))
     }
 
     /// Account for a message that is already stored and cannot be refused (a re-hold or a stranded row coming back).
     pub fn force(self: &Arc<Self>, bytes: usize) -> Ticket {
-        let mut u = self.lock();
-        u.0 += 1;
-        u.1 += bytes;
+        self.force_for(bytes, false)
+    }
+
+    pub fn force_for(self: &Arc<Self>, bytes: usize, remote: bool) -> Ticket {
+        self.take(&mut self.lock(), bytes, remote)
+    }
+
+    fn take(
+        self: &Arc<Self>,
+        used: &mut (usize, usize, usize, usize),
+        bytes: usize,
+        remote: bool,
+    ) -> Ticket {
+        used.0 += 1;
+        used.1 += bytes;
+        if remote {
+            used.2 += 1;
+            used.3 += bytes;
+        }
         Ticket {
             ledger: Arc::clone(self),
             bytes,
+            remote,
         }
     }
 
     /// `(messages, bytes)` currently reserved.
     pub fn usage(&self) -> (usize, usize) {
-        *self.lock()
+        let used = self.lock();
+        (used.0, used.1)
     }
 }
 
@@ -157,11 +183,12 @@ impl HostLedger {
 pub struct Ticket {
     ledger: Arc<HostLedger>,
     bytes: usize,
+    remote: bool,
 }
 
 impl Clone for Ticket {
     fn clone(&self) -> Self {
-        self.ledger.force(self.bytes)
+        self.ledger.force_for(self.bytes, self.remote)
     }
 }
 
@@ -178,6 +205,10 @@ impl Drop for Ticket {
         let mut u = self.ledger.lock();
         u.0 = u.0.saturating_sub(1);
         u.1 = u.1.saturating_sub(self.bytes);
+        if self.remote {
+            u.2 = u.2.saturating_sub(1);
+            u.3 = u.3.saturating_sub(self.bytes);
+        }
     }
 }
 
@@ -240,6 +271,7 @@ pub struct PeerIngress {
     host_log: VecDeque<u64>,
     replay: HashMap<ReplayKey, Remembered>,
     replay_order: VecDeque<(ReplayKey, u64)>,
+    remote: Option<Box<Self>>,
 }
 
 impl Default for PeerIngress {
@@ -266,6 +298,7 @@ impl PeerIngress {
             host_log: VecDeque::new(),
             replay: HashMap::new(),
             replay_order: VecDeque::new(),
+            remote: None,
         }
     }
 
@@ -290,11 +323,98 @@ impl PeerIngress {
         env: &Envelope,
         body_hash: &str,
     ) -> IngressVerdict {
-        if let Err(reason) = check_body(env.body.len()) {
+        let sender = env.from.to_string();
+        self.admit_key(
+            now,
+            (receiver, sender.clone(), env.message_id.clone()),
+            &sender,
+            env.body.len(),
+            body_hash,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_remote(
+        &mut self,
+        now: u64,
+        receiver: u64,
+        pair: crate::host::PairRef,
+        from: &str,
+        wire_id: &crate::BoundedId,
+        body_bytes: usize,
+        hash: &str,
+    ) -> IngressVerdict {
+        prune(&mut self.host_log, now);
+        let full = self.host_log.len() >= self.cfg.host_per_minute;
+        let verdict = self.remote_table().admit_key(
+            now,
+            (receiver, from.to_owned(), wire_id.as_str().to_owned()),
+            &pair.to_string(),
+            body_bytes,
+            hash,
+            full,
+        );
+        if matches!(verdict, IngressVerdict::Proceed) {
+            self.host_log.push_back(now);
+        }
+        verdict
+    }
+
+    pub fn record_remote(
+        &mut self,
+        now: u64,
+        receiver: u64,
+        from: &str,
+        wire_id: &crate::BoundedId,
+        hash: &str,
+        outcome: &DeliveryOutcome,
+    ) {
+        self.remote_table()
+            .record(now, receiver, from, wire_id.as_str(), hash, outcome);
+    }
+
+    pub fn update_remote_outcome(
+        &mut self,
+        receiver: u64,
+        from: &str,
+        wire_id: &crate::BoundedId,
+        outcome: &DeliveryOutcome,
+    ) {
+        if let Some(record) = self.remote.as_mut().and_then(|remote| {
+            remote
+                .replay
+                .get_mut(&(receiver, from.to_owned(), wire_id.as_str().to_owned()))
+        }) {
+            record.outcome = outcome.clone();
+        }
+    }
+
+    fn remote_table(&mut self) -> &mut Self {
+        self.remote.get_or_insert_with(|| {
+            Box::new(Self::new(
+                IngressConfig {
+                    host_per_minute: self.cfg.host_per_minute / 2,
+                    ..self.cfg
+                },
+                Arc::clone(&self.ledger),
+            ))
+        })
+    }
+
+    fn admit_key(
+        &mut self,
+        now: u64,
+        rkey: ReplayKey,
+        rate_sender: &str,
+        body_bytes: usize,
+        body_hash: &str,
+        host_full: bool,
+    ) -> IngressVerdict {
+        if let Err(reason) = check_body(body_bytes) {
             return IngressVerdict::Refuse(DeliveryOutcome::Rejected { reason });
         }
         self.sweep_replay(now);
-        let rkey = (receiver, env.from.to_string(), env.message_id.clone());
         if let Some(r) = self.replay.get(&rkey) {
             // A repeat costs a lookup and no rate allowance. The same id with another body is refused (one rule).
             return if r.body_hash == body_hash {
@@ -305,7 +425,7 @@ impl PeerIngress {
                 })
             };
         }
-        if self.rate_ok(now, receiver, &rkey.1) {
+        if !host_full && self.rate_ok(now, rkey.0, rate_sender) {
             IngressVerdict::Proceed
         } else {
             IngressVerdict::Refuse(DeliveryOutcome::Rejected {
@@ -420,6 +540,9 @@ impl PeerIngress {
 
     /// A session ended: drop its rate pairs and remembered ids. The host window stays (it is the backstop).
     pub fn forget_session(&mut self, receiver: u64) {
+        if let Some(remote) = &mut self.remote {
+            remote.forget_session(receiver);
+        }
         self.pairs.retain(|(r, _), _| *r != receiver);
         self.replay.retain(|(r, _, _), _| *r != receiver);
         let replay = &self.replay;

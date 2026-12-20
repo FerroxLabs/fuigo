@@ -141,6 +141,8 @@ pub(super) struct WakeTerminal<'a> {
     pub is_api_key_auth: bool,
     /// The shell's typed verdicts for a failed stop (`TurnCompleted.verdicts`); `None` from an older shell.
     pub verdicts: Option<&'a fuigo_shell::sampling::error_verdicts::ErrorVerdicts>,
+    /// The turn's tokens from `TurnCompleted.usage` (W-TUI-78); `None` from an older shell.
+    pub tokens: Option<u64>,
 }
 
 /// Close out a wake turn. This is the only place that flushes its streamed entries still in flight, because wake turns skip `PromptResponse`.
@@ -158,6 +160,7 @@ pub(super) fn finish_wake_turn(agent: &mut AgentView, prompt_id: &str, terminal:
         error_kind,
         is_api_key_auth,
         verdicts,
+        tokens,
     } = terminal;
 
     let had_output = agent.session.tracker.output_since_last_finish();
@@ -210,19 +213,22 @@ pub(super) fn finish_wake_turn(agent: &mut AgentView, prompt_id: &str, terminal:
         }
         // Silent wakes stay markerless; `terminal_marker` below cannot see the turn's origin, so skip it here
         _ if !had_output => None,
-        _ => crate::app::turn_completion::terminal_marker(
-            crate::app::turn_completion::TerminalMarkerInput {
-                stop: crate::app::turn_completion::TurnStopReason::from(stop_reason),
-                elapsed_ms,
-                agent_result,
-                send_now_cancel,
-                cancel_trigger,
-                cancellation_category,
-                // Failures were handled above, so the Error arm is unreachable here
-                error_kind: None,
-                error_banner_present: false,
-                verdicts: None,
-            },
+        _ => crate::app::turn_completion::with_turn_tokens(
+            crate::app::turn_completion::terminal_marker(
+                crate::app::turn_completion::TerminalMarkerInput {
+                    stop: crate::app::turn_completion::TurnStopReason::from(stop_reason),
+                    elapsed_ms,
+                    agent_result,
+                    send_now_cancel,
+                    cancel_trigger,
+                    cancellation_category,
+                    // Failures were handled above, so the Error arm is unreachable here
+                    error_kind: None,
+                    error_banner_present: false,
+                    verdicts: None,
+                },
+            ),
+            tokens,
         ),
     };
     if event.is_some() {

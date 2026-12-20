@@ -69,7 +69,7 @@ pub fn render_blocks_to_markdown<'a>(blocks: impl IntoIterator<Item = &'a Render
     out
 }
 
-fn tool_summary(tc: &ToolCallBlock) -> String {
+pub(crate) fn tool_summary(tc: &ToolCallBlock) -> String {
     match tc {
         ToolCallBlock::Read(r) => {
             let range = r

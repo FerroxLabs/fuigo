@@ -22,7 +22,7 @@ async fn leave_mcp_init_in_flight(actor: &SessionActor) {
 }
 
 /// The chat-state sender is returned so the caller keeps its channel open for the loop's lifetime.
-fn spawn_run_session(
+pub(super) fn spawn_run_session(
     actor: Arc<SessionActor>,
     event_rx: tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
 ) -> (
@@ -151,6 +151,7 @@ async fn prompt_turn_completes_while_mcp_init_is_in_flight() {
             let (respond_to, result_rx) = tokio::sync::oneshot::channel();
             cmd_tx
                 .send(SessionCommand::Prompt {
+                    peer_terminal: None,
                     prompt_id: "first-prompt".into(),
                     prompt_blocks: vec![acp::ContentBlock::Text(acp::TextContent::new("hi"))],
                     prompt_mode: PromptMode::Agent,

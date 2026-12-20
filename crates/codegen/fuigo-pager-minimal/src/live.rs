@@ -130,6 +130,7 @@ pub fn draw_live(app: &mut AppView, terminal: &mut PagerTerminal, ctx: &Terminal
         && let Some(agent) = agents.get_mut(&id)
     {
         clear_btw_geometry(agent);
+        minimal_api::clear_painted_rows(agent);
     }
     // Minimal welcome has no mouse targets; only the trust keyboard gate needs a paint receipt.
     let mut trust_rendered = false;
@@ -139,11 +140,14 @@ pub fn draw_live(app: &mut AppView, terminal: &mut PagerTerminal, ctx: &Terminal
         ctx,
         |frame, _link_spans| {
             let area = frame.area();
+            let agent = agent_id.and_then(|id| agents.get_mut(&id));
             if area.height == 0 || area.width < 4 {
+                if let Some(agent) = agent {
+                    super::panel::clear_resume_rows(agent);
+                }
                 return (None, None);
             }
             Clear.render(area, frame.buffer_mut());
-            let agent = agent_id.and_then(|id| agents.get_mut(&id));
             let Some(agent) = agent else {
                 crate::auth::render_auth(frame.buffer_mut(), area, &theme, &auth_hint);
                 if matches!(auth_hint, crate::auth::MinimalAuthHint::TrustFolder { .. }) {
@@ -151,7 +155,9 @@ pub fn draw_live(app: &mut AppView, terminal: &mut PagerTerminal, ctx: &Terminal
                 }
                 return (None, None);
             };
-            agent.active_pane = fuigo_pager::app::agent_view::AgentPane::Prompt;
+            if !minimal_api::btw_focused(agent) {
+                agent.active_pane = fuigo_pager::app::agent_view::AgentPane::Prompt;
+            }
             let status_activity = minimal_advance_phase_timer(agent);
             let show_todos = crate::todo::todo_panel_visible(agent, force_todos);
             let queued = agent.session.pending_prompts.len() + agent.shared_queue.len();
@@ -161,6 +167,9 @@ pub fn draw_live(app: &mut AppView, terminal: &mut PagerTerminal, ctx: &Terminal
             }
             if super::overlay::app_modal_active(agent) {
                 super::overlay::render_app_modal(frame.buffer_mut(), area, agent, compact);
+                return (None, None);
+            }
+            if minimal_api::draw_workflow_preview(frame.buffer_mut(), area, agent, &theme) {
                 return (None, None);
             }
             if minimal_api::extensions_modal(agent).is_some() {
@@ -441,6 +450,9 @@ pub fn draw_live(app: &mut AppView, terminal: &mut PagerTerminal, ctx: &Terminal
             )
         },
     );
+    if let Some(agent) = agent_id.and_then(|id| agents.get_mut(&id)) {
+        minimal_api::note_painted_card(agent);
+    }
     if trust_rendered {
         app.record_welcome_render(true, None);
     }
@@ -1037,6 +1049,7 @@ mod tests {
                 human_schedule: "every 5m".to_string(),
                 created_at: std::time::Instant::now(),
                 next_fire_at: None,
+                paused: false,
                 tag: "loop".to_string(),
                 last_subagent_id: None,
             },

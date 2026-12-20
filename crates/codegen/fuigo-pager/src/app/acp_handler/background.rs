@@ -281,13 +281,14 @@ pub(super) fn handle_scheduled_task_created(
     let Ok(session_notif) = serde_json::from_str::<SessionNotification>(notif.params.get()) else {
         return false;
     };
-    let (task_id, prompt, human_schedule, next_fire_at) = match session_notif.update {
+    let (task_id, prompt, human_schedule, next_fire_at, paused) = match session_notif.update {
         FuigoSessionUpdate::ScheduledTaskCreated {
             task_id,
             prompt,
             human_schedule,
             next_fire_at,
-        } => (task_id, prompt, human_schedule, next_fire_at),
+            paused,
+        } => (task_id, prompt, human_schedule, next_fire_at, paused),
         _ => return false,
     };
     let matched = match find_session_match(app, &session_notif.session_id) {
@@ -313,6 +314,7 @@ pub(super) fn handle_scheduled_task_created(
             info.prompt = prompt;
             info.human_schedule = human_schedule;
             info.next_fire_at = next_fire_at;
+            info.paused = paused;
         }
         Entry::Vacant(e) => {
             e.insert(crate::app::agent::ScheduledTaskInfo {
@@ -321,6 +323,7 @@ pub(super) fn handle_scheduled_task_created(
                 human_schedule,
                 created_at: std::time::Instant::now(),
                 next_fire_at,
+                paused,
                 tag: "loop".into(),
                 last_subagent_id: None,
             });
@@ -376,6 +379,7 @@ pub(super) fn handle_scheduled_task_fired(notif: &acp::ExtNotification, app: &mu
                 human_schedule,
                 created_at: std::time::Instant::now(),
                 next_fire_at,
+                paused: false,
                 tag: "loop".into(),
                 last_subagent_id: subagent_id,
             });
@@ -503,6 +507,7 @@ pub(super) fn handle_scheduled_task_inject_prompt(
             task_id.to_string(),
             human_schedule.to_string(),
             payload["fireTicket"].as_str().map(str::to_string),
+            payload["fileFire"].as_bool().unwrap_or(false),
         );
         agent_id
     };
@@ -601,6 +606,27 @@ pub(super) fn handle_task_completed(notif: &acp::ExtNotification, app: &mut AppV
         None => return false,
     };
 
+    // REM/R5: a live (not replayed, not reconciled, not user-stopped) task of 2 minutes or more goes to a paired phone.
+    let ran = task_snapshot
+        .end_time
+        .unwrap_or_else(std::time::SystemTime::now)
+        .duration_since(task_snapshot.start_time)
+        .unwrap_or_default();
+    let phone_push = (!meta.is_replay
+        && !task_snapshot.explicitly_killed
+        && task_snapshot.signal.as_deref() != Some("session_restart")
+        && ran >= crate::phone::push::LONG_TURN)
+        .then(|| {
+            agent.session.session_id.as_ref().map(|id| {
+                (
+                    id.0.to_string(),
+                    task_snapshot.task_id.clone(),
+                    agent.generated_session_title.clone(),
+                )
+            })
+        })
+        .flatten();
+
     let task_id = &task_snapshot.task_id;
     let exit_code = task_snapshot.exit_code;
     let signal = task_snapshot.signal.clone();
@@ -614,6 +640,13 @@ pub(super) fn handle_task_completed(notif: &acp::ExtNotification, app: &mut AppV
 
     // Determine success once, reused for both bg_task status and scrollback block.
     let success = exit_code == Some(0) || (exit_code.is_none() && signal.is_none());
+    let status = if task_snapshot.explicitly_killed {
+        BgTaskStatus::Cancelled
+    } else if success {
+        BgTaskStatus::Done
+    } else {
+        BgTaskStatus::Failed
+    };
 
     // A synthetic completion from cold-load reconciliation (`reconcile_stale_background_tasks`): the process died in an earlier session, not now
     // Finalize the pane and state quietly instead of pushing a fresh red "Task failed" block into the resumed scrollback
@@ -630,11 +663,7 @@ pub(super) fn handle_task_completed(notif: &acp::ExtNotification, app: &mut AppV
     // Fall back to the raw command only when no description was supplied
     let (command, elapsed, mut description, scrollback_entry_id) =
         if let Some(bg_task) = session.bg_tasks.get_mut(task_id) {
-            bg_task.status = if success {
-                BgTaskStatus::Done
-            } else {
-                BgTaskStatus::Failed
-            };
+            bg_task.status = status;
             bg_task.exit_code = exit_code;
             bg_task.signal = signal.clone();
             // A replayed completion happens now but ran earlier: the snapshot's own times give the real run time
@@ -688,11 +717,6 @@ pub(super) fn handle_task_completed(notif: &acp::ExtNotification, app: &mut AppV
                 });
 
             // Record the terminal state so the late `TaskBackgrounded` merges into it instead of inserting a fresh Running entry
-            let status = if success {
-                BgTaskStatus::Done
-            } else {
-                BgTaskStatus::Failed
-            };
             let tombstone = BgTaskState::tombstone_from_snapshot(
                 &task_snapshot,
                 status,
@@ -742,7 +766,10 @@ pub(super) fn handle_task_completed(notif: &acp::ExtNotification, app: &mut AppV
 
     // Emit the "Task completed/failed" scrollback block
     // It uses the description when present so the label matches "Task started: <desc>" rather than the raw command
-    let block = if success {
+    let block = if status == BgTaskStatus::Cancelled {
+        RenderBlock::bg_task_cancelled(&command, task_id, elapsed)
+            .with_bg_task_description(description)
+    } else if success {
         RenderBlock::bg_task_completed(&command, task_id, elapsed)
             .with_bg_task_description(description)
     } else {
@@ -757,6 +784,10 @@ pub(super) fn handle_task_completed(notif: &acp::ExtNotification, app: &mut AppV
         && bg_task.scrollback_entry_id.is_none()
     {
         bg_task.scrollback_entry_id = Some(completion_eid);
+    }
+
+    if let Some((session, task, title)) = phone_push {
+        app.phone.task_done(&session, &task, title.as_deref());
     }
 
     is_active

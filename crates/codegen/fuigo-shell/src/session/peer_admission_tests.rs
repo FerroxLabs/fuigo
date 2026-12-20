@@ -463,6 +463,7 @@ fn s5_5_expiry_at_the_boundary() {
     assert_eq!(
         notices,
         vec![PeerNotice {
+            remote: None,
             message_id: "m1".into(),
             from: notices[0].from.clone(),
             kind: NoticeKind::Expired,
@@ -1837,4 +1838,296 @@ fn recheck_queued_keeps_every_row_in_flight_until_the_ring_is_full() {
     let g = lock(&s.inner);
     assert_eq!(g.in_flight.len(), 3);
     assert_eq!(g.in_flight_live, 3);
+}
+
+/// A read begun before a clear finishes after the read begun since: the waiter still gets the newer one and nothing is held.
+#[tokio::test(flavor = "current_thread")]
+async fn a_late_baseline_from_before_a_clear_does_not_replace_the_current_one() {
+    let state = PeerAdmissionState::default();
+    let begin = || {
+        let mut inner = lock(&state.inner);
+        assert!(inner.integrity.begin_arming());
+        inner.integrity.generation()
+    };
+    let before_clear = begin();
+    state.integrity_reset();
+    let current = begin();
+    state.baseline.finish(Default::default(), current, false);
+    state
+        .baseline
+        .finish(Default::default(), before_clear, false);
+    state
+        .hooks
+        .wait_ms
+        .store(50, std::sync::atomic::Ordering::SeqCst);
+    assert!(state.integrity_await_baseline().await.is_empty());
+    assert!(state.integrity_armed() && !state.integrity_tripped());
+}
+
+/// Holds the next two baseline reads inside their real thread: the receiver hears each one start, the senders end the first
+/// and the second.
+fn hold_two_reads(
+    state: &PeerAdmissionState,
+) -> (
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    [std::sync::mpsc::Sender<()>; 2],
+) {
+    let (started_tx, started) = tokio::sync::mpsc::unbounded_channel();
+    let (first, wait_first) = std::sync::mpsc::channel::<()>();
+    let (second, wait_second) = std::sync::mpsc::channel::<()>();
+    let waits = Mutex::new(VecDeque::from([wait_first, wait_second]));
+    *state.hooks.in_baseline.lock().unwrap() = Some(Arc::new(move || {
+        let wait = waits.lock().unwrap().pop_front().expect("only two reads");
+        let _ = started_tx.send(());
+        let _ = wait.recv();
+    }));
+    (started, [first, second])
+}
+
+fn roots_in(dir: &std::path::Path) -> crate::session::peer_integrity::Roots {
+    crate::session::peer_integrity::Roots {
+        cwd: dir.to_path_buf(),
+        home: None,
+        fuigo_home: None,
+    }
+}
+
+/// The same order as above through the real threads: read A starts, a clear, read B starts and ends, then A ends.
+#[tokio::test(flavor = "current_thread")]
+async fn a_read_from_before_a_clear_that_ends_last_does_not_replace_the_current_one() {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let dir = tempfile::tempdir().unwrap();
+        let state = PeerAdmissionState::default();
+        let (mut started, [end_a, end_b]) = hold_two_reads(&state);
+        let mut done = state.baseline.done.subscribe();
+        state.integrity_arm_background(roots_in(dir.path()));
+        started.recv().await.unwrap();
+        state.integrity_reset();
+        state.integrity_arm_background(roots_in(dir.path()));
+        started.recv().await.unwrap();
+        end_b.send(()).unwrap();
+        done.wait_for(|ended| *ended == 1).await.unwrap();
+        end_a.send(()).unwrap();
+        done.wait_for(|ended| *ended == 2).await.unwrap();
+        assert!(state.integrity_await_baseline().await.is_empty());
+        assert!(state.integrity_armed() && !state.integrity_tripped());
+    })
+    .await
+    .expect("both reads end");
+}
+
+/// A wait begun before a clear runs out during the next read: it does not trip that read, which has its own full bound.
+#[tokio::test(start_paused = true)]
+async fn a_wait_from_before_a_clear_does_not_trip_the_next_read() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let state = PeerAdmissionState::default();
+    let (mut started, [_end_a, end_b]) = hold_two_reads(&state);
+    state.integrity_arm_background(roots_in(dir.path()));
+    started.recv().await.unwrap();
+    let mut old_wait = std::pin::pin!(state.integrity_await_baseline());
+    assert!(futures::poll!(old_wait.as_mut()).is_pending());
+    state.integrity_reset();
+    state.integrity_arm_background(roots_in(dir.path()));
+    started.recv().await.unwrap();
+    tokio::time::advance(INTEGRITY_WAIT - Duration::from_secs(1)).await;
+    let mut new_wait = std::pin::pin!(state.integrity_await_baseline());
+    assert!(futures::poll!(new_wait.as_mut()).is_pending());
+    // The old wait's bound is over, the new one's is not.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let old = futures::poll!(old_wait.as_mut());
+    assert!(old.is_pending(), "{old:?}");
+    assert!(!state.integrity_tripped(), "tripped early");
+    end_b.send(()).unwrap();
+    assert!(new_wait.await.is_empty() && old_wait.await.is_empty());
+    assert!(state.integrity_armed() && !state.integrity_tripped());
+}
+
+#[test]
+fn unpaired_bytes() {
+    use std::fmt::Write as _;
+
+    let mut matrix = String::new();
+    for sender in modes() {
+        for receiver in modes() {
+            for policy in PeerInboundPolicy::ALL {
+                for op in OperatorPresence::ALL {
+                    for sender_op in [OperatorKind::Human, OperatorKind::Auto, OperatorKind::None] {
+                        let outcome = decide(&inputs_op(sender, receiver, policy, op, sender_op));
+                        writeln!(
+                            matrix,
+                            "{} {} {policy:?} {op:?} {sender_op:?} {outcome:?}",
+                            sender.to_wire(),
+                            receiver.to_wire()
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+    }
+    crate::assert_g0(
+        matrix.into_bytes(),
+        "186c01746bcc4953440a7d20f8417ee6711e37810158920d2125eef2253e1078",
+    );
+}
+
+#[test]
+fn remote_waits_by_default() {
+    use crate::peer_inbox::xpeer_tests::FakeRoutes;
+    let routes = FakeRoutes::new();
+    for receiver in [
+        recv_default(),
+        PeerMode::new(false, PeerBase::AllowAll, false),
+    ] {
+        for operator in OperatorPresence::ALL {
+            for mode in modes() {
+                for claim in [OperatorKind::Human, OperatorKind::Auto, OperatorKind::None] {
+                    let s = store(PeerInboundPolicy::Accept, operator);
+                    s.gate().set_interactive();
+                    let mut envelope = env_from("remote", mode);
+                    envelope.from_operator = claim;
+                    envelope.body = "Read the local notes and reply with the result.".into();
+                    let body = envelope.body.clone();
+                    let (envelope, origin) = routes.apply(envelope);
+                    let live = Live {
+                        feature_on: true,
+                        receiver_mode: receiver,
+                    };
+                    let out =
+                        s.submit_with_origin(envelope.clone(), 100, &live, Some(origin.clone()));
+                    assert!(
+                        matches!(
+                            out,
+                            Submitted::Done(DeliveryOutcome::Held {
+                                reason: HoldReason::PolicyHold,
+                                expires_at: 400
+                            })
+                        ),
+                        "{out:?}"
+                    );
+                    let state = lock(&s.inner);
+                    assert_eq!(state.held.len(), 1);
+                    assert_eq!(state.held[0].envelope.body, body);
+                    assert_eq!(state.held[0].key(), message_key(&envelope, Some(&origin)));
+                    assert!(state.queued.is_empty());
+                    assert!(state.approved.is_empty());
+                    drop(state);
+                    assert_eq!(s.peer_turns_used(), 0);
+                }
+            }
+        }
+    }
+    let s = store(PeerInboundPolicy::Refuse, OperatorPresence::Present);
+    s.gate().set_interactive();
+    let (env, origin) = routes.apply(env_from("refuse", recv_default()));
+    assert_eq!(
+        outcome_of(s.submit_with_origin(env, 100, &live(recv_default()), Some(origin))),
+        rej(RejectReason::PolicyRefused)
+    );
+    s.configure(PeerAdmissionConfig {
+        opted_in: false,
+        ..cfg(PeerInboundPolicy::Accept, OperatorPresence::Present)
+    });
+    let (env, origin) = routes.apply(env_from("opt-out", recv_default()));
+    assert_eq!(
+        outcome_of(s.submit_with_origin(env, 100, &live(recv_default()), Some(origin))),
+        rej(RejectReason::Unavailable)
+    );
+    assert_eq!(s.held_count(), 0);
+}
+
+#[tokio::test]
+async fn one_terminal_decision() {
+    use crate::peer_inbox::xpeer_tests::FakeRoutes;
+    let routes = FakeRoutes::new();
+    let s = store(PeerInboundPolicy::Accept, OperatorPresence::Present);
+    let owner = PeerOwner::new(2, 1, true);
+    s.gate().set_owner(Some(owner));
+    let live = live(PeerMode::new(false, PeerBase::AllowAll, false));
+    let (env, origin) = routes.apply(env_from("release", recv_default()));
+    let id = env.message_id.clone();
+    assert!(matches!(
+        s.submit_with_origin(env, 100, &live, Some(origin)),
+        Submitted::Done(DeliveryOutcome::Held { .. })
+    ));
+    assert!(s.list_held(101)[0].token.is_empty());
+    let first = &s.list_held_as(101, Some(owner))[0];
+    assert!(s.release(&id, &first.token, 102, &live).is_err());
+    s.gate().set_machine_off();
+    s.gate().set_owner(Some(owner));
+    assert!(
+        s.release_as(&id, &first.token, 102, &live, Some(owner))
+            .is_err()
+    );
+    let next = PeerOwner::new(owner.client, 2, owner.auto_answers());
+    s.gate().set_owner(Some(next));
+    assert!(
+        s.release_as(&id, &first.token, 102, &live, Some(next))
+            .is_err()
+    );
+    let fresh = &s.list_held_as(102, Some(next))[0];
+    assert!(
+        s.release_as(&id, &fresh.token, 103, &live, Some(next))
+            .is_ok()
+    );
+    assert!(
+        s.release_as(&id, &fresh.token, 103, &live, Some(next))
+            .is_err()
+    );
+    routes.revoke();
+    let (rows, outcomes) = s.drain(104, &live);
+    assert!(rows.is_empty());
+    assert_eq!(
+        outcomes,
+        [(id, ReleaseOutcome::Dropped(RejectReason::Unavailable))]
+    );
+}
+
+#[test]
+fn remote_waits_by_default_with_all_hold_reasons() {
+    use crate::peer_inbox::xpeer_tests::FakeRoutes;
+    let routes = FakeRoutes::new();
+    let s = store(PeerInboundPolicy::Accept, OperatorPresence::None);
+    s.gate().set_interactive();
+    s.integrity_restore_tripped();
+    for _ in 0..fuigo_peer::limits::PEER_TURN_BUDGET {
+        lock(&s.inner).budget.consume();
+    }
+    let mut env = env_from("all-holds", recv_default());
+    env.hop = fuigo_peer::limits::HOP_BUDGET;
+    env.denied_recently.push(stamp("bash", &"ab".repeat(32)));
+    let (env, origin) = routes.apply(env);
+    let result = s.submit_with_origin(env, 100, &live(recv_default()), Some(origin));
+    assert!(matches!(
+        result,
+        Submitted::Done(DeliveryOutcome::Held {
+            reason: HoldReason::Integrity,
+            expires_at: 400
+        })
+    ));
+    assert_eq!(
+        s.held_snapshot(101)[0].reason_names,
+        ["integrity", "sender_denied", "loop_guard", "policy_hold"]
+    );
+}
+
+#[test]
+fn one_terminal_decision_at_expiry_boundary() {
+    use crate::peer_inbox::xpeer_tests::FakeRoutes;
+    let routes = FakeRoutes::new();
+    let s = store(PeerInboundPolicy::Accept, OperatorPresence::Present);
+    let owner = PeerOwner::new(2, 1, false);
+    s.gate().set_owner(Some(owner));
+    let live = live(recv_default());
+    let (env, origin) = routes.apply(env_from("expires", recv_default()));
+    let id = env.message_id.clone();
+    s.submit_with_origin(env, 100, &live, Some(origin));
+    let hold = &s.list_held_as(399, Some(owner))[0];
+    assert_eq!(hold.expires_at, 400);
+    assert_eq!(
+        s.release_as(&id, &hold.token, 400, &live, Some(owner)),
+        Err(ReleaseError::Expired)
+    );
+    assert!(s.held_snapshot(400).is_empty());
 }

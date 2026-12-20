@@ -620,3 +620,211 @@ async fn r2_a_finished_exchange_does_not_hold_its_permit_for_the_write_deadline(
         t0.elapsed()
     );
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// F1 lane A: `roster` and `stop` on the real directory, with peer messaging off and the registry on.
+
+mod f1a {
+    use super::*;
+    use crate::agent::roster::{RosterActivity, RosterEntry, RosterOrigin};
+    use crate::peer_inbox::directory::{ConnHost, PeerDirectory};
+    use crate::peer_inbox::host::{
+        RegistryEntry, RegistryPort, RegistryRequest, force_dashboard_registry_for_test,
+    };
+    use crate::session::message_delivery::peer_test_session;
+    use crate::session::peer_message::force_peer_messaging_for_test;
+
+    fn entry(id: &str, title: &str, activity: RosterActivity) -> RegistryEntry {
+        RegistryEntry {
+            entry: RosterEntry {
+                session_id: id.into(),
+                title: Some(title.into()),
+                cwd: "/tmp/not-a-repo-f1a".into(),
+                is_worktree: false,
+                model_id: Some("m".into()),
+                reasoning_effort: None,
+                yolo: false,
+                activity,
+                last_turn_summary: None,
+                resident: true,
+                last_change_unix_ms: 42,
+                origin: RosterOrigin::Local,
+            },
+            pending: (activity == RosterActivity::NeedsInput)
+                .then(|| "permission request".to_string()),
+        }
+    }
+
+    /// A fake agent pump: answers rows from `entries`, records stops.
+    fn pump(entries: Vec<RegistryEntry>) -> (RegistryPort, std::sync::Arc<Mutex<Vec<String>>>) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let stops = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = stops.clone();
+        tokio::spawn(async move {
+            while let Some(req) = rx.recv().await {
+                match req {
+                    RegistryRequest::Rows(reply) => {
+                        let _ = reply.send(entries.clone());
+                    }
+                    RegistryRequest::Stop(id, reply) => {
+                        let known = entries.iter().any(|e| e.entry.session_id == id);
+                        seen.lock().unwrap().push(id);
+                        let _ = reply.send(known);
+                    }
+                }
+            }
+        });
+        (RegistryPort(tx), stops)
+    }
+
+    async fn ask(host: &ConnHost, op: Op) -> Reply {
+        let (client, server) = duplex(1 << 20);
+        let serve = serve_one(server, our(), host);
+        let host_id = hid(HOST);
+        let call = exchange(client, Hello::new(hid(OTHER)), &host_id, op);
+        let (_, reply) = tokio::join!(serve, call);
+        reply.expect("a reply")
+    }
+
+    fn directory_with(ids: &[&str]) -> std::sync::Arc<PeerDirectory> {
+        let dir = PeerDirectory::new(hid(HOST));
+        for id in ids {
+            // Not opted in (peer messaging off): registered, never listed by `list`.
+            let (h, _r) = peer_test_session(id, None);
+            h.peer_gate().set_opted_in(false);
+            dir.register(id, h, "session", id).unwrap();
+        }
+        dir
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn roster_is_served_with_peer_messaging_off_and_the_registry_on() {
+        let _msg = force_peer_messaging_for_test(false);
+        let _reg = force_dashboard_registry_for_test(true);
+        let dir = directory_with(&["s-b", "s-a"]);
+        let (port, _) = pump(vec![
+            entry("s-b", "second", RosterActivity::Idle),
+            entry("s-a", "first\u{202E}", RosterActivity::NeedsInput),
+        ]);
+        dir.set_registry(port);
+        let host = ConnHost::new(dir.clone());
+        let Reply::Roster { rows, more } = ask(&host, Op::Roster { page: 0 }).await else {
+            panic!("not a roster reply");
+        };
+        assert!(!more);
+        let ids: Vec<&str> = rows.iter().map(|r| r.session_ref.as_str()).collect();
+        assert_eq!(ids, ["s-a", "s-b"], "session-id order");
+        assert_eq!(
+            rows[0].title, "first&#x202E;",
+            "hidden characters are neutralised"
+        );
+        assert_eq!(rows[0].pending.as_deref(), Some("permission request"));
+        assert_eq!(rows[0].address.host_id(), HOST);
+        assert_eq!(rows[0].pid, std::process::id());
+        assert_eq!(rows[1].last_change_unix_ms, 42);
+        assert!(
+            rows.iter().all(|r| r.repo_key.is_none()),
+            "not a repository"
+        );
+        // An old-style `list` is still served (no opted-in session: empty).
+        assert!(matches!(
+            ask(&host, Op::List { page: 0 }).await,
+            Reply::List { rows, .. } if rows.is_empty()
+        ));
+        // `send` is refused with peer messaging off, even to a registered session.
+        let to = Address::new(HOST, "s-a", 1).unwrap();
+        let mut env = envelope();
+        env.from = Address::new(OTHER, "x-1", 1).unwrap();
+        assert_eq!(
+            ask(
+                &host,
+                Op::Send {
+                    to,
+                    envelope: env,
+                    watch: false
+                }
+            )
+            .await,
+            Reply::Send {
+                outcome: DeliveryOutcome::Rejected {
+                    reason: fuigo_peer::RejectReason::Unavailable
+                }
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn roster_pages_follow_more_and_stop_reaches_only_a_session_of_this_host() {
+        let _msg = force_peer_messaging_for_test(false);
+        let _reg = force_dashboard_registry_for_test(true);
+        let ids: Vec<String> = (0..20).map(|i| format!("s-{i:02}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let dir = directory_with(&refs);
+        let (port, stops) = pump(
+            ids.iter()
+                .map(|id| entry(id, "t", RosterActivity::Working))
+                .collect(),
+        );
+        dir.set_registry(port);
+        let host = ConnHost::new(dir);
+        let Reply::Roster { rows: p0, more: m0 } = ask(&host, Op::Roster { page: 0 }).await else {
+            panic!()
+        };
+        let Reply::Roster { rows: p1, more: m1 } = ask(&host, Op::Roster { page: 1 }).await else {
+            panic!()
+        };
+        assert_eq!((p0.len(), m0, p1.len(), m1), (16, true, 4, false));
+        let stop = |id: &str| Op::Stop {
+            session_ref: BoundedId::new(id).unwrap(),
+        };
+        assert_eq!(
+            ask(&host, stop("s-03")).await,
+            Reply::Stop { stopped: true }
+        );
+        assert_eq!(
+            ask(&host, stop("elsewhere")).await,
+            Reply::Stop { stopped: false }
+        );
+        assert_eq!(*stops.lock().unwrap(), ["s-03", "elsewhere"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn registry_off_answers_unavailable_and_reaches_no_agent() {
+        let _msg = force_peer_messaging_for_test(true);
+        let _reg = force_dashboard_registry_for_test(false);
+        let dir = directory_with(&["s-a"]);
+        let (port, stops) = pump(vec![entry("s-a", "t", RosterActivity::Idle)]);
+        dir.set_registry(port);
+        let host = ConnHost::new(dir);
+        assert!(matches!(
+            ask(&host, Op::Roster { page: 0 }).await,
+            Reply::Unavailable { .. }
+        ));
+        assert!(matches!(
+            ask(
+                &host,
+                Op::Stop {
+                    session_ref: BoundedId::new("s-a").unwrap()
+                }
+            )
+            .await,
+            Reply::Unavailable { .. }
+        ));
+        assert!(stops.lock().unwrap().is_empty());
+    }
+
+    /// Sandboxed and unsandboxed hosts serve alike: the serving code reads no sandbox state at all.
+    #[test]
+    fn serving_reads_no_sandbox_state() {
+        for (name, text) in [
+            ("conn.rs", include_str!("conn.rs")),
+            ("directory.rs", include_str!("directory.rs")),
+            ("host.rs", include_str!("host.rs")),
+        ] {
+            let body = text
+                .rsplit_once("\n#[cfg(test)]\nmod tests")
+                .map_or(text, |(a, _)| a);
+            assert!(!body.contains("sandbox"), "{name} consults the sandbox");
+        }
+    }
+}

@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; worker-src 'self'; manifest-src 'self'; img-src 'self'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<link rel="manifest" href="manifest.webmanifest">
+<title>Fuigo Remote phone checks</title>
+<style>body{font:1rem system-ui;max-width:36rem;margin:auto;padding:1rem;color-scheme:light dark}button{min-height:44px}video{display:block;width:100%;max-height:14rem}</style>
+<h1>Fuigo Remote phone checks</h1>
+<p>Open on HTTPS. On iOS, add this page to the Home Screen and reopen it there.</p>
+<p id="x25519" role="status">WebCrypto X25519 — pending</p>
+<button id="push-button">Check Web Push</button>
+<p>The page sends nothing and shows no subscription details. On tap, the browser may contact its push service.</p>
+<p id="permission" role="status">Web Push permission — pending</p>
+<p id="subscription" role="status">Web Push subscription — pending</p>
+<button id="camera-button">Check camera and QR</button>
+<p>Point the camera at a QR code. The decoded text stays on this device.</p>
+<video id="camera-video" playsinline muted></video>
+<p id="camera" role="status">Camera — pending</p>
+<p id="qr" role="status">QR scanning (BarcodeDetector) — pending</p>
+<button id="mail-start">Save marker before opening Mail</button>
+<button id="mail-return">Check marker after returning from Mail</button>
+<p>Return to this same Home Screen app. The marker stays on the device.</p>
+<p id="db" role="status">IndexedDB after Mail — pending</p>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+function result(id, pass, hint = "") {
+  const name = el(id).textContent.split(" — ")[0];
+  el(id).textContent = name + " — " + (pass ? "PASS" : "FAIL") + (hint ? " (" + hint + ")" : "");
+}
+
+(async () => {
+  try {
+    const a = await crypto.subtle.generateKey("X25519", false, ["deriveBits"]);
+    const b = await crypto.subtle.generateKey("X25519", false, ["deriveBits"]);
+    const x = await crypto.subtle.deriveBits({ name: "X25519", public: a.publicKey }, b.privateKey, 256);
+    const y = await crypto.subtle.deriveBits({ name: "X25519", public: b.publicKey }, a.privateKey, 256);
+    result("x25519", !a.privateKey.extractable && new Uint8Array(x).every((n, i) => n === new Uint8Array(y)[i]));
+  } catch {
+    result("x25519", false);
+  }
+})();
+
+const worker = navigator.serviceWorker?.register("sw.js").then(() => navigator.serviceWorker.ready, () => null);
+el("push-button").onclick = async () => {
+  el("push-button").disabled = true;
+  let granted = false;
+  try {
+    if (!matchMedia("(display-mode: standalone)").matches && !navigator.standalone) {
+      result("permission", false, "open from the Home Screen");
+      result("subscription", false, "open from the Home Screen");
+      return;
+    }
+    granted = await Notification.requestPermission() === "granted";
+    result("permission", granted);
+    if (!granted) {
+      result("subscription", false, "permission required");
+      return;
+    }
+    const registration = await worker;
+    if (!registration) throw Error();
+    const previous = await registration.pushManager.getSubscription();
+    if (previous && !await previous.unsubscribe()) throw Error();
+    // Public P-256 generator point for this receive-free check.
+    const point = "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+    const subscription = await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: Uint8Array.from(point.match(/../g), byte => parseInt(byte, 16))
+    });
+    result("subscription", Boolean(subscription));
+    await subscription.unsubscribe();
+  } catch {
+    if (!granted) result("permission", false);
+    result("subscription", false);
+  } finally {
+    el("push-button").disabled = false;
+  }
+};
+
+el("camera-button").onclick = async () => {
+  el("camera-button").disabled = true;
+  const video = el("camera-video");
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: "environment"}});
+    video.srcObject = stream;
+    await video.play();
+    result("camera", true);
+    const detector = new BarcodeDetector({formats: ["qr_code"]});
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      if ((await detector.detect(video)).length) {
+        result("qr", true);
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    result("qr", false, "no QR code read in 20 seconds");
+  } catch {
+    if (!stream || video.paused) result("camera", false);
+    result("qr", false);
+  } finally {
+    stream?.getTracks().forEach(track => track.stop());
+    video.srcObject = null;
+    el("camera-button").disabled = false;
+  }
+};
+
+async function marker(update) {
+  const database = await new Promise((resolve, reject) => {
+    const request = indexedDB.open("fuigo-remote-spike", 1);
+    request.onupgradeneeded = () => request.result.createObjectStore("probe");
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  try {
+    return await new Promise((resolve, reject) => {
+      const transaction = database.transaction("probe", update ? "readwrite" : "readonly");
+      const store = transaction.objectStore("probe");
+      const request = update ? store.put(update, "mail") : store.get("mail");
+      transaction.oncomplete = () => resolve(request.result);
+      transaction.onabort = () => reject(transaction.error);
+    });
+  } finally {
+    database.close();
+  }
+}
+
+el("mail-start").onclick = async () => {
+  try {
+    await marker("saved");
+    el("db").textContent = "IndexedDB after Mail — pending (open Mail now)";
+  } catch {
+    result("db", false);
+  }
+};
+el("mail-return").onclick = async () => {
+  try {
+    result("db", await marker() === "saved");
+  } catch {
+    result("db", false);
+  }
+};
+</script>
+</html>

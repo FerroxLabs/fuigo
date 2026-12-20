@@ -102,6 +102,20 @@
         assert_eq!(id, "scheduler-fired-0123456789abcdef0123456789abcdef");
     }
 
+    #[test]
+    fn file_fire_drains_as_the_task_text_with_an_unticketed_id() {
+        let mut app = make_app_with_agent("sess-1");
+        let payload = serde_json::json!({
+            "sessionId": "sess-1", "taskId": "task-42", "prompt": "check the deploy",
+            "humanSchedule": "on file changes", "fileFire": true,
+        });
+        assert!(handle_scheduled_task_inject_prompt(&make_inject_notif(&payload), &mut app));
+        let Effect::SendPromptBlocks { prompt_id, blocks, .. } = &app.pending_effects[0]
+            else { panic!("expected scheduled prompt") };
+        assert!(prompt_id.starts_with("scheduler-fired-"));
+        assert!(matches!(blocks.as_slice(), [acp::ContentBlock::Text(t)] if t.text == "check the deploy"));
+    }
+
     /// The shell binds the fire ticket to `format_scheduled_task_prompt(prompt, task, None, schedule)`. The pager must send exactly
     /// that text, as ONE text block, with no extra block, so a real fire still redeems.
     #[test]
@@ -125,13 +139,33 @@
         }
     }
 
+    /// A file fire never runs with a ticket, even when a payload carries one: the prompt id keeps the generated
+    /// suffix, so the shell sees an unticketed (unverified) scheduled prompt.
+    #[test]
+    fn a_file_fire_payload_that_carries_a_ticket_drops_it() {
+        let ticket = "0123456789abcdef0123456789abcdef";
+        let id = cron_prompt_id_for(serde_json::json!({
+            "sessionId": "sess-1", "taskId": "task-42", "prompt": "check", "humanSchedule": "on file changes",
+            "fileFire": true, "fireTicket": ticket,
+        }));
+        assert!(id.starts_with("scheduler-fired-") && !id.contains(ticket), "{id}");
+        let mut app = make_app_with_agent("sess-1");
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        agent.session.enqueue_cron_prompt_with_ticket(
+            "check".into(), "task-42".into(), "on file changes".into(), Some(ticket.into()), true,
+        );
+        let queued = agent.session.pending_prompts.back().unwrap();
+        assert!(queued.file_fire);
+        assert!(queued.fire_ticket.is_none());
+    }
+
     #[test]
     fn queued_cron_row_debug_never_prints_the_fire_ticket() {
         let mut app = make_app_with_agent("sess-1");
         let agent = app.agents.get_mut(&AgentId(0)).unwrap();
         agent.session.enqueue_cron_prompt_with_ticket(
             "check".into(), "task-42".into(), "every 5m".into(),
-            Some("0123456789abcdef0123456789abcdef".into()),
+            Some("0123456789abcdef0123456789abcdef".into()), false,
         );
         let shown = format!("{:?}", agent.session.pending_prompts);
         assert!(!shown.contains("0123456789abcdef"), "{shown}");
@@ -329,6 +363,7 @@
                     human_schedule: "every 5 minutes".into(),
                     created_at: original_created_at,
                     next_fire_at: Some("2026-01-01T00:00:00Z".into()),
+                    paused: false,
                     tag: "loop".into(),
                     last_subagent_id: None,
                 },
@@ -429,6 +464,7 @@
                     human_schedule: "every 1 minute".into(),
                     created_at: Instant::now(),
                     next_fire_at: Some("2026-01-01T00:00:00Z".into()),
+                    paused: false,
                     tag: "loop".into(),
                     last_subagent_id: None,
                 },
@@ -456,6 +492,7 @@
                     human_schedule: "every 5m".into(),
                     created_at: Instant::now(),
                     next_fire_at: Some("2026-01-01T00:00:00Z".into()),
+                    paused: false,
                     tag: "loop".into(),
                     last_subagent_id: None,
                 },
@@ -541,6 +578,7 @@
                     human_schedule: "every 5 minutes".into(),
                     created_at: original_created_at,
                     next_fire_at: Some("2026-01-01T00:00:00Z".into()),
+                    paused: false,
                     tag: "loop".into(),
                     last_subagent_id: Some("sub-abc".into()),
                 },
@@ -616,6 +654,7 @@
                     human_schedule: "every 5m".into(),
                     created_at: Instant::now(),
                     next_fire_at: Some("2026-01-01T00:00:00Z".into()),
+                    paused: false,
                     tag: "loop".into(),
                     last_subagent_id: None,
                 },
@@ -650,6 +689,7 @@
                     human_schedule: "every 30 minutes".into(),
                     created_at: Instant::now(),
                     next_fire_at: Some("2026-01-01T00:00:00Z".into()),
+                    paused: false,
                     tag: "loop".into(),
                     last_subagent_id: None,
                 },

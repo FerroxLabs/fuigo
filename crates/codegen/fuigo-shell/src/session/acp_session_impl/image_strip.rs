@@ -100,6 +100,8 @@ impl SessionActor {
                     urls: Vec::new(),
                     timed_out: true,
                     applying: false,
+                    // Unknown here (a turn boundary): no id rather than the next turn's.
+                    scope: None,
                 });
             enforce_pending_image_strip_bound(&mut pending, Some(request_id));
         }
@@ -120,6 +122,7 @@ impl SessionActor {
                 urls: Vec::new(),
                 timed_out: true,
                 applying: false,
+                scope: crate::session::prompt_scope::PromptScope::current(),
             })
             .timed_out = true;
         enforce_pending_image_strip_bound(&mut pending, Some(request_id));
@@ -166,12 +169,18 @@ impl SessionActor {
             let timed_out = pending
                 .get(&request_id)
                 .is_some_and(|strip| strip.timed_out);
+            // A strip already held for a timed-out request keeps the scope it was submitted under.
+            let scope = match pending.get(&request_id) {
+                Some(strip) => strip.scope.clone(),
+                None => crate::session::prompt_scope::PromptScope::current(),
+            };
             pending.insert(
                 request_id.clone(),
                 PendingImageStrip {
                     urls: unique,
                     timed_out,
                     applying: false,
+                    scope,
                 },
             );
             enforce_pending_image_strip_bound(&mut pending, Some(&request_id));

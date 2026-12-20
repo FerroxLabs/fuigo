@@ -98,6 +98,7 @@ enum ItemKind {
     McpServer,
     Hook,
     PathEntry,
+    MemoryNote,
 }
 
 impl ItemKind {
@@ -108,6 +109,7 @@ impl ItemKind {
             ImportableItem::McpServer { .. } => Self::McpServer,
             ImportableItem::Hook { .. } => Self::Hook,
             ImportableItem::PathEntry { .. } => Self::PathEntry,
+            ImportableItem::MemoryNote { .. } => Self::MemoryNote,
         }
     }
 
@@ -118,6 +120,7 @@ impl ItemKind {
             Self::McpServer => "MCP servers",
             Self::Hook => "Hooks",
             Self::PathEntry => "Paths",
+            Self::MemoryNote => "Memory notes",
         }
     }
 
@@ -129,6 +132,7 @@ impl ItemKind {
             Self::McpServer => 2,
             Self::Hook => 3,
             Self::PathEntry => 4,
+            Self::MemoryNote => 5,
         }
     }
 }
@@ -143,7 +147,19 @@ impl ImportClaudeModalState {
     /// Build a new modal with all items selected by default.
     pub fn new(plan: ImportPlan, cwd: PathBuf) -> Self {
         let total = plan.global_items.len() + plan.project_items.len();
-        let selected = vec![true; total];
+        // A memory note the store would refuse (credential material) starts unselected.
+        let selected: Vec<bool> = plan
+            .global_items
+            .iter()
+            .chain(&plan.project_items)
+            .map(|item| match item {
+                ImportableItem::MemoryNote { body, .. } => {
+                    !fuigo_shell::claude_import::memory_note_flagged(body)
+                }
+                _ => true,
+            })
+            .collect();
+        debug_assert_eq!(selected.len(), total);
         // Focus the first selectable row (skip headers if any).
         let no_collapsed = std::collections::HashSet::new();
         let rows = build_rows(&plan, &cwd, &no_collapsed);
@@ -1027,6 +1043,13 @@ fn format_item_label(item: &ImportableItem) -> String {
             };
             format!("{kind_str}: {path}")
         }
+        ImportableItem::MemoryNote { name, body } => {
+            if fuigo_shell::claude_import::memory_note_flagged(body) {
+                format!("{name} (looks like it holds a credential; off by default)")
+            } else {
+                name.clone()
+            }
+        }
     }
 }
 
@@ -1059,6 +1082,28 @@ fn is_selectable(row: &Row) -> bool {
 mod tests {
     use super::*;
     use fuigo_shell::claude_import::PathKind;
+
+    #[test]
+    fn memory_note_with_a_credential_starts_unselected() {
+        let note = |name: &str, body: &str| ImportableItem::MemoryNote {
+            name: name.into(),
+            body: body.into(),
+        };
+        let plan = ImportPlan {
+            global_items: vec![],
+            project_items: vec![
+                note("ok.md", "Run just ci."),
+                note(
+                    "key.md",
+                    concat!("-----BEGIN OPENSSH ", "PRIVATE KEY-----\nabc"),
+                ),
+            ],
+        };
+        let modal = ImportClaudeModalState::new(plan, PathBuf::from("/repo"));
+        assert_eq!(modal.selected_count(), 1);
+        let kept = modal.filtered_plan().project_items;
+        assert!(matches!(&kept[..], [ImportableItem::MemoryNote { name, .. }] if name == "ok.md"));
+    }
     use fuigo_shell::claude_import::{ImportPatternMode, ImportPermission, ImportTool};
 
     fn sample_plan() -> ImportPlan {
@@ -1146,6 +1191,8 @@ mod tests {
                 tool_timeout_sec: None,
                 tool_timeouts: None,
                 expose_image_base64: None,
+                lazy: None,
+                share: None,
                 untrusted_source: false,
                 campaign_source: false,
             }),

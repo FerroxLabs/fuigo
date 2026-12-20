@@ -579,6 +579,44 @@ async fn xs_p8f_runtime_peers_dir_is_protected_through_request() {
             }
         })
         .await;
+    // macOS: the directory and the edited path may each be spelled another way.
+    #[cfg(target_os = "macos")]
+    {
+        use crate::permission::peer_guard::{
+            is_peer_bare_container, is_peer_protected_path_extension,
+        };
+        let data = |p: &std::path::Path| {
+            std::path::PathBuf::from(format!("/System/Volumes/Data{}", p.display()))
+        };
+        let sibling = fuigo_peer::runtime_home_dir(&runtime, &home).join("other.txt");
+        if data(&peers).exists() {
+            for (set, edited) in [
+                (runtime.clone(), data(&peers)),
+                (data(&runtime), peers.clone()),
+            ] {
+                *crate::permission::peer_guard::TEST_RUNTIME_DIR
+                    .write()
+                    .unwrap() = Some((set.clone(), home.clone()));
+                for name in ["abc.sock", "new/x.txt"] {
+                    let path = edited.join(name);
+                    assert!(is_peer_protected_path_extension(&path), "{set:?} {path:?}");
+                }
+                assert!(!is_peer_protected_path_extension(&sibling), "{set:?}");
+            }
+            // A bare container named by its own inode has no name to go by but the system's.
+            use std::os::unix::fs::MetadataExt as _;
+            let container = root.join(".claude");
+            std::fs::create_dir(&container).unwrap();
+            let meta = std::fs::metadata(&container).unwrap();
+            let inode = std::path::PathBuf::from(format!("/.vol/{}/{}", meta.dev(), meta.ino()));
+            assert!(!inode.exists() || is_peer_bare_container(&inode));
+        } else {
+            println!(
+                "skipped, this volume does not accept it: {:?}",
+                data(&peers)
+            );
+        }
+    }
     *crate::permission::peer_guard::TEST_RUNTIME_DIR
         .write()
         .unwrap() = None;

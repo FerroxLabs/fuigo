@@ -2,7 +2,7 @@
 //! This module takes [`Effect`] values produced by [`super::dispatch`] and spawns them as async tasks on a [`JoinSet`].
 //! When tasks complete, the event loop converts their output into [`TaskResult`] and feeds it back through dispatch.
 mod helpers;
-mod subscription_signin;
+pub(super) mod subscription_signin;
 use fuigo_shell::sampling::error::acp_error_text;
 use super::actions;
 use super::session_title_resolve::worktree_resume_failure_message;
@@ -15,9 +15,11 @@ pub(super) use helpers::{
 pub(crate) use helpers::{
     EffectMeta, RestoreProgressMsg, SessionFlags, acp_error_user_text, acp_send_bounded,
     compact_error, is_disk_full_error, parse_worktree_restore_payload,
-    persist_permission_mode_and_notify, persist_setting, sanitize_user_error, sanitize_user_error_whole,
+    persist_permission_mode_and_notify, persist_permission_mode_latest, persist_permission_mode_tracked, persist_setting, queue_config_write, sanitize_user_error, sanitize_user_error_whole,
 };
 use helpers::*;
+#[cfg(test)]
+pub(crate) use helpers::fetch_working_diff;
 use std::path::{Path, PathBuf};
 use agent_client_protocol as acp;
 use tokio::task::JoinSet;
@@ -46,6 +48,24 @@ fn apply_permission_mode_override(
     let meta = meta.get_or_insert_with(acp::Meta::new);
     meta.insert("yoloMode".into(), serde_json::Value::Bool(mode.is_always_approve()));
     meta.insert("autoMode".into(), serde_json::Value::Bool(mode.is_auto()));
+}
+/// F3-SNAP-14 (R-93): the shell restores a resumed session's stored approval mode when the load asks for it (`true`), and
+/// names the mode the session then runs in, in the response under the same key. A permission flag on the command line
+/// wins, and chat has no modes, so neither asks.
+pub(crate) const RESTORE_PERMISSION_MODE_META: &str = "fuigo/restorePermissionMode";
+fn request_permission_mode_restore(meta: &mut Option<acp::Meta>, restore: bool) {
+    if restore {
+        meta.get_or_insert_with(acp::Meta::new)
+            .insert(RESTORE_PERMISSION_MODE_META.into(), serde_json::Value::Bool(true));
+    }
+}
+/// The shell re-parks a plan review after this load (`_meta["fuigo/planReviewRestoring"]`).
+pub(crate) fn plan_review_restoring(meta: Option<&acp::Meta>) -> bool {
+    meta.and_then(|m| m.get("fuigo/planReviewRestoring")).and_then(serde_json::Value::as_bool) == Some(true)
+}
+/// The mode the shell reports the loaded session runs in (`None`: it reported none, as for a foreign attach).
+pub(crate) fn reported_permission_mode(meta: Option<&acp::Meta>) -> Option<PermissionModeKind> {
+    meta?.get(RESTORE_PERMISSION_MODE_META)?.as_str().and_then(PermissionModeKind::from_canonical)
 }
 /// MCP discovery reads and parses several config sources (global and project, from `cwd` up to the repository root),
 /// so it runs on the blocking pool rather than the UI thread or a tokio worker.
@@ -295,6 +315,7 @@ pub(crate) fn execute(
             git_ref,
             model_id,
             permission_mode_override,
+            at_turn,
             preferred_session_id,
             chat_kind,
         } => {
@@ -313,6 +334,7 @@ pub(crate) fn execute(
             }
             let restore_code = session_flags.restore_code;
             let resume_local_miss = session_flags.resume_local_miss.clone();
+            let pinned_local_resume = session_flags.pinned_local_resume.clone();
             tracing::info!(
                 ?restore_code,
                 ?load_session_id,
@@ -329,14 +351,18 @@ pub(crate) fn execute(
                         let local_miss = resume_local_miss
                             .as_deref()
                             .filter(|t| *t == sid);
+                        let pinned_cwd = pinned_local_resume.as_ref()
+                            .filter(|(id, _)| id == &sid).map(|(_, project)| project.as_path());
                         let _phase = startup::phase_scope(StartupPhase::SessionCreate);
                         return match resume_session_into_worktree(
                             &tx,
-                            &cwd,
+                            pinned_cwd.unwrap_or(&cwd),
                             &spec,
                             &sid,
                             restore_code,
+                            at_turn.map(|n| n.saturating_sub(1)),
                             local_miss,
+                            pinned_cwd.is_some(),
                         )
                         .await
                         {
@@ -429,7 +455,17 @@ pub(crate) fn execute(
                     .insert("fuigo/restore_code".into(), serde_json::Value::Bool(rc));
             }
             let cwd = session_cwd.unwrap_or_else(|| cwd.to_path_buf());
+            if session_flags.pinned_local_resume.as_ref().is_some_and(|(id, project)| id == &session_id && project == &cwd) {
+                meta.get_or_insert_with(acp::Meta::new).insert(
+                    fuigo_shell::session::persistence::PINNED_LOCAL_RESUME_META.into(),
+                    serde_json::Value::Bool(true),
+                );
+            }
             let acp_session_id = acp::SessionId::new(session_id);
+            request_permission_mode_restore(
+                &mut meta,
+                !session_flags.permission_mode_from_cli && !is_chat_path,
+            );
             tasks
                 .spawn(async move {
                     let mcp_servers = discover_mcp_servers(cwd.clone()).await;
@@ -480,6 +516,8 @@ pub(crate) fn execute(
                                     resp.meta.as_ref(),
                                 ),
                                 attempt,
+                                restored_permission_mode: reported_permission_mode(resp.meta.as_ref()),
+                                plan_review_restoring: plan_review_restoring(resp.meta.as_ref()),
                             };
                             if reload_owed {
                                 TaskResult::FolderTrustReloadOwed { loaded: Box::new(loaded) }
@@ -530,7 +568,7 @@ pub(crate) fn execute(
                     "Session reload",
                 )
                 .await
-                .map(|_| ())
+                .map(|resp| plan_review_restoring(resp.meta.as_ref()))
                 .map_err(|e| acp_error_user_text(&e));
                 TaskResult::FolderTrustLoaded { agent_id, session_id, generation, result }
             });
@@ -826,6 +864,69 @@ pub(crate) fn execute(
                     }
                 });
         }
+        Effect::FetchDashboardRegistry => {
+            tasks.spawn(async {
+                TaskResult::DashboardRegistry(fuigo_shell::agent::registry_rosters().await.unwrap_or_default())
+            });
+        }
+        Effect::StopRemote { host, session_id } => {
+            tasks.spawn(async move {
+                TaskResult::RemoteStopped(fuigo_shell::agent::registry_stop(&host, &session_id).await.unwrap_or(false))
+            });
+        }
+        Effect::RemoteTail { address, change, cwd } => {
+            tasks.spawn_blocking(move || {
+                let tail = super::roster::remote_tail(&fuigo_config::fuigo_home(), address.session_id(), &cwd);
+                TaskResult::RemoteTail(address, change, tail)
+            });
+        }
+        Effect::PhonePeek { device, ticket, session, cwd } => {
+            tasks.spawn_blocking(move || {
+                let tail = super::roster::remote_tail(&fuigo_config::fuigo_home(), &session, &cwd);
+                TaskResult::PhonePeek { device, ticket, session, tail }
+            });
+        }
+        Effect::PhoneRevoke { home, rows } => {
+            tasks.spawn_blocking(move || {
+                let store = fuigo_shell::phone::devices::DeviceStore::new(&home);
+                let mut removed = 0;
+                for (sub, id) in rows {
+                    if let Err(error) = store.revoke(sub, &id) {
+                        return TaskResult::PhoneRevoked(Err(error.to_string()));
+                    }
+                    removed += 1;
+                }
+                TaskResult::PhoneRevoked(Ok(removed))
+            });
+        }
+        Effect::PhoneMachines { home, write } => {
+            tasks.spawn_blocking(move || {
+                TaskResult::PhoneMachines(crate::phone::remote::write_machines(&home, write))
+            });
+        }
+        Effect::DashboardRepos(paths) => {
+            tasks.spawn_blocking(move || {
+                TaskResult::DashboardRepos(paths.into_iter().map(|cwd| {
+                    let (key, name) = fuigo_shell::agent::repo_of(&cwd);
+                    (cwd, key.map(|k| (k, name.unwrap_or_default())))
+                }).collect())
+            });
+        }
+        Effect::SyncDashboardSeen { mut store, marks, grouping } => {
+            tasks.spawn_blocking(move || {
+                let seen = super::roster::sync_seen(&mut store, marks, grouping).map_err(|e| e.to_string());
+                TaskResult::DashboardSeen { store, seen }
+            });
+        }
+        Effect::CheckSessionOwner { session_id } => {
+            tasks
+                .spawn(async move {
+                    TaskResult::SessionOwnerChecked {
+                        owner: crate::app::roster::session_owner(&session_id).await,
+                        session_id,
+                    }
+                });
+        }
         Effect::LoadWorkspaceSnapshot { db_path } => {
             tasks
                 .spawn(async move {
@@ -1114,7 +1215,7 @@ pub(crate) fn execute(
                         Some(
                             serde_json::json!({
                         "kind": "text",
-                        "len": text.len(),
+                        "len": text.text.len(),
                         "prompt_id": prompt_id,
                     }),
                         ),
@@ -1430,11 +1531,11 @@ pub(crate) fn execute(
             let tx = acp_tx.clone();
             tasks
                 .spawn(async move {
-                    let params = serde_json::json!({
-                    "sessionId": session_id.0.to_string(),
-                    "id": id,
-                    "newText": new_text,
-                });
+                    let mut params = serde_json::json!({
+                        "sessionId": session_id.0.to_string(),
+                        "id": id,
+                    });
+                    stamp_queue_edit(&mut params, new_text);
                     let notification = acp::ExtNotification::new(
                         "fuigo/queue/edit",
                         serde_json::value::to_raw_value(&params)
@@ -1497,7 +1598,7 @@ pub(crate) fn execute(
                     "expectedVersion": expected_version,
                 });
                     if let Some(new_text) = new_text {
-                        params["newText"] = serde_json::Value::String(new_text);
+                        stamp_queue_edit(&mut params, new_text);
                     }
                     let notification = acp::ExtNotification::new(
                         "fuigo/queue/interject",
@@ -1549,7 +1650,7 @@ pub(crate) fn execute(
                     ulog::info(
                         "prompt submitted",
                         Some(&session_id.0),
-                        Some(serde_json::json!({"len": text.len()})),
+                        Some(serde_json::json!({"len": text.text.len()})),
                     );
                     let prompt = vec![plain_prompt_content_block(text, &skill_token_ranges)];
                     let req = acp::PromptRequest::new(session_id.clone(), prompt)
@@ -1725,6 +1826,25 @@ pub(crate) fn execute(
                     }
                 });
         }
+        Effect::ControlScheduler { agent_id, request } => {
+            let tx = acp_tx.clone();
+            tasks.spawn(async move {
+                let session_id = acp::SessionId::new(request.session_id.clone());
+                let req = acp::ExtRequest::new(
+                    "fuigo/scheduler/control",
+                    raw_params(&request).into(),
+                );
+                let message = match acp_send(req, &tx).await {
+                    Ok(response) => match serde_json::from_str::<ExtMethodResult<String>>(response.0.get()) {
+                        Ok(reply) => reply.result.or_else(|| reply.error.as_ref().and_then(serde_json::Value::as_str).map(str::to_owned))
+                            .unwrap_or_else(|| "Scheduler returned no response.".into()),
+                        Err(_) => "Scheduler returned an invalid response.".into(),
+                    },
+                    Err(error) => acp_error_text(&error),
+                };
+                TaskResult::SchedulerControlComplete { agent_id, session_id, message }
+            });
+        }
         Effect::DeleteScheduledTask { session_id, task_id } => {
             let tx = acp_tx.clone();
             tasks
@@ -1771,22 +1891,29 @@ pub(crate) fn execute(
             model_id,
             effort,
             prev_model_id,
+            source,
+            confirm_token,
         } => {
             let tx = acp_tx.clone();
             tasks
                 .spawn(async move {
-                    let meta = effort
-                        .map(|eff| {
-                            use fuigo_shell::sampling::types::{
-                                REASONING_EFFORT_META_KEY, reasoning_effort_meta_value,
-                            };
-                            let mut m = acp::Meta::new();
-                            m.insert(
-                                REASONING_EFFORT_META_KEY.to_string(),
-                                reasoning_effort_meta_value(eff),
-                            );
-                            m
-                        });
+                    use fuigo_shell::acp_error::{
+                        MODEL_SWITCH_CONFIRM_META_KEY, MODEL_SWITCH_SOURCE_META_KEY,
+                    };
+                    use fuigo_shell::sampling::types::{
+                        REASONING_EFFORT_META_KEY, reasoning_effort_meta_value,
+                    };
+                    let mut meta = acp::Meta::new();
+                    if let Some(eff) = effort {
+                        meta.insert(
+                            REASONING_EFFORT_META_KEY.to_string(),
+                            reasoning_effort_meta_value(eff),
+                        );
+                    }
+                    meta.insert(MODEL_SWITCH_SOURCE_META_KEY.to_string(), source.into());
+                    if let Some(token) = confirm_token {
+                        meta.insert(MODEL_SWITCH_CONFIRM_META_KEY.to_string(), token.0.into());
+                    }
                     let req = acp::SetSessionModelRequest::new(
                             session_id,
                             model_id.clone(),
@@ -1797,7 +1924,16 @@ pub(crate) fn execute(
                         .map(|_| ())
                         .map_err(|e| {
                             use fuigo_shell::agent::config::ModelSwitchIncompatibleAgentError;
-                            if let Some(typed) = ModelSwitchIncompatibleAgentError::from_acp_error(
+                            // Before the text fallback: the token lives only in `data`, never in shown text.
+                            if let Some((reason, token)) =
+                                fuigo_shell::acp_error::model_switch_ask_fields(&e)
+                            {
+                                SwitchModelError::HookAsk {
+                                    reason,
+                                    confirm_token: token.into(),
+                                    source,
+                                }
+                            } else if let Some(typed) = ModelSwitchIncompatibleAgentError::from_acp_error(
                                 &e,
                             ) {
                                 SwitchModelError::IncompatibleAgent {
@@ -1935,6 +2071,41 @@ pub(crate) fn execute(
                         preview.mark_failed();
                     }
                     TaskResult::PromptImagePreviewPrepared
+                });
+        }
+        Effect::PersistPromptImage { agent_id, image, images_dir } => {
+            tasks
+                .spawn(async move {
+                    let mut persisted = image.clone();
+                    let write = tokio::task::spawn_blocking(move || {
+                        crate::prompt_images::persist_to_session(&mut persisted, &images_dir)
+                            .map(|()| persisted)
+                    });
+                    // On any failure the prompt keeps the bytes in memory, so the image is still sent
+                    let image = match tokio::time::timeout(
+                            std::time::Duration::from_secs(CLIPBOARD_PROBE_TIMEOUT_SECS),
+                            write,
+                        )
+                        .await
+                    {
+                        Ok(Ok(Ok(persisted))) => persisted,
+                        Ok(Ok(Err(e))) => {
+                            tracing::warn!("failed to persist pasted image: {e}");
+                            image
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!(error = %e, "pasted image write task failed");
+                            image
+                        }
+                        Err(_elapsed) => {
+                            tracing::warn!("pasted image write timed out");
+                            image
+                        }
+                    };
+                    TaskResult::PromptImagePersisted {
+                        agent_id,
+                        image,
+                    }
                 });
         }
         Effect::PlanDoctorFix { target, report, terminal, request } => {
@@ -2166,7 +2337,35 @@ pub(crate) fn execute(
                 }
             });
         }
+        Effect::RefreshModels { force } => {
+            let tx = acp_tx.clone();
+            tasks.spawn(async move {
+                let refresh = if force { "force" } else { "revalidate" };
+                let params = serde_json::json!({ "refresh": refresh });
+                let request = acp::ExtRequest::new("fuigo/models/list",
+                    raw_params(&params).into());
+                // The live catalog arrives through fuigo/models/update. A revalidate reply may still be cached.
+                let success = acp_send(request, &tx).await.is_ok_and(|response| {
+                    serde_json::from_str::<ExtMethodResult<acp::SessionModelState>>(response.0.get())
+                        .is_ok_and(|reply| reply.result.is_some() && reply.error.is_none())
+                });
+                TaskResult::ModelsRefreshed { force, success }
+            });
+        }
+        Effect::SavePreset { path, slot, preset } => {
+            let name = slot.clone();
+            let done = crate::config_write_queue::run(move || {
+                crate::slash::commands::presets::save(&path, &name, &preset).map_err(|e| e.to_string())
+            });
+            tasks.spawn(async move {
+                let result = done.await.unwrap_or_else(|_| Err(
+                    crate::config_write_queue::WriteFailure::unqueued("the write did not finish")
+                ));
+                TaskResult::PresetSaved { slot, result }
+            });
+        }
         Effect::WriteProviderConfig { request, report_to } => {
+            let offer = request.offers_models();
             let done = crate::config_write_queue::run(move || request.run());
             tasks.spawn(async move {
                 let result = done.await.unwrap_or_else(|_| {
@@ -2174,7 +2373,22 @@ pub(crate) fn execute(
                         "Could not write config.toml: the write did not finish",
                     ))
                 });
-                TaskResult::ProviderConfigWritten { report_to, result }
+                TaskResult::ProviderConfigWritten {
+                    offer: offer.filter(|_| result.is_ok()),
+                    report_to,
+                    result,
+                }
+            });
+        }
+        Effect::OfferProviderModels { id, report_to } => {
+            let tx = acp_tx.clone();
+            tasks.spawn(async move {
+                let offer = crate::slash::commands::provider::offer_models(&id, &tx).await;
+                TaskResult::ProviderConfigWritten {
+                    report_to,
+                    result: Ok(offer),
+                    offer: None,
+                }
             });
         }
         Effect::PersistKeysVim { value } => {
@@ -2205,38 +2419,21 @@ pub(crate) fn execute(
                     }
                 });
         }
-        Effect::PersistPermissionMode { canonical, session_id, persist } => {
+        Effect::PersistPermissionMode { canonical, session_id, persist, before } => {
             let tx = acp_tx.clone();
             tasks
                 .spawn(
-                    persist_permission_mode_and_notify(
+                    persist_permission_mode_tracked(
                         canonical,
                         session_id,
                         persist,
+                        before,
                         tx,
                     ),
                 );
         }
-        Effect::PersistSetting { key, value, rollback_value } => {
-            tasks
-                .spawn(async move {
-                    match persist_setting(key, value.clone()).await {
-                        Ok(()) => {
-                            TaskResult::SettingPersisted {
-                                key,
-                                value,
-                            }
-                        }
-                        Err(error) => {
-                            TaskResult::SettingPersistFailed {
-                                key,
-                                rollback_value,
-                                error,
-                            }
-                        }
-                    }
-                });
-        }
+        // The event loop tracks pending edits as it queues them.
+        Effect::PersistSetting { .. } | Effect::ClearSetting { .. } => unreachable!("handled in process_effects"),
         Effect::Authenticate {
             request_seq,
             method_id,
@@ -2452,13 +2649,14 @@ pub(crate) fn execute(
                     }
                 });
         }
-        Effect::McpAuthTrigger { agent_id, session_id, server_name } => {
+        Effect::McpAuthTrigger { agent_id, session_id, server_name, request_id } => {
             let tx = acp_tx.clone();
             tasks
                 .spawn(async move {
                     let params = serde_json::json!({
                     "session_id": session_id.0.to_string(),
                     "server_name": server_name,
+                    "request_id": request_id,
                 });
                     let req = acp::ExtRequest::new(
                         "fuigo/mcp/auth_trigger",
@@ -2512,13 +2710,14 @@ pub(crate) fn execute(
                         }
                     };
                     TaskResult::McpAuthTriggerDone {
+                        request_id,
                         agent_id,
                         server_name,
                         result,
                     }
                 });
         }
-        Effect::McpSetupSubmit { agent_id, session_id, server_name, values } => {
+        Effect::McpSetupSubmit { agent_id, session_id, server_name, values, request_id } => {
             let tx = acp_tx.clone();
             tasks
                 .spawn(async move {
@@ -2558,6 +2757,7 @@ pub(crate) fn execute(
                         Err(e) => Err(sanitize_user_error(&format!("setup failed: {}", acp_error_text(&e)))),
                     };
                     TaskResult::McpSetupSubmitDone {
+                        request_id,
                         agent_id,
                         server_name,
                         result,
@@ -2842,6 +3042,19 @@ pub(crate) fn execute(
                         result,
                     }
                 });
+        }
+        Effect::FetchRecentlyBlocked { agent_id, session_id, request_id } => {
+            let tx = acp_tx.clone();
+            tasks.spawn(async move {
+                let request = acp::ExtRequest::new(
+                    "fuigo/session/recently_blocked",
+                    raw_params(&serde_json::json!({ "sessionId": session_id })).into(),
+                );
+                let rows = acp_send_bounded(request, &tx, "recently blocked").await.ok()
+                    .and_then(|response| serde_json::from_str(response.0.get()).ok())
+                    .unwrap_or_else(|| vec!["Could not load recently blocked requests".into()]);
+                TaskResult::RecentlyBlockedLoaded { agent_id, session_id, request_id, rows }
+            });
         }
         Effect::FetchWorkflowsList { agent_id, session_id } => {
             let tx = acp_tx.clone();
@@ -3212,6 +3425,9 @@ pub(crate) fn execute(
                     }
                 });
         }
+        Effect::FetchWorkingDiff { agent_view_id, session_id } => {
+            tasks.spawn(fetch_working_diff(agent_view_id, session_id, acp_tx.clone()));
+        }
         Effect::FetchPluginCtaMcps { agent_id, session_id, plugin_name } => {
             let tx = acp_tx.clone();
             tasks.spawn(fetch_plugin_cta_mcps(agent_id, session_id, plugin_name, tx));
@@ -3226,6 +3442,36 @@ pub(crate) fn execute(
                         .await;
                     fetch_plugin_cta_mcps(agent_id, session_id, plugin_name, tx).await
                 });
+        }
+        Effect::ResumeLimit { ticket, session_id, model, delay, confirm_token } => {
+            let tx = acp_tx.clone();
+            tasks.spawn(async move {
+                let switched = model.is_some();
+                let result = if let Some(target) = model {
+                    let mut meta = acp::Meta::new();
+                    meta.insert("fuigo/limitFailover".into(), true.into());
+                    meta.insert(fuigo_shell::acp_error::MODEL_SWITCH_SOURCE_META_KEY.into(), "picker".into());
+                    if let Some(token) = confirm_token {
+                        meta.insert(fuigo_shell::acp_error::MODEL_SWITCH_CONFIRM_META_KEY.into(), token.0.into());
+                    }
+                    let request = acp::SetSessionModelRequest::new(
+                        session_id.clone(), acp::ModelId::new(target),
+                    ).meta(meta);
+                    acp_send(request, &tx).await
+                        .map(|_| ())
+                        .map_err(|error| {
+                            if let Some((reason, token)) = fuigo_shell::acp_error::model_switch_ask_fields(&error) {
+                                SwitchModelError::HookAsk { reason, confirm_token: token.into(), source: "limit" }
+                            } else {
+                                SwitchModelError::Other(sanitize_user_error(&acp_error_text(&error)))
+                            }
+                        })
+                } else {
+                    tokio::time::sleep(delay).await;
+                    Ok(())
+                };
+                TaskResult::LimitReady { ticket, session_id, switched, result }
+            });
         }
         Effect::DismissCtaInstalled { agent_id, plugin_name } => {
             tasks
@@ -3577,6 +3823,7 @@ pub(crate) fn execute(
                     struct DeleteRequest {
                         session_id: String,
                         cwd: String,
+                        confirmed: bool,
                     }
                     let request = acp::ExtRequest::new(
                         "fuigo/session/delete",
@@ -3584,6 +3831,7 @@ pub(crate) fn execute(
                                 &DeleteRequest {
                                     session_id: session_id.clone(),
                                     cwd,
+                                    confirmed: true,
                                 },
                             )
                             .expect("serialize delete params")
@@ -3964,6 +4212,9 @@ pub(crate) fn execute(
                     }
                 });
         }
+        Effect::FetchBtwHistory { agent_id, session_id, binding_epoch } => {
+            tasks.spawn(fetch_btw_history(agent_id, session_id, binding_epoch, acp_tx.clone()));
+        }
         Effect::CancelBtw { session_id, request_id } => {
             let tx = acp_tx.clone();
             tasks.spawn(async move { send_btw_cancel(&tx, &session_id, request_id).await });
@@ -4011,9 +4262,15 @@ pub(crate) fn execute(
             let tx = acp_tx.clone();
             tasks
                 .spawn(async move {
+                    let mut blocks = blocks;
+                    if let Some(blocks) = &mut blocks {
+                        text.stamp(blocks);
+                    } else if text.is_literal() {
+                        blocks = Some(vec![text.clone().into_block(None)]);
+                    }
                     let params = build_interject_params(
                         &session_id,
-                        &text,
+                        &text.text,
                         &interjection_id,
                         blocks.as_deref(),
                     );
@@ -4383,8 +4640,11 @@ pub(crate) fn execute(
             parent_cwd,
             parent_is_worktree,
             new_session_id,
+            at_turn,
         } => {
             let tx = acp_tx.clone();
+            let pinned_local = session_flags.pinned_local_resume.as_ref()
+                .is_some_and(|(id, project)| id == parent_session_id.0.as_ref() && project == &parent_cwd);
             tasks
                 .spawn(async move {
                     let sid_str = parent_session_id.0.to_string();
@@ -4405,6 +4665,8 @@ pub(crate) fn execute(
                         &parent_cwd,
                         new_session_id.as_deref(),
                         parent_is_worktree,
+                        at_turn.map(|n| n.saturating_sub(1)),
+                        pinned_local,
                     );
                     let req = acp::ExtRequest::new(
                         "fuigo/session/fork",
@@ -5033,10 +5295,10 @@ fn format_auth_lines(is_api_key_auth: bool, api_key_env_set: bool) -> String {
 /// Session replay then restyles the echo exactly like the composer highlighted it at submit time.
 /// Contract: the offsets index this block's `text`, which is displayed verbatim.
 /// This producer never combines them with a `displayText` override, and the tracker ignores them when one is present.
-/// Empty ranges keep `meta: None`, so the legacy wire shape stays byte-identical.
+/// Ordinary prompts with empty ranges keep `meta: None`.
 /// Extracted from the spawn for testability.
 fn plain_prompt_content_block(
-    text: String,
+    text: fuigo_shell::extensions::prompt_meta::PromptText,
     skill_token_ranges: &[std::ops::Range<usize>],
 ) -> acp::ContentBlock {
     let meta = if skill_token_ranges.is_empty() {
@@ -5053,7 +5315,7 @@ fn plain_prompt_content_block(
         );
         Some(map)
     };
-    acp::ContentBlock::Text(acp::TextContent::new(text).meta(meta))
+    text.into_block(meta)
 }
 /// Build the `PromptRequest._meta` payload: `promptId` for notification / response correlation, plus `screenMode`.
 /// `screenMode` is `fullscreen` | `inline` | `minimal` (headless stamps `"headless"` in its own path).
@@ -5105,6 +5367,19 @@ fn build_btw_params(
     }
     params
 }
+fn stamp_queue_edit(
+    params: &mut serde_json::Value,
+    prompt: fuigo_shell::extensions::prompt_meta::PromptText,
+) {
+    if prompt.is_literal() {
+        params["sendAsText"] = serde_json::Value::Bool(true);
+    }
+    if prompt.is_dictated() {
+        params["dictated"] = serde_json::Value::Bool(true);
+    }
+    params["newText"] = serde_json::Value::String(prompt.text);
+}
+
 /// Build the `fuigo/interject` params.
 /// The optional structured `content` (text and images) is omitted ENTIRELY when `None` so the legacy wire shape stays byte-identical.
 /// Extracted from the spawn for testability.

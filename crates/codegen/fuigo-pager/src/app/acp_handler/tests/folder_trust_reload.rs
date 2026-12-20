@@ -32,6 +32,8 @@ fn not_saved_notice(sid: &str) -> AcpClientMessage {
 
 fn loaded(sid: &str) -> TaskResult {
     TaskResult::SessionLoaded {
+        restored_permission_mode: None,
+        plan_review_restoring: false,
         agent_id: AgentId(0),
         session_id: acp::SessionId::new(sid),
         models: None,
@@ -154,7 +156,7 @@ fn ftr_draft_scroll_and_session_survive_the_reload() {
     assert!(ftr::holds_input(&app));
 
     let done = dispatch(
-        Action::TaskComplete(TaskResult::FolderTrustLoaded { agent_id: id, session_id: acp::SessionId::new(SID), generation, result: Ok(()) }),
+        Action::TaskComplete(TaskResult::FolderTrustLoaded { agent_id: id, session_id: acp::SessionId::new(SID), generation, result: Ok(false) }),
         &mut app,
     );
     assert!(done.iter().all(|e| !matches!(e, Effect::FolderTrustClose { .. } | Effect::FolderTrustLoad { .. })));
@@ -210,7 +212,7 @@ fn ftr_untrusted_commands_are_dropped_when_the_load_starts() {
     assert!(app.agents[&id].session.available_commands.is_empty(), "dropped at load start");
 
     let _ = dispatch(
-        Action::TaskComplete(TaskResult::FolderTrustLoaded { agent_id: id, session_id: acp::SessionId::new(SID), generation, result: Ok(()) }),
+        Action::TaskComplete(TaskResult::FolderTrustLoaded { agent_id: id, session_id: acp::SessionId::new(SID), generation, result: Ok(false) }),
         &mut app,
     );
     assert!(app.agents[&id].session.available_commands.is_empty(), "the trusted session sends its own list");
@@ -227,4 +229,55 @@ fn ftr_a_session_without_a_grant_behaves_as_before() {
     let effects = dispatch(Action::SendPrompt("hello".into()), &mut app);
     assert_eq!(app.agents[&AgentId(0)].folder_trust_reload, None);
     assert!(app.agents[&AgentId(0)].toast.as_ref().map(|t| t.0.as_str()) != Some(ftr::HOLD_NOTICE), "{effects:?}");
+}
+
+/// A folder-trust reload whose response says `fuigo/planReviewRestoring` holds a queued row like a first load does: no
+/// drain sends it until the re-parked review is over (here the shell's `PlanReviewEnded`), then it goes once. Without
+/// the flag the reload holds nothing; a cue handled during the reload's replay leaves no hold. The load result comes
+/// from the real `FolderTrustLoad` effect answered by a fake agent, so the response meta is read where it arrives.
+#[tokio::test]
+async fn ftr_a_reload_that_restores_a_plan_review_holds_the_queue() {
+    let sends = |effects: &[Effect]| {
+        effects.iter().filter(|e| matches!(e, Effect::SendPrompt { text, .. } if text.text == "after the plan")).count()
+    };
+    for (restoring, cue_first) in [(false, false), (true, false), (true, true)] {
+        let case = format!("restoring {restoring} cue first {cue_first}");
+        let mut app = make_app_with_agent(SID);
+        let id = AgentId(0);
+        let _ = handle(reload_notice(SID), &mut app);
+        let load = match <[Effect; 1]>::try_from(closed(&mut app, Ok("closed".into()))) {
+            Ok([load @ Effect::FolderTrustLoad { .. }]) => load,
+            other => panic!("{case}: closed must load once: {other:?}"),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (progress_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = tokio::task::JoinSet::new();
+        crate::app::effects::execute(load, &mut tasks, &tx, std::path::Path::new("."), &crate::app::effects::SessionFlags::default(), &progress_tx);
+        let Some(fuigo_acp_lib::AcpAgentMessage::LoadSession(request)) = rx.recv().await else {
+            panic!("{case}: the reload sends session/load")
+        };
+        let mut response = acp::LoadSessionResponse::new();
+        response.meta = serde_json::json!({ "fuigo/planReviewRestoring": restoring }).as_object().cloned();
+        request.response_tx.send(Ok(response)).unwrap();
+        let loaded = tasks.join_next().await.unwrap().unwrap();
+        assert!(matches!(loaded, TaskResult::FolderTrustLoaded { result: Ok(r), .. } if r == restoring), "{case}: {loaded:?}");
+        app.agents.get_mut(&id).unwrap().session.enqueue_prompt("after the plan".into());
+        if cue_first {
+            handle_session_notification(&plan_review_ended_ext(SID), &mut app);
+            assert_eq!(sends(&take_pending(&mut app)), 0, "{case}: the reload is still open");
+        }
+        let _ = dispatch(Action::TaskComplete(loaded), &mut app);
+        let held = restoring && !cue_first;
+        assert_eq!(app.agents[&id].plan_review_restoring, held, "{case}");
+        let drained = dispatch(Action::DrainQueue, &mut app);
+        if !held {
+            assert_eq!(sends(&drained), 1, "{case}: {drained:?}");
+            continue;
+        }
+        assert_eq!(sends(&drained), 0, "{case}: drained before the restored review arrived");
+        assert_eq!(app.agents[&id].session.queue_len(), 1, "{case}");
+        handle_session_notification(&plan_review_ended_ext(SID), &mut app);
+        assert_eq!(sends(&take_pending(&mut app)), 1, "{case}: the cue sends the row");
+        assert_eq!(sends(&dispatch(Action::DrainQueue, &mut app)), 0, "{case}: sent twice");
+    }
 }

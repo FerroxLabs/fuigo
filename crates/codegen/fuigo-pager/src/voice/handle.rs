@@ -17,6 +17,19 @@ pub(crate) fn combine_prompt_with_voice_text(existing: &str, text: &str) -> Stri
     }
 }
 
+/// What dictation may put into a blank draft.
+/// Fuigo runs a line that starts with a slash or the shell prefix, or is an exit word, so speech never lands in that form (R-426).
+fn spoken_text_for_blank_draft(text: &str) -> String {
+    let words = text
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '/' || c == '!')
+        .trim_end();
+    if crate::slash::commands::exit::is_exit_alias(words) {
+        format!("{words}.")
+    } else {
+        words.to_owned()
+    }
+}
+
 /// Appends `text` to `target`, the prompt bound when that dictation started.
 ///
 /// The target is passed in rather than read from the current voice state: a
@@ -25,31 +38,41 @@ pub(crate) fn combine_prompt_with_voice_text(existing: &str, text: &str) -> Stri
 ///
 /// The text goes at the end, or replaces a blank draft.
 /// The caret follows only when it was already at the end; mid-text edits keep their place.
+/// Returns the text that landed (empty when nothing did), or `None` when the box is gone.
 #[must_use]
-fn append_voice_text_to_prompt(app: &mut AppView, target: VoiceTarget, text: &str) -> bool {
+fn append_voice_text_to_prompt(
+    app: &mut AppView,
+    target: VoiceTarget,
+    text: &str,
+) -> Option<String> {
     let append = |prompt: &mut PromptWidget| {
         let existing = prompt.text();
         let cursor = prompt.cursor();
         let blank = existing.trim().is_empty();
+        // Image chips are chrome: a draft of only chips is cleaned like a blank one, but the chips stay (R-426).
+        let text = if blank || prompt.text_without_image_chips().trim().is_empty() {
+            spoken_text_for_blank_draft(text)
+        } else {
+            text.to_owned()
+        };
+        if text.is_empty() {
+            return text;
+        }
         // A blank draft is a full replace, so the caret parks at the new end
         // Otherwise the text appends at the end, and the caret follows only if it was already there
         let follow_end = blank || cursor >= existing.len();
-        let combined = combine_prompt_with_voice_text(existing, text);
-        prompt.set_text(&combined);
+        let combined = combine_prompt_with_voice_text(existing, &text);
+        prompt.set_dictated_text(&combined);
         prompt.set_cursor(if follow_end { combined.len() } else { cursor });
+        text
     };
     match target {
         VoiceTarget::Agent(id) => {
-            let Some(agent) = app.agents.get_mut(&id) else {
-                return false;
-            };
-            append(&mut agent.prompt);
-            true
+            let agent = app.agents.get_mut(&id)?;
+            Some(append(&mut agent.prompt))
         }
         target @ (VoiceTarget::DashboardDispatch | VoiceTarget::DashboardPeekReply(_)) => {
-            let Some(dashboard) = app.dashboard.as_mut() else {
-                return false;
-            };
+            let dashboard = app.dashboard.as_mut()?;
             // The peek reply box is shared across rows, so the text lands only if the bound row is still the peeked one
             let prompt = match target {
                 VoiceTarget::DashboardPeekReply(rec) => {
@@ -58,20 +81,19 @@ fn append_voice_text_to_prompt(app: &mut AppView, target: VoiceTarget, text: &st
                         _ => None,
                     };
                     if peeked != Some(rec) {
-                        return false;
+                        return None;
                     }
                     &mut dashboard.peek_reply
                 }
                 _ => &mut dashboard.dispatch,
             };
-            append(prompt);
-            true
+            Some(append(prompt))
         }
     }
 }
 
 /// Move non-empty interim into the bound prompt and clear the overlay.
-/// Does not stop the mic. Returns the promoted fragment.
+/// Does not stop the mic. Returns the text that landed, which a submit merges into what it sends.
 pub(crate) fn commit_interim_into_prompt(app: &mut AppView) -> Option<String> {
     let interim = app
         .voice_interim()
@@ -79,11 +101,9 @@ pub(crate) fn commit_interim_into_prompt(app: &mut AppView) -> Option<String> {
         .filter(|t| !t.is_empty())
         .map(str::to_owned)?;
     let target = app.voice_recording_target()?;
-    if !append_voice_text_to_prompt(app, target, &interim) {
-        return None;
-    }
+    let landed = append_voice_text_to_prompt(app, target, &interim)?;
     app.voice_clear_interim();
-    Some(interim)
+    Some(landed).filter(|t| !t.is_empty())
 }
 
 /// How the capture session an event names relates to the pager's own state.
@@ -136,7 +156,14 @@ fn describe_limit(limit_secs: u32) -> String {
 /// Land a completed transcript in the box its dictation was bound to.
 ///
 /// Returns whether the frame should redraw.
-fn deliver_final(app: &mut AppView, session: u64, text: &str, truncated: Option<u32>) -> bool {
+fn deliver_final(
+    app: &mut AppView,
+    session: u64,
+    text: &str,
+    stopped: bool,
+    truncated: Option<u32>,
+) -> bool {
+    let mut submit = None;
     let target = match owner_of(app, session) {
         // Delivering text does not end the turn. `VoiceEvent::SessionEnded`
         // does, and every session emits exactly one -- so a final that is
@@ -144,6 +171,19 @@ fn deliver_final(app: &mut AppView, session: u64, text: &str, truncated: Option<
         // and a later correction still has an owner to be delivered to.
         EventOwner::Current(target) => {
             app.voice_clear_interim();
+            if let VoiceTarget::Agent(id) = target
+                && matches!(
+                    &app.voice_state,
+                    VoiceState::Stopping { submit_snapshot: Some(at_press), .. }
+                        if app.voice_submit_snapshot(target).as_ref() == Some(at_press)
+                )
+                && app.voice_config.local_stt_url.is_none()
+                && app.voice_config.stt_mode == fuigo_voice::SttMode::Batch
+                && stopped
+                && app.agents[&id].paste_probe_in_flight == 0
+            {
+                submit = Some(id);
+            }
             target
         }
         // The user re-pressed while this recording was uploading. Their words
@@ -153,12 +193,21 @@ fn deliver_final(app: &mut AppView, session: u64, text: &str, truncated: Option<
         EventOwner::Detached(target) => target,
         EventOwner::Gone => return false,
     };
-    if !text.trim().is_empty() && !append_voice_text_to_prompt(app, target, text.trim()) {
+    let landed = if text.trim().is_empty() {
+        String::new()
+    } else if let Some(landed) = append_voice_text_to_prompt(app, target, text.trim()) {
+        landed
+    } else {
         // The box this was dictated into is gone (agent closed, peek moved on).
         // Say so: the words are lost either way, and losing them silently is
         // how a user concludes dictation "just doesn't work sometimes".
         app.show_toast("Voice: a transcript arrived for a prompt that is no longer open.");
         return true;
+    };
+    if let Some(id) = submit
+        && !landed.is_empty()
+    {
+        crate::app::submit_voice_turn(app, id);
     }
     if let Some(limit_secs) = truncated {
         // The text is kept: discarding minutes of dictation would be a worse
@@ -192,12 +241,17 @@ pub fn handle_voice_event(app: &mut AppView, event: VoiceEvent) -> bool {
             // can't repopulate the overlay.
             app.voice_set_interim(text)
         }
-        VoiceEvent::UtteranceFinal { session, text } => deliver_final(app, session, &text, None),
+        VoiceEvent::UtteranceFinal { session, text } => {
+            deliver_final(app, session, &text, true, None)
+        }
+        VoiceEvent::UtteranceInterrupted { session, text } => {
+            deliver_final(app, session, &text, false, None)
+        }
         VoiceEvent::UtteranceTruncated {
             session,
             text,
             limit_secs,
-        } => deliver_final(app, session, &text, Some(limit_secs)),
+        } => deliver_final(app, session, &text, false, Some(limit_secs)),
         VoiceEvent::SessionEnded { session } => {
             match owner_of(app, session) {
                 // The turn is over. Leaving `Stopping` in place would swallow

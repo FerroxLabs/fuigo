@@ -844,6 +844,20 @@ fn parse_sequence(body: &str, budget: usize) -> Sequence {
     Sequence::Literal
 }
 
+// Test seam: characters `brace_expand` and `brace_groups` have scanned or copied on this thread, so a linearity test counts work, not time.
+#[cfg(test)]
+thread_local! {
+    static BRACE_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn brace_work(chars: usize) {
+    BRACE_WORK.with(|work| work.set(work.get() + chars));
+}
+
+#[cfg(not(test))]
+fn brace_work(_: usize) {}
+
 /// Brace expansion of one word: comma groups and sequence ranges (`{a,b}`, `{1..3}`, `{a..e..2}`), as bash does.
 /// `Err(())`: over the cap, so the word cannot be fully expanded and the caller must fail closed (the real path may
 /// be spelled across alternatives). A group that is neither is returned unchanged, braces literal.
@@ -858,6 +872,7 @@ fn brace_expand_at(word: &str, budget: &mut usize, level: usize) -> Result<Vec<S
         return Err(());
     }
     let chars: Vec<char> = word.chars().collect();
+    brace_work(chars.len());
     // Prefix counts of braces and of `..` starts, so a group's body is copied only when it could be a sequence (a `..`,
     // at most the two braces of a `{..}` range): copying every nested body was quadratic (32k `{` then 32k `}`).
     let mut braces = vec![0u32; chars.len() + 1];
@@ -894,6 +909,7 @@ fn brace_expand_at(word: &str, budget: &mut usize, level: usize) -> Result<Vec<S
             } else {
                 String::new()
             };
+            brace_work(body.len());
             match parse_sequence(&body, *budget) {
                 Sequence::Literal => {
                     literal_until = literal_until.max(end);
@@ -905,6 +921,7 @@ fn brace_expand_at(word: &str, budget: &mut usize, level: usize) -> Result<Vec<S
             }
         };
         head.extend(&chars[consumed..start]);
+        brace_work(start - consumed + end - start);
         if let [only] = alternatives.as_slice() {
             // A brace from a character range would pair differently once written in: fail closed.
             if only.contains(['{', '}']) {
@@ -945,6 +962,7 @@ fn brace_groups(chars: &[char]) -> Vec<(usize, usize, Vec<usize>)> {
     let mut open: Vec<(usize, usize)> = Vec::new();
     let mut commas: Vec<usize> = Vec::new();
     for (at, ch) in chars.iter().enumerate() {
+        brace_work(1);
         match ch {
             '{' => open.push((at, commas.len())),
             '}' => {
@@ -1465,29 +1483,58 @@ mod u50_rm2_tripwire_tests {
         assert_eq!(expand(&"{1..1}".repeat(65)), Ok(vec!["1".repeat(65)]));
     }
 
+    /// This thread's CPU time, so a loaded host (other tests preempting this one) does not count against a bound; wall time
+    /// where the platform has no per-thread clock.
+    fn thread_time() -> std::time::Duration {
+        #[cfg(target_os = "linux")]
+        {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: clock_gettime writes one timespec through a valid, exclusive pointer.
+            if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0 {
+                return std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
+            }
+        }
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
+    }
+
     /// Review I: a 4 MB word of unmatched `{` is read in linear time (no length cap any more, so it is scanned in full),
-    /// and so are 32k nested literal groups. Each is timed against a quarter of itself, not the wall clock, so a loaded
-    /// host slows both sizes alike: 4x the input must stay well under the 16x a quadratic scan takes.
+    /// and so are 32k nested literal groups. Each is measured against a quarter of itself in characters scanned or
+    /// copied by `brace_expand` and `brace_groups` (`BRACE_WORK`), not time, so host load cannot decide it: 4x the input
+    /// must stay well under the 16x a quadratic scan takes. The counter sees only the loops it sits in, so on Linux the
+    /// same pair is also bound by this thread's CPU time (as `u50_rm2_twenty_thousand_symlinks_decide_fast`), which a
+    /// quadratic scan written anywhere fails. A quadratic `brace_groups` would not finish the 4 MB word, so 64k unmatched
+    /// `{` against 16k comes first and fails in seconds.
     #[test]
     fn unmatched_braces_are_scanned_linearly() {
-        // Best of three runs damps scheduler noise.
-        let best = |word: &str| {
-            (0..3)
-                .map(|_| {
-                    let started = std::time::Instant::now();
-                    assert_eq!(expand(word), Ok(vec![word.to_owned()]));
-                    started.elapsed()
-                })
-                .min()
-                .unwrap()
+        let work = |word: &str| {
+            super::BRACE_WORK.with(|work| work.set(0));
+            let cpu = thread_time();
+            assert_eq!(expand(word), Ok(vec![word.to_owned()]));
+            let cpu = thread_time() - cpu;
+            (super::BRACE_WORK.with(std::cell::Cell::get), cpu)
         };
         let linear = |small: &str, large: &str| {
-            let (small_time, large_time) = (best(small), best(large));
-            assert!(
-                large_time < small_time * 8,
-                "4x input: {small_time:?} -> {large_time:?}"
+            let ((small_work, small_cpu), (large_work, large_cpu)) = (work(small), work(large));
+            eprintln!(
+                "4x input: {small_work} -> {large_work} characters, {small_cpu:?} -> {large_cpu:?} CPU"
             );
+            assert!(
+                small_work > 0 && large_work < small_work * 8,
+                "4x input: {small_work} -> {large_work} characters"
+            );
+            #[cfg(target_os = "linux")]
+            assert!(
+                large_cpu < small_cpu * 8 + std::time::Duration::from_millis(100),
+                "4x input: {small_cpu:?} -> {large_cpu:?} CPU"
+            );
+            #[cfg(not(target_os = "linux"))]
+            let _ = (small_cpu, large_cpu);
         };
+        linear(&"{".repeat(16 * 1024), &"{".repeat(64 * 1024));
         let huge = "{".repeat(4 << 20);
         linear(&"{".repeat(1 << 20), &huge);
         // Round 2 M3: nested groups whose bodies are never sequences do not copy each body.

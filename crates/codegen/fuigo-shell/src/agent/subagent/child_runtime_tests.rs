@@ -75,6 +75,7 @@ impl ChildRunner for SnapshotProbeRunner {
             let was_started = run
                 .reporter
                 .started(StartedChild {
+                    child_guard: None,
                     child_session_id: run.request.id.clone(),
                     persona: None,
                     resumed_from: None,
@@ -104,6 +105,7 @@ impl ChildRunner for SnapshotProbeRunner {
                         },
                         live_prompt_index,
                     },
+                    capability_mode: None,
                 })
                 .await;
             assert!(was_started, "probe child must become active");

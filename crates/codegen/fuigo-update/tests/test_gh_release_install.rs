@@ -27,11 +27,12 @@ use fuigo_update::auto_update::{
     CliUpdateTrigger, auto_update_target, check_update_status, ensure_latest_on_disk, run_update,
 };
 
-/// The binary the fake release serves: runs and exits 0, and differs from [`small_good_artifact`].
-const NEW_BINARY: &[u8] = b"#!/bin/sh\n# new build\nexit 0\n";
+/// The binary the fake release serves: prints the version in its file name and exits 0, and differs from [`small_good_artifact`].
+const NEW_BINARY: &[u8] =
+    b"#!/bin/sh\n# new build\nn=${0##*/}; v=${n#fuigo-}; echo \"fuigo ${v%-*-*}\"; exit 0\n";
 
-/// sha256 of [`NEW_BINARY`] (`printf '#!/bin/sh\n# new build\nexit 0\n' | sha256sum`).
-const NEW_BINARY_SHA256: &str = "9c718d4ad7a84572f2812eb5c4190f0f172cb30d7bf1fde047426fdaa7003218";
+/// sha256 of [`NEW_BINARY`].
+const NEW_BINARY_SHA256: &str = "9e8a7d0b6ef3426f00b50a65adea87cfb59011728e2d7610e9c897707a2a98ef";
 
 /// Fake `gh`: `release list` answers from `gh-stable-only-stdout` / `gh-with-pre-stdout`;
 /// `release download <tag> ... --pattern P --output O` writes `gh-sums` for `SHA256SUMS` (fails when
@@ -418,4 +419,97 @@ async fn forced_update_still_downgrades_to_the_highest_release() {
     );
     let (name, _, _) = live_binary();
     assert_eq!(name, format!("fuigo-1.0.19-{}", host_platform()));
+}
+
+// ── W-SEC-14 ────────────────────────────────────────────────────────────────
+
+/// The gh-release path runs the downloaded binary too: one that reports another version is refused,
+/// deleted, not latched, and the live binary stays.
+#[tokio::test]
+#[serial]
+async fn w_sec_14_gh_release_refuses_a_wrong_version_binary() {
+    use sha2::Digest as _;
+    if !can_exec_shell_scripts() {
+        eprintln!("skipping: shell scripts cannot execute in this sandbox");
+        return;
+    }
+    let wrong: &[u8] = b"#!/bin/sh\necho 'fuigo 0.2.6'\n";
+    let release = Release::new("0.2.6", &["v0.2.7"]);
+    release.set("gh-binary", wrong);
+    let platform = host_platform();
+    release.set(
+        "gh-sums",
+        format!(
+            "{:x}  fuigo-0.2.7-{platform}\n",
+            sha2::Sha256::digest(wrong)
+        )
+        .as_bytes(),
+    );
+    let _ = std::fs::remove_file(test_home().join(".update-start-failed"));
+    managed_install("0.2.6");
+    let mut cfg = make_update_config("stable");
+
+    let result = run_update(true, None, None, &mut cfg, CliUpdateTrigger::UserCommand).await;
+
+    let err = result.expect_err("a binary reporting 0.2.6 must not install as 0.2.7");
+    assert!(
+        format!("{err:#}").contains("not the requested version"),
+        "{err:#}"
+    );
+    let (name, bytes, runs) = live_binary();
+    assert_eq!(name, format!("fuigo-0.2.6-{platform}"));
+    assert_eq!(bytes, small_good_artifact());
+    assert!(runs);
+    assert!(
+        !test_home()
+            .join("downloads")
+            .join(format!("fuigo-0.2.7-{platform}"))
+            .exists()
+    );
+    assert!(!test_home().join(".update-start-failed").exists());
+}
+
+// ── R-91 ────────────────────────────────────────────────────────────────────
+
+/// R-91 (2): a `--force` reinstall of the running version whose download fails the smoke test leaves the
+/// binary `bin/fuigo` points at exactly as it was, and runnable.
+#[tokio::test]
+#[serial]
+async fn r91_failed_forced_reinstall_leaves_the_running_binary_intact() {
+    use sha2::Digest as _;
+    if !can_exec_shell_scripts() {
+        eprintln!("skipping: shell scripts cannot execute in this sandbox");
+        return;
+    }
+    let wrong: &[u8] = b"#!/bin/sh\necho 'fuigo 0.2.6'\n";
+    let release = Release::new("0.2.7", &["v0.2.7"]);
+    release.set("gh-binary", wrong);
+    let platform = host_platform();
+    release.set(
+        "gh-sums",
+        format!(
+            "{:x}  fuigo-0.2.7-{platform}\n",
+            sha2::Sha256::digest(wrong)
+        )
+        .as_bytes(),
+    );
+    managed_install("0.2.7");
+    let mut cfg = make_update_config("stable");
+
+    let result = run_update(true, None, None, &mut cfg, CliUpdateTrigger::UserCommand).await;
+
+    let err = result.expect_err("a binary reporting 0.2.6 must not install as 0.2.7");
+    assert!(
+        format!("{err:#}").contains("not the requested version"),
+        "{err:#}"
+    );
+    let (name, bytes, runs) = live_binary();
+    assert_eq!(name, format!("fuigo-0.2.7-{platform}"));
+    assert_eq!(
+        bytes,
+        small_good_artifact(),
+        "the live binary must be untouched"
+    );
+    assert!(runs, "the live binary must still run");
+    assert!(temp_leftovers().is_empty(), "{:?}", temp_leftovers());
 }

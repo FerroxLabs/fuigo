@@ -62,6 +62,10 @@ fn session_thread_not_finished_while_running() {
 /// With per-session threads, they run on separate OS threads with true parallelism.
 #[test]
 fn sessions_on_separate_threads_do_not_block_each_other() {
+    // Starting a thread takes the process's memory-map lock, which about 150 other threads compete for in the shared test process
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
     let (result_tx, result_rx) = std::sync::mpsc::channel::<&str>();
 
     let result_tx_a = result_tx.clone();

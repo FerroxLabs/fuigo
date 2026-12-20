@@ -2,6 +2,7 @@ pub mod cgroup;
 #[cfg(unix)]
 pub mod embedded_search_tools;
 pub mod file_system;
+mod hook_env;
 pub mod mock_fs;
 #[cfg(unix)]
 pub mod restore_guard;

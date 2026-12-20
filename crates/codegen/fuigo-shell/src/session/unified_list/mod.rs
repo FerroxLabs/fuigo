@@ -20,7 +20,7 @@ pub use row::{
     ExtSupersetRow, RowMeta, SessionInfo, UnifiedRow, conversation_to_row, merged_session_to_row,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 pub const DEFAULT_LIMIT: usize = 30;
 const CONV_PAGE_HEADROOM: usize = 5;
@@ -262,6 +262,7 @@ pub async fn build_unified_list(
                 headless,
             )
             .await;
+            let husks = unused_husk_ids(&lanes.local);
             let rows = to_rows(
                 crate::session::merge::merge(
                     lanes.remote.clone(),
@@ -274,6 +275,7 @@ pub async fn build_unified_list(
             );
             LocalLane {
                 rows,
+                husks,
                 relax: Some(RelaxInputs {
                     remote: lanes.remote,
                     repo_urls: lanes.repo_urls,
@@ -281,7 +283,7 @@ pub async fn build_unified_list(
                 }),
             }
         } else {
-            let merged = crate::session::merge::fetch_merged(
+            let mut lanes = crate::session::merge::fetch_lanes(
                 registry_client,
                 cwd,
                 cwd_scope,
@@ -290,9 +292,18 @@ pub async fn build_unified_list(
                 headless,
             )
             .await;
+            // F3-SNAP-12 (R-87): no relax gate on this path, so screen-only sessions drop before `merge` sizes the page.
+            lanes.local.retain(|s| !s.is_unused_optimistic_husk());
+            let merged = crate::session::merge::merge(
+                lanes.remote,
+                lanes.local,
+                query.as_deref(),
+                &lanes.repo_urls,
+                over,
+            );
             LocalLane {
                 rows: to_rows(merged, reg),
-                relax: None,
+                ..Default::default()
             }
         }
     };
@@ -344,10 +355,13 @@ pub async fn build_unified_list(
         LocalLane {
             rows: local_rows,
             relax,
+            husks,
         },
         conv_lane,
     ) = tokio::join!(local_fut, conv_fut);
-    let (local_rows, scope) = maybe_relax(local_rows, relax, over, reg, headless).await;
+    let (mut local_rows, scope) = maybe_relax(local_rows, relax, over, reg, headless).await;
+    // F3-SNAP-12 (P-30, R-87): the relax gate has counted them; the picker never offers a screen-only session.
+    drop_screen_only_rows(&mut local_rows, &husks);
     {
         let (conv_lane_status, conv_rows) = match &conv_lane {
             ConvLane::Skipped => ("skipped", 0),
@@ -396,6 +410,25 @@ pub async fn build_unified_list(
 struct LocalLane {
     rows: Vec<UnifiedRow>,
     relax: Option<RelaxInputs>,
+    /// Screen-only sessions in `rows`, dropped after the relax gate.
+    husks: HashSet<String>,
+}
+/// F3-SNAP-12 (R-93): drop a screen-only session's row only while the MERGED row is still one (no messages or remote
+/// turns, no title), so a remote record of the same id with turns or a title keeps it.
+fn drop_screen_only_rows(rows: &mut Vec<UnifiedRow>, husks: &HashSet<String>) {
+    rows.retain(|r| {
+        !(husks.contains(&r.legacy.session_id)
+            && r.legacy.num_messages == 0
+            && r.legacy.summary.trim().is_empty())
+    });
+}
+/// F3-SNAP-12 (P-30): ids of sessions where only a screen was opened.
+fn unused_husk_ids(local: &[crate::session::persistence::Summary]) -> HashSet<String> {
+    local
+        .iter()
+        .filter(|s| s.is_unused_optimistic_husk())
+        .map(|s| s.info.id.0.to_string())
+        .collect()
 }
 struct RelaxInputs {
     remote: Vec<crate::agent::session_registry_client::SessionRecord>,
@@ -482,6 +515,8 @@ fn relax_rows(
         ..
     } = relax;
     crate::session::visibility::retain_session_lanes(&mut all_local, &mut remote, headless);
+    // F3-SNAP-12 (R-87): husks have no messages, so dropping them here cannot change whether the widen happens.
+    all_local.retain(|s| !s.is_unused_optimistic_husk());
     let scoped = crate::session::merge::filter_summaries_by_repo(all_local, &repo_urls);
     let rows = to_rows(
         crate::session::merge::merge(remote, scoped, None, &repo_urls, over),
@@ -1283,6 +1318,37 @@ mod tests {
         assert!(!husk.is_empty());
         assert!(!policy_emptied_cwd_lane(true, &husk));
         assert!(!policy_emptied_cwd_lane(false, &husk));
+    }
+    /// F3-SNAP-12 (R-93): a local screen-only summary merged with a remote record of the same id that has turns survives
+    /// the picker's husk filter; the husk with no remote half is still dropped.
+    #[test]
+    fn merged_remote_row_with_messages_survives_husk_filter() {
+        let husk = |id: &str| {
+            crate::session::persistence::Summary::new(
+                &crate::session::info::Info {
+                    id: agent_client_protocol::SessionId::new(id),
+                    cwd: "/repo".into(),
+                },
+                agent_client_protocol::ModelId::new("m"),
+            )
+            .expect("summary")
+        };
+        let local = vec![husk("synced"), husk("bare")];
+        let husks = unused_husk_ids(&local);
+        assert_eq!(husks.len(), 2, "both local halves are screen-only");
+        let mut remote = crate::agent::session_registry_client::SessionRecord::from(husk("synced"));
+        remote.last_turn_number = 3;
+        let mut rows = to_rows(
+            crate::session::merge::merge(vec![remote], local, None, &[], 30),
+            facet_registry(),
+        );
+        drop_screen_only_rows(&mut rows, &husks);
+        let ids: Vec<_> = rows.iter().map(|r| r.legacy.session_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["synced"],
+            "the merged row has remote turns; the bare husk goes"
+        );
     }
     /// Send-side wire pin: `fuigo/listScope` present iff the scope relaxed.
     #[test]

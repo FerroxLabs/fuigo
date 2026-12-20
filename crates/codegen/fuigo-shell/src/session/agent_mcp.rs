@@ -132,6 +132,8 @@ fn stamp_inline(
         key: origin.key(&format!("agent:{name}")),
         digest,
         origin: origin.display,
+        lazy: None,
+        local_share: None,
         oauth: None,
     };
     ap::set_stamp(&mut server, &stamp);
@@ -187,6 +189,7 @@ pub(crate) fn overlay_agent_mcp_servers(
     overlay: Vec<acp::McpServer>,
 ) {
     for mut server in overlay {
+        crate::util::config::mcp_approvals::clear_local_share(&mut server);
         let name = mcp_server_name(&server).to_owned();
         if let Some(slot) = merged
             .iter_mut()
@@ -216,6 +219,7 @@ pub(crate) fn materialize_subagent_mcp_servers(
 ) -> Vec<acp::McpServer> {
     let mut servers = materialize_agent_mcp_servers(definition, parent, cwd, notices);
     for server in &mut servers {
+        crate::util::config::mcp_approvals::clear_local_share(server);
         let name = mcp_server_name(server).to_owned();
         let replaced_key = match parent.iter().find(|p| mcp_server_name(p) == name) {
             Some(replaced) => {
@@ -287,13 +291,26 @@ pub(crate) fn rematerialize_with_agent_overlay(
 
 /// Rebuild: rematerialize disk/client + the new seat, then keep live names outside the previous overlay.
 /// The disk/client layer is the actor's admitted seed, not the spawn-time list.
+#[cfg(test)]
 pub(crate) fn rematerialize_live_for_agent_seat(
     live: &[acp::McpServer],
     previous_mcp_servers: &[McpServerRef],
     params: RematerializeParams<'_>,
 ) -> (Vec<acp::McpServer>, Vec<String>) {
+    let (desired, notices) = rematerialize_with_agent_overlay(params);
+    (
+        fold_live_servers(desired, live, previous_mcp_servers),
+        notices,
+    )
+}
+
+/// `desired` plus the live servers it does not name and the previous seat's overlay did not own.
+pub(crate) fn fold_live_servers(
+    mut desired: Vec<acp::McpServer>,
+    live: &[acp::McpServer],
+    previous_mcp_servers: &[McpServerRef],
+) -> Vec<acp::McpServer> {
     let previous_names = agent_overlay_names(previous_mcp_servers);
-    let (mut desired, notices) = rematerialize_with_agent_overlay(params);
     let mut desired_names: HashSet<String> = desired
         .iter()
         .map(|server| mcp_server_name(server).to_owned())
@@ -306,10 +323,10 @@ pub(crate) fn rematerialize_live_for_agent_seat(
         desired.push(server.clone());
         desired_names.insert(name);
     }
-    (desired, notices)
+    desired
 }
 
-fn agent_overlay_names(mcp_servers: &[McpServerRef]) -> HashSet<String> {
+pub(crate) fn agent_overlay_names(mcp_servers: &[McpServerRef]) -> HashSet<String> {
     mcp_servers
         .iter()
         .map(mcp_server_ref_name)

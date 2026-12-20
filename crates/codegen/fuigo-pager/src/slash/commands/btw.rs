@@ -1,6 +1,6 @@
 //! `/btw` asks a side question without interrupting the running agent.
 //!
-//! The dispatch layer fires the returned `Action::SendBtw` as an ACP ext method (`fuigo/btw`) that bypasses the prompt queue.
+//! Fullscreen keeps side answers in separate tabs. Dispatch sends each question through `fuigo/btw` beside the main turn.
 
 use crate::app::actions::Action;
 use crate::slash::command::{CommandExecCtx, CommandResult, SlashCommand, slash_meta};

@@ -406,6 +406,7 @@ fn lost_cancel_is_resent_while_still_cancelling() {
             cancellation_context: None,
             error_kind: None,
             verdicts: None,
+            tokens: None,
             received_at: std::time::Instant::now(),
         });
     }
@@ -479,6 +480,7 @@ fn cancel_retry_reuses_recorded_subagent_choice() {
             cancellation_context: None,
             error_kind: None,
             verdicts: None,
+            tokens: None,
             received_at: std::time::Instant::now(),
         });
     assert!(reconcile_overdue_cancels(&mut app).is_none());
@@ -527,6 +529,7 @@ fn confirmed_stop_retry_does_not_rearm_auto_resend() {
             cancellation_context: None,
             error_kind: None,
             verdicts: None,
+            tokens: None,
             received_at: std::time::Instant::now(),
         });
     }
@@ -825,6 +828,7 @@ fn cancel_turn_leaves_shared_queue_for_agent_to_drain() {
                 owner: None,
                 last_editor: None,
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: "first queued".into(),
                 position: 0,
                 combined_texts: None,
@@ -835,6 +839,7 @@ fn cancel_turn_leaves_shared_queue_for_agent_to_drain() {
                 owner: None,
                 last_editor: None,
                 kind: "prompt".into(),
+                send_as_text: false,
                 text: "second queued".into(),
                 position: 1,
                 combined_texts: None,
@@ -1772,6 +1777,7 @@ fn reconcile_error_formats_marker_and_defers_to_banner() {
                 cancellation_context: None,
                 error_kind: None,
                 verdicts: None,
+                tokens: None,
                 received_at: std::time::Instant::now()
                     - (TURN_END_RECONCILE_GRACE + std::time::Duration::from_secs(1)),
             });
@@ -1964,6 +1970,7 @@ fn always_continue_choice_sets_preference() {
     )));
 }
 
+/// W-TUI-13: the stop panel closes when the turn it belongs to finishes, and the keyboard is back in the prompt box.
 #[test]
 fn prompt_response_clears_cancel_turn_panel() {
     let mut app = test_app_with_agent();
@@ -1975,6 +1982,7 @@ fn prompt_response_clears_cancel_turn_panel() {
             active_idx: 0,
             running_count: 2,
         });
+    assert!(app.agents[&id].blocking_card().is_some());
 
     dispatch(
         Action::TaskComplete(TaskResult::PromptResponse {
@@ -1988,6 +1996,7 @@ fn prompt_response_clears_cancel_turn_panel() {
     );
 
     assert!(app.agents[&id].cancel_turn_view.is_none());
+    assert!(app.agents[&id].blocking_card().is_none());
     assert!(app.agents[&id].session.state.is_idle());
 }
 
@@ -2717,6 +2726,7 @@ fn stale_state_due_covers_an_overdue_turn_end_reconcile() {
         cancellation_context: None,
         error_kind: None,
         verdicts: None,
+        tokens: None,
         received_at: std::time::Instant::now()
             - (TURN_END_RECONCILE_GRACE + std::time::Duration::from_secs(1)),
     });
@@ -2759,4 +2769,90 @@ fn a_reissued_cancel_has_a_new_stale_request_key() {
         first[0], second[0],
         "a re-issued cancel must be a different request"
     );
+}
+
+/// R-451 (1), Opus finding 1: a turn that runs while the shell's restored plan review is open (a phone prompt, a restore
+/// during a running turn) ends, or the user stops it. Only a review a turn asked for is dismissed, with an automatic
+/// cancel that carries no `revise` mark. The restored review stays open with its notes and composer text and is not
+/// answered, so the shell gets no cancel it could read as a revise.
+#[test]
+fn a_turn_end_or_stop_keeps_the_restored_plan_review_and_its_notes() {
+    use crate::views::plan_approval_view::{
+        ExitPlanModeExtRequest, PlanApprovalViewState, PlanComment,
+    };
+    for (tool_call_id, how) in [
+        ("exit-plan-mode-resume-test-session", "end"),
+        ("exit-plan-mode-resume-test-session", "stop"),
+        ("call-plan", "end"),
+        ("call-plan", "stop"),
+    ] {
+        let mut app = test_app_with_agent();
+        let id = AgentId(0);
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        {
+            let agent = app.agents.get_mut(&id).unwrap();
+            agent.session.state = AgentState::TurnRunning;
+            agent.turn_started_at = Some(std::time::Instant::now());
+            let mut review = PlanApprovalViewState::new(
+                ExitPlanModeExtRequest {
+                    session_id: "test-session".into(),
+                    tool_call_id: tool_call_id.into(),
+                    plan_content: Some("# Plan\n1. Do it".into()),
+                },
+                Default::default(),
+                tx,
+            );
+            review.comments.push(PlanComment {
+                id: 0,
+                line_range: 2..3,
+                text: "do it twice".into(),
+            });
+            agent.plan_approval_view = Some(review);
+            agent.prompt.set_text("my feedback draft");
+        }
+        if how == "end" {
+            dispatch(
+                Action::TaskComplete(TaskResult::PromptResponse {
+                    agent_id: id,
+                    result: Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
+                    http_status: None,
+                    verdicts: None,
+                    prompt_id: None,
+                }),
+                &mut app,
+            );
+        } else {
+            let _ = super::super::turn::do_cancel_turn(
+                &mut app,
+                false,
+                crate::app::cancel_latency::CancelOrigin::UserGesture,
+            );
+        }
+        let agent = &app.agents[&id];
+        if tool_call_id == "call-plan" {
+            assert!(
+                agent.plan_approval_view.is_none(),
+                "{how}: a turn's own review is stale"
+            );
+            let answer = rx.try_recv().expect("answered").expect("ok");
+            let answer: serde_json::Value = serde_json::from_str(answer.0.get()).unwrap();
+            assert_eq!(answer["outcome"], "cancelled", "{how}");
+            assert!(
+                answer.get("revise").is_none(),
+                "{how}: an automatic cancel is no revise"
+            );
+            continue;
+        }
+        let review = agent
+            .plan_approval_view
+            .as_ref()
+            .unwrap_or_else(|| panic!("{how}: the restored review was dismissed"));
+        assert_eq!(review.comments.len(), 1, "{how}: the notes were dropped");
+        assert_eq!(
+            agent.prompt.text(),
+            "my feedback draft",
+            "{how}: the composer text was dropped"
+        );
+        assert!(rx.try_recv().is_err(), "{how}: answered for the user");
+    }
 }

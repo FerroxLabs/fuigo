@@ -934,7 +934,7 @@ impl EditToolCallBlock {
     }
 
     /// Get pre-computed insertion/deletion counts.
-    fn count_changes(&self) -> (usize, usize) {
+    pub(crate) fn count_changes(&self) -> (usize, usize) {
         self.change_counts
     }
 

@@ -647,10 +647,19 @@ pub enum SessionUpdate {
     /// Emitted BEFORE dispatching `SessionCommand::Prompt` to the child.
     /// This prevents a race where child events arrive before the client has the session ID mapping.
     SubagentSpawned {
+        /// In-process only, for the parent's SubagentStart hook.
+        #[serde(skip)]
+        background: bool,
+        #[serde(skip)]
+        worktree_path: Option<String>,
         /// Unique subagent identifier (same as child session ID).
         subagent_id: String,
         /// The parent session that spawned this subagent.
+        /// For a nested spawn this is the root session, which owns the child; `spawned_by` names the subagent that asked for it.
         parent_session_id: String,
+        /// The subagent session that issued a nested spawn. Absent for a spawn by the parent session itself, and from older leaders.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spawned_by: Option<String>,
         /// The parent prompt/turn that spawned this subagent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent_prompt_id: Option<String>,
@@ -683,6 +692,10 @@ pub enum SessionUpdate {
         resumed_from: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workflow_run_id: Option<String>,
+        /// The model tool call that started this subagent; for a nested one, a call the spawning subagent made.
+        /// Absent when no model call did (workflow, goal and scheduler spawns) and from older shells.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
     },
     /// Periodic progress update for a running subagent.
     ///
@@ -786,6 +799,8 @@ pub enum SessionUpdate {
         prompt: String,
         human_schedule: String,
         next_fire_at: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        paused: bool,
     },
     ScheduledTaskFired {
         task_id: String,
@@ -880,6 +895,12 @@ pub enum SessionUpdate {
     /// Memory file listing for the pager's /memory modal.
     MemoryFiles { files: Vec<MemoryFileInfo> },
     WorkflowUpdated {
+        #[serde(
+            default,
+            rename = "resumeAtMs",
+            skip_serializing_if = "Option::is_none"
+        )]
+        resume_at_ms: Option<i64>,
         run_id: String,
         #[serde(default)]
         revision: u64,
@@ -1025,6 +1046,9 @@ pub enum SessionUpdate {
     /// A previously-pending reverse-request **resolved** (answered, cancelled, or errored).
     /// Fire-and-forget, **never persisted**. Subscribers clear the pending ⏳ for this `tool_call_id`.
     InteractionResolved { tool_call_id: String },
+    /// A restored plan review ended with no turn after it (abandoned, or it never reopened).
+    /// Fire-and-forget, **never persisted**. A client holding queued prompts behind the review may send them now.
+    PlanReviewEnded,
     /// Prompt scope (1.0.48): prompt `prompt_id` started. Sent before the first update of that prompt, fire-and-forget,
     /// never persisted. `origin_prompt_id` is the client prompt at the root of the turn (the prompt itself for a client
     /// prompt, the prompt whose work woke an internal turn, `null` when no client prompt caused it).
@@ -2298,8 +2322,11 @@ mod tests {
         // SubagentProgress must appear between SubagentSpawned and SubagentFinished in the enum definition
         // Clients expect notifications in that order
         let spawned = serde_json::to_value(SessionUpdate::SubagentSpawned {
+            background: false,
+            worktree_path: None,
             subagent_id: "s".into(),
             parent_session_id: "p".into(),
+            spawned_by: None,
             parent_prompt_id: None,
             child_session_id: "c".into(),
             subagent_type: "explore".into(),
@@ -2312,6 +2339,7 @@ mod tests {
             model: None,
             resumed_from: None,
             workflow_run_id: None,
+            tool_call_id: None,
         })
         .unwrap();
         let progress = serde_json::to_value(SessionUpdate::SubagentProgress {

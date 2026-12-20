@@ -145,6 +145,26 @@ fn headless_task_completed_parses_task_id() {
 }
 
 #[test]
+fn headless_subagent_spawn_carries_the_call_that_started_it() {
+    let spawned = make_ext_notif(
+        "fuigo/session_notification",
+        serde_json::json!({
+            "sessionUpdate": "subagent_spawned",
+            "subagent_id": "sub-1",
+            "parent_session_id": "p",
+            "child_session_id": "c",
+            "subagent_type": "explore",
+            "description": "test",
+            "tool_call_id": "call-1"
+        }),
+    );
+    assert!(matches!(
+        handle_ext_notification(&spawned),
+        ExtEvent::SubagentSpawned { tool_call_id: Some(id), .. } if id == "call-1"
+    ));
+}
+
+#[test]
 fn headless_subagent_spawned_and_finished_parse() {
     let spawned = make_ext_notif(
         "fuigo/session_notification",
@@ -159,7 +179,8 @@ fn headless_subagent_spawned_and_finished_parse() {
     );
     assert!(matches!(
         handle_ext_notification(&spawned),
-        ExtEvent::SubagentSpawned { subagent_id } if subagent_id == "sub-1"
+        ExtEvent::SubagentSpawned { subagent_id, child_session_id, tool_call_id: None, .. }
+            if subagent_id == "sub-1" && child_session_id == "c"
     ));
     let finished = make_ext_notif(
         "fuigo/session_notification",
@@ -175,7 +196,7 @@ fn headless_subagent_spawned_and_finished_parse() {
     );
     assert!(matches!(
         handle_ext_notification(&finished),
-        ExtEvent::SubagentFinished { subagent_id } if subagent_id == "sub-1"
+        ExtEvent::SubagentFinished { subagent_id, completed: true, .. } if subagent_id == "sub-1"
     ));
 }
 
@@ -776,7 +797,7 @@ fn headless_compact_failed_line_drops_hidden_characters() {
     };
     assert_eq!(
         failed.plain_message(),
-        "Auto-compact failed - bad thing [31m happened"
+        "Auto-compact failed - bad thing happened"
     );
 }
 
@@ -792,7 +813,7 @@ fn headless_config_notice_scrubs_a_key_carrying_an_osc_title() {
     let line = notice.plain_message();
     assert_eq!(
         line,
-        "warning: /w/repo/.mcp.json: `mcp_servers.x.env. ]0;owned  k` names FUIGO_API_KEY, the saved API key, and was ignored."
+        "warning: /w/repo/.mcp.json: `mcp_servers.x.env. k` names FUIGO_API_KEY, the saved API key, and was ignored."
     );
 }
 
@@ -807,13 +828,13 @@ fn headless_memory_flush_line_scrubs_the_error_and_path() {
     };
     assert_eq!(
         failed.plain_message(),
-        "Memory flush skipped: API error (status 400):  ]0;owned .: /w/ ]0;x a b"
+        "Memory flush skipped: API error (status 400): .: /w/a b"
     );
     let no_path = Lifecycle::MemoryFlushCompleted {
         result: "skipped: \u{1b}[31mred\u{202e}".to_string(),
         path: None,
     };
-    assert_eq!(no_path.plain_message(), "Memory flush skipped:  [31mred.");
+    assert_eq!(no_path.plain_message(), "Memory flush skipped: red.");
 }
 
 fn mcp_status_kind(
@@ -981,8 +1002,8 @@ fn headless_mcp_start_failed_name_is_inert_and_capped() {
         !line.contains('\u{1b}') && !line.contains('\u{7}') && !line.contains('\n'),
         "{line:?}"
     );
-    assert_eq!(printed, "ev ]0;owned  il'x");
-    assert!(line.contains("\"ev ]0;owned  il'x\""), "{line}");
+    assert_eq!(printed, "ev il'x");
+    assert!(line.contains("\"ev il'x\""), "{line}");
 
     let (printed, _) =
         crate::headless::reducer::Lifecycle::mcp_start_failed(&"n".repeat(500), K::Other);

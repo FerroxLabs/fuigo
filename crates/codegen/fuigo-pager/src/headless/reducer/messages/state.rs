@@ -161,6 +161,7 @@ impl ResponseState {
 }
 
 /// The session facts captured at `MessagesReducer::begin`; `model` is `Option` because a backend may not send it until the first `ResponseStarted`.
+#[derive(Clone)]
 pub(super) struct SessionState {
     pub(super) session_id: String,
     pub(super) model: Option<String>,

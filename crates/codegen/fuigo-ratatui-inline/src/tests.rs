@@ -111,6 +111,10 @@ mod links {
         /// Total lines passed to `append_lines` (used by the
         /// `set_viewport_height` grow-path test).
         appended_lines: u16,
+        /// The terminal does not answer the cursor query in time.
+        cursor_query_times_out: bool,
+        cursor_queries: u16,
+        clears: u16,
     }
 
     impl Write for RecordingBackend {
@@ -140,15 +144,23 @@ mod links {
             Ok(())
         }
         fn get_cursor_position(&mut self) -> io::Result<Position> {
+            self.cursor_queries += 1;
+            if self.cursor_query_times_out {
+                return Err(io::Error::other(
+                    "The cursor position could not be read within a normal duration",
+                ));
+            }
             Ok(Position::ORIGIN)
         }
         fn set_cursor_position<P: Into<Position>>(&mut self, _position: P) -> io::Result<()> {
             Ok(())
         }
         fn clear(&mut self) -> io::Result<()> {
+            self.clears += 1;
             Ok(())
         }
         fn clear_region(&mut self, _clear_type: ratatui::backend::ClearType) -> io::Result<()> {
+            self.clears += 1;
             Ok(())
         }
         fn append_lines(&mut self, n: u16) -> io::Result<()> {
@@ -177,6 +189,84 @@ mod links {
             },
         )
         .unwrap()
+    }
+
+    /// W-TUI-36: an invalidated back buffer rewrites blank, plain and linked cells once, without clearing the screen.
+    #[test]
+    fn w_tui_36_an_invalidated_buffer_rewrites_every_cell_in_place_once() {
+        let mut t = term(8, 1);
+        let spans = [span(0, 2, "https://example.com", None)];
+        for spans in [&spans[..], &[]] {
+            frame(&mut t, "ab\u{597d}c", spans);
+            assert_eq!(frame(&mut t, "ab\u{597d}c", spans), "", "nothing changed");
+            t.backend_mut().clears = 0;
+            t.invalidate_back_buffer();
+            let bytes = frame(&mut t, "ab\u{597d}c", spans);
+            assert!(
+                bytes.contains("ab") && bytes.ends_with("\u{597d}c   "),
+                "{bytes:?}"
+            );
+            assert_eq!(bytes.contains("example.com"), !spans.is_empty());
+            assert_eq!(t.backend().clears, 0, "no erase");
+            assert_eq!(frame(&mut t, "ab\u{597d}c", spans), "", "only once");
+        }
+    }
+
+    /// W-TUI-50: a terminal that misses the cursor query still gets its first frame, at the bottom of the screen, below
+    /// whatever the shell printed. Inline (full height) and minimal (a few rows) both.
+    #[test]
+    fn w_tui_50_a_missed_cursor_reply_starts_at_the_bottom_rows() {
+        for height in [24, 6] {
+            let backend = RecordingBackend {
+                cursor_query_times_out: true,
+                ..RecordingBackend::default()
+            };
+            let mut t = Terminal::with_options(
+                backend,
+                TerminalOptions {
+                    viewport: Viewport::Inline(height),
+                },
+            )
+            .expect("a missed reply is not fatal");
+            assert_eq!(t.viewport_area(), Rect::new(0, 24 - height, 80, height));
+            assert_eq!(t.backend().appended_lines, height - 1);
+            t.get_frame()
+                .buffer_mut()
+                .set_string(0, 24 - height, "hello", Style::default());
+            assert!(t.flush_with_links().unwrap());
+        }
+    }
+
+    /// Each missed query blocks for the whole timeout: a resize does not ask again a terminal that missed one. One that
+    /// answers is asked at every resize. A switch to an inline viewport always asks, and reports a missed reply with the
+    /// viewport unchanged, so that the caller can go back (R-206).
+    #[test]
+    fn w_tui_50_a_terminal_that_missed_the_cursor_query_is_not_asked_again() {
+        for (cursor_query_times_out, queries) in [(true, 2), (false, 3)] {
+            let backend = RecordingBackend {
+                cursor_query_times_out,
+                ..RecordingBackend::default()
+            };
+            let mut t = Terminal::with_options(
+                backend,
+                TerminalOptions {
+                    viewport: Viewport::Inline(6),
+                },
+            )
+            .unwrap();
+            t.resize(Rect::new(0, 0, 70, 20)).unwrap();
+            if cursor_query_times_out {
+                assert_eq!(t.viewport_area(), Rect::new(0, 14, 70, 6));
+            }
+            let (area, lines) = (t.viewport_area(), t.backend().appended_lines);
+            let switched = t.set_viewport(Viewport::Inline(6));
+            assert_eq!(switched.is_err(), cursor_query_times_out);
+            assert_eq!(t.backend().cursor_queries, queries);
+            if cursor_query_times_out {
+                assert_eq!(t.viewport_area(), area);
+                assert_eq!(t.backend().appended_lines, lines);
+            }
+        }
     }
 
     fn span(col_start: u16, col_end: u16, url: &str, id: Option<u32>) -> LinkSpan {

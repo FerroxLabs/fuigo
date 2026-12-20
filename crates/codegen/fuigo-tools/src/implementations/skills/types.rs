@@ -103,6 +103,13 @@ pub struct SkillInfo {
     /// Optional reasoning effort override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Only `fork` sends the expanded body to a subagent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
     /// Whether this skill can be invoked by the user via /skill-name.
     /// Skills with user_invocable=false are not shown in the skill tool.
     #[serde(default = "default_true")]
@@ -183,6 +190,9 @@ impl Default for SkillInfo {
             allowed_tools: None,
             model: None,
             effort: None,
+            context: None,
+            agent: None,
+            background: false,
             user_invocable: true,
             disable_model_invocation: false,
             enabled: true,

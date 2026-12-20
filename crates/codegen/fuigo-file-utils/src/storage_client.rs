@@ -7,6 +7,7 @@
 //! upload API which splits files into chunks and composes them server-side.
 
 use anyhow::{Context, Result};
+use fuigo_extra_ca::system_proxy::active_proxy_for;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -2300,7 +2301,7 @@ async fn lookup_addrs(domain: &str, port: u16) -> std::io::Result<Vec<std::net::
 /// ([`signed_url_host_to_resolve`], [`ensure_public_addrs`]). Checked before any byte is sent.
 async fn check_signed_url(signed_url: &str, proxy_base_url: &str) -> Result<()> {
     check_signed_url_with(signed_url, proxy_base_url, &|_| {
-        proxy_carries_signed_url(signed_url)
+        proxy_carries_signed_url(signed_url, active_proxy_for)
     })
     .await
 }
@@ -2318,14 +2319,22 @@ fn library_proxy_matcher() -> &'static hyper_util::client::proxy::matcher::Match
 
 /// Whether the configured client sends a request to `signed_url` through a proxy (which then resolves the host), as
 /// the library selects it ([`library_proxy_matcher`]). `HTTP_PROXY` serves `http` only, and a `NO_PROXY` host
-/// connects directly, so neither skips the local address check (review M2 residual).
-fn proxy_carries_signed_url(signed_url: &str) -> bool {
+/// connects directly, so neither skips the local address check (review M2 residual). The opted-in OS proxy
+/// (`[network] use_system_proxy`) is added to the configured client by `proxy_gate!`, so it counts too (R-194).
+fn proxy_carries_signed_url(
+    signed_url: &str,
+    system_proxy: impl Fn(&url::Url) -> Option<url::Url>,
+) -> bool {
     // The library hands its matcher the `url::Url`-normalized text, not the raw string (a percent-encoded host
     // character parses as a `Url` but not as an `http::Uri`), so match the same representation (delta review D3-03).
-    url::Url::parse(signed_url)
-        .ok()
-        .and_then(|url| url.as_str().parse::<http::Uri>().ok())
-        .is_some_and(|uri| library_proxy_matcher().intercept(&uri).is_some())
+    let Ok(url) = url::Url::parse(signed_url) else {
+        return false;
+    };
+    system_proxy(&url).is_some()
+        || url
+            .as_str()
+            .parse::<http::Uri>()
+            .is_ok_and(|uri| library_proxy_matcher().intercept(&uri).is_some())
 }
 
 /// [`check_signed_url`] with the proxy decision made by the caller. Behind a proxy the proxy resolves the host, so
@@ -2360,7 +2369,7 @@ fn signed_url_uses_checked_client(signed_url: &str, proxy_base_url: &str) -> boo
     matches!(
         signed_url_host_to_resolve(signed_url, proxy_base_url),
         Ok(Some(_))
-    ) && !proxy_carries_signed_url(signed_url)
+    ) && !proxy_carries_signed_url(signed_url, active_proxy_for)
 }
 
 /// The shared client for signed URLs on a public domain: pooled as the upload client is, with a resolver that refuses
@@ -2732,6 +2741,32 @@ pub struct MultipartCompleteResponse {
     pub size: i64,
     pub parts_composed: usize,
     pub generation: i64,
+}
+
+#[cfg(test)]
+mod system_proxy_tests {
+    /// R-194: the opted-in OS proxy carries a signed URL too, minus the hosts that bypass it.
+    #[test]
+    fn the_system_proxy_carries_signed_urls() {
+        let system = |url: &url::Url| {
+            (url.host_str() != Some("direct.example"))
+                .then(|| url::Url::parse("http://proxy.corp:3128").unwrap())
+        };
+        let carried = |url| super::proxy_carries_signed_url(url, system);
+        assert!(carried("https://bucket.example/o?sig=1"));
+        assert!(!carried("not a url"));
+        // The environment may name a proxy where the tests run; without one the two answers are the OS proxy's own.
+        if super::library_proxy_matcher()
+            .intercept(&http::Uri::from_static("https://direct.example/"))
+            .is_none()
+        {
+            assert!(!carried("https://direct.example/o?sig=1"));
+            assert!(!super::proxy_carries_signed_url(
+                "https://bucket.example/o",
+                |_| None
+            ));
+        }
+    }
 }
 
 #[cfg(test)]

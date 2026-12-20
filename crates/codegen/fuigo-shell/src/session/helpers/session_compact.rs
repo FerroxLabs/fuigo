@@ -639,6 +639,9 @@ pub(crate) async fn generate_session_compact(
         crate::util::config::CompactionToolChoice::None => ConversationToolChoice::None,
     };
 
+    // Every backend opens its stream directly, outside a receipt that would carry the purpose.
+    let client = client.with_unscoped_purpose(fuigo_sampling_types::RequestPurpose::Compaction);
+
     let output = match sampling_config.api_backend {
         ApiBackend::ChatCompletions => {
             // Fold `Reasoning` siblings into the following assistant via `conversation_to_chat_messages`.

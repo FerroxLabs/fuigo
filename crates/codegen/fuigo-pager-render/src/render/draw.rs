@@ -75,7 +75,9 @@ pub struct WriterSync {
     /// The one thread allowed to enqueue payloads; a second producer could interleave
     /// `reserve_sequence` with `send` and put byte-order-sensitive escapes on the tty
     /// out of order (see [`EscapeWriter`]).
-    producer: Arc<std::sync::OnceLock<std::thread::ThreadId>>,
+    /// Latched by the first send, separately before and after [`Self::hand_over_producer`].
+    producer: Arc<[std::sync::OnceLock<std::thread::ThreadId>; 2]>,
+    handed_over: Arc<AtomicBool>,
     event_tx: Option<tokio::sync::mpsc::UnboundedSender<WriterEvent>>,
 }
 impl Default for WriterSync {
@@ -90,9 +92,18 @@ impl WriterSync {
             written: Arc::new(AtomicU64::new(0)),
             failed: Arc::new(AtomicBool::new(false)),
             writer_active: Arc::new(AtomicBool::new(false)),
-            producer: Arc::new(std::sync::OnceLock::new()),
+            producer: Default::default(),
+            handed_over: Default::default(),
             event_tx: None,
         }
+    }
+    /// Let the event loop become the producer after the thread that set up the terminal. Once, and only when that thread is
+    /// done and its output is flushed, so nothing can interleave.
+    pub fn hand_over_producer(&self, set_up_joined: bool) {
+        debug_assert!(set_up_joined, "terminal set-up is still running");
+        debug_assert!(self.is_drained(), "terminal set-up output is still queued");
+        let again = self.handed_over.swap(true, Ordering::AcqRel);
+        debug_assert!(!again, "the writer queue is handed over once only");
     }
     fn with_event_sender(event_tx: tokio::sync::mpsc::UnboundedSender<WriterEvent>) -> Self {
         Self {
@@ -100,7 +111,8 @@ impl WriterSync {
             written: Arc::new(AtomicU64::new(0)),
             failed: Arc::new(AtomicBool::new(false)),
             writer_active: Arc::new(AtomicBool::new(false)),
-            producer: Arc::new(std::sync::OnceLock::new()),
+            producer: Default::default(),
+            handed_over: Default::default(),
             event_tx: Some(event_tx),
         }
     }
@@ -184,7 +196,8 @@ fn writer_exited_error() -> std::io::Error {
 /// One producer only: interleaved reserve+send would put byte-order-sensitive escapes on the tty out of order.
 fn send_payload(tx: &WriterSender, sync: &WriterSync, data: Vec<u8>) -> std::io::Result<()> {
     let current = std::thread::current().id();
-    let producer = *sync.producer.get_or_init(|| current);
+    let handed_over = sync.handed_over.load(Ordering::Acquire);
+    let producer = *sync.producer[usize::from(handed_over)].get_or_init(|| current);
     debug_assert_eq!(
         producer, current,
         "writer payloads must all come from the event-loop thread; a second producer thread \
@@ -920,6 +933,42 @@ mod tests {
             other.join().is_err(),
             "a second producer thread must trip the debug_assert"
         );
+    }
+
+    /// Startup builds the terminal on another thread, then hands the queue to the event loop: once, when that thread is
+    /// done and its output is flushed. The guard holds before and after (R-204).
+    #[test]
+    #[cfg(debug_assertions)]
+    fn the_queue_is_handed_over_once_after_set_up_is_joined_and_flushed() {
+        let refused = |sync: &WriterSync, joined| {
+            let sync = sync.clone();
+            std::thread::spawn(move || sync.hand_over_producer(joined))
+                .join()
+                .is_err()
+        };
+        let sends_from_another_thread = |writer: &EscapeWriter| {
+            let writer = writer.clone();
+            std::thread::spawn(move || writer.emit("from another thread"))
+                .join()
+                .is_ok()
+        };
+        for set_up_writes in [true, false] {
+            let (tx, rx) = mpsc::channel::<WriterPayload>();
+            let sync = WriterSync::new();
+            let writer = EscapeWriter::new(tx, sync.clone());
+            if set_up_writes {
+                assert!(sends_from_another_thread(&writer));
+                assert!(refused(&sync, true), "set-up output is still queued");
+                flush_payload_for_test(&rx.recv().unwrap(), &sync).unwrap();
+            }
+            assert!(refused(&sync, false), "the set-up thread is still running");
+            sync.hand_over_producer(true);
+            writer.emit("event loop");
+            assert!(!sends_from_another_thread(&writer), "the guard is back on");
+            flush_payload_for_test(&rx.recv().unwrap(), &sync).unwrap();
+            assert!(refused(&sync, true), "only once");
+            writer.emit("still the event loop's");
+        }
     }
 
     /// Escapes ride the writer queue in order and participate in the

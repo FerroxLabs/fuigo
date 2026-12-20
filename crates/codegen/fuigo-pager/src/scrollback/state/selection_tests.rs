@@ -657,7 +657,7 @@ fn truncation_disabled_when_max_visible_zero() {
     appearance.scrollback.display.group_max_visible = 0;
     state.set_appearance(appearance);
 
-    push_tool_calls(&mut state, 20);
+    push_plain_tool_calls(&mut state, 20);
     state.prepare_layout(80, 40);
 
     // No entries are hidden
@@ -677,7 +677,7 @@ fn truncation_skips_short_groups() {
     state.set_appearance(appearance);
 
     // A group of exactly 11 (max_visible + 1) is not truncated
-    push_tool_calls(&mut state, 11);
+    push_plain_tool_calls(&mut state, 11);
     state.prepare_layout(80, 40);
 
     for i in 0..11 {
@@ -697,7 +697,7 @@ fn truncation_applies_to_groups_exceeding_threshold() {
     state.set_appearance(appearance);
 
     // A group of 12 (max_visible + 2) gets 2 hidden entries
-    push_tool_calls(&mut state, 12);
+    push_plain_tool_calls(&mut state, 12);
     state.prepare_layout(80, 40);
 
     // Entry 0 is the group header showing "1 more" (hidden_count - 1, not counting itself)
@@ -724,11 +724,11 @@ fn truncation_group_at_start_and_end() {
     state.set_appearance(appearance);
 
     // Group of 5 tool calls at the start
-    push_tool_calls(&mut state, 5);
+    push_plain_tool_calls(&mut state, 5);
     // Break with a non-groupable entry
     state.push_block(RenderBlock::agent_message("break"));
     // Group of 6 tool calls at the end
-    push_tool_calls(&mut state, 6);
+    push_plain_tool_calls(&mut state, 6);
     state.prepare_layout(80, 40);
 
     // First group: 5 entries, max_visible=3, hidden=2, header count=1
@@ -758,7 +758,7 @@ fn navigation_skips_hidden_entries() {
     state.set_appearance(appearance);
 
     // 6 entries: 3 hidden (header + 2 hidden), 3 visible
-    push_tool_calls(&mut state, 6);
+    push_plain_tool_calls(&mut state, 6);
     state.prepare_layout(80, 40);
 
     // Select first visible entry
@@ -1885,7 +1885,7 @@ fn verb_group_claimed_entries_skip_n_more_truncation() {
 
     // 4 Other tools + 3 reads are one dense run of 7 (> max_visible + 1), but the claimed reads break the truncation scan
     // The Others alone (4 <= max_visible + 1) stay untruncated
-    push_tool_calls(&mut state, 4);
+    push_plain_tool_calls(&mut state, 4);
     push_reads(&mut state, 3);
     state.prepare_layout(80, 40);
 
@@ -2021,7 +2021,7 @@ fn expand_all_thinking_untruncates_dense_run_across_adjacent_verb_fold() {
     // A collapsed thought steers the toggle onto its expand leg (hidden while `show_thinking` is off, so it stays outside both runs)
     push_thought(&mut state, "steer");
     let read_id = state.push_block(RenderBlock::read("lone.rs", None));
-    let other_ids = push_tool_calls(&mut state, 12);
+    let other_ids = push_plain_tool_calls(&mut state, 12);
     state.prepare_layout(80, 40);
     assert!(verb_header_at(&state, 1), "lone read folds");
     assert_eq!(cached_height_at(&state, 3), 0, "dense member truncated");
@@ -2053,7 +2053,7 @@ fn toggle_group_expansion_and_collapse_round_trip() {
     appearance.scrollback.display.group_max_visible = 3;
     state.set_appearance(appearance);
 
-    let ids = push_tool_calls(&mut state, 6);
+    let ids = push_plain_tool_calls(&mut state, 6);
     state.prepare_layout(80, 40);
 
     // Entry 0 is the group header (hidden_count - 1 = 2)
@@ -2126,7 +2126,7 @@ fn entry_content_hidden_by_group_tracks_truncation() {
 
     // Non-group entry, then a group of 6: header + 2 hidden + 3 visible.
     state.push_block(RenderBlock::agent_message("intro"));
-    push_tool_calls(&mut state, 6);
+    push_plain_tool_calls(&mut state, 6);
     state.prepare_layout(80, 40);
 
     assert!(!state.entry_content_hidden_by_group(0), "non-group entry");
@@ -2170,7 +2170,7 @@ fn collapse_header_is_independent_selectable_entry() {
     appearance.scrollback.display.group_max_visible = 3;
     state.set_appearance(appearance);
 
-    push_tool_calls(&mut state, 6);
+    push_plain_tool_calls(&mut state, 6);
     state.prepare_layout(80, 40);
 
     // Expand the group.
@@ -2226,7 +2226,7 @@ fn expanded_group_with_thinking_first_shows_all_entries() {
     }
     let mut ids = vec![id0];
     for i in 0..5 {
-        ids.push(state.push_block(RenderBlock::tool_call(format!("Tool{i}"), "info", true)));
+        ids.push(state.push_plain_tool_row(format!("Tool{i}")));
     }
     state.prepare_layout(80, 40);
 
@@ -2363,7 +2363,7 @@ fn expanded_group_shows_all_entries_including_first() {
 
     // Create a large group (>100 entries)
     let count = 120;
-    push_tool_calls(&mut state, count);
+    push_plain_tool_calls(&mut state, count);
     state.prepare_layout(80, 40);
 
     // Truncated: 110 hidden + 10 visible, header count = 109
@@ -2517,4 +2517,146 @@ fn reapply_thinking_fold_policy_preserves_expanded_tool_groups() {
         visible_tools >= 6,
         "expanded tool-call members must stay visible after thinking refold, visible_tools={visible_tools}"
     );
+}
+
+/// W-TUI-120 in the real state: a failed command keeps its run open, so both rows have height and j reaches the
+/// failed one; toggling the header twice changes no height.
+#[test]
+fn w_tui_120_failed_command_run_stays_open_and_navigable() {
+    crate::appearance::cache::set_group_tool_verbs(true);
+    crate::appearance::cache::set_show_thinking_blocks(true);
+    let mut state = ScrollbackState::new();
+    state.push_block(RenderBlock::agent_message("before"));
+    for (cmd, err) in [("true", None), ("false", Some("exit 1"))] {
+        let id = state.push_block(RenderBlock::execute_with_output(cmd, "", err));
+        if let Some(e) = state.entries.get_mut(&id) {
+            e.set_display_mode(DisplayMode::Collapsed);
+        }
+    }
+    state.push_block(RenderBlock::agent_message("after"));
+    state.prepare_layout(80, 40);
+    let heights =
+        |s: &ScrollbackState| -> Vec<u16> { (0..4).map(|i| cached_height_at(s, i)).collect() };
+    let before = heights(&state);
+    assert!(
+        before[1] > 0 && before[2] > 0,
+        "both command rows are drawn: {before:?}"
+    );
+
+    state.selected = Some(0);
+    let mut reached = false;
+    for _ in 0..4 {
+        state.select_next();
+        reached |= state.selected == Some(2);
+    }
+    assert!(reached, "j reaches the failed command row");
+
+    state.selected = Some(1);
+    state.toggle_group_expansion();
+    state.prepare_layout(80, 40);
+    state.selected = Some(1);
+    state.toggle_group_expansion();
+    state.prepare_layout(80, 40);
+    assert_eq!(heights(&state), before, "a double toggle changes nothing");
+}
+
+/// R-102: a run that opens on its own when a live member fails (a status change, not a toggle) shows every member,
+/// with the heights a full rebuild gives, not the zero rows its fold left behind.
+#[test]
+fn r102_run_reopened_by_a_live_failure_remeasures_its_members() {
+    crate::appearance::cache::set_group_tool_verbs(true);
+    crate::appearance::cache::set_show_thinking_blocks(true);
+    let build = |fail_last: bool| {
+        let mut state = ScrollbackState::new();
+        state.push_block(RenderBlock::agent_message("before"));
+        let mut ids = Vec::new();
+        for (i, cmd) in ["ls", "pwd", "true"].into_iter().enumerate() {
+            let err = (fail_last && i == 2).then_some("exit 1");
+            let id = state.push_block(RenderBlock::execute_with_output(cmd, "out", err));
+            if let Some(e) = state.entries.get_mut(&id) {
+                e.set_display_mode(DisplayMode::Collapsed);
+            }
+            ids.push(id);
+        }
+        state.push_block(RenderBlock::agent_message("after"));
+        state.prepare_layout(80, 40);
+        (state, ids)
+    };
+    let heights =
+        |s: &ScrollbackState| -> Vec<u16> { (0..5).map(|i| cached_height_at(s, i)).collect() };
+
+    let (mut live, ids) = build(false);
+    // Settle the first-frame rebuilds so the failure takes the incremental path, as it does live
+    live.prepare_layout(80, 40);
+    live.prepare_layout(80, 40);
+    assert_eq!(
+        cached_height_at(&live, 2),
+        0,
+        "precondition: the run is folded: {:?}",
+        heights(&live)
+    );
+    if let Some(e) = live.entries.get_mut(&ids[2]) {
+        e.block = RenderBlock::execute_with_output("true", "out", Some("exit 1"));
+        e.invalidate_cache();
+    }
+    let builds = live.layout_cache_builds;
+    live.mark_height_dirty(ids[2]);
+    live.prepare_layout(80, 40);
+    assert_eq!(
+        live.layout_cache_builds, builds,
+        "the failure is laid out incrementally, not by a full rebuild"
+    );
+
+    let (fresh, _) = build(true);
+    assert_eq!(
+        heights(&live),
+        heights(&fresh),
+        "the reopened run matches a fresh layout"
+    );
+    assert!(
+        heights(&live)[1..4].iter().all(|&h| h > 0),
+        "every member is drawn: {:?}",
+        heights(&live)
+    );
+}
+
+/// W-TUI-120 class boundary: for every claimed entry, `verb_group_range_of` agrees with the fold span that claimed it,
+/// including thoughts between a read run and a command run.
+#[test]
+fn w_tui_120_range_of_matches_span_across_class_boundary() {
+    crate::appearance::cache::set_group_tool_verbs(true);
+    crate::appearance::cache::set_show_thinking_blocks(true);
+    let thought = || RenderBlock::thinking_with_time("hmm", 1);
+    let cmd = || RenderBlock::execute("ls");
+    let read = || RenderBlock::read("a.rs", None);
+    let layouts: [Vec<RenderBlock>; 2] = [
+        vec![read(), thought(), cmd(), cmd()],
+        vec![cmd(), thought(), read(), cmd(), cmd(), thought(), read()],
+    ];
+    for blocks in layouts {
+        let mut state = ScrollbackState::new();
+        for block in blocks {
+            let id = state.push_block(block);
+            if let Some(e) = state.entries.get_mut(&id) {
+                e.set_display_mode(DisplayMode::Collapsed);
+            }
+        }
+        state.prepare_layout(80, 40);
+        let spans = state.layout_cache.as_ref().unwrap().groups.clone();
+        for span in &spans {
+            for i in span.range.clone() {
+                assert_eq!(
+                    state.verb_group_range_of(i),
+                    Some(span.range.clone()),
+                    "entry {i} in span {:?} (spans {spans:?})",
+                    span.range
+                );
+            }
+        }
+        for i in 0..state.len() {
+            if spans.iter().all(|s| !s.range.contains(&i)) {
+                assert_eq!(state.verb_group_range_of(i), None, "unclaimed entry {i}");
+            }
+        }
+    }
 }

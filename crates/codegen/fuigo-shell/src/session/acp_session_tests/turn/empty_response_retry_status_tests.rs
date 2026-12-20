@@ -1540,3 +1540,63 @@ fn a_think_only_chain_reports_one_basis_in_the_prompt_response_meta() {
         })
     });
 }
+
+/// The provider's count is compared with our estimate only for a request that was answered on its first attempt: a
+/// resend may have lost its images or gained a nudge, so it would be the count of another request (Astra R3).
+#[test]
+fn fluxfit_the_density_is_learned_only_from_a_first_attempt() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                .await
+                .expect("mock inference server");
+            let answer = || {
+                ScriptedResponse::sse(with_usage(
+                    sse::responses_api_script_exact("Here is the answer.", "test"),
+                    13_000,
+                    300,
+                ))
+            };
+            server.enqueue_response(
+                "/v1/responses",
+                ScriptedResponse::sse(with_usage(
+                    sse::responses_api_reasoning_only_events("Let me think", "test"),
+                    13_000,
+                    300,
+                )),
+            );
+            server.enqueue_response("/v1/responses", answer());
+            server.enqueue_response("/v1/responses", answer());
+            let policy = fuigo_sampler::RetryPolicy {
+                max_retries: fuigo_sampler::DEFAULT_MAX_RETRIES,
+                ..Default::default()
+            };
+            let (actor, frames) = actor_under_test_for_session(
+                &server,
+                SessionKind::Main,
+                policy,
+                true,
+                drain_frames,
+                "session-fluxfit-density",
+            )
+            .await;
+
+            let (outcome, _, _, submissions) =
+                drive_turn(actor.clone(), frames.clone(), &server, "req-resent").await;
+            assert!(outcome.is_ok(), "{:?}", outcome.err());
+            assert_eq!(submissions, 2, "one empty reply, then the answer");
+            assert!(actor.compaction.density.borrow().is_none());
+
+            actor
+                .chat_state_handle
+                .push_user_message(fuigo_sampling_types::ConversationItem::user("again"));
+            let (outcome, _, _, submissions) =
+                drive_turn(actor.clone(), frames, &server, "req-first-attempt").await;
+            assert!(outcome.is_ok(), "{:?}", outcome.err());
+            assert_eq!(submissions, 1);
+            let (_, sent, counted) = actor.compaction.density.borrow().clone().expect("learned");
+            assert!(sent > 0);
+            assert_eq!(counted, 13_000, "the prompt only, not the reply");
+        })
+    });
+}

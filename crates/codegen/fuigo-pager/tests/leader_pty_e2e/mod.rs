@@ -14,6 +14,7 @@
 mod common;
 
 mod campaign_leader_mode_remote_dismiss_on_model_pick;
+mod dashboard_session_open_elsewhere;
 mod direct_session_open_elsewhere;
 mod leader_n_clients_shared_session;
 mod leader_non_owner_always_approve;

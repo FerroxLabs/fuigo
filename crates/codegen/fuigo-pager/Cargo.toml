@@ -26,6 +26,8 @@ fuigo-pager-diff = { path = "../fuigo-pager-diff" }
 
 # Rendering
 ratatui = { workspace = true, features = ["crossterm", "unstable-widget-ref"] }
+# The phone pairing QR (REM/R3, design 3.2); byte mode only, no image or SVG output.
+qrcode = { version = "=0.14.1", default-features = false }
 fuigo-announcements = { workspace = true }
 crossterm = { workspace = true, features = ["event-stream", "bracketed-paste"] }
 textwrap = { workspace = true }
@@ -102,12 +104,14 @@ fuigo-config = { workspace = true }
 fuigo-dirs = { workspace = true }
 fuigo-secrets = { workspace = true }
 fuigo-dashboard-store = { workspace = true }
+fuigo-peer = { workspace = true }
 # Voice dictation. `audio` (mic capture) is enabled on every target. On
 # macOS/Windows it links cpal; on Linux it compiles a subprocess-recorder
 # backend instead, so cpal -> alsa-sys never reaches the static musl binary
 # (cpal is target-gated to non-Linux inside fuigo-voice).
 fuigo-voice = { path = "../fuigo-voice", default-features = false, features = ["audio"] }
 fuigo-shell = { workspace = true }
+fuigo-sampling-types = { path = "../fuigo-sampling-types" }
 # The egress guard's blocked-domain list, so `/provider` can warn when it writes
 # a provider whose host Fuigo refuses to resolve. Already in the graph via
 # fuigo-shell; a direct edge only makes it reachable from runtime code, and
@@ -127,6 +131,7 @@ backon = { workspace = true }
 chrono = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
+zip = { workspace = true }
 fuigo-tools = { workspace = true }
 fuigo-agent = { workspace = true }
 fuigo-plugin-marketplace = { path = "../fuigo-plugin-marketplace" }
@@ -204,8 +209,6 @@ tempfile = { workspace = true }
 serial_test = { workspace = true }
 fuigo-agent = { workspace = true }
 fuigo-pager-pty-harness = { path = "../fuigo-pager-pty-harness" }
-# Wire types for the raw inbox client in tests/peer_real_process.rs.
-fuigo-peer = { workspace = true }
 # Denial-stamp hashes in tests/peer_laundering_live.rs.
 sha2 = { workspace = true }
 # In-process leader-cluster harness (mock inference server; no cycle:

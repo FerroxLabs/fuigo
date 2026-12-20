@@ -35,13 +35,7 @@ fn open_block_viewer_on_group_header_toggles_group() {
         appearance.scrollback.display.group_max_visible = 3;
         agent.scrollback.set_appearance(appearance);
         for i in 0..6 {
-            agent
-                .scrollback
-                .push_block(crate::scrollback::block::RenderBlock::tool_call(
-                    format!("Tool{i}"),
-                    "info",
-                    true,
-                ));
+            agent.scrollback.push_plain_tool_row(format!("Tool{i}"));
         }
         agent.scrollback.prepare_layout(80, 40);
         agent.scrollback.set_selected(Some(0));

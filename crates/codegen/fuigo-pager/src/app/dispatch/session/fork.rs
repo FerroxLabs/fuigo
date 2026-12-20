@@ -58,25 +58,54 @@ pub(in crate::app::dispatch) fn dispatch_fork(
         app.show_toast("Cannot fork while a prompt is waiting for your answer");
         return vec![];
     }
+    let at_turn = args.at_turn;
+    if let Some(n) = at_turn {
+        let turns = count_turns(app, parent_id);
+        if n == 0 || n > turns {
+            app.show_toast(&if turns == 0 {
+                "Cannot fork with --at: this session has no turns yet".to_string()
+            } else {
+                format!("--at must be a turn number from 1 to {turns}")
+            });
+            return vec![];
+        }
+    }
     match args.worktree_override {
         Some(true) if !in_git_repo => {
             app.show_toast("Cannot create worktree: not in a git repository");
             vec![]
         }
-        Some(worktree) => dispatch_fork_resolved(app, worktree, args.directive),
+        Some(worktree) => dispatch_fork_resolved(app, worktree, args.directive, at_turn),
         None => {
             if in_git_repo {
                 use crate::app::app_view::WorktreeMode;
                 match app.fork_worktree_mode {
-                    WorktreeMode::Always => dispatch_fork_resolved(app, true, args.directive),
-                    WorktreeMode::Never => dispatch_fork_resolved(app, false, args.directive),
-                    WorktreeMode::Ask => open_fork_question(app, args.directive),
+                    WorktreeMode::Always => {
+                        dispatch_fork_resolved(app, true, args.directive, at_turn)
+                    }
+                    WorktreeMode::Never => {
+                        dispatch_fork_resolved(app, false, args.directive, at_turn)
+                    }
+                    WorktreeMode::Ask => open_fork_question(app, args.directive, at_turn),
                 }
             } else {
-                dispatch_fork_resolved(app, false, args.directive)
+                dispatch_fork_resolved(app, false, args.directive, at_turn)
             }
         }
     }
+}
+/// User turns in the agent's scrollback: the same count `shell_prompt_index_at` derives (interjections do not start a turn).
+fn count_turns(app: &AppView, id: AgentId) -> usize {
+    let Some(agent) = app.agents.get(&id) else {
+        return 0;
+    };
+    (0..agent.scrollback.len())
+        .filter(|&i| {
+            agent.scrollback.get(i).is_some_and(
+                |e| matches!(&e.block, RenderBlock::UserPrompt(b) if !b.is_interjection),
+            )
+        })
+        .count()
 }
 /// If `persist_mode` is `Some`, write `mode` into `*field` and append a [`Effect::PersistWorktreeMode`] to `effects` with the given `config_key`.
 pub(in crate::app::dispatch) fn apply_persist_worktree_mode(
@@ -111,7 +140,11 @@ pub(super) fn worktree_persist_options()
 }
 /// Open the local worktree question modal on the active agent.
 /// Refuses with a toast if a question (ACP or local) is already on screen, so two questions never collide.
-fn open_fork_question(app: &mut AppView, directive: Option<String>) -> Vec<Effect> {
+fn open_fork_question(
+    app: &mut AppView,
+    directive: Option<String>,
+    at_turn: Option<usize>,
+) -> Vec<Effect> {
     use crate::views::question_view::{LocalQuestionKind, QuestionViewState};
     use fuigo_tools::implementations::fuigo_build::ask_user_question::{Question, QuestionOption};
     let ActiveView::Agent(id) = app.active_view else {
@@ -152,7 +185,7 @@ fn open_fork_question(app: &mut AppView, directive: Option<String>) -> Vec<Effec
         vec![question],
         stashed,
     )
-    .with_local_kind(LocalQuestionKind::Fork { directive });
+    .with_local_kind(LocalQuestionKind::Fork { directive, at_turn });
     agent.question_view = Some(state);
     agent.prompt.set_text("");
     vec![]
@@ -165,10 +198,12 @@ pub(in crate::app::dispatch) fn dispatch_fork_resolved(
     app: &mut AppView,
     worktree: bool,
     directive: Option<String>,
+    at_turn: Option<usize>,
 ) -> Vec<Effect> {
     let ActiveView::Agent(parent_id) = app.active_view else {
         return vec![];
     };
+    let parent_turns = count_turns(app, parent_id);
     let Some(parent) = app.agents.get(&parent_id) else {
         return vec![];
     };
@@ -228,6 +263,11 @@ pub(in crate::app::dispatch) fn dispatch_fork_resolved(
                 .push_block(RenderBlock::system("Creating worktree\u{2026}".to_string()));
         }
         agent.pending_first_prompt = directive;
+        if let Some(n) = at_turn.filter(|&n| n < parent_turns) {
+            agent.scrollback.push_block(RenderBlock::system(format!(
+                "The fork has turns 1-{n}. Files are as they are now; the later turns' changes are still in them."
+            )));
+        }
     }
     if let Some(parent_mut) = app.agents.get_mut(&parent_id) {
         parent_mut
@@ -244,6 +284,7 @@ pub(in crate::app::dispatch) fn dispatch_fork_resolved(
             // Fork resumes the parent session, which carries its own model.
             model_id: None,
             permission_mode_override: None,
+            at_turn,
             preferred_session_id: None,
             chat_kind: parent_chat_kind,
         }]
@@ -254,6 +295,7 @@ pub(in crate::app::dispatch) fn dispatch_fork_resolved(
             parent_cwd,
             parent_is_worktree,
             new_session_id: None,
+            at_turn,
         }]
     }
 }
@@ -375,6 +417,7 @@ pub(in crate::app::dispatch) fn dispatch_startup_fork_session(
         parent_cwd: cwd,
         parent_is_worktree,
         new_session_id,
+        at_turn: None,
     });
     effects
 }
@@ -458,10 +501,11 @@ pub(in crate::app::dispatch) fn handle_worktree_forked(
             session_id_str.clone(),
         );
     }
+    let restore = super::load::load_asks_mode_restore(app, conversation_entry);
     let attempt = app
         .agents
         .get_mut(&agent_id)
-        .map_or(0, |a| a.begin_load_attempt());
+        .map_or(0, |a| a.begin_restoring_load_attempt(restore));
     vec![Effect::LoadSession {
         agent_id,
         attempt,
@@ -530,10 +574,11 @@ pub(in crate::app::dispatch) fn handle_fork_session_ready(
         parent_session_id.0.as_ref(),
         session_id_str.clone(),
     );
+    let restore = super::load::load_asks_mode_restore(app, conversation_entry);
     let attempt = app
         .agents
         .get_mut(&agent_id)
-        .map_or(0, |a| a.begin_load_attempt());
+        .map_or(0, |a| a.begin_restoring_load_attempt(restore));
     vec![Effect::LoadSession {
         agent_id,
         attempt,

@@ -278,28 +278,46 @@ pub fn render_subagent_system_prompt(
 }
 /// Render project instructions as the child's prepended user message.
 /// `project_trusted` is the folder-trust verdict for `working_directory`; untrusted omits project instructions.
+/// `cutoffs` are the session's recorded instruction cutoffs: this goes through the same gated loader as a session build (R-88(3)),
+/// so text written after it is never sent, and such a file, like an agent-fetched rule, is listed by path. Nothing
+/// here sends touch reminders, so `paths:`-scoped rules load always, as in 1.0.50.
 pub async fn render_subagent_initial_user_message(
     definition: &AgentDefinition,
     working_directory: &Path,
     compat: CompatConfig,
     project_trusted: bool,
+    cutoffs: impl Into<fuigo_tools::types::agents_md_tracker::RuleCutoffs>,
 ) -> Option<String> {
     if !definition.agents_md {
         return None;
     }
-    let agents_md_files = fuigo_agent::prompt::agents_md::read_agents_config_with_paths(
+    let mut startup = fuigo_agent::prompt::agents_md::read_startup_rules_with_paths(
         &working_directory.to_string_lossy(),
         compat,
         project_trusted,
+        false,
     )
     .await;
-    PromptContext {
+    let late: Vec<String> =
+        fuigo_agent::prompt::agents_md::drop_written_since(&mut startup, cutoffs)
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+    let reminder = PromptContext {
         audience: PromptAudience::Subagent,
         system_prompt: definition.system_prompt.clone(),
-        agents_md_files,
+        agents_md_files: startup.files,
         ..Default::default()
     }
-    .agents_md_user_reminder()
+    .agents_md_user_reminder();
+    let listing = fuigo_agent::prompt::user_message::format_agent_requestable_rules(
+        &startup.agent_fetched,
+        &late,
+    );
+    match (reminder, listing) {
+        (Some(reminder), Some(listing)) => Some(format!("{reminder}\n\n{listing}")),
+        (reminder, listing) => reminder.or(listing),
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -496,9 +514,40 @@ mod tests {
             cwd.path(),
             CompatConfig::default(),
             true,
+            std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
         )
         .await
         .unwrap();
         assert!(message.contains("Use the project contract."));
+    }
+    /// R-88(3), Fable M4: the child's project-instruction message goes through the same gated loader as a session
+    /// build: an AGENTS.md written after the cutoff is left out and listed by path; one older than the cutoff is kept.
+    #[tokio::test]
+    async fn initial_user_message_leaves_out_text_written_since_the_cutoff() {
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(cwd.path().join("AGENTS.md"), "LATE-CONTRACT").unwrap();
+        let toggles = HashMap::new();
+        let definition =
+            resolve_agent_definition("explore", &context(cwd.path(), &toggles)).unwrap();
+        let hour = std::time::Duration::from_secs(3600);
+        let render = |since| {
+            render_subagent_initial_user_message(
+                &definition,
+                cwd.path(),
+                CompatConfig::default(),
+                true,
+                since,
+            )
+        };
+        let late = render(std::time::SystemTime::now() - hour)
+            .await
+            .unwrap_or_default();
+        assert!(!late.contains("LATE-CONTRACT"), "{late}");
+        assert!(
+            late.contains("AGENTS.md: instruction file newer than the session start"),
+            "{late}"
+        );
+        let kept = render(std::time::SystemTime::now() + hour).await.unwrap();
+        assert!(kept.contains("LATE-CONTRACT"));
     }
 }

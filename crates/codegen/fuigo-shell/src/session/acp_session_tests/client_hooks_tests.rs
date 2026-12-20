@@ -39,8 +39,8 @@ fn post_tool_use_envelope(actor: &SessionActor) -> fuigo_hooks::event::HookEvent
             tool_use_id: "call_1".to_string(),
             tool_input: serde_json::json!({}),
             tool_result: serde_json::json!({}),
-            tool_input_truncated: false,
-            tool_result_truncated: false,
+            tool_input_truncated: Default::default(),
+            tool_result_truncated: Default::default(),
             duration_ms: None,
             is_backgrounded: false,
             subagent_type: None,
@@ -238,7 +238,7 @@ async fn subagent_inherits_parent_pre_tool_use_client_hook() {
                     tool_name: call.function.name.clone(),
                     tool_use_id: call.id.clone(),
                     tool_input: serde_json::json!({}),
-                    tool_input_truncated: false,
+                    tool_input_truncated: Default::default(),
                     subagent_type: Some("code-reviewer".to_string()),
                     origin: None,
                     peer_influenced: None,
@@ -322,7 +322,7 @@ async fn pre_tool_use_slow_callback_does_not_starve_a_deny() {
                     tool_name: call.function.name.clone(),
                     tool_use_id: call.id.clone(),
                     tool_input: serde_json::json!({}),
-                    tool_input_truncated: false,
+                    tool_input_truncated: Default::default(),
                     subagent_type: None,
                     origin: None,
                     peer_influenced: None,
@@ -1093,6 +1093,11 @@ fn file_registry_timed(
         extra_env: std::collections::HashMap::new(),
         layer: fuigo_hooks::config::HookProvenance::File,
         mcp_tool: None,
+        prompt: None,
+        model: None,
+        continue_on_block: false,
+        source_file: None,
+        folder: None,
     }]);
     registry
 }
@@ -1300,6 +1305,9 @@ async fn alias_envelope_serializes_canonical_event_name() {
                     subagent_type: "explore".into(),
                     stop_hook_active: None,
                     last_assistant_message: None,
+                    background: false,
+                    worktree_path: None,
+                    agent_transcript_path: None,
                 },
             );
             let value = serde_json::to_value(&envelope).expect("envelope serializes");
@@ -1512,6 +1520,11 @@ fn pre_tool_use_command_registry(script: &str) -> fuigo_hooks::discovery::HookRe
         extra_env: std::collections::HashMap::new(),
         layer: fuigo_hooks::config::HookProvenance::File,
         mcp_tool: None,
+        prompt: None,
+        model: None,
+        continue_on_block: false,
+        source_file: None,
+        folder: None,
     }]);
     registry
 }
@@ -1614,7 +1627,7 @@ async fn client_pre_tool_use_continue_false_ends_the_turn() {
                     tool_name: call.function.name.clone(),
                     tool_use_id: call.id.clone(),
                     tool_input: serde_json::json!({}),
-                    tool_input_truncated: false,
+                    tool_input_truncated: Default::default(),
                     subagent_type: None,
                     origin: None,
                     peer_influenced: None,

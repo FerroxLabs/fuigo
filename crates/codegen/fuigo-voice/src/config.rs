@@ -25,7 +25,7 @@ pub enum SttMode {
     Batch,
 }
 
-/// Voice settings for the STT transport.
+/// Voice settings for transcription and spoken replies.
 ///
 /// Prefer **https** `api_base` (same shape as chat). [`Self::stt_ws_url`] derives
 /// `wss://`. When `[voice].api_base` is unset, inherits
@@ -54,6 +54,16 @@ pub struct VoiceConfig {
     /// Transcription model for [`SttMode::Batch`], e.g. `flux-voice-fast`.
     /// Ignored by the streaming transport, which has no model parameter.
     pub stt_model: String,
+    /// Opt-in loopback transcription server (`[voice].local_stt_url`), e.g. whisper.cpp.
+    /// When set, dictation is batch-only, goes only to this URL, and carries no credential;
+    /// it is not an `api_base` override, so every other voice path stays TLS-only.
+    pub local_stt_url: Option<String>,
+
+    /// Flux speech model and voice for spoken replies.
+    pub tts_model: String,
+    pub tts_voice: String,
+    /// Per-turn limit applied by the pager across sentences.
+    pub speak_max_chars: usize,
 
     /// The pager stamps this request identity; `serde(skip)` keeps user config from setting it.
     #[serde(skip)]
@@ -85,6 +95,10 @@ impl Default for VoiceConfig {
             // that speak the WebSocket protocol.
             stt_mode: SttMode::Batch,
             stt_model: DEFAULT_STT_MODEL.to_owned(),
+            local_stt_url: None,
+            tts_model: "flux-voice-speak".into(),
+            tts_voice: "alloy".into(),
+            speak_max_chars: 1200,
             client_identifier: String::new(),
             user_agent: String::new(),
         }
@@ -151,6 +165,18 @@ impl VoiceConfig {
         .or_else(|| non_empty_str(resolved_endpoints_base))
         .map(|base| base.trim_end_matches('/').to_owned())
         .unwrap_or_else(|| Self::default().api_base);
+        // Read raw, as `api_base` is: a `[voice]` table that fails to deserialize leaves `cfg` at its defaults, and
+        // local dictation must never fall back to the cloud because of an unrelated bad key. A non-string value is kept
+        // as text that `local_transcription_url` refuses, so the error names the key.
+        cfg.local_stt_url = match voice_table.and_then(|t| t.get("local_stt_url")) {
+            Some(toml::Value::String(s)) => non_empty_str(Some(s)).map(str::to_owned),
+            Some(_) => Some("<not a string>".to_owned()),
+            None => None,
+        };
+        // A local server is batch only; the pager reads `stt_mode` too, so it must agree.
+        if cfg.local_stt_url.is_some() {
+            cfg.stt_mode = SttMode::Batch;
+        }
         cfg
     }
 }
@@ -391,5 +417,31 @@ language = "es"
         assert_eq!(cfg.language, "es");
         assert!(cfg.client_identifier.is_empty());
         assert!(cfg.user_agent.is_empty());
+    }
+
+    /// D4: `[voice].local_stt_url` is read from `[voice]`, trimmed, and forces batch, so the
+    /// pager's teardown (which branches on `stt_mode`) matches what the pipeline runs.
+    #[test]
+    fn local_stt_url_forces_batch_and_blank_means_unset() {
+        let table: toml::Table = toml::from_str(
+            r#"
+[voice]
+stt_mode = "streaming"
+local_stt_url = " http://127.0.0.1:8080/v1/audio/transcriptions "
+"#,
+        )
+        .unwrap();
+        let cfg = VoiceConfig::from_config_table(&table, None);
+        assert_eq!(
+            cfg.local_stt_url.as_deref(),
+            Some("http://127.0.0.1:8080/v1/audio/transcriptions")
+        );
+        assert_eq!(cfg.stt_mode, SttMode::Batch);
+
+        let table: toml::Table =
+            toml::from_str("[voice]\nstt_mode = \"streaming\"\nlocal_stt_url = \"  \"\n").unwrap();
+        let cfg = VoiceConfig::from_config_table(&table, None);
+        assert_eq!(cfg.local_stt_url, None);
+        assert_eq!(cfg.stt_mode, SttMode::Streaming);
     }
 }

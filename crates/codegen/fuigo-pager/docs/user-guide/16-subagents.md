@@ -158,14 +158,22 @@ When you run a subagent in the background, retrieve its result later with `get_c
 
 ## Capability Modes
 
-Capability mode is not a spawn argument. A child's tools come from its **agent type** and any **role / definition default**. `general-purpose` is unrestricted (`all`). The built-in `explore` and `plan` types read, search, and run shell commands but cannot edit files.
+Capability mode is not a spawn argument. A child's tools come from its **agent type** and any **role / definition default**. `general-purpose` is unrestricted (`all`). The built-in `explore` and `plan` types are `read-only`.
 
 | Mode         | Read | Write | Execute | Description                                  |
 | ------------ | ---- | ----- | ------- | -------------------------------------------- |
 | `read-only`  | Yes  | No    | No      | Read, search, and inspect (also web search and LSP); no file edits or shell. |
 | `read-write` | Yes  | Yes   | No      | Read, plus create, edit, delete, and move files. No shell. |
-| `execute`    | Yes  | No    | Yes     | Read, plus run shell commands and background tasks. No file edits. |
+| `execute`    | Yes  | Yes   | Yes     | Read, plus run shell commands and background tasks. It can create and overwrite whole files, but has no tool to edit part of a file. |
 | `all`        | Yes  | Yes   | Yes     | Unrestricted tool access. Default for `general-purpose`. |
+
+A `read-only` subagent has no tool that edits files, runs commands, or generates images or video. This holds in every permission mode, when it is resumed, and after a model switch. A subagent that may start its own subagents passes its limit on: a child never gets more than the agent that started it.
+
+A `read-only` agent whose file sets `memory:` can still write its own notes. Its editing tools work only inside its memory folder.
+
+The memory folder is named after the agent. An agent with `memory:` whose `name` contains `/`, `\` or `:` still runs, but without notes, and Fuigo shows a notice.
+
+The built-in `explore` and `plan` can also call the MCP tools of the session's servers, for example to read documentation. A capability mode does not know what an MCP tool does: one that changes something asks first like any other MCP call, or runs without a question when the session always approves. Other `read-only` agents have no MCP tools.
 
 ---
 
@@ -291,6 +299,8 @@ To view the available agent types and personas, open the command palette with `C
 
 Subagents appear at the top of the tasks pane in their own collapsible "Subagents" group.
 
+The pane also lists the session's goal (group "Goal") and the sessions forked from this one that are still open (group "Forks"). Press `x` on the goal to pause it (while the agent is working it stops the turn, which pauses the goal), or on a fork to close its tab. A fork whose turn is running is stopped first; a fork with an unsent draft asks for a second `x`.
+
 ---
 
 ## Viewing Subagents in the TUI
@@ -328,7 +338,15 @@ Use `q`, `Esc`, or click the close button to pop back to the parent view. The pa
 
 ## Depth Limits
 
-Only the top-level session spawns subagents. A subagent cannot spawn its own subagents: the maximum nesting depth is one. If a subagent calls `spawn_subagent`, the call fails with a depth-limit error. This keeps the agent tree flat and prevents runaway spawning.
+By default only the top-level session spawns subagents: `subagents.max_depth` (env `FUIGO_SUBAGENTS_MAX_DEPTH`) defaults to `1`, and a first-level subagent gets no `task` tool. The top-level session is depth 0 and each child is its parent's depth plus one; a child keeps the `task` tool only while its depth is below `max_depth`.
+
+- `max_depth = 1` (the default): no nesting.
+- `max_depth = 2` or more: nesting is on, and a first-level subagent may spawn its own subagents. Each nested spawn carries its real depth, so `max_depth` bounds every level.
+- Values below 1 are clamped to 1, so the top-level session can always spawn. An explicit `1` is kept at every tier (env, `config.toml`, remote settings).
+
+A subagent at depth 1 or deeper may make at most `subagents.max_spawns_per_agent` spawns over its life (env `FUIGO_SUBAGENTS_MAX_SPAWNS`, default `8`); the next one fails with a message saying the budget is spent. The top-level session and scheduled-loop children are not capped, so the budget never applies at the default `max_depth = 1`.
+
+Subagents started by a workflow never get the `task` tool, whatever `max_depth` says: the workflow's own agent budget governs them. A scheduled-loop child runs at depth 0 and keeps it, as a top-level session does.
 
 ---
 

@@ -84,6 +84,11 @@ pub(super) fn hook_metadata_protection(
         // `.git/modules/foo/..`), and a symlinked component is followed the way every other target is.
         walk(&fuigo_paths::normalize_lexically(path))
             .or_else(|| resolve_following_symlinks(path).and_then(|real| walk(&real)))
+            .or_else(|| {
+                fuigo_tools::util::path_match::system_names(path)
+                    .iter()
+                    .find_map(|name| walk(name))
+            })
     })
 }
 
@@ -900,7 +905,9 @@ pub(super) fn copied_tree_protection(
     if let Some(name) = source.file_name() {
         prefixes.push(dest.join(name));
     }
-    if let Some(resolved) = resolve_following_symlinks(dest) {
+    for resolved in (resolve_following_symlinks(dest).into_iter())
+        .chain(fuigo_tools::util::path_match::system_names(dest))
+    {
         prefixes.push(resolved.clone());
         if let Some(name) = source.file_name() {
             prefixes.push(resolved.join(name));

@@ -483,6 +483,8 @@ struct FinalizedTool {
 /// The read guard is held only for microsecond lookups — never across `.await`.
 pub struct FinalizedToolset {
     tools: parking_lot::RwLock<Vec<FinalizedTool>>,
+    /// No tool may be added any more (an MCP server's, memory's): see [`Self::seal`].
+    sealed: std::sync::atomic::AtomicBool,
     reminders: Vec<Box<dyn Reminder + Send + Sync>>,
     pub resources: SharedResources,
     resources_persistence: Arc<ResourcesPersistence>,
@@ -852,6 +854,7 @@ impl ToolRegistryBuilder {
         b.register_reminder(crate::reminders::LspDiagnosticsReminder);
         b.register_reminder(crate::reminders::TaskCompletionReminder);
         b.register_reminder(SkillDiscoveryReminder);
+        b.register_reminder(crate::reminders::InstructionReminder);
         for pack in tool_packs().lock().iter() {
             pack(&mut b);
         }
@@ -1231,10 +1234,6 @@ impl ToolRegistryBuilder {
         resources.register_state::<crate::implementations::fuigo_build::todo::TodoState>();
         resources.register_state::<crate::types::resources::WebCitationCounter>();
         resources
-            .register_state::<
-                crate::implementations::cursor_rules_on_read::CursorRulesOnReadTracker,
-            >();
-        resources
             .register_state::<crate::implementations::fuigo_build::scheduler::types::SchedulerState>(
             );
         for entry in self.tools.values() {
@@ -1398,6 +1397,7 @@ impl ToolRegistryBuilder {
         }
         Ok(FinalizedToolset {
             tools: parking_lot::RwLock::new(tools),
+            sealed: Default::default(),
             reminders: active_reminders,
             resources: shared_resources,
             resources_persistence: persistence,
@@ -1462,6 +1462,7 @@ impl FinalizedToolset {
     pub fn empty_for_test() -> Self {
         Self {
             tools: parking_lot::RwLock::new(vec![]),
+            sealed: Default::default(),
             reminders: vec![],
             resources: Arc::new(tokio::sync::Mutex::new(
                 crate::types::resources::Resources::default(),
@@ -1553,6 +1554,40 @@ impl FinalizedToolset {
     pub async fn get_resource_cloned<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
         self.resources.lock().await.get::<T>().cloned()
     }
+    pub fn peer_read_and_send_only(&self) -> bool {
+        self.peer_receiving_surface().0
+    }
+
+    pub fn peer_receiving_surface(&self) -> (bool, u64) {
+        use std::hash::{Hash, Hasher};
+        let builtin = ToolNamespace::FuigoBuild.to_string();
+        let mut hash = std::hash::DefaultHasher::new();
+        let mut safe = true;
+        for tool in self.tools.read().iter() {
+            (&tool.namespace, &tool.registry_id).hash(&mut hash);
+            safe &= tool.namespace == builtin
+                && matches!(
+                    tool.registry_id.as_str(),
+                    "read_file"
+                        | "grep"
+                        | "list_dir"
+                        | "list_agents"
+                        | "send_message"
+                        | "refuse_peer_message"
+                );
+        }
+        (safe, hash.finish())
+    }
+
+    /// Client-facing names in request order, without cloning schemas or waiting for MCP.
+    pub fn builtin_tool_names(&self) -> Vec<String> {
+        self.tools
+            .read()
+            .iter()
+            .filter(|t| !t.client_name.contains("__"))
+            .map(|t| t.client_name.clone())
+            .collect()
+    }
     /// Get only built-in tool definitions (exclude MCP tools).
     pub fn tool_definitions_builtins_only(&self) -> Vec<ToolDefinition> {
         self.tools
@@ -1620,7 +1655,7 @@ impl FinalizedToolset {
             .find(|t| t.client_name == tool_name)
             .map(|t| crate::normalization::tool_identity_of(t.metadata.as_ref()))
     }
-    fn tool_not_found_error(tool_name: &str) -> fuigo_tool_runtime::ToolError {
+    pub fn tool_not_found_error(tool_name: &str) -> fuigo_tool_runtime::ToolError {
         let tid = fuigo_tool_protocol::ToolId::new(tool_name)
             .unwrap_or_else(|_| fuigo_tool_protocol::ToolId::new("unknown").expect("valid"));
         fuigo_tool_runtime::ToolError::not_found(tid, format!("Tool not found: {tool_name}"))
@@ -2110,6 +2145,10 @@ impl FinalizedToolset {
         let res = self.resources.lock().await;
         self.resources_persistence.save(&res);
     }
+    /// From here on [`Self::register_tool`] refuses: the toolset stays what the session was built with.
+    pub fn seal(&self) {
+        self.sealed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     /// Register a tool at runtime (e.g., MCP tools).
     ///
     /// The tool must implement `fuigo_tool_runtime::Tool + ToolMetadata`.
@@ -2136,6 +2175,11 @@ impl FinalizedToolset {
         T: fuigo_tool_runtime::Tool + ToolMetadata + std::fmt::Debug + Send + Sync + 'static,
         T::Output: serde::Serialize,
     {
+        if self.sealed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(fuigo_tool_runtime::ToolError::invalid_arguments(format!(
+                "this session's tools are fixed; not added: {name}"
+            )));
+        }
         let mut tools = self.tools.write();
         if tools.iter().any(|t| t.client_name == name) {
             return Err(fuigo_tool_runtime::ToolError::invalid_arguments(format!(
@@ -2975,6 +3019,57 @@ mod tests {
             Some("run_terminal_cmd")
         );
     }
+    #[tokio::test]
+    async fn automatic_delivery_veto() {
+        let tmp = TempDir::new().unwrap();
+        let finalize = |id| {
+            let mut tool = ToolConfig::from_id(format!("FuigoBuild:{id}"));
+            tool.params = match id {
+                "run_terminal_cmd" => Some(serde_json::Map::from_iter([(
+                    "enabled_background".into(),
+                    false.into(),
+                )])),
+                "search_replace" => Some(serde_json::Map::from_iter([(
+                    "skip_read_before_edit".into(),
+                    true.into(),
+                )])),
+                _ => None,
+            };
+            ToolRegistryBuilder::new()
+                .finalize(
+                    ToolServerConfig {
+                        tools: vec![tool],
+                        behavior_preset: None,
+                    },
+                    test_session_context(&tmp),
+                )
+                .unwrap()
+        };
+        for (id, allowed) in [
+            ("read_file", true),
+            ("list_dir", true),
+            ("grep", true),
+            ("send_message", true),
+            ("run_terminal_cmd", false),
+            ("search_replace", false),
+        ] {
+            assert_eq!(finalize(id).peer_read_and_send_only(), allowed, "{id}");
+        }
+        let toolset = finalize("run_terminal_cmd");
+        toolset.tools.write()[0].client_name = "read_file".into();
+        assert!(!toolset.peer_read_and_send_only());
+
+        let toolset = finalize("list_dir");
+        toolset
+            .register_tool(
+                "read_file".into(),
+                crate::implementations::fuigo_build::read_file::ReadFileTool,
+                None,
+            )
+            .unwrap();
+        assert!(!toolset.peer_read_and_send_only());
+    }
+
     /// `merge_tool_meta` (the harness emission path) must stamp `fuigo/tool` for a
     /// known tool while preserving existing markers, and leave meta untouched for
     /// an unknown tool.

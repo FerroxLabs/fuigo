@@ -2,6 +2,7 @@
 pub mod always_approve;
 pub mod announcements;
 pub mod auto;
+pub mod auto_mode_setup;
 pub mod btw;
 pub mod cd;
 pub mod compact;
@@ -14,6 +15,7 @@ pub mod dashboard;
 pub mod debug;
 pub mod delete;
 pub mod density;
+pub mod diff;
 pub mod docs;
 pub mod doctor;
 pub mod edit_prompt;
@@ -38,17 +40,20 @@ pub mod logout;
 pub mod loop_cmd;
 pub mod mcps;
 pub mod model;
+pub mod models;
 pub mod multiline;
 pub mod new;
 pub mod personas;
 pub mod plan;
 pub mod plugin;
+pub mod presets;
 pub mod privacy;
 pub mod provider;
 pub mod queue;
 pub mod recap;
 pub mod release_notes;
 pub mod remember;
+pub mod remote;
 pub mod rename;
 pub mod resume;
 pub mod rewind;
@@ -78,7 +83,13 @@ use std::sync::Arc;
 ///
 /// This is the single source of truth for the builtin command set. The registry is constructed from this list.
 pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
-    vec![
+    builtin_commands_with(fuigo_shell::phone::RELAY_URL.is_some())
+}
+
+/// The builtins, with `/remote` (and `/rc`) only when `relay` (a relay is compiled in): a build where remote control
+/// cannot run neither lists the command nor takes its name from a skill.
+fn builtin_commands_with(relay: bool) -> Vec<Arc<dyn SlashCommand>> {
+    let mut commands: Vec<Arc<dyn SlashCommand>> = vec![
         // The rows the dropdown shows before it scrolls.
         Arc::new(tutorial::TutorialCommand),
         Arc::new(settings_cmd::SettingsCommand),
@@ -91,6 +102,8 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         // Per turn.
         Arc::new(effort::EffortCommand),
         Arc::new(model::ModelCommand),
+        Arc::new(models::ModelsCommand),
+        Arc::new(presets::PresetsCommand),
         Arc::new(provider::ProviderCommand),
         Arc::new(context::ContextCommand),
         Arc::new(context_window::ContextWindowCommand),
@@ -118,6 +131,7 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         Arc::new(copy::CopyCommand),
         Arc::new(find::FindCommand),
         Arc::new(usage::UsageCommand),
+        Arc::new(diff::DiffCommand),
         Arc::new(tasks::TasksCommand),
         // Extending the agent.
         Arc::new(plugin::SkillsCommand),
@@ -131,6 +145,7 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         // Settings and display.
         Arc::new(theme::ThemeCommand),
         Arc::new(auto::AutoCommand),
+        Arc::new(auto_mode_setup::AutoModeSetupCommand),
         Arc::new(always_approve::AlwaysApproveCommand),
         Arc::new(vim_mode::VimModeCommand),
         Arc::new(multiline::MultilineCommand),
@@ -152,6 +167,7 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         Arc::new(announcements::AnnouncementsCommand),
         Arc::new(feedback::FeedbackCommand),
         Arc::new(privacy::PrivacyCommand),
+        Arc::new(remote::RemoteCommand),
         Arc::new(doctor::DoctorCommand),
         Arc::new(import_claude::ImportClaudeCommand),
         Arc::new(login::LoginCommand),
@@ -168,7 +184,11 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         Arc::new(scroll_debug::ScrollDebugCommand),
         // Debug toggles: always registered, listed only on debug binaries.
         Arc::new(debug::DebugCommand),
-    ]
+    ];
+    if !relay {
+        commands.retain(|command| command.name() != remote::RemoteCommand.name());
+    }
+    commands
 }
 #[cfg(test)]
 mod tests {
@@ -782,25 +802,40 @@ mod tests {
     /// Add new names there when adding a pager builtin.
     #[test]
     fn pager_builtin_triggers_are_reserved_in_shell() {
-        let reserved: std::collections::HashSet<&str> = fuigo_shell::session::PAGER_COMMAND_KEYS
-            .iter()
-            .copied()
-            .collect();
-        let missing: Vec<String> = builtin_commands()
-            .iter()
-            .flat_map(|cmd| {
-                std::iter::once(cmd.name().to_string())
-                    .chain(cmd.aliases().iter().map(|a| a.to_string()))
-            })
-            .filter(|key| !reserved.contains(key.as_str()))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "pager builtin trigger keys missing from the shell's \
+        for relay in [false, true] {
+            let reserved: std::collections::HashSet<&str> =
+                fuigo_shell::session::pager_command_keys_with(relay).collect();
+            let missing: Vec<String> = builtin_commands_with(relay)
+                .iter()
+                .flat_map(|cmd| {
+                    std::iter::once(cmd.name().to_string())
+                        .chain(cmd.aliases().iter().map(|a| a.to_string()))
+                })
+                .filter(|key| !reserved.contains(key.as_str()))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "pager builtin trigger keys missing from the shell's \
              PAGER_COMMAND_KEYS (fuigo-shell/src/session/slash_commands.rs); \
              a skill with one of these names would shadow or be shadowed by \
              the pager builtin: {missing:?}"
-        );
+            );
+        }
+    }
+    /// REVIEW-4 item 5: this build has no relay, so `/remote` and `/rc` are not registered; a relay build has both.
+    #[test]
+    fn remote_and_rc_are_registered_only_with_a_relay() {
+        assert!(fuigo_shell::phone::RELAY_URL.is_none());
+        for (relay, commands) in [
+            (false, builtin_commands()),
+            (false, builtin_commands_with(false)),
+            (true, builtin_commands_with(true)),
+        ] {
+            let registry = CommandRegistry::new(commands);
+            for key in ["remote", "rc"] {
+                assert_eq!(registry.get(key).is_some(), relay, "{key}, relay {relay}");
+            }
+        }
     }
     #[test]
     fn pager_blocked_acp_names_are_reserved_in_shell() {

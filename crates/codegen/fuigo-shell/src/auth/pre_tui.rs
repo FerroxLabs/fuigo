@@ -45,6 +45,9 @@ pub async fn maybe_run_pre_tui_external_login(
     force_login: bool,
     stdin_is_tty: bool,
 ) -> anyhow::Result<PreTuiLoginOutcome> {
+    if super::is_launch_run() {
+        return Ok(PreTuiLoginOutcome::Skipped);
+    }
     let Some(cmd) = fuigo_com_config.auth_provider_command.as_deref() else {
         return Ok(PreTuiLoginOutcome::Skipped);
     };

@@ -28,6 +28,7 @@ async fn progress_never_overtakes_the_queued_tool_call_announcement() {
                 actor.event_tx.clone(),
                 actor.session_info.id.clone(),
                 actor.notifications.gateway_enabled.clone(),
+                actor.tool_context.prompt_scope.clone(),
             );
 
             // The tool call is announced through the actor's queue, as `prepare_tool_call` does...

@@ -18,6 +18,7 @@ impl SlashCommand for WorkflowsCommand {
     fn run(&self, _ctx: &mut CommandExecCtx, _args: &str) -> CommandResult {
         CommandResult::Action(Action::OpenExtensionsModal {
             tab: ExtensionsTab::Workflows,
+            query: String::new(),
             trigger: ExtensionsModalTrigger::SlashCommand,
         })
     }
@@ -79,7 +80,8 @@ mod tests {
             CommandResult::Action(Action::OpenExtensionsModal {
                 tab: ExtensionsTab::Workflows,
                 trigger: ExtensionsModalTrigger::SlashCommand,
-            })
+                query,
+            }) if query.is_empty()
         ));
         // Parity with /skills: the modal renders in minimal mode too.
         assert!(matches!(WorkflowsCommand.mode_support(), ModeSupport::Both));

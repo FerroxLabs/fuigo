@@ -395,8 +395,8 @@ pub(super) fn symbol(name: &str) -> Option<&'static str> {
         "rbrace" => "}",
         "lbrack" => "[",
         "rbrack" => "]",
-        "vert" => "|",
-        "Vert" | "|" => "‖",
+        "vert" | "lvert" | "rvert" => "|",
+        "Vert" | "lVert" | "rVert" | "|" => "‖",
         "backslash" => "\\",
         "setbslash" => "∖",
         // Escaped literals

@@ -103,6 +103,8 @@ fn default_copy_mode() -> WorktreeCopyMode {
 pub enum CreateWorktreeResponse {
     #[serde(rename = "creating")]
     Creating {
+        #[serde(default, rename = "hookOwned")]
+        hook_owned: bool,
         #[serde(rename = "sessionId")]
         session_id: String,
         #[serde(rename = "worktreePath")]
@@ -114,6 +116,8 @@ pub enum CreateWorktreeResponse {
     },
     #[serde(rename = "exists")]
     Exists {
+        #[serde(default, rename = "hookOwned")]
+        hook_owned: bool,
         #[serde(rename = "sessionId")]
         session_id: String,
         #[serde(rename = "worktreePath")]
@@ -163,6 +167,8 @@ pub struct RemoveWorktreeResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateWorktreeFromWorktreeResponse {
+    #[serde(default)]
+    pub hook_owned: bool,
     pub status: String,
     pub new_session_id: String,
     pub worktree_path: String,
@@ -432,6 +438,7 @@ mod tests {
     #[test]
     fn create_worktree_response_status_tagged() {
         let resp = CreateWorktreeResponse::Creating {
+            hook_owned: false,
             session_id: "s1".into(),
             worktree_path: "/wt".into(),
             source_git_root: None,

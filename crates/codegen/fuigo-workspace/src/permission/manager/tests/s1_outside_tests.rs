@@ -404,3 +404,63 @@ fn hub_routed_calls_are_pinned_to_base() {
         );
     }
 }
+
+/// F1/G (R-250 C): under an always-approve parent a confined child asks for a write outside its copy, is refused where
+/// nobody can be asked, and runs the rest; the parent's own handle is as before.
+#[test]
+fn a_confined_handle_asks_under_bypass_and_is_refused_headless() {
+    run(async {
+        let o = outside();
+        let copy = o.home.join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        let outside = o.cwd.as_path().join("new.txt");
+        let write =
+            |path: &std::path::Path| AccessKind::Bash(format!("echo x > {}", path.display()));
+        let (mgr, _events) = test_manager(&o.cwd, true, None);
+        o.arm(&mgr);
+        let child = mgr.confined_to(&copy);
+        let d = ask(&child, &o, write(&outside)).await;
+        assert!(
+            matches!(&d, Decision::PolicyDeny(t) if t.contains("your own copy of the repository")),
+            "{d:?}"
+        );
+        let edit = AccessKind::Edit(outside.display().to_string());
+        assert!(matches!(
+            ask(&child, &o, edit).await,
+            Decision::PolicyDeny(_)
+        ));
+        assert_eq!(
+            ask(&child, &o, write(&copy.join("in"))).await,
+            Decision::Allow
+        );
+        assert_eq!(ask(&mgr, &o, write(&outside)).await, Decision::Allow);
+        assert!(matches!(
+            ask(
+                &PermissionHandle::allow_all().confined_to(&copy),
+                &o,
+                write(&outside)
+            )
+            .await,
+            Decision::PolicyDeny(_)
+        ));
+
+        let client = IdSelectingClient::new("allow-once");
+        let prompts = client.prompts.clone();
+        let (mgr, _events) = manager_with_recording_client_remember(
+            &o.cwd,
+            None,
+            client,
+            ClientType::FuigoTUI,
+            true,
+        );
+        mgr.set_yolo_mode(true);
+        let child = mgr.confined_to(&copy);
+        assert_eq!(
+            ask(&child, &o, write(&copy.join("in"))).await,
+            Decision::Allow
+        );
+        assert_eq!(prompts.borrow().len(), 0, "no question inside the copy");
+        assert_eq!(ask(&child, &o, write(&outside)).await, Decision::Allow);
+        assert_eq!(prompts.borrow().len(), 1, "one question outside it");
+    });
+}

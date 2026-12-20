@@ -9,6 +9,7 @@ pub mod config;
 pub mod discovery;
 pub mod error;
 pub mod plugins;
+pub mod profile;
 pub mod prompt;
 pub mod repo;
 pub mod system_reminder;

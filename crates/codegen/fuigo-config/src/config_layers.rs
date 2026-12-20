@@ -32,11 +32,14 @@ pub struct ConfigLayers {
     ///
     /// The overlay is confined to an allowlist of soft paths ([`crate::config_override::OVERLAY_ALLOW_PATHS`]).
     /// The allowlist holds the `models` and `features` tables, a narrowed `toolset`, and a filtered `shell_environment_policy`.
-    /// `toolset` keeps only `[toolset.bash] login_shell_capture` and the `[toolset.web_search]` domain lists.
+    /// `toolset` keeps only `disabled`, `[toolset.bash] login_shell_capture` and the `[toolset.web_search]` domain lists.
     /// `shell_environment_policy` keeps only its filter fields (`inherit`, `exclude`, `include_only`, `ignore_default_excludes`).
     /// `plugins` keeps only `auto_discover`, and only when it is `false`: the overlay can turn implicit plugin discovery off,
     /// never on (a host embedding Fuigo uses it to keep the machine owner's plugins out of its sessions).
-    /// Every other table, plus the shell-env `set` field, is dropped at the choke point.
+    /// `session` keeps only `title_policy`, and `skills` only `disabled`, which adds to the lower layers' list.
+    /// `[permission] deny` counts too, but never in this value: permission resolution reads [`crate::overlay_denies`] as a
+    /// layer of its own, which can only tighten.
+    /// Every other table, plus the shell-env `set` field, is dropped at the choke point, and the user is told its name.
     /// This is fail-closed: every code-exec, auth, egress, trust, or discovery table is absent from the allowlist and dropped by default.
     /// A newly added dangerous table stays out until it is explicitly allowlisted.
     /// The overlay therefore cannot spawn a new command sink, set auth policy, redirect egress, elevate trust, or add a discovery source.
@@ -51,7 +54,7 @@ pub struct ConfigLayers {
     /// They read the raw disk layers via [`Self::effective_config_base_without_overlay`], explicit per-layer values, or the raw config files.
     /// Those gates cover permission mode, plan approval, auto permission mode plus its classifier, and remember tool approvals.
     /// They also cover `remote_fetch`, managed-config fetch, marketplace `require_sha`, ZDR access, and folder trust.
-    /// `[permission]` allow/deny rules and the `[cli]` version bounds are read overlay-free as well.
+    /// `[permission]` allow and ask rules and the `[cli]` version bounds are read overlay-free as well.
     pub env_overlay: Option<toml::Value>,
     pub user_requirements: Option<toml::Value>,
     pub system_requirements: Option<toml::Value>,
@@ -75,6 +78,26 @@ impl Default for ConfigLayers {
     }
 }
 
+/// Add the `skills.disabled` list below the overlay (`lower`, highest first) to the overlay's own: arrays replace each
+/// other on merge, which would turn a skill the user or an administrator disabled back on.
+fn keep_disabled_skills(overlay: &mut toml::Value, lower: [&toml::Value; 3]) {
+    let Some(list) = overlay
+        .get_mut("skills")
+        .and_then(|s| s.get_mut("disabled"))
+        .and_then(toml::Value::as_array_mut)
+    else {
+        return;
+    };
+    let below = lower
+        .into_iter()
+        .find_map(|layer| layer.get("skills")?.get("disabled")?.as_array());
+    for name in below.into_iter().flatten() {
+        if !list.contains(name) {
+            list.push(name.clone());
+        }
+    }
+}
+
 impl ConfigLayers {
     pub fn load() -> std::io::Result<Self> {
         use crate::campaigns::{CampaignOverrides, take_campaign_entries};
@@ -88,7 +111,10 @@ impl ConfigLayers {
         let mut user = load_from_disk()?;
         let user_campaigns = take_campaign_entries(&mut user, "user");
 
-        let env_overlay = crate::env_overlay::load_env_overlay();
+        let mut env_overlay = crate::env_overlay::load_env_overlay();
+        if let Some(overlay) = &mut env_overlay {
+            keep_disabled_skills(overlay, [&user, &managed, &system_managed]);
+        }
 
         let mut user_requirements = load_requirements();
         let mut system_requirements = load_system_requirements();
@@ -178,7 +204,35 @@ impl ConfigLayers {
         if let Some(r) = self.merged_requirements() {
             deep_merge_toml(&mut merged, &r);
         }
+        self.keep_disabled_tools(&mut merged, inclusion);
         merged
+    }
+
+    /// Make `toolset.disabled` the sum of every layer's list: arrays replace each other on merge, which would turn a
+    /// tool that another layer (a managed or requirements file among them) turned off back on.
+    fn keep_disabled_tools(&self, merged: &mut toml::Value, inclusion: OverlayInclusion) {
+        let overlay = self
+            .env_overlay
+            .as_ref()
+            .filter(|_| inclusion == OverlayInclusion::Include);
+        let Some(list) = merged
+            .get_mut("toolset")
+            .and_then(|t| t.get_mut("disabled"))
+            .and_then(toml::Value::as_array_mut)
+        else {
+            return;
+        };
+        for name in [&self.system_managed, &self.managed, &self.user]
+            .into_iter()
+            .chain(overlay)
+            .chain(self.requirements_in_order())
+            .filter_map(|layer| layer.get("toolset")?.get("disabled")?.as_array())
+            .flatten()
+        {
+            if !list.contains(name) {
+                list.push(name.clone());
+            }
+        }
     }
 
     /// A non-user layer as it enters the merge: without subscription authority (P192; see
@@ -264,6 +318,7 @@ impl ConfigLayers {
             deep_merge_toml(merged, &overlay);
         }
         self.reapply_requirements(merged);
+        self.keep_disabled_tools(merged, OverlayInclusion::Include);
     }
 
     /// Layer merge and disk/remote campaign overlay, honoring the kill switch.
@@ -876,5 +931,92 @@ mod tests {
                 assert_eq!(sub["query_params"]["mine"].as_str(), Some("1"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod keep_disabled_skills_tests {
+    use super::*;
+
+    #[test]
+    fn the_overlay_only_adds_to_the_disabled_skills() {
+        let parse = |s: &str| toml::from_str::<toml::Value>(s).unwrap();
+        let none = parse("");
+        let user = parse("[skills]\ndisabled = [\"mine\", \"review\"]\n");
+        let managed = parse("[skills]\ndisabled = [\"theirs\"]\n");
+        for (overlay, lower, want) in [
+            (
+                "[\"review\"]",
+                [&user, &managed, &none],
+                vec!["review", "mine"],
+            ),
+            ("[]", [&none, &managed, &none], vec!["theirs"]),
+            ("[\"review\"]", [&none, &none, &none], vec!["review"]),
+        ] {
+            let mut overlay = parse(&format!("[skills]\ndisabled = {overlay}\n"));
+            keep_disabled_skills(&mut overlay, lower);
+            let got: Vec<&str> = overlay["skills"]["disabled"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .collect();
+            assert_eq!(got, want);
+        }
+        // An overlay that says nothing about skills stays as it is, so the lower layers' list applies unchanged.
+        let mut overlay = parse("[models]\ndefault = \"m\"\n");
+        keep_disabled_skills(&mut overlay, [&user, &managed, &none]);
+        assert!(overlay.get("skills").is_none());
+    }
+}
+
+#[cfg(test)]
+mod keep_disabled_tools_tests {
+    use super::*;
+
+    fn layer(names: &str) -> toml::Value {
+        toml::from_str(&format!("[toolset]\ndisabled = {names}\n")).unwrap()
+    }
+
+    fn disabled(config: &toml::Value) -> Vec<&str> {
+        let mut names: Vec<&str> = config["toolset"]["disabled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// No layer turns a tool back on that another turned off, whichever way round they merge.
+    #[test]
+    fn every_layer_adds_to_the_disabled_tools() {
+        let layers = ConfigLayers {
+            system_managed: layer("[\"a\"]"),
+            managed: layer("[\"b\"]"),
+            user: layer("[]"),
+            env_overlay: Some(layer("[\"c\", \"a\"]")),
+            user_requirements: Some(layer("[\"d\"]")),
+            system_requirements: Some(layer("[\"e\"]")),
+            ..Default::default()
+        };
+        assert_eq!(
+            disabled(&layers.effective_config_base()),
+            ["a", "b", "c", "d", "e"]
+        );
+        assert_eq!(
+            disabled(&layers.effective_config_with_campaigns(&[], &Default::default())),
+            ["a", "b", "c", "d", "e"]
+        );
+        assert_eq!(
+            disabled(&layers.effective_config_base_without_overlay()),
+            ["a", "b", "d", "e"]
+        );
+        let unset = ConfigLayers::default().effective_config_disk_only();
+        assert!(
+            unset.get("toolset").is_none(),
+            "unset adds nothing: {unset}"
+        );
     }
 }

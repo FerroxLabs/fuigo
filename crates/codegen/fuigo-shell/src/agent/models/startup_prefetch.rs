@@ -11,6 +11,7 @@ use super::{
     DegradedStartCause, ModelsCacheWrite, SettingsCacheWrite, SettingsPrefetch, prefetch_env,
     resolve_disk_auth, resolve_startup_endpoints,
 };
+use crate::agent::auth_method::load_saved_api_key;
 use crate::agent::config::Config;
 use crate::auth::{FuigoAuth, FuigoComConfig};
 use crate::util::config::RemoteSettings;
@@ -82,12 +83,18 @@ pub fn begin_with_auth(auth: Option<FuigoAuth>) -> bool {
     begin_inner(move || auth)
 }
 
-/// Whether a fetch was begun and not yet consumed.
-pub(crate) fn begun() -> bool {
-    INFLIGHT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some()
+/// The saved Flux key, before the fetch is chosen: a start with it asks as one with the key in the environment does.
+/// Not every caller has a config, and the config may forbid key sign-in, so one that does not load leaves the key out.
+fn load_saved_key() {
+    let cfg = crate::config::load_effective_config()
+        .ok()
+        .and_then(|raw| Config::new_from_toml_cfg(&raw).ok());
+    if let Some(cfg) = cfg {
+        load_saved_api_key(
+            &crate::util::fuigo_home::fuigo_home(),
+            cfg.fuigo_com_config.api_key_auth_disabled(),
+        );
+    }
 }
 
 /// True when a fetch is in flight after the call (started or joined).
@@ -100,6 +107,7 @@ fn begin_inner(auth: impl FnOnce() -> Option<FuigoAuth>) -> bool {
         return true;
     }
     // Reads disk; stay outside the registry lock.
+    load_saved_key();
     let Some(env) = prefetch_env(auth()) else {
         return false;
     };

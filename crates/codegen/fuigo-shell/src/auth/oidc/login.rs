@@ -1279,8 +1279,8 @@ mod tests {
         let collector = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         collector.set_nonblocking(true).unwrap();
         let foreign = format!("http://{}/token", collector.local_addr().unwrap());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let (listener, issuer) =
+            crate::auth::oidc::test_helpers::bind_mock_issuer("127.0.0.1:0").await;
         let authorize = format!("{issuer}/authorize");
         let document = serde_json::json!({
             "authorization_endpoint": authorize,

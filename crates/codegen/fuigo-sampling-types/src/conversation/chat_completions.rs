@@ -290,6 +290,7 @@ impl From<ConversationRequest> for ChatCompletionRequest {
             search_parameters: None,
             response_format,
             reasoning_effort: req.reasoning_effort,
+            prompt_cache_key: None,
             x_fuigo_conv_id: req.x_fuigo_conv_id,
             x_fuigo_req_id: req.x_fuigo_req_id,
             x_fuigo_session_id: req.x_fuigo_session_id,

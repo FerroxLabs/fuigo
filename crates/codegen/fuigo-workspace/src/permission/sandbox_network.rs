@@ -51,6 +51,13 @@ pub trait ViolationSink: Send + Sync {
 /// awaited off every lock: it may read a file.
 #[async_trait]
 pub trait GrantView: Send + Sync {
+    fn decision_observer(
+        &self,
+        _call: Option<&CommandTag>,
+    ) -> Option<fuigo_egress_proxy::DecisionObserver> {
+        None
+    }
+
     /// The folder's live `NetHost` rows, allow and deny alike (`GrantStore::live`), plus the
     /// one-shot rows stashed for `call` while it runs (a call-scoped network grant applies to
     /// the command's next connections, not only to its next spawn). Read under the decider's
@@ -709,6 +716,13 @@ fn release_with(waiters: Vec<oneshot::Sender<bool>>, answer: HoldAnswer) {
 
 #[async_trait]
 impl Decider for SandboxNetworkDecider {
+    fn decision_observer(
+        &self,
+        call: Option<&CommandTag>,
+    ) -> Option<fuigo_egress_proxy::DecisionObserver> {
+        self.view.decision_observer(call)
+    }
+
     async fn decide(&self, origin: &WebsiteOrigin, call: Option<&CommandTag>) -> Decision {
         let (host, port) = (origin.hostname(), origin.port());
         // The lists are a file, awaited first; the mode and the rows are read after it with

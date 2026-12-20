@@ -230,17 +230,22 @@ pub async fn run_http_hook(
         }
     };
 
-    let validation = tokio::time::timeout(
+    let Ok(validation) = tokio::time::timeout(
         Duration::from_millis(spec.timeout_ms),
         validate_hook_url(url),
     )
     .await
-    .unwrap_or_else(|_| {
-        Err(format!(
-            "URL validation timed out after {}ms",
-            spec.timeout_ms
-        ))
-    });
+    else {
+        return (
+            HookRunnerResult::TimedOut(format!(
+                "blocked by SSRF protection: URL validation timed out after {}ms",
+                spec.timeout_ms
+            )),
+            start.elapsed(),
+            Some(make_info(None, None)),
+            None,
+        );
+    };
     if let Err(reason) = validation {
         tracing::warn!(
             hook_name = %spec.name,
@@ -281,18 +286,17 @@ pub async fn run_http_hook(
         Ok(r) => r,
         Err(e) => {
             let elapsed = start.elapsed();
-            let error = if e.is_timeout() {
-                format!("timed out after {}ms", spec.timeout_ms)
+            let result = if e.is_timeout() {
+                HookRunnerResult::TimedOut(format!("timed out after {}ms", spec.timeout_ms))
             } else {
                 // SECURITY: without_url() strips the secret-bearing expanded URL from the error.
-                format!("HTTP request failed for {}: {}", log_url, e.without_url())
+                HookRunnerResult::Failed(format!(
+                    "HTTP request failed for {}: {}",
+                    log_url,
+                    e.without_url()
+                ))
             };
-            return (
-                HookRunnerResult::Failed(error),
-                elapsed,
-                Some(make_info(None, None)),
-                None,
-            );
+            return (result, elapsed, Some(make_info(None, None)), None);
         }
     };
 
@@ -312,12 +316,21 @@ pub async fn run_http_hook(
     {
         Ok(t) => t,
         Err(e) => {
-            return (
+            // The client's timeout covers the body too: a server that sends headers and then stalls times out here.
+            let result = if e.is_timeout() {
+                HookRunnerResult::TimedOut(format!(
+                    "timed out after {}ms reading the response body for {}",
+                    spec.timeout_ms, log_url
+                ))
+            } else {
                 HookRunnerResult::Failed(format!(
                     "failed to read response body for {}: {}",
                     log_url,
                     e.without_url()
-                )),
+                ))
+            };
+            return (
+                result,
                 elapsed,
                 Some(make_info(Some(status_code), None)),
                 None,
@@ -337,7 +350,12 @@ pub async fn run_http_hook(
     let system_message = extract_system_message(&response_text);
 
     let result = match mode {
-        GateKind::Tool => parse_http_blocking_result(&response_text, status, &spec.name),
+        GateKind::Tool => super::refuse_switch_rewrite(
+            envelope,
+            &response_text,
+            &spec.name,
+            parse_http_blocking_result(&response_text, status, &spec.name),
+        ),
         GateKind::Stop => parse_http_stop_result(&response_text, status, &spec.name),
         GateKind::PostTool => parse_http_post_tool_use_result(&response_text, status, &spec.name),
         GateKind::Prompt => parse_http_prompt_result(&response_text, status, &spec.name),
@@ -347,10 +365,13 @@ pub async fn run_http_hook(
         GateKind::Compact if status.is_success() => {
             super::compact_result(&response_text, "", 0, &spec.name)
         }
+        GateKind::Provide if status.is_success() => {
+            super::provide_result(&response_text, 0, false, &spec.name)
+        }
         GateKind::Observe if status.is_success() => {
             PromptHookJson::observe_success(envelope, &response_text)
         }
-        GateKind::Observe | GateKind::Permission | GateKind::Compact => {
+        GateKind::Observe | GateKind::Permission | GateKind::Compact | GateKind::Provide => {
             HookRunnerResult::Failed(format!("HTTP status {status}"))
         }
     };
@@ -1071,6 +1092,11 @@ mod tests {
             extra_env,
             layer: crate::config::HookProvenance::File,
             mcp_tool: None,
+            prompt: None,
+            model: None,
+            continue_on_block: false,
+            source_file: None,
+            folder: None,
         }
     }
 
@@ -1187,11 +1213,14 @@ mod tests {
             client_identifier: None,
             prompt_id: None,
             permission_mode: None,
+            run_kind: None,
+            run_id: None,
+            parent_session_id: None,
             payload: HookPayload::PreToolUse {
                 tool_name: "test".into(),
                 tool_use_id: "id-1".into(),
                 tool_input: serde_json::json!({}),
-                tool_input_truncated: false,
+                tool_input_truncated: Default::default(),
                 subagent_type: None,
                 origin: None,
                 peer_influenced: None,
@@ -1205,6 +1234,7 @@ mod tests {
             workspace_root: "/tmp",
             process_scope: None,
             mcp: None,
+            model: None,
         }
     }
 
@@ -1297,7 +1327,8 @@ mod tests {
         let (result, _, info, _) = run_http_hook(&spec, &envelope, &ctx, GateKind::Tool).await;
 
         let error_text = match result {
-            crate::runner::HookRunnerResult::Failed(reason) => reason,
+            crate::runner::HookRunnerResult::Failed(reason)
+            | crate::runner::HookRunnerResult::TimedOut(reason) => reason,
             other => panic!("expected Failed, got {other:?}"),
         };
 

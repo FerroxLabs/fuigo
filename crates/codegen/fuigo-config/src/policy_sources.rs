@@ -93,7 +93,13 @@ pub const MANAGED_POLICY_CONFIG_KEYS: &[&str] = &[
     "enable_all_project_mcp_servers",
     "strictKnownMarketplaces",
     "strict_known_marketplaces",
+    "allowManagedStatusLineOnly",
+    "allow_managed_status_line_only",
+    MANAGED_STATUS_LINE_KEY,
 ];
+
+/// The managed status line (W-CLI-28): a `[ui.status_line]`-shaped table, honoured from admin layers only.
+pub const MANAGED_STATUS_LINE_KEY: &str = "status_line";
 
 /// The uid that must own an admin-path policy file.
 pub(crate) const ROOT_UID: u32 = 0;
@@ -660,10 +666,16 @@ pub enum BoolPin {
     ProjectMcp,
     /// `allow_managed_hooks_only = true`: hooks that are not managed policy do not run.
     NonManagedHooks,
+    /// `allow_managed_status_line_only = true`: a status line command that is not managed policy does not run.
+    NonManagedStatusLine,
 }
 
 impl BoolPin {
-    pub const ALL: [Self; 2] = [Self::ProjectMcp, Self::NonManagedHooks];
+    pub const ALL: [Self; 3] = [
+        Self::ProjectMcp,
+        Self::NonManagedHooks,
+        Self::NonManagedStatusLine,
+    ];
 
     /// Claude `managed-settings.json` spelling first, Fuigo TOML spelling second.
     pub fn keys(self) -> [&'static str; 2] {
@@ -673,6 +685,10 @@ impl BoolPin {
                 "enable_all_project_mcp_servers",
             ],
             Self::NonManagedHooks => ["allowManagedHooksOnly", "allow_managed_hooks_only"],
+            Self::NonManagedStatusLine => [
+                "allowManagedStatusLineOnly",
+                "allow_managed_status_line_only",
+            ],
         }
     }
 
@@ -680,9 +696,43 @@ impl BoolPin {
     pub fn engages_on(self) -> bool {
         match self {
             Self::ProjectMcp => false,
-            Self::NonManagedHooks => true,
+            Self::NonManagedHooks | Self::NonManagedStatusLine => true,
         }
     }
+}
+
+/// The managed status line and its pin (W-CLI-28).
+#[derive(Debug, Clone, Default)]
+pub struct ManagedStatusLine {
+    /// The highest-tier admin layer's `status_line` table and the file it came from. User-writable layers never supply
+    /// it: the line runs a command, and only an admin may put one above the user's own.
+    pub line: Option<(PathBuf, serde_json::Value)>,
+    /// `allow_managed_status_line_only`, tighten-only from any layer like the hooks pin.
+    pub pin: PolicyPin,
+}
+
+/// Resolve the managed status line across `sources` (tier order, so the first admin layer with a line wins).
+/// An unreadable admin layer ends the search with no line: a command from a lower tier must never run in its place.
+pub fn resolve_managed_status_line(sources: &[PolicySource]) -> ManagedStatusLine {
+    let line = sources
+        .iter()
+        .filter(|s| s.ownership == PolicyLayerOwnership::Admin)
+        .find_map(|s| match &s.policy {
+            Err(_) => Some(None),
+            Ok(json) => json
+                .get(MANAGED_STATUS_LINE_KEY)
+                .map(|v| Some((s.path.clone(), v.clone()))),
+        })
+        .flatten();
+    ManagedStatusLine {
+        line,
+        pin: resolve_bool_pin(BoolPin::NonManagedStatusLine, sources),
+    }
+}
+
+/// [`resolve_managed_status_line`] over the policy files as they are now.
+pub fn managed_status_line() -> ManagedStatusLine {
+    resolve_managed_status_line(&policy_sources())
 }
 
 /// Resolve one pin across `sources` (strictest wins). An unreadable source engages every pin; an invalid value fails

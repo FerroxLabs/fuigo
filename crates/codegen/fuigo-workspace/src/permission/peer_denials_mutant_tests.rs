@@ -402,3 +402,51 @@ fn peer_holds_protected_needs_a_real_git_dir_or_a_directory_with_a_protected_nam
         "the file itself is not a directory"
     );
 }
+
+/// One denied file is one key: a denial recorded under any spelling macOS accepts is met by a request under any other,
+/// for an existing file and a new one, through a link too; another file is not.
+#[cfg(target_os = "macos")]
+#[test]
+fn peer_macos_a_denial_is_met_in_every_spelling() {
+    use crate::permission::types::AccessKind;
+    use std::os::unix::fs::MetadataExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap();
+    std::fs::write(root.join("key.txt"), "x").unwrap();
+    std::fs::write(root.join("other.txt"), "x").unwrap();
+    let meta = std::fs::metadata(&root).unwrap();
+    let mut dirs = vec![root.display().to_string()];
+    for dir in [
+        format!("/System/Volumes/Data{}", root.display()),
+        format!("/.nofollow{}", root.display()),
+        format!("/.vol/{}/{}", meta.dev(), meta.ino()),
+    ] {
+        if std::fs::metadata(&dir).is_ok() {
+            dirs.push(dir);
+        } else {
+            println!("skipped, this volume does not accept it: {dir}");
+        }
+    }
+    // A link whose target is written in the last accepted spelling that is not an inode.
+    let target = dirs.iter().rfind(|dir| !dir.starts_with("/.vol")).unwrap();
+    std::os::unix::fs::symlink(target, root.join("link")).unwrap();
+    dirs.push(root.join("link").display().to_string());
+
+    let cwd = std::path::Path::new("/peer-test-cwd");
+    let edit = |dir: &str, name: &str| AccessKind::Edit(format!("{dir}/{name}"));
+    for name in ["key.txt", "new.txt"] {
+        for denied in &dirs {
+            let stored = denial_keys_for(&edit(denied, name), None, None, cwd, None);
+            assert_eq!(stored.len(), 1, "{denied}: {stored:?}");
+            for asked in &dirs {
+                let request = match_keys_for(&edit(asked, name), None, None, cwd, None);
+                assert!(
+                    request.contains(&stored[0]),
+                    "{name}: denied {denied}, asked {asked}"
+                );
+                let other = match_keys_for(&edit(asked, "other.txt"), None, None, cwd, None);
+                assert!(!other.contains(&stored[0]), "{denied}, {asked}");
+            }
+        }
+    }
+}

@@ -8,7 +8,7 @@ use std::thread;
 
 use anyhow::Result;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, simplex};
-use tokio::sync::{Mutex as TokioMutex, mpsc};
+use tokio::sync::{Mutex as TokioMutex, mpsc, watch};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tokio_util::sync::CancellationToken;
 
@@ -17,7 +17,106 @@ use fuigo_acp_lib::{
     AcpClientChannel, AcpGatewayReceiver, AcpGatewaySender, LineBufferedRead, acp_channels,
 };
 pub use fuigo_shell::leader::ConnectionStatus;
-use fuigo_shell::leader::{LeaderConnection, LeaderReconnector, ReconnectPolicy};
+use fuigo_shell::leader::protocol::LeaderService;
+use fuigo_shell::leader::{
+    ClientXpeer, LeaderConnection, LeaderMachinePeer, LeaderReconnector, ReconnectPolicy,
+    ServerXpeer, serve_machine_request,
+};
+
+pub(super) type MachineOwners = std::collections::BTreeMap<String, bool>;
+
+struct MachineBridge {
+    peer: LeaderMachinePeer,
+    packets: mpsc::Receiver<Option<ServerXpeer>>,
+    generation: Option<u64>,
+    service: Option<CancellationToken>,
+    last_request: Option<u64>,
+    reported: MachineOwners,
+    /// While serving: the pager-side directory the link's routes land in (R-459 (2)).
+    leader: Option<LeaderService>,
+}
+
+impl Drop for MachineBridge {
+    fn drop(&mut self) {
+        if let Some(service) = self.service.take() {
+            service.cancel();
+        }
+    }
+}
+
+impl MachineBridge {
+    async fn start(peer: LeaderMachinePeer) -> Option<Self> {
+        Some(Self {
+            packets: peer.probe().await.ok()?,
+            peer,
+            generation: None,
+            service: None,
+            last_request: None,
+            reported: MachineOwners::new(),
+            leader: None,
+        })
+    }
+
+    async fn report(&mut self, current: MachineOwners) {
+        let Some(generation) = self.generation else {
+            return;
+        };
+        for (session, &auto_answer) in &current {
+            if self.reported.get(session) != Some(&auto_answer) {
+                let _ = self
+                    .peer
+                    .send(ClientXpeer::Owner {
+                        generation,
+                        session: session.clone(),
+                        on: true,
+                        auto_answer,
+                    })
+                    .await;
+            }
+        }
+        for session in self.reported.keys() {
+            if !current.contains_key(session) {
+                let _ = self
+                    .peer
+                    .send(ClientXpeer::Owner {
+                        generation,
+                        session: session.clone(),
+                        on: false,
+                        auto_answer: false,
+                    })
+                    .await;
+            }
+        }
+        self.reported = current;
+    }
+}
+
+enum MachineIn {
+    Leader(Option<ServerXpeer>),
+    Forward(ClientXpeer),
+}
+
+async fn machine_packet(machine: &mut Option<MachineBridge>) -> MachineIn {
+    match machine {
+        Some(MachineBridge {
+            packets,
+            leader: Some(service),
+            ..
+        }) => tokio::select! {
+            packet = packets.recv() => MachineIn::Leader(packet.flatten()),
+            packet = service.next_packet() => MachineIn::Forward(packet),
+        },
+        Some(active) => MachineIn::Leader(active.packets.recv().await.flatten()),
+        None => std::future::pending().await,
+    }
+}
+
+async fn machine_owners_changed(owners: &mut Option<watch::Receiver<MachineOwners>>) -> bool {
+    match owners {
+        Some(active) => active.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
 
 const MAX_BUF: usize = 8 * 1024 * 1024;
 
@@ -205,6 +304,7 @@ impl InflightRequests {
 #[derive(Default)]
 struct ReconnectTokens {
     by_session: std::collections::HashMap<String, String>,
+    attached: std::collections::HashSet<String>,
     /// Canonical ids of in-flight `session/new` requests.
     new_reqs: std::collections::HashSet<String>,
     /// In-flight `session/load` / `session/resume` requests: canonical id to session id.
@@ -275,6 +375,7 @@ impl ReconnectTokens {
             json.get_mut("result")?.as_object_mut()?.remove("_meta");
         }
         if let (Some(session_id), Some(token)) = (session_id, token.as_str()) {
+            self.attached.insert(session_id.clone());
             self.by_session.insert(session_id, token.to_owned());
         }
         Some(json.to_string())
@@ -304,6 +405,7 @@ impl ReconnectTokens {
             .and_then(|m| m.get(fuigo_shell::leader::protocol::LEADER_RECONNECT_TOKEN_KEY))
             .and_then(|v| v.as_str());
         if let (Some(session_id), Some(token)) = (session_id, token) {
+            self.attached.insert(session_id.to_owned());
             self.by_session
                 .insert(session_id.to_owned(), token.to_owned());
         }
@@ -314,6 +416,7 @@ impl ReconnectTokens {
     fn connection_replaced(&mut self) {
         self.new_reqs.clear();
         self.load_reqs.clear();
+        self.attached.clear();
     }
 }
 
@@ -353,20 +456,60 @@ pub fn bridge_leader_connection(
     reconnector: Option<LeaderReconnector>,
     policy: ReconnectPolicy,
 ) -> Result<LeaderBridge> {
+    bridge_with_owners(conn, cancel, reconnector, policy, None)
+}
+
+pub(super) fn bridge_with_owners(
+    conn: LeaderConnection,
+    cancel: CancellationToken,
+    reconnector: Option<LeaderReconnector>,
+    policy: ReconnectPolicy,
+    owners: Option<watch::Receiver<MachineOwners>>,
+) -> Result<LeaderBridge> {
+    let peer = owners.as_ref().map(|_| conn.machine_peer());
     let (leader_tx, leader_rx) = conn.into_channels();
-    bridge_channels(leader_tx, leader_rx, cancel, reconnector, policy)
+    bridge_channels_with_owners(
+        leader_tx,
+        leader_rx,
+        cancel,
+        reconnector,
+        policy,
+        owners,
+        peer,
+    )
 }
 
 /// Bridge raw IPC channels into an `AcpClientChannel`.
 ///
 /// Spawns a dedicated thread with a `LocalSet` because `ClientSideConnection` uses `spawn_local` internally.
 /// On leader disconnect, reconnects via `reconnector` (if provided) or fires the cancel token.
+#[cfg(test)]
 pub(crate) fn bridge_channels(
     leader_tx: mpsc::UnboundedSender<String>,
     leader_rx: mpsc::UnboundedReceiver<String>,
     cancel: CancellationToken,
     reconnector: Option<LeaderReconnector>,
     policy: ReconnectPolicy,
+) -> Result<LeaderBridge> {
+    bridge_channels_with_owners(
+        leader_tx,
+        leader_rx,
+        cancel,
+        reconnector,
+        policy,
+        None,
+        None,
+    )
+}
+
+fn bridge_channels_with_owners(
+    leader_tx: mpsc::UnboundedSender<String>,
+    leader_rx: mpsc::UnboundedReceiver<String>,
+    cancel: CancellationToken,
+    reconnector: Option<LeaderReconnector>,
+    policy: ReconnectPolicy,
+    mut owners: Option<watch::Receiver<MachineOwners>>,
+    initial_peer: Option<LeaderMachinePeer>,
 ) -> Result<LeaderBridge> {
     let (client_channel, agent_channel) = acp_channels();
 
@@ -396,6 +539,8 @@ pub(crate) fn bridge_channels(
                 let reader_task = tokio::task::spawn_local(async move {
                     let mut incoming_write = incoming_write;
                     let mut leader_rx = leader_rx;
+                    let mut machine = if let Some(peer) = initial_peer { MachineBridge::start(peer).await } else { None };
+                    let mut service_tasks = tokio::task::JoinSet::new();
                     loop {
                         tokio::select! {
                             biased;
@@ -407,19 +552,79 @@ pub(crate) fn bridge_channels(
                                     break;
                                 }
                             }
+                            _ = service_tasks.join_next(), if !service_tasks.is_empty() => {}
+                            changed = machine_owners_changed(&mut owners) => {
+                                if !changed {
+                                    owners = None;
+                                }
+                            }
+                            msg = machine_packet(&mut machine) => {
+                                let msg = match msg {
+                                    MachineIn::Forward(packet) => {
+                                        if let Some(active) = &machine { let _ = active.peer.send(packet).await; }
+                                        continue;
+                                    }
+                                    MachineIn::Leader(msg) => msg,
+                                };
+                                if let Some(active) = &mut machine {
+                                    match msg {
+                                        Some(ServerXpeer::Ready { generation, .. }) => {
+                                            active.generation = Some(generation);
+                                            let _ = active.peer.send(ClientXpeer::OfferService { generation }).await;
+                                        }
+                                        Some(ServerXpeer::Serve { generation, host }) => {
+                                            if active.service.is_none() {
+                                                active.service = Some(CancellationToken::new());
+                                                active.last_request = None;
+                                                active.leader = Some(LeaderService::start(generation, host));
+                                            }
+                                        }
+                                        Some(ServerXpeer::StopServing { .. }) => {
+                                            if let Some(service) = active.service.take() { service.cancel(); }
+                                            active.leader = None;
+                                        }
+                                        Some(ServerXpeer::Result { generation, id, reply }) => {
+                                            if let Some(leader) = &mut active.leader { leader.result(generation, id, reply); }
+                                        }
+                                        Some(packet @ (ServerXpeer::Check { id, .. } | ServerXpeer::Outbound { id, .. })) if service_tasks.len() < 64 && active.last_request.is_none_or(|last| id > last) => {
+                                            if let Some(service) = active.service.clone() {
+                                                active.last_request = Some(id);
+                                                let peer = active.peer.clone();
+                                                let serving = active.leader.as_ref().map(LeaderService::directory);
+                                                service_tasks.spawn_local(async move {
+                                                    let answer = async move {
+                                                        match serving {
+                                                            Some(serving) => serving.serve(packet).await,
+                                                            None => serve_machine_request(packet).await,
+                                                        }
+                                                    };
+                                                    tokio::select! {
+                                                        _ = service.cancelled() => {}
+                                                        response = tokio::time::timeout(std::time::Duration::from_secs(3), answer) => {
+                                                            if let Ok(Some(packet)) = response { let _ = peer.send(packet).await; }
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        }
+                                        Some(_) => {}
+                                        None => machine = None,
+                                    }
+                                }
+                            }
                             msg = leader_rx.recv() => {
                                 match msg {
                                     Some(json_line) => {
                                         inflight_r.note_leader_line(&json_line);
-                                        if tokens_r.borrow_mut().on_owner_token(&json_line) {
-                                            continue;
-                                        }
-                                        let json_line = tokens_r.borrow_mut().on_inbound(&json_line).unwrap_or(json_line);
-                                        let json_line = normalize_legacy_leader_line(json_line);
-                                        if incoming_write.write_all(json_line.as_bytes()).await.is_err()
-                                            || incoming_write.write_all(b"\n").await.is_err()
-                                        {
-                                            break;
+                                        let is_owner_token = tokens_r.borrow_mut().on_owner_token(&json_line);
+                                        if !is_owner_token {
+                                            let json_line = tokens_r.borrow_mut().on_inbound(&json_line).unwrap_or(json_line);
+                                            let json_line = normalize_legacy_leader_line(json_line);
+                                            if incoming_write.write_all(json_line.as_bytes()).await.is_err()
+                                                || incoming_write.write_all(b"\n").await.is_err()
+                                            {
+                                                break;
+                                            }
                                         }
                                     }
                                     None => {
@@ -441,9 +646,14 @@ pub(crate) fn bridge_channels(
 
                                         if let Some(ref reconnector) = reconnector {
                                             tracing::info!("Attempting to reconnect to leader...");
-                                            match reconnector.reconnect(policy, &cancel_r).await {
-                                                Ok((new_tx, new_rx, _disconnect_rx)) => {
+                                            machine = None;
+                                            match reconnector.reconnect_connection(policy, &cancel_r).await {
+                                                Ok(conn) => {
                                                     tracing::info!("Reconnected to leader IPC");
+                                                    if owners.is_some() {
+                                                        machine = MachineBridge::start(conn.machine_peer()).await;
+                                                    }
+                                                    let (new_tx, new_rx) = conn.into_channels();
                                                     leader_rx = new_rx;
                                                     tokens_r.borrow_mut().connection_replaced();
                                                     // Swap and drain under one lock: a request recorded before this
@@ -473,6 +683,14 @@ pub(crate) fn bridge_channels(
                                     }
                                 }
                             }
+                        }
+                        if let (Some(active), Some(owners)) = (&mut machine, &owners) {
+                            let current = {
+                                let tokens = tokens_r.borrow();
+                                owners.borrow().iter().filter(|(session, _)| tokens.attached.contains(*session))
+                                    .map(|(session, &auto)| (session.clone(), auto)).collect()
+                            };
+                            active.report(current).await;
                         }
                     }
                 });
@@ -674,6 +892,96 @@ pub(crate) mod real_leader_harness {
 mod tests {
     use super::*;
     use fuigo_acp_lib::acp_send;
+
+    /// R-462 (b): the production bridge loop (`bridge_channels_with_owners`), not a copy, against a real leader with the machine
+    /// handoff on. Gate off (this build's machine switch is off): no machine bridge, nothing served. Gate on: the loop
+    /// probes and offers service, starts the serving directory on Serve, forwards the link's route to the leader and
+    /// answers its Check (the leader holds the route), carries the leader's Outbound to the tunnel, and carries the other
+    /// machine's Inbound to the leader and the leader's Result back.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_real_bridge_serves_its_leaders_inbox_only_behind_the_machine_gate() {
+        use fuigo_peer::{Op, Reply};
+        use fuigo_shell::leader::protocol::test_support as machine;
+        use fuigo_shell::leader::{ClientMode, LeaderClient};
+        async fn eventually(check: impl Fn() -> bool) -> bool {
+            for _ in 0..200 {
+                if check() {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            check()
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("leader.sock");
+        let leader = machine::machine_leader(socket.clone(), temp.path().join("home"))
+            .await
+            .expect("leader");
+        let _stop = leader.cancel.clone().drop_guard();
+        // `bridge_with_owners` without its `LeaderConnection` wrapper (tests connect a `LeaderClient`).
+        let bridge = |client: LeaderClient, owners: Option<watch::Receiver<MachineOwners>>| {
+            let peer = owners.as_ref().map(|_| client.machine_peer());
+            let (leader_tx, leader_rx) = client.into_channels();
+            bridge_channels_with_owners(
+                leader_tx,
+                leader_rx,
+                CancellationToken::new(),
+                None,
+                ReconnectPolicy::bounded(),
+                owners,
+                peer,
+            )
+            .unwrap()
+        };
+        let connect = || {
+            LeaderClient::connect(
+                socket.clone(),
+                crate::client_identity::PAGER_CLIENT_TYPE,
+                ClientMode::Stdio,
+                Default::default(),
+            )
+        };
+        // The gate line: feature on, machine switch off -> no owners, so the bridge never probes.
+        let wanted =
+            super::super::machine_bridge_wanted(crate::client_identity::PAGER_CLIENT_TYPE, true);
+        assert!(!wanted, "the machine switch is off in this build");
+        let off = bridge(
+            connect().await.unwrap(),
+            wanted.then(|| watch::channel(MachineOwners::new()).1),
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(!machine::serving(), "gate off: the bridge serves nothing");
+        off.cancel.cancel();
+        // Gate on.
+        let (_owners, owners) = watch::channel(MachineOwners::new());
+        let on = bridge(connect().await.unwrap(), Some(owners));
+        let _on = on.cancel.clone().drop_guard();
+        assert!(
+            eventually(machine::serving).await,
+            "Serve starts the serving directory"
+        );
+        let route = machine::serving_route().expect("a route in the serving directory");
+        assert!(
+            eventually(|| leader.routes() == 1).await,
+            "Route forwarded and Check answered: the leader holds the route"
+        );
+        let empty = Some(Reply::List {
+            rows: Vec::new(),
+            more: false,
+        });
+        assert_eq!(
+            leader.list().await,
+            empty,
+            "the leader's Outbound reaches the tunnel"
+        );
+        assert_eq!(route.tunnel_ops(), 1);
+        assert_eq!(
+            route.inbound(Op::List { page: 0 }).await,
+            empty,
+            "the other machine's Inbound reaches the leader (no sessions) and its Result comes back"
+        );
+    }
 
     #[test]
     fn a_token_handed_over_outside_a_response_is_kept_for_its_session_and_hidden_from_the_app() {

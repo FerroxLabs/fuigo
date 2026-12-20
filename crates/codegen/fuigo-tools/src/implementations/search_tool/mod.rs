@@ -371,12 +371,12 @@ impl fuigo_tool_runtime::Tool for SearchTool {
 mod tests {
     use super::*;
 
-    /// P181: a server description is untrusted; controls, tag characters, soft hyphens and separators must not survive.
+    /// P181: a server description must drop hidden characters, controls and complete ANSI sequences.
     #[test]
     fn sanitize_description_drops_hidden_characters_and_controls() {
         assert_eq!(
             sanitize_description("a\u{e0041}b\u{00ad}c\u{2028}d\u{1b}[31m e\u{200b}f"),
-            "abc d [31m ef"
+            "abc d ef"
         );
         assert_eq!(sanitize_description("one\ntwo \t three"), "one two three");
     }

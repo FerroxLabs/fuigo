@@ -37,7 +37,11 @@ const GRACE_MED: Duration = Duration::from_millis(1500);
 
 fn leader_agent() -> MvpAgentHandle {
     crate::agent::folder_trust::install_project_agent_trust();
-    let mut agent = build_minimal_agent_for_tests();
+    // `initialize` probes the API key when a parallel test has put one in the environment for a moment; that probe goes
+    // to the configured API URL, so it must be a closed local port, never the real service.
+    let mut cfg = crate::agent::config::Config::default();
+    cfg.endpoints.fuigo_api_base_url = fuigo_test_support::refused_loopback_url();
+    let mut agent = super::build_minimal_agent_with_config_for_tests(cfg);
     agent.set_leader_mode();
     agent
 }
@@ -461,6 +465,118 @@ async fn permissions_reset_skips_sessions_somebody_else_owns() {
 // ---------------------------------------------------------------------------------------------------------------------
 // The relay path.
 // ---------------------------------------------------------------------------------------------------------------------
+
+/// R-158: the relay's `initialize` and attach carry its own reserved id, so it never overwrites a window's declaration.
+#[test]
+fn relay_initialize_does_not_replace_a_windows_post_turn_declaration() {
+    use crate::session::post_turn_display::{DisplayClients, PostTurnGate};
+    let sid = uuid::Uuid::new_v4().to_string();
+    let init = |declares: bool| json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": 1, "_meta": { "fuigo/postTurnDisplay": declares, LEADER_CONNECTION_ID_KEY: 4 } } });
+    let load = json!({ "jsonrpc": "2.0", "id": 2, "method": "session/load",
+        "params": { "sessionId": sid, "cwd": "/tmp", "mcpServers": [] } });
+    let window = |mut wire: Value| {
+        stamp_inbound_client_identity(&mut wire, "fuigo-pager", ClientId(4));
+        wire["params"]["_meta"][LEADER_CONNECTION_ID_KEY].as_u64()
+    };
+    let board = OwnerBoard::default();
+    let relay = |wire: Value| {
+        let out: Value = serde_json::from_str(&stamp_relay_connection_identity_with(&wire.to_string(), &board)).unwrap();
+        out["params"]["_meta"][LEADER_CONNECTION_ID_KEY].as_u64()
+    };
+    let mut clients = DisplayClients::default();
+    clients.initialized(window(init(true)), true);
+    clients.attached(window(load.clone()), &sid);
+    // A remote client that claims the window's id is still stamped as the relay.
+    let remote = relay(init(false));
+    assert_eq!(remote, Some(RELAY_CONNECTION_ID), "its declaration is filed under the relay's own id");
+    clients.initialized(remote, false);
+    clients.attached(relay(load.clone()), &sid);
+    assert_eq!((window(load.clone()), relay(load)), (Some(4), Some(RELAY_CONNECTION_ID)));
+    assert!(PostTurnGate::WhenDisplayed.open(&sid), "the window still displays the summary");
+    clients.gone(Some(4));
+    assert!(!PostTurnGate::WhenDisplayed.open(&sid), "only the relay is left");
+}
+
+/// R-158: the agent files each `initialize` under its own connection, and forgets a connection the leader reports gone.
+#[tokio::test(flavor = "current_thread")]
+async fn the_agent_keeps_each_connections_post_turn_declaration_until_it_is_gone() {
+    use crate::leader::protocol::InternalMethod;
+    use crate::session::post_turn_display::PostTurnGate;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let agent = leader_agent();
+            let sid = uuid::Uuid::new_v4().to_string();
+            for (connection, declares) in [(4, true), (RELAY_CONNECTION_ID, false)] {
+                let meta = json!({ "fuigo/postTurnDisplay": declares, LEADER_CONNECTION_ID_KEY: connection });
+                agent
+                    .initialize(acp::InitializeRequest::new(acp::ProtocolVersion::V1).meta(meta.as_object().cloned()))
+                    .await
+                    .expect("initialize");
+            }
+            for connection in [4, RELAY_CONNECTION_ID] {
+                agent.display_clients.borrow_mut().attached(Some(connection), &sid);
+            }
+            assert!(PostTurnGate::WhenDisplayed.open(&sid), "the relay's answer does not replace the window's");
+            let params = serde_json::value::to_raw_value(&json!({ "connectionId": 4 })).unwrap();
+            agent
+                .ext_notification(acp::ExtNotification::new(InternalMethod::ClientGone.name(), params.into()))
+                .await
+                .expect("client_gone");
+            assert!(!PostTurnGate::WhenDisplayed.open(&sid), "only the relay is left");
+            // Remote clients share the relay's connection: the next one's answer counts for what is already attached.
+            let meta = json!({ "fuigo/postTurnDisplay": true, LEADER_CONNECTION_ID_KEY: RELAY_CONNECTION_ID });
+            agent
+                .initialize(acp::InitializeRequest::new(acp::ProtocolVersion::V1).meta(meta.as_object().cloned()))
+                .await
+                .expect("initialize again");
+            assert!(PostTurnGate::WhenDisplayed.open(&sid), "the relay's client displays it now");
+        })
+        .await;
+}
+
+/// R-190: a connection that closes a session stops counting for it, and what the clients said ends with the actor, not
+/// with a disconnect.
+#[tokio::test(flavor = "current_thread")]
+async fn a_close_or_an_ended_actor_forgets_a_post_turn_declaration() {
+    use crate::session::post_turn_display::PostTurnGate;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let agent = leader_agent();
+            let sid = uuid::Uuid::new_v4().to_string();
+            let open = || PostTurnGate::WhenDisplayed.open(&sid);
+            let attach = |connection| agent.display_clients.borrow_mut().attached(Some(connection), &sid);
+            for (connection, declares) in [(4, true), (5, false), (7, true)] {
+                agent.display_clients.borrow_mut().initialized(Some(connection), declares);
+            }
+
+            // A window drops and reconnects under a new id while the session lives.
+            let (id, _rx) = resident(&agent, &sid);
+            attach(7);
+            agent.display_clients.borrow_mut().gone(Some(7));
+            assert!(open(), "nobody is attached: the last client's answer stands");
+            attach(4);
+            assert!(open(), "the window is back");
+            agent.remove_session(&id);
+            assert!(!open(), "the answer ends with the actor");
+
+            // The session is not resident here, so the close itself ends nothing: only its sender stops counting.
+            let board = OwnerBoard::default();
+            for method in ["session/close", "_fuigo/session/close"] {
+                attach(4);
+                attach(5);
+                assert!(open(), "{method}: the window is attached (again)");
+                let params = wire_from(method, json!({ "sessionId": sid }), cl(4), &board, None)["params"].clone();
+                if method == "session/close" {
+                    agent.close_session(serde_json::from_value(params).unwrap()).await.expect(method);
+                } else {
+                    agent.ext_method(ext("fuigo/session/close", &params)).await.expect(method);
+                }
+                assert!(!open(), "{method}: the undeclared client that stays does not pay");
+            }
+        })
+        .await;
+}
 
 #[test]
 fn relay_stamp_flags_a_foreign_load_claims_a_free_one_and_never_claims_by_messaging() {

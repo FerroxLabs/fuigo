@@ -129,6 +129,21 @@
         "command": "fuigo.edits.reviewPermission",
         "title": "Review Edit Permission (internal)",
         "category": "Fuigo"
+      },
+      {
+        "command": "fuigo.fixWithFuigo",
+        "title": "Fix with Fuigo",
+        "category": "Fuigo"
+      },
+      {
+        "command": "fuigo.resolveMergeConflicts",
+        "title": "Resolve merge conflicts",
+        "category": "Fuigo"
+      },
+      {
+        "command": "fuigo.reviewSessionChanges",
+        "title": "Review session changes",
+        "category": "Fuigo"
       }
     ],
     "configuration": {
@@ -147,6 +162,11 @@
         {
           "command": "fuigo.addSelectionToContext",
           "when": "editorHasSelection",
+          "group": "9_fuigo"
+        },
+        {
+          "command": "fuigo.fixWithFuigo",
+          "when": "editorTextFocus",
           "group": "9_fuigo"
         }
       ],

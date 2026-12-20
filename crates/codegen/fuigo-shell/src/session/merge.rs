@@ -397,7 +397,8 @@ fn effective_sort_time(s: &MergedSession) -> Option<chrono::DateTime<chrono::Fix
 fn dedup_empty_sessions(sessions: &mut Vec<MergedSession>) {
     let mut seen_empty_cwds: HashSet<String> = HashSet::new();
     sessions.retain(|s| {
-        if s.num_messages == 0 {
+        // A session with a title (a saved side question gives one) is not an empty draft
+        if s.num_messages == 0 && s.summary.trim().is_empty() {
             let key = normalize_cwd(&s.cwd);
             seen_empty_cwds.insert(key)
         } else {
@@ -483,15 +484,25 @@ mod tests {
             last_active_at: None,
             generated_title: None,
             title_is_manual: false,
+            side_title: false,
             worktree_label: None,
             agent_name: None,
+            workflow_child: None,
+            session_tool_policy: Default::default(),
             sandbox_profile: None,
+            sandbox_profile_explicit: false,
+            permission_mode: None,
             reasoning_effort: None,
             context_window: None,
             last_turn_summary: None,
             last_turn_summary_prompt_id: None,
             last_recap: None,
             permission_policy: None,
+            rules_cutoff: None,
+            project_rules_cutoff: None,
+            project_rules_root: None,
+            model_pinned: false,
+            auto_window: false,
         }
     }
 
@@ -1473,5 +1484,27 @@ mod tests {
         // 9 local sessions across 3 cwds, limit 5
         let merged = merge(Vec::new(), local, None, &[], 5);
         assert_eq!(merged.len(), 5);
+    }
+
+    /// A session that only has side answers has a title and 0 messages: it is not an empty draft, so two of them in one folder both stay.
+    #[test]
+    fn dedup_empty_keeps_titled_sessions_with_no_messages() {
+        let mut side_a = make_merged("a", "/p", "2026-03-02T00:00:00Z", 0);
+        side_a.summary = "what is the status?".into();
+        let mut side_b = make_merged("b", "/p", "2026-03-01T00:00:00Z", 0);
+        side_b.summary = "why is it slow?".into();
+        let mut sessions = vec![
+            side_a,
+            make_merged("e1", "/p", "2026-02-02T00:00:00Z", 0),
+            side_b,
+            make_merged("e2", "/p", "2026-02-01T00:00:00Z", 0),
+        ];
+        dedup_empty_sessions(&mut sessions);
+        let ids: Vec<_> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["a", "e1", "b"],
+            "real empty drafts still collapse to one"
+        );
     }
 }

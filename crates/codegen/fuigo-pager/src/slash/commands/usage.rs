@@ -49,7 +49,7 @@ fn auth_provider_config_set() -> bool {
 impl SlashCommand for UsageCommand {
     slash_meta! {
         name: "usage",
-        aliases: ["cost"],
+        aliases: ["cost", "status"],
         description: "View usage",
         usage: "/usage [show|manage]",
         takes_args: true,
@@ -103,4 +103,18 @@ impl SlashCommand for UsageCommand {
             )),
         }
     }
+}
+
+#[test]
+fn status_opens_usage() {
+    let registry =
+        crate::slash::registry::CommandRegistry::new(crate::slash::commands::builtin_commands());
+    let command = registry.get("status").unwrap();
+    assert_eq!(command.name(), "usage");
+    let models = Default::default();
+    let mut ctx = super::tests::make_ctx(&models);
+    assert!(matches!(
+        command.run(&mut ctx, ""),
+        CommandResult::Action(Action::ShowUsage)
+    ));
 }

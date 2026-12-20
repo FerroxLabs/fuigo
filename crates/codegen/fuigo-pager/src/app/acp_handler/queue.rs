@@ -1,4 +1,5 @@
 use super::*;
+use fuigo_shell::extensions::prompt_meta::PromptText;
 
 /// A server-authoritative running prompt that drained into the running slot while the previous turn was still finishing locally (FIFO handoff race).
 /// Stashed on [`AppView::pending_running_adoptions`] and consumed by the `PromptResponse` handler after `finish_turn` clears `current_prompt_id`.
@@ -8,7 +9,7 @@ pub(crate) struct PendingRunningAdoption {
     pub prompt_id: String,
     /// The queued prompt's text (for the turn-start shim's user block), if the pager knew about the prompt.
     /// `None` for prompts queued by other clients.
-    pub text: Option<String>,
+    pub text: Option<PromptText>,
     /// Display segments of a combined turn (always at least two); the shim paints one bubble per segment.
     pub combined_texts: Option<Vec<String>>,
     /// The adopted entry's `kind` (`"prompt"`, `"bash"`, `"verification"`, …), which selects the turn-start shim's display block and focus flag.
@@ -131,7 +132,7 @@ pub(super) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
         app.shared_prompt_queue(&session_id)
             .and_then(|q| q.iter().find(|e| &e.id == pid).cloned())
     });
-    let running_text: Option<String> = changed
+    let running_text = changed
         .running_text
         .clone()
         .or_else(|| running_entry.as_ref().map(|e| e.text.clone()));
@@ -155,6 +156,28 @@ pub(super) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
         Some(SessionMatch::Root(id)) => Some(id),
         _ => None,
     };
+
+    let running_text = running_text.map(|text| {
+        let sent = agent_id
+            .and_then(|id| app.agents.get(&id))
+            .and_then(|agent| {
+                agent
+                    .pending_prompt_payloads
+                    .get(running_prompt_id.as_ref()?)
+            })
+            .filter(|sent| sent.text.text.trim() == text.trim());
+        let literal = changed
+            .running_send_as_text
+            .unwrap_or_else(|| sent.is_some_and(|sent| sent.text.is_literal()));
+        // The wire carries no dictated mark; only this client's own transcript is one.
+        if literal && sent.is_some_and(|sent| sent.text.is_dictated()) {
+            PromptText::dictated(text)
+        } else if literal {
+            PromptText::literal(text)
+        } else {
+            text.into()
+        }
+    });
 
     let recv_entry_ids: Vec<&str> = changed.entries.iter().map(|e| e.id.as_str()).collect();
     // Raw (pre-merge) broadcast rows for the optimistic-echo reconcile
@@ -180,6 +203,12 @@ pub(super) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
         "received fuigo/queue/changed broadcast",
     );
 
+    // Mirror versions before the broadcast lands: what a send-now painted since the last broadcast was sent against
+    let pre_versions: std::collections::HashMap<String, u64> = app
+        .shared_prompt_queue(&session_id)
+        .map(|q| q.iter().map(|e| (e.id.clone(), e.version)).collect())
+        .unwrap_or_default();
+    let withdrawn_ids = changed.withdrawn_ids.clone();
     let rekeyed_echo_ids = app.apply_queue_changed(changed);
 
     // Mirror the reconciled shared queue into the owning agent
@@ -196,6 +225,12 @@ pub(super) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
             .map(|p| p.prompt_id.clone());
         if let Some(agent) = app.agents.get_mut(&aid) {
             agent.shared_queue = snapshot;
+            super::super::dispatch::settle_queue_take_backs(
+                agent,
+                &raw_entries,
+                running_prompt_id.as_deref(),
+                withdrawn_ids.as_deref(),
+            );
             // A re-keyed echo's old id is dead everywhere; only its content matched the broadcast
             // Drop it from the optimistic set and any send-now parked on it
             // The row is visible under its new id, so a fresh Enter sends it normally
@@ -224,6 +259,43 @@ pub(super) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
                 .collect();
             for pid in &removed_painted {
                 agent.retire_send_now_painted_block(pid);
+            }
+
+            // R-6: a send-now sent at a stale `expected_version` no-ops shell-side; the row returns still queued at a higher version
+            // Retire the painted block and say so (an edited send-now legitimately bumps the version by one)
+            agent
+                .send_now_sent_versions
+                .retain(|pid, _| agent.send_now_painted_blocks.contains_key(pid));
+            for pid in agent.send_now_painted_blocks.keys() {
+                if let Some(v) = pre_versions.get(pid) {
+                    agent
+                        .send_now_sent_versions
+                        .entry(pid.clone())
+                        .or_insert(*v);
+                }
+            }
+            let stale_send_now: Vec<String> = agent
+                .send_now_painted_blocks
+                .iter()
+                .filter(|(pid, (_, edited))| {
+                    running_prompt_id.as_deref() != Some(pid.as_str())
+                        && agent.send_now_sent_versions.get(*pid).is_some_and(|sent| {
+                            raw_entries
+                                .iter()
+                                .any(|(eid, v)| eid == *pid && *v > sent + u64::from(*edited))
+                        })
+                })
+                .map(|(pid, _)| pid.clone())
+                .collect();
+            for pid in &stale_send_now {
+                agent.retire_send_now_painted_block(pid);
+                agent.send_now_sent_versions.remove(pid);
+                if agent.expect_send_now_cancel.as_deref() == Some(pid.as_str()) {
+                    agent.clear_send_now_expectation();
+                }
+            }
+            if !stale_send_now.is_empty() {
+                agent.show_toast("Send now didn't apply: the message is still queued");
             }
 
             // The user may be editing a server-origin row the broadcast no longer lists (started draining, removed by another client, etc.)
@@ -387,7 +459,7 @@ pub(super) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
                     let will_render_own_block = drives_current_turn
                         && super::super::dispatch::shim_renders_own_user_block(
                             &running_kind,
-                            running_text.as_deref(),
+                            running_text.as_ref().map(PromptText::as_str),
                         );
                     if will_render_own_block && let Some(agent) = app.agents.get_mut(&aid) {
                         agent.session.tracker.expect_user_echo();
@@ -470,6 +542,7 @@ pub(super) fn handle_prompt_complete(notif: &acp::ExtNotification, app: &mut App
             cancellation_context: payload.cancellation_context(),
             error_kind: payload.error_kind(),
             verdicts: None,
+            tokens: None,
         },
     );
     super::super::turn_completion::apply_terminal_outcome(outcome, app, id, is_active)

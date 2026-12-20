@@ -8,6 +8,8 @@
 /// Advertised in `initialize`'s `clientCapabilities._meta`.
 /// Absent means persist-only. `true` is live echo.
 pub const USER_MESSAGE_ECHO_CAPABILITY: &str = "fuigo/userMessageEcho";
+/// `initialize` `_meta` key of a client that displays the per-turn summary and the refreshed session title.
+pub const POST_TURN_DISPLAY_CAPABILITY: &str = "fuigo/postTurnDisplay";
 
 /// Per-session spelling injected by a leader into `session/new`, `session/load`, and
 /// `session/resume` `_meta`. A leader multiplexes clients, so the answer travels with

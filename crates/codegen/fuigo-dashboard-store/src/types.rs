@@ -260,6 +260,8 @@ impl MemberOrigin {
 pub enum Grouping {
     State,
     Directory,
+    /// By repository, its worktrees included. A 1.0.50 binary round-trips it as [`Self::Other`].
+    Repo,
     /// A value written by a newer binary; round-trips unchanged.
     Other(UnknownGrouping),
 }
@@ -269,6 +271,7 @@ impl Grouping {
         match self {
             Self::State => "state",
             Self::Directory => "directory",
+            Self::Repo => "repo",
             Self::Other(value) => value.as_ref(),
         }
     }
@@ -282,6 +285,7 @@ impl Grouping {
         match raw {
             "state" => Ok(Self::State),
             "directory" => Ok(Self::Directory),
+            "repo" => Ok(Self::Repo),
             _ => Ok(Self::Other(UnknownGrouping::parsed("grouping", raw)?)),
         }
     }
@@ -291,6 +295,7 @@ impl Grouping {
         match raw.as_str() {
             "state" => Self::State,
             "directory" => Self::Directory,
+            "repo" => Self::Repo,
             _ => Self::Other(UnknownGrouping::stored(raw)),
         }
     }

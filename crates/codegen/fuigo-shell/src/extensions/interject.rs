@@ -35,9 +35,13 @@ pub async fn handle(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
         )));
     };
 
+    let mut text = super::prompt_meta::PromptText::from_blocks(req.text, &req.content);
     let (text_override, images) = super::content::split_content(req.content);
+    if let Some(text_override) = text_override {
+        text.text = text_override;
+    }
     let _ = session.cmd_tx.send(SessionCommand::Interject {
-        text: text_override.unwrap_or(req.text),
+        text,
         id: req.interjection_id,
         images,
     });

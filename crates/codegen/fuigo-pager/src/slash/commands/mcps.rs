@@ -13,6 +13,7 @@ impl SlashCommand for McpsCommand {
     fn run(&self, _ctx: &mut CommandExecCtx, _args: &str) -> CommandResult {
         CommandResult::Action(Action::OpenExtensionsModal {
             tab: crate::views::extensions_modal::ExtensionsTab::McpServers,
+            query: String::new(),
             trigger: fuigo_telemetry::events::ExtensionsModalTrigger::SlashCommand,
         })
     }

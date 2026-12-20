@@ -30,6 +30,8 @@ pub enum SessionEvent {
         /// Wall-clock elapsed time for the turn.
         /// `None` when unknown: a wake turn whose deltas carried no `turnStartMs` (old shells) renders without a duration instead of a fake "0.0s".
         elapsed: Option<Duration>,
+        /// The turn's tokens, input plus output over every model call (`_meta.usage`, W-TUI-78); `None` when not reported.
+        tokens: Option<u64>,
     },
     /// Agent turn was cancelled.
     TurnCancelled {
@@ -157,12 +159,18 @@ impl SessionEvent {
     pub fn message(&self) -> String {
         match self {
             // Deliberately period-less: don't re-punctuate
-            SessionEvent::TurnCompleted {
-                elapsed: Some(elapsed),
-            } => {
-                format!("Worked for {}", format_duration(*elapsed))
-            }
-            SessionEvent::TurnCompleted { elapsed: None } => "Turn completed.".to_string(),
+            SessionEvent::TurnCompleted { elapsed, tokens } => match (elapsed, tokens) {
+                (Some(elapsed), None) => format!("Worked for {}", format_duration(*elapsed)),
+                (Some(elapsed), Some(tokens)) => format!(
+                    "Worked for {} · {} tokens",
+                    format_duration(*elapsed),
+                    format_tokens(*tokens)
+                ),
+                (None, None) => "Turn completed.".to_string(),
+                (None, Some(tokens)) => {
+                    format!("Turn completed · {} tokens", format_tokens(*tokens))
+                }
+            },
             SessionEvent::TurnCancelled { elapsed, cause } => {
                 format!("{} in {}.", cause.phrase(), format_duration(*elapsed))
             }
@@ -469,13 +477,19 @@ impl BlockContent for SessionEventBlock {
                 ctx.width as usize,
             )
         };
+        // W-TUI-34: a turn summary ("Worked for 3s") is chrome, so a drag across it copies nothing; warnings stay copyable
+        let selection_range = if self.event.is_turn_terminal() && !self.event.is_warning_banner() {
+            None
+        } else {
+            Some(0)
+        };
         let mut lines: Vec<BlockLine> = wrapped
             .into_iter()
-            .map(|line| BlockLine::styled(line).with_selection_range(Some(0)))
+            .map(|line| BlockLine::styled(line).with_selection_range(selection_range))
             .collect();
 
         if lines.is_empty() {
-            lines.push(BlockLine::styled(Line::from("")).with_selection_range(Some(0)));
+            lines.push(BlockLine::styled(Line::from("")).with_selection_range(selection_range));
         }
         BlockOutput { lines }
     }
@@ -562,8 +576,14 @@ mod tests {
     fn turn_completed_message() {
         let event = SessionEvent::TurnCompleted {
             elapsed: Some(Duration::from_secs(125)),
+            tokens: None,
         };
         assert_eq!(event.message(), "Worked for 2m5s");
+        let with_tokens = SessionEvent::TurnCompleted {
+            elapsed: Some(Duration::from_secs(125)),
+            tokens: Some(48_800),
+        };
+        assert_eq!(with_tokens.message(), "Worked for 2m5s · 48.8k tokens");
     }
 
     #[test]
@@ -1121,6 +1141,7 @@ mod tests {
     fn non_recap_events_stay_non_interactive() {
         let block = SessionEventBlock::new(SessionEvent::TurnCompleted {
             elapsed: Some(Duration::from_secs(5)),
+            tokens: None,
         });
         assert!(!block.is_foldable());
         assert!(!block.is_selectable());
@@ -1134,6 +1155,7 @@ mod tests {
     fn plain_turn_marker_is_one_expanded_line() {
         let block = SessionEventBlock::new(SessionEvent::TurnCompleted {
             elapsed: Some(Duration::from_secs(5)),
+            tokens: None,
         });
         assert_eq!(block.default_display_mode(), DisplayMode::Expanded);
         for mode in [DisplayMode::Collapsed, DisplayMode::Expanded] {
@@ -1147,6 +1169,7 @@ mod tests {
     fn turn_terminal_events_are_classified() {
         let settled = SessionEventBlock::new(SessionEvent::TurnCompleted {
             elapsed: Some(Duration::from_secs(24)),
+            tokens: None,
         });
         assert!(settled.event.is_turn_terminal());
         let recap = SessionEventBlock::new(SessionEvent::Recap {

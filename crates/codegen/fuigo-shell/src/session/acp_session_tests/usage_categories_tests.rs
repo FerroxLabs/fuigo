@@ -40,6 +40,38 @@ async fn seed_skills(actor: &SessionActor, names: &[&str]) {
         .await;
 }
 #[tokio::test(flavor = "current_thread")]
+async fn context_lists_per_skill_listing_cost() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (gateway_tx, _) = tokio::sync::mpsc::unbounded_channel();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel();
+            let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+            seed_skills(&actor, &["alpha", "beta"]).await;
+            let listing = actor
+                .tool_bridge_handle()
+                .skill_listing_snapshot()
+                .await
+                .unwrap();
+            let rows = actor.usage_categories().await;
+            assert_eq!(
+                rows[0],
+                TokenUsageCategory::skills_listing(&listing.text, 2)
+            );
+            for name in ["alpha", "beta"] {
+                let line = format!(
+                    "- {name}: Does {name} things.\n  Absolute path: /skills/{name}/SKILL.md"
+                );
+                assert!(listing.text.contains(&line));
+                let row = rows
+                    .iter()
+                    .find(|row| row.label == format!("  /{name}"))
+                    .unwrap();
+                assert_eq!(row.tokens, fuigo_token_estimation::estimate_tokens(&line));
+            }
+        })
+        .await;
+}
+#[tokio::test(flavor = "current_thread")]
 async fn usage_categories_include_skills_and_mcp_with_counts() {
     let local = tokio::task::LocalSet::new();
     local
@@ -51,17 +83,17 @@ async fn usage_categories_include_skills_and_mcp_with_counts() {
             seed_skills(&actor, &["alpha", "beta"]).await;
             install_mcp_servers(&actor);
             let rows = actor.usage_categories().await;
-            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert_eq!(rows.len(), 4, "{rows:?}");
             let skills = &rows[0];
             assert_eq!(skills.label, "Skills");
             assert_eq!(skills.detail.as_deref(), Some("2 skills"));
             assert!(skills.tokens > 0);
-            let mcp = &rows[1];
+            let mcp = &rows[3];
             assert_eq!(mcp.label, "MCP servers");
             assert_eq!(mcp.detail.as_deref(), Some("1 server"));
             assert!(mcp.tokens > 0);
             let info = actor.build_session_info().await;
-            assert_eq!(info.context.usage_categories.len(), 2);
+            assert_eq!(info.context.usage_categories, rows);
         })
         .await;
 }
@@ -176,6 +208,8 @@ async fn baseline_reminder_lists_workflows_under_skills() {
                 commit_at < workflows_at,
                 "workflows must sit under skills:\n{reminder}"
             );
+            // R-211 (1): byte for byte what it was before `/second-opinion` and `/best-of-n` became built-ins.
+            assert_eq!(reminder, include_str!("baseline_reminder.golden.txt"));
         })
         .await;
 }

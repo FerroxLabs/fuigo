@@ -32,12 +32,16 @@ impl AgentView {
     pub(crate) fn bind_session_id(&mut self, session_id: agent_client_protocol::SessionId) {
         if self.session.session_id.as_ref() != Some(&session_id) {
             self.session_binding_epoch = self.session_binding_epoch.wrapping_add(1);
+            self.limit_prompt = None;
+            self.drop_take_backs();
             self.last_seen_event_id = None;
             self.last_seen_event_seq = None;
             self.last_applied_event_seq = None;
             self.last_applied_fuigo_event_seq = None;
             self.deferred_subagent_finishes.clear();
-            self.clear_minimal_btw_lifecycle();
+            self.clear_btw_session();
+            // Another session's plan turn holds nothing here.
+            self.plan_resume_pending = false;
         }
         self.session.session_id = Some(session_id);
         self.load_failed = false;
@@ -45,8 +49,38 @@ impl AgentView {
     /// Take a new load attempt number for this agent; the load task echoes it on its result.
     /// Only the latest attempt's result may change the tab, so a late result of an earlier one cannot undo a newer load.
     pub(crate) fn begin_load_attempt(&mut self) -> u64 {
+        self.plan_review_settled = false;
         self.load_attempt += 1;
         self.load_attempt
+    }
+    /// A load result (first load, reconnect reload or folder-trust reload) said `fuigo/planReviewRestoring`: the shell
+    /// re-parks the review after it, so no drain may start a turn until it arrives or the shell says it ended. Not when
+    /// the review already settled during this load or this pane already shows or parks it (that review holds by itself).
+    pub(crate) fn hold_for_restoring_plan_review(&mut self, restoring: bool) {
+        self.plan_review_restoring = restoring
+            && !self.plan_review_settled
+            && self.plan_approval_view.is_none()
+            && self.parked_plan_request.is_none();
+    }
+    /// A load result (first load or reconnect) names the shell's running turn: when it is the plan turn a restored
+    /// review's decision started, its rows wait for its end again (R-451), unless this load already replayed that end.
+    /// Never cleared here: a decision made before the load result starts that turn after the result was built.
+    pub(crate) fn rearm_plan_resume_hold(&mut self, running_prompt_id: Option<&str>) {
+        if let Some(id) = running_prompt_id
+            && matches!(
+                fuigo_shell::session::PromptOrigin::from_prompt_id(id),
+                fuigo_shell::session::PromptOrigin::PlanResume
+            )
+            && !self.replayed_terminal_prompts.contains(id)
+        {
+            self.plan_resume_pending = true;
+        }
+    }
+    /// [`begin_load_attempt`](Self::begin_load_attempt) for a load that asks (`restore`) the shell for the session's
+    /// approval mode: the answer is owed until a load result applies it (R-112 (4)).
+    pub(crate) fn begin_restoring_load_attempt(&mut self, restore: bool) -> u64 {
+        self.mode_report_owed = restore;
+        self.begin_load_attempt()
     }
     /// Whether a load result belongs to an attempt that a later one superseded.
     /// `0` is the unstamped value that tests build by hand; no production load takes it.
@@ -77,9 +111,11 @@ impl AgentView {
     /// Unbind this view from its current session identity.
     pub(crate) fn unbind_session_id(&mut self) {
         if self.session.session_id.take().is_some() {
+            self.limit_prompt = None;
             self.session_binding_epoch = self.session_binding_epoch.wrapping_add(1);
+            self.drop_take_backs();
             self.deferred_subagent_finishes.clear();
-            self.clear_minimal_btw_lifecycle();
+            self.clear_btw_session();
         }
     }
     /// Record a prompt id this client originated (sent to the agent as the turn driver).
@@ -220,6 +256,7 @@ impl AgentView {
             block_drag_selection: None,
             deferred_text_press: None,
             persistent_text_selection: None,
+            keyboard_selection: None,
             table_selection_geometry: None,
             drag_table_geometry: None,
             btw_selection_wrap_width: None,
@@ -312,8 +349,12 @@ impl AgentView {
             persona_detail: None,
             btw_state: None,
             minimal_btw_lifecycle: None,
-            btw_request_id: None,
-            btw_focused: false,
+            btw_tabs: Vec::new(),
+            active_btw_tab: 0,
+            btw_history_loaded: false,
+            btw_history_pending: false,
+            btw_history_retry: false,
+            btw_history_truncated: false,
             peer: crate::peer_ui_state::PeerUiState::default(),
             hit_btw_close: Default::default(),
             toast: None,
@@ -323,6 +364,8 @@ impl AgentView {
             last_word_select_probe: None,
             sticky_toast: None,
             mode_switch_banner: None,
+            pending_permission_modes: Vec::new(),
+            permission_before_plan: None,
             session_banner_active: false,
             pinned_upgrade_cta_live: false,
             block_viewer: None,
@@ -353,7 +396,16 @@ impl AgentView {
             hovered_permission_item: None,
             last_permission_click: None,
             permission_typed_at: None,
+            typed_at: None,
+            input_arrived: None,
+            ctrl_c_held: false,
+            pattern_opened_at: None,
+            painted_card: None,
+            card_geometry: None,
+            geometry_at: None,
             composer_key_at: None,
+            question_burst: None,
+            last_ctrl_c_at: None,
             permission_queue: VecDeque::new(),
             next_perm_req_id: 0,
             permission_stashed_prompt: None,
@@ -392,10 +444,17 @@ impl AgentView {
             rewind_suppress_deadline: None,
             pending_first_prompt: None,
             parked_plan_request: None,
+            plan_review_restoring: false,
+            plan_review_settled: false,
+            plan_resume_pending: false,
             pending_fork_banner: None,
             load_failed: false,
+            holds_approved_plan: false,
+            queue_take_backs: Vec::new(),
+            queue_take_backs_reconnected: false,
             load_return_to: None,
             load_attempt: 0,
+            mode_report_owed: false,
             loading_placeholder_id: None,
             pending_recap_entry: None,
             display_name: None,
@@ -414,12 +473,14 @@ impl AgentView {
             optimistic_queue_ids: std::collections::HashSet::new(),
             send_now_awaiting_confirm: None,
             send_now_painted_blocks: std::collections::HashMap::new(),
+            send_now_sent_versions: std::collections::HashMap::new(),
             minimal_cancel_hint_turn: None,
             send_now_echo_pending: std::collections::HashMap::new(),
-            send_now_attachments: std::collections::HashMap::new(),
+            pending_prompt_payloads: std::collections::HashMap::new(),
             sent_prompt_attachments: std::collections::HashMap::new(),
             follow_without_jump_prompt_id: None,
             plugin_cta: PluginCtaState::default(),
+            limit_prompt: None,
             follow_ups: None,
             follow_up_shown_prompt_id: None,
             follow_up_chips: Vec::new(),
@@ -517,6 +578,18 @@ impl AgentView {
     pub(crate) fn clear_minimal_btw_lifecycle(&mut self) {
         crate::minimal_api::clear_minimal_btw(self);
     }
+    fn clear_btw_session(&mut self) {
+        self.clear_minimal_btw_lifecycle();
+        self.btw_tabs.clear();
+        self.active_btw_tab = 0;
+        self.btw_history_loaded = false;
+        self.btw_history_pending = false;
+        self.btw_history_retry = false;
+        self.btw_history_truncated = false;
+        self.return_btw_focus_to_prompt();
+        self.clear_btw_drag_state();
+        self.clear_btw_owned_selection();
+    }
     /// How long leftover `isReplay` updates stay accepted after `loading_replay` clears.
     /// Long enough for the FIFO to drain another session's ACP events from its head after the Unrelated firehose timeout releases the load barrier.
     pub(crate) const LATE_REPLAY_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -548,10 +621,12 @@ impl AgentView {
         self.clear_send_now_expectation();
         self.front_message_committed = true;
         self.optimistic_queue_ids.clear();
+        // R-210: this is the same session, so the rows asked back stay until the shell says what became of them.
+        self.queue_take_backs_reconnected = !self.queue_take_backs.is_empty();
         self.send_now_awaiting_confirm = None;
         self.send_now_painted_blocks.clear();
         self.send_now_echo_pending.clear();
-        self.send_now_attachments.clear();
+        self.pending_prompt_payloads.clear();
         self.sent_prompt_attachments.clear();
         self.workflow_blocks.clear();
         self.workflow_run_revisions.clear();
@@ -669,6 +744,7 @@ impl AgentView {
     /// Start a locally-tracked turn: enter TurnRunning with the turn-scoped bookkeeping every real turn start must apply, so no caller can miss it.
     /// Deliberately NOT used by server-initiated synthetic turns (auto-wake / actor runs): they never call `start_turn`.
     pub(crate) fn start_turn_boundary(&mut self, starting_prompt_id: Option<&str>) {
+        self.limit_prompt = None;
         if self
             .expect_send_now_cancel
             .as_deref()
@@ -793,8 +869,10 @@ impl AgentView {
     /// True when quitting right now would discard nothing: the prompt owns the keyboard, no turn, compact or wake is running, the draft (text and pasted images) is empty, no prompt is queued, and no card (permission, question, elicitation, cancel-turn) is waiting.
     /// `ui.single_ctrl_c_quit` gates its one-press quit on this.
     pub(crate) fn nothing_lost_on_quit(&self) -> bool {
-        self.active_pane == super::AgentPane::Prompt
-            && self.key_owner() == super::key_owner::KeyOwner::Pane
+        matches!(
+            self.active_pane,
+            super::AgentPane::Prompt | super::AgentPane::Btw
+        ) && self.key_owner() == super::key_owner::KeyOwner::Pane
             && self.blocking_card().is_none()
             && self.active_subagent.is_none()
             && self.jump_state.is_none()
@@ -811,6 +889,10 @@ impl AgentView {
     /// Whether a local or wake cancel is still in flight.
     pub(crate) fn any_cancel_pending(&self) -> bool {
         self.session.state.is_cancelling() || self.wake_turn_cancelling()
+    }
+    /// What `dispatch_cancel_turn` acts on: a running turn, `/compact` or wake, or a cancel already in flight (it re-sends).
+    pub(crate) fn cancel_turn_applies(&self) -> bool {
+        self.stoppable_activity_running() || self.any_cancel_pending()
     }
     /// Mark the wake cancel sent. No-op without a wake turn.
     pub(crate) fn mark_wake_cancel_sent(&mut self) {
@@ -959,6 +1041,7 @@ impl AgentView {
         }
         self.session.loading_replay = false;
         if success {
+            self.ask_again_for_take_backs();
             self.arm_late_replay_grace();
         } else {
             self.late_replay_until = None;
@@ -1230,7 +1313,7 @@ impl AgentView {
             ActivePane::Prompt => ActivePaneSnapshot::Prompt,
             ActivePane::Tasks => ActivePaneSnapshot::Tasks,
             ActivePane::Catalog => ActivePaneSnapshot::Catalog,
-            ActivePane::Dock => ActivePaneSnapshot::Other,
+            ActivePane::Dock | ActivePane::Btw => ActivePaneSnapshot::Other,
         };
         let outcome_snap = match outcome {
             InputOutcome::Changed | InputOutcome::ArmPending { .. } => OutcomeSnapshot::Changed,
@@ -1902,6 +1985,7 @@ mod resolve_turn_activity_tests {
                 workflow_run_id: None,
                 context_normalized: false,
                 parent_prompt_id: None,
+                parent_subagent_id: None,
                 started_at: now,
                 last_progress_at: now,
                 finished: false,

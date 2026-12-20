@@ -980,12 +980,25 @@ pub(crate) fn parse_remote_model_value(
         .or_else(|| get_string(obj, "base_url"))
         .unwrap_or_else(|| default_base_url.to_owned());
     let name = get_string(obj, "name").or_else(|| Some(model.clone()));
-    let context_window = get_u64(obj, "contextWindow")
+    let window = get_u64(obj, "contextWindow")
         .or_else(|| get_u64(obj, "context_window"))
         .or_else(|| meta.and_then(|m| get_u64(m, "contextWindow")))
-        .or_else(|| meta.and_then(|m| get_u64(m, "totalContextTokens")))
-        .unwrap_or(DEFAULT_CONTEXT_WINDOW);
-    let context_window = std::num::NonZeroU64::new(context_window)?;
+        .or_else(|| meta.and_then(|m| get_u64(m, "totalContextTokens")));
+    // FluxRouter's live rows carry `max_input_tokens`, never `context_window`; with both, the smaller binds.
+    let max_input = get_u64(obj, "max_input_tokens")
+        .filter(|w| *w > 0)
+        .or_else(|| get_u64(obj, "maxInputTokens").filter(|w| *w > 0));
+    let reported = match (window, max_input) {
+        (Some(w), Some(i)) => Some(w.min(i)),
+        (w, i) => w.or(i),
+    };
+    // No reported size: size the working window at 200K rather than a guessed 256K. The snapshot fills it
+    // later, in `apply_known_window_limits`, and only where it is known to describe the endpoint (R-51).
+    let window_unknown = reported.is_none();
+    if window_unknown {
+        tracing::warn!(%model, "model row reports no context window; using a 200000 working window");
+    }
+    let context_window = std::num::NonZeroU64::new(reported.unwrap_or(200_000))?;
     let agent_type = get_string(obj, "systemPromptType")
         .or_else(|| get_string(obj, "system_prompt_type"))
         .or_else(|| get_string(obj, "agent_type"))
@@ -1135,6 +1148,7 @@ pub(crate) fn parse_remote_model_value(
             .get("streamToolCalls")
             .or_else(|| obj.get("stream_tool_calls"))
             .and_then(|v| v.as_bool()),
+        window_unknown,
         laziness_detector: get_object(obj, "lazinessDetector")
             .or_else(|| get_object(obj, "laziness_detector"))
             .or_else(|| meta.and_then(|m| get_object(m, "lazinessDetector")))

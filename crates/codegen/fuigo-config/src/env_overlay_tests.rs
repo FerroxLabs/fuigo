@@ -283,3 +283,149 @@ fn a_shared_overlay_file_refusal_reaches_every_session_that_loads_it() {
         );
     }
 }
+
+/// The overlay may hand the title to the host and switch skills off; every key it may not set, or sets to a value that
+/// does not parse, is named, never with its value.
+#[test]
+fn ignored_overlay_keys_are_named() {
+    for (inline, ignored) in [
+        (
+            r#"{"session":{"title_policy":"host"},"skills":{"disabled":["review"]},"toolset":{"disabled":["web_fetch"]},"models":{"prompt_cache_key":true}}"#,
+            None,
+        ),
+        (
+            r#"{"mcp_servers":{"a-secret":{"command":"a-secret"}}}"#,
+            Some("mcp_servers"),
+        ),
+        (r#"{"campaigns":[{"id":"a-secret"}]}"#, Some("campaigns")),
+        (
+            r#"{"session":{"title_policy":"host","auto_compact_threshold_percent":99}}"#,
+            Some("session.auto_compact_threshold_percent"),
+        ),
+        (
+            r#"{"toolset":{"web_search":{"base_url":"a-secret"}},"skills":{"paths":["a-secret"]}}"#,
+            Some("skills.paths, toolset.web_search.base_url"),
+        ),
+        (
+            r#"{"session":{"title_policy":"a-secret"}}"#,
+            Some("session.title_policy"),
+        ),
+        (
+            r#"{"skills":{"disabled":"a-secret"}}"#,
+            Some("skills.disabled"),
+        ),
+        (
+            r#"{"permission":{"deny":["a-secret"],"allow":["a-secret"],"ask":["a-secret"],"rules":[{"action":"deny","tool":"bash"}],"block_writes_outside_working_directories":true}}"#,
+            Some(
+                "permission.allow, permission.ask, permission.block_writes_outside_working_directories, permission.rules",
+            ),
+        ),
+        (
+            r#"{"permissions":{"deny":["a-secret"]}}"#,
+            Some("permissions"),
+        ),
+        (
+            r#"{"toolset":{"disabled":["a-secret", 1]}}"#,
+            Some("toolset.disabled"),
+        ),
+    ] {
+        let mut lost = Vec::new();
+        let overlay = resolve_overlay_detailed(Some(inline), None, &mut lost).map(|o| o.0);
+        let expected: Vec<String> = ignored
+            .into_iter()
+            .flat_map(|keys| keys.split(", "))
+            .map(|key| format!("FUIGO_CONFIG {key}"))
+            .collect();
+        assert_eq!(lost, expected, "{inline}");
+        if ignored.is_none() {
+            let overlay = overlay.expect("overlay resolves");
+            assert_eq!(overlay["session"]["title_policy"].as_str(), Some("host"));
+            assert_eq!(overlay["skills"]["disabled"][0].as_str(), Some("review"));
+        }
+    }
+}
+
+/// R-304, R-306: the deny lists of both overlays count, from an untrusted file too, and as written: no variable is
+/// expanded. They never reach the merged overlay.
+#[test]
+fn both_deny_lists_are_read_as_written_and_stay_out_of_the_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overlay.toml");
+    let file = "[permission]\ndeny = [\"Read($HOME/x)\"]\nallow = [\"*\"]\n[models]\ndefault = \"from-path\"\n";
+    std::fs::write(&path, file).unwrap();
+    assert!(!crate::key_naming::source_may_name_saved_key(&path));
+    let inline = r#"{"permission":{"deny":["image_gen",7]},"models":{"default":"from-inline"}}"#;
+    let entry = |source, at, rule: Option<&str>| OverlayDeny {
+        source,
+        at,
+        rule: rule.map(str::to_owned),
+    };
+    let from_file = entry(FUIGO_CONFIG_PATH_ENV, 0, Some("Read($HOME/x)"));
+    assert_eq!(
+        deny_entries(Some(inline), Some(&path), &mut Vec::new()),
+        [
+            entry(FUIGO_CONFIG_ENV, 0, Some("image_gen")),
+            entry(FUIGO_CONFIG_ENV, 1, None),
+            from_file.clone(),
+        ]
+    );
+    let mut lost = Vec::new();
+    assert_eq!(
+        deny_entries(Some("{not json"), Some(&path), &mut lost),
+        [from_file]
+    );
+    assert_eq!(lost, ["all of FUIGO_CONFIG"]);
+    let expected: toml::Value = toml::from_str("[models]\ndefault = \"from-inline\"\n").unwrap();
+    assert_eq!(
+        resolve_overlay(Some(inline), Some(&path)).unwrap(),
+        expected
+    );
+    // Nothing else in the inline overlay: the file's settings apply, as before.
+    let only_deny = r#"{"permission":{"deny":["image_gen"]}}"#;
+    let expected: toml::Value = toml::from_str("[models]\ndefault = \"from-path\"\n").unwrap();
+    assert_eq!(
+        resolve_overlay(Some(only_deny), Some(&path)).unwrap(),
+        expected
+    );
+}
+
+/// A deny list that does not count is named for both candidates, never with its value, and never reaches the overlay.
+#[test]
+fn a_deny_list_that_does_not_count_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overlay.json");
+    let overlay = r#"{"permission":{"deny":"a-secret"},"version_overrides":[{"minimum_version":"0.0.1"},{"minimum_version":"999.0.0","permission":{"deny":["a-secret"]}}]}"#;
+    std::fs::write(&path, overlay).unwrap();
+    let mut lost = Vec::new();
+    assert!(deny_entries(Some(overlay), Some(&path), &mut lost).is_empty());
+    assert_eq!(
+        lost,
+        [
+            "FUIGO_CONFIG version_overrides[1].permission.deny",
+            "FUIGO_CONFIG permission.deny",
+            "FUIGO_CONFIG_PATH version_overrides[1].permission.deny",
+            "FUIGO_CONFIG_PATH permission.deny",
+        ]
+    );
+    let patch =
+        r#"{"models":{"default":"m"},"version_overrides":[{"permission":{"deny":["a-secret"]}}]}"#;
+    let expected: toml::Value = toml::from_str("[models]\ndefault = \"m\"\n").unwrap();
+    assert_eq!(resolve_overlay(Some(patch), None).unwrap(), expected);
+}
+
+/// An overlay that is lost as a whole is said to be, without its text; an empty one is not.
+#[test]
+fn an_unusable_overlay_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("a-secret.toml");
+    let lost = |inline: Option<&str>, path: Option<&Path>| {
+        let mut lost = Vec::new();
+        assert!(resolve_overlay_detailed(inline, path, &mut lost).is_none());
+        lost
+    };
+    assert_eq!(
+        lost(Some("{a-secret"), Some(missing.as_path())),
+        ["all of FUIGO_CONFIG", "all of FUIGO_CONFIG_PATH"]
+    );
+    assert!(lost(Some(" "), None).is_empty());
+}

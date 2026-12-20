@@ -82,6 +82,7 @@ fn http_config(url: &str, file: &std::path::Path) -> HttpConfig {
         bearer_token_file: Some(crate::bearer_token_file::BearerTokenFile::new(
             crate::bearer_token_file::BearerTokenPath::parse(file.to_str().unwrap(), None).unwrap(),
         )),
+        headers_helper: None,
     }
 }
 
@@ -149,7 +150,9 @@ async fn rotation_is_picked_up_on_the_next_request_and_a_bad_file_sends_nothing(
         &http_config(&url, &file),
         "rot",
         crate::mcp_http_client::WarnBudget::default(),
+        &mut None,
     )
+    .await
     .expect("client");
     let delete =
         || client.delete_session(url.as_str().into(), "sid".into(), None, Default::default());
@@ -257,7 +260,7 @@ fn mcp_server_name_of(server: &acp::McpServer) -> String {
 
 /// A subscriber that keeps every event of every level as text.
 #[derive(Clone, Default)]
-struct Everything(Arc<parking_lot::Mutex<String>>);
+pub(super) struct Everything(pub(super) Arc<parking_lot::Mutex<String>>);
 
 struct Collect<'a>(&'a mut String);
 impl tracing::field::Visit for Collect<'_> {
@@ -322,7 +325,9 @@ async fn nothing_logged_at_any_level_holds_the_token() {
         &http_config(&url, &file),
         "logs",
         crate::mcp_http_client::WarnBudget::default(),
+        &mut None,
     )
+    .await
     .unwrap();
     {
         use rmcp::transport::streamable_http_client::StreamableHttpClient;

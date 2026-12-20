@@ -32,7 +32,7 @@ fn send_while_idle_with_nonempty_shared_queue_routes_to_server() {
         .find_map(|e| match e {
             Effect::SendPrompt {
                 text, prompt_id, ..
-            } if text == "c" => Some(prompt_id.clone()),
+            } if text.text == "c" => Some(prompt_id.clone()),
             _ => None,
         })
         .unwrap_or_else(|| panic!("expected immediate SendPrompt for 'c', got {effects:?}"));
@@ -1063,12 +1063,12 @@ fn dispatch_rename_session_strips_controls_before_display_name_and_effect() {
         dispatch_rename_session(&mut app, "  Hello\u{1b}[31mWorld\u{07}\u{9b}C1  ".into());
     assert_eq!(
         app.agents[&AgentId(0)].display_name.as_deref(),
-        Some("Hello[31mWorldC1"),
+        Some("HelloWorld1"),
         "optimistic display_name must match the shell strip (no OSC/CSI/BEL/C1)"
     );
     match &effects[..] {
         [Effect::RenameSession { title, .. }] => {
-            assert_eq!(title, "Hello[31mWorldC1");
+            assert_eq!(title, "HelloWorld1");
         }
         other => panic!("expected one RenameSession, got {other:?}"),
     }

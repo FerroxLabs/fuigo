@@ -270,11 +270,18 @@ pub struct ToolContext {
     pub blocking_wait_depth: Arc<BlockingWaitState>,
     pub task_output_token_budget: Option<TaskOutputTokenBudget>,
     pub(crate) sampler_retry_only_before_output: bool,
+    /// Shared with the child runner. ACP errors have no metadata field.
+    pub(crate) turn_limit: Arc<parking_lot::Mutex<Option<crate::sampling::LimitHit>>>,
     /// This session's child-process reaper, set at session spawn; `None` for contexts without one (subagents, defaults).
     /// Spawn sites enroll children into it; enrolled children are killed when the session closes.
     pub process_scope: Option<ProcessScope>,
     /// Same Arc as `SessionRegistry`'s retained heal lock so the actor tick and tray `list_running` cannot double-emit `SubagentFinished`.
     pub(crate) live_orphan_heal_lock: Arc<tokio::sync::Mutex<()>>,
+    /// F2-SHARE: the host's MCP sharing pool, set for top-level sessions of a host that closes it on every exit.
+    /// `None` keeps every server private.
+    pub(crate) share_pool: Option<fuigo_mcp::share_pool::SharePool>,
+    /// F2-SHARE: the pool serves every pager of a selected leader (status says "on this host"), not one agent only.
+    pub(crate) share_host_wide: bool,
 }
 impl ToolContext {
     pub(crate) fn clamp_task_model_request(
@@ -389,8 +396,11 @@ impl ToolContext {
             blocking_wait_depth: Arc::new(BlockingWaitState::new()),
             task_output_token_budget: None,
             sampler_retry_only_before_output: false,
+            turn_limit: Default::default(),
             process_scope: None,
             live_orphan_heal_lock: Arc::new(tokio::sync::Mutex::new(())),
+            share_pool: None,
+            share_host_wide: false,
         }
     }
     pub(crate) fn with_file_state_handle(mut self, handle: FileStateHandle) -> Self {
@@ -488,8 +498,11 @@ mod tests {
                 blocking_wait_depth: Arc::new(BlockingWaitState::new()),
                 task_output_token_budget: None,
                 sampler_retry_only_before_output: false,
+                turn_limit: Default::default(),
                 process_scope: None,
                 live_orphan_heal_lock: Arc::new(tokio::sync::Mutex::new(())),
+                share_pool: None,
+                share_host_wide: false,
             }
         }
     }

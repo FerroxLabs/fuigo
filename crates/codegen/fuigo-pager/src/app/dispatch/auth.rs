@@ -7,7 +7,7 @@ use super::session::lifecycle::{clear_startup_actions, drain_startup_actions};
 use crate::app::actions::{Action, Effect};
 use crate::app::agent::AgentId;
 use crate::app::agent_view::AgentView;
-use crate::app::app_view::{ActiveView, AppView, AuthMode, AuthState};
+use crate::app::app_view::{ActiveView, AppView, AuthMode, AuthState, CancelledSignIn};
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::SessionEvent;
 
@@ -16,8 +16,32 @@ use crate::scrollback::blocks::SessionEvent;
 // ---------------------------------------------------------------------------
 
 /// `/logout`: ask the shell to clear auth, then return to the login screen.
-pub(super) fn dispatch_logout(_app: &mut AppView) -> Vec<Effect> {
-    vec![Effect::Logout]
+pub(super) fn dispatch_logout(app: &mut AppView) -> Vec<Effect> {
+    supersede_subscription_sign_ins();
+    let mut effects = stop_cancelled_sign_in(app);
+    effects.push(Effect::Logout);
+    effects
+}
+
+/// Signing out: a subscription sign-in approved earlier may still be exchanging its code, whatever task started it, and
+/// must not be saved from here on. (`SubscriptionStore` does this itself for a subscription sign-out and a new sign-in.)
+fn supersede_subscription_sign_ins() {
+    use fuigo_shell::auth::subscription::{SubscriptionProvider, default_store};
+    if let Ok(store) = default_store() {
+        for provider in SubscriptionProvider::ALL {
+            store.supersede_sign_ins(provider);
+        }
+    }
+}
+
+/// Remove a subscription's stored accounts.
+pub(super) fn dispatch_sign_out_subscription(
+    app: &mut AppView,
+    provider: fuigo_shell::auth::subscription::SubscriptionProvider,
+) -> Vec<Effect> {
+    let mut effects = stop_cancelled_sign_in(app);
+    effects.push(Effect::SubscriptionSignOut { provider });
+    effects
 }
 
 /// Ensure `login_method_id` is populated from stored auth methods.
@@ -78,6 +102,27 @@ fn abort_prior_auth(app: &mut AppView) {
     }
 }
 
+/// W-TUI-77: stop the sign-in Esc left running, because the user starts another one or signs out.
+/// The shell runs its own login itself, so it is told to stop that attempt too.
+fn stop_cancelled_sign_in(app: &mut AppView) -> Vec<Effect> {
+    let Some(left) = app.cancelled_sign_in.take() else {
+        return vec![];
+    };
+    let (request_seq, provider) = (left.request_seq, left.provider);
+    let abort = left.abort.clone();
+    drop(left);
+    if provider.is_none() {
+        return vec![Effect::CancelAuth { request_seq }];
+    }
+    // The callback port is fixed and comes free when a runtime worker drops the task: let that happen, briefly, or the
+    // next sign-in can find the port taken
+    let start = std::time::Instant::now();
+    while !abort.is_finished() && start.elapsed() < std::time::Duration::from_millis(100) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    vec![]
+}
+
 /// Log out, then start a new login flow in a single sequential task.
 pub(super) fn dispatch_switch_account(app: &mut AppView) -> Vec<Effect> {
     ensure_login_method(app);
@@ -89,7 +134,9 @@ pub(super) fn dispatch_switch_account(app: &mut AppView) -> Vec<Effect> {
         return vec![];
     };
 
+    supersede_subscription_sign_ins();
     abort_prior_auth(app);
+    let mut effects = stop_cancelled_sign_in(app);
 
     let request_seq = app.next_auth_request_seq;
     app.next_auth_request_seq += 1;
@@ -101,14 +148,15 @@ pub(super) fn dispatch_switch_account(app: &mut AppView) -> Vec<Effect> {
         mode: app.auth_start_mode,
     });
 
-    vec![
+    effects.extend([
         Effect::SwitchAccount {
             request_seq,
             method_id,
             use_oauth: app.auth_use_oauth,
         },
         Effect::PollAuthUrl { request_seq },
-    ]
+    ]);
+    effects
 }
 
 /// Scan the trailing run of session-event / system blocks for a [`SessionEvent::ReAuthRequired`] prompt.
@@ -232,6 +280,7 @@ pub(super) fn dispatch_login(app: &mut AppView) -> Vec<Effect> {
     }
 
     abort_prior_auth(app);
+    let mut effects = stop_cancelled_sign_in(app);
 
     let request_seq = app.next_auth_request_seq;
     app.next_auth_request_seq += 1;
@@ -243,7 +292,7 @@ pub(super) fn dispatch_login(app: &mut AppView) -> Vec<Effect> {
         mode: app.auth_start_mode,
     });
 
-    vec![
+    effects.extend([
         Effect::Authenticate {
             request_seq,
             method_id,
@@ -251,7 +300,8 @@ pub(super) fn dispatch_login(app: &mut AppView) -> Vec<Effect> {
             force_interactive: true,
         },
         Effect::PollAuthUrl { request_seq },
-    ]
+    ]);
+    effects
 }
 
 /// Cancel a login that was started from inside a session and restore the caller's view.
@@ -277,6 +327,8 @@ pub(super) fn dispatch_cancel_login(app: &mut AppView) -> Vec<Effect> {
     app.auth_show_raw_url = false;
     app.auth_code_input.reset();
     restore_auth_return_view(app, return_view);
+    // W-TUI-01: a Ctrl+N pressed on the sign-in screen must not fire at some later sign-in
+    clear_startup_actions(app);
     // The user bailed out of re-auth: drop stashed prompts and strip the stale re-auth prompt from scrollback
     // This runs on all agents because the login may have been started from the dashboard
     // Clearing the stash alone is not enough
@@ -333,6 +385,7 @@ pub(super) fn dispatch_cancel_picker(app: &mut AppView) -> Vec<Effect> {
     app.set_auth_state(AuthState::Done);
     if let Some(return_view) = app.auth_return_view.take() {
         restore_auth_return_view(app, return_view);
+        clear_startup_actions(app);
     }
     vec![]
 }
@@ -347,6 +400,7 @@ pub(super) fn dispatch_sign_in_subscription(
         show_welcome(app);
     }
     abort_prior_auth(app);
+    let mut effects = stop_cancelled_sign_in(app);
     let request_seq = app.next_auth_request_seq;
     app.next_auth_request_seq += 1;
     app.auth_code_input.reset();
@@ -358,17 +412,34 @@ pub(super) fn dispatch_sign_in_subscription(
         auth_url: None,
         mode: AuthMode::Pending,
     });
-    vec![
+    effects.extend([
         Effect::SubscriptionSignIn {
             request_seq,
             provider,
         },
         Effect::PollSubscriptionUrl { request_seq },
-    ]
+    ]);
+    effects
 }
 
-/// Esc during a sign-in: drop the attempt (which frees the callback port) and show the picker again.
+/// Esc during a sign-in: show the picker again. The attempt keeps waiting for the browser, so one the user approves
+/// there is not lost (W-TUI-77); see [`stop_cancelled_sign_in`] for what ends it.
 pub(super) fn dispatch_cancel_sign_in(app: &mut AppView) -> Vec<Effect> {
+    if let AuthState::Authenticating {
+        request_seq,
+        handle,
+        ..
+    } = &mut app.auth_state
+        && let Some(abort) = handle.take()
+    {
+        crate::app::effects::subscription_signin::hide(*request_seq);
+        app.cancelled_sign_in = Some(CancelledSignIn {
+            request_seq: *request_seq,
+            provider: app.subscription_signin,
+            abort,
+        });
+    }
+    // The URL poll only: the attempt itself was kept above
     abort_prior_auth(app);
     app.next_auth_request_seq += 1;
     app.subscription_signin = None;
@@ -406,6 +477,8 @@ pub(super) fn dispatch_pick_welcome_model(app: &mut AppView, index: usize) -> Ve
                     model_id: pick.id.clone(),
                     effort: None,
                     prev_model_id: None,
+                    source: "picker",
+                    confirm_token: None,
                 });
             }
             None => {
@@ -414,6 +487,7 @@ pub(super) fn dispatch_pick_welcome_model(app: &mut AppView, index: usize) -> Ve
                         model_id: pick.id.clone(),
                         effort: None,
                         prev_model_id: None,
+                        source: "picker",
                     });
             }
         }
@@ -487,6 +561,7 @@ pub(super) fn dispatch_enter_api_key(app: &mut AppView) -> Vec<Effect> {
         show_welcome(app);
     }
     abort_prior_auth(app);
+    let effects = stop_cancelled_sign_in(app);
 
     let request_seq = app.next_auth_request_seq;
     app.next_auth_request_seq += 1;
@@ -497,7 +572,7 @@ pub(super) fn dispatch_enter_api_key(app: &mut AppView) -> Vec<Effect> {
         auth_url: None,
         mode: AuthMode::ApiKey,
     });
-    vec![]
+    effects
 }
 
 /// Apply the Nth credential discovered in the environment.
@@ -568,23 +643,95 @@ pub(super) fn dispatch_submit_auth_code(app: &mut AppView, code: String) -> Vec<
 
 // TaskResult handlers.
 
+/// W-TUI-77: the user approved, in the browser, a sign-in they had left with Esc. Still at the picker, it completes as
+/// usual; the hidden subscription task did not authenticate the agent, so that happens here. Anywhere else they moved
+/// on: a subscription is stored and reported, and nothing is switched, here or in the agent. The shell's own login has
+/// already changed the shell's account by then, so its details are applied and the notice names the account.
+fn finish_cancelled_sign_in(
+    app: &mut AppView,
+    left: CancelledSignIn,
+    meta: Option<serde_json::Value>,
+) -> Vec<Effect> {
+    let (request_seq, provider) = (left.request_seq, left.provider);
+    let label = provider.map_or("your account", |p| p.label());
+    let at_picker = matches!(app.auth_state, AuthState::Pending { .. })
+        && app.picker_page != crate::app::pending_menu::PickerPage::PickModel;
+    let effects = if at_picker {
+        app.subscription_signin = provider;
+        app.set_auth_state(AuthState::Authenticating {
+            request_seq,
+            handle: None,
+            auth_url: None,
+            mode: AuthMode::Pending,
+        });
+        if provider.is_some() {
+            return vec![Effect::Authenticate {
+                request_seq,
+                method_id: agent_client_protocol::AuthMethodId::new(
+                    fuigo_shell::agent::auth_method::FUIGO_API_KEY_METHOD_ID,
+                ),
+                use_oauth: false,
+                force_interactive: false,
+            }];
+        }
+        let effects = handle_auth_complete(app, request_seq, meta);
+        app.sign_in_notice = Some(format!("Signed in to {label}."));
+        effects
+    } else if provider.is_none() {
+        apply_auth_meta_value(app, meta.as_ref());
+        app.refresh_sign_in_status();
+        let account = app.account_email.as_deref().unwrap_or(label);
+        app.sign_in_notice = Some(format!(
+            "Signed in to {account}, now the active account. Your current model is unchanged; /model changes it."
+        ));
+        if app.usage_visible {
+            vec![Effect::FetchAppBilling { nonce: 0 }]
+        } else {
+            vec![]
+        }
+    } else {
+        app.refresh_sign_in_status();
+        app.sign_in_notice = Some(format!(
+            "Signed in to {label}. Your current model is unchanged; /model changes it."
+        ));
+        vec![]
+    };
+    // The notice line is on the welcome screen only
+    if !matches!(app.active_view, ActiveView::Welcome)
+        && let Some(notice) = app.sign_in_notice.clone()
+    {
+        app.show_toast(&notice);
+    }
+    effects
+}
+
+/// Apply the account details a completed login returned.
+fn apply_auth_meta_value(app: &mut AppView, meta: Option<&serde_json::Value>) {
+    if let Some(meta) = meta
+        && let Ok(meta) = serde_json::from_value::<fuigo_shell::auth::AuthMeta>(meta.clone())
+    {
+        app.apply_auth_meta(&meta);
+    }
+}
+
 pub(super) fn handle_auth_complete(
     app: &mut AppView,
     request_seq: u64,
     meta: Option<serde_json::Value>,
 ) -> Vec<Effect> {
+    if let Some(left) = app
+        .cancelled_sign_in
+        .take_if(|left| left.request_seq == request_seq)
+    {
+        return finish_cancelled_sign_in(app, left, meta);
+    }
     if let AuthState::Authenticating {
         request_seq: current_seq,
         ..
     } = &app.auth_state
         && *current_seq == request_seq
     {
-        if let Some(meta_val) = meta.as_ref()
-            && let Ok(auth_meta) =
-                serde_json::from_value::<fuigo_shell::auth::AuthMeta>(meta_val.clone())
-        {
-            app.apply_auth_meta(&auth_meta);
-        }
+        apply_auth_meta_value(app, meta.as_ref());
 
         app.set_auth_state(AuthState::Done);
         app.auth_show_raw_url = false;
@@ -712,6 +859,7 @@ pub(super) fn handle_auth_url_ready(
 pub(super) fn handle_mcp_auth_trigger_done(
     app: &mut AppView,
     agent_id: AgentId,
+    request_id: uuid::Uuid,
     server_name: String,
     result: Result<crate::app::actions::McpAuthTriggerOutcome, String>,
 ) -> Vec<Effect> {
@@ -719,6 +867,14 @@ pub(super) fn handle_mcp_auth_trigger_done(
         return vec![];
     };
     if let Some(ref mut modal) = agent.extensions_modal {
+        if modal
+            .mcp_sign_in
+            .as_ref()
+            .is_none_or(|auth| auth.request_id != request_id)
+        {
+            return vec![];
+        }
+        modal.mcp_sign_in = None;
         modal.pending_action = None;
         modal.pending_entry_index = None;
         match result {
@@ -781,14 +937,34 @@ pub(super) fn handle_mcp_auth_trigger_done(
 pub(super) fn handle_mcp_setup_submit_done(
     app: &mut AppView,
     agent_id: AgentId,
+    request_id: uuid::Uuid,
     server_name: String,
     result: Result<(), String>,
 ) -> Vec<Effect> {
     let Some(agent) = app.agents.get_mut(&agent_id) else {
         return vec![];
     };
-    if let Some(ref mut modal) = agent.extensions_modal {
-        if let Err(e) = result {
+    let Some(modal) = agent.extensions_modal.as_mut() else {
+        return vec![];
+    };
+    if modal
+        .mcp_sign_in
+        .as_ref()
+        .is_none_or(|auth| auth.request_id != request_id)
+    {
+        return vec![];
+    }
+    let session_id = result.and_then(|()| {
+        agent
+            .session
+            .session_id
+            .clone()
+            .ok_or_else(|| "no active session for authentication".to_string())
+    });
+    let session_id = match session_id {
+        Ok(id) => id,
+        Err(e) => {
+            modal.mcp_sign_in = None;
             modal.pending_action = None;
             modal.pending_entry_index = None;
             modal.modal_message = Some(crate::views::extensions_modal::ModalMessage::Error(
@@ -796,19 +972,11 @@ pub(super) fn handle_mcp_setup_submit_done(
             ));
             return vec![];
         }
-        modal.pending_action = Some(format!("Authenticating {server_name}..."));
-        modal.pending_entry_index = None;
-    }
-    let Some(session_id) = agent.session.session_id.clone() else {
-        if let Some(ref mut modal) = agent.extensions_modal {
-            modal.pending_action = None;
-            modal.modal_message = Some(crate::views::extensions_modal::ModalMessage::Error(
-                format!("{server_name}: no active session for authentication"),
-            ));
-        }
-        return vec![];
     };
+    modal.pending_action = Some(format!("Authenticating {server_name}..."));
+    modal.pending_entry_index = None;
     vec![Effect::McpAuthTrigger {
+        request_id,
         agent_id,
         session_id,
         server_name,

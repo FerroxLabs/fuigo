@@ -1,7 +1,7 @@
 # Agent Dashboard
 
-The Agent Dashboard lists every top-level session in this pager process —
-local sessions and forks — grouped by state. From one screen you can peek,
+The Agent Dashboard lists local sessions, forks and live sessions in other
+Fuigo processes on this machine. From one screen you can peek,
 reply, attach, pin, rename, stop, or dispatch a new agent. Subagents are not
 listed; they run under their parent, which already shows when work is in
 flight.
@@ -40,10 +40,15 @@ Hidden in minimal mode. Set `FUIGO_AGENT_DASHBOARD=0` or
 ```
 
 Each row is a top-level agent. Sort by state (Needs input → Working → Idle →
-Inactive → Completed → Failed) so same-state rows sit together, or by working
-directory (`Ctrl+G` toggles). **Inactive** is roster-only sessions owned by
-other pager processes that this process has not loaded — background noise, so
-the section **starts collapsed** (expand with `→` / click).
+Inactive → Completed → Failed), by folder or by repository. Repository grouping
+keeps worktrees together. **Inactive** includes saved sessions that are
+not loaded here. It **starts collapsed** (expand with `→` or click).
+
+While the dashboard is open, it checks other Fuigo processes every two seconds.
+Select a live row to see its status, pending question and up to 40 recent
+transcript items. Scroll the read-only peek with `PgUp` and `PgDn`. Answer questions in the owning window.
+`Enter` shows the process ID. Older Fuigo hosts show names only.
+Set `FUIGO_DASHBOARD_REGISTRY=0` to hide a process from other dashboards.
 
 To keep **Idle** scannable, only the most recent idle agents stay visible —
 the 8 freshest, plus any active within the last hour. The rest fold into a
@@ -63,12 +68,13 @@ has finished — a background task, a `monitor`, or an active scheduled
 `/loop`. The activity line says what is still running (for example
 `1 monitor · 2 loops still running`).
 
-There are no inline group headers; sort order keeps same-state rows adjacent,
-and the per-row dot + color shows the group.
+A **●** before a title means the session changed since you saw it. Working
+sessions hide this marker. Opening or peeking marks the row read.
 
 The dispatch input uses the same prompt chrome as the agent view. Press
 `Ctrl+/` to flip it into **search mode**: the `❯` prefix becomes a yellow
-`Search:` and typing live-filters the list instead of dispatching.
+`Search:` and typing filters the list. If nothing matches, press `Enter` on
+**Search past sessions** to open the session picker with the same query.
 
 ---
 
@@ -88,10 +94,15 @@ The dispatch input uses the same prompt chrome as the agent view. Press
 | `Ctrl+/` | Toggle search mode (live-filter rows) |
 | `Ctrl+R` | Rename selected row |
 | `Ctrl+T` | Pin / unpin |
-| `Ctrl+G` | Toggle grouping (state ↔ directory) |
+| `Ctrl+G` | Cycle grouping by state, directory and repository |
+| `Ctrl+W` | Delete the previous word in the focused input, or toggle worktree mode when empty |
+| `Alt+W` | Toggle worktree mode even with text in the input |
+| `u` | Mark the selected row read or unread |
+| `x` twice | Stop the current turn in another Fuigo window |
 | `Ctrl+X` | Cancel a running turn, or press twice within 2s to permanently delete |
 | Hover + click `[✗]` | Permanently delete an idle/done row (click again to confirm) |
-| `Shift+↑` / `Shift+↓` | Reorder pinned rows |
+| `Shift+↑` / `Shift+↓` | Jump to the previous / next group |
+| `Alt+Shift+↑` / `Alt+Shift+↓` | Reorder pinned rows |
 | `Esc` | Step back: cancel search → close peek → clear filter → unfocus dispatch → unselect row → exit. Never clears a typed dispatch draft (`Ctrl+U` / `Ctrl+C` for that) |
 | `Ctrl+\` | Return from details view, or exit dashboard |
 | `Ctrl+.` (alt: `?`) | Keyboard shortcuts cheatsheet. Footer shows `?` when `Ctrl+.` cannot be delivered. Bare `?` opens help when list-focused or the draft is empty |
@@ -134,6 +145,11 @@ There is **no** “mark completed” command. Row state is derived from the agen
 - **`Ctrl+X` twice** (within 2s) **permanently deletes** the session
   (same as `/delete`). Hover an idle/done row to swap age for `[✗]` and
   click twice to confirm.
+- A session that is **open in another Fuigo window** is never deleted from
+  here. The dashboard says which folder it runs in; stop or close it in that
+  window first. If Fuigo cannot tell whether another window has it open (for
+  example on a disk without file locks), it asks you to check and keeps both copies.
+  In leader mode the first press warns that another window may share the session.
 - In the details view, `/exit` also closes the session (Esc only returns).
   `/delete` inside an attached agent wipes that session and returns to the
   dashboard.
@@ -225,7 +241,7 @@ agent**:
   `Ctrl+W`/`Ctrl+U`/`Ctrl+K`, undo, Shift+arrow selection, `Ctrl+Shift+V`
   inline paste. **`@`** opens the file picker rooted at the **peeked agent's**
   working directory; the dropdown floats above the panel. Dashboard chords
-  (`Ctrl+X` stop, `Ctrl+T` pin, `Shift+↑/↓` reorder, …) still win while the
+  (`Ctrl+X` stop, `Ctrl+T` pin, `Shift+↑/↓` group jump, …) still win while the
   panel is open.
 - Pending **permission / ask-tool** question: `❯ reply` hides; options list
   instead. **`↑`/`↓` highlight**, **`Enter` answers**, **`1`–`9`** answer
@@ -264,7 +280,7 @@ Per-user preferences under `[dashboard]` in `~/.fuigo/config.toml`:
 ```toml
 [dashboard]
 enabled = true
-grouping = "state"   # or "directory"
+grouping = "state"   # or "directory" or "repo"
 pinned   = ["top:<session_id>", "sub:<parent_session_id>:<child_session_id>"]
 reorder  = ["top:<session_id>"]
 ```

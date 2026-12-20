@@ -39,7 +39,8 @@ pub struct TaskToolInput {
 
     /// Whether to run the subagent in the background.
     ///
-    /// Defaults to `false`: the child runs to completion and its final report
+    /// `None` (omitted) takes the host's per-surface default, which is `false`
+    /// unless the host sets one: the child runs to completion and its final report
     /// is returned in this same call. `true` returns a subagent_id
     /// immediately; the parent continues its own work and fetches the report
     /// once with the task output tool (timeout_ms omitted), never polling.
@@ -50,11 +51,13 @@ pub struct TaskToolInput {
             immediately; continue your own work, and when you need the report fetch it once \
             with the task output tool with timeout_ms omitted (it waits for completion). Never poll."
     )]
+    // The model-facing schema stays a plain boolean.
+    #[schemars(with = "bool")]
     #[serde(
         default,
-        deserialize_with = "crate::serde_lenient::deserialize_lenient_bool"
+        deserialize_with = "crate::serde_lenient::deserialize_lenient_option_bool"
     )]
-    pub run_in_background: bool,
+    pub run_in_background: Option<bool>,
 
     /// Harness-internal only. Not advertised on the model-facing schema;
     /// JSON that still sends this key is ignored so a `general-purpose`
@@ -138,9 +141,9 @@ struct TaskToolInputDe {
     subagent_type: Option<String>,
     #[serde(
         default,
-        deserialize_with = "crate::serde_lenient::deserialize_lenient_bool"
+        deserialize_with = "crate::serde_lenient::deserialize_lenient_option_bool"
     )]
-    run_in_background: bool,
+    run_in_background: Option<bool>,
     #[serde(default)]
     isolation: Option<SubagentIsolationMode>,
     #[serde(default)]
@@ -160,7 +163,8 @@ struct TaskToolInputSer<'a> {
     // An omitted type must not gain a `subagent_type` key when the input is replayed.
     #[serde(skip_serializing_if = "Option::is_none")]
     subagent_type: Option<&'a str>,
-    run_in_background: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_in_background: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     isolation: Option<&'a SubagentIsolationMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -284,6 +288,23 @@ impl SubagentCapabilityMode {
             Self::Execute => "execute",
             Self::All => "all",
         }
+    }
+}
+
+pub fn intersect_capability_modes(
+    requested: Option<SubagentCapabilityMode>,
+    ceiling: Option<SubagentCapabilityMode>,
+) -> Option<SubagentCapabilityMode> {
+    use SubagentCapabilityMode as Mode;
+    match (requested, ceiling) {
+        (None, None) => None,
+        (Some(mode), None) | (None, Some(mode)) => Some(mode),
+        (Some(Mode::All), Some(mode)) | (Some(mode), Some(Mode::All)) => Some(mode),
+        (Some(Mode::ReadOnly), Some(_)) | (Some(_), Some(Mode::ReadOnly)) => Some(Mode::ReadOnly),
+        (Some(Mode::ReadWrite), Some(Mode::ReadWrite)) => Some(Mode::ReadWrite),
+        (Some(Mode::Execute), Some(Mode::Execute)) => Some(Mode::Execute),
+        (Some(Mode::ReadWrite), Some(Mode::Execute))
+        | (Some(Mode::Execute), Some(Mode::ReadWrite)) => Some(Mode::ReadOnly),
     }
 }
 
@@ -1609,20 +1630,31 @@ mod tests {
     }
 
     #[test]
-    fn task_tool_input_defaults_background_false() {
+    fn task_tool_input_omitted_background_is_unset_and_replays_without_the_key() {
         let input: TaskToolInput =
             serde_json::from_str(r#"{"description": "test", "prompt": "do it"}"#).unwrap();
         assert_eq!(input.subagent_type, "general-purpose");
-        assert!(
-            !input.run_in_background,
-            "run_in_background should default to false (synchronous spawn)"
+        assert_eq!(
+            input.run_in_background, None,
+            "an omitted run_in_background takes the host's surface default"
         );
+        let replayed = serde_json::to_value(&input).unwrap();
+        assert!(replayed.get("run_in_background").is_none());
 
         let foreground: TaskToolInput = serde_json::from_str(
             r#"{"description": "test", "prompt": "do it", "run_in_background": false}"#,
         )
         .unwrap();
-        assert!(!foreground.run_in_background);
+        assert_eq!(foreground.run_in_background, Some(false));
+        assert_eq!(
+            serde_json::to_value(&foreground).unwrap()["run_in_background"],
+            serde_json::json!(false)
+        );
+        let lenient: TaskToolInput = serde_json::from_str(
+            r#"{"description": "test", "prompt": "do it", "run_in_background": "true"}"#,
+        )
+        .unwrap();
+        assert_eq!(lenient.run_in_background, Some(true));
     }
 
     #[test]
@@ -1640,7 +1672,7 @@ mod tests {
             description: "d".into(),
             subagent_type: default_subagent_type(),
             subagent_type_specified: false,
-            run_in_background: false,
+            run_in_background: Some(false),
             capability_mode: None,
             isolation: None,
             resume_from: None,

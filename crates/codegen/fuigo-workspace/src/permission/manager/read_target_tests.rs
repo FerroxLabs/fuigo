@@ -172,6 +172,7 @@ async fn decide_in(
             display_cwd: display_cwd.map(std::path::Path::to_path_buf),
         }),
         read_targets: read_targets_for(input),
+        edit_targets: crate::permission::types::edit_targets_for(input),
         peer_note: None,
         ..PermissionRequest::new(
             AccessKind::from(input),
@@ -731,5 +732,149 @@ fn p7r2_a_human_reject_through_a_real_prompt_is_recorded_and_stamps() {
                 .iter()
                 .all(|s| s.tool_kind == "read" && s.target_hash.starts_with("sha256:"))
         );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_stores_are_denied_before_approval() {
+    let Some(home) = fuigo_test_support::env::fresh_process_home(
+        "permission::manager::read_target_tests::remote_stores_are_denied_before_approval",
+    ) else {
+        return;
+    };
+    run(|workspace, cwd| async move {
+        use fuigo_tools::implementations::fuigo_build::list_dir::ListDirInput;
+        for store in [
+            fuigo_config::REMOTE_PAIRING_DIR,
+            fuigo_config::REMOTE_AUTH_DIR,
+        ] {
+            let path = home.join(store);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("record"), "synthetic").unwrap();
+            std::os::unix::fs::symlink(&path, workspace.path().join(store)).unwrap();
+            for yolo in [false, true] {
+                let hub = hub("approve");
+                let manager = manager(&cwd, vec![], hub.clone(), yolo);
+                let read = codex_read(&format!("{store}/record"), &[]);
+                let list = ToolInput::ListDir(ListDirInput {
+                    target_directory: store.to_owned(),
+                });
+                for input in [read, list] {
+                    let result = decide(&manager, workspace.path(), &input).await;
+                    assert!(matches!(result, Decision::PolicyDeny(ref message)
+                        if message.contains("remote-control keys")));
+                }
+                assert!(hub.seen.lock().unwrap().is_empty());
+            }
+        }
+    });
+}
+
+/// R-396: with the case rule of macOS and Windows on, every native tool that reads, lists, searches or writes is refused
+/// before approval, in every mode, on a case variant of a store that does not exist yet: as written, through a symlink
+/// in the workspace, and through `..` (lexical, and physical after a link). A patch that would create the store too.
+#[cfg(unix)]
+#[test]
+fn remote_store_case_variants_are_denied_before_approval_for_every_tool() {
+    let Some(home) = fuigo_test_support::env::fresh_process_home(
+        "permission::manager::read_target_tests::remote_store_case_variants_are_denied_before_approval_for_every_tool",
+    ) else {
+        return;
+    };
+    fuigo_tools::util::read_deny::fold_store_case_for_tests();
+    run(|workspace, cwd| async move {
+        use fuigo_tools::implementations::codex::apply_patch::ApplyPatchInput;
+        use fuigo_tools::implementations::fuigo_build::list_dir::ListDirInput;
+        std::fs::create_dir(home.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&home, workspace.path().join("home")).unwrap();
+        std::os::unix::fs::symlink(home.join("sub"), workspace.path().join("deep")).unwrap();
+        let at_home = |rel: &str| home.join(rel).to_string_lossy().into_owned();
+        let files = [
+            at_home("AUTH-REMOTE/credentials.json"),
+            at_home("REMOTE/host_key"),
+            at_home("sub/../Remote/devices.json"),
+            "home/AUTH-REMOTE/credentials.json".to_owned(),
+            "home/Remote/devices.json".to_owned(),
+            "deep/../REMOTE/host_key".to_owned(),
+        ];
+        let dirs = [
+            at_home("REMOTE"),
+            at_home("sub/../Auth-Remote"),
+            "home/Auth-Remote".to_owned(),
+            "deep/../Remote".to_owned(),
+        ];
+        for name in [
+            "remote",
+            "auth-remote",
+            "REMOTE",
+            "AUTH-REMOTE",
+            "Remote",
+            "Auth-Remote",
+        ] {
+            assert!(!home.join(name).exists(), "{name}");
+        }
+        let mut inputs: Vec<(String, ToolInput)> = Vec::new();
+        for file in &files {
+            inputs.push((format!("codex read {file}"), codex_read(file, &[])));
+            inputs.push((format!("read {file}"), fuigo_read(file, &[])));
+            inputs.push((
+                format!("write {file}"),
+                ToolInput::Write(
+                    serde_json::from_value(
+                        serde_json::json!({ "file_path": file, "content": "planted" }),
+                    )
+                    .unwrap(),
+                ),
+            ));
+            let notebook = format!("{file}.ipynb");
+            inputs.push((
+                format!("notebook {notebook}"),
+                ToolInput::SearchReplace(
+                    serde_json::from_value(serde_json::json!({
+                        "file_path": notebook,
+                        "old_string": "{}",
+                        "new_string": "{\"cells\": []}",
+                    }))
+                    .unwrap(),
+                ),
+            ));
+            inputs.push((
+                format!("patch {file}"),
+                ToolInput::ApplyPatch(ApplyPatchInput {
+                    patch: format!(
+                        "*** Begin Patch\n*** Add File: {file}\n+planted\n*** End Patch"
+                    ),
+                }),
+            ));
+        }
+        for dir in &dirs {
+            inputs.push((
+                format!("list {dir}"),
+                ToolInput::ListDir(ListDirInput {
+                    target_directory: dir.clone(),
+                }),
+            ));
+            inputs.push((
+                format!("grep {dir}"),
+                ToolInput::Grep(
+                    serde_json::from_value(serde_json::json!({ "pattern": "key", "path": dir }))
+                        .unwrap(),
+                ),
+            ));
+        }
+        for yolo in [false, true] {
+            let hub = hub("approve");
+            let manager = manager(&cwd, vec![], hub.clone(), yolo);
+            for (label, input) in &inputs {
+                let result = decide(&manager, workspace.path(), input).await;
+                assert!(
+                    matches!(result, Decision::PolicyDeny(ref message)
+                        if message.contains("remote-control keys")),
+                    "yolo {yolo}: {label}: {result:?}"
+                );
+            }
+            assert!(hub.seen.lock().unwrap().is_empty());
+        }
     });
 }

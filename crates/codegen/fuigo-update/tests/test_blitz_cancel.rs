@@ -33,9 +33,9 @@ use fuigo_update::auto_update::install_internal_from_base;
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A real executable larger than the 16 MiB parallel threshold (at least 2 chunks), so the parallel byte-range path is exercised.
-/// The shell exits on line 2, never reading the newline padding.
+/// The shell exits on line 2 ([`common::SELF_VERSION_SCRIPT`]), never reading the newline padding.
 fn large_good_artifact() -> Vec<u8> {
-    let mut v = b"#!/bin/sh\nexit 0\n".to_vec();
+    let mut v = common::SELF_VERSION_SCRIPT.to_vec();
     v.resize(33 * 1024 * 1024, b'\n');
     v
 }

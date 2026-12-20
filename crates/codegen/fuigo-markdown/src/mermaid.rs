@@ -510,7 +510,7 @@ const ENTITY_LOOKAHEAD: usize = 10;
 // Label text decodes HTML entities once: via clean_label for bracketed labels, or explicitly at each direct-push sink.
 fn decode_html_entities(s: &str) -> String {
     if !s.contains('&') {
-        return s.to_string();
+        return crate::scrub_terminal_text(s).into_owned();
     }
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
@@ -540,6 +540,7 @@ fn decode_html_entities(s: &str) -> String {
             }
         }
     }
+    out.retain(crate::keep_terminal_text_char);
     out
 }
 

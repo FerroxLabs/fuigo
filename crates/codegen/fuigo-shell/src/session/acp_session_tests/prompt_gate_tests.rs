@@ -31,6 +31,11 @@ fn prompt_gate_registry(script: &str) -> fuigo_hooks::discovery::HookRegistry {
         extra_env: std::collections::HashMap::new(),
         layer: fuigo_hooks::config::HookProvenance::File,
         mcp_tool: None,
+        prompt: None,
+        model: None,
+        continue_on_block: false,
+        source_file: None,
+        folder: None,
     }]);
     registry
 }
@@ -219,7 +224,7 @@ async fn flushed_interjection_stays_parked_under_hold() {
             actor
                 .pending_interjections
                 .push(crate::session::acp_session::PendingInterjection {
-                    text: "steer text typed during the blocked turn".to_string(),
+                    text: "steer text typed during the blocked turn".into(),
                     attachments: vec![],
                     ..Default::default()
                 });
@@ -369,6 +374,28 @@ async fn subagent_session_ignores_hook_block() {
                 "an unenforced block must not arm the queue hold"
             );
             turn.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn automation_child_enforces_its_subagent_task_prompt_block() {
+    use fuigo_tools::implementations::fuigo_build::task::types::{RunKind, RunRef};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut actor = blocking_actor().await;
+            let startup = &mut Arc::get_mut(&mut actor).unwrap().startup_hints;
+            startup.is_subagent = true;
+            startup.run = Some(RunRef::new(RunKind::Automation, "file-task"));
+            let mut request = client_turn_request(&actor, "p-file-child", text_prompt("check"));
+            request.input_origin = InputOrigin::new(crate::session::PromptOrigin::SubagentTask);
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                Box::pin(actor.handle_turn_input(request)),
+            )
+            .await
+            .unwrap();
+            assert_hook_denied(result, "file-fire child");
         })
         .await;
 }
@@ -1407,4 +1434,85 @@ async fn hook_payload_tags_a_runtime_origin() {
 async fn hook_payload_has_no_origin_for_a_typed_prompt() {
     let body = recorded_hook_payload("typed-1", "hello").await;
     assert!(!body.contains("\"origin\""), "{body}");
+}
+
+#[tokio::test]
+async fn skill_fork_blocked_prompt_never_spawns() {
+    tokio::task::LocalSet::new().run_until(async {
+        let (gateway_tx, gateway_rx) = mpsc::unbounded_channel();
+        spawn_gateway_loop(gateway_rx);
+        let (tx, rx) = mpsc::unbounded_channel();
+        spawn_persistence_drain(rx);
+        let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, tx).await;
+        actor.hook_resolved_workspace_root = "/tmp".into();
+        *actor.hook_registry.borrow_mut() = Some(Arc::new(prompt_gate_registry("echo blocked >&2; exit 2")));
+        let actor = Arc::new(actor);
+        let mut backend = install_fork_skill(&actor).await;
+        let turn = Box::pin(actor.handle_prompt("blocked", text_prompt("/check-files src"), PromptMode::Agent,
+            None, None, None, None, false, false, None, None, None));
+        tokio::select! {
+            _ = next_skill_spawn(&mut backend) => panic!("fork launched before prompt admission"),
+            result = turn => assert!(matches!(result.unwrap().completion_kind,
+                PromptCompletionKind::Cancelled { category: Some(crate::session::events::CancellationCategory::HookDenied), .. })),
+        }
+        assert!(backend.try_recv().is_err());
+    }).await;
+}
+
+/// The turn makes `/loop pause|resume|run <word>` a control only for a task of this session's live scheduler; any
+/// other word (`/loop run lint`) is scheduled as a prompt.
+#[tokio::test(flavor = "current_thread")]
+async fn loop_task_controls_name_only_tasks_of_the_sessions_scheduler() {
+    use fuigo_tools::implementations::fuigo_build::scheduler::types::{
+        ScheduledTask, SchedulerCommand, SchedulerHandle,
+    };
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) =
+                mpsc::unbounded_channel::<fuigo_acp_lib::AcpClientMessage>();
+            let (persistence_tx, persistence_rx) = mpsc::unbounded_channel::<PersistenceMsg>();
+            let _annotations = spawn_persistence_drain(persistence_rx);
+            let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+            let scheduler = {
+                let toolset = actor.agent.borrow().tool_bridge().toolset();
+                let res = toolset.resources.lock().await;
+                res.get::<SchedulerHandle>()
+                    .cloned()
+                    .expect("a top-level toolset runs its own scheduler")
+            };
+            actor.scheduler_handle_live.set(Some(scheduler.clone()));
+            let task = ScheduledTask::new(3600, "check the build".into(), true, false);
+            let id = task.id.clone();
+            let (reply, created) = tokio::sync::oneshot::channel();
+            scheduler
+                .0
+                .send(SchedulerCommand::Create { task, reply })
+                .unwrap();
+            created.await.unwrap().unwrap();
+
+            assert!(actor.names_a_scheduled_task(Some(&id)).await);
+            assert!(!actor.names_a_scheduled_task(Some("lint")).await);
+
+            // The turn's own decision: the control for a task of this session, the prompt for any other word.
+            use crate::extensions::task::SchedulerControl;
+            use crate::session::slash_commands::SlashCommandOutcome;
+            let prompt = || {
+                Box::new(SlashCommandOutcome::InvokeSkill {
+                    blocks: text_prompt("run lint"),
+                    skills: vec![],
+                })
+            };
+            let task_run = SchedulerControl::Run { id: id.clone() };
+            assert!(matches!(
+                actor.decide_loop_task_word(task_run.clone(), prompt()).await,
+                SlashCommandOutcome::Scheduler(Ok(control)) if control == task_run
+            ));
+            let word_run = SchedulerControl::Run { id: "lint".into() };
+            assert!(matches!(
+                actor.decide_loop_task_word(word_run, prompt()).await,
+                SlashCommandOutcome::InvokeSkill { blocks, .. } if blocks == text_prompt("run lint")
+            ));
+        })
+        .await;
 }

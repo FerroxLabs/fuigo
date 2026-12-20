@@ -72,11 +72,11 @@ pub(in crate::app::dispatch) fn dispatch_fetch_session_list(app: &mut AppView) -
         kind_filter,
         headless_policy: active_picker_headless_policy(app),
     }];
+    let fuigo_home = fuigo_tools::util::fuigo_home::fuigo_home();
     let foreign_effect = if app.chat_mode {
         app.foreign_scan_coordinator.begin_request(foreign_seq);
         None
     } else {
-        let fuigo_home = fuigo_tools::util::fuigo_home::fuigo_home();
         crate::app::foreign_sessions::scan_effect(
             &app.cwd,
             app.foreign_session_compat,
@@ -89,15 +89,22 @@ pub(in crate::app::dispatch) fn dispatch_fetch_session_list(app: &mut AppView) -
     let mut modal_lanes_set = false;
     if let Some(agent) = get_active_agent_mut(app)
         && let Some(ActiveModal::SessionPicker {
-            lanes, generation, ..
+            lanes,
+            generation,
+            loading,
+            ..
         }) = agent.active_modal.as_mut()
     {
+        *loading = true;
+        lanes.reload(&fuigo_home);
         lanes.foreign_loading = foreign_loading;
         lanes.pending_notice = None;
         if let Some(fresh) = modal_generation {
             *generation = fresh;
         }
         modal_lanes_set = true;
+    } else {
+        app.session_picker_lanes.reload(&fuigo_home);
     }
     app.session_picker_lanes.foreign_loading = foreign_loading && !modal_lanes_set;
     app.session_picker_lanes.pending_notice = None;

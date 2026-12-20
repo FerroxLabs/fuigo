@@ -7,6 +7,7 @@
 # Steps, in workflow order:
 #   lint.yml          fmt (`cargo fmt --all -- --check`) and deny (`cargo deny check advisories bans sources`, skipped
 #                     with a FAIL when cargo-deny is missing)
+#                     and the offline tests of the pull request review action (github-action/review)
 #   dispatch-policy.yml  every run step: the dispatch lint positive and negative controls (the negative must fail with
 #                     all four disallowed-method diagnostics), session-writer crates and controls, the shipping
 #                     clippy, and the compatibility, crossterm and GCS test runs
@@ -62,8 +63,10 @@ deny() {
   command -v cargo-deny > /dev/null || { echo 'cargo-deny not installed'; return 1; }
   run cargo deny check advisories bans sources
 }
+review_action() { github-action/review/test/prepare_test.sh && github-action/review/test/post_test.sh; }
 
 echo "PR_CI head $(git rev-parse HEAD 2>/dev/null) tree $(git rev-parse 'HEAD^{tree}' 2>/dev/null)"
+step review-action review_action
 step fmt run cargo fmt --all -- --check
 step deny deny
 step dispatch-positive run cargo clippy --locked -p fuigo-extra-ca --example dispatch_lint_control --no-deps -- \

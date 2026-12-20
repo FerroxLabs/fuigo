@@ -1044,6 +1044,7 @@ async fn persist_permission_mode_refused_by_the_leader_is_not_saved() {
                 "always-approve",
                 Some(acp::SessionId::new("theirs")),
                 persist,
+                TEST_BEFORE,
                 tx,
             )
             .await;
@@ -1054,8 +1055,8 @@ async fn persist_permission_mode_refused_by_the_leader_is_not_saved() {
             (
                 PermissionModePersist::BestEffort,
                 TaskResult::SettingPersistFailedBestEffort { key: "permission_mode", error },
-            )
-            | (
+            ) => assert!(error.acknowledge().contains("driven by another client"), "the refusal is reported"),
+            (
                 PermissionModePersist::WithRollback(_),
                 TaskResult::PermissionModeRefused { rollback: "ask", error, .. },
             ) => assert!(error.contains("driven by another client"), "the refusal is reported: {error}"),
@@ -1069,6 +1070,7 @@ async fn persist_permission_mode_refused_by_the_leader_is_not_saved() {
             "always-approve",
             Some(acp::SessionId::new("mine")),
             PermissionModePersist::BestEffort,
+            TEST_BEFORE,
             tx,
         )
         .await;
@@ -1213,6 +1215,7 @@ async fn persist_permission_mode_acp_notification_fires_once_on_best_effort() {
             "always-approve",
             session_id,
             PermissionModePersist::BestEffort,
+            TEST_BEFORE,
             tx,
         )
         .await;
@@ -1249,6 +1252,7 @@ async fn persist_permission_mode_acp_notification_gated_on_disk_for_with_rollbac
             "always-approve",
             session_id,
             PermissionModePersist::WithRollback("ask"),
+            TEST_BEFORE,
             tx,
         )
         .await;
@@ -1262,7 +1266,7 @@ async fn persist_permission_mode_acp_notification_gated_on_disk_for_with_rollbac
                     "WithRollback + disk Ok must fire ACP notification exactly once",
                 );
         }
-        TaskResult::SettingPersistFailed { .. } => {
+        TaskResult::PermissionModeSaveFailed { .. } => {
             assert_eq!(
                     count, 0,
                     "WithRollback + disk Err must SUPPRESS the ACP notification \
@@ -1270,7 +1274,7 @@ async fn persist_permission_mode_acp_notification_gated_on_disk_for_with_rollbac
                 );
         }
         other => {
-            panic!("expected SettingPersisted or SettingPersistFailed, got {other:?}")
+            panic!("expected SettingPersisted or PermissionModeSaveFailed, got {other:?}")
         }
     }
 }
@@ -1287,6 +1291,7 @@ async fn persist_permission_mode_no_session_id_suppresses_acp() {
             "always-approve",
             None,
             PermissionModePersist::BestEffort,
+            TEST_BEFORE,
             tx,
         )
         .await;
@@ -1312,6 +1317,7 @@ async fn persist_permission_mode_best_effort_failure_returns_dedicated_variant()
             "always-approve",
             None,
             PermissionModePersist::BestEffort,
+            TEST_BEFORE,
             tx,
         )
         .await;
@@ -1400,7 +1406,8 @@ fn route_permission_mode_result_ok_returns_persisted() {
         Ok(()),
         PermissionModePersist::WithRollback("ask"),
         "always-approve",
-    );
+    TEST_BEFORE,
+);
     match result {
         TaskResult::SettingPersisted { key, value } => {
             assert_eq!(key, "permission_mode");
@@ -1415,15 +1422,18 @@ fn route_permission_mode_result_err_with_rollback_off_routes_to_failed() {
         Err("simulated".to_string()),
         PermissionModePersist::WithRollback("ask"),
         "always-approve",
-    );
+    TEST_BEFORE,
+);
     match result {
-        TaskResult::SettingPersistFailed { key, rollback_value, error } => {
-            assert_eq!(key, "permission_mode");
-            assert_eq!(rollback_value, crate::settings::SettingValue::Enum("ask"));
-            assert_eq!(error, "simulated");
+        TaskResult::PermissionModeSaveFailed { rollback, before, error } => {
+            assert_eq!(before, TEST_BEFORE);
+            assert_eq!(
+                    rollback,
+                    "ask");
+            assert_eq!(error.acknowledge(), "simulated");
         }
         other => {
-            panic!("WithRollback + Err must return SettingPersistFailed, got {other:?}")
+            panic!("WithRollback + Err must return PermissionModeSaveFailed, got {other:?}")
         }
     }
 }
@@ -1433,20 +1443,21 @@ fn route_permission_mode_result_err_with_rollback_on_routes_to_failed() {
         Err("simulated".to_string()),
         PermissionModePersist::WithRollback("always-approve"),
         "ask",
-    );
+    TEST_BEFORE,
+);
     match result {
-        TaskResult::SettingPersistFailed { key, rollback_value, error } => {
-            assert_eq!(key, "permission_mode");
+        TaskResult::PermissionModeSaveFailed { rollback, before, error } => {
+            assert_eq!(before, TEST_BEFORE);
             assert_eq!(
-                    rollback_value,
-                    crate::settings::SettingValue::Enum("always-approve"),
+                    rollback,
+                    "always-approve",
                     "prev_canonical='always-approve' must route to canonical \
                      'always-approve' for rollback",
                 );
-            assert_eq!(error, "simulated");
+            assert_eq!(error.acknowledge(), "simulated");
         }
         other => {
-            panic!("WithRollback + Err must return SettingPersistFailed, got {other:?}")
+            panic!("WithRollback + Err must return PermissionModeSaveFailed, got {other:?}")
         }
     }
 }
@@ -1457,20 +1468,21 @@ fn route_permission_mode_result_err_with_rollback_default_routes_to_failed() {
         Err("simulated".to_string()),
         PermissionModePersist::WithRollback("default"),
         "always-approve",
-    );
+    TEST_BEFORE,
+);
     match result {
-        TaskResult::SettingPersistFailed { key, rollback_value, error } => {
-            assert_eq!(key, "permission_mode");
+        TaskResult::PermissionModeSaveFailed { rollback, before, error } => {
+            assert_eq!(before, TEST_BEFORE);
             assert_eq!(
-                    rollback_value,
-                    crate::settings::SettingValue::Enum("default"),
+                    rollback,
+                    "default",
                     "PR 11: prev_canonical='default' must roll back to canonical 'default', \
                      NOT collapse onto 'ask' through a bool projection",
                 );
-            assert_eq!(error, "simulated");
+            assert_eq!(error.acknowledge(), "simulated");
         }
         other => {
-            panic!("WithRollback + Err must return SettingPersistFailed, got {other:?}")
+            panic!("WithRollback + Err must return PermissionModeSaveFailed, got {other:?}")
         }
     }
 }
@@ -1481,7 +1493,8 @@ fn route_permission_mode_result_ok_preserves_default_canonical() {
         Ok(()),
         PermissionModePersist::WithRollback("ask"),
         "default",
-    );
+    TEST_BEFORE,
+);
     match result {
         TaskResult::SettingPersisted { key, value } => {
             assert_eq!(key, "permission_mode");
@@ -1501,11 +1514,12 @@ fn route_permission_mode_result_err_best_effort_routes_to_dedicated_variant() {
         Err("simulated".to_string()),
         PermissionModePersist::BestEffort,
         "always-approve",
-    );
+    TEST_BEFORE,
+);
     match result {
         TaskResult::SettingPersistFailedBestEffort { key, error } => {
             assert_eq!(key, "permission_mode");
-            assert_eq!(error, "simulated");
+            assert_eq!(error.acknowledge(), "simulated");
         }
         TaskResult::SettingPersisted { .. } => {
             panic!(
@@ -1992,6 +2006,33 @@ async fn fetch_session_list_sends_kind_facet_filter() {
             serde_json::json!(["build"])
         );
 }
+#[tokio::test]
+async fn recently_blocked_requests_session_and_returns_ordered_rows() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut tasks = JoinSet::new();
+    let (progress_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let request_id = uuid::Uuid::new_v4();
+    execute(
+        Effect::FetchRecentlyBlocked {
+            agent_id: AgentId(3), session_id: acp::SessionId::new("s3"), request_id,
+        },
+        &mut tasks, &tx, Path::new("."), &SessionFlags::default(), &progress_tx,
+    );
+    let fuigo_acp_lib::AcpAgentMessage::ExtMethod(args) = rx.recv().await.unwrap() else {
+        panic!("expected history request");
+    };
+    assert_eq!(args.request.method.as_ref(), "fuigo/session/recently_blocked");
+    let params: serde_json::Value = serde_json::from_str(args.request.params.get()).unwrap();
+    assert_eq!(params["sessionId"], "s3");
+    let raw = serde_json::value::to_raw_value(&["new", "old"]).unwrap();
+    args.response_tx.send(Ok(acp::ExtResponse::new(raw.into()))).unwrap();
+    let TaskResult::RecentlyBlockedLoaded { agent_id, request_id: got, rows, .. } =
+        tasks.join_next().await.unwrap().unwrap() else { panic!("expected history") };
+    assert_eq!(agent_id, AgentId(3));
+    assert_eq!(request_id, got);
+    assert_eq!(rows, ["new", "old"]);
+}
+
 #[tokio::test]
 async fn fetch_workflows_list_sends_session_id() {
     use std::sync::{Arc, Mutex};
@@ -3183,3 +3224,37 @@ async fn u42_p7_resume_title_reads_only_the_one_session() {
     let got = session_title_for_resume(root.path().to_path_buf(), "gone", None, launch).await;
     assert_eq!(got, None, "a missing summary is no title, not an error and not a scan");
 }
+
+/// F3-SNAP-14 (R-93): a load asks the shell to restore the session's stored mode unless a permission flag was given on
+/// the command line or the session is chat; the pager never reads the mode itself. It takes the mode only from what the
+/// shell reports it applied (nothing reported, as for a foreign attach: nothing taken).
+#[test]
+fn load_asks_the_shell_for_the_stored_mode_unless_cli_flag() {
+    let mut meta = SessionFlags::default().to_meta();
+    request_permission_mode_restore(&mut meta, true);
+    assert_eq!(meta.as_ref().unwrap()["fuigo/restorePermissionMode"], serde_json::json!(true));
+    let mut cli = SessionFlags { yolo_mode: true, permission_mode_from_cli: true, ..Default::default() }.to_meta();
+    request_permission_mode_restore(&mut cli, false);
+    let cli = cli.unwrap();
+    assert!(cli.get("fuigo/restorePermissionMode").is_none(), "a CLI flag asks no restore");
+    assert_eq!(cli["fuigo/permissionModeFromCli"], serde_json::json!(true), "R-106 (2): the shell stores the flag");
+    assert!(meta.as_ref().unwrap().get("fuigo/permissionModeFromCli").is_none());
+    assert_eq!((&cli["yoloMode"], &cli["autoMode"]), (&serde_json::json!(true), &serde_json::json!(false)));
+    let reported = |v: serde_json::Value| {
+        let meta: acp::Meta = serde_json::from_value(serde_json::json!({ "fuigo/restorePermissionMode": v })).unwrap();
+        reported_permission_mode(Some(&meta))
+    };
+    assert_eq!(reported(serde_json::json!("auto")), Some(PermissionModeKind::Auto));
+    assert_eq!(reported(serde_json::json!("always-approve")), Some(PermissionModeKind::AlwaysApprove));
+    assert_eq!(reported(serde_json::json!("bogus")), None);
+    assert_eq!(reported_permission_mode(None), None, "nothing reported: nothing taken");
+}
+
+/// R-112: the window state a test's mode change replaced (it rides through to the rollback unchanged).
+const TEST_BEFORE: crate::app::actions::PermissionModeSnapshot = crate::app::actions::PermissionModeSnapshot {
+    tab: crate::app::agent::AgentId(0),
+    tab_restored: false,
+    default_yolo: false,
+    window_mode: Some("ask"),
+    request: 0,
+};

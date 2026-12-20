@@ -45,6 +45,22 @@ pub(crate) fn side_question_omit_notice(omitted: usize) -> String {
     format!("{omitted} attached image(s) were not included (over the 50MB side-question limit).")
 }
 
+/// One notice with the total count: a client that already cut images and appended its own notice is folded in, never repeated.
+fn add_omit_notice(question: &mut String, omitted: usize) {
+    let mut total = omitted;
+    if let Some((head, tail)) = question.rsplit_once("\n\n")
+        && let Some(n) = tail
+            .split_once(' ')
+            .and_then(|(n, _)| n.parse::<usize>().ok())
+        && tail == side_question_omit_notice(n)
+    {
+        total += n;
+        question.truncate(head.len());
+    }
+    question.push_str("\n\n");
+    question.push_str(&side_question_omit_notice(total));
+}
+
 /// Side questions in flight that the client gave a `requestId`, so `fuigo/btw/cancel` can stop one.
 static IN_FLIGHT: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Notify>>>,
@@ -106,8 +122,119 @@ pub(super) async fn handle_btw_cancel(args: &acp::ExtRequest) -> ExtResult {
     super::to_ext_response(Ok(serde_json::json!({ "cancelled": cancelled })))
 }
 
+/// Read saved answers for the resident session, using its own storage identity.
+pub(super) async fn handle_btw_history(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
+    use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct HistoryRequest {
+        session_id: acp::SessionId,
+    }
+
+    let req: HistoryRequest = parse_params(args)?;
+    let Some(session) = agent.resident_handle(&req.session_id) else {
+        return Err(crate::acp_error::invalid_params("session not found"));
+    };
+    let entries = JsonlStorageAdapter::new()
+        .read_btw_history(&session.info, 5)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "could not read /btw history");
+            crate::acp_error::internal_error("Could not read /btw history")
+        })?;
+    bounded_btw_history(entries)
+}
+
+const BTW_HISTORY_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+fn bounded_btw_history(entries: Vec<crate::session::persistence::BtwEntry>) -> ExtResult {
+    use serde_json::value::{RawValue, to_raw_value};
+
+    #[derive(serde::Serialize)]
+    struct History {
+        answers: Vec<Box<RawValue>>,
+        truncated: bool,
+    }
+
+    let mut history = History {
+        answers: Vec::new(),
+        truncated: false,
+    };
+    // Count the enclosing object, array, and separators as well as the escaped records.
+    let mut bytes = br#"{"answers":[],"truncated":false}"#.len();
+    for entry in entries.into_iter().rev() {
+        let answer = to_raw_value(&serde_json::json!({
+            "question": entry.question,
+            "answer": entry.answer,
+        }))
+        .map_err(|error| crate::acp_error::internal_error(error.to_string()))?;
+        bytes += answer.get().len() + usize::from(!history.answers.is_empty());
+        if bytes > BTW_HISTORY_MAX_BYTES {
+            history.truncated = true;
+            break;
+        }
+        history.answers.push(answer);
+    }
+    super::to_raw_response(&history)
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use crate::session::persistence::BtwEntry;
+
+    #[test]
+    fn r404_btw_history_caps_the_complete_serialized_response() {
+        let entry = |question: &str, answer: String| BtwEntry {
+            btw_session_id: String::new(),
+            parent_session_id: String::new(),
+            asked_at: chrono::Utc::now(),
+            question: question.into(),
+            answer,
+            model: String::new(),
+            success: true,
+            error: None,
+            attempts: 1,
+        };
+        // A JSON quote doubles in size. Each large record fits alone, but both do not.
+        let large = "\"".repeat(BTW_HISTORY_MAX_BYTES / 3);
+        let responses = [
+            (
+                vec![
+                    entry("oldest", "short".into()),
+                    entry("older", large.clone()),
+                    entry("newer", large),
+                    entry("newest", "short".into()),
+                ],
+                vec!["newest", "newer"],
+            ),
+            (
+                vec![
+                    entry("oldest", "short".into()),
+                    entry("newest", "x".repeat(BTW_HISTORY_MAX_BYTES)),
+                ],
+                vec![],
+            ),
+        ];
+        for (entries, expected) in responses {
+            let response = bounded_btw_history(entries).unwrap();
+            assert!(response.0.get().len() <= BTW_HISTORY_MAX_BYTES);
+            let value: serde_json::Value = serde_json::from_str(response.0.get()).unwrap();
+            assert_eq!(value["truncated"], true);
+            let questions: Vec<_> = value["answers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|answer| answer["question"].as_str().unwrap())
+                .collect();
+            assert_eq!(questions, expected);
+        }
+    }
+}
+
 /// Handle `fuigo/btw`, a side question that doesn't interrupt the current turn.
-pub(super) async fn handle_btw(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
+pub(crate) async fn handle_btw(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct BtwRequest {
@@ -134,19 +261,22 @@ pub(super) async fn handle_btw(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
     let (images, omitted) = cap_side_question_images(images);
     let mut question = text_override.unwrap_or(req.question);
     if omitted > 0 {
-        question.push_str("\n\n");
-        question.push_str(&side_question_omit_notice(omitted));
+        add_omit_notice(&mut question, omitted);
     }
     let (tx, rx) = oneshot::channel();
-    let _ = session.cmd_tx.send(SessionCommand::SideQuestion {
-        question,
-        images,
-        respond_to: tx,
-    });
     let in_flight = req.request_id.map(InFlight::register);
+    let answer = async {
+        agent.side_call_pick_settled(&sid).await;
+        let _ = session.cmd_tx.send(SessionCommand::SideQuestion {
+            question,
+            images,
+            respond_to: tx,
+        });
+        rx.await
+    };
     let result = match &in_flight {
         Some(in_flight) => tokio::select! {
-            result = rx => result,
+            result = answer => result,
             // Returning drops `rx`, which tells the session to abandon the model call
             _ = in_flight.cancel.notified() => {
                 return Err(side_question_error_to_acp(SideQuestionError::Sampling(
@@ -154,7 +284,7 @@ pub(super) async fn handle_btw(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
                 )));
             }
         },
-        None => rx.await,
+        None => answer.await,
     }
     .map_err(|_| crate::acp_error::session_unavailable("session failed to respond"))?;
     match result {
@@ -282,5 +412,16 @@ mod tests {
             ExecutionBudgetDenial::from_acp_error(&acp_err),
             Some(denial)
         );
+    }
+
+    #[test]
+    fn the_omit_notice_is_added_once_with_the_total_count() {
+        let mut fresh = "what".to_string();
+        add_omit_notice(&mut fresh, 1);
+        assert_eq!(fresh, format!("what\n\n{}", side_question_omit_notice(1)));
+        // The client already cut two images and said so: one notice with all three.
+        let mut again = format!("what\n\n{}", side_question_omit_notice(2));
+        add_omit_notice(&mut again, 1);
+        assert_eq!(again, format!("what\n\n{}", side_question_omit_notice(3)));
     }
 }

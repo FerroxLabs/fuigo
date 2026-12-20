@@ -10,10 +10,18 @@ fn canary() -> String {
     concat!("dpl_", "live_Q7x2Lm9VtR4kZp8N").to_owned()
 }
 
-fn fresh() -> std::sync::MutexGuard<'static, ()> {
+/// Holds this module's lock and then the sent-credentials registry lock (always in that order): `sent_credentials::record`
+/// also pins values into the at-rest set, so a registry or sanitizer test must not record while an at-rest test runs.
+fn fresh() -> (
+    std::sync::MutexGuard<'static, ()>,
+    std::sync::MutexGuard<'static, ()>,
+) {
     let guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let registry = sent_credentials::REGISTRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     clear_for_tests();
-    guard
+    (guard, registry)
 }
 
 fn t(bytes: &[u8]) -> Vec<u8> {
@@ -171,9 +179,6 @@ fn capture_records_secret_named_variables_only() {
 #[test]
 fn a_sent_credential_stays_scrubbed_at_rest_after_display_eviction() {
     let _g = fresh();
-    let _s = sent_credentials::REGISTRY_TEST_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
     sent_credentials::record("sent-Key-9a8b7c6d");
     sent_credentials::clear_for_tests();
     assert!(sent_credentials::is_empty());
@@ -183,9 +188,6 @@ fn a_sent_credential_stays_scrubbed_at_rest_after_display_eviction() {
 #[test]
 fn env_secrets_do_not_change_display_scrubbing() {
     let _g = fresh();
-    let _s = sent_credentials::REGISTRY_TEST_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
     sent_credentials::clear_for_tests();
     record(&canary());
     let line = format!("DEPLOY_TOKEN={}", canary());
@@ -601,6 +603,26 @@ fn verbatim_names_the_rewind_store_and_media_only() {
     }
     assert_eq!(Verbatim::for_session_rel(Path::new("images")), None);
     assert_eq!(Verbatim::for_session_rel(Path::new("web_fetch/1.md")), None);
+}
+
+#[test]
+fn verbatim_names_the_shell_snapshot_store_at_any_depth() {
+    use std::path::Path;
+    for rel in [
+        "shell_snapshots/index",
+        "shell_snapshots/objects/ab/cdef",
+        "shell_snapshots/link-1.tmp",
+    ] {
+        assert_eq!(
+            Verbatim::for_session_rel(Path::new(rel)),
+            Some(Verbatim::RewindStore),
+            "{rel}"
+        );
+    }
+    assert_eq!(
+        Verbatim::for_session_rel(Path::new("shell_snapshots")),
+        None
+    );
 }
 
 /// A value the differential test records: 8 to 23 chars from an alphabet with the characters that take escapes

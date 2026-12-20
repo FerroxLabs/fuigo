@@ -77,7 +77,9 @@ async fn mount_gcs_with_channels(
 
     Mock::given(method("GET"))
         .and(path(format!("/fuigo-{binary_version}-{platform}")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"#!/bin/sh\nexit 0\n".to_vec()))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_bytes(common::SELF_VERSION_SCRIPT.to_vec()),
+        )
         .mount(&server)
         .await;
 
@@ -204,7 +206,9 @@ async fn internal_install_alpha_rollback_pointer_resolves_correctly() {
     // Semver considers 0.2.8-alpha.1 < 0.2.8 but > 0.2.7
     Mock::given(method("GET"))
         .and(path(format!("/fuigo-0.2.8-alpha.1-{platform}")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"#!/bin/sh\nexit 0\n".to_vec()))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_bytes(common::SELF_VERSION_SCRIPT.to_vec()),
+        )
         .mount(&server)
         .await;
 
@@ -244,7 +248,9 @@ async fn internal_install_alpha_user_gets_newer_stable_after_stable_passes_alpha
         .await;
     Mock::given(method("GET"))
         .and(path(format!("/fuigo-0.2.7-{platform}")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"#!/bin/sh\nexit 0\n".to_vec()))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_bytes(common::SELF_VERSION_SCRIPT.to_vec()),
+        )
         .mount(&server)
         .await;
 

@@ -61,7 +61,8 @@ const CONTEXT: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verbatim {
     /// `rewind_points.jsonl`, its pre-rewind copy and the rewind journal (coordinator decision: `/rewind` copies stay
-    /// verbatim; the journal fingerprints these exact bytes for kill recovery).
+    /// verbatim; the journal fingerprints these exact bytes for kill recovery), and the `shell_snapshots/` tree store at
+    /// any depth (F3: git's private index and zlib objects of verbatim project files, which a byte edit would corrupt).
     RewindStore,
     /// The always-allow grant stores under `sessions/<cwd>/` (coordinator decision: a grant is matched byte for byte, so
     /// redacting it would make an approved command prompt again).
@@ -86,6 +87,7 @@ impl Verbatim {
             {
                 Some(Self::RewindStore)
             }
+            "shell_snapshots" if parts.next().is_some() => Some(Self::RewindStore),
             "images" | "videos" | "downloads" if parts.next().is_some() => Some(Self::Media),
             _ => None,
         }
@@ -143,13 +145,13 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 
 /// One generation of the set, indexed once (design test 11: the index is cached per generation).
 struct Snapshot {
-    index: Index<'static>,
+    index: Index<&'static str>,
     /// The spellings with their own truncated-prefix floors ([`MIN_TRUNCATED_PREFIX_CHARS`]): a held prefix this long is
     /// replaced when a stream finishes.
-    cut: Vec<Spelling<'static>>,
+    cut: Vec<Spelling<&'static str>>,
     cut_tails: CutOffTails,
     /// The spellings with the [`HOLD_CHARS`] floor: a stream holds back a suffix that begins one of these.
-    hold: Vec<Spelling<'static>>,
+    hold: Vec<Spelling<&'static str>>,
     hold_tails: CutOffTails,
     /// Whether a spelling holds a space (the percent view that reads `+` as a space is then searched too).
     plus: bool,
@@ -250,6 +252,7 @@ pub fn record(value: &str) {
             state.entries.push(entry);
         }
         state.cached = None;
+        crate::next_generation();
         let warn = state.entries.len() > WARN_PAST && !state.warned;
         state.warned |= warn;
         warn
@@ -291,6 +294,7 @@ fn record_raw(bytes: &[u8]) {
     }
     state.raw.push(Box::leak(bytes.to_vec().into_boxed_slice()));
     state.cached = None;
+    crate::next_generation();
 }
 
 /// `value` as it reads inside a JSON string, without the quotes.
@@ -367,12 +371,12 @@ fn snapshot() -> Option<Arc<Snapshot>> {
     if let Some(cached) = &state.cached {
         return Some(cached.clone());
     }
-    let cut: Vec<Spelling<'static>> = state
+    let cut: Vec<Spelling<&'static str>> = state
         .entries
         .iter()
         .flat_map(|entry| entry.spellings())
         .collect();
-    let hold: Vec<Spelling<'static>> = cut
+    let hold: Vec<Spelling<&'static str>> = cut
         .iter()
         .map(|s| Spelling {
             // A value's own floor (eight chars) becomes HOLD_CHARS; a base64 form's floor scales the same way.
@@ -422,7 +426,7 @@ pub fn clear_for_tests() {
 // ---- whole files and records ----------------------------------------------------------------------------------------
 
 /// Every match of a recorded spelling in `bytes`, sorted and merged. Allocates nothing when there is none.
-fn matches(index: &Index<'_>, bytes: &[u8]) -> Vec<(usize, usize)> {
+fn matches(index: &Index<&str>, bytes: &[u8]) -> Vec<(usize, usize)> {
     let mut found: Vec<(usize, usize)> = Vec::new();
     index.for_each_match(bytes, true, &mut |start, end| {
         found.push((start, end));
@@ -960,7 +964,7 @@ fn decode(src: &[u8], map: &[usize], level: Level) -> (Vec<u8>, Vec<usize>) {
 /// is an escape cut off by the write boundary. `earliest` is lowered to where such a beginning starts, unclamped: the
 /// context must keep that span, or a later write cannot see the value whole (Astra code review round 3, High 2).
 fn live_start(
-    spellings: &[Spelling<'_>],
+    spellings: &[Spelling<&str>],
     tails: &CutOffTails,
     plus: bool,
     buf: &[u8],

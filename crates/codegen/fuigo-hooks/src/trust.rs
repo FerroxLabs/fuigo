@@ -61,6 +61,24 @@ pub enum HookSkipReason {
     UserDisabled,
     /// `allow_managed_hooks_only` is pinned by managed policy and the hook is not managed policy.
     ManagedOnly,
+    /// A folder contributed the hook and that folder is not trusted now.
+    FolderUntrusted,
+}
+
+static FOLDER_TRUST: std::sync::OnceLock<fn(&Path) -> bool> = std::sync::OnceLock::new();
+
+/// Hand over the folder-trust verdict (the one project hooks are loaded on). This crate cannot depend on its host, so
+/// the host gives it once at startup; a later call changes nothing.
+pub fn install_folder_trust(f: fn(&Path) -> bool) {
+    let _ = FOLDER_TRUST.set(f);
+}
+
+/// Whether a folder contributed `spec` and that folder is not trusted at this moment. The verdict is read for a
+/// folder's hook only; without a host that decides trust there is none.
+fn folder_untrusted(spec: &crate::config::HookSpec) -> bool {
+    spec.folder
+        .as_deref()
+        .is_some_and(|folder| FOLDER_TRUST.get().is_some_and(|trusted| !trusted(folder)))
 }
 
 /// The note shown when a hook is refused because `FUIGO_MANAGED_HOOKS_ONLY` is on for this process.
@@ -160,8 +178,10 @@ impl DisabledHooks {
         if self.managed_only {
             return Some(HookSkipReason::ManagedOnly);
         }
-        (!spec.enabled || self.unreadable || self.names_disable(spec))
-            .then_some(HookSkipReason::UserDisabled)
+        if !spec.enabled || self.unreadable || self.names_disable(spec) {
+            return Some(HookSkipReason::UserDisabled);
+        }
+        folder_untrusted(spec).then_some(HookSkipReason::FolderUntrusted)
     }
 
     /// The file disables `spec`: its own per-repo line, or (project hooks only) a legacy bare `project/<name>` line,

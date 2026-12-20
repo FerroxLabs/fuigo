@@ -64,26 +64,40 @@ impl DeferredStartupActions {
 ///
 /// `new_cwd` is the write namespace for the child (parent session cwd when
 /// cross-cwd); preflight must use the same path via [`effective_fork_new_cwd`].
+/// `target_prompt_index` is the 0-based inclusive last prompt to keep (`/fork --at N` sends `N - 1`).
 pub fn fork_session_params(
     parent_session_id: &str,
     parent_cwd: &Path,
     new_session_id: Option<&str>,
     parent_is_worktree: bool,
+    target_prompt_index: Option<usize>,
+    pinned_local: bool,
 ) -> serde_json::Value {
     let parent_cwd_str = parent_cwd.to_string_lossy().into_owned();
-    let source_cwd = fuigo_shell::session::resolve_local_session_any_cwd(parent_session_id)
-        .unwrap_or_else(|| parent_cwd_str.clone());
+    let source_cwd = if pinned_local {
+        parent_cwd_str.clone()
+    } else {
+        fuigo_shell::session::resolve_local_session_any_cwd(parent_session_id)
+            .unwrap_or_else(|| parent_cwd_str.clone())
+    };
     let mut payload = serde_json::json!({
         "sourceSessionId": parent_session_id,
         "sourceCwd": source_cwd,
         "newCwd": parent_cwd_str.clone(),
         "sessionKind": "fork",
     });
+    if pinned_local {
+        payload["_meta"][fuigo_shell::session::persistence::PINNED_LOCAL_RESUME_META] =
+            serde_json::Value::Bool(true);
+    }
     if let Some(nid) = new_session_id {
         payload["newSessionId"] = serde_json::Value::String(nid.to_string());
     }
     if parent_is_worktree {
         payload["sourceWorkspaceDir"] = serde_json::Value::String(parent_cwd_str);
+    }
+    if let Some(i) = target_prompt_index {
+        payload["targetPromptIndex"] = serde_json::json!(i);
     }
     payload
 }
@@ -178,8 +192,6 @@ pub enum SessionStartupIntent {
 pub enum StartupFlagError {
     /// `--session-id` with resume, continue, or load without `--fork-session`.
     SessionIdRequiresFork,
-    /// `--fork-session` without resume, continue, or load.
-    ForkRequiresResumeOrContinue,
     /// `--fork-session` with `--worktree` (not supported yet).
     ForkWithWorktree,
 }
@@ -191,9 +203,6 @@ impl std::fmt::Display for StartupFlagError {
                     f,
                     "Error: --session-id can only be used with --continue or --resume if --fork-session is also specified."
                 )
-            }
-            Self::ForkRequiresResumeOrContinue => {
-                write!(f, "Error: --fork-session requires --resume or --continue.")
             }
             Self::ForkWithWorktree => {
                 write!(
@@ -228,29 +237,19 @@ pub fn session_startup_intent_from_flags(
     if f.fork_session && f.has_worktree {
         return Err(StartupFlagError::ForkWithWorktree);
     }
-    if f.fork_session && !has_resume_or_continue {
-        return Err(StartupFlagError::ForkRequiresResumeOrContinue);
+    if f.fork_session && has_resume_or_continue {
+        return Ok(SessionStartupIntent::ForkFrom {
+            source_session_id: f.resume_session_id.map(str::to_owned),
+            most_recent_for_cwd: most_recent && !has_resume_id,
+            new_session_id: f.session_id.map(str::to_owned),
+        });
     }
     if let Some(sid) = f.session_id {
-        if has_resume_or_continue && !f.fork_session {
+        if has_resume_or_continue {
             return Err(StartupFlagError::SessionIdRequiresFork);
-        }
-        if f.fork_session {
-            return Ok(SessionStartupIntent::ForkFrom {
-                source_session_id: f.resume_session_id.map(|s| s.to_owned()),
-                most_recent_for_cwd: most_recent && !has_resume_id,
-                new_session_id: Some(sid.to_owned()),
-            });
         }
         return Ok(SessionStartupIntent::NewWithId {
             session_id: sid.to_owned(),
-        });
-    }
-    if f.fork_session {
-        return Ok(SessionStartupIntent::ForkFrom {
-            source_session_id: f.resume_session_id.map(|s| s.to_owned()),
-            most_recent_for_cwd: most_recent && !has_resume_id,
-            new_session_id: None,
         });
     }
     if let Some(id) = f.resume_session_id {
@@ -386,19 +385,21 @@ pub enum MaterializedStartup {
         suppress_code_restore: bool,
     },
 }
-/// Whether materialization may resolve a non-id resume arg by title locally.
+/// Which lookups materialization may perform after sandbox selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TitleResolution {
+pub enum TitleResolution<'a> {
     /// No pre-sandbox pin ran (direct callers, tests): materialization owns title selection.
     Allowed,
     /// The composition root already pinned (or definitively missed) the target before the irreversible OS sandbox.
     /// Re-selecting by title here would race a concurrent rename or create and resume a session whose persisted profile was never checked.
     /// A pinned id that vanished must also never be reinterpreted as a title.
     PinnedPreSandbox,
+    /// The id must open from this project, with no lookup of another source.
+    PinnedLocal(&'a str),
 }
 /// Context for [`materialize_startup`] (interactive vs headless share this).
 #[derive(Debug, Clone, Copy)]
-pub struct MaterializeCtx {
+pub struct MaterializeCtx<'a> {
     /// When true, skip process-cwd preflight for `NewWithId` (worktree create checks the final session cwd later).
     pub has_worktree: bool,
     /// When true, attempt remote restore if the session is not on disk.
@@ -407,7 +408,7 @@ pub struct MaterializeCtx {
     /// Always `false` without the optional feature; setting it anyway errors rather than silently falling back to disk.
     pub chat_mode: bool,
     /// See [`TitleResolution`]; carried from the pre-sandbox pin outcome.
-    pub title_resolution: TitleResolution,
+    pub title_resolution: TitleResolution<'a>,
     /// CLI `--restore-code`. Remote codebase restore is never applied in-place; this flag either defers to `--worktree` or refuses the in-place path.
     pub restore_code: bool,
     /// Which rows a most-recent resume may select.
@@ -417,16 +418,18 @@ pub struct MaterializeCtx {
     /// Headless keeps stdout as JSON or NDJSON and uses stderr instead.
     pub restore_progress_on_stdout: bool,
 }
-impl MaterializeCtx {
+impl<'a> MaterializeCtx<'a> {
     pub const fn default_allow_remote_restore() -> bool {
         false
     }
-    pub fn from_pager_args(args: &PagerArgs) -> Self {
+    pub fn from_pager_args(args: &'a PagerArgs) -> Self {
         Self {
             has_worktree: args.worktree.is_some(),
             allow_remote_restore: Self::default_allow_remote_restore(),
             chat_mode: args.chat(),
-            title_resolution: if args.resume_target_pinned {
+            title_resolution: if let Some(cwd) = args.pinned_local_resume_cwd.as_deref() {
+                TitleResolution::PinnedLocal(cwd)
+            } else if args.resume_target_pinned {
                 TitleResolution::PinnedPreSandbox
             } else {
                 TitleResolution::Allowed
@@ -451,17 +454,49 @@ async fn most_recent_session_id(
     cwd: &str,
     selection: RecentSessionSelection,
 ) -> anyhow::Result<(String, Option<String>)> {
-    let summaries = fuigo_shell::session::persistence::list_summaries(Some(cwd)).await?;
-    let first = summaries
-        .iter()
-        .find(|summary| selection.admits(summary) && !summary.is_unused_optimistic_husk())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "No session found for current directory. \
-                 Use 'fuigo' to start a new session."
-            )
-        })?;
+    let cwd = cwd.to_owned();
+    let first =
+        tokio::task::spawn_blocking(move || select_local_resume(&cwd, selection, None)).await??;
     Ok((first.info.id.to_string(), first.display_title_opt()))
+}
+
+pub(crate) fn select_local_resume(
+    cwd: &str,
+    selection: RecentSessionSelection,
+    rank: Option<&str>,
+) -> anyhow::Result<fuigo_shell::session::persistence::Summary> {
+    let (summaries, skipped) =
+        fuigo_shell::session::persistence::recent_local_summaries_for_cwd_sync(cwd, selection)?;
+    let index = match rank {
+        Some(rank) => rank.parse::<usize>().ok().and_then(|n| n.checked_sub(1)),
+        None => Some(0),
+    };
+    let count = summaries.len();
+    let Some(selected) = index.and_then(|index| summaries.into_iter().nth(index)) else {
+        if let Some(rank) = rank {
+            if skipped > 0 {
+                anyhow::bail!(
+                    "Cannot resume -{rank}: only {count} usable sessions in this folder. Skipped unreadable session summaries ({skipped})."
+                );
+            }
+            anyhow::bail!("Cannot resume -{rank}: only {count} sessions in this folder");
+        }
+        if skipped > 0 {
+            anyhow::bail!(
+                "No usable session found for current directory. Skipped unreadable session summaries ({skipped})."
+            );
+        }
+        anyhow::bail!(
+            "No session found for current directory. \
+             Use 'fuigo' to start a new session."
+        );
+    };
+    if skipped > 0 {
+        fuigo_tty_utils::cli_eprintln!(
+            "Warning: skipped unreadable session summaries ({skipped})."
+        );
+    }
+    Ok(selected)
 }
 /// `AuthManager` for direct grok.com calls made outside the agent (pre-ACP `--continue` conversation listing, the GCS restore effect).
 /// Wires the auth-provider refresher before the first `auth()`.
@@ -503,7 +538,7 @@ pub fn ensure_session_id_available(session_id: &str, cwd: &str) -> anyhow::Resul
 }
 /// Materialize CLI intent into a concrete startup plan (I/O + remote restore).
 pub async fn materialize_startup(
-    ctx: MaterializeCtx,
+    ctx: MaterializeCtx<'_>,
     intent: SessionStartupIntent,
 ) -> anyhow::Result<MaterializedStartup> {
     let cwd = std::env::current_dir()
@@ -514,7 +549,7 @@ pub async fn materialize_startup(
 }
 /// Same as [`materialize_startup`] but with an explicit process cwd (tests, headless).
 pub async fn materialize_startup_for_cwd(
-    ctx: MaterializeCtx,
+    ctx: MaterializeCtx<'_>,
     intent: SessionStartupIntent,
     cwd: &str,
 ) -> anyhow::Result<MaterializedStartup> {
@@ -636,10 +671,20 @@ struct ResolvedExisting {
 }
 /// Resolve an existing session for strict resume (local, any-cwd, remote, or worktree defer).
 async fn resolve_existing_session(
-    ctx: MaterializeCtx,
+    ctx: MaterializeCtx<'_>,
     session_id: &str,
     cwd: &str,
 ) -> anyhow::Result<ResolvedExisting> {
+    if let TitleResolution::PinnedLocal(project) = ctx.title_resolution {
+        fuigo_shell::session::persistence::check_pinned_local_resume(session_id, project)?;
+        return Ok(ResolvedExisting {
+            id: session_id.to_owned(),
+            original_cwd: Some(PathBuf::from(project)),
+            title: None,
+            deferred_local_miss: false,
+            suppress_code_restore: false,
+        });
+    }
     if let Some(local_id) = fuigo_shell::session::resolve_local_session(session_id, cwd) {
         tracing::info!(session_id = %session_id, local_id = %local_id, "Session found locally");
         if !in_place_restore_code_allowed(ctx.restore_code, ctx.has_worktree, session_id, &local_id)
@@ -780,7 +825,7 @@ pub(crate) fn in_place_restore_code_allowed(
     }
     requested_id == resolved_id
 }
-pub(crate) fn plan_remote_miss(ctx: MaterializeCtx, arg_is_uuid: bool) -> RemoteMissPlan {
+pub(crate) fn plan_remote_miss(ctx: MaterializeCtx<'_>, arg_is_uuid: bool) -> RemoteMissPlan {
     if ctx.has_worktree {
         return RemoteMissPlan::DeferToWorktree {
             deferred_local_miss: !arg_is_uuid,
@@ -1243,11 +1288,21 @@ mod tests {
         );
     }
     #[test]
-    fn intent_fork_alone_errors() {
-        let err = parse(&["fuigo", "--fork-session"])
-            .session_startup_intent()
-            .unwrap_err();
-        assert_eq!(err, StartupFlagError::ForkRequiresResumeOrContinue);
+    fn fork_session_alone_starts_new_session() {
+        assert_eq!(
+            parse(&["fuigo", "--fork-session"]).session_startup_intent(),
+            Ok(SessionStartupIntent::NewAuto)
+        );
+    }
+    #[test]
+    fn fork_session_alone_with_session_id_is_new_with_id() {
+        let id = "aaaaaaaa-1111-2222-3333-444444444444";
+        assert_eq!(
+            parse(&["fuigo", "--fork-session", "--session-id", id]).session_startup_intent(),
+            Ok(SessionStartupIntent::NewWithId {
+                session_id: id.into()
+            })
+        );
     }
     #[test]
     fn intent_fork_with_worktree_errors() {
@@ -1291,7 +1346,7 @@ mod tests {
     #[test]
     fn fork_session_params_sets_new_session_id_and_workspace_dir() {
         let cwd = PathBuf::from("/wt");
-        let p = fork_session_params("parent-1", &cwd, Some("child-uuid"), true);
+        let p = fork_session_params("parent-1", &cwd, Some("child-uuid"), true, None, false);
         assert_eq!(p["sourceSessionId"], "parent-1");
         assert_eq!(p["newCwd"], "/wt");
         assert_eq!(p["newSessionId"], "child-uuid");
@@ -1301,9 +1356,16 @@ mod tests {
     #[test]
     fn fork_session_params_omits_workspace_dir_when_not_worktree() {
         let cwd = PathBuf::from("/proj");
-        let p = fork_session_params("parent-1", &cwd, None, false);
+        let p = fork_session_params("parent-1", &cwd, None, false, None, false);
         assert!(p.get("sourceWorkspaceDir").is_none());
         assert!(p.get("newSessionId").is_none());
+        assert!(p.get("targetPromptIndex").is_none());
+    }
+    #[test]
+    fn fork_session_params_carries_target_prompt_index() {
+        let cwd = PathBuf::from("/proj");
+        let p = fork_session_params("parent-1", &cwd, None, false, Some(1), false);
+        assert_eq!(p["targetPromptIndex"], 1);
     }
     #[test]
     fn fork_response_parses_nested_and_top_level_id() {
@@ -1333,7 +1395,7 @@ mod tests {
         };
         assert_ne!(load, nid);
     }
-    fn chat_ctx() -> MaterializeCtx {
+    fn chat_ctx() -> MaterializeCtx<'static> {
         MaterializeCtx {
             has_worktree: false,
             allow_remote_restore: true,
@@ -1372,6 +1434,237 @@ mod tests {
                 .recent_session_selection,
             RecentSessionSelection::Any,
         );
+    }
+    #[serial_test::serial(FUIGO_HOME)]
+    #[tokio::test]
+    async fn ranked_resume_checks_the_local_summary_and_never_uses_another_project() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let mut fx = crate::test_util::FuigoHomeFixture::new();
+        let cwd = fx.cwd_str();
+        let other = format!("{cwd}/other");
+        fx.write_summary(
+            &cwd,
+            "stale",
+            serde_json::json!({
+                "info": {"id": "foreign", "cwd": cwd},
+                "updated_at": "2026-07-02T00:00:00Z",
+            }),
+        );
+        fx.write_summary(&other, "foreign", serde_json::json!({}));
+        fx.write_summary(
+            &cwd,
+            "local",
+            serde_json::json!({"sandbox_profile": "strict"}),
+        );
+        let explicit = parse(&["fuigo", "-r", "foreign"]);
+        assert!(matches!(
+            materialize_startup_for_cwd(
+                MaterializeCtx::from_pager_args(&explicit),
+                explicit.session_startup_intent().unwrap(),
+                &cwd,
+            )
+            .await
+            .unwrap(),
+            MaterializedStartup::Resume { original_cwd: Some(path), .. } if path == Path::new(&other)
+        ));
+
+        let mut resume = parse(&["fuigo", "--resume=-1"]);
+        let mut fork = parse(&["fuigo", "--resume=-1", "--fork-session"]);
+        for args in [&mut resume, &mut fork] {
+            args.pin_local_resume_target_for_cwd(Some(&cwd)).unwrap();
+            assert_eq!(args.session_to_resume(), Some("local"));
+            assert_eq!(
+                args.saved_resume_profile_for_cwd(Some(&cwd)).as_deref(),
+                Some("strict")
+            );
+        }
+
+        fx.remove_session(&cwd, "local");
+        fx.write_summary(&other, "local", serde_json::json!({}));
+        for args in [&resume, &fork] {
+            let err = materialize_startup_for_cwd(
+                MaterializeCtx::from_pager_args(args),
+                args.session_startup_intent().unwrap(),
+                &cwd,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("no longer available in the selected project"),
+                "{err}"
+            );
+        }
+    }
+
+    fn without_root_file_access<T>(f: impl FnOnce() -> T) -> T {
+        #[cfg(target_os = "linux")]
+        let _reset = {
+            struct Reset(libc::uid_t);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    // SAFETY: restore the calling thread's original filesystem identity.
+                    unsafe { libc::setfsuid(self.0) };
+                }
+            }
+            // SAFETY: only the calling thread's filesystem identity changes.
+            Reset(unsafe { libc::setfsuid(65534) } as libc::uid_t)
+        };
+        f()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn unreadable_summary(cwd: &str, id: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let home = fuigo_config::fuigo_home();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = fuigo_config::sessions_root()
+            .join(fuigo_config::encode_cwd_dirname(cwd))
+            .join(id)
+            .join("summary.json");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        path
+    }
+
+    #[cfg(target_os = "linux")]
+    #[serial_test::serial(FUIGO_HOME)]
+    #[test]
+    fn rank_and_continue_keep_strict_despite_an_unreadable_summary() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let mut fx = crate::test_util::FuigoHomeFixture::new();
+        let cwd = fx.cwd_str();
+        fx.write_summary(&cwd, "unreadable", serde_json::json!({}));
+        let unreadable = unreadable_summary(&cwd, "unreadable");
+        fx.write_summary(
+            &cwd,
+            "usable",
+            serde_json::json!({"sandbox_profile": "strict"}),
+        );
+        let mut args = [
+            parse(&["fuigo", "--resume=-1"]),
+            parse(&["fuigo", "--continue"]),
+        ];
+        without_root_file_access(|| {
+            assert_eq!(
+                std::fs::read(&unreadable).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            for args in &mut args {
+                args.pin_local_resume_target_for_cwd(Some(&cwd)).unwrap();
+            }
+        });
+        fx.write_summary(
+            &cwd,
+            "usable",
+            serde_json::json!({"sandbox_profile": "workspace"}),
+        );
+        for args in &args {
+            assert_eq!(
+                args.saved_resume_profile_for_cwd(Some(&cwd)).as_deref(),
+                Some("strict")
+            );
+        }
+    }
+
+    #[serial_test::serial(FUIGO_HOME)]
+    #[test]
+    fn continue_distinguishes_unreadable_entries_from_an_empty_folder() {
+        let skipped = if cfg!(target_os = "linux") { 4 } else { 2 };
+        let warning = format!("Warning: skipped unreadable session summaries ({skipped}).");
+        let name = std::thread::current().name().unwrap().to_owned();
+        if std::env::var("FUIGO_TEST_OWN_PROCESS").as_deref() != Ok(name.as_str()) {
+            let output = fuigo_test_support::env::child_command()
+                .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+                .env("FUIGO_TEST_OWN_PROCESS", &name)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stdout}\n{stderr}");
+            assert_eq!(
+                stderr
+                    .lines()
+                    .filter(|line| line.contains("Warning: skipped unreadable session summaries"))
+                    .collect::<Vec<_>>(),
+                [warning.as_str()]
+            );
+            assert!(
+                stderr.find(&warning).unwrap()
+                    < stderr.find("finished pre-sandbox selection").unwrap()
+            );
+            return;
+        }
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        runtime.enable_all();
+        #[cfg(target_os = "linux")]
+        runtime.on_thread_start(|| {
+            // SAFETY: only this test runtime's blocking thread loses root file access.
+            unsafe { libc::setfsuid(65534) };
+        });
+        runtime.build().unwrap().block_on(async {
+        let mut fx = crate::test_util::FuigoHomeFixture::new();
+        let cwd = fx.cwd_str();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(fuigo_config::fuigo_home(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let selection = RecentSessionSelection::Interactive;
+        let empty = most_recent_session_id(&cwd, selection).await.unwrap_err();
+        assert!(empty.to_string().contains("No session found"));
+        fx.write_summary(&cwd, "hidden", serde_json::json!({"hidden": true}));
+        fx.write_summary(
+            &cwd,
+            "batch",
+            serde_json::json!({"session_kind": "headless"}),
+        );
+        fx.write_summary(
+            &cwd,
+            "unused",
+            serde_json::json!({"num_messages": 0, "session_summary": ""}),
+        );
+        let filtered = most_recent_session_id(&cwd, selection).await.unwrap_err();
+        assert_eq!(filtered.to_string(), empty.to_string());
+        fx.write_summary(&cwd, "broken", serde_json::json!({"info": null}));
+        fx.write_summary(
+            &cwd,
+            "also-broken",
+            serde_json::json!({"num_messages": null}),
+        );
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fx.write_summary(&cwd, "unreadable", serde_json::json!({}));
+            let unreadable = unreadable_summary(&cwd, "unreadable");
+            fx.write_summary(&cwd, "unsearchable", serde_json::json!({}));
+            let unsearchable = unreadable.parent().unwrap().with_file_name("unsearchable");
+            std::fs::set_permissions(&unsearchable, std::fs::Permissions::from_mode(0o644)).unwrap();
+            without_root_file_access(|| {
+                assert_eq!(std::fs::read(unreadable).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+                assert_eq!(std::fs::symlink_metadata(unsearchable.join("summary.json")).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+            });
+        }
+        let corrupt = fuigo_config::sessions_root().join(fuigo_config::encode_cwd_dirname(&cwd)).join("broken/summary.json");
+        let before = std::fs::read(&corrupt).unwrap();
+        let error = most_recent_session_id(&cwd, selection).await.unwrap_err();
+        assert!(error.to_string().contains("unreadable"), "{error}");
+        assert!(error.to_string().contains(&format!("({skipped})")), "{error}");
+        fx.write_summary(&cwd, "usable", serde_json::json!({}));
+        let mut args = parse(&["fuigo", "--continue"]);
+        without_root_file_access(|| args.pin_local_resume_target_for_cwd(Some(&cwd))).unwrap();
+        fuigo_tty_utils::cli_eprintln!("finished pre-sandbox selection");
+        let out = materialize_startup_for_cwd(
+            MaterializeCtx::from_pager_args(&args),
+            args.session_startup_intent().unwrap(),
+            &cwd,
+        ).await.unwrap();
+        assert!(matches!(out, MaterializedStartup::Resume { session_id, .. } if session_id == "usable"));
+        assert_eq!(std::fs::read(corrupt).unwrap(), before);
+        });
     }
     #[serial_test::serial(FUIGO_HOME)]
     #[tokio::test]
@@ -1534,17 +1827,12 @@ mod tests {
             MaterializeCtx::from_pager_args(&parse(&["fuigo", "-r", "abc", "--restore-code"]))
                 .restore_code
         );
-        let wt = MaterializeCtx::from_pager_args(&parse(&[
-            "fuigo",
-            "-r",
-            "abc",
-            "--restore-code",
-            "--worktree",
-        ]));
+        let args = parse(&["fuigo", "-r", "abc", "--restore-code", "--worktree"]);
+        let wt = MaterializeCtx::from_pager_args(&args);
         assert!(wt.restore_code);
         assert!(wt.has_worktree);
     }
-    fn remote_miss_ctx(restore_code: bool, has_worktree: bool) -> MaterializeCtx {
+    fn remote_miss_ctx(restore_code: bool, has_worktree: bool) -> MaterializeCtx<'static> {
         MaterializeCtx {
             has_worktree,
             allow_remote_restore: true,
@@ -1937,7 +2225,7 @@ mod tests {
     mod resume_by_title {
         use super::*;
         use crate::test_util::FuigoHomeFixture;
-        fn local_ctx() -> MaterializeCtx {
+        fn local_ctx() -> MaterializeCtx<'static> {
             MaterializeCtx {
                 has_worktree: false,
                 allow_remote_restore: false,

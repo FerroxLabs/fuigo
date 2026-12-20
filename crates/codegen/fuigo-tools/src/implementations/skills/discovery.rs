@@ -454,6 +454,9 @@ pub struct ParsedFrontmatter {
     pub allowed_tools: Option<Vec<String>>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub context: Option<String>,
+    pub agent: Option<String>,
+    pub background: bool,
     pub user_invocable: bool,
     pub disable_model_invocation: bool,
     pub when_to_use: Option<String>,
@@ -701,6 +704,9 @@ pub fn parse_skill_frontmatter(
         allowed_tools: coerce_tool_list(frontmatter.get("allowed-tools")),
         model: coerce_to_string(frontmatter.get("model")),
         effort: coerce_to_string(frontmatter.get("effort")),
+        context: coerce_to_string(frontmatter.get("context")),
+        agent: coerce_to_string(frontmatter.get("agent")),
+        background: parse_boolean_frontmatter(frontmatter.get("background")),
         // Absent `user-invocable` defaults to true; `disable-model-invocation` to false.
         user_invocable: frontmatter
             .get("user-invocable")
@@ -879,6 +885,9 @@ pub fn parse_skill_files_in(
                             allowed_tools: None,
                             model: None,
                             effort: None,
+                            context: None,
+                            agent: None,
+                            background: false,
                             user_invocable: true,
                             disable_model_invocation: false,
                             when_to_use: None,
@@ -904,6 +913,9 @@ pub fn parse_skill_files_in(
                             allowed_tools: None,
                             model: None,
                             effort: None,
+                            context: None,
+                            agent: None,
+                            background: false,
                             user_invocable: true,
                             disable_model_invocation: false,
                             when_to_use: None,
@@ -973,6 +985,9 @@ pub fn parse_skill_files_in(
                 allowed_tools: parsed.allowed_tools,
                 model: parsed.model,
                 effort: parsed.effort,
+                context: parsed.context,
+                agent: parsed.agent,
+                background: parsed.background,
                 user_invocable: parsed.user_invocable,
                 disable_model_invocation: parsed.disable_model_invocation,
                 when_to_use: parsed.when_to_use,
@@ -1118,6 +1133,18 @@ mod tests {
         std::fs::write(skill_dir.join("SKILL.md"), content).unwrap();
         let mut skills = parse_skill_files(vec![(skill_dir.join("SKILL.md"), SkillScope::Local)]);
         skills.pop().unwrap()
+    }
+
+    #[test]
+    fn context_fork_and_background_parse() {
+        let skill = parse_one(
+            "review",
+            "---\nname: review\ncontext: fork\nagent: explore\nbackground: true\n---\nReview",
+        );
+        let info = serde_json::to_value(skill).unwrap();
+        assert_eq!(info["context"], "fork");
+        assert_eq!(info["agent"], "explore");
+        assert_eq!(info["background"], true);
     }
 
     #[test]

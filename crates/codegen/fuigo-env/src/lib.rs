@@ -29,6 +29,11 @@ pub struct FuigoBuildEndpoints {
 /// Empty means the corresponding feature is off until an operator sets the
 /// matching `FUIGO_*` override. Do not repoint these at FluxRouter: it is an
 /// inference gateway, not a relay or an asset host.
+///
+/// `relay_ws_url` is the ACP agent relay (`--fuigo-ws-url`, `agent/relay.rs`), not
+/// phone Remote. The Murage Remote relay is a separate endpoint compiled into
+/// `fuigo-shell/src/phone/link.rs` (`RELAY_WSS`, gated by `phone::RELAY_URL`); no
+/// value here, no `FUIGO_*` override and no config layer can set or redirect it.
 const PRODUCTION_ENDPOINTS: FuigoBuildEndpoints = FuigoBuildEndpoints {
     cli_chat_proxy_base_url: "",
     asset_server_url: "",

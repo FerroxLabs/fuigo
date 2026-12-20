@@ -525,6 +525,13 @@ async fn run_persistent_agent(
             .unwrap_or_else(crate::agent::init::exit_on_config_error),
     );
     agent.models_manager.spawn_background_refresh();
+    // F2-SHARE: this host closes the pool on every exit below; a drop on unwind kills shared children.
+    let share = crate::agent::HostShare::new();
+    agent.set_share_pool(share.pool());
+    // F1 lane A: `fuigo agent serve` is listed and stoppable from same-user dashboards; no driver, so its sessions are
+    // never admitted for inbound messages.
+    crate::peer_inbox::host::arm_peer_host();
+    agent.serve_session_registry();
 
     let relay_dest: RelayDest = Rc::new(RefCell::new(None));
 
@@ -547,6 +554,7 @@ async fn run_persistent_agent(
 
     info!("Agent thread: connection channel closed, exiting");
     agent_cancel.cancel();
+    share.close().await;
 }
 
 /// Set up a new ACP connection for a WebSocket connection, reusing the existing MvpAgent.

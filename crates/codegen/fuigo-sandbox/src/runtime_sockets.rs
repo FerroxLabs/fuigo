@@ -228,10 +228,24 @@ pub(crate) fn materialize_runtime_socket_deny_paths_from(
             Err(error) => return Err(with_context(error)),
         };
         if metadata.file_type().is_symlink() {
-            return Err(with_context(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "endpoint is a symlink",
-            )));
+            // W-SEC-19 (OrbStack, Docker Desktop): mask the socket the link names, and on macOS the link too. On Linux
+            // bwrap gets only the resolved target (R-82): it cannot mount over a link path, and a connect through the
+            // link reaches the masked target. A dangling link reaches nothing.
+            let target = match dunce::canonicalize(&path) {
+                Ok(target) => target,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(with_context(error)),
+            };
+            #[cfg(target_os = "linux")]
+            let masked = [target];
+            #[cfg(not(target_os = "linux"))]
+            let masked = [path, target];
+            for path in masked {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+            continue;
         }
         if !paths.contains(&path) {
             paths.push(path);
@@ -342,6 +356,13 @@ fn decode_bwrap_runtime_socket_denies_with_policy(
 
 fn runtime_socket_policy_contains(policy: &[PathBuf], handed: &Path) -> io::Result<bool> {
     if policy.iter().any(|candidate| candidate == handed) {
+        return Ok(true);
+    }
+    // W-SEC-19: the socket a policy entry links to; a handed path still names only what a static entry resolves to.
+    if policy.iter().any(|candidate| {
+        std::fs::symlink_metadata(candidate).is_ok_and(|meta| meta.file_type().is_symlink())
+            && dunce::canonicalize(candidate).is_ok_and(|target| target == handed)
+    }) {
         return Ok(true);
     }
     let Some(handed_file_name) = handed.file_name() else {

@@ -39,7 +39,8 @@ impl ScrollbackState {
         let mut current_start: Option<usize> = None;
 
         for (i, entry) in self.entries.values().enumerate() {
-            if matches!(entry.block, RenderBlock::UserPrompt(_)) {
+            // A mid-turn interjection belongs to the enclosing turn: same definition as the shell numbering and /fork --at
+            if matches!(&entry.block, RenderBlock::UserPrompt(b) if !b.is_interjection) {
                 // Close previous turn
                 if let Some(start) = current_start {
                     self.turns.push(Turn {

@@ -162,6 +162,50 @@ fn assert_preserved_compaction_body(body: &serde_json::Value) {
     assert!(serialized.contains(FINAL_PROMPT_SENTINEL));
 }
 
+/// R-160: compaction opens its streams outside a receipt, and still tells Flux what they are for, on every route.
+#[tokio::test]
+async fn compaction_is_tagged_on_every_route() {
+    let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().fallback(move |headers: axum::http::HeaderMap| {
+        let _ = tx.send(headers.get("x-litellm-tags").cloned());
+        async { axum::http::StatusCode::BAD_REQUEST }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    for api_backend in [
+        ApiBackend::ChatCompletions,
+        ApiBackend::Responses,
+        ApiBackend::Messages,
+    ] {
+        let config = SamplerConfig {
+            flux_base_url: Some(base_url.clone()),
+            api_backend,
+            ..test_config(&base_url)
+        };
+        let _ = generate_session_compact(
+            image_compaction_history(),
+            0,
+            vec![],
+            vec![],
+            Client::new(config.clone()).unwrap(),
+            acp::SessionId::new("test-session"),
+            &config,
+            std::time::Duration::from_secs(30),
+            0,
+            crate::util::config::CompactionToolChoice::Auto,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            seen.recv().await.unwrap().unwrap(),
+            "fuigo-purpose:compaction,fuigo-agent:main"
+        );
+    }
+}
+
 fn test_config(base_url: &str) -> SamplerConfig {
     SamplerConfig {
         flux_base_url: None,
@@ -201,6 +245,7 @@ fn test_config(base_url: &str) -> SamplerConfig {
         header_injector: None,
         dispatch_gate: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
         rate_limit_retry_threshold: None,
         reasoning_summary: None,
     }

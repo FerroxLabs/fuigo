@@ -190,6 +190,9 @@ fn cold_load_repairs_a_1_0_35_browser_head() {
             )
             .await
             .expect("initialize");
+        // The heads below name the model, and the fetched model list renames it: it lands before the first load, not between.
+        let refresh = crate::agent::models::CatalogRefresh::Force;
+        assert!(agent.models_manager.refresh_catalog(refresh).await, "premise: the model list landed");
         let load = || acp::LoadSessionRequest::new(acp::SessionId::new(id), workdir.path().to_path_buf());
         let loaded = tokio::time::timeout(Duration::from_secs(120), agent.load_session(load()))
             .await

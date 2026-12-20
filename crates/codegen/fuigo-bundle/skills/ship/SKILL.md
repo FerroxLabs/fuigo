@@ -31,10 +31,10 @@ project or user `steward` skill overrides the bundled one, read that one instead
 ## 2. Commit, push, open the pull request
 
 1. On the default branch: create a new branch named after the change (`git switch -c <short-topic>`).
-2. Uncommitted work (`git status --porcelain`): before staging, list the files. If any name looks like a secret
+2. Uncommitted work (`git --no-pager status --porcelain`): before staging, list the files. If any name looks like a secret
    (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `credentials*`, `*secret*`), do not commit those files: leave them
    out, and say which ones you left out and why. Stage the rest, and write the commit message from what this session
-   changed and why (follow the repo's commit convention from AGENTS.md / CLAUDE.md or `git log`).
+   changed and why (follow the repo's commit convention from AGENTS.md / CLAUDE.md or `git --no-pager log`).
    Before committing, print one line `Committing <n> files to <branch>.`; before pushing, print
    `Pushing <branch> to <remote>.` Then go ahead: there is no confirmation prompt, the user can press Esc.
 3. Push: `git push -u origin <branch>` (never `--force`).
@@ -45,8 +45,10 @@ project or user `steward` skill overrides the bundled one, read that one instead
 ## 3. Review in this session
 
 Run the `review` skill on the PR at the effort given in the arguments (default `high`), i.e. follow its steps with
-the PR number as the target. For every finding you verified as real, fix it, run the relevant tests, commit and push.
-Do not post the findings as PR comments. Say in a few lines what you found and fixed.
+the PR number as the target. Fix every verified **Important** finding, and a **Pre-existing** finding only when it
+is on lines this pull request already changes; run the relevant tests, commit and push. Do not fix Nits or the other
+Pre-existing findings: list them, unfixed, in your summary. Do not post the findings as PR comments. Say in a few
+lines what you found and fixed.
 
 ## 4. Watch
 

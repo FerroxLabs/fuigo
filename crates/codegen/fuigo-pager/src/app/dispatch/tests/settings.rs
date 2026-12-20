@@ -1188,7 +1188,7 @@ fn every_setting_has_action_for_reset_arm() {
         }
     });
 }
-/// Every setting whose setter emits `Effect::PersistSetting` MUST have an `apply_setting_rollback` arm.
+/// Every setting that writes or clears an override MUST have an `apply_setting_rollback` arm.
 /// A failed disk write rolls back through it, and a missing arm silently diverges in-memory state from `config.toml`.
 /// Drives each setter (move away, then reset) to discover which keys actually persist, then asserts the rollback hits a real arm (not the catch-all).
 #[test]
@@ -1203,11 +1203,16 @@ fn every_persisting_setting_has_rollback_arm() {
             let mut app = test_app_with_agent();
             move_setting_away_from_default(&mut app, meta.key);
             for eff in dispatch(reset_action, &mut app) {
-                let Effect::PersistSetting {
+                let (Effect::PersistSetting {
                     key,
                     rollback_value,
                     ..
-                } = eff
+                }
+                | Effect::ClearSetting {
+                    key,
+                    rollback_value,
+                    ..
+                }) = eff
                 else {
                     continue;
                 };
@@ -1221,7 +1226,7 @@ fn every_persisting_setting_has_rollback_arm() {
                 assert_ne!(
                     toast.as_deref(),
                     Some(crate::app::dispatch::ROLLBACK_NO_ARM_TOAST),
-                    "Setting `{key}` emits Effect::PersistSetting but apply_setting_rollback has \
+                    "Setting `{key}` persists but apply_setting_rollback has \
                      no arm — a failed persist diverges in-memory state from config.toml. Add an arm.",
                 );
             }
@@ -1253,21 +1258,16 @@ fn clear_default_model_persists_but_keeps_live_current() {
         .models
         .set_current(id.clone(), None);
     let effects = dispatch(Action::ClearDefaultModel, &mut app);
-    assert_eq!(
-        effects.len(),
-        1,
-        "expected exactly one PersistSetting effect"
-    );
     assert!(
         matches!(
-            &effects[0],
-            Effect::PersistSetting {
+            effects.as_slice(),
+            [Effect::ClearSetting {
                 key: "default_model",
-                value: crate::settings::SettingValue::String(s),
-                .. } if s.is_empty()
+                live_value: crate::settings::SettingValue::String(after),
+                rollback_value: crate::settings::SettingValue::String(before),
+            }] if before == "fuigo-test" && after == before
         ),
-        "expected PersistSetting(default_model, ''), got {:?}",
-        effects[0],
+        "expected one clear with the live model unchanged, got {effects:?}",
     );
     assert_eq!(
         app.agents[&agent_id].session.models.current,
@@ -2433,9 +2433,7 @@ fn set_show_thinking_blocks_off_preserves_tool_group_header() {
         e.set_display_mode(DisplayMode::Collapsed);
     }
     for i in 0..6 {
-        agent
-            .scrollback
-            .push_block(RenderBlock::tool_call(format!("Tool{i}"), "info", true));
+        agent.scrollback.push_plain_tool_row(format!("Tool{i}"));
     }
     agent.scrollback.prepare_layout(80, 40);
     let think_idx = 0usize;
@@ -2492,9 +2490,7 @@ fn set_show_thinking_blocks_off_truncates_across_interspersed_thinking() {
     appearance.scrollback.display.group_max_visible = 3;
     agent.scrollback.set_appearance(appearance);
     for i in 0..2 {
-        agent
-            .scrollback
-            .push_block(RenderBlock::tool_call(format!("Tool{i}"), "info", true));
+        agent.scrollback.push_plain_tool_row(format!("Tool{i}"));
     }
     let think_id = agent
         .scrollback
@@ -2503,9 +2499,7 @@ fn set_show_thinking_blocks_off_truncates_across_interspersed_thinking() {
         e.set_display_mode(DisplayMode::Collapsed);
     }
     for i in 2..6 {
-        agent
-            .scrollback
-            .push_block(RenderBlock::tool_call(format!("Tool{i}"), "info", true));
+        agent.scrollback.push_plain_tool_row(format!("Tool{i}"));
     }
     agent.scrollback.prepare_layout(80, 40);
     let think_idx = 2usize;
@@ -2880,20 +2874,16 @@ fn non_permission_rollback_preserves_session_auto_mode() {
 /// The revert goes through `set_yolo_mode_inner` and MUST NOT re-emit any effects (would loop on persistent disk failure).
 #[test]
 fn rollback_permission_mode_reverts_state_no_effect() {
-    use crate::settings::SettingValue;
     let mut app = test_app_with_agent();
-    let _ = dispatch(Action::SetYoloMode(true), &mut app);
+    app.current_ui.permission_mode = Some("ask".into());
+    let set = dispatch_confirmed(Action::SetYoloMode(true), &mut app);
     assert!(app.agents[&AgentId(0)].session.is_yolo());
     assert_eq!(
         app.current_ui.permission_mode.as_deref(),
         Some("always-approve")
     );
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::SettingPersistFailed {
-            key: "permission_mode",
-            rollback_value: SettingValue::Enum("ask"),
-            error: "permission denied".into(),
-        }),
+    let effects = dispatch_confirmed(
+        Action::TaskComplete(mode_save_failed(&set, "permission denied")),
         &mut app,
     );
     assert!(
@@ -2902,7 +2892,7 @@ fn rollback_permission_mode_reverts_state_no_effect() {
     );
     assert!(
         !app.agents[&AgentId(0)].session.is_yolo(),
-        "session.yolo_mode must revert via apply_setting_rollback"
+        "session.yolo_mode must revert via the mode rollback"
     );
     assert!(!app.default_yolo);
     assert_eq!(app.current_ui.permission_mode.as_deref(), Some("ask"));
@@ -3084,7 +3074,12 @@ fn preview_theme_emits_no_persist_effect_and_no_current_ui_mutation() {
         let effects = dispatch(Action::PreviewTheme("tokyonight".into()), &mut app);
         let persist_count = effects
             .iter()
-            .filter(|e| matches!(e, Effect::PersistSetting { .. }))
+            .filter(|e| {
+                matches!(
+                    e,
+                    Effect::PersistSetting { .. } | Effect::ClearSetting { .. }
+                )
+            })
             .count();
         assert_eq!(
             persist_count, 0,

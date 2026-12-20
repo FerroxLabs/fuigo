@@ -1,6 +1,10 @@
 //! Handle to communicate with ChatStateActor.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use fuigo_sampling_types::{
     ConversationItem, ConversationRequest, DanglingToolCallReason, SamplingConfig, TokenUsage,
@@ -19,6 +23,8 @@ use crate::types::{
 #[derive(Clone)]
 pub struct ChatStateHandle {
     cmd_tx: mpsc::UnboundedSender<ChatStateCommand>,
+    sampling_config_revision: Arc<AtomicU64>,
+    credentials_revision: Arc<AtomicU64>,
 }
 
 /// The chat-state actor can no longer accept commands.
@@ -36,14 +42,18 @@ impl std::error::Error for ChatStateMailboxClosed {}
 impl ChatStateHandle {
     /// Create a new handle with the given command sender.
     pub(crate) fn new(cmd_tx: mpsc::UnboundedSender<ChatStateCommand>) -> Self {
-        Self { cmd_tx }
+        Self {
+            cmd_tx,
+            sampling_config_revision: Default::default(),
+            credentials_revision: Default::default(),
+        }
     }
 
     /// Create a no-op handle that discards all commands.
     /// Useful for tests and situations where chat state tracking is not needed.
     pub fn noop() -> Self {
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        Self { cmd_tx }
+        Self::new(cmd_tx)
     }
 
     // ═══ Fire-and-forget mutations ═══
@@ -226,9 +236,16 @@ impl ChatStateHandle {
 
     /// Update the sampling config (e.g., model switch).
     pub fn update_sampling_config(&self, config: SamplingConfig) {
+        self.sampling_config_revision
+            .fetch_add(1, Ordering::Relaxed);
         let _ = self.cmd_tx.send(ChatStateCommand::UpdateSamplingConfig {
             config: Box::new(config),
         });
+    }
+
+    /// An invalidation stamp for consumers holding a sampling config snapshot.
+    pub fn sampling_config_revision(&self) -> u64 {
+        self.sampling_config_revision.load(Ordering::Relaxed)
     }
 
     /// Track that the agent edited a file path.
@@ -377,13 +394,21 @@ impl ChatStateHandle {
 
     /// Update opaque credential secrets held by the actor.
     pub fn update_credentials(&self, credentials: Credentials) {
+        self.credentials_revision.fetch_add(1, Ordering::Relaxed);
         let _ = self
             .cmd_tx
             .send(ChatStateCommand::UpdateCredentials { credentials });
     }
 
+    /// An invalidation stamp for work that holds credentials read before it started.
+    pub fn credentials_revision(&self) -> u64 {
+        self.credentials_revision.load(Ordering::Relaxed)
+    }
+
     /// Restore from a snapshot.
     pub fn restore_snapshot(&self, snapshot: ChatStateSnapshot) {
+        self.sampling_config_revision
+            .fetch_add(1, Ordering::Relaxed);
         let _ = self
             .cmd_tx
             .send(ChatStateCommand::RestoreSnapshot(Box::new(snapshot)));
@@ -634,6 +659,32 @@ impl ChatStateHandle {
     pub async fn snapshot(&self) -> Option<ChatStateSnapshot> {
         self.query("Snapshot", |reply| ChatStateCommand::Snapshot { reply })
             .await
+    }
+
+    /// [`Self::snapshot`] with the mutation epoch it was taken at (see [`ChatStateCommand::SnapshotWithEpoch`]).
+    pub async fn snapshot_with_epoch(&self) -> Option<(u64, ChatStateSnapshot)> {
+        self.query("SnapshotWithEpoch", |reply| {
+            ChatStateCommand::SnapshotWithEpoch { reply }
+        })
+        .await
+    }
+
+    /// A rewind's write, refused with [`crate::commands::HistoryMovedOn`] when the history changed since the snapshot
+    /// at `epoch` (see [`ChatStateCommand::ReplaceConversationForRewind`]). On `Err` nothing changed.
+    pub async fn replace_conversation_for_rewind(
+        &self,
+        epoch: u64,
+        rewound: crate::commands::RewoundConversation,
+    ) -> std::io::Result<()> {
+        self.query("ReplaceConversationForRewind", |reply| {
+            ChatStateCommand::ReplaceConversationForRewind {
+                epoch,
+                rewound,
+                reply,
+            }
+        })
+        .await
+        .unwrap_or_else(|| Err(std::io::Error::other("chat-state actor unavailable")))
     }
 
     /// Truncate conversation to a target prompt index (for rewind).

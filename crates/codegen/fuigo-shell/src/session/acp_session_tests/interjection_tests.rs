@@ -16,13 +16,13 @@ async fn drain_interjections_pushes_synthetic_user_message_after_tool_result() {
                 .chat_state_handle
                 .push_tool_result(ConversationItem::tool_result("call-1", TOOL_RESULT_CONTENT));
             actor.pending_interjections.push(PendingInterjection {
-                text: "please also add tests".to_string(),
+                text: "please also add tests".into(),
                 attachments: vec![],
                 ..Default::default()
             });
 
             assert!(
-                actor.drain_pending_interjections().await,
+                actor.drain_pending_interjections().await.unwrap(),
                 "drain must report that an interjection was consumed"
             );
             assert!(
@@ -86,22 +86,22 @@ async fn drain_multiple_interjections_pushes_one_user_message_each_in_order() {
                 .chat_state_handle
                 .push_tool_result(ConversationItem::tool_result("call-1", TOOL_RESULT_CONTENT));
             actor.pending_interjections.push(PendingInterjection {
-                text: "first steer".to_string(),
+                text: "first steer".into(),
                 attachments: vec![],
                 ..Default::default()
             });
             actor.pending_interjections.push(PendingInterjection {
-                text: "second steer".to_string(),
+                text: "second steer".into(),
                 attachments: vec![],
                 ..Default::default()
             });
             actor.pending_interjections.push(PendingInterjection {
-                text: "third steer".to_string(),
+                text: "third steer".into(),
                 attachments: vec![],
                 ..Default::default()
             });
 
-            assert!(actor.drain_pending_interjections().await);
+            assert!(actor.drain_pending_interjections().await.unwrap());
             assert!(actor.pending_interjections.is_empty());
 
             let conversation = actor.chat_state_handle.get_conversation().await;
@@ -240,7 +240,7 @@ async fn drain_with_empty_buffer_is_a_noop() {
         .run_until(async {
             let (actor, _gateway_rx) = build_actor().await;
             let before = actor.chat_state_handle.get_conversation().await.len();
-            assert!(!actor.drain_pending_interjections().await);
+            assert!(!actor.drain_pending_interjections().await.unwrap());
             let after = actor.chat_state_handle.get_conversation().await.len();
             assert_eq!(before, after, "empty drain must not touch the conversation");
         })
@@ -259,13 +259,13 @@ async fn drain_with_closed_chat_mailbox_does_not_report_model_delivery() {
             let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
             actor.chat_state_handle = fuigo_chat_state::ChatStateHandle::noop();
             actor.pending_interjections.push(PendingInterjection {
-                text: "please also add tests".to_string(),
+                text: "please also add tests".into(),
                 attachments: vec![],
                 ..Default::default()
             });
 
             assert!(
-                !actor.drain_pending_interjections().await,
+                !actor.drain_pending_interjections().await.unwrap(),
                 "a closed chat mailbox must not report delivery to the model"
             );
         })

@@ -124,6 +124,15 @@ impl ExportedMessage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportedMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_child: Option<super::persistence::WorkflowChild>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "super::tool_policy::ToolPolicy::legacy"
+    )]
+    pub session_tool_policy: super::tool_policy::ToolPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub cwd: String,
@@ -159,11 +168,26 @@ pub struct ExportedMetadata {
     /// `ClearTitle` writes `Some(false)` so a merge-style backend drops a prior pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_is_manual: Option<bool>,
+    /// True while `title` is only a line taken from a side question (`/btw`); the first real title replaces it.
+    /// Sent as `false` too when a snapshot is exported, so a merge-style backend never keeps an old marker; `None` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_title: Option<bool>,
 }
 
 impl ExportedMetadata {
+    /// Set a real (non-side) title. `side_title` is sent as `Some(false)`, never omitted: a merge-style backend keeps an omitted field,
+    /// which would leave an old side marker beside the new title. Older servers and Fuigo ignore the extra key.
+    pub(crate) fn set_real_title(&mut self, title: String, title_is_manual: Option<bool>) {
+        self.title = Some(title);
+        self.title_is_manual = title_is_manual;
+        self.side_title = Some(false);
+    }
+
     pub(crate) fn from_summary(summary: &Summary) -> Self {
         Self {
+            agent_name: summary.agent_name.clone(),
+            workflow_child: summary.workflow_child.clone(),
+            session_tool_policy: summary.session_tool_policy.clone(),
             title: summary.display_title_opt(),
             cwd: summary.info.cwd.clone(),
             model_id: Some(summary.current_model_id.0.to_string()),
@@ -178,6 +202,8 @@ impl ExportedMetadata {
             fork_context_source: None,
             subagent_depth: None,
             title_is_manual: summary.manual_title_opt().is_some().then_some(true),
+            // Always sent, `false` included: a crash between the real title on disk and its upload would otherwise leave the old marker on the server.
+            side_title: Some(summary.side_title),
         }
     }
 }
@@ -333,6 +359,43 @@ mod from_summary_tests {
         );
     }
 
+    /// A title write over a side line sends `side_title: false` explicitly; a bare omission would let a merge-style backend keep the old marker.
+    #[test]
+    fn set_real_title_sends_side_title_false_over_a_marked_side_line() {
+        let info = Info {
+            id: acp::SessionId::new("export-side-clear"),
+            cwd: "/tmp".into(),
+        };
+        let mut summary = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
+        summary.generated_title = Some("what is the status?".into());
+        summary.side_title = true;
+        let mut meta = ExportedMetadata::from_summary(&summary);
+        assert_eq!(serde_json::to_value(&meta).unwrap()["side_title"], true);
+        meta.set_real_title("Fix the build".into(), Some(true));
+        let json = serde_json::to_value(&meta).unwrap();
+        assert_eq!(json["side_title"], false, "{json}");
+        assert_eq!(json["title"], "Fix the build");
+        assert_eq!(json["title_is_manual"], true);
+        meta.set_real_title(String::new(), Some(false));
+        let json = serde_json::to_value(&meta).unwrap();
+        assert_eq!(json["side_title"], false, "{json}");
+        assert_eq!(json["title"], "", "{json}");
+    }
+
+    /// A snapshot always carries the marker, `false` too: an omitted field leaves a stale `true` on a merge-style server.
+    #[test]
+    fn from_summary_sends_side_title_false_when_the_marker_is_off() {
+        let info = Info {
+            id: acp::SessionId::new("export-side-false"),
+            cwd: "/tmp".into(),
+        };
+        let mut summary = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
+        summary.generated_title = Some("Fix the build".into());
+        let meta = ExportedMetadata::from_summary(&summary);
+        assert_eq!(meta.side_title, Some(false));
+        assert_eq!(serde_json::to_value(&meta).unwrap()["side_title"], false);
+    }
+
     #[test]
     fn title_is_manual_omitted_when_false_or_none() {
         let info = Info {
@@ -380,7 +443,11 @@ mod from_summary_tests {
             subagent_role: None,
             fork_context_source: None,
             subagent_depth: None,
+            agent_name: None,
+            workflow_child: None,
+            session_tool_policy: Default::default(),
             title_is_manual: Some(true),
+            side_title: None,
         };
         let json = serde_json::to_value(&meta).unwrap();
         assert_eq!(json["title_is_manual"], true);

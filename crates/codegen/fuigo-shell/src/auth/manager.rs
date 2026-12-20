@@ -40,7 +40,7 @@ use super::model::{
     lookup_auth,
 };
 use super::refresh::{RefreshOutcome, TokenRefresher, resolve_refresh_credential};
-use super::storage::{AuthFileLock, read_auth_json, write_auth_json};
+use super::storage::{AuthFileLock, read_auth_json, read_auth_json_strict, write_auth_json};
 
 #[cfg(test)]
 use super::storage::read_auth_json_or_empty;
@@ -367,7 +367,9 @@ pub(crate) enum DiskAuthState {
 enum ScopeRemoval {
     /// Scope entry dropped; other scopes remain.
     EntryRemoved,
-    /// Last scope dropped; auth.json deleted.
+    /// Last scope dropped from a readable auth.json; it now holds `{}` so other processes read a sign-out, not a disk glitch.
+    LastScopeRemoved,
+    /// auth.json was missing or corrupt with nothing left to keep; deleted.
     FileDeleted,
 }
 
@@ -376,6 +378,7 @@ impl ScopeRemoval {
     fn label(self) -> &'static str {
         match self {
             Self::EntryRemoved => "entry removed",
+            Self::LastScopeRemoved => "last scope removed (empty store kept)",
             Self::FileDeleted => "file deleted (no scopes left)",
         }
     }
@@ -407,6 +410,19 @@ impl AuthManager {
         // Their later refresh persistence (`update()`) writes to this path
         // Hardcoding the default here would silently split reads (inline) from writes (default path)
         let path = super::storage::auth_json_path(fuigo_home);
+
+        if let Some(launch) = super::launch_credential() {
+            let manager = Self::assemble(
+                launch.auth_token.clone(),
+                path,
+                scope,
+                fuigo_com_config,
+                proxy_base_url,
+                None,
+            );
+            *manager.detached_store.write() = Some(std::io::ErrorKind::PermissionDenied);
+            return manager;
+        }
 
         // FUIGO_AUTH: inline JSON credentials (highest priority, read-only).
         if let Ok(inline_json) = std::env::var("FUIGO_AUTH") {
@@ -691,7 +707,7 @@ impl AuthManager {
     /// Remove a scope entry from auth.json.
     /// When `scope == self.scope`, also drops in-memory auth so a later `auth()` reports `NotLoggedIn`, not stale `invalid_grant`.
     /// (The scoped verdict reads inert with no credential.)
-    /// When the last scope goes, the file is deleted.
+    /// When the last scope goes, a readable file is left holding `{}`: a sign-out other processes can tell from a disk glitch.
     ///
     /// Waits for the auth-file lock up to `AUTH_LOCK_TIMEOUT`, as login completion does.
     /// Lock failure is reported to the caller; logout must never silently skip deletion.
@@ -733,16 +749,22 @@ impl AuthManager {
         Ok(())
     }
 
-    /// Drop `scope` from auth.json and persist, deleting the file when the last scope is gone.
+    /// Drop `scope` from auth.json and persist.
+    /// When the last scope is gone, a readable file is rewritten as `{}` (W-SEC-16), so a refresh in another process reads a sign-out.
+    /// A missing, blank or corrupt file is still deleted, never turned into `{}`: those count as possible disk glitches, not sign-outs.
     /// Caller holds the `auth.json` lock (taken by [`Self::remove_scope_impl`]).
     #[allow(
         clippy::disallowed_methods,
         reason = "auth state under FUIGO_HOME (~/.fuigo/auth*); not inside a session folder"
     )]
     fn write_scope_removal(&self, scope: &str) -> std::io::Result<ScopeRemoval> {
+        let readable = read_auth_json_strict(&self.path).is_ok();
         let mut auth_store = self.read_store_recovering_corrupt()?;
         auth_store.remove(scope);
-        if auth_store.is_empty() {
+        if auth_store.is_empty() && readable {
+            write_auth_json(&self.path, &auth_store)?;
+            Ok(ScopeRemoval::LastScopeRemoved)
+        } else if auth_store.is_empty() {
             match std::fs::remove_file(&self.path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -759,6 +781,9 @@ impl AuthManager {
     /// Sticky `RefreshTokenRejected` still short-circuits with no live credential until a wire-valid login.
     /// Non-sticky verdicts read absent once their scoped key is gone.
     fn clear_inner(&self) {
+        if super::is_launch_run() {
+            return;
+        }
         let _state = super::storage::auth_state_lock();
         *self.inner.write() = None;
     }
@@ -776,6 +801,9 @@ impl AuthManager {
     ///   If it persists, we retain a still-live in-memory refresh token rather than discard the only copy.
     ///   The server (a 401 driving `permanent_failure`) stays the authority on whether the token is actually dead.
     pub(crate) fn force_reload_from_disk(&self) {
+        if super::is_launch_run() {
+            return;
+        }
         self.force_reload_from_disk_with(RELOAD_RETRY_TRIES, RELOAD_RETRY_BACKOFF);
     }
 
@@ -968,6 +996,9 @@ impl AuthManager {
         if matches!(change, CredentialChange::Return) {
             return candidate;
         }
+        if super::is_launch_run() {
+            return self.owned_inner().unwrap_or(candidate);
+        }
         let _state = super::storage::auth_state_lock();
         if !matches!(change, CredentialChange::Saved) {
             *self.inner.write() = Some(candidate.clone());
@@ -1031,6 +1062,9 @@ impl AuthManager {
     /// In-memory bearer regardless of the early-invalidation buffer.
     /// Prefer [`Self::auth`] when `.await` is available.
     pub(crate) fn current_or_expired(&self) -> Option<FuigoAuth> {
+        if super::is_launch_run() {
+            return self.current_wire_valid();
+        }
         self.current().or_else(|| self.expired_auth())
     }
 
@@ -1070,6 +1104,9 @@ impl AuthManager {
     /// Expiry policy: `expires_at - early_invalidation` if present.
     /// `External` with `auth_token_ttl` expires at `create_time + ttl`; the fallback is `create_time + 30d` (WebLogin-style).
     fn is_token_expired(&self, auth: &FuigoAuth) -> bool {
+        if super::is_launch_run() {
+            return self.is_token_hard_expired(auth);
+        }
         self.token_expired_with_buffer(auth, early_invalidation())
     }
 
@@ -1078,6 +1115,20 @@ impl AuthManager {
     /// A token still inside the buffer is sent (and accepted) on the wire via `current_or_expired()`, so it must not count as unusable.
     fn is_token_hard_expired(&self, auth: &FuigoAuth) -> bool {
         self.token_expired_with_buffer(auth, Duration::zero())
+    }
+
+    /// Validate the fixed launch token before startup work or another inherited request.
+    pub fn check_launch_token(&self) -> Result<(), AuthError> {
+        if let Some(auth) = super::launch_credential().and_then(|launch| launch.auth_token.as_ref())
+        {
+            if self.is_token_hard_expired(auth) {
+                return Err(AuthError::LaunchTokenExpired);
+            }
+            if let Some(error) = self.cached_token_policy_error(auth) {
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     fn token_expired_with_buffer(&self, auth: &FuigoAuth, buffer: Duration) -> bool {
@@ -1503,6 +1554,16 @@ impl AuthManager {
             // for the same login still held here; never revive it on disk or replace
             // a newer in-process login.
             if memory_matches == Some(true) {
+                // A login read from disk (outer `Some`; a pre-1.0.44 one has no generation) whose scope is gone from a
+                // parsed auth.json was signed out elsewhere. Missing, blank or corrupt files are disk anomalies, not
+                // sign-outs (as in `force_reload_from_disk_with`). Logins never read from disk snapshot as `None`.
+                if snapshot.generation.is_some()
+                    && read_auth_json_strict(&self.path)
+                        .is_ok_and(|disk| !disk.contains_key(&snapshot.scope))
+                {
+                    self.drop_in_memory_credentials("scope absent on readable auth.json");
+                    return Err(Self::login_changed());
+                }
                 *self.permanent_failure.write() = None;
                 let auth = self.reconcile_credential(auth, CredentialChange::Install);
                 tracing::debug!(
@@ -1756,13 +1817,25 @@ impl AuthManager {
     /// The sole reader for this manager's store. A session-only sign-in must
     /// never reconnect to an older login when the file becomes readable again.
     pub(crate) fn read_store(&self) -> std::io::Result<AuthStore> {
+        self.read_store_with(read_auth_json)
+    }
+
+    /// [`read_store`] for a caller that treats the contents as proof of a sign-out: a blank file is an error.
+    pub(crate) fn read_store_strict(&self) -> std::io::Result<AuthStore> {
+        self.read_store_with(read_auth_json_strict)
+    }
+
+    fn read_store_with(
+        &self,
+        read: fn(&Path) -> std::io::Result<AuthStore>,
+    ) -> std::io::Result<AuthStore> {
         if let Some(kind) = *self.detached_store.read() {
             return Err(std::io::Error::new(
                 kind,
                 "auth.json is not used until restart",
             ));
         }
-        let result = read_auth_json(&self.path);
+        let result = read(&self.path);
         #[cfg(test)]
         if result.is_ok() {
             let hook = self.test_store_read_hook.lock().take();
@@ -1820,7 +1893,8 @@ impl AuthManager {
     /// A notification read before a session-only sign-in cannot reinstall the old login.
     pub(crate) fn apply_store_reload(&self) -> std::io::Result<Option<FuigoAuth>> {
         let _state = super::storage::auth_state_lock();
-        let map = self.read_store()?;
+        // Strict: a blank file is an error here, never proof that the scope was signed out.
+        let map = self.read_store_strict()?;
         match lookup_auth(&map, &self.scope) {
             Some(auth) => Ok(Some(self.hot_swap(auth))),
             None => {
@@ -2089,7 +2163,7 @@ impl AuthManager {
     /// Callers can then tell a transient disk anomaly (`FileMissing`/`Unreadable`) apart from a genuine logout (`EntryMissing`).
     /// Observes the state for transition logging, exactly like `read_disk_auth`.
     pub(crate) fn read_disk_auth_with_state(&self) -> (Option<FuigoAuth>, DiskAuthState) {
-        let (auth, state, err_detail) = match self.read_store() {
+        let (auth, state, err_detail) = match self.read_store_strict() {
             Ok(map) => {
                 let found = lookup_auth(&map, &self.scope);
                 let state = if found.is_some() {
@@ -2184,6 +2258,9 @@ impl AuthManager {
         diagnostic_uploader: Option<super::refresh::DiagnosticUploader>,
     ) -> bool {
         use std::sync::atomic::Ordering;
+        if super::is_launch_run() {
+            return false;
+        }
         // Idempotent: the AcqRel CAS publishes the subsequent `refresher.write()` to any reader that observes `refresher_configured == true`
         // The Acquire on the failure path pairs with it
         if self
@@ -2262,6 +2339,10 @@ impl AuthManager {
     async fn auth_dispatch(self: &Arc<Self>) -> Result<FuigoAuth, AuthError> {
         // Snapshot inner ONCE for dispatch atomicity (closes a TOCTOU where a concurrent `clear()` raced `token_type()` and `inner.read()`)
         let snapshot: Option<FuigoAuth> = self.owned_inner();
+        if super::is_launch_run() {
+            self.check_launch_token()?;
+            return snapshot.ok_or(AuthError::NotLoggedIn);
+        }
         // Kept alongside `snapshot`, which the grace arm below consumes: the devbox arms still need to name the credential they gave up on
         let snapshot_key: Option<String> = snapshot.as_ref().map(|a| a.key.clone());
         let token_type = TokenType::from_auth(snapshot.as_ref());
@@ -2861,6 +2942,9 @@ impl AuthManager {
         /// Kept strictly below OidcRefresher's consecutive-transient escalation threshold.
         /// One 401 recovery then cannot alone escalate a network blip to permanent `Other`.
         const MAX_TRANSIENT_ATTEMPTS: u32 = 2;
+        if super::is_launch_run() {
+            return false;
+        }
 
         let cached = self.with_inner_read(|inner| inner.cloned());
         let mut delay = StdDuration::from_millis(500);
@@ -2918,6 +3002,9 @@ impl AuthManager {
     /// Sleep duration and back-off conditions are computed by [`compute_proactive_sleep`]; see its body for the six non-busy-loop guards.
     /// They are permanent_failure, non-refreshable type, no refresher, sleep-gated, dark wake with a wire-valid token, and no expires_at.
     pub(crate) fn start_proactive_refresh(self: &Arc<Self>, cancel: CancellationToken) {
+        if super::is_launch_run() {
+            return;
+        }
         use std::sync::atomic::Ordering;
         // AcqRel/Acquire publishes the spawned task's captured Arc to any thread that observes the bool as `true`
         // SeqCst would also be correct, just slower
@@ -3215,6 +3302,9 @@ fn resolve_static_api_key(am: &AuthManager) -> Option<String> {
     ) {
         return None;
     }
+    if super::is_launch_run() {
+        return crate::agent::auth_method::read_fuigo_api_key_env().ok();
+    }
     non_empty_key(crate::agent::auth_method::read_fuigo_api_key_env().ok())
         .or_else(|| non_empty_key(am.process_static_api_key.read().clone()))
         .or_else(|| am.cached_disk_api_key())
@@ -3292,6 +3382,9 @@ impl AuthManager {
             {
                 return None;
             }
+            if super::is_launch_run() {
+                return crate::agent::auth_method::read_fuigo_api_key_env().ok();
+            }
             non_empty_key(crate::agent::auth_method::read_fuigo_api_key_env().ok())
                 .or_else(|| self.cached_disk_api_key())
         };
@@ -3354,7 +3447,15 @@ impl AuthManager {
                 ) else {
                     return CredentialResolution::Denied;
                 };
-                if !credential_recipient_matches(&route.base_url, recipient, explicitly_paired) {
+                // Only configured loopback can pass this origin gate over HTTP. The resolver
+                // still chooses the key and withholds sessions from cleartext destinations.
+                let forwarded = fuigo_extra_ca::fluxrouter::is_fluxrouter_url(recipient)
+                    && crate::util::is_configured_api_origin(recipient);
+                if !credential_recipient_matches(
+                    &route.base_url,
+                    recipient,
+                    explicitly_paired || forwarded,
+                ) {
                     return CredentialResolution::Denied;
                 }
 
@@ -3392,7 +3493,11 @@ impl AuthManager {
                 ) else {
                     return CredentialResolution::Denied;
                 };
-                if !credential_recipient_matches(&search.base_url, recipient, explicitly_paired) {
+                if !credential_recipient_matches(
+                    &search.base_url,
+                    recipient,
+                    explicitly_paired || forwarded,
+                ) {
                     return CredentialResolution::Denied;
                 }
                 search

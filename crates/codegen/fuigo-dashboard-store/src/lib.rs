@@ -1,4 +1,4 @@
-//! SQLite-backed persistent dashboard workspace: membership, layout ranks, and grouping.
+//! SQLite-backed persistent dashboard workspace: membership, layout ranks, grouping, and per-session `seen` marks.
 //!
 //! # Ownership contract
 //!
@@ -21,7 +21,8 @@
 //! - Own **one** [`WorkspaceStore`] per process and route every read and write through it.
 //!   `data_version` only tells apart commits from other connections, so a second handle in the same process would look like a foreign writer.
 //! - [`WorkspaceStore::open`] creates the directory and file.
-//!   Callers that must not create the store (e.g. while the feature is disabled) must not call it.
+//!   It is the dashboard's per-user state: open it whenever the dashboard opens, and never before.
+//!   Every dashboard uses `seen` and grouping. Only dashboard v2 reads and writes membership and ranks.
 //! - A corrupt or newer-schema file is never deleted, truncated, or quarantined.
 //!   The typed errors ([`StoreError::Unusable`], [`StoreError::NewerSchema`]) leave recovery to the user.
 

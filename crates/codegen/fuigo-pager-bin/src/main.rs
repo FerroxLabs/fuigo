@@ -32,6 +32,8 @@ mod jemalloc_malloc_conf {
     #[unsafe(export_name = "_rjem_malloc_conf")]
     static MALLOC_CONF: MallocConfPtr = MallocConfPtr(CONF.as_ptr());
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod start_env;
 use anyhow::Result;
 use fuigo_pager::app::{
     AgentCmd, Command, EARLY_PREFETCH_WAIT, HeadlessArgs, LeaderMgmtArgs, LeaderMgmtCommand,
@@ -40,7 +42,7 @@ use fuigo_pager::app::{
 };
 use fuigo_pager::app::{WorkspaceMgmtArgs, WorkspaceMgmtCommand, WorkspaceStartArgs};
 use fuigo_pager::client_identity::PAGER_CLIENT_VERSION;
-use fuigo_pager::headless::HeadlessOutcome;
+use fuigo_pager::headless::{HeadlessOutcome, OutputFormat};
 use fuigo_shell::agent::app::{run_headless, run_leader, run_stdio_agent};
 use fuigo_shell::agent::config::Config as AgentConfig;
 use fuigo_shell::leader::{
@@ -53,7 +55,7 @@ use fuigo_shell::leader::{
 use fuigo_telemetry::process_info::{
     Entrypoint, Interactivity, ProcessIdentity, ReleaseChannel, set_identity, set_release_channel,
 };
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use tokio_util::sync::CancellationToken;
@@ -61,10 +63,11 @@ fn process_identity(command: Option<&Command>, is_interactive: bool) -> Option<P
     use fuigo_telemetry::process_info::LeaderMode::Standalone;
     let (entrypoint, interactivity) = match command {
         Some(Command::Agent(_)) => return None,
-        Some(Command::Dashboard) => return None,
+        Some(Command::Dashboard | Command::GenerateRule { .. }) => return None,
         Some(Command::Login { .. }) => (Entrypoint::Cli, Interactivity::Interactive),
         Some(
-            Command::Inspect { .. }
+            Command::About { .. }
+            | Command::Inspect { .. }
             | Command::Doctor(_)
             | Command::Leader(_)
             | Command::Logout { .. }
@@ -85,6 +88,7 @@ fn process_identity(command: Option<&Command>, is_interactive: bool) -> Option<P
             | Command::Worktree(_)
             | Command::DiskUsage(_)
             | Command::Policy(_)
+            | Command::Remote(_)
             | Command::Workspace(_),
         ) => (Entrypoint::Cli, Interactivity::Unattended),
         None if is_interactive => return None,
@@ -119,11 +123,12 @@ fn command_needs_pre_sandbox_policy_heal(command: Option<&Command>) -> bool {
     match command {
         None
         | Some(Command::Agent(_))
-        | Some(Command::Dashboard)
+        | Some(Command::Dashboard | Command::GenerateRule { .. })
         | Some(Command::Models { .. })
         | Some(Command::Worktree(_)) => true,
         Some(
-            Command::Inspect { .. }
+            Command::About { .. }
+            | Command::Inspect { .. }
             | Command::Doctor(_)
             | Command::Leader(_)
             | Command::Logout { .. }
@@ -143,6 +148,7 @@ fn command_needs_pre_sandbox_policy_heal(command: Option<&Command>) -> bool {
             | Command::Completions { .. }
             | Command::DiskUsage(_)
             | Command::Policy(_)
+            | Command::Remote(_)
             | Command::Workspace(_),
         ) => false,
     }
@@ -664,13 +670,19 @@ fn fetch_remote_settings() -> Option<fuigo_shell::util::config::RemoteSettings> 
 }
 #[tracing::instrument(level = "debug", skip_all)]
 async fn run_workspace_mgmt(args: WorkspaceMgmtArgs) -> Result<()> {
-    if matches!(
+    let activates = matches!(
         &args.command,
         WorkspaceMgmtCommand::Start(_)
             | WorkspaceMgmtCommand::Restart(_)
             | WorkspaceMgmtCommand::Resume { .. }
-    ) && let Some(profile) = fuigo_sandbox::requested_confinement_profile()
-    {
+    );
+    if activates && let Some(why) = fuigo_pager::app::overlay_denies_need_no_leader() {
+        anyhow::bail!(
+            "`fuigo workspace` requires leader mode, which is off because {why}.\n\
+             Put the rules in `[permission] deny` in ~/.fuigo/config.toml instead, and take them out of the overlay."
+        );
+    }
+    if activates && let Some(profile) = fuigo_sandbox::requested_confinement_profile() {
         anyhow::bail!(
             "`fuigo workspace` start/restart/resume is unavailable under sandbox profile '{profile}': \
              those commands (re)activate shared-leader workspace exposure that this session cannot \
@@ -771,6 +783,83 @@ async fn workspace_control(
     client.cancel();
     Ok(())
 }
+/// R-470: a leader connect where losing the respawn race to an older leader is not a failure. That case is `Ok(None)` with
+/// one warning naming both versions (`then` says what the client does next); anything else is passed through.
+fn older_leader_won_race_ok<C>(
+    result: Result<C, fuigo_shell::leader::ConnectionError>,
+    then: &str,
+) -> Result<Option<C>, fuigo_shell::leader::ConnectionError> {
+    match result {
+        Ok(conn) => Ok(Some(conn)),
+        Err(fuigo_shell::leader::ConnectionError::OlderLeaderWonRace {
+            leader_version,
+            client_version,
+        }) => {
+            fuigo_tty_utils::cli_eprintln!(
+                "fuigo: an older Fuigo leader (version {leader_version}) won the leader respawn race; this client \
+                 (version {client_version}) {then}"
+            );
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+/// R-470: `fuigo workspace`'s leader step. `connect` connects or spawns; then `attach` reaches the leader serving the
+/// socket. The workspace cannot run without a leader, so a lost race to an older leader goes on to `attach` (it reaches
+/// that leader) after the notice; any other connect error fails before `attach`.
+async fn workspace_attach<T>(
+    connect: impl std::future::Future<
+        Output = Result<
+            fuigo_shell::leader::LeaderConnection,
+            fuigo_shell::leader::ConnectionError,
+        >,
+    >,
+    attach: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    drop(
+        older_leader_won_race_ok(connect.await, "attaches to it")
+            .map_err(|e| anyhow::anyhow!("failed to start or connect to leader: {e}"))?,
+    );
+    attach.await
+}
+fn ignored_flag_notice(flag: &str) -> String {
+    format!("fuigo: {flag} is ignored in leader mode. Use `agent --no-leader stdio` to apply it.")
+}
+/// The flags a leader-mode stdio bridge ignores, in the order of the `set` array [`leader_ignored_flag_notices`] takes.
+const LEADER_IGNORED_FLAGS: [&str; 7] = [
+    "--reasoning-effort",
+    "--max-turns",
+    "--disable-web-search",
+    "--compaction-mode",
+    "--compaction-detail",
+    "--no-memory",
+    "--experimental-memory",
+];
+/// One notice per ignored flag that is `set` (same order as [`LEADER_IGNORED_FLAGS`]).
+fn leader_ignored_flag_notices(set: [bool; 7]) -> Vec<String> {
+    LEADER_IGNORED_FLAGS
+        .into_iter()
+        .zip(set)
+        .filter(|(_, set)| *set)
+        .map(|(flag, _)| ignored_flag_notice(flag))
+        .collect()
+}
+/// R-470: the stdio/headless bridge's leader step. `Some` keeps the leader, and only then are `leader_mode_notices`
+/// (flags leader mode ignores) printed through `print`. `None` is a lost race to an older leader: the caller falls
+/// through to the embedded agent, which applies those flags, so nothing says they are ignored.
+fn bridge_leader<C>(
+    result: Result<C, fuigo_shell::leader::ConnectionError>,
+    leader_mode_notices: &[String],
+    mut print: impl FnMut(&str),
+) -> Result<Option<C>, fuigo_shell::leader::ConnectionError> {
+    let conn = older_leader_won_race_ok(result, "runs without the leader")?;
+    if conn.is_some() {
+        for notice in leader_mode_notices {
+            print(notice);
+        }
+    }
+    Ok(conn)
+}
 #[tracing::instrument(level = "debug", skip_all)]
 async fn workspace_start(
     args: WorkspaceStartArgs,
@@ -812,17 +901,17 @@ async fn workspace_start(
         client_version: Some(PAGER_CLIENT_VERSION.to_string()),
         ..Default::default()
     };
-    let conn = connect_or_spawn(
-        "fuigo-workspace-cli",
-        ClientMode::Stdio,
-        &env_urls,
-        capabilities,
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("failed to start or connect to leader: {e}"))?;
-    drop(conn);
     let target = LeaderTargetArgs::default();
-    let client = connect_workspace_control(&agent_config, &target).await?;
+    let client = workspace_attach(
+        connect_or_spawn(
+            "fuigo-workspace-cli",
+            ClientMode::Stdio,
+            &env_urls,
+            capabilities,
+        ),
+        connect_workspace_control(&agent_config, &target),
+    )
+    .await?;
     ensure_workspace_caps(client.registration())?;
     if restart {
         let _ = client.send_control(ControlCommand::WorkspaceStop).await;
@@ -1480,21 +1569,28 @@ fn bridge_policy_refusal(value: &serde_json::Value) -> Option<String> {
 /// Emitted by both leader guards (server mode and leader-connect) so the two sites can't drift.
 const PLUGIN_DIR_LEADER_WARNING: &str = "fuigo: --plugin-dir is ignored in leader mode; run with --no-leader to \
      load per-process plugins";
+fn client_type(args: impl IntoIterator<Item = std::ffi::OsString>) -> String {
+    fuigo_shell::auth::redacted_argv(args, false)
+        .join(std::ffi::OsStr::new(" "))
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Run the `agent` subcommand, dispatching to the appropriate mode.
 #[tracing::instrument(level = "debug", skip_all)]
 async fn run_agent_command(
     mut agent_args: Box<fuigo_pager::app::AgentArgs>,
-    permission_mode_flag: Option<String>,
-    max_turns: Option<u32>,
-    memory_enabled_override: Option<bool>,
-    trust: bool,
-    no_auto_update: bool,
-    disable_web_search: bool,
+    args: &PagerArgs,
+    cli_overrides: fuigo_shell::agent::config::CliAgentOverrides,
     update_config: &UpdateConfig,
 ) -> Result<()> {
     // First, before any early return: the hook must be registered for every
     // way this entrypoint can run, and registering it depends on nothing.
     install_agent_parent_death_hook();
+    let permission_mode_flag = &args.permission_mode_flag;
+    let memory_enabled_override = args.memory_enabled_override();
+    let no_auto_update = args.no_auto_update;
+    let disable_web_search = args.disable_web_search;
     if fuigo_shell::sampling::execution_budget::process_budget()
         .map_err(anyhow::Error::msg)?
         .is_some()
@@ -1530,7 +1626,7 @@ async fn run_agent_command(
     init_tracing_simple("agent");
     let _otel_guard = fuigo_telemetry::otel_layer::otel_guard();
     fuigo_telemetry::instrumentation::install_panic_hook();
-    if trust {
+    if args.trust {
         match std::env::current_dir() {
             Ok(cwd) => fuigo_workspace::folder_trust::report_cli_trust_grant(
                 &fuigo_workspace::folder_trust::grant_folder_trust(&cwd),
@@ -1540,13 +1636,21 @@ async fn run_agent_command(
             }
         }
     }
-    let had_prefetch = fuigo_shell::agent::models::startup_prefetch::begin(None);
+    let had_prefetch = (!fuigo_shell::auth::is_launch_run()
+        || !matches!(agent_args.mode, None | Some(AgentCmd::Headless(_))))
+        && fuigo_shell::agent::models::startup_prefetch::begin(None);
     fuigo_shell::agent::mvp_agent::warm_async_http_client();
     let is_stdio = matches!(agent_args.mode, Some(AgentCmd::Stdio));
     let is_leader = matches!(agent_args.mode, Some(AgentCmd::Leader(_)));
     // 1.0.36 item a (R2): `agent leader` under a launch policy is a conflict (exit 78).
     if is_leader && fuigo_workspace::permission::launch_policy::has_process_policy() {
         fuigo_pager::app::exit_leader_conflict();
+    }
+    if is_leader && let Some(deny) = fuigo_config::overlay_denies().first() {
+        let source = deny.source;
+        fuigo_tty_utils::cli_eprintln!(
+            "fuigo: the permission.deny rules of {source} hold for every session of this leader"
+        );
     }
     if !is_stdio && !is_leader {
         fuigo_tty_utils::cli_eprintln!(
@@ -1602,7 +1706,12 @@ async fn run_agent_command(
         .agent_profile
         .as_deref()
         .map(resolve_agent_profile_path);
-    agent_config.cli_agent_overrides.max_turns = max_turns;
+    let tool_flags = cli_overrides.tools.is_some() || cli_overrides.disallowed_tools.is_some();
+    agent_config.cli_agent_overrides = cli_overrides;
+    // R-106 (2), R-136: an explicit `--permission-mode` is stored by the session, ask included; only the bit, like the TUI flag.
+    fuigo_pager::headless::parse_permission_mode_flag(permission_mode_flag.as_deref())?;
+    agent_config.permission_mode_explicit = permission_mode_flag.is_some();
+    agent_config.acp_registry = agent_args.acp_registry;
     agent_config.client_version = Some(PAGER_CLIENT_VERSION.to_string());
     if is_leader && !agent_args.plugin_dirs.is_empty() {
         fuigo_tty_utils::cli_eprintln!("{PLUGIN_DIR_LEADER_WARNING}");
@@ -1701,9 +1810,37 @@ async fn run_agent_command(
     } else if is_stdio && !use_leader && !managed_install {
         tracing::debug!("stdio auto-update skipped: not the managed install");
     }
+    if is_stdio
+        && agent_args.reasoning_effort.is_some()
+        && agent_config.reasoning_effort_override.is_none()
+    {
+        fuigo_tty_utils::cli_eprintln!(
+            "fuigo: agent stdio does not recognize this --reasoning-effort, ignoring it"
+        );
+    }
+    // R-470 (Grok NOTE 3): printed by `bridge_leader` only once the leader connection is kept.
+    let mut leader_mode_notices: Vec<String> = Vec::new();
+    if is_stdio && use_leader {
+        leader_mode_notices.extend(leader_ignored_flag_notices([
+            agent_config.reasoning_effort_override.is_some(),
+            agent_config.cli_agent_overrides.max_turns.is_some(),
+            disable_web_search,
+            args.compaction_mode.is_some(),
+            args.compaction_detail.is_some(),
+            memory_enabled_override == Some(false),
+            memory_enabled_override == Some(true),
+        ]));
+    }
     if use_leader {
         if !agent_args.plugin_dirs.is_empty() {
-            fuigo_tty_utils::cli_eprintln!("{PLUGIN_DIR_LEADER_WARNING}");
+            leader_mode_notices.push(PLUGIN_DIR_LEADER_WARNING.to_string());
+        }
+        if tool_flags {
+            leader_mode_notices.push(
+                "fuigo: --tools and --disallowed-tools are ignored in leader mode; run with --no-leader, or set \
+                 [toolset] disabled in config.toml"
+                    .to_string(),
+            );
         }
         use fuigo_shell::leader::{
             ClientCapabilities, ClientMode, LeaderReconnector, ReconnectPolicy, connect_or_spawn,
@@ -1741,11 +1878,7 @@ async fn run_agent_command(
             .default_model_override
             .clone()
             .or(agent_config.models.default.clone());
-        // Display text only: a non-UTF-8 argument is shown lossily (`std::env::args()` would panic on it).
-        let client_type = std::env::args_os()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let client_type = client_type(std::env::args_os());
         let capabilities = ClientCapabilities {
             yolo_mode: launch_yolo.yolo,
             auto_mode: agent_config.default_auto_mode && !launch_yolo.yolo,
@@ -1757,6 +1890,7 @@ async fn run_agent_command(
             fs_write: false,
             status_line: false,
             user_message_echo: false,
+            inline_image_previews: false,
             relay_refusal_state: true,
             // P142: this bridge hands the stream to a raw ACP client (an editor) or a remote driver, neither of which
             // shows `_fuigo/leader/notice`; not asking leaves each notice for a TUI that attaches.
@@ -1777,144 +1911,153 @@ async fn run_agent_command(
                  with its parent — stdin EOF remains the only cleanup"
             );
         }
-        let conn = connect_or_spawn(&client_type, mode, &env_urls, capabilities.clone()).await?;
-        let (tx, rx) = conn.into_channels();
-        let (status_tx, _status_rx) = LeaderReconnector::status_channel();
-        let reconnector = LeaderReconnector::new(
-            &client_type,
-            mode,
-            env_urls.clone(),
-            capabilities,
-            status_tx,
-        );
-        let cancel = CancellationToken::new();
-        match mode {
-            ClientMode::Stdio => {
-                let replay_state = Arc::new(std::sync::Mutex::new(StdioReplayState::default()));
-                let leader_tx = Arc::new(TokioMutex::new(tx));
-                let leader_tx_stdin = leader_tx.clone();
-                let replay_state_stdin = replay_state.clone();
-                let cancel_stdin = cancel.clone();
-                let stdin_task = tokio::spawn(async move {
-                    let mut stdin_lines = fuigo_acp_lib::spawn_stdin_line_reader();
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = cancel_stdin.cancelled() => break,
-                            maybe_line = stdin_lines.recv() => {
-                                let Some(line) = maybe_line else { break };
-                                forward_stdio_line_to_leader(
-                                    line,
-                                    &leader_tx_stdin,
-                                    &replay_state_stdin,
-                                    &cancel_stdin,
-                                )
-                                .await;
+        let conn = connect_or_spawn(&client_type, mode, &env_urls, capabilities.clone()).await;
+        // R-470: an older leader that won the respawn race is not joined; this bridge runs without the leader below.
+        if let Some(conn) = bridge_leader(conn, &leader_mode_notices, |notice| {
+            fuigo_tty_utils::cli_eprintln!("{notice}")
+        })? {
+            let (tx, rx) = conn.into_channels();
+            let (status_tx, _status_rx) = LeaderReconnector::status_channel();
+            let reconnector = LeaderReconnector::new(
+                &client_type,
+                mode,
+                env_urls.clone(),
+                capabilities,
+                status_tx,
+            );
+            let cancel = CancellationToken::new();
+            match mode {
+                ClientMode::Stdio => {
+                    let replay_state = Arc::new(std::sync::Mutex::new(StdioReplayState::default()));
+                    let leader_tx = Arc::new(TokioMutex::new(tx));
+                    let leader_tx_stdin = leader_tx.clone();
+                    let replay_state_stdin = replay_state.clone();
+                    let cancel_stdin = cancel.clone();
+                    let stdin_task = tokio::spawn(async move {
+                        let mut stdin_lines = fuigo_acp_lib::spawn_stdin_line_reader();
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = cancel_stdin.cancelled() => break,
+                                maybe_line = stdin_lines.recv() => {
+                                    let Some(line) = maybe_line else { break };
+                                    forward_stdio_line_to_leader(
+                                        line,
+                                        &leader_tx_stdin,
+                                        &replay_state_stdin,
+                                        &cancel_stdin,
+                                    )
+                                    .await;
+                                }
                             }
                         }
+                    });
+                    let cancel_stdout = cancel.clone();
+                    let stdout_task = tokio::spawn(async move {
+                        let mut stdout = tokio::io::stdout();
+                        let mut rx = rx;
+                        loop {
+                            match rx.recv().await {
+                                Some(ref msg) => {
+                                    if msg.contains("\"sessionId\"")
+                                        || msg.contains("\"session_id\"")
+                                    {
+                                        cache_incoming_session_id(msg, &replay_state);
+                                    }
+                                    if stdout.write_all(msg.as_bytes()).await.is_err()
+                                        || stdout.write_all(b"\n").await.is_err()
+                                        || stdout.flush().await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                None => {
+                                    tracing::warn!(
+                                        "Leader disconnected (stdio), attempting reconnect..."
+                                    );
+                                    match reconnector
+                                        .reconnect(ReconnectPolicy::bounded(), &cancel_stdout)
+                                        .await
+                                    {
+                                        Ok((new_tx, mut new_rx, _disconnect_rx)) => {
+                                            tracing::info!("Reconnected to leader (stdio)");
+                                            let replayed_session_id = {
+                                                let mut tx_guard = leader_tx.lock().await;
+                                                *tx_guard = new_tx;
+                                                let state = replay_state
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .clone();
+                                                replay_acp_state_after_reconnect(
+                                                    &tx_guard,
+                                                    &mut new_rx,
+                                                    &mut stdout,
+                                                    &state,
+                                                )
+                                                .await
+                                            };
+                                            rx = new_rx;
+                                            reconnector.notify_connected();
+                                            let params = match replayed_session_id {
+                                                Some(ref sid) => {
+                                                    serde_json::json!({ "sessionId": sid })
+                                                        .to_string()
+                                                }
+                                                None => "{}".to_string(),
+                                            };
+                                            let notification =
+                                                leader_reconnected_notification(&params);
+                                            let _ = stdout.write_all(notification.as_bytes()).await;
+                                            let _ = stdout.write_all(b"\n").await;
+                                            let _ = stdout.flush().await;
+                                            continue;
+                                        }
+                                        Err(e) => {
+                                            tracing::error!(error = %e, "Failed to reconnect (stdio)");
+                                            cancel_stdout.cancel();
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    tokio::select! {
+                        _ = stdin_task => {}
+                        _ = stdout_task => {}
                     }
-                });
-                let cancel_stdout = cancel.clone();
-                let stdout_task = tokio::spawn(async move {
-                    let mut stdout = tokio::io::stdout();
+                    return Ok(());
+                }
+                ClientMode::Headless => {
+                    drop(tx);
                     let mut rx = rx;
                     loop {
                         match rx.recv().await {
-                            Some(ref msg) => {
-                                if msg.contains("\"sessionId\"") || msg.contains("\"session_id\"") {
-                                    cache_incoming_session_id(msg, &replay_state);
-                                }
-                                if stdout.write_all(msg.as_bytes()).await.is_err()
-                                    || stdout.write_all(b"\n").await.is_err()
-                                    || stdout.flush().await.is_err()
-                                {
-                                    break;
-                                }
-                            }
+                            Some(_) => continue,
                             None => {
                                 tracing::warn!(
-                                    "Leader disconnected (stdio), attempting reconnect..."
+                                    "Leader disconnected (headless), attempting reconnect..."
                                 );
                                 match reconnector
-                                    .reconnect(ReconnectPolicy::bounded(), &cancel_stdout)
+                                    .reconnect(ReconnectPolicy::bounded(), &cancel)
                                     .await
                                 {
-                                    Ok((new_tx, mut new_rx, _disconnect_rx)) => {
-                                        tracing::info!("Reconnected to leader (stdio)");
-                                        let replayed_session_id = {
-                                            let mut tx_guard = leader_tx.lock().await;
-                                            *tx_guard = new_tx;
-                                            let state = replay_state
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner())
-                                                .clone();
-                                            replay_acp_state_after_reconnect(
-                                                &tx_guard,
-                                                &mut new_rx,
-                                                &mut stdout,
-                                                &state,
-                                            )
-                                            .await
-                                        };
+                                    Ok((_new_tx, new_rx, _disconnect_rx)) => {
+                                        tracing::info!("Reconnected to leader (headless)");
                                         rx = new_rx;
                                         reconnector.notify_connected();
-                                        let params = match replayed_session_id {
-                                            Some(ref sid) => {
-                                                serde_json::json!({ "sessionId": sid }).to_string()
-                                            }
-                                            None => "{}".to_string(),
-                                        };
-                                        let notification = leader_reconnected_notification(&params);
-                                        let _ = stdout.write_all(notification.as_bytes()).await;
-                                        let _ = stdout.write_all(b"\n").await;
-                                        let _ = stdout.flush().await;
                                         continue;
                                     }
                                     Err(e) => {
-                                        tracing::error!(error = %e, "Failed to reconnect (stdio)");
-                                        cancel_stdout.cancel();
+                                        tracing::error!(error = %e, "Failed to reconnect (headless)");
                                         break;
                                     }
                                 }
                             }
                         }
                     }
-                });
-                tokio::select! {
-                    _ = stdin_task => {}
-                    _ = stdout_task => {}
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            ClientMode::Headless => {
-                drop(tx);
-                let mut rx = rx;
-                loop {
-                    match rx.recv().await {
-                        Some(_) => continue,
-                        None => {
-                            tracing::warn!(
-                                "Leader disconnected (headless), attempting reconnect..."
-                            );
-                            match reconnector
-                                .reconnect(ReconnectPolicy::bounded(), &cancel)
-                                .await
-                            {
-                                Ok((_new_tx, new_rx, _disconnect_rx)) => {
-                                    tracing::info!("Reconnected to leader (headless)");
-                                    rx = new_rx;
-                                    reconnector.notify_connected();
-                                    continue;
-                                }
-                                Err(e) => {
-                                    tracing::error!(error = %e, "Failed to reconnect (headless)");
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                return Ok(());
             }
         }
     }
@@ -2286,8 +2429,14 @@ fn install_heap_profile_hooks() {
     });
 }
 fn version_text(channel_label: &str) -> String {
+    // The first line stays what release tooling parses; only an unstamped build adds a second one.
+    let dev = if fuigo_workspace::folder_trust::folder_trust_inert() {
+        format!("{}\n", fuigo_workspace::folder_trust::DEV_BUILD_NOTICE)
+    } else {
+        String::new()
+    };
     format!(
-        "fuigo {}\n",
+        "fuigo {}\n{dev}",
         fuigo_version::display_version_with_commit(fuigo_version::full_version(), channel_label,)
     )
 }
@@ -2464,8 +2613,25 @@ fn install_crash_recorder(crash_dir: &std::path::Path) -> bool {
 fn memory_trace_wanted(memory_override: Option<bool>) -> bool {
     memory_override != Some(false)
 }
+fn install_cli_openrouter_attribution(args: &PagerArgs) -> bool {
+    let enabled = !matches!(
+        args.command,
+        Some(Command::Agent(_) | Command::Leader(_) | Command::Workspace(_))
+    ) && match std::env::var("FUIGO_OPENROUTER_ATTRIBUTION") {
+        Err(std::env::VarError::NotPresent) => true,
+        Ok(value) => value == "1" || value.eq_ignore_ascii_case("true"),
+        Err(std::env::VarError::NotUnicode(_)) => false,
+    };
+    fuigo_shell::sampling::install_openrouter_attribution(enabled)
+}
+
 fn main() {
     // SAFETY: first operation at process entry, before any worker threads exist.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    unsafe {
+        start_env::harden()
+    };
+    // SAFETY: as above.
     unsafe { fuigo_sandbox::consume_startup_warnings() };
     // S2 (SL-06): Fuigo's own secret-named environment values are recorded before anything is written at rest.
     fuigo_secrets::at_rest::capture_env();
@@ -2486,7 +2652,20 @@ fn main() {
     set_release_channel(ReleaseChannel::from_label(
         fuigo_update::channel_name().unwrap_or_default(),
     ));
-    let args = PagerArgs::parse_cli();
+    let mut args = PagerArgs::parse_cli();
+    if let Err(error) = args.resolve_launch(fuigo_pager::app::cli::LaunchIo {
+        stdin_tty: std::io::stdin().is_terminal(),
+        stdout_tty: std::io::stdout().is_terminal(),
+        read_stdin: || std::io::read_to_string(std::io::stdin().lock()),
+    }) {
+        if let Some(usage_error) = fuigo_pager::app::cli::launch_usage_error(&error) {
+            fuigo_tty_utils::cli_eprintln!("{}", fuigo_tty_utils::untrusted(usage_error));
+            std::process::exit(usage_error.exit_code());
+        }
+        fuigo_tty_utils::cli_eprintln!("error: {}", fuigo_tty_utils::untrusted(error));
+        std::process::exit(1);
+    }
+    install_cli_openrouter_attribution(&args);
     if dispatch_version_if_requested(&args)
         || dispatch_doctor_if_requested(&args)
         || dispatch_policy_if_requested(&args)
@@ -2494,6 +2673,8 @@ fn main() {
         exit_nonzero_if_stdout_failed();
         return;
     }
+    // R-309: the config overlay's deny rules, as they are now, for every subcommand.
+    fuigo_config::overlay_denies();
     // 1.0.36 item a: the launch permission policy, read once, verified against the launcher's hash and pinned before any
     // subcommand runs (a bad file is exit 78 with one JSON line on stderr). Unset: one environment read, nothing else.
     if let Err(error) = fuigo_workspace::permission::launch_policy::init_process_from_env() {
@@ -2501,11 +2682,50 @@ fn main() {
     }
     // Create the Fuigo home (mode 0700 whatever the umask) before anything else can create it implicitly.
     let _ = fuigo_config::fuigo_home();
+    fuigo_shell::agent::config::install_system_proxy();
     // P195 (K26, Grok r1): raise the open-file limit, then refuse a start under the floor, BEFORE the subscription
     // commands (`login`, `logout`, `models`) and the requirements gate, so those never fail with a generic error or EMFILE.
     raise_fd_limit();
     refuse_start_if_open_file_limit_too_low();
     if dispatch_subscription_if_requested(&args) {
+        exit_nonzero_if_stdout_failed();
+        return;
+    }
+    if let Some(Command::Remote(command)) = &args.command {
+        use fuigo_pager::app::cli::RemoteCommand;
+        use fuigo_shell::phone::cli;
+
+        validate_requirements_or_exit();
+        let home = fuigo_config::fuigo_home();
+        let result = match command {
+            RemoteCommand::Status => {
+                cli::status(&home);
+                Ok(())
+            }
+            RemoteCommand::Devices => {
+                cli::devices(&home);
+                Ok(())
+            }
+            RemoteCommand::Login | RemoteCommand::Logout => {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|runtime| {
+                        runtime.block_on(async {
+                            if matches!(command, RemoteCommand::Login) {
+                                cli::login(&home).await
+                            } else {
+                                cli::logout(&home).await
+                            }
+                        })
+                    })
+            }
+        };
+        if let Err(error) = result {
+            fuigo_tty_utils::cli_eprintln!("error: {}", fuigo_tty_utils::untrusted(error));
+            std::process::exit(1);
+        }
         exit_nonzero_if_stdout_failed();
         return;
     }
@@ -2670,6 +2890,18 @@ fn exit_nonzero_if_stdout_failed() {
         std::process::exit(code);
     }
 }
+fn headless_output(args: &PagerArgs) -> Result<(OutputFormat, Option<serde_json::Value>)> {
+    let schema = args
+        .json_schema
+        .as_deref()
+        .map(fuigo_pager::headless::parse_json_schema)
+        .transpose()?;
+    let format = match args.output_format {
+        OutputFormat::Plain if schema.is_some() => OutputFormat::Json,
+        format => format,
+    };
+    Ok((format, schema))
+}
 /// Returns [`HeadlessOutcome`] rather than `()` so a headless permission denial reaches the exit
 /// path as itself. Every other command finishes with `HeadlessOutcome::Finished` (via
 /// `From<()>`), which is why the conversion is one call per delegating `return` and the compiler
@@ -2681,6 +2913,12 @@ fn exit_nonzero_if_stdout_failed() {
 async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
     fuigo_extra_ca::ensure_default_crypto_provider();
     let mut args = args.apply_cwd()?;
+    if fuigo_shell::auth::launch_credential().is_some_and(|launch| launch.token().is_some()) {
+        fuigo_shell::config::load_agent_config_disk_only()
+            .map_err(anyhow::Error::msg)?
+            .create_auth_manager()
+            .check_launch_token()?;
+    }
     if let Some(ref mode) = args.compaction_mode {
         unsafe { std::env::set_var("FUIGO_COMPACTION_MODE", mode) };
     }
@@ -2721,7 +2959,13 @@ async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
         }
         return fuigo_pager::wrap_cmd::run(wrap_args).map(HeadlessOutcome::from);
     }
-    args.pin_local_resume_target()?;
+    if let Err(error) = args.pin_local_resume_target() {
+        if args.is_headless() && (args.continue_last_session || args.is_ranked_resume()) {
+            let (format, _) = headless_output(&args)?;
+            fuigo_pager::headless::emit_startup_error(format, &format!("{error:#}"));
+        }
+        return Err(error);
+    }
     let saved_profile = args.saved_resume_profile();
     let sandbox_profile_arg = match args.startup_sandbox_profile(saved_profile.as_deref()) {
         fuigo_pager::app::cli::SandboxStartup::Apply(profile) => profile,
@@ -2746,11 +2990,7 @@ async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
             }
         }
     }
-    if args.single.is_some()
-        || args.prompt_json.is_some()
-        || args.prompt_file.is_some()
-        || args.memory_flush
-    {
+    if args.is_headless() {
         // Latch SIGINT/SIGTERM/SIGHUP before the startup work below, so the headless run reports them.
         fuigo_pager::headless::arm_interrupt_watch();
     }
@@ -2777,13 +3017,7 @@ async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
     }
     // F12: a headless run without session persistence turns the switch on before the sandbox installs, since
     // installing flushes the sandbox event log under FUIGO_HOME/sessions (headless.rs sets it again; idempotent).
-    if args.no_session_persistence
-        && args.command.is_none()
-        && (args.single.is_some()
-            || args.prompt_json.is_some()
-            || args.prompt_file.is_some()
-            || args.memory_flush)
-    {
+    if args.no_session_persistence && args.command.is_none() && args.is_headless() {
         fuigo_shell::session::disable_session_persistence();
     }
     match update_sandbox_plan(args.command.as_ref(), fuigo_sandbox::is_confined()) {
@@ -2802,10 +3036,7 @@ async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
         }
     }
     flag_dashboard_at_startup_if_requested(&mut args)?;
-    let is_interactive = args.command.is_none()
-        && args.single.is_none()
-        && args.prompt_json.is_none()
-        && args.prompt_file.is_none();
+    let is_interactive = args.command.is_none() && !args.is_headless();
     fuigo_shell::http::set_client_name(if is_interactive {
         fuigo_workspace::permission::ClientType::FuigoPager
     } else {
@@ -2817,6 +3048,12 @@ async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
     let update_config = build_update_config();
     if let Some(command) = args.command.take() {
         match command {
+            Command::Remote(_) => unreachable!("Remote commands use early dispatch"),
+            Command::GenerateRule { .. } => unreachable!("resolved into an interactive prompt"),
+            Command::About { json } => {
+                fuigo_pager::about_cmd::run(json)?;
+                return Ok(HeadlessOutcome::Finished);
+            }
             Command::Version { json } => {
                 if json {
                     let payload = serde_json::json!({
@@ -2844,12 +3081,17 @@ async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
                 enforce_version_policy_or_exit();
                 return run_agent_command(
                     agent_args,
-                    args.permission_mode_flag.clone(),
-                    args.max_turns,
-                    args.memory_enabled_override(),
-                    args.trust,
-                    args.no_auto_update,
-                    args.disable_web_search,
+                    &args,
+                    fuigo_shell::agent::config::CliAgentOverrides {
+                        tools: fuigo_pager::headless::parse_comma_list(Some(
+                            &args.cli_tools.join(","),
+                        )),
+                        disallowed_tools: fuigo_pager::headless::parse_comma_list(Some(
+                            &args.cli_disallowed_tools.join(","),
+                        )),
+                        max_turns: args.max_turns,
+                        ..Default::default()
+                    },
                     &update_config,
                 )
                 .await
@@ -2967,6 +3209,7 @@ async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
                 json,
                 force_reinstall,
                 version,
+                version_arg,
                 alpha,
                 stable,
                 enterprise,
@@ -2981,7 +3224,7 @@ async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
                     check,
                     json,
                     force_reinstall,
-                    version,
+                    version.or(version_arg),
                     channel_switch,
                     trigger,
                     &update_config,
@@ -2990,6 +3233,7 @@ async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
                 .map(HeadlessOutcome::from);
             }
             Command::Login {
+                acp_terminal,
                 provider,
                 status,
                 legacy: _,
@@ -2997,6 +3241,10 @@ async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
                 device_auth,
                 devbox,
             } => {
+                if acp_terminal {
+                    fuigo_pager::login_cmd::run_acp_terminal_login().await?;
+                    return Ok(HeadlessOutcome::Finished);
+                }
                 // Explicit OIDC flags are the old path; everything else goes through the picker
                 // module (`--provider`, `--status`, or the picker itself).
                 let old_sso_flags =
@@ -3052,12 +3300,16 @@ async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
             }
         }
     }
-    let headless_prompt = fuigo_pager::headless::HeadlessPrompt::from_args(
-        args.single.as_deref(),
-        args.prompt_json.as_deref(),
-        args.prompt_file.as_deref(),
-    )?;
-    if headless_prompt.is_some() || args.memory_flush {
+    if args.is_headless() {
+        let headless_prompt = fuigo_pager::headless::HeadlessPrompt::from_launch(&args)?;
+        if fuigo_shell::auth::is_launch_run()
+            && let Some(fuigo_pager::headless::HeadlessPrompt::Text(text)) = &headless_prompt
+            && matches!(text.split_whitespace().next(), Some("/login" | "/logout"))
+            && !args.verbatim
+        {
+            fuigo_tty_utils::cli_eprintln!("{}", fuigo_shell::auth::launch_auth_refusal());
+            return Ok(HeadlessOutcome::Finished);
+        }
         if args.memory_flush
             && headless_prompt.is_none()
             && args.resume_session.is_none()
@@ -3077,17 +3329,9 @@ async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
         if let Some(warning) = launch_yolo.blocked_warning {
             fuigo_tty_utils::cli_eprintln!("fuigo: {}", fuigo_tty_utils::untrusted(warning));
         }
-        let json_schema = args
-            .json_schema
-            .as_deref()
-            .map(fuigo_pager::headless::parse_json_schema)
-            .transpose()?;
+        let (output_format, json_schema) = headless_output(&args)?;
         // Resolved before the options struct partially moves `args`.
         let total_timeout = args.headless_total_timeout();
-        if json_schema.is_some() && args.output_format == fuigo_pager::headless::OutputFormat::Plain
-        {
-            args.output_format = fuigo_pager::headless::OutputFormat::Json;
-        }
         let memory_enabled_override = args.memory_enabled_override();
         let memory_flush = args.memory_flush;
         let peer = args.peer;
@@ -3098,10 +3342,11 @@ async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
                 session_id: args.session_id.clone(),
                 resume: args.resume_session.or(args.load_session),
                 resume_title_pinned: args.resume_target_pinned,
+                pinned_local_resume_cwd: args.pinned_local_resume_cwd,
                 cwd: args.cwd,
                 yolo: launch_yolo.yolo,
                 trust: args.trust,
-                output_format: args.output_format,
+                output_format,
                 include_partial_messages: args.include_partial_messages,
                 json_schema,
                 model: args.model,
@@ -3114,8 +3359,9 @@ async fn async_main(args: PagerArgs) -> Result<HeadlessOutcome> {
                 restore_code: args.restore_code,
                 agent: args.agent.clone(),
                 agents_json: args.agents_json.clone(),
-                cli_tools: args.cli_tools.clone(),
-                cli_disallowed_tools: args.cli_disallowed_tools.clone(),
+                cli_tools: (!args.cli_tools.is_empty()).then(|| args.cli_tools.join(",")),
+                cli_disallowed_tools: (!args.cli_disallowed_tools.is_empty())
+                    .then(|| args.cli_disallowed_tools.join(",")),
                 disable_web_search: args.disable_web_search,
                 allow_rules: args.allow_rules.clone(),
                 deny_rules: args.deny_rules.clone(),
@@ -3507,6 +3753,190 @@ async fn stop_leaders_after_downgrade(installed_version: &str) {
 }
 #[cfg(test)]
 mod tests {
+    fn r470_lost_race()
+    -> Result<fuigo_shell::leader::LeaderConnection, fuigo_shell::leader::ConnectionError> {
+        Err(fuigo_shell::leader::ConnectionError::OlderLeaderWonRace {
+            leader_version: "1.0.50".into(),
+            client_version: "1.0.53",
+        })
+    }
+    /// R-470 (Grok NOTE 2): `fuigo workspace` loses the race to an older leader and still attaches: `workspace_attach`
+    /// goes on to the attach step and returns what it reached. Any other connect error fails before the attach.
+    #[tokio::test]
+    async fn workspace_cli_attaches_to_the_older_leader_that_won_the_race() {
+        let attached = std::sync::atomic::AtomicBool::new(false);
+        let attach = async {
+            attached.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok("older leader")
+        };
+        let reached = super::workspace_attach(async { r470_lost_race() }, attach).await;
+        assert_eq!(reached.ok(), Some("older leader"));
+        assert!(attached.load(std::sync::atomic::Ordering::SeqCst));
+        let attached = std::sync::atomic::AtomicBool::new(false);
+        let attach = async {
+            attached.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        };
+        let timeout = super::workspace_attach(
+            async { Err(fuigo_shell::leader::ConnectionError::Timeout) },
+            attach,
+        )
+        .await;
+        assert!(timeout.is_err());
+        assert!(!attached.load(std::sync::atomic::Ordering::SeqCst));
+    }
+    /// R-470 (Grok NOTE 3): when the leader connection is kept, `bridge_leader` prints every leader-mode notice, in order,
+    /// with the text a user sees for `--no-memory`, `--compaction-mode` and `--compaction-detail`.
+    #[test]
+    fn stdio_bridge_prints_the_leader_mode_notices_when_the_leader_is_kept() {
+        let flags = super::LEADER_IGNORED_FLAGS;
+        let notices = super::leader_ignored_flag_notices([true; 7]);
+        assert_eq!(notices.len(), flags.len(), "one notice per flag");
+        let mut printed = Vec::new();
+        let kept = super::bridge_leader(Ok(()), &notices, |n| printed.push(n.to_string()));
+        assert!(matches!(kept, Ok(Some(()))));
+        assert_eq!(printed, notices);
+        for flag in flags {
+            assert!(
+                printed
+                    .iter()
+                    .any(|n| n.contains(&format!("{flag} is ignored in leader mode"))),
+                "{printed:?}"
+            );
+        }
+    }
+    /// R-470 (Grok NOTES 2, 3): the stdio/headless bridge loses the race to an older leader: `bridge_leader` gives no
+    /// connection (the caller falls through to the embedded run) and prints none of the "ignored in leader mode" notices,
+    /// because the embedded run applies those flags. A sandbox refusal still fails it, with no notice either.
+    #[test]
+    fn stdio_bridge_runs_embedded_without_leader_notices_when_an_older_leader_won_the_race() {
+        let notices = vec!["fuigo: --max-turns is ignored in leader mode.".to_string()];
+        let mut printed = Vec::new();
+        let lost =
+            super::bridge_leader(r470_lost_race(), &notices, |n| printed.push(n.to_string()));
+        assert!(matches!(lost, Ok(None)), "{:?}", lost.err());
+        let refused = super::bridge_leader(
+            Err::<(), _>(fuigo_shell::leader::ConnectionError::SandboxConfinement(
+                "strict",
+            )),
+            &notices,
+            |n| printed.push(n.to_string()),
+        );
+        assert!(matches!(
+            refused,
+            Err(fuigo_shell::leader::ConnectionError::SandboxConfinement(_))
+        ));
+        assert!(printed.is_empty(), "{printed:?}");
+    }
+    #[test]
+    fn openrouter_attribution_install_child() {
+        use clap::Parser as _;
+        let Ok(mode) = std::env::var("FUIGO_TEST_ATTRIBUTION_LAUNCH") else {
+            return;
+        };
+        let argv = match mode.as_str() {
+            "direct" => &["fuigo"][..],
+            "tui" => &["fuigo", "--no-leader"],
+            "one-shot" => &["fuigo", "-p", "hello"],
+            "stdio" => &["fuigo", "agent", "stdio"],
+            "murage" => &[
+                "fuigo",
+                "--permission-mode",
+                "default",
+                "--no-memory",
+                "agent",
+                "--no-leader",
+                "stdio",
+            ],
+            "registry" => &["fuigo", "agent", "--acp-registry", "stdio"],
+            "agent-headless" => &["fuigo", "agent", "headless"],
+            "serve" => &["fuigo", "agent", "serve"],
+            "shared-leader" => &["fuigo", "agent", "leader"],
+            "leader-control" => &["fuigo", "leader", "list"],
+            "workspace-control" => &["fuigo", "workspace", "start"],
+            _ => panic!("unknown launch fixture"),
+        };
+        let mut args = PagerArgs::try_parse_from(argv.iter().copied()).expect("startup argv");
+        args.resolve_launch(fuigo_pager::app::cli::LaunchIo {
+            stdin_tty: true,
+            stdout_tty: true,
+            read_stdin: || panic!("startup choice must not consume stdin"),
+        })
+        .expect("resolve launch");
+        let expected = std::env::var_os("FUIGO_TEST_ATTRIBUTION_EXPECT_ON").is_some();
+        assert_eq!(super::install_cli_openrouter_attribution(&args), expected);
+        assert_eq!(
+            fuigo_shell::sampling::install_openrouter_attribution(!expected),
+            expected
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "waits for each test child before returning"
+    )]
+    fn openrouter_attribution_startup_truth_table() {
+        use std::ffi::OsStr;
+        let cases = [
+            (None, true),
+            (Some("1"), true),
+            (Some("TrUe"), true),
+            (Some("0"), false),
+            (Some("FALSE"), false),
+            (Some(""), false),
+            (Some("yes"), false),
+            (Some(" true"), false),
+        ];
+        let run = |mode: &str, value: Option<&OsStr>, enabled| {
+            let mut child =
+                std::process::Command::new(std::env::current_exe().expect("test binary"));
+            child
+                .args(["--exact", "tests::openrouter_attribution_install_child"])
+                .env("FUIGO_TEST_ATTRIBUTION_LAUNCH", mode)
+                .env_remove("FUIGO_TEST_ATTRIBUTION_EXPECT_ON")
+                .env_remove("FUIGO_OPENROUTER_ATTRIBUTION");
+            if let Some(value) = value {
+                child.env("FUIGO_OPENROUTER_ATTRIBUTION", value);
+            }
+            if enabled {
+                child.env("FUIGO_TEST_ATTRIBUTION_EXPECT_ON", "1");
+            }
+            let result = child.output().expect("startup test child");
+            assert!(
+                result.status.success(),
+                "attribution choice mismatched for {mode}"
+            );
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        };
+        for mode in ["direct", "tui", "one-shot"] {
+            for (value, enabled) in cases {
+                run(mode, value.map(OsStr::new), enabled);
+            }
+        }
+        for mode in [
+            "stdio",
+            "murage",
+            "registry",
+            "agent-headless",
+            "serve",
+            "shared-leader",
+            "leader-control",
+            "workspace-control",
+        ] {
+            for (value, _) in cases {
+                run(mode, value.map(OsStr::new), false);
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            for mode in ["direct", "registry"] {
+                run(mode, Some(OsStr::from_bytes(b"\xff")), false);
+            }
+        }
+    }
+
     #[test]
     fn serve_bind_warns_only_off_loopback() {
         for loopback in ["127.0.0.1:2419", "[::1]:2419"] {
@@ -3706,9 +4136,10 @@ mod tests {
         let Some(report) = std::env::var_os(AGENT_HOOK_CHILD_ENV) else {
             return; // skip when not invoked as the re-exec'd child
         };
-        let args = PagerArgs::try_parse_from(["fuigo", "agent", "--leader"])
-            .expect("parse `fuigo agent --leader`");
-        let Some(Command::Agent(agent_args)) = args.command else {
+        let mut args =
+            PagerArgs::try_parse_from(["fuigo", "--no-auto-update", "agent", "--leader"])
+                .expect("parse `fuigo agent --leader`");
+        let Some(Command::Agent(agent_args)) = args.command.take() else {
             panic!("`fuigo agent --leader` did not parse as the agent subcommand");
         };
         let update_config = build_update_config();
@@ -3718,12 +4149,8 @@ mod tests {
             .expect("current-thread runtime")
             .block_on(run_agent_command(
                 agent_args,
-                None,
-                None,
-                None,
-                false,
-                true,
-                false,
+                &args,
+                Default::default(),
                 &update_config,
             ));
         let registered = match fuigo_tty_utils::registered_parent_death_hook() {
@@ -3810,9 +4237,18 @@ mod tests {
         let Some(report) = std::env::var_os(STDIO_BRIDGE_ARM_CHILD_ENV) else {
             return; // skip when not invoked as the re-exec'd child
         };
-        let args = PagerArgs::try_parse_from(["fuigo", "agent", "--leader", "stdio"])
-            .expect("parse `fuigo agent --leader stdio`");
-        let Some(Command::Agent(agent_args)) = args.command else {
+        let mut args = PagerArgs::try_parse_from([
+            "fuigo",
+            "--no-memory",
+            "--no-auto-update",
+            "--compaction-mode=segments",
+            "--compaction-detail=minimal",
+            "agent",
+            "--leader",
+            "stdio",
+        ])
+        .expect("parse `fuigo agent --leader stdio`");
+        let Some(Command::Agent(agent_args)) = args.command.take() else {
             panic!("`fuigo agent --leader stdio` did not parse as the agent subcommand");
         };
         let before = fuigo_tty_utils::parent_death_arm_calls();
@@ -3826,12 +4262,8 @@ mod tests {
                     .expect("multi-thread runtime");
                 let _ = runtime.block_on(run_agent_command(
                     agent_args,
-                    None,
-                    None,
-                    None,
-                    false,
-                    true,
-                    false,
+                    &args,
+                    Default::default(),
                     &update_config,
                 ));
             })
@@ -4060,6 +4492,17 @@ mod tests {
             let mut output = Vec::new();
             write_version(&mut output, label).unwrap();
             let output = String::from_utf8(output).unwrap();
+            let (first, dev) = output.split_once('\n').unwrap();
+            let (dev, output) = (dev.to_owned(), format!("{first}\n"));
+            // Unit tests are unstamped builds: the second line is there exactly when the build trusts every folder.
+            assert_eq!(
+                dev,
+                if fuigo_workspace::folder_trust::folder_trust_inert() {
+                    "dev build: trusts every folder\n"
+                } else {
+                    ""
+                }
+            );
             assert!(output.starts_with("fuigo "));
             assert!(output.contains(env!("VERSION_WITH_COMMIT")));
             assert!(output.ends_with(expected_suffix), "{output:?}");
@@ -4299,6 +4742,81 @@ mod tests {
         );
     }
     use clap::Parser as _;
+    #[test]
+    fn launch_credential_overrides_leader_config_but_conflicts_with_explicit_leader() {
+        const CHILD: &str = "FUIGO_TEST_LEADER_LAUNCH_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = concat!(
+                module_path!(),
+                "::launch_credential_overrides_leader_config_but_conflicts_with_explicit_leader"
+            )
+            .split_once("::")
+            .unwrap()
+            .1;
+            #[allow(clippy::disallowed_methods)] // Isolate the launch OnceLock in a child.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let launch = |argv: &[&str]| -> anyhow::Result<PagerArgs> {
+            let mut args = PagerArgs::try_parse_from(argv)?;
+            args.resolve_launch(fuigo_pager::app::cli::LaunchIo {
+                stdin_tty: true,
+                stdout_tty: true,
+                read_stdin: || unreachable!(),
+            })?;
+            Ok(args)
+        };
+        let marker = format!("fixture-{}", std::process::id());
+        for argv in [
+            vec!["fuigo", "--leader", "--api-key", &marker],
+            vec![
+                "fuigo",
+                "--auth-token",
+                &marker,
+                "agent",
+                "--leader",
+                "stdio",
+            ],
+            vec!["fuigo", "--api-key", &marker, "agent", "leader"],
+        ] {
+            assert!(launch(&argv).unwrap_err().to_string().contains("leader"));
+        }
+        let args = launch(&["fuigo", "--api-key", &marker]).unwrap();
+        let cfg = "{ cli = { use_leader = true } }".parse().unwrap();
+        assert!(resolve_leader_mode(false, false, &cfg, None, true, None).use_leader);
+        assert!(
+            args.no_leader
+                && !resolve_leader_mode(false, args.no_leader, &cfg, None, true, None).use_leader
+        );
+    }
+
+    #[test]
+    fn client_type_hides_launch_values() {
+        let marker = format!("fixture-{}", std::process::id());
+        for flag in [
+            "--api-key",
+            "--auth-token",
+            "--api-key-file",
+            "--auth-token-file",
+        ] {
+            let value = client_type(
+                ["fuigo", flag, &marker, &format!("{flag}={marker}"), "agent"]
+                    .map(std::ffi::OsString::from),
+            );
+            assert!(!value.contains(&marker));
+            assert_eq!(
+                value,
+                format!("fuigo {flag} <redacted> {flag}=<redacted> agent")
+            );
+        }
+    }
+
     /// `fuigo dashboard` flags the startup hook without forcing leader mode.
     /// The dashboard is independent of leader mode, so the launch keeps whatever leader setting the user (or config) chose.
     #[serial_test::serial(FUIGO_AGENT_DASHBOARD)]

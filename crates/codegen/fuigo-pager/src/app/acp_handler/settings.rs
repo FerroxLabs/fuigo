@@ -2,39 +2,47 @@ use super::*;
 use serde::Deserialize;
 
 /// Handle `fuigo/models/update`: the model list changed (etag-triggered refresh).
+/// Only the catalog is read: the notification belongs to no session, and an older agent's `currentModelId` (the process default) is ignored.
 pub(super) fn handle_models_update(notif: &acp::ExtNotification, app: &mut AppView) -> bool {
-    if let Ok(model_state) = serde_json::from_str::<acp::SessionModelState>(notif.params.get()) {
-        use crate::acp::model_state::ModelState;
-        let new_models = ModelState::from(Some(model_state));
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ModelsUpdate {
+        available_models: Vec<acp::ModelInfo>,
+    }
+    if let Ok(update) = serde_json::from_str::<ModelsUpdate>(notif.params.get()) {
+        let available: indexmap::IndexMap<acp::ModelId, acp::ModelInfo> = update
+            .available_models
+            .into_iter()
+            .map(|m| (m.model_id.clone(), m))
+            .collect();
         tracing::info!(
-            count = new_models.available.len(),
+            count = available.len(),
             "models updated via fuigo/models/update"
         );
 
-        app.models.update_catalog(new_models.available.clone());
-        let stale = app
-            .models
-            .current
-            .as_ref()
-            .is_none_or(|id| !app.models.available.contains_key(id));
-        if stale && let Some(id) = new_models.current {
-            app.models.set_current(id, None);
-        }
+        app.models.update_catalog(available.clone());
 
+        use crate::slash::commands::model::{refresh_picker, suggesting_models};
+        if suggesting_models(&app.welcome_prompt) {
+            app.welcome_prompt.refresh_slash(&app.models);
+        }
+        if let Some(dash) = app.dashboard.as_mut()
+            && suggesting_models(&dash.dispatch)
+        {
+            dash.dispatch.refresh_slash(&app.models);
+        }
         for agent in app.agents.values_mut() {
             if let Some(ref current) = agent.session.models.current
-                && !new_models.available.contains_key(current)
+                && !available.contains_key(current)
             {
                 tracing::debug!(
                     current_model = %current.0,
-                    available_count = new_models.available.len(),
+                    available_count = available.len(),
                     "models update dropped this session's model from the catalog; keeping it displayed"
                 );
             }
-            agent
-                .session
-                .models
-                .update_catalog(new_models.available.clone());
+            agent.session.models.update_catalog(available.clone());
+            refresh_picker(agent);
         }
         true
     } else {
@@ -342,18 +350,36 @@ pub(super) fn apply_soft_default_permission_mode(
     effective_ui: Option<&toml::Value>,
     remote: Option<&str>,
 ) {
+    use crate::app::actions::approval_rank;
     let mode = fuigo_shell::util::config::selected_permission_mode(effective_ui, remote)
         .unwrap_or_else(fuigo_shell::util::config::default_interactive_permission_mode);
-    app.default_yolo = mode.is_always_approve() && app.yolo_policy_block.is_none();
-    let auto = mode.is_auto() && app.auto_mode_gate && !app.default_yolo;
-    app.current_ui.permission_mode = Some(if auto {
+    let default_yolo = mode.is_always_approve() && app.yolo_policy_block.is_none();
+    let auto = mode.is_auto() && app.auto_mode_gate && !default_yolo;
+    let shown = if auto {
         "auto".to_string()
-    } else if app.default_yolo {
+    } else if default_yolo {
         "always-approve".to_string()
     } else {
         fuigo_shell::util::config::resolved_display_permission_mode(effective_ui, remote)
             .to_string()
-    });
+    };
+    // R-146 (2), R-140 ("loosen waits, tighten instant"): a push is never saved or told to a session, so nothing confirms
+    // a looser default; it waits for the next launch, which seeds from the same remote value. A tighter one applies now.
+    let window = if app.default_yolo {
+        "always-approve"
+    } else {
+        app.current_ui.permission_mode.as_deref().unwrap_or("ask")
+    };
+    if approval_rank(&shown) > approval_rank(window) {
+        tracing::info!(target: "settings", pushed = %shown, "a looser pushed default waits for the next launch");
+        return;
+    }
+    let tightens = approval_rank(&shown) < approval_rank(window);
+    app.default_yolo = default_yolo;
+    app.current_ui.permission_mode = Some(shown);
+    if tightens {
+        crate::app::dispatch::note_window_changed(app);
+    }
 }
 
 /// Tell live sessions to leave Auto on the mid-session kill-switch.
@@ -705,4 +731,53 @@ mod presence_aware_dto_tests {
             "sibling permission_mode must still parse"
         );
     }
+}
+
+#[test]
+fn settings_commands_refresh_open_model_pickers() {
+    use super::tests::{make_app_with_agent, make_models_update_notif, seed_models};
+    use crate::slash::command::SlashCommand;
+    use crate::views::modal::ActiveModal;
+
+    let mut app = make_app_with_agent("session");
+    let agent = &mut app.agents[0];
+    seed_models(agent, "match-b", &["match-b"]);
+    agent.prompt.set_text("/m match");
+    agent.prompt.set_cursor("/m match".len());
+    agent.prompt.refresh_slash(&agent.session.models);
+    let ctx = agent.prompt.slash_controller.app_ctx(&agent.session.models);
+    let items = crate::slash::commands::model::ModelCommand
+        .suggest_args(&ctx, "")
+        .unwrap();
+    let mut state = crate::views::picker::PickerState::input_active();
+    state.set_query("match");
+    agent.active_modal = Some(ActiveModal::ArgPicker {
+        command: "model".into(),
+        args_query: String::new(),
+        original_items: items.clone(),
+        items,
+        state,
+        previous_palette: None,
+        window: crate::views::modal_window::ModalWindowState::new(),
+    });
+    let update = make_models_update_notif("match-a", &["other", "match-a", "match-b"]);
+    assert!(handle_models_update(&update, &mut app));
+    let agent = &app.agents[0];
+    let slash = agent.prompt.slash_snapshot();
+    assert_eq!(slash.matches.len(), 2);
+    assert_eq!(slash.selection().unwrap().insert_text, "match-b");
+    let Some(ActiveModal::ArgPicker {
+        items,
+        original_items,
+        state,
+        ..
+    }) = &agent.active_modal
+    else {
+        panic!()
+    };
+    assert_eq!(original_items.len(), 3);
+    assert_eq!(state.query(), "match");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[state.selected].insert_text, "match-b");
+    assert_eq!(agent.session.models.current_model_id_str(), Some("match-b"));
 }

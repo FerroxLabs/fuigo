@@ -446,6 +446,9 @@ fn annotations(bash: &BashOutput) -> String {
         if signal.parse::<KillReason>().is_err() {
             s.push_str(&format!(" [signal={}]", signal));
         }
+    } else if bash.exit_code == 127 {
+        // The shell's own "command not found / could not start" status
+        s.push_str(" [the shell could not find or start the command]");
     }
     s
 }
@@ -1451,6 +1454,16 @@ impl BashTool {
         }
     }
 
+    pub fn requests_background_in_batch(input: &BashToolInput) -> bool {
+        Self::requests_background(input)
+            || detect_background_op_violation(
+                fuigo_config::shell::ampersand_semantics(),
+                &input.command,
+                false,
+            )
+            .is_some()
+    }
+
     /// The foreground wait in ms when the model omits `block_until_ms`: the configured `default_block_until_ms`, else the
     /// default foreground timeout a call without arguments always had ([`Self::effective_default_timeout_ms`], 120s).
     pub(crate) fn effective_default_block_until_ms(params: &BashParams) -> u64 {
@@ -2143,8 +2156,18 @@ impl fuigo_tool_runtime::Tool for BashTool {
             .cloned()
             .unwrap_or_default();
 
-        // One wait knob: map `block_until_ms` (or the retired `is_background` / `timeout`) onto the runner's pair.
         let mut params = params;
+        let foreground_only = crate::batch::FOREGROUND_ONLY.try_with(|_| ()).is_ok();
+        if foreground_only {
+            params.auto_background_on_timeout = false;
+            params.allow_background_operator = false;
+            if Self::requests_background(&input) {
+                return Err(fuigo_tool_runtime::ToolError::invalid_arguments(
+                    "Background commands cannot run inside batch_tools; call the shell tool directly",
+                ));
+            }
+        }
+        // One wait knob: map `block_until_ms` (or the retired `is_background` / `timeout`) onto the runner's pair.
         // The wait the note reports is the one applied: the model's figure lowered to the ceiling.
         let positive_block_ms = input
             .block_until_ms
@@ -2501,6 +2524,7 @@ impl fuigo_tool_runtime::Tool for BashTool {
                 output_file: output_file.to_string_lossy().to_string(),
                 total_bytes: result.total_bytes,
                 output_delta: None,
+                cwd_after: result.cwd_after,
                 was_bare_echo: false,
             };
             bash.output_for_prompt = format_default_prompt(&bash);
@@ -2743,6 +2767,7 @@ mod tests {
         fn success(output: &str, exit_code: i32) -> Self {
             Self {
                 foreground_result: Ok(TerminalRunResult {
+                    cwd_after: None,
                     combined_output: output.to_string(),
                     exit_code: Some(exit_code),
                     truncated: false,
@@ -2763,6 +2788,7 @@ mod tests {
         fn timed_out(output: &str) -> Self {
             Self {
                 foreground_result: Ok(TerminalRunResult {
+                    cwd_after: None,
                     combined_output: output.to_string(),
                     exit_code: None,
                     truncated: false,
@@ -2794,6 +2820,7 @@ mod tests {
         fn background_ok(task_id: &str) -> Self {
             Self {
                 foreground_result: Ok(TerminalRunResult {
+                    cwd_after: None,
                     combined_output: String::new(),
                     exit_code: Some(0),
                     truncated: false,
@@ -3817,6 +3844,7 @@ mod tests {
             output_file: String::new(),
             total_bytes: output.len(),
             output_delta: None,
+            cwd_after: None,
             was_bare_echo: false,
         };
         bash.output_for_prompt = format_default_prompt(&bash);
@@ -5794,5 +5822,19 @@ mod tests {
             let pwsh = render(BashTool::default_description_template_disabled(), false);
             assert_ne!(unix, pwsh);
         }
+    }
+
+    /// L-296: exit 127 means the shell could not find or start the command; say so, and only for 127.
+    #[test]
+    fn default_prompt_explains_exit_127() {
+        let bash = make_bash_output(127, "sh: 1: nope: not found\n");
+        let header = bash.output_for_prompt.lines().next().unwrap();
+        assert!(header.starts_with("exit: 127"), "got: {header}");
+        assert!(
+            header.contains("could not find or start the command"),
+            "got: {header}"
+        );
+        let other = make_bash_output(1, "boom\n");
+        assert!(!other.output_for_prompt.contains("could not find"));
     }
 }

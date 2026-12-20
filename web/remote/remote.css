@@ -1,0 +1,15 @@
+:root{color-scheme:light dark;font:1rem/1.5 system-ui,sans-serif}
+body{max-width:42rem;margin:auto;padding:1rem}
+header{margin-bottom:1.5rem}
+h1,h2,h3,p{overflow-wrap:anywhere}
+h1,#build{margin:0}
+#build{font-size:.875rem;overflow-wrap:anywhere}
+button,input,textarea{box-sizing:border-box;font:inherit;min-height:44px}
+button{min-width:44px;margin:.25rem .25rem .25rem 0;padding:.3rem .65rem}
+label{display:block;margin:.5rem 0}
+input,textarea{display:block;width:100%;padding:.4rem}
+video{width:100%;max-height:23rem;background:#111}
+#pairing-code{display:block;font:2rem monospace;letter-spacing:.15em}
+article{border:1px solid currentColor;border-radius:.35rem;margin:.5rem 0;padding:.65rem}
+pre,#transcript p{white-space:pre-wrap;overflow-wrap:anywhere}
+[hidden]{display:none}

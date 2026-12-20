@@ -90,6 +90,7 @@ User-level configuration lives in `$FUIGO_HOME/config.toml` (default `~/.fuigo/c
 
 | Key | Type / Values | Requirements | Managed | Details |
 | --- | --- | --- | --- | --- |
+| `auto_mode.ask_tools` | `string[]` | `yes` | `user` | Rules in the `ask` form, such as `mcp__github__create_issue` or `Bash(git push *)`, that Auto mode always sends to you instead of the fast path and the classifier. The user config, a trusted project config and managed config can each add entries; none can remove another's. |
 | `auto_mode.enabled` | `boolean` | `yes` | `user` | Enable Auto permission mode. |
 
 ### `campaigns`
@@ -212,6 +213,8 @@ User-level configuration lives in `$FUIGO_HOME/config.toml` (default `~/.fuigo/c
 | `features.compaction_verbatim_input` | `boolean` | `pin` | `user` | Enable or disable `compaction_verbatim_input`. Default true. Also `FUIGO_COMPACTION_VERBATIM_INPUT`. |
 | `features.feedback` | `boolean` | `pin` | `user` | Enable or disable `feedback`. Default true. Also `FUIGO_FEEDBACK_ENABLED`. |
 | `features.feedback_trace_card` | `boolean` | `pin` | `user` | Show a trace-upload consent question after `/feedback`. Default false. Also `FUIGO_FEEDBACK_TRACE_CARD`. |
+| `features.idle_compaction` | `boolean` | `pin` | `user` | Compact a session of 200,000 tokens or more in the background after five idle minutes, so the next turn does not resend it cold. Never runs in headless, non-interactive or subagent sessions; a failed attempt turns it off for the session. Default true. Also `FUIGO_IDLE_COMPACTION`. |
+| `features.image_edit` | `boolean` | `pin` | `user` | Set to false to remove `image_edit` from agents and subagents. |
 | `features.image_edit_model_override` | `string` | `yes` | `user` | Imagine model id for image_edit. |
 | `features.image_gen` | `boolean` | `pin` | `user` | Enable image_gen / `/imagine`. |
 | `features.image_gen_model_override` | `string` | `yes` | `user` | Imagine model id for image_gen. Empty defers to the remotely configured default. |
@@ -222,20 +225,25 @@ User-level configuration lives in `$FUIGO_HOME/config.toml` (default `~/.fuigo/c
 | `features.mcp_push_server_status` | `boolean` | `yes` | `user` | Pager subscribes to MCP server_status push. Process env FUIGO_MCP_PUSH_SERVER_STATUS wins at launch. |
 | `features.mcp_recursive_config_watch` | `boolean` | `yes` | `user` | Watch `<cwd>/` and `<cwd>/.fuigo/` for project MCP config edits. Name is a misnomer; watches are non-recursive. |
 | `features.non_git_warning` | `boolean` | `yes` | `user` | Show a blocking warning when Fuigo starts outside a Git repository. |
-| `features.peer_messaging` | `boolean` | `pin` | `user` | Named sessions that message each other. Default false. Also `FUIGO_PEER_MESSAGING`. A repository's own config file and a server-delivered campaign cannot turn it on. See [Named Sessions](28-named-sessions.md). |
+| `features.peer_messaging` | `boolean` | `pin` | `user` | Named sessions that message each other, on one machine. Default true (since 1.0.53; set it to false for the earlier behaviour). Also `FUIGO_PEER_MESSAGING`. A repository's own config file and a server-delivered campaign cannot turn it on. See [Named Sessions](28-named-sessions.md). |
+| `features.remote_control` | `boolean` | `pin` | `user` | Phone remote control. Default false. Also `FUIGO_REMOTE`. See [Phone remote control](#phone-remote-control). |
+| `features.machine_peers` | `boolean` | `pin` | `user` | Messages between your own machines. Default false. Also `FUIGO_MACHINE_PEERS`. |
 | `features.remember_mode` | `boolean` | `—` | `—` | Remember the last permission mode across sessions. Read from user `config.toml` only. |
 | `features.remote_fetch` | `boolean` | `pin` | `fleet` | Pin remote model-catalog and asset fetch. Managed wins over the user file when both set. |
 | `features.repo_status_in_system_prompt` | `boolean` | `pin` | `user` | Enable or disable `repo_status_in_system_prompt`. Default true. Also `FUIGO_REPO_STATUS_IN_SYSTEM_PROMPT`. |
+| `features.rewind_shell_snapshots` | `boolean` | `pin` | `user` | Enable or disable `rewind_shell_snapshots`. Default true. Also `FUIGO_REWIND_SHELL_SNAPSHOTS`. |
 | `features.session_recap` | `boolean` | `pin` | `user` | Enable or disable `session_recap`. Default true. Also `FUIGO_SESSION_RECAP`. |
+| `features.dashboard_registry` | `boolean` | `pin` | `user` | List this Fuigo's sessions on other same-user dashboards (`/dashboard`), which can also stop a turn here. Separate from peer messaging: with only this on, nothing is sent or delivered. Default true. Also `FUIGO_DASHBOARD_REGISTRY`. False hides this process from other dashboards. |
 | `features.session_search` | `boolean` | `pin` | `user` | Enable or disable `session_search`. Default true. Also `FUIGO_SESSION_SEARCH`. |
 | `features.subagent_model_inheritance` | `boolean` | `pin` | `user` | Every subagent uses the parent model: the `task` tool no longer offers a `model` argument and refuses one. Default false. Also `FUIGO_SUBAGENT_MODEL_INHERITANCE`. Applies to sessions started after the change. |
 | `features.subagent_worktree_snapshot` | `boolean` | `pin` | `user` | Enable or disable `subagent_worktree_snapshot`. Default false. Also `FUIGO_SUBAGENT_WORKTREE_SNAPSHOT`. |
 | `features.support_permission` | `boolean` | `yes` | `user` | Allow the agent to ask permission for tool executions. |
 | `features.telemetry` | `boolean / session_metrics / off` | `pin` | `user` | Product telemetry mode. Enterprise default is off. |
 | `features.terminal_theme` | `boolean` | `pin` | `user` | Reveal the transparent `terminal` theme in `/theme` and the settings chooser. Default false. Also `FUIGO_TERMINAL_THEME`. |
-| `features.title_refresh` | `boolean` | `pin` | `user` | Early-session auto-title refresh. Pin this in requirements to beat FUIGO_TITLE_REFRESH. |
-| `features.turn_summary` | `boolean` | `pin` | `user` | Enable or disable `turn_summary`. Default true. Also `FUIGO_TURN_SUMMARY`. |
+| `features.title_refresh` | `boolean` | `pin` | `user` | Early-session auto-title refresh. Unset, it follows `turn_summary`, including the client condition there. Pin this in requirements to beat FUIGO_TITLE_REFRESH. |
+| `features.turn_summary` | `boolean` | `pin` | `user` | A one-line summary after each turn. Default: only while an attached client displays it (the TUI, or a host that declares `fuigo/postTurnDisplay`). `true` makes it for every interactive client, `false` for none. Also `FUIGO_TURN_SUMMARY`. |
 | `features.two_pass_compaction` | `boolean` | `pin` | `user` | Enable or disable `two_pass_compaction`. Default true. Also `FUIGO_TWO_PASS_COMPACTION`. |
+| `features.code_mode` | `boolean` | — | `user` | Enable the experimental `batch_tools` tool. Default `false`. `FUIGO_CODE_MODE` overrides the file setting. |
 | `features.video_gen` | `boolean` | `pin` | `user` | Enable video tools / `/imagine-video`. |
 | `features.voice_mode` | `boolean` | `pin` | `user` | Enable or disable `voice_mode`. Default true. Also `FUIGO_VOICE_MODE`. |
 | `features.web_fetch` | `boolean` | `pin` | `user` | Enable or disable `web_fetch`. Default false. Also `FUIGO_WEB_FETCH`. |
@@ -250,11 +258,17 @@ User-level configuration lives in `$FUIGO_HOME/config.toml` (default `~/.fuigo/c
 | `feedback.user.email` | `string[]` | `yes` | `user` | Sources for the feedback author email (`git_email` or a literal). |
 | `feedback.user.name` | `string[]` | `yes` | `user` | Sources for the feedback author name (`os_user` or a literal). |
 
+### `flux_forwarder`
+
+| Key | Type / Values | Requirements | Managed | Details |
+| --- | --- | --- | --- | --- |
+| `flux_forwarder` | `string` | `no` | `user` | [Local Flux forwarder](05-configuration.md#local-flux-forwarder). HTTP(S) base URL on `127.0.0.0/8` or `[::1]` only. Fuigo bypasses proxies for this origin. Read at startup from owner or managed config only. Defaults to unset. |
+
 ### `goal`
 
 | Key | Type / Values | Requirements | Managed | Details |
 | --- | --- | --- | --- | --- |
-| `goal.enabled` | `boolean` | `yes` | `user` | Enable `/goal`. |
+| `goal.enabled` | `boolean` | `yes` | `user` | Enable `/goal`. Setting this to false also removes `update_goal` from agents and subagents. |
 
 ### `fuigo_com_config`
 
@@ -306,6 +320,15 @@ User-level configuration lives in `$FUIGO_HOME/config.toml` (default `~/.fuigo/c
 | `hooks.<event>[].hooks[].type` | `command` | `yes` | `user` | Hook handler type. Command hooks are supported. |
 | `hooks.<event>[].matcher` | `string` | `yes` | `user` | Tool-name matcher for this hook group. |
 
+### `limits`
+
+| Key | Type / Values | Requirements | Managed | Details |
+| --- | --- | --- | --- | --- |
+| `limits.failover_model` | `string` | `yes` | `user` | Optional model ID on another provider. A workflow can send its conversation there for one retry. The pager offers the switch with F7. Project files and `FUIGO_CONFIG` cannot set it. |
+| `limits.max_auto_wait_hours` | `number` | `yes` | `user` | Maximum wait for a workflow to resume automatically after a limit. Defaults to 12 hours. An unknown or later reset leaves it paused for `/workflow resume`. |
+
+A paused workflow survives a restart. Automatic resume requires a trusted folder and waits for a new user turn if the parent is blocked. In an interactive session, F6 queues “continue” for a known reset time. Quitting the pager cancels that timer.
+
 ### `managed_mcps`
 
 | Key | Type / Values | Requirements | Managed | Details |
@@ -323,6 +346,7 @@ User-level configuration lives in `$FUIGO_HOME/config.toml` (default `~/.fuigo/c
 
 | Key | Type / Values | Requirements | Managed | Details |
 | --- | --- | --- | --- | --- |
+| `mcp.lazy_start` | `boolean` | `yes` | `user` | Start local MCP servers with cached tools on first use. Defaults to `false`. |
 | `mcp.max_output_bytes` | `number` | `yes` | `user` | Cap MCP tool output size in bytes. Project files may set this. |
 
 ### `mcp_servers`
@@ -337,12 +361,16 @@ User-level configuration lives in `$FUIGO_HOME/config.toml` (default `~/.fuigo/c
 | `mcp_servers.<name>.enabled` | `boolean` | `yes` | `user` | `[mcp_servers.<name>]` `enabled` on a stdio or HTTP MCP server. |
 | `mcp_servers.<name>.env` | `table` | `yes` | `user` | `[mcp_servers.<name>]` `env` on a stdio or HTTP MCP server. |
 | `mcp_servers.<name>.expose_image_base64` | `boolean` | `yes` | `user` | `[mcp_servers.<name>]` `expose_image_base64` on a stdio or HTTP MCP server. |
+| `mcp_servers.<name>.lazy` | `boolean` | `yes` | `user` | `[mcp_servers.<name>]` `lazy`: start a stdio server on its first tool call once its tool list is cached. |
 | `mcp_servers.<name>.headers` | `table` | `yes` | `user` | `[mcp_servers.<name>]` `headers` on a stdio or HTTP MCP server. |
+| `mcp_servers.<name>.headers_helper` | `string` | `yes` | `user` | `[mcp_servers.<name>]` `headers_helper` on an HTTP or SSE MCP server: a command that prints the request headers as one JSON object. See [Headers from a command](07-mcp-servers.md#headers-from-a-command). |
+| `mcp_servers.<name>.headersHelper` | `string` | `yes` | `user` | Same as `headers_helper`, in the camelCase spelling used by imported MCP files. |
 | `mcp_servers.<name>.oauth` | `table` | `yes` | `user` | `[mcp_servers.<name>]` `oauth` on a stdio or HTTP MCP server. |
 | `mcp_servers.<name>.oauth_client_id` | `string` | `yes` | `user` | `[mcp_servers.<name>]` `oauth_client_id` on a stdio or HTTP MCP server. |
 | `mcp_servers.<name>.oauth_client_secret_env_var` | `string` | `yes` | `user` | `[mcp_servers.<name>]` `oauth_client_secret_env_var` on a stdio or HTTP MCP server. |
 | `mcp_servers.<name>.oauth_scopes` | `string[]` | `yes` | `user` | `[mcp_servers.<name>]` `oauth_scopes` on a stdio or HTTP MCP server. |
 | `mcp_servers.<name>.setup` | `table` | `yes` | `user` | `[mcp_servers.<name>]` `setup` on a stdio or HTTP MCP server. |
+| `mcp_servers.<name>.share` | `boolean` | `—` | `user` | `[mcp_servers.<name>]` `share = true` in your own `~/.fuigo/config.toml` lets sessions on one agent host use one process of this local stdio server. Off by default; ignored in project, managed, imported and remote definitions. See [Share a local server between sessions](07-mcp-servers.md#share-a-local-server-between-sessions). |
 | `mcp_servers.<name>.startup_timeout_sec` | `number` | `yes` | `user` | `[mcp_servers.<name>]` `startup_timeout_sec` on a stdio or HTTP MCP server. |
 | `mcp_servers.<name>.tool_timeout_sec` | `number` | `yes` | `user` | `[mcp_servers.<name>]` `tool_timeout_sec` on a stdio or HTTP MCP server. |
 | `mcp_servers.<name>.tool_timeouts` | `table` | `yes` | `user` | `[mcp_servers.<name>]` `tool_timeouts` on a stdio or HTTP MCP server. |
@@ -385,6 +413,7 @@ User-level configuration lives in `$FUIGO_HOME/config.toml` (default `~/.fuigo/c
 | `model.<id>.model_family` | `string` | `yes` | `user` | Family id used for compaction and capability grouping. |
 | `model.<id>.model_provider` | `string` | `yes` | `user` | Named `[model_providers.<name>]` provider id for this model. |
 | `model.<id>.name` | `string` | `yes` | `user` | Label shown in the model picker. |
+| `model.<id>.prompt_cache_ttl` | `5m / 1h` (messages), `in_memory / 24h` (responses) | `yes` | `user` | How long the provider keeps this model's cached prompt. Unset sends nothing. A value the model's backend does not take is ignored with a warning. Not read from project files or `FUIGO_CONFIG`. |
 | `model.<id>.query_params` | `map<string,string>` | `yes` | `user` | Extra query parameters on this model's requests. |
 | `model.<id>.reasoning_effort` | `string` | `yes` | `user` | Deprecated per-model effort; prefer `reasoning_efforts`. |
 | `model.<id>.reasoning_efforts` | `array of tables` | `yes` | `user` | Allowed reasoning-effort values for this model. |
@@ -420,12 +449,19 @@ User-level configuration lives in `$FUIGO_HOME/config.toml` (default `~/.fuigo/c
 | `models.inference_idle_timeout_secs` | `number` | `yes` | `user` | Global idle timeout for streaming inference when a model leaves it unset. |
 | `models.max_completion_tokens` | `number` | `yes` | `user` | Global max completion tokens default when a model leaves it unset. |
 | `models.max_retries` | `number` | `yes` | `user` | Global inference retry default when a model leaves it unset. The empty-response cap under `model.<id>.max_retries` applies. |
+| `models.prompt_cache_key` | `boolean` | `yes` | `user` | Send `prompt_cache_key` (the session id) on Chat Completions to every endpoint. Default `false`: only Flux gets it there, because some servers reject unknown fields. |
 | `models.prompt_suggestion` | `string` | `yes` | `user` | Model pin for next-prompt ghost text. Unset falls through remote, then the session model. |
 | `models.session_summary` | `string` | `yes` | `user` | Model used for session titles and summaries. |
 | `models.stream_tool_calls` | `boolean` | `yes` | `user` | Global tool-call streaming request shape; some BYOK endpoints need false. |
 | `models.temperature` | `number` | `yes` | `user` | Global sampling temperature default when a model leaves it unset. |
 | `models.top_p` | `number` | `yes` | `user` | Global top_p default when a model leaves it unset. |
 | `models.web_search` | `string` | `pin` | `user` | Model used by the client `web_search` tool. Also `FUIGO_WEB_SEARCH_MODEL`. |
+
+### `network`
+
+| Key | Type / Values | Requirements | Managed | Details |
+| --- | --- | --- | --- | --- |
+| `network.use_system_proxy` | `boolean` | `yes` | `user` | Use the macOS or Windows proxy settings when no proxy environment variable is set (default `false`). Not read from project files or `FUIGO_CONFIG`. |
 
 ### `path_not_found_hints`
 
@@ -452,6 +488,7 @@ User-level configuration lives in `$FUIGO_HOME/config.toml` (default `~/.fuigo/c
 | --- | --- | --- | --- | --- |
 | `permission.allow` | `string[]` | `yes` | `user` | Compact allow rules such as `Bash(git *)`. Deny beats ask beats allow. Project files may set this. |
 | `permission.ask` | `string[]` | `yes` | `user` | Compact ask rules. Project files may set this. |
+| `permission.block_writes_outside_working_directories` | `boolean` | `yes` | `user` | Refuse shell and file-tool writes outside the working directories (the session folder, its git root, the temp folders and `additionalDirectories`) in every mode. Any layer can turn it on; none can turn it off. Same as Claude's `permissions.blockWritesOutsideWorkingDirectories`. Writes by other programs need a sandbox profile. Default `false`. |
 | `permission.deny` | `string[]` | `yes` | `user` | Compact deny rules. Project files may set this. |
 | `permission.rules` | `array of tables` | `yes` | `user` | Verbose action/tool/pattern object rules. Project files may set this. |
 
@@ -491,8 +528,11 @@ Custom profile definitions live separately in `sandbox.toml`, under `[profiles.<
 
 | Key | Type / Values | Requirements | Managed | Details |
 | --- | --- | --- | --- | --- |
+| `session.auto_compact_max_tokens` | `integer` | `yes` | `user` | Auto-compact token cap. Defaults to 400,000 for interactive sessions. Set to 0 to disable. |
 | `session.auto_compact_threshold_percent` | `integer` | `yes` | `user` | Auto-compact when context usage reaches this percent (0–100). |
 | `session.load_envrc` | `boolean` | `yes` | `user` | Inject `.envrc` variables into bash. |
+
+`FUIGO_AUTO_COMPACT_MAX_TOKENS` overrides `session.auto_compact_max_tokens`. Both apply to all sessions, even when you set a percentage. The lower threshold wins. Remote and built-in caps apply only to interactive sessions with no percentage set by you through the environment, model or session settings. The cap leaves the model’s context window unchanged.
 
 ### `shell_environment_policy`
 
@@ -524,7 +564,8 @@ Custom profile definitions live separately in `sandbox.toml`, under `[profiles.<
 | `subagents.enabled` | `boolean` | `pin` | `user` | Subagent / task tool master switch. Also FUIGO_SUBAGENTS. |
 | `subagents.limit_behavior` | `queue / fail` | `yes` | `user` | What to do when the concurrent subagent cap is hit. |
 | `subagents.max_concurrent` | `integer` | `yes` | `user` | Max concurrent subagents. |
-| `subagents.max_depth` | `integer` | `yes` | `user` | Max nested subagent depth (clamped ≥1). |
+| `subagents.max_depth` | `integer` | `yes` | `user` | Max nested subagent depth. Default 1 (no nesting); 2 or more turns nesting on. Clamped ≥1. Also FUIGO_SUBAGENTS_MAX_DEPTH. |
+| `subagents.max_spawns_per_agent` | `integer` | `yes` | `user` | Spawns one subagent at depth 1 or deeper may make over its life. Default 8; inert at the default `max_depth` of 1. Also FUIGO_SUBAGENTS_MAX_SPAWNS. |
 | `subagents.models.<name>` | `string` | `yes` | `user` | Per-subagent model id override. |
 | `subagents.toggle.<name>` | `boolean` | `yes` | `user` | Enable or disable an individual subagent type. Omitted agents default on. |
 
@@ -556,6 +597,7 @@ Custom profile definitions live separately in `sandbox.toml`, under `[profiles.<
 | `toolset.bash.max_timeout_secs` | `number` | `yes` | `user` | Cap on model-requested foreground timeouts. |
 | `toolset.bash.output_byte_limit` | `number` | `yes` | `user` | Max captured bash output in bytes. |
 | `toolset.bash.timeout_secs` | `number` | `yes` | `user` | Foreground bash command timeout in seconds. |
+| `toolset.disabled` | `string[]` | `yes` | `user` | Built-in tools the model is never offered, sub-agents included. Every layer adds to the list. Overlay-allowlisted. See [Tool configuration](05-configuration.md#tool-configuration). |
 | `toolset.file_toolset` | `standard / hashline` | `yes` | `user` | File edit tool scheme. |
 | `toolset.web_fetch.allowed_domains` | `string[]` | `yes` | `user` | Domain allowlist override for web_fetch. |
 | `toolset.web_fetch.proxy_endpoint` | `string` | `yes` | `user` | Egress proxy URL for web_fetch. Also FUIGO_WEB_FETCH_PROXY. |
@@ -592,7 +634,7 @@ Custom profile definitions live separately in `sandbox.toml`, under `[profiles.<
 | `ui.display_refresh.auto_cadence_enabled` | `boolean` | `yes` | `user` | Match stream/scroll cadence to display refresh rate. Also FUIGO_DISPLAY_REFRESH_AUTO_CADENCE. |
 | `ui.follow_up_behavior` | `queue / steer` | `yes` | `user` | Mid-turn follow-up routing. |
 | `ui.fork_secondary_model` | `string` | `yes` | `user` | Model for the secondary agent when forking. Defaults to the main default model. |
-| `ui.group_tool_verbs` | `boolean` | `yes` | `user` | Fold consecutive read/search/list tool rows. Also FUIGO_GROUP_TOOL_VERBS. |
+| `ui.group_tool_verbs` | `boolean` | `yes` | `user` | Fold consecutive read, search, list and command tool rows (for example "Ran 3 commands") and subagent rows. Also FUIGO_GROUP_TOOL_VERBS. |
 | `ui.hunk_tracker_mode` | `agent_only / all_dirty / off` | `yes` | `user` | File-change hunk tracking. Also FUIGO_HUNK_TRACKER and `--hunk-tracker-mode`. |
 | `ui.invert_scroll` | `boolean` | `yes` | `user` | Reverse vertical scroll direction. Also FUIGO_INVERT_SCROLL. |
 | `ui.keep_text_selection` | `flash / hold / word_select` | `yes` | `user` | In-app selection: brief flash, hold, or double-click word select. |
@@ -623,7 +665,7 @@ Custom profile definitions live separately in `sandbox.toml`, under `[profiles.<
 | `ui.voice_capture_mode` | `hold / toggle` | `yes` | `user` | Hold-to-talk or press-to-toggle voice capture. |
 | `ui.voice_keybind_enabled` | `boolean` | `yes` | `user` | Enable Ctrl+Space / F8 for voice dictation. `/voice` still works when false. |
 | `ui.voice_stt_language` | `string` | `yes` | `user` | Speech-to-text language code or `auto`. Overrides `[voice].language` for the session. |
-| `ui.yolo` | `boolean` | `pin` | `user` | Always-approve tool calls. Requirements can pin false and block `--yolo`. |
+| `ui.yolo` | `boolean` | `pin` | `user` | Always-approve tool calls. Requirements can pin false and block `--yolo`. A settings save no longer writes `ui.yolo = false`, so the remote default mode applies unless you set one. |
 
 ### `version_overrides`
 
@@ -643,6 +685,7 @@ Custom profile definitions live separately in `sandbox.toml`, under `[profiles.<
 
 | Key | Type / Values | Requirements | Managed | Details |
 | --- | --- | --- | --- | --- |
+| `workflows.advisor_model` | `string` | `yes` | `user` | Model that `/second-opinion` asks. It receives the conversation. Unset uses the session's model. |
 | `workflows.enabled` | `boolean` | `yes` | `user` | Enable workflows. |
 
 ### `worktree`
@@ -676,7 +719,6 @@ These keys exist only in `requirements.toml`:
 | Key | Type / Values | Default | Details |
 | --- | --- | --- | --- |
 | `fail_closed` | `boolean` | `false` | Refuse to start when signed requirements or version_overrides cannot be applied; default false. |
-| `features.image_edit` | `boolean` | — | Pin image_edit availability. Requirements only; a user-file entry is unrecognized and unset leaves the remotely configured default. |
 
 These top-level policy keys are read from `requirements.toml` and from `managed_config.toml` (and from the Claude `managed-settings.json`). Every file that sets one counts and the strictest wins; see [Plugins: restrict which MCP servers can run](09-plugins.md#set-the-same-policy-in-fuigos-own-files).
 
@@ -703,3 +745,42 @@ These top-level policy keys are read from `requirements.toml` and from `managed_
 ## Check what is in effect
 
 Run `fuigo inspect` on the developer's machine. It lists every config file that contributed, including requirements and managed layers, so a policy that is not applying is visible in one command.
+
+## Model and permission presets
+
+`/presets save N` writes one of ten slots in `~/.fuigo/config.toml`. Only this file supplies presets. Project settings and environment overlays cannot supply or override a slot.
+
+```toml
+[presets.1]
+model = "grok-4.6"
+effort = "high"
+permission_mode = "ask"
+```
+
+Use a model ID from your catalog. Omit `effort` for the model default or choose a level that model offers. The permission mode can be `default`, `ask`, `auto` or `always-approve`. Check `/auto-mode-setup` for restrictions before choosing Auto.
+
+Settings saves update changed keys and remove keys you clear. Fuigo keeps unrelated keys, comments and key order. If a file uses TOML 1.1 syntax the editor cannot parse, such as a trailing comma in an inline table, Fuigo rewrites the whole document. This can remove comments and change key order.
+
+## Phone remote control
+
+Phone remote control is off by default. To enable it, set `remote_control = true` in
+`[features]`. A requirements policy can keep it disabled. Only an interactive pager
+with a Murage sign-in and a paired phone can connect automatically.
+
+Put `[remote]` settings in your user `$FUIGO_HOME/config.toml`.
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `auto_connect` | `true` | Connect an opted-in interactive pager that has a valid sign-in and paired device. |
+| `page_url` | Build-time page origin | If specified, this must exactly match the build-time origin. Pairing is unavailable in builds without an approved origin. |
+| `push` | `"needs_input_and_done"` | Choose `"needs_input"`, `"needs_input_and_done"`, or `"off"`. |
+| `push_preview` | `true` | Include machine labels and titles in notification previews. |
+| `device_ttl_days` | `30` | Prune devices after this many days without activity. |
+| `machine_label` | Host name | Display name for the machine in Murage Remote. |
+
+Use `fuigo remote status` to check availability and `fuigo remote devices` to list
+local pairings. When Murage sign-in is available, run `fuigo remote login` in a
+terminal and type the code from the email. `fuigo remote logout` ends the local
+login. A Linux workspace sandbox can read the saved Murage session as your user
+and makes the pairing directory read-only.
+In the pager, `/remote` pairs a phone and shows the devices; see [Remote Control from a Phone](30-remote-control.md).

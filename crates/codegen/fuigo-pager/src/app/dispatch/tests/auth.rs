@@ -1202,7 +1202,9 @@ fn choosing_a_model_starts_on_it_and_leaves_the_explicit_default_alone() {
     assert!(
         !effects.iter().any(|e| matches!(
             e,
-            Effect::PersistPreferredModel { .. } | Effect::PersistSetting { .. }
+            Effect::PersistPreferredModel { .. }
+                | Effect::PersistSetting { .. }
+                | Effect::ClearSetting { .. }
         )),
         "the explicit default is not saved over: {effects:?}"
     );
@@ -1287,4 +1289,312 @@ fn assert_signin_draft_cleared(logout: bool) {
         app.auth_state,
         AuthState::Done | AuthState::Pending { error: None }
     ));
+}
+
+/// W-TUI-01: Ctrl+N on a mid-session sign-in screen is deferred; leaving that screen drops it, so a later sign-in
+/// opens no extra session.
+#[test]
+fn leaving_a_mid_session_sign_in_drops_a_deferred_new_session() {
+    for (open, leave) in [
+        (Action::Login, Action::CancelLogin),
+        (Action::OpenSignInPicker, Action::CancelPicker),
+    ] {
+        let mut app = test_app_with_agent();
+        dispatch(open, &mut app);
+        dispatch(Action::NewSession, &mut app);
+        assert!(app.deferred_startup.new_session, "control: deferred");
+        dispatch(leave, &mut app);
+        assert!(app.deferred_startup.is_empty());
+    }
+}
+
+/// W-TUI-77: start a subscription sign-in and install a live task for it, as the event loop does.
+fn start_browser_sign_in(
+    app: &mut crate::app::app_view::AppView,
+    provider: fuigo_shell::auth::subscription::SubscriptionProvider,
+) -> (u64, tokio::task::JoinHandle<()>) {
+    dispatch(Action::SignInSubscription(provider), app);
+    let task = tokio::spawn(std::future::pending::<()>());
+    let AuthState::Authenticating {
+        request_seq,
+        handle,
+        ..
+    } = &mut app.auth_state
+    else {
+        panic!("signing in");
+    };
+    *handle = Some(task.abort_handle());
+    (*request_seq, task)
+}
+
+fn sign_in_finished(app: &mut crate::app::app_view::AppView, request_seq: u64) -> Vec<Effect> {
+    dispatch(
+        Action::TaskComplete(TaskResult::AuthComplete {
+            request_seq,
+            meta: None,
+        }),
+        app,
+    )
+}
+
+/// W-TUI-77: Esc only hides the sign-in screen. Approving it in the browser afterwards signs the user in, with a notice.
+#[tokio::test]
+async fn w_tui_77_a_sign_in_approved_after_esc_is_kept_with_a_notice() {
+    use fuigo_shell::auth::subscription::SubscriptionProvider;
+    let mut app = picker_app();
+    let (seq, task) = start_browser_sign_in(&mut app, SubscriptionProvider::Xai);
+    dispatch(Action::CancelSignIn, &mut app);
+    assert!(matches!(app.auth_state, AuthState::Pending { error: None }));
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished(), "Esc must not stop the browser sign-in");
+
+    // The hidden attempt only stored the sign-in: the agent adopts it now, because the user is still at the picker
+    let effects = sign_in_finished(&mut app, seq);
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::Authenticate { request_seq, method_id, force_interactive: false, .. }]
+                if *request_seq == seq
+                    && &*method_id.0 == fuigo_shell::agent::auth_method::FUIGO_API_KEY_METHOD_ID
+        ),
+        "{effects:?}"
+    );
+    sign_in_finished(&mut app, seq);
+    assert!(matches!(app.auth_state, AuthState::Done));
+    let notice = app.sign_in_notice.clone().expect("a notice");
+    assert!(
+        notice.starts_with("Signed in to Grok subscription"),
+        "{notice}"
+    );
+    assert!(
+        sign_in_finished(&mut app, seq).is_empty(),
+        "one completion per attempt"
+    );
+}
+
+/// W-TUI-77: the user left the picker and went on with another model. The late sign-in is stored and reported; the
+/// view, the model and the session stay theirs.
+#[tokio::test]
+async fn w_tui_77_a_late_sign_in_never_switches_a_user_who_moved_on() {
+    use fuigo_shell::auth::subscription::SubscriptionProvider;
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    app.active_view = ActiveView::Agent(id);
+    app.auth_state = AuthState::Done;
+    // An SSO user: the agent must keep this method
+    let sso = agent_client_protocol::AuthMethodId::new("oidc");
+    app.login_method_id = Some(sso.clone());
+    dispatch(Action::OpenSignInPicker, &mut app);
+    let (seq, task) = start_browser_sign_in(&mut app, SubscriptionProvider::Chatgpt);
+    dispatch(Action::CancelSignIn, &mut app);
+    dispatch(Action::CancelPicker, &mut app);
+    assert!(matches!(app.active_view, ActiveView::Agent(a) if a == id));
+    let picked = agent_client_protocol::ModelId::new(std::sync::Arc::from("openai/picked"));
+    app.models.set_current(picked.clone(), None);
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished());
+
+    let effects = sign_in_finished(&mut app, seq);
+    assert!(effects.is_empty(), "nothing is switched: {effects:?}");
+    assert_eq!(app.login_method_id, Some(sso));
+    assert_eq!(app.models.current.as_ref(), Some(&picked));
+    assert!(matches!(app.active_view, ActiveView::Agent(a) if a == id));
+    assert!(matches!(app.auth_state, AuthState::Done));
+    let notice = app.sign_in_notice.clone().expect("a notice");
+    assert!(
+        notice.starts_with("Signed in to ChatGPT subscription") && notice.contains("unchanged"),
+        "{notice}"
+    );
+    let toast = app.agents[&id].toast.as_ref().map(|(m, _)| m.clone());
+    assert_eq!(
+        toast.as_deref(),
+        Some(notice.as_str()),
+        "shown in the session too"
+    );
+}
+
+/// W-TUI-77: a new sign-in, a sign-out and quitting each stop the attempt Esc left running.
+#[tokio::test]
+async fn w_tui_77_a_new_sign_in_a_sign_out_and_quit_stop_the_old_attempt() {
+    use fuigo_shell::auth::subscription::SubscriptionProvider;
+    type Leave = fn(&mut crate::app::app_view::AppView);
+    let ways: [(&str, Option<Leave>); 6] = [
+        (
+            "another subscription",
+            Some(|app| {
+                dispatch(
+                    Action::SignInSubscription(SubscriptionProvider::Chatgpt),
+                    app,
+                );
+            }),
+        ),
+        (
+            "the same subscription",
+            Some(|app| {
+                dispatch(Action::SignInSubscription(SubscriptionProvider::Xai), app);
+            }),
+        ),
+        (
+            "an api key",
+            Some(|app| {
+                dispatch(Action::EnterApiKey, app);
+            }),
+        ),
+        (
+            "/logout",
+            Some(|app| {
+                dispatch(Action::Logout, app);
+            }),
+        ),
+        (
+            "a subscription sign-out",
+            Some(|app| {
+                dispatch(
+                    Action::SignOutSubscription(SubscriptionProvider::Chatgpt),
+                    app,
+                );
+            }),
+        ),
+        ("quit", None),
+    ];
+    for (name, leave) in ways {
+        let mut app = picker_app();
+        let (seq, task) = start_browser_sign_in(&mut app, SubscriptionProvider::Xai);
+        dispatch(Action::CancelSignIn, &mut app);
+        if let Some(leave) = leave {
+            leave(&mut app);
+        } else {
+            let mut tasks = tokio::task::JoinSet::new();
+            let mut stall = crate::app::event_loop_stall::StallRollup::new(
+                crate::app::event_loop_stall::STALL_REPORT_WINDOW,
+            );
+            let store = fuigo_shell::auth::subscription::default_store().expect("store");
+            let before = store.sign_in_generation(SubscriptionProvider::Xai);
+            crate::app::event_loop::finish_loop_run(&mut tasks, &mut app, &mut stall).await;
+            // An approved code may still be exchanged in a task no abort reaches (R-197)
+            assert!(store.sign_in_generation(SubscriptionProvider::Xai) > before);
+        }
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap_or_else(|_| panic!("{name}: the old attempt is still running"));
+        assert!(ended.unwrap_err().is_cancelled(), "{name}");
+        app.sign_in_notice = None;
+        assert!(sign_in_finished(&mut app, seq).is_empty(), "{name}");
+        assert_eq!(
+            app.sign_in_notice, None,
+            "{name}: a stopped attempt says nothing"
+        );
+    }
+}
+
+/// W-TUI-77: the shell runs its own login, so stopping a hidden one also tells the shell, for that attempt only.
+#[tokio::test]
+async fn w_tui_77_stopping_a_hidden_shell_login_tells_the_shell() {
+    let mut app = picker_app();
+    app.login_method_id = Some(agent_client_protocol::AuthMethodId::new("oidc"));
+    app.picker_modal = true;
+    dispatch(Action::Login, &mut app);
+    let task = tokio::spawn(std::future::pending::<()>());
+    let AuthState::Authenticating {
+        request_seq: seq,
+        handle,
+        ..
+    } = &mut app.auth_state
+    else {
+        panic!("signing in");
+    };
+    let seq = *seq;
+    *handle = Some(task.abort_handle());
+    dispatch(Action::CancelSignIn, &mut app);
+    let effects = dispatch(Action::Logout, &mut app);
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::CancelAuth { request_seq }, Effect::Logout] if *request_seq == seq
+        ),
+        "{effects:?}"
+    );
+}
+
+/// W-TUI-77: `/logout` and switching accounts also supersede a subscription sign-in whose approved code is still being
+/// exchanged, for every provider, even when no hidden attempt is left to stop.
+#[test]
+fn w_tui_77_logout_and_switch_account_supersede_every_subscription_sign_in() {
+    use fuigo_shell::auth::subscription::{SubscriptionProvider, default_store};
+    let store = default_store().expect("store");
+    for action in [|| Action::Logout, || Action::SwitchAccount] {
+        let mut app = picker_app();
+        app.login_method_id = Some(agent_client_protocol::AuthMethodId::new("oidc"));
+        let before = SubscriptionProvider::ALL.map(|p| store.sign_in_generation(p));
+        assert!(app.cancelled_sign_in.is_none());
+        let effects = dispatch(action(), &mut app);
+        assert!(!effects.is_empty());
+        for (provider, before) in SubscriptionProvider::ALL.into_iter().zip(before) {
+            assert!(
+                store.sign_in_generation(provider) > before,
+                "{provider:?} {effects:?}"
+            );
+        }
+    }
+}
+
+/// W-TUI-77: the shell runs its own login, so when it completes after the user moved on, the shell's account has already
+/// changed: the window shows the new account's details, and the notice names it.
+#[tokio::test]
+async fn w_tui_77_a_late_shell_login_shows_the_account_that_is_now_active() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    app.active_view = ActiveView::Agent(id);
+    app.auth_state = AuthState::Done;
+    app.account_email = Some("old@example.com".into());
+    app.team_name = Some("Old team".into());
+    app.login_method_id = Some(agent_client_protocol::AuthMethodId::new("oidc"));
+    dispatch(Action::OpenSignInPicker, &mut app);
+    dispatch(Action::Login, &mut app);
+    let task = tokio::spawn(std::future::pending::<()>());
+    let AuthState::Authenticating {
+        request_seq,
+        handle,
+        ..
+    } = &mut app.auth_state
+    else {
+        panic!("signing in");
+    };
+    let request_seq = *request_seq;
+    *handle = Some(task.abort_handle());
+    dispatch(Action::CancelSignIn, &mut app);
+    dispatch(Action::CancelPicker, &mut app);
+    assert!(matches!(app.active_view, ActiveView::Agent(a) if a == id));
+
+    dispatch(
+        Action::TaskComplete(TaskResult::AuthComplete {
+            request_seq,
+            meta: Some(serde_json::json!({ "email": "new@example.com", "is_zdr": true })),
+        }),
+        &mut app,
+    );
+    assert_eq!(app.account_email.as_deref(), Some("new@example.com"));
+    assert_eq!(app.team_name, None, "nothing of the old account is left");
+    assert!(app.is_zdr);
+    assert!(matches!(app.active_view, ActiveView::Agent(a) if a == id));
+    assert!(matches!(app.auth_state, AuthState::Done));
+    let notice = app.sign_in_notice.clone().expect("a notice");
+    assert!(
+        notice.contains("new@example.com") && notice.contains("active account"),
+        "{notice}"
+    );
+}
+
+/// W-TUI-77, second half: a notice raised while the picker is open is still there when it closes without a pick.
+#[test]
+fn w_tui_77_a_notice_outlives_a_picker_closed_without_a_pick() {
+    let mut app = picker_app();
+    app.picker_modal = true;
+    app.sign_in_notice = Some("Signed in to Grok subscription.".into());
+    dispatch(Action::CancelPicker, &mut app);
+    assert!(matches!(app.auth_state, AuthState::Done));
+    assert_eq!(
+        app.sign_in_notice.as_deref(),
+        Some("Signed in to Grok subscription.")
+    );
 }

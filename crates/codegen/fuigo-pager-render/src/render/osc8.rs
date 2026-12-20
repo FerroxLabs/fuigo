@@ -173,6 +173,16 @@ fn link_finder() -> &'static LinkFinder {
     })
 }
 
+/// Byte ranges of the URLs and email addresses in `text`: the same matches the overlay scan makes clickable.
+/// Used to give plain-text rows (user prompts) the link style (W-TUI-29).
+pub fn url_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    link_finder()
+        .links(text)
+        .filter(|l| linkify_href(text, l).is_some())
+        .map(|l| l.start()..l.end())
+        .collect()
+}
+
 /// True when `start..end` is a valid UTF-8 substring of `text`.
 fn is_str_range(text: &str, start: usize, end: usize) -> bool {
     start <= end && end <= text.len() && text.is_char_boundary(start) && text.is_char_boundary(end)
@@ -353,6 +363,14 @@ pub fn local_link_to_file_target(
     cwd: Option<&Path>,
 ) -> Option<LinkTarget> {
     let dest = dest.trim();
+    // W-TUI-71: a local `file://` URL opens like the absolute path it names (`to_file_path` percent-decodes; a remote host is refused)
+    if dest
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
+        let path = url::Url::parse(dest).ok()?.to_file_path().ok()?;
+        return existing_local_file(path);
+    }
     if dest.is_empty() || dest.starts_with('#') || dest.contains("://") {
         return None;
     }
@@ -360,19 +378,48 @@ pub fn local_link_to_file_target(
     if lower.starts_with("mailto:") || lower.starts_with("tel:") {
         return None;
     }
-    let path = Path::new(dest);
-    let target = crate::render::tool_paths::resolve_tool_path_target(dest, None)?;
-    let resolved: PathBuf = if target.is_absolute() {
-        target
-    } else {
-        relative_link_target(path, media_paths, cwd)?
+    let resolve = |dest: &str| -> Option<LinkTarget> {
+        let target = crate::render::tool_paths::resolve_tool_path_target(dest, None)?;
+        let resolved: PathBuf = if target.is_absolute() {
+            target
+        } else {
+            relative_link_target(Path::new(dest), media_paths, cwd)?
+        };
+        existing_local_file(resolved)
     };
+    // W-TUI-31: a link written `my%20file.md` names `my file.md`; the literal name wins when both exist
+    resolve(dest).or_else(|| {
+        let decoded = percent_decode(dest)?;
+        (decoded != dest).then(|| resolve(&decoded)).flatten()
+    })
+}
+
+/// `LinkTarget::File` for an existing, non-network local file.
+fn existing_local_file(resolved: PathBuf) -> Option<LinkTarget> {
     // Drop the `\\?\` verbatim prefix first, so `\\?\C:\x` stays a local path.
     let resolved = crate::prompt_images::strip_verbatim_prefix(&resolved);
     if crate::prompt_images::is_network_path(&resolved) || !resolved.is_file() {
         return None;
     }
     Some(LinkTarget::File(Arc::from(resolved)))
+}
+
+/// Percent-decode a link destination; `None` on a malformed escape or non-UTF-8 result.
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Resolve a *relative* markdown link destination to an absolute path.
@@ -758,6 +805,40 @@ mod tests {
         assert!(local_link_to_file_target("images/1.jpg", &media, None).is_none());
         // A `..` never matches a clean absolute media path, so it can't escape.
         assert!(local_link_to_file_target("../images/1.jpg", &media, None).is_none());
+    }
+
+    /// W-TUI-71 and W-TUI-31: a markdown `file://` link and a `%20`-encoded bare or relative path open the local file,
+    /// through the same `LinkTarget::File` route and the same existing-file and network-path checks as a bare path.
+    #[test]
+    fn w_tui_71_31_file_url_and_percent_encoded_paths_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("my file.md");
+        std::fs::write(&file, b"x").unwrap();
+        let want = LinkTarget::File(Arc::from(file.as_path()));
+
+        let file_url = url::Url::from_file_path(&file).unwrap().to_string();
+        assert!(file_url.contains("%20"), "{file_url}");
+        assert_eq!(
+            local_link_to_file_target(&file_url, &[], None),
+            Some(want.clone())
+        );
+
+        let encoded_abs = file.to_string_lossy().replace(' ', "%20");
+        assert_eq!(
+            local_link_to_file_target(&encoded_abs, &[], None),
+            Some(want.clone())
+        );
+        assert_eq!(
+            local_link_to_file_target("my%20file.md", &[], Some(dir.path())),
+            Some(want)
+        );
+
+        // Still refused: a missing file, a directory, and a remote file URL host.
+        let missing = url::Url::from_file_path(dir.path().join("nope.md")).unwrap();
+        assert!(local_link_to_file_target(missing.as_str(), &[], None).is_none());
+        let as_dir = url::Url::from_file_path(dir.path()).unwrap();
+        assert!(local_link_to_file_target(as_dir.as_str(), &[], None).is_none());
+        assert!(local_link_to_file_target("file://evil.example/etc/passwd", &[], None).is_none());
     }
 
     #[test]

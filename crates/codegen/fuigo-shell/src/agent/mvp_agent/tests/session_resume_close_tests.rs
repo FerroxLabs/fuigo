@@ -378,11 +378,13 @@ fn close_frees_the_persistence_writer_while_a_persistence_handle_is_still_held()
         let writer = fuigo_session_writer::SessionWriter::try_claim(sid.0.to_string(), &dir).expect("claim");
         let persistence = crate::session::persistence::new_with_explicit_dir(
             &crate::session::info::Info { id: sid.clone(), cwd: "/tmp".to_string() },
-            dir.clone(),
+            None,
             crate::session::persistence::default_model_id(),
             crate::sampling::Client::new(fuigo_sampler::SamplerConfig::default()).unwrap(),
             "test-model".to_owned(),
             writer,
+            None,
+            None,
         )
         .await
         .expect("persistence task starts");
@@ -781,6 +783,44 @@ fn disconnect_does_not_unload_a_session_mid_attach() {
         assert!(
             agent.session_registry.is_attaching(&sid),
             "and the attach must still be in flight"
+        );
+    });
+}
+/// F5-C2: a load that finds the session resident takes no writer claim, so a disconnect unload that lands after it
+/// refuses that load with `still closing`. A load that begins while the unload awaits the actor's resume-status persist
+/// must keep the session it found.
+/// Reverting the `is_attaching` re-check after the persist in `handle_evict_sessions` unloads it.
+#[test]
+fn a_load_begun_during_the_disconnect_persist_keeps_what_it_found() {
+    use crate::session::SessionCommand;
+    super::run_local_for_bridge_test(|| async {
+        let agent = super::build_minimal_agent_for_tests();
+        let sid = acp::SessionId::new("sess-evict-load-mid-persist");
+        let (handle, _tx, mut rx) = super::make_live_session_handle(&sid, None);
+        agent.insert_resident(&sid, handle);
+        let actor = async {
+            loop {
+                match rx.recv().await.expect("the unload asks the actor") {
+                    SessionCommand::IsBusy { respond_to } => {
+                        let _ = respond_to.send(false);
+                    }
+                    SessionCommand::PersistResumeStatus { respond_to } => {
+                        let found_resident = agent.is_resident(&sid);
+                        let attach = agent.begin_session_load(&sid);
+                        let _ = respond_to.send(());
+                        return (found_resident, attach);
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let ids = [&sid];
+        let ((), (found_resident, _attach)) =
+            futures::join!(super::drive_disconnect_many(&agent, &ids), actor);
+        assert_eq!(
+            agent.is_resident(&sid),
+            found_resident,
+            "a load that found the session resident during the unload's persist lost it to that unload"
         );
     });
 }

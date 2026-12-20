@@ -899,6 +899,6 @@ mod tests {
             !inner.chars().any(char::is_control),
             "title payload must be control-free: {inner:?}"
         );
-        assert_eq!(inner, "evil]0;pwnedtitle");
+        assert_eq!(inner, "eviltitle");
     }
 }

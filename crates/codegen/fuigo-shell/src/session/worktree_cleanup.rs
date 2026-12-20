@@ -9,7 +9,15 @@ const WORKTREE_LOG: &str = "fuigo_worktree";
 
 /// Best-effort teardown of a dest created by a resume that later failed.
 #[tracing::instrument(skip_all)]
-pub(crate) async fn cleanup_worktree_on_failure(source_cwd: &str, worktree_path: &str) {
+pub(crate) async fn cleanup_worktree_on_failure(
+    source_cwd: &str,
+    worktree_path: &str,
+    hook_owned: bool,
+) {
+    if hook_owned {
+        tracing::info!(target: WORKTREE_LOG, worktree_path, "kept: made by a WorktreeCreate hook");
+        return;
+    }
     let wt = Path::new(worktree_path);
     let is_jj = find_git_root_from_path(Path::new(source_cwd))
         .ok()

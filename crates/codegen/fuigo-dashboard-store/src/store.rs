@@ -41,6 +41,9 @@ WHERE (session_id, kind) IN (
 )
 RETURNING session_id, kind, last_change_unix_ms";
 
+/// How many sessions keep a `seen` mark. Far above what a dashboard lists, so only long-gone sessions lose theirs.
+pub(crate) const MAX_SEEN: usize = 2048;
+
 struct EvictedRow {
     session_id: String,
     kind: String,
@@ -438,6 +441,57 @@ impl WorkspaceStore {
         .map_err(|e| classify_busy(e, "set_grouping", started))?;
         tracing::debug!(grouping = grouping.as_str(), "workspace grouping changed");
         Ok(())
+    }
+
+    /// The change each session had when the user last looked at it (unix ms). A session without a mark was never listed.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Busy`] when the busy budget elapses, [`StoreError::Sqlite`] otherwise.
+    pub fn seen(&self) -> Result<std::collections::HashMap<SessionId, i64>> {
+        let started = Instant::now();
+        let read = || -> Result<_> {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT session_id, seen_change_unix_ms FROM seen")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
+            let mut seen = std::collections::HashMap::new();
+            for row in rows {
+                let (id, change) = row?;
+                // An id this binary refuses can match no session, so its mark is of no use
+                if let Ok(id) = SessionId::new(id) {
+                    seen.insert(id, change);
+                }
+            }
+            Ok(seen)
+        };
+        read().map_err(|e| classify_busy(e, "seen", started))
+    }
+
+    /// Set the `seen` marks of `marks` in one transaction, then drop the oldest marks beyond [`MAX_SEEN`].
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NewerSchema`] on a read-only handle, [`StoreError::Busy`] / [`StoreError::Sqlite`] from the database.
+    pub fn mark_seen(&mut self, marks: &[(SessionId, i64)]) -> Result<()> {
+        let started = Instant::now();
+        self.with_write("mark_seen", |tx| {
+            let mut stmt = tx.prepare(
+                "INSERT INTO seen(session_id, seen_change_unix_ms) VALUES (?1, ?2)
+                 ON CONFLICT(session_id) DO UPDATE SET seen_change_unix_ms = excluded.seen_change_unix_ms",
+            )?;
+            for (id, change) in marks {
+                stmt.execute(params![id.as_ref(), change])?;
+            }
+            tx.execute(
+                "DELETE FROM seen WHERE session_id IN (
+                     SELECT session_id FROM seen ORDER BY seen_change_unix_ms DESC LIMIT -1 OFFSET ?1
+                 )",
+                params![MAX_SEEN as i64],
+            )?;
+            Ok(())
+        })
+        .map_err(|e| classify_busy(e, "mark_seen", started))
     }
 
     /// Move a member to a new session id in one transaction, ranks included.

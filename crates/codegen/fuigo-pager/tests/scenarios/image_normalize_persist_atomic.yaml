@@ -21,15 +21,15 @@ steps:
     timeout_ms: 20000
   - action: paste_image_paths
     images: [img_a]
-  - action: assert_contains
+  - action: wait_for_text
     text: "Image #1"
   - action: paste_image_paths
     images: [img_b]
-  - action: assert_contains
+  - action: wait_for_text
     text: "Image #2"
   - action: paste_image_paths
     images: [img_c]
-  - action: assert_contains
+  - action: wait_for_text
     text: "Image #3"
   - action: keys
     keys: "<Right>"

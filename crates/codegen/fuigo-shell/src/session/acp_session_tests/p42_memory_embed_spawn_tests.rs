@@ -98,7 +98,7 @@ struct Spawned {
     _permission_rx: tokio::sync::mpsc::UnboundedReceiver<PermissionEvent>,
 }
 
-/// Spawn a primary session through `spawn_session_on_thread` whose sampler targets `base_url` with `api_key`.
+/// Spawn a session through `spawn_session_on_thread` whose sampler targets `base_url` with `api_key`.
 async fn spawn_session(
     id: &str,
     cwd: &std::path::Path,
@@ -106,6 +106,8 @@ async fn spawn_session(
     api_key: &str,
     am: Arc<AuthManager>,
     memory: crate::config::MemoryConfig,
+    threshold: crate::session::AutoCompactThreshold,
+    parent_terminal: Option<Arc<dyn fuigo_tools::computer::types::TerminalBackend>>,
 ) -> Spawned {
     let session_info = SessionInfo {
         id: acp::SessionId::new(id.to_string()),
@@ -184,10 +186,11 @@ async fn spawn_session(
         crate::session::StartupHints {
             non_interactive: true,
             skip_git_status: true,
+            is_subagent: parent_terminal.is_some(),
             ..Default::default()
         },
         fuigo_workspace::permission::ClientType::Generic,
-        85,
+        threshold,
         fuigo_agent::DEFAULT_SYSTEM_PROMPT_LABEL.to_string(),
         fuigo_chat_state::CompactionMode::default(),
         false,
@@ -270,7 +273,7 @@ async fn spawn_session(
         false,
         None,
         None,
-        None,
+        parent_terminal,
         None,
         None,
         None,
@@ -288,6 +291,106 @@ async fn spawn_session(
         _persistence_rx: persistence_rx,
         _permission_rx: permission_rx,
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn subagent_hook_exports_do_not_reach_parent_terminal() {
+    if !child("subagent_hook_exports_do_not_reach_parent_terminal") {
+        return;
+    }
+    run(async {
+        use fuigo_tools::computer::types::{OutputLog, TerminalRunRequest};
+        let hooks = fuigo_config::fuigo_home().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let config = serde_json::json!({"hooks": {"SessionStart": [{"hooks": [{
+            "type": "command",
+            "command": r#"echo 'export R362_SCOPE=child' > "$FUIGO_ENV_FILE"
+                echo '{"systemMessage":"r362-child-hook-completed"}'"#,
+        }]}]}});
+        std::fs::write(hooks.join("r362.json"), config.to_string()).unwrap();
+
+        let cwd = tempfile::tempdir().unwrap();
+        let (_auth_dir, am) = manager();
+        let base_url = fuigo_test_support::refused_loopback_url();
+        let parent = spawn_session(
+            "r362-parent",
+            cwd.path(),
+            &base_url,
+            BYOK,
+            am.clone(),
+            Default::default(),
+            85.into(),
+            None,
+        )
+        .await;
+        let backend = parent._handle.terminal_backend.clone().unwrap();
+        assert!(backend.get_shell_cwd().await.is_none());
+        backend
+            .apply_hook_exports(cwd.path(), "export R362_SCOPE=parent".into())
+            .await;
+        let mut subagent = spawn_session(
+            "r362-child",
+            cwd.path(),
+            &base_url,
+            BYOK,
+            am,
+            Default::default(),
+            85.into(),
+            Some(backend.clone()),
+        )
+        .await;
+        assert!(Arc::ptr_eq(
+            &backend,
+            subagent._handle.terminal_backend.as_ref().unwrap()
+        ));
+
+        // Task startup does not send this lifecycle command. Drive it on the normally constructed child.
+        subagent
+            ._handle
+            .cmd_tx
+            .send(SessionCommand::DispatchSessionStartHook {
+                source: "startup".into(),
+            })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(message) = subagent._persistence_rx.recv().await {
+                if let PersistenceMsg::Update(crate::session::storage::SessionUpdate::Fuigo(update)) = message
+                    && let FuigoSessionUpdate::HookAnnotation { message } = update.update
+                    && message == "r362-child-hook-completed"
+                {
+                    return;
+                }
+            }
+            panic!("child session closed before its hook completed");
+        }).await.expect("child SessionStart hook did not complete");
+
+        let output = backend
+            .run(TerminalRunRequest {
+                command: r#"printf '%s' "$R362_SCOPE""#.into(),
+                working_directory: cwd.path().into(),
+                env: Default::default(),
+                timeout: std::time::Duration::from_secs(5),
+                output_byte_limit: 128,
+                output_file: cwd.path().join("terminal-output"),
+                output_log: OutputLog::Unavailable,
+                notification_handle: fuigo_tools::notification::types::ToolNotificationHandle::noop(
+                ),
+                tool_call_id: "r362-probe".into(),
+                approved_without_grant: false,
+                request_cwd: None,
+                display_command: None,
+                auto_background_on_timeout: false,
+                foreground_block_budget: None,
+                kind: Default::default(),
+                owner_session_id: Some("r362-parent".into()),
+                description: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(output.exit_code, Some(0));
+        assert_eq!(output.combined_output, "parent");
+    });
 }
 
 fn embeddings(seen: &[Observed]) -> Vec<&Observed> {
@@ -348,6 +451,8 @@ fn p42_spawn_memory_reindex_sends_non_session_key_to_embeddings() {
             BYOK,
             am,
             memory,
+            85.into(),
+            None,
         )
         .await;
         assert!(
@@ -396,6 +501,8 @@ fn p42_spawn_memory_reindex_withholds_session_token_from_refused_embeddings() {
             TOKEN,
             am,
             memory,
+            85.into(),
+            None,
         )
         .await;
         // The reindex must have run (chunks written); embedding follows immediately, so a leaked token would be on
@@ -460,6 +567,8 @@ fn f5b5_a_freed_session_writer_leaves_no_session_handle_open() {
             BYOK,
             am,
             crate::config::MemoryConfig::default(),
+            85.into(),
+            None,
         )
         .await;
         let dir = crate::session::persistence::session_dir(&SessionInfo {
@@ -503,4 +612,77 @@ fn f5b5_a_freed_session_writer_leaves_no_session_handle_open() {
         );
         drop(thread);
     });
+}
+
+fn check_non_interactive_cap(max_tokens: Option<u64>, expected: u8) {
+    run(async {
+        crate::agent::config::Config::install_test_trusted_origins();
+        let (_auth_dir, am) = manager();
+        let cwd = tempfile::tempdir().unwrap();
+        let _percent = fuigo_test_support::EnvGuard::unset("FUIGO_AUTO_COMPACT_THRESHOLD_PERCENT");
+        let mut cfg = crate::agent::config::Config::default();
+        cfg.session.auto_compact_max_tokens = max_tokens;
+        cfg.remote_settings = Some(crate::util::config::RemoteSettings {
+            auto_compact_threshold_percent: Some(85),
+            ..Default::default()
+        });
+        let threshold = crate::util::config::resolve_auto_compact_threshold(&cfg, MODEL, None);
+        let _window = fuigo_test_support::EnvGuard::set("FUIGO_DEBUG_CONTEXT_WINDOW", "1000000");
+        let session = spawn_session(
+            "cap-test",
+            cwd.path(),
+            "http://127.0.0.1:9",
+            BYOK,
+            am,
+            crate::config::MemoryConfig::default(),
+            threshold.clone(),
+            None,
+        )
+        .await;
+        let tx = &session._handle.cmd_tx;
+        for switch in [false, true] {
+            if switch {
+                let (responds_to, result) = tokio::sync::oneshot::channel();
+                tx.send(SessionCommand::SetSessionModel {
+                    sampling_config: fuigo_sampler::SamplerConfig {
+                        model: "next".into(),
+                        context_window: 1_000_000,
+                        ..Default::default()
+                    },
+                    use_concise: false,
+                    is_family_switch: false,
+                    apply_prompt_override: false,
+                    skip_prompt_rewrite: true,
+                    auto_compact_threshold: threshold.clone(),
+                    context_window_selection: crate::session::SwitchContextWindow::Preserve,
+                    supported_context_windows: vec![],
+                    auto: false,
+                    origin_auto: None,
+                    responds_to,
+                })
+                .unwrap();
+                result.await.unwrap().unwrap();
+            }
+            let (responds_to, info) = tokio::sync::oneshot::channel();
+            tx.send(SessionCommand::GetSessionInfo { responds_to })
+                .unwrap();
+            let context = info.await.unwrap().context;
+            assert_eq!(context.total, 1_000_000);
+            assert_eq!(context.auto_compact_threshold_percent, expected);
+        }
+    });
+}
+
+#[test]
+fn default_cap_skipped_for_non_interactive_session() {
+    if child("default_cap_skipped_for_non_interactive_session") {
+        check_non_interactive_cap(None, 85);
+    }
+}
+
+#[test]
+fn explicit_max_tokens_applies_to_non_interactive_session() {
+    if child("explicit_max_tokens_applies_to_non_interactive_session") {
+        check_non_interactive_cap(Some(250_000), 25);
+    }
 }

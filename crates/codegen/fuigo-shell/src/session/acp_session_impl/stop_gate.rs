@@ -56,9 +56,7 @@ fn stop_cron_from_scheduled(
 ) -> StopSessionCron {
     StopSessionCron {
         id: task.id.clone(),
-        schedule: fuigo_tools::implementations::fuigo_build::scheduler::interval::interval_to_human(
-            task.interval_secs,
-        ),
+        schedule: task.human_schedule(),
         recurring: task.recurring,
         prompt: clip_stop_entry_text(&task.prompt),
     }
@@ -230,6 +228,9 @@ impl SessionActor {
                 subagent_type: self.subagent_type_label().unwrap_or_default(),
                 stop_hook_active: Some(stop_hook_active),
                 last_assistant_message,
+                background: self.startup_hints.background,
+                worktree_path: self.startup_hints.worktree.clone(),
+                agent_transcript_path: self.get_transcript_path(),
             }
         } else {
             let (background_tasks, session_crons) = self.stop_gate_work_snapshot().await;

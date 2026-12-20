@@ -1847,6 +1847,7 @@ pub(in crate::app::dispatch) fn set_default_model(
         });
     }
 
+    let source = super::super::router::take_switch_source("picker");
     // Best-effort session-level switch
     // The `Effect::SwitchModel` pipeline handles its own deferred switch when no session id exists yet (see line 583 of this file)
     if let Some(sid) = session_id {
@@ -1860,6 +1861,8 @@ pub(in crate::app::dispatch) fn set_default_model(
             model_id: new_id,
             effort: None,
             prev_model_id: prev_id.clone(),
+            source,
+            confirm_token: None,
         });
     } else if let Some(agent) = app.agents.get_mut(&aid) {
         // No session id yet: stash for `EventLoop::on_session_created` to apply once the session id arrives
@@ -1868,6 +1871,7 @@ pub(in crate::app::dispatch) fn set_default_model(
             model_id: new_id,
             effort: None,
             prev_model_id: prev_id,
+            source,
         });
     }
     effects
@@ -1876,8 +1880,6 @@ pub(in crate::app::dispatch) fn set_default_model(
 /// Clear the default model override.
 /// Persists `[models].default = None`; does NOT mutate the active session's current model.
 pub(in crate::app::dispatch) fn clear_default_model(app: &mut AppView) -> Vec<Effect> {
-    // Active-agent snapshot: the previous model ID for the rollback payload
-    // Use the model ID (catalog key), not the display name, so that rollback persists a value `resolve_default_model` can match
     let prev_id_str = if let ActiveView::Agent(aid) = app.active_view
         && let Some(agent) = app.agents.get(&aid)
     {
@@ -1903,26 +1905,20 @@ pub(in crate::app::dispatch) fn clear_default_model(app: &mut AppView) -> Vec<Ef
             "setting changed (startup-window clear — pager mirror was already None; \
              persist proceeds to ensure disk state matches user intent)",
         );
-        app.show_toast("\u{2713} Default model: cleared");
-        return vec![Effect::PersistSetting {
-            key: "default_model",
-            value: crate::settings::SettingValue::String(String::new()),
-            rollback_value: crate::settings::SettingValue::String(String::new()),
-        }];
+    } else {
+        tracing::info!(
+            target: "settings",
+            key = "default_model",
+            value = "<cleared>",
+            prev_id = %prev_id_str,
+            "setting changed",
+        );
+        refresh_open_settings_modals(app);
     }
-
-    tracing::info!(
-        target: "settings",
-        key = "default_model",
-        value = "<cleared>",
-        prev_id = %prev_id_str,
-        "setting changed",
-    );
-    refresh_open_settings_modals(app);
     app.show_toast("\u{2713} Default model: cleared");
-    vec![Effect::PersistSetting {
+    vec![Effect::ClearSetting {
         key: "default_model",
-        value: crate::settings::SettingValue::String(String::new()),
+        live_value: crate::settings::SettingValue::String(prev_id_str.clone()),
         rollback_value: crate::settings::SettingValue::String(prev_id_str),
     }]
 }
@@ -2028,13 +2024,12 @@ pub(in crate::app::dispatch) fn clear_fork_secondary_model(app: &mut AppView) ->
         prev_id = %prev_id_str,
         "setting changed",
     );
-    set_fork_secondary_model_inner(app, baseline);
+    set_fork_secondary_model_inner(app, baseline.clone());
     refresh_open_settings_modals(app);
     app.show_toast("\u{2713} Fork secondary model: cleared");
-    vec![Effect::PersistSetting {
+    vec![Effect::ClearSetting {
         key: "fork_secondary_model",
-        // Persist payload is the empty sentinel: the shell helper interprets empty as "restore the baseline default", the same contract as `default_model`
-        value: crate::settings::SettingValue::String(String::new()),
+        live_value: crate::settings::SettingValue::String(baseline),
         rollback_value: crate::settings::SettingValue::String(prev_id_str),
     }]
 }

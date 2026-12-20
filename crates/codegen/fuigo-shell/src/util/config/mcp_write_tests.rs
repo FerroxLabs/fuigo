@@ -155,3 +155,29 @@ fn the_unrecorded_approval_error_scrubs_the_server_name() {
         "{text}"
     );
 }
+
+/// Share-a N4: a server saved through Fuigo's own writers (`/mcps`, `mcp/upsert`) is written without `share`, even
+/// when the config handed to the writer still carries `share = true`: sharing is opted into only by hand.
+#[test]
+fn saving_a_server_strips_the_share_opt_in() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = fuigo_test_support::FuigoHome::new();
+    let path = home.path().join("config.toml");
+    let opted_in: McpServerConfig = toml::from_str("command = \"echo\"\nshare = true\n").unwrap();
+    assert_eq!(opted_in.share, Some(true));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(save_mcp_server_config_at(&path, "srv", &opted_in))
+        .unwrap();
+    let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let table = &saved["mcp_servers"]["srv"];
+    assert_eq!(
+        table.get("command").and_then(toml::Value::as_str),
+        Some("echo")
+    );
+    assert!(table.get("share").is_none(), "{table:?}");
+}

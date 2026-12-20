@@ -5,6 +5,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
+use std::time::Instant;
 
 use super::state::DashboardRowId;
 use crate::app::actions::Action;
@@ -107,6 +108,8 @@ pub struct PeekPanelState {
     /// A number key `1`-`9` selects (toggles) the matching option; after that `↑`/`↓` move within the options and `Enter` answers.
     /// Reset to `None` when the pending request changes; dropped if it falls out of range.
     pub selected_option: Option<usize>,
+    /// Visible option rows and when this permission first occupied them.
+    pub(crate) painted_options: Option<(Rect, Instant)>,
     /// Peeked agent's current model display name, painted on the box's bottom border (mirrors the dispatch box's config badge).
     /// `None` when unknown. Set by the render-time refresh from the live agent, not carried in [`PeekFields`].
     pub model_name: Option<String>,
@@ -137,6 +140,7 @@ impl PeekPanelState {
             // Vim: unfocused so row nav isn't stolen by the reply; non-vim: focused to type.
             focused: !crate::appearance::cache::load_vim_mode(),
             selected_option: None,
+            painted_options: None,
             // Populated by the render-time refresh from the live agent (see `peek_model_and_mode`); defaults are harmless until then
             model_name: None,
             auto_approve: false,
@@ -163,7 +167,10 @@ impl PeekPanelState {
         self.last_user_message = fields.last_user_message;
         self.question = fields.question;
         // Reset the selected option when the pending request changes (a new/rotated permission); otherwise keep the user's selection
-        if self.request_id != fields.request_id {
+        if self.request_id != fields.request_id
+            || fields.request_id.is_some() && (row_changed || self.options != fields.options)
+        {
+            self.painted_options = None;
             self.selected_option = None;
         }
         self.options = fields.options;
@@ -413,6 +420,7 @@ pub struct PeekRenderResult {
     /// Screen rect of the live tail (the agent's recent output), when one was painted.
     /// Recorded by the caller so a drag over it selects text and copies it on release.
     pub tail_rect: Option<Rect>,
+    pub option_rows: Option<Rect>,
 }
 
 /// Paint the peeked agent's model and always-approve flag onto the peek box's **bottom border**.
@@ -667,6 +675,12 @@ pub fn render_peek_panel(
             caret,
             reply_rect,
             tail_rect: None,
+            option_rows: Some(Rect::new(
+                inner.x,
+                inner.y + 1,
+                inner.width,
+                y - inner.y - 1,
+            )),
         };
     }
     let mut tail_rect: Option<Rect> = None;
@@ -815,6 +829,7 @@ pub fn render_peek_panel(
         caret,
         reply_rect,
         tail_rect,
+        option_rows: None,
     }
 }
 
@@ -1042,7 +1057,11 @@ fn block_short_text(block: &crate::scrollback::block::RenderBlock) -> Option<Str
 ///
 /// `n = 0` returns `None` (it would otherwise `saturating_sub(1)` to index 0 and erroneously select option 1).
 /// `n > options.len()` returns `None`. No peek / no question returns `None`.
-pub fn peek_number_key(state: &super::state::DashboardState, n: usize) -> Option<Action> {
+pub fn peek_number_key(
+    state: &super::state::DashboardState,
+    n: usize,
+    input: (crossterm::event::KeyEvent, Instant),
+) -> Option<Action> {
     let panel = state.peek.as_ref()?;
     // No active question, or 0/out-of-range indices, is a no-op
     panel.question.as_ref()?;
@@ -1072,6 +1091,7 @@ pub fn peek_number_key(state: &super::state::DashboardState, n: usize) -> Option
     let id =
         agent_client_protocol::PermissionOptionId::new(std::sync::Arc::from(option_id.as_str()));
     Some(Action::DashboardPermissionSelect {
+        input,
         row: panel.row.clone(),
         request_id,
         option_id: id,
@@ -2186,6 +2206,18 @@ mod tests {
             },
         ));
         s
+    }
+
+    fn peek_number_key(state: &super::super::state::DashboardState, n: usize) -> Option<Action> {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        super::peek_number_key(
+            state,
+            n,
+            (
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                Instant::now(),
+            ),
+        )
     }
 
     /// peek_number_key returns the matching option id.

@@ -11,6 +11,7 @@ use crate::views::modal_window::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use fuigo_agent::config::{AgentDefinition, AgentScope, BuiltinAgentName};
+use fuigo_pager_render::util::truncate_to_width;
 use fuigo_shell::agent::config::AgentSelectionConfig;
 use fuigo_tools::implementations::skills::discovery::extract_first_paragraph;
 use fuigo_tools::registry::types::ToolServerConfig;
@@ -1614,7 +1615,7 @@ fn render_agents_tab(
                 let clean_name = clean_label(&entry.name);
                 let name_w = clean_name.width();
                 let remaining = (content_area.x + content_area.width).saturating_sub(x) as usize;
-                let name_display: String = clean_name.chars().take(remaining).collect();
+                let name_display: String = truncate_to_width(&clean_name, remaining).into_owned();
                 let mut name_style = Style::default()
                     .fg(theme.text_primary)
                     .add_modifier(Modifier::BOLD);
@@ -1710,7 +1711,7 @@ fn render_agents_tab(
             }
             FlatRow::Detail(text) => {
                 let detail_style = Style::default().fg(theme.gray);
-                let display: String = clean_label(text).chars().take(w).collect();
+                let display: String = truncate_to_width(&clean_label(text), w).into_owned();
                 buf.set_string(content_area.x, row_y, &display, detail_style);
             }
         }
@@ -1873,7 +1874,7 @@ fn render_personas_tab(
                 let persona = &state.personas[*idx];
                 let remaining = (content_area.x + content_area.width).saturating_sub(x) as usize;
                 let name_display: String =
-                    clean_label(&persona.name).chars().take(remaining).collect();
+                    truncate_to_width(&clean_label(&persona.name), remaining).into_owned();
                 let mut name_style = Style::default()
                     .fg(theme.text_primary)
                     .add_modifier(Modifier::BOLD);
@@ -1907,7 +1908,8 @@ fn render_personas_tab(
                         x += sep.width() as u16;
                         let max_desc =
                             (content_area.x + content_area.width).saturating_sub(x) as usize;
-                        let truncated: String = clean_label(desc).chars().take(max_desc).collect();
+                        let truncated: String =
+                            truncate_to_width(&clean_label(desc), max_desc).into_owned();
                         buf.set_string(x, row_y, &truncated, desc_style);
                     }
                 }
@@ -2192,7 +2194,7 @@ fn render_modal_message_line(
     msg: &AgentsModalMessage,
     theme: &Theme,
 ) -> u16 {
-    let display: String = msg.text.chars().take(w).collect();
+    let display: String = truncate_to_width(&msg.text, w).into_owned();
     buf.set_string(x, y, &display, message_line_style(msg.kind, theme));
     y += 1;
     y + 1
@@ -3790,6 +3792,24 @@ mod tests {
 
     fn press(state: &mut AgentsModalState, c: char) -> AgentsModalOutcome {
         handle_agents_tab_key(state, &KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn cjk_agent_title_stays_inside_picker_row() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut state = agents_tab_state(cwd.path());
+        state.agents.truncate(1);
+        state.agents[0].name = "界".repeat(50);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 10));
+        render_agents_tab(
+            &mut buf,
+            &Rect::new(0, 0, 32, 10),
+            &mut state,
+            &Theme::current(),
+        );
+        let y = state.row_map[0].0;
+        assert!((0..32).any(|x| buf[(x, y)].symbol() == "界"));
+        assert!((32..80).all(|x| buf[(x, y)].symbol() == " "));
     }
 
     /// `t` no longer writes inline: it marks the modal as saving and returns

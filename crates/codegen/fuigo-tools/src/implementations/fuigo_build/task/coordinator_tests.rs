@@ -3,10 +3,11 @@ use crate::implementations::fuigo_build::task::admission::{LimitBehavior, Subage
 use crate::implementations::fuigo_build::task::backend::{ChannelBackend, SubagentBackend};
 use crate::implementations::fuigo_build::task::types::{
     ActiveAgentMessageDelivery, ActiveAgentMessageRequest, HandedOffForegroundSubagent,
-    SubagentCancelRequest, SubagentClearUsageNotAppliedRequest, SubagentCompletionsRequest,
-    SubagentListActiveRequest, SubagentLoopUnitActiveRequest, SubagentMarkUsageNotAppliedRequest,
-    SubagentOutstandingReply, SubagentOutstandingRequest, SubagentOwner, SubagentRegistryCounts,
-    SubagentRequest, SubagentSnapshotStatus, SubagentWaitPromptDrainedRequest,
+    LoopUnitState, SubagentCancelRequest, SubagentClearUsageNotAppliedRequest,
+    SubagentCompletionsRequest, SubagentListActiveRequest, SubagentLoopUnitActiveRequest,
+    SubagentMarkUsageNotAppliedRequest, SubagentOutstandingReply, SubagentOutstandingRequest,
+    SubagentOwner, SubagentRegistryCounts, SubagentRequest, SubagentSnapshotStatus,
+    SubagentWaitPromptDrainedRequest,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -115,6 +116,7 @@ impl ChildRunner for TestRunner {
             }
             if !reporter
                 .started(StartedChild {
+                    child_guard: None,
                     child_session_id: request.id.clone(),
                     persona: None,
                     resumed_from: request.resume_from.clone(),
@@ -127,6 +129,7 @@ impl ChildRunner for TestRunner {
                         cancellation: cancellation.clone(),
                         admission_gate: admission_gate.clone(),
                     },
+                    capability_mode: None,
                 })
                 .await
             {
@@ -216,18 +219,18 @@ pub(super) fn request(id: &str, background: bool) -> SubagentRequest {
     }
 }
 
-struct Harness {
-    backend: ChannelBackend,
+pub(crate) struct Harness {
+    pub(crate) backend: ChannelBackend,
     start: tokio::sync::broadcast::Sender<()>,
-    finish: tokio::sync::broadcast::Sender<()>,
+    pub(crate) finish: tokio::sync::broadcast::Sender<()>,
     completions: mpsc::UnboundedReceiver<CompletionDisposition>,
-    requests: mpsc::UnboundedReceiver<SubagentRequest>,
-    started: mpsc::UnboundedReceiver<String>,
+    pub(crate) requests: mpsc::UnboundedReceiver<SubagentRequest>,
+    pub(crate) started: mpsc::UnboundedReceiver<String>,
     queue_waits: mpsc::UnboundedReceiver<(String, Option<std::time::Duration>, usize)>,
-    actor: tokio::task::JoinHandle<()>,
+    pub(crate) actor: tokio::task::JoinHandle<()>,
 }
 
-fn harness(wait_before_start: bool, foreground_budget: std::time::Duration) -> Harness {
+pub(crate) fn harness(wait_before_start: bool, foreground_budget: std::time::Duration) -> Harness {
     harness_with_config(
         wait_before_start,
         CoordinatorConfig {
@@ -402,7 +405,7 @@ async fn active_message_on_owned_pending_admits_after_promotion() {
     harness.actor.abort();
 }
 
-async fn loop_unit_active(backend: &ChannelBackend, task_id: &str) -> bool {
+async fn loop_unit_active(backend: &ChannelBackend, task_id: &str) -> LoopUnitState {
     let (respond_to, response_rx) = oneshot::channel();
     backend
         .sender()
@@ -2224,7 +2227,10 @@ async fn loop_tracking_covers_pending_active_and_nested_reparenting() {
     });
     let observed_outer = harness.requests.recv().await.unwrap();
     assert_eq!(observed_outer.parent_session_id, "parent");
-    assert!(loop_unit_active(&harness.backend, "loop-task").await);
+    assert_eq!(
+        loop_unit_active(&harness.backend, "loop-task").await,
+        LoopUnitState::Active
+    );
 
     let _ = harness.start.send(());
     assert_eq!(harness.started.recv().await.as_deref(), Some("outer"));
@@ -2246,19 +2252,50 @@ async fn loop_tracking_covers_pending_active_and_nested_reparenting() {
         observed_nested.runtime_overrides.loop_task_id.as_deref(),
         Some("loop-task")
     );
-    assert!(loop_unit_active(&harness.backend, "loop-task").await);
+    assert_eq!(
+        loop_unit_active(&harness.backend, "loop-task").await,
+        LoopUnitState::Active
+    );
     nested_registered
         .await
         .expect("nested Task registers even after loop_task_id is copied");
 
     let _ = harness.start.send(());
     assert_eq!(harness.started.recv().await.as_deref(), Some("nested"));
+    let before_end = chrono::Utc::now();
     let _ = harness.finish.send(());
     let outer_result = outer_spawn.await.unwrap().unwrap();
     assert!(outer_result.success && !outer_result.backgrounded);
     let _ = harness.completions.recv().await;
-    assert!(!loop_unit_active(&harness.backend, "loop-task").await);
+    // The coordinator says when the task's children really ended, not only that none runs.
+    let LoopUnitState::Idle {
+        last_ended: Some(ended),
+    } = loop_unit_active(&harness.backend, "loop-task").await
+    else {
+        panic!("the loop task's last child end must be remembered");
+    };
+    assert!(before_end <= ended && ended <= chrono::Utc::now());
+    assert_eq!(
+        loop_unit_active(&harness.backend, "another-task").await,
+        LoopUnitState::Idle { last_ended: None }
+    );
     harness.actor.abort();
+}
+
+#[test]
+fn the_record_of_ended_loop_children_is_bounded() {
+    let mut ends = HashMap::new();
+    let start = chrono::Utc::now();
+    for n in 0..=LOOP_ENDS_KEPT {
+        remember_loop_end(
+            &mut ends,
+            &format!("task-{n}"),
+            start + chrono::Duration::seconds(n as i64),
+        );
+    }
+    assert_eq!(ends.len(), LOOP_ENDS_KEPT);
+    assert!(!ends.contains_key("task-0"), "the oldest end is forgotten");
+    assert!(ends.contains_key(&format!("task-{LOOP_ENDS_KEPT}")));
 }
 
 #[tokio::test]
@@ -3407,6 +3444,72 @@ async fn workflow_spawns_bypass_the_session_concurrent_limit() {
             .success
     );
     harness.actor.abort();
+}
+
+/// R-232: the children that hold the slots wait for their hooks, so a hook's agent that waited for a slot would hang them
+/// all. It starts with every slot taken, takes none itself, and the model's agent lists do not show it.
+#[tokio::test]
+async fn a_hook_agent_never_waits_for_a_slot_and_takes_none() {
+    for (limit, behavior) in [
+        (1, LimitBehavior::Queue),
+        (1, LimitBehavior::Fail),
+        (3, LimitBehavior::Queue),
+    ] {
+        let mut harness = harness_with_config(false, limited(limit, behavior));
+        let spawn = |request: SubagentRequest| {
+            let backend = harness.backend.clone();
+            tokio::spawn(async move { backend.spawn(request, None).await })
+        };
+        let hook = |id: &str| {
+            let mut hook = request(id, true);
+            hook.owner = SubagentOwner::Hook;
+            hook
+        };
+        let mut started = async || {
+            tokio::time::timeout(std::time::Duration::from_secs(5), harness.requests.recv())
+                .await
+                .expect("a hook agent occupied or waited for a slot")
+                .expect("started");
+        };
+        // A hook's agent first: it must leave every slot free.
+        let mut spawns = vec![spawn(hook("hook-first"))];
+        started().await;
+        for child in 0..limit {
+            spawns.push(spawn(request(&format!("child-{child}"), true)));
+            started().await;
+        }
+        spawns.push(spawn(hook("hook-last")));
+        started().await;
+
+        let running = harness.backend.list_running("parent").await;
+        let mut running: Vec<_> = running
+            .iter()
+            .map(|child| child.snapshot.subagent_id.as_str())
+            .collect();
+        running.sort_unstable();
+        let (respond_to, active) = oneshot::channel();
+        let list = SubagentListActiveRequest {
+            parent_session_id: "parent".to_owned(),
+            respond_to,
+        };
+        let sender = harness.backend.sender();
+        sender.send(SubagentEvent::ListActive(list)).expect("open");
+        let active = active.await.expect("listed");
+        let mut active: Vec<_> = active
+            .iter()
+            .map(|child| child.subagent_id.as_str())
+            .collect();
+        active.sort_unstable();
+        let children: Vec<_> = (0..limit).map(|child| format!("child-{child}")).collect();
+        assert_eq!(running, children, "{behavior:?}");
+        assert_eq!(active, children, "{behavior:?}");
+
+        let _ = harness.finish.send(());
+        for spawn in spawns {
+            assert!(spawn.await.expect("join").expect("a result").success);
+        }
+        harness.actor.abort();
+    }
 }
 
 /// RS3 across a scheduler replacement: the replaced scheduler admits a background loop fire that the coordinator

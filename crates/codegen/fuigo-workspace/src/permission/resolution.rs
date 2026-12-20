@@ -205,6 +205,84 @@ fn extract_toml_permissions(
     }
 }
 
+/// W-SEC-08 (P-63): `[auto_mode] ask_tools` from the user config, the trusted project configs and every managed layer, as
+/// `Ask` rules. Tighten only (it can only send a call to the user), so every tier may add to it.
+fn auto_ask_tools(values: &[toml::Value]) -> Vec<PermissionRule> {
+    let mut rules = Vec::new();
+    for value in values {
+        let Some(entries) = value
+            .get("auto_mode")
+            .and_then(|a| a.get("ask_tools"))
+            .and_then(toml::Value::as_array)
+        else {
+            continue;
+        };
+        for entry in entries {
+            match entry
+                .as_str()
+                .map(|s| parse_permission_rule(s, RuleAction::Ask))
+            {
+                Some(Ok(rule)) => rules.push(rule),
+                Some(Err(e)) => warn!("auto_mode.ask_tools: {e} -- ignored"),
+                None => warn!("auto_mode.ask_tools: expected strings -- ignored"),
+            }
+        }
+    }
+    rules
+}
+
+/// The Fuigo config layers a tighten-only key may come from: the user config, the trusted project configs and every
+/// managed layer.
+fn config_toml_values(cwd: &Path, project_trusted: bool) -> Vec<toml::Value> {
+    let mut values: Vec<toml::Value> = Vec::new();
+    if let Some(global) = fuigo_config::user_fuigo_home()
+        .map(|g| g.join("config.toml"))
+        .filter(|p| p.is_file())
+        && let Ok(value) = fuigo_config::load_config_file(&global)
+    {
+        values.push(value);
+    }
+    if project_trusted {
+        for path in crate::project_config::find_project_configs(cwd) {
+            if let Ok(value) = fuigo_config::load_project_config_file(&path) {
+                values.push(value);
+            }
+        }
+    }
+    values.extend(
+        fuigo_config::managed_config_layers()
+            .into_iter()
+            .map(|layer| layer.value),
+    );
+    // The requirements layers too: both keys are typed pins there.
+    values.extend(
+        fuigo_config::requirements_layers()
+            .into_iter()
+            .map(|layer| layer.value),
+    );
+    values
+}
+
+/// W-SEC-05: one `additionalDirectories` entry as an absolute path (`~` expands to `$HOME`); anything else is ignored.
+fn additional_directory(raw: &str, source: &Path) -> Option<PathBuf> {
+    let home = || {
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+    };
+    let path = match raw.strip_prefix("~/") {
+        Some(rest) => home()?.join(rest),
+        None if raw == "~" => home()?,
+        None => PathBuf::from(raw),
+    };
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        warn!(path = %source.display(), entry = raw, "additionalDirectories: not an absolute path -- ignored");
+        None
+    }
+}
+
 /// Load `[permission]` rules from requirements.toml layers. Trust keys on the
 /// `is_system` flag (set at load, never from `path`): system → `SystemRequirements`,
 /// user `~/.fuigo` → `Requirements`, so [`is_admin_source`] trusts only the root tier.
@@ -277,6 +355,52 @@ fn load_config_toml_permissions(cwd: &Path, project_trusted: bool) -> Vec<Source
     rules
 }
 
+/// The `FUIGO_CONFIG` / `FUIGO_CONFIG_PATH` overlay's deny `entries` as rules, and the places of those that cannot be
+/// applied, never their text.
+fn overlay_deny_rules(
+    entries: &[fuigo_config::OverlayDeny],
+) -> (Vec<Sourced<PermissionRule>>, Vec<String>) {
+    let (mut rules, mut bad) = (Vec::new(), Vec::new());
+    for fuigo_config::OverlayDeny { source, at, rule } in entries {
+        let rule = rule.as_deref();
+        let rule = rule.and_then(|text| parse_permission_rule(text, RuleAction::Deny).ok());
+        // A pattern that is no glob matches as plain text at most: it stays, and is reported
+        let pattern = rule.as_ref().map(|r| r.pattern.as_deref().unwrap_or(""));
+        if pattern.is_none_or(|p| glob::Pattern::new(p).is_err()) {
+            bad.push(format!("{source} permission.deny[{at}]"));
+        }
+        let source = RequirementSource::Config {
+            path: source.into(),
+        };
+        rules.extend(rule.map(|value| Sourced { value, source }));
+    }
+    (rules, bad)
+}
+
+/// One note for everything the config overlay loses, malformed deny rules included: names and places, never a value.
+pub fn overlay_warning() -> Option<String> {
+    overlay_note(
+        fuigo_config::overlay_losses(),
+        fuigo_config::overlay_denies(),
+    )
+}
+
+fn overlay_note(mut lost: Vec<String>, denies: &[fuigo_config::OverlayDeny]) -> Option<String> {
+    lost.extend(overlay_deny_rules(denies).1);
+    lost.sort_unstable();
+    let more = match lost.len().saturating_sub(MAX_REPORTED_RULES) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    lost.truncate(MAX_REPORTED_RULES);
+    (!lost.is_empty()).then(|| {
+        format!(
+            "Config overlay: ignored {}{more} (not allowed there, or not valid).",
+            lost.join(", ")
+        )
+    })
+}
+
 fn managed_config_permissions(
     layers: &[fuigo_config::ManagedConfigLayer],
 ) -> Vec<Sourced<PermissionRule>> {
@@ -326,6 +450,30 @@ pub async fn resolve_permission_config_with_fallback_launch(
     )
     .await
     .map(|r| r.config)
+}
+
+/// R-115(1): the block-outside switch's extra writable roots for the folder `cwd`, as the strict check seals them:
+/// `additionalDirectories` from the user and managed tiers only (the resolution without the project tier), with the
+/// broad ones dropped ([`switch_roots_from`]).
+pub fn block_outside_extra_roots(cwd: &Path) -> Vec<PathBuf> {
+    use futures::FutureExt as _;
+    // The resolution never awaits, so one poll finishes it; were it ever to pend, no extra root is granted (fails closed).
+    let dirs = resolve_permission_config_with_fallback(cwd, false)
+        .now_or_never()
+        .flatten()
+        .map(|config| config.additional_directories)
+        .unwrap_or_default();
+    switch_roots_from(dirs, fuigo_dirs::home_dir().as_deref())
+}
+
+/// `dirs` canonicalized, without the broad ones the strict check ignores (`/`, a first-level folder, `$HOME`;
+/// `OutsideGuard::evaluate`), so the sandbox never grants a root the strict check would refuse.
+pub(crate) fn switch_roots_from(dirs: Vec<PathBuf>, home: Option<&Path>) -> Vec<PathBuf> {
+    let home = home.map(|h| dunce::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
+    dirs.into_iter()
+        .map(|dir| dunce::canonicalize(&dir).unwrap_or(dir))
+        .filter(|dir| dir.components().count() > 2 && home.as_deref() != Some(dir.as_path()))
+        .collect()
 }
 
 /// u35 t1 (design d2 §3.4): what a session's permission policy is built from besides the folder's own layer: the
@@ -404,6 +552,12 @@ pub fn apply_permission_mode_hint(
         return false;
     }
     let config = config.get_or_insert_with(|| PermissionConfig::new(Vec::new()));
+    if config.deny_instead_of_prompting {
+        warn!(
+            "startupHints.permissionMode=alwaysAllow ignored: permissions.denyInsteadOfPrompting is set"
+        );
+        return false;
+    }
     if config.default_mode_configured {
         warn!(
             prompt_policy = ?config.prompt_policy,
@@ -526,6 +680,8 @@ struct ResolveInputs<'a> {
     policy_block: Option<&'static str>,
     managed: &'a ManagedSettings,
     managed_config_rules: Vec<Sourced<PermissionRule>>,
+    /// Deny rules of the config overlay ([`overlay_deny_rules`]).
+    overlay_rules: Vec<Sourced<PermissionRule>>,
     /// Folder-trust verdict for `cwd`.
     /// When false, project-tier `.claude/settings.json` / `.fuigo/config.toml` permission rules are dropped (global/user/admin tiers still load).
     project_trusted: bool,
@@ -547,6 +703,7 @@ impl ResolveInputs<'static> {
             policy_block,
             managed: managed_settings(),
             managed_config_rules: managed_config_permissions(&fuigo_config::managed_config_layers()),
+            overlay_rules: overlay_deny_rules(fuigo_config::overlay_denies()).0,
             project_trusted,
             launch_rules: launch_policy_rules(session_policy),
         }
@@ -583,7 +740,8 @@ fn launch_policy_rules(
 }
 
 /// Collect permission rules from every source, keeping each rule's origin.
-/// Sources: requirements.toml, managed-settings.json, managed_config.toml, config.toml, and .claude/settings.json.
+/// Sources: requirements.toml, managed-settings.json, managed_config.toml, config.toml, the denies of the `FUIGO_CONFIG`
+/// overlay, and .claude/settings.json.
 /// A deny always wins over an ask, and an ask over an allow, no matter which file a rule comes from.
 /// The source order above only affects how origins are displayed.
 ///
@@ -629,10 +787,13 @@ async fn resolve_permissions_with_provenance_inner(
         policy_block,
         managed,
         managed_config_rules,
+        overlay_rules,
         project_trusted,
         launch_rules,
     } = inputs;
     let config_toml_rules = load_config_toml_permissions(cwd, project_trusted);
+    let toml_values = config_toml_values(cwd, project_trusted);
+    let ask_tools = auto_ask_tools(&toml_values);
 
     // Managed defaultMode wins; skip user-tier defaultMode application so a project acceptEdits cannot loosen a managed dontAsk/auto/default
     let managed_mode = managed.default_mode;
@@ -650,6 +811,28 @@ async fn resolve_permissions_with_provenance_inner(
     } else {
         resolve_claude_settings_inner(cwd, project_trusted, policy_block, user_mode_load)
     };
+
+    // W-SEC-06: any tier may turn prompts into denials; applied after every `defaultMode`, managed included.
+    let deny_instead = managed.deny_instead_of_prompting
+        || settings_json
+            .as_ref()
+            .is_some_and(|(config, _, _)| config.deny_instead_of_prompting);
+    // W-SEC-05: the strict flag from any tier (tighten only); extra roots from the user and managed tiers only.
+    let block_outside = managed.block_writes_outside
+        || settings_json
+            .as_ref()
+            .is_some_and(|(config, _, _)| config.block_writes_outside)
+        || toml_values.iter().any(|value| {
+            value
+                .get("permission")
+                .and_then(|p| p.get("block_writes_outside_working_directories"))
+                .and_then(toml::Value::as_bool)
+                == Some(true)
+        });
+    let mut additional_directories = managed.additional_directories.clone();
+    if let Some((config, _, _)) = &settings_json {
+        additional_directories.extend(config.additional_directories.iter().cloned());
+    }
 
     let mut all_rules: Vec<Sourced<PermissionRule>> = Vec::new();
     all_rules.extend(load_requirements_permissions());
@@ -686,6 +869,7 @@ async fn resolve_permissions_with_provenance_inner(
 
     all_rules.extend(managed_config_rules);
     all_rules.extend(config_toml_rules);
+    all_rules.extend(overlay_rules);
     if let Some((config, skipped_rules, path)) = settings_json {
         skipped.extend(skipped_rules);
         // User-tier prompt_policy only when managed did not set defaultMode.
@@ -702,6 +886,9 @@ async fn resolve_permissions_with_provenance_inner(
     }
 
     all_rules.extend(launch_rules);
+    if deny_instead {
+        prompt_policy = PromptPolicy::Deny;
+    }
 
     // Must run while provenance is in scope (discarded by the unzip below)
     // CLI `--allow '*'` is filtered at its own merge site (acp_session)
@@ -720,6 +907,10 @@ async fn resolve_permissions_with_provenance_inner(
         && prompt_policy == PromptPolicy::Ask
         && skipped.is_empty()
         && !default_mode_configured
+        && !deny_instead
+        && ask_tools.is_empty()
+        && !block_outside
+        && additional_directories.is_empty()
     {
         return None;
     }
@@ -736,6 +927,10 @@ async fn resolve_permissions_with_provenance_inner(
             default_mode_configured,
             resolved_base,
             launch_rules,
+            deny_instead_of_prompting: deny_instead,
+            ask_tools,
+            block_writes_outside: block_outside,
+            additional_directories,
         },
         sources,
         skipped,
@@ -775,6 +970,11 @@ fn resolve_claude_settings_inner(
     let mut applied_mode: Option<DefaultPermissionMode> = None;
     let mut prompt_policy = PromptPolicy::default();
     let mut files_with_rules: u32 = 0;
+    let mut deny_instead = false;
+    // W-SEC-05: the flag from any tier; `additionalDirectories` from the user files only (never the project tier).
+    let mut block_outside = false;
+    let mut extra_dirs: Vec<PathBuf> = Vec::new();
+    let user_files = claude_settings_paths_for_trust(cwd, false);
 
     // Same path set as env injection ([`claude_settings_paths_for_trust`]).
     for path in claude_settings_paths_for_trust(cwd, project_trusted) {
@@ -782,12 +982,18 @@ fn resolve_claude_settings_inner(
             continue;
         };
 
+        deny_instead |= settings.deny_instead_of_prompting;
+
+        block_outside |= settings.block_writes_outside;
         if let Some(dirs) = &settings.additional_directories {
-            info!(
-                path = %path.display(),
-                count = dirs.len(),
-                "Claude settings: additionalDirectories parsed but not supported"
-            );
+            if user_files.contains(&path) {
+                extra_dirs.extend(dirs.iter().filter_map(|d| additional_directory(d, &path)));
+            } else {
+                info!(
+                    path = %path.display(),
+                    "Claude settings: a project file's additionalDirectories is ignored (user and managed tiers only)"
+                );
+            }
         }
 
         // defaultMode: most-specific file that *sets* the key wins, including typos (treated as default)
@@ -834,6 +1040,10 @@ fn resolve_claude_settings_inner(
         }
     }
 
+    if deny_instead {
+        prompt_policy = PromptPolicy::Deny;
+    }
+
     let mut bypass_blocked = false;
     if let Some(mode) = applied_mode {
         let (syn_rules, syn_skipped, blocked) =
@@ -850,6 +1060,9 @@ fn resolve_claude_settings_inner(
         && !bypass_blocked
         && default_mode_source.is_none()
         && all_skipped.is_empty()
+        && !deny_instead
+        && !block_outside
+        && extra_dirs.is_empty()
     {
         return None;
     }
@@ -889,6 +1102,10 @@ fn resolve_claude_settings_inner(
                 )
             },
             launch_rules: Vec::new(),
+            deny_instead_of_prompting: deny_instead,
+            ask_tools: Vec::new(),
+            block_writes_outside: block_outside,
+            additional_directories: extra_dirs,
         },
         all_skipped,
         source_path,
@@ -917,12 +1134,20 @@ pub struct ManagedSettings {
     pub permissions: Vec<Sourced<PermissionRule>>,
     /// Parsed `permissions.defaultMode` (highest mode precedence over user files).
     default_mode: Option<DefaultPermissionMode>,
+    /// W-SEC-06: `permissions.denyInsteadOfPrompting: true` in the managed file.
+    pub deny_instead_of_prompting: bool,
+    /// W-SEC-05: `permissions.blockWritesOutsideWorkingDirectories: true` in the managed file.
+    pub block_writes_outside: bool,
+    /// W-SEC-05: the managed file's `permissions.additionalDirectories`.
+    pub additional_directories: Vec<PathBuf>,
     pub mcp_allowlist: McpServerPolicy,
     pub marketplace_allowlist: MarketplacePolicy,
     /// `enable_all_project_mcp_servers = false`: project MCP servers are dropped unless an allow entry grants them.
     pub project_mcp: PolicyPin,
     /// `allow_managed_hooks_only = true`: hooks that are not managed policy do not run.
     pub non_managed_hooks: PolicyPin,
+    /// `allow_managed_status_line_only = true`: a status line command that is not managed policy does not run.
+    pub non_managed_status_line: PolicyPin,
 }
 
 /// The managed settings as the policy files are NOW. P183 round 9 (Grok r5 H2): read for every call (a session start), not
@@ -1028,6 +1253,23 @@ fn parse_managed_settings_base(json: &serde_json::Value, path: &Path) -> Managed
         features,
         permissions,
         default_mode,
+        deny_instead_of_prompting: crate::permission::claude_settings::permission_flag(
+            json,
+            "denyInsteadOfPrompting",
+        ),
+        block_writes_outside: crate::permission::claude_settings::permission_flag(
+            json,
+            "blockWritesOutsideWorkingDirectories",
+        ),
+        additional_directories: json
+            .get("permissions")
+            .and_then(|p| p.get("additionalDirectories"))
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .filter_map(|d| additional_directory(d, Path::new("managed-settings.json")))
+            .collect(),
         ..ManagedSettings::default()
     }
 }

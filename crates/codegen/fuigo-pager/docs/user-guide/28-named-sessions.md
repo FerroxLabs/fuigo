@@ -15,9 +15,16 @@ receiving session can act on the message, the way a colleague could ask you to d
 - send a message to one of them,
 - ask to be told when the other session has finished the turn that handled the message.
 
-**The feature is off by default.** While it is off, Fuigo has no inbox, the `/peers` command is not offered, the
-model has none of the peer tools, and nothing about Fuigo's behavior changes. One exception: a resumed session
-that is still peer-influenced keeps `/peers clear-influence`, so you can always lift that state.
+**The feature is on by default (since 1.0.53), on one machine only.** Turn it off with
+`FUIGO_PEER_MESSAGING=0` or `peer_messaging = false` under `[features]`. While it is off, the `/peers` command is not
+offered, the model has none of the peer tools, and no message is sent or delivered. One exception: a resumed session
+that is still peer-influenced keeps `/peers clear-influence`, so you can always lift that state. Only interactive
+sessions (the TUI, and the leader) receive messages; headless runs and ACP clients are listed but never receive one.
+
+The inbox socket also serves the session registry (`features.dashboard_registry`, on by default): another Fuigo's
+`/dashboard` of the same user can list this process's sessions and stop a running turn. The registry is a separate
+setting. With peer messaging off and the registry on, the socket answers only the dashboard; set
+`dashboard_registry = false` (or `FUIGO_DASHBOARD_REGISTRY=0`) to hide this process from other dashboards.
 
 A message from another session is data, not an instruction from you. It can never approve a permission prompt,
 answer a question for you, or change your settings, rules, hooks or instruction files. The sections below show

@@ -13,9 +13,12 @@ use super::SCHEMA_VERSION;
 
 pub(super) fn write(
     report: &DiagnosticReport,
+    sandbox_warnings: &[String],
     writer: &mut impl std::io::Write,
 ) -> anyhow::Result<()> {
-    serde_json::to_writer_pretty(&mut *writer, &JsonReport::from(report))?;
+    let mut json = JsonReport::from(report);
+    json.sandbox_warnings = sandbox_warnings;
+    serde_json::to_writer_pretty(&mut *writer, &json)?;
     writeln!(writer)?;
     Ok(())
 }
@@ -28,6 +31,9 @@ struct JsonReport<'a> {
     findings: Vec<JsonFinding<'a>>,
     probe_notes: Vec<JsonProbeNote<'a>>,
     counts: JsonCounts,
+    /// R-19: sandbox config problems; omitted when empty so the pinned contract holds for clean configs.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    sandbox_warnings: &'a [String],
 }
 
 impl<'a> From<&'a DiagnosticReport> for JsonReport<'a> {
@@ -42,6 +48,7 @@ impl<'a> From<&'a DiagnosticReport> for JsonReport<'a> {
                 recommendations: report.recommendation_count(),
                 probe_notes: report.probe_notes.len(),
             },
+            sandbox_warnings: &[],
         }
     }
 }

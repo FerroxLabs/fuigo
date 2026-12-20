@@ -81,7 +81,16 @@ impl AgentMessageBlock {
         self.image_refs = crate::prompt_images::extract_image_refs(&text);
         self.video_refs = crate::prompt_images::extract_video_refs(&text);
         // Detection runs once the render is final, after the renderer freezes, never per streaming chunk
-        self.mermaid = self.content.mermaid_content();
+        // It needs the parsed view, so a reply that never says "mermaid" skips it and keeps the finish parse deferred (W-TUI-82)
+        self.mermaid = if text
+            .as_bytes()
+            .windows(7)
+            .any(|w| w.eq_ignore_ascii_case(b"mermaid"))
+        {
+            self.content.mermaid_content()
+        } else {
+            MermaidContent::default()
+        };
         self.finished = true;
     }
 
@@ -203,7 +212,7 @@ impl BlockContent for AgentMessageBlock {
         // Count one per diagram (a safe over-estimate if a range is empty) so the off-screen estimate never under-reserves
         // Raw mode and the `off` setting add no such row
         let copy_rows = if self.copy_rows_active() {
-            self.content.copy_row_count()
+            self.content.copy_row_estimate()
         } else {
             0
         };
@@ -497,6 +506,20 @@ mod tests {
                 1,
                 "the copy row appears once the reply is finished"
             );
+        }
+
+        /// R-102: a replayed reply decides its `[Copy]` rows from the parse, not the source estimate, so its first output
+        /// already has the row of a fence the estimate misses (inside a blockquote) and the next output does not grow.
+        #[test]
+        fn r102_replayed_reply_copy_row_is_decided_after_the_parse() {
+            let _modes = crate::theme::cache::pin_theme();
+            let mut block = AgentMessageBlock::streaming();
+            block.push_chunk_deferred("intro\n\n> ```\n> quoted code\n> ```\n\nbye\n");
+            block.finish();
+            let first = block.output(&ctx(60, false)).lines.len();
+            let second = block.output(&ctx(60, false)).lines.len();
+            assert_eq!(first, second, "the first output already holds the copy row");
+            assert_eq!(rows(&block).len(), 1, "the quoted fence gets its copy row");
         }
 
         #[test]

@@ -23,6 +23,7 @@ use crate::cpu_profile::{
     ControlError, ControlErrorCode, CpuProfileManager, CpuProfileStartOptions, CpuProfileStatus,
     ShutdownStopDisposition,
 };
+use crate::peer_inbox::xpeer::{Exchange, MachineRequest, VerifiedOrigin};
 use agent_client_protocol::AGENT_METHOD_NAMES;
 use fuigo_computer_hub_sdk::{AuthCredential, AuthIdentity, AuthProvider};
 use fuigo_workspace::WorkspaceHandle;
@@ -46,7 +47,73 @@ enum ServerEvent {
     Disconnected(ClientId),
     Registered(ClientId, ClientMode, ClientCapabilities, String),
     Message(ClientId, ClientMessage),
+    MachineCheck(
+        ClientId,
+        u64,
+        VerifiedOrigin,
+        tokio::sync::oneshot::Sender<Option<super::protocol::MachineGrant>>,
+    ),
+    MachineOutbound(
+        ClientId,
+        u64,
+        VerifiedOrigin,
+        Box<fuigo_peer::Op>,
+        tokio::sync::oneshot::Sender<fuigo_peer::Reply>,
+    ),
+    /// The grant the serving pager returned for a route it published (R-459 (2)).
+    MachineRoute(
+        ClientId,
+        u64,
+        VerifiedOrigin,
+        Option<super::protocol::MachineGrant>,
+    ),
 }
+
+fn offer_machine_service(
+    clients: &HashMap<ClientId, ClientState>,
+    id: ClientId,
+    generation: u64,
+    host: &fuigo_peer::HostId,
+) {
+    if let Some(client) = clients.get(&id) {
+        let _ = client.tx.send(
+            ServerMessage::Xpeer(super::protocol::ServerXpeer::Serve {
+                generation,
+                host: host.clone(),
+            })
+            .into(),
+        );
+    }
+}
+
+struct ServingExchange {
+    events: mpsc::Sender<ServerEvent>,
+    origin: VerifiedOrigin,
+    client: ClientId,
+    generation: u64,
+}
+
+impl Exchange for ServingExchange {
+    fn exchange(
+        &self,
+        op: fuigo_peer::Op,
+    ) -> fuigo_peer::host::HostFuture<'_, Option<fuigo_peer::Reply>> {
+        Box::pin(async move {
+            let (answer, response) = tokio::sync::oneshot::channel();
+            self.events
+                .try_send(ServerEvent::MachineOutbound(
+                    self.client,
+                    self.generation,
+                    self.origin.clone(),
+                    Box::new(op),
+                    answer,
+                ))
+                .ok()?;
+            response.await.ok()
+        })
+    }
+}
+
 enum LeaderServerPoll {
     Cancelled,
     Accept(std::io::Result<LeaderStream>),
@@ -149,6 +216,14 @@ pub struct LeaderServerControlState {
     relay_refusal: RelayRefusalBoard,
     /// Who owns each session (see [`super::drivers`]): the one authority for owner-gated session changes; shared with the relay path.
     pub(crate) driver_board: super::drivers::OwnerBoard,
+    #[cfg(any(test, feature = "test-support"))]
+    test_machine_dir: std::sync::Weak<crate::peer_inbox::directory::PeerDirectory>,
+    /// Tests: the machine switch with a test directory set (on unless turned off).
+    #[cfg(any(test, feature = "test-support"))]
+    test_machines_off: bool,
+    /// Tests: the home whose pin store leader routes reread (the pager's link home).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) test_machine_home: Option<std::path::PathBuf>,
 }
 impl LeaderServerControlState {
     pub fn new(metadata: LeaderServerMetadata) -> Self {
@@ -159,8 +234,42 @@ impl LeaderServerControlState {
             workspace: Arc::new(WorkspaceControl::new(None)),
             relay_refusal: RelayRefusalBoard::detached().with_owner_board(driver_board.clone()),
             driver_board,
+            #[cfg(any(test, feature = "test-support"))]
+            test_machine_dir: std::sync::Weak::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            test_machines_off: false,
+            #[cfg(any(test, feature = "test-support"))]
+            test_machine_home: None,
         }
     }
+
+    /// The home whose pin store a leader route rereads: the same one the pager's link pins from.
+    fn machine_home(&self) -> std::path::PathBuf {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(home) = &self.test_machine_home {
+            return home.clone();
+        }
+        fuigo_config::fuigo_home()
+    }
+
+    /// The machine switch (`features.machine_peers`, off by default): no handoff without it.
+    fn machines_enabled(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.test_machine_dir.strong_count() > 0 {
+            return !self.test_machines_off;
+        }
+        crate::phone::machines_enabled()
+    }
+    fn machine_directory(&self) -> Option<Arc<crate::peer_inbox::directory::PeerDirectory>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(directory) = self.test_machine_dir.upgrade() {
+            return Some(directory);
+        }
+        crate::peer_inbox::host::global()
+            .inbox()
+            .map(|inbox| Arc::clone(inbox.directory()))
+    }
+
     /// The ownership board the relay path stamps its verdicts from.
     pub(crate) fn driver_board(&self) -> super::drivers::OwnerBoard {
         self.driver_board.clone()
@@ -818,6 +927,7 @@ fn inject_session_request_context(
         && !capabilities.fs_write
         && !capabilities.status_line
         && !capabilities.user_message_echo
+        && !capabilities.inline_image_previews
     {
         return false;
     }
@@ -896,9 +1006,40 @@ fn inject_session_request_context(
                     serde_json::json!(true),
                 );
             }
+            if capabilities.inline_image_previews {
+                meta_obj.insert(
+                    crate::session::notifications::CLIENT_INLINE_IMAGE_PREVIEWS_META.to_string(),
+                    serde_json::json!(true),
+                );
+            }
         }
     }
     mutated
+}
+/// R-449: the capabilities a session request is stamped with. MCP image previews are saved per session while any
+/// client on it draws them, so an IDE attaching after a Ghostty pager does not turn the pager's thumbnails off. Only
+/// the save is shared: the preview's path is never sent to any client (the drawing pager derives it from the call id).
+fn session_request_caps(
+    own: &ClientCapabilities,
+    others_draw_previews: bool,
+) -> std::borrow::Cow<'_, ClientCapabilities> {
+    if others_draw_previews && !own.inline_image_previews {
+        std::borrow::Cow::Owned(ClientCapabilities {
+            inline_image_previews: true,
+            ..own.clone()
+        })
+    } else {
+        std::borrow::Cow::Borrowed(own)
+    }
+}
+/// R-449: whether a subscriber of a session other than `me` draws MCP image thumbnails (`draws`). The select loop
+/// stamps a session request with it, and on a disconnect a session no remaining client draws for stops saving.
+fn others_draw_previews(
+    subscribers: Option<&HashSet<ClientId>>,
+    me: ClientId,
+    draws: impl Fn(ClientId) -> bool,
+) -> bool {
+    subscribers.is_some_and(|subs| subs.iter().any(|c| *c != me && draws(*c)))
 }
 /// The `_meta.startupHints` object of an `initialize` request, if `json` is one that carries it.
 fn initialize_startup_hints(json: &serde_json::Value) -> Option<serde_json::Value> {
@@ -1191,6 +1332,7 @@ pub(crate) fn stamp_inbound_client_identity(
     client_id: ClientId,
 ) -> bool {
     let mut mutated = strip_client_supplied_connection_id(json);
+    mutated |= stamp_connection_id_into_initialize(json, client_id);
     mutated |= stamp_connection_id_into_session_request(json, client_id);
     mutated |= stamp_connection_id_into_session_change(json, client_id);
     mutated |= inject_client_identity_into_yolo_notification(json, client_type, client_id);
@@ -1203,6 +1345,24 @@ pub(crate) const RELAY_CONNECTION_ID: u64 = u64::MAX;
 /// Unparseable lines are returned unchanged (the agent rejects them itself).
 pub(crate) fn stamp_relay_connection_identity(line: &str) -> String {
     stamp_relay_connection_identity_with(line, &super::drivers::OwnerBoard::default())
+}
+/// A forced model refresh may run a credential helper on this machine, which is the local user's to ask for: a relay
+/// client gets the ordinary refresh instead, and names no provider (R-221 (3)).
+fn unforce_model_refresh(json: &mut serde_json::Value) -> bool {
+    let is_list = json
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|m| m.strip_prefix('_').unwrap_or(m) == "fuigo/models/list");
+    let Some(params) = json
+        .get_mut("params")
+        .and_then(serde_json::Value::as_object_mut)
+        .filter(|p| is_list && p.contains_key("refresh"))
+    else {
+        return false;
+    };
+    params.insert("refresh".to_owned(), "revalidate".into());
+    params.remove("provider");
+    true
 }
 /// As [`stamp_relay_connection_identity`], with the relay as a first-class owner on `board`:
 /// * a relay `session/load`/`resume` of a session somebody else owns (a live local client, or a departed owner within its
@@ -1222,9 +1382,11 @@ pub(crate) fn stamp_relay_connection_identity_with(
     let mut changed = false;
     let mut visit = |json: &mut serde_json::Value| {
         changed |= strip_client_supplied_connection_id(json);
+        changed |= unforce_model_refresh(json);
         if take_reconnect_token(json).is_some() {
             changed = true;
         }
+        changed |= stamp_connection_id_into_initialize(json, ClientId(RELAY_CONNECTION_ID));
         if stamp_connection_id_into_session_request(json, ClientId(RELAY_CONNECTION_ID)) {
             // The replay-unicast target is a leader client slot; a relay has none.
             if let Some(meta) = json
@@ -1315,6 +1477,7 @@ fn strip_client_supplied_authority(json: &mut serde_json::Value) -> bool {
     let mut mutated = false;
     for key in [
         LEADER_OWNER_STATE_KEY,
+        super::protocol::LEADER_MACHINE_OWNER_KEY,
         LEADER_OWNED_SESSIONS_KEY,
         LEADER_FOREIGN_SESSIONS_KEY,
     ] {
@@ -1454,6 +1617,29 @@ fn stamp_connection_id_into_session_request(
     );
     true
 }
+/// Stamp the leader-minted connection id into an `initialize` request's `_meta`, in place, so the agent knows which
+/// connection its `fuigo/postTurnDisplay` belongs to. Returns `true` when `json` was mutated.
+fn stamp_connection_id_into_initialize(json: &mut serde_json::Value, client_id: ClientId) -> bool {
+    if json.get("method").and_then(|m| m.as_str()) != Some(AGENT_METHOD_NAMES.initialize) {
+        return false;
+    }
+    let Some(meta) = json
+        .get_mut("params")
+        .and_then(|p| p.as_object_mut())
+        .and_then(|p| {
+            p.entry("_meta")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+        })
+    else {
+        return false;
+    };
+    meta.insert(
+        crate::leader::protocol::LEADER_CONNECTION_ID_KEY.to_string(),
+        serde_json::json!(client_id.0),
+    );
+    true
+}
 /// Take the client-supplied reconnect token out of a `session/load`/`session/resume` request (params and `_meta`), returning it.
 /// A token is only ever read from an attach request; on any other method it is just removed.
 fn take_reconnect_token(json: &mut serde_json::Value) -> Option<String> {
@@ -1468,9 +1654,10 @@ fn take_reconnect_token(json: &mut serde_json::Value) -> Option<String> {
         .or(from_params)
         .and_then(|v| v.as_str().map(str::to_owned))
 }
-/// Stamp the leader-minted connection id into a `session/set_mode`, `session/set_model` or `session/set_config_option`
-/// request's `_meta`, in place, overwriting any client-supplied value. The agent lets only the session's owner connection
-/// change its mode, model or config. Returns `true` when `json` was mutated.
+/// Stamp the leader-minted connection id into a `session/set_mode`, `session/set_model`, `session/set_config_option` or
+/// `session/close` (either spelling) request's `_meta`, in place, overwriting any client-supplied value. The agent lets
+/// only the session's owner connection change its mode, model or config, and stops counting a connection that closes the
+/// session. Returns `true` when `json` was mutated.
 fn stamp_connection_id_into_session_change(
     json: &mut serde_json::Value,
     client_id: ClientId,
@@ -1479,6 +1666,8 @@ fn stamp_connection_id_into_session_change(
     if method != AGENT_METHOD_NAMES.session_set_mode
         && method != AGENT_METHOD_NAMES.session_set_model
         && method != AGENT_METHOD_NAMES.session_set_config_option
+        && method != "session/close"
+        && method.strip_prefix('_').unwrap_or(method) != "fuigo/session/close"
     {
         return false;
     }
@@ -2691,6 +2880,7 @@ pub async fn run_leader_server(
     // Who owns each session: the one authority for owner-gated changes (see `super::drivers`). `session_driver` below is only
     // where driver-only messages are routed when the session has no live owner; it grants nothing.
     let driver_board = control_state.driver_board();
+    let mut machine_handoff = crate::peer_inbox::xpeer::Handoff::default();
     // Driver-only messages (reverse requests, scheduled-task prompts) held while a session has no owner to take them.
     let mut held_driver_messages: HashMap<String, std::collections::VecDeque<Arc<str>>> =
         HashMap::new();
@@ -2870,7 +3060,23 @@ pub async fn run_leader_server(
                     forward_process_notices(&clients, &mut notices_forwarded);
                 }
                 ServerEvent::Disconnected(id) => {
+                    if machine_handoff.is_participating(id) {
+                        machine_handoff.detach(id);
+                        if let Some(dir) = control_state.machine_directory() {
+                            dir.detach_machine_owner(id.0);
+                            if let Some((next, generation)) = machine_handoff.reassign() {
+                                dir.invalidate_machine_routes();
+                                offer_machine_service(&clients, next, generation, dir.host_id());
+                            } else if !machine_handoff.has_service() {
+                                dir.invalidate_machine_routes();
+                            }
+                        }
+                    }
                     let was_registered = clients.get(&id).is_some_and(|c| c.registered);
+                    let was_initialized = clients.get(&id).is_some_and(|c| c.initialize_seen);
+                    let drew_previews = clients
+                        .get(&id)
+                        .is_some_and(|c| c.capabilities.inline_image_previews);
                     clients.remove(&id);
                     if was_registered {
                         client_count.fetch_sub(1, Ordering::Relaxed);
@@ -2884,6 +3090,8 @@ pub async fn run_leader_server(
                     load_live_buffer.retain(|(c, _), _| *c != id);
                     load_replay_max_seq.retain(|(c, _), _| *c != id);
                     let mut detached_sessions: Vec<String> = Vec::new();
+                    // R-449: sessions this client drew thumbnails for where no client left on them does.
+                    let mut previews_off: Vec<String> = Vec::new();
                     let viewed: Vec<String> = session_subscribers
                         .iter()
                         .filter(|(_, subs)| subs.contains(&id))
@@ -2900,10 +3108,21 @@ pub async fn run_leader_server(
                             session_subscribers.remove(&sid);
                             session_driver.remove(&sid);
                             detached_sessions.push(sid);
-                        } else if session_driver.get(&sid) == Some(&id) {
-                            // Routing is NOT handed to another subscriber (any local program could be one), and neither
-                            // is ownership: see `client_gone` below.
-                            session_driver.remove(&sid);
+                        } else {
+                            if drew_previews
+                                && !others_draw_previews(session_subscribers.get(&sid), id, |c| {
+                                    clients
+                                        .get(&c)
+                                        .is_some_and(|c| c.capabilities.inline_image_previews)
+                                })
+                            {
+                                previews_off.push(sid.clone());
+                            }
+                            if session_driver.get(&sid) == Some(&id) {
+                                // Routing is NOT handed to another subscriber (any local program could be one), and
+                                // neither is ownership: see `client_gone` below.
+                                session_driver.remove(&sid);
+                            }
                         }
                     }
                     // Sessions this client owned enter their grace window (its token reclaims them; this holds when it
@@ -2921,6 +3140,12 @@ pub async fn run_leader_server(
                             session_count = detached_sessions.len(),
                             "Sent client-disconnect detach notification for disconnected client"
                         );
+                    }
+                    if was_initialized {
+                        let _ = acp_tx.send_always(internal_notification(
+                            InternalMethod::ClientGone,
+                            serde_json::json!({ "connectionId": id.0, "previewsOff": previews_off }),
+                        ));
                     }
                     debug!(client_id = id.0, "Client removed");
                     if clients.is_empty() && had_clients && !no_exit_on_disconnect {
@@ -3173,6 +3398,18 @@ pub async fn run_leader_server(
                             client.capabilities.default_model = Some(new_model);
                         }
                     }
+                    // R-449: a session keeps saving MCP previews while any other client on it draws them.
+                    let others_draw_previews = others_draw_previews(
+                        json.as_ref()
+                            .and_then(extract_session_id)
+                            .and_then(|sid| session_subscribers.get(sid.as_str())),
+                        id,
+                        |c| {
+                            clients
+                                .get(&c)
+                                .is_some_and(|c| c.capabilities.inline_image_previews)
+                        },
+                    );
                     if let (Some(json), Some(client)) = (json.as_mut(), clients.get_mut(&id)) {
                         if !client.initialize_seen {
                             let (injected, was_initialize) =
@@ -3207,7 +3444,7 @@ pub async fn run_leader_server(
                             stamp_inbound_client_identity(json, &client.client_type, id);
                         payload_mutated |= inject_session_request_context(
                             json,
-                            &client.capabilities,
+                            &session_request_caps(&client.capabilities, others_draw_previews),
                             &client.client_type,
                             id,
                         );
@@ -3215,6 +3452,35 @@ pub async fn run_leader_server(
                             inject_client_startup_hints(json, client.init_startup_hints.as_ref());
                         payload_mutated |= stamp_foreign_driver_flag(json, foreign_driver_live);
                         payload_mutated |= stamp_owner_authority(json, me, &driver_board);
+                        let is_hold_admin = json["method"].as_str().is_some_and(|method| {
+                            matches!(
+                                method.trim_start_matches('_'),
+                                "fuigo/peer/list_held" | "fuigo/peer/release"
+                            )
+                        });
+                        if is_hold_admin
+                            && machine_handoff.is_participating(id)
+                            && extract_session_id(json)
+                                .is_some_and(|sid| driver_board.owner_client(&sid) == Some(id))
+                        {
+                            json["params"][super::protocol::LEADER_MACHINE_OWNER_KEY] =
+                                serde_json::json!(id.0);
+                            payload_mutated = true;
+                        }
+
+                        if json["method"] == AGENT_METHOD_NAMES.session_prompt
+                            && machine_handoff.is_participating(id)
+                            && extract_session_id(json)
+                                .is_some_and(|sid| driver_board.owner_client(&sid) == Some(id))
+                            && let Some(meta) = json["params"]["_meta"].as_object_mut()
+                        {
+                            meta.insert(
+                                super::protocol::LEADER_MACHINE_OWNER_KEY.to_owned(),
+                                serde_json::json!(id.0),
+                            );
+                            payload_mutated = true;
+                        }
+
                         // A JSON-RPC batch gets the identity and ownership pass per element, so a forged connection id or
                         // verdict hidden in one is removed like any other.
                         if let serde_json::Value::Array(items) = json {
@@ -3293,6 +3559,233 @@ pub async fn run_leader_server(
                     }
                     let outbound = select_outbound_payload(json.as_ref(), payload_mutated, payload);
                     let _ = acp_tx.send_counted(outbound, acp_weight, acp_admit);
+                }
+                ServerEvent::Message(id, ClientMessage::Ping { xpeer_v1: true }) => {
+                    if let Some(client) = clients.get(&id) {
+                        let reply =
+                            control_state
+                                .machine_directory()
+                                .map_or(ServerMessage::Pong, |dir| {
+                                    machine_handoff.ready(
+                                        client.registered
+                                            && client.mode == ClientMode::Stdio
+                                            && client.client_type == "fuigo-pager"
+                                            && control_state.machines_enabled()
+                                            && !crate::peer_inbox::driver::remote_attached(),
+                                        id,
+                                        dir.host_id(),
+                                    )
+                                });
+                        let _ = client.tx.send(reply.into());
+                    }
+                }
+                ServerEvent::MachineCheck(owner, submitted, origin, answer) => {
+                    if machine_handoff.serving(owner, submitted)
+                        && let Some((id, generation, request)) =
+                            machine_handoff.request(MachineRequest::Check(answer))
+                        && let Some(client) = clients.get(&id)
+                    {
+                        let _ = client.tx.send(
+                            ServerMessage::Xpeer(super::protocol::ServerXpeer::Check {
+                                generation,
+                                id: request,
+                                origin,
+                            })
+                            .into(),
+                        );
+                    }
+                }
+                ServerEvent::MachineOutbound(owner, submitted, origin, op, answer) => {
+                    if machine_handoff.serving(owner, submitted)
+                        && let Some((id, generation, request)) =
+                            machine_handoff.request(MachineRequest::Outbound(answer))
+                        && let Some(client) = clients.get(&id)
+                    {
+                        let _ = client.tx.send(
+                            ServerMessage::Xpeer(super::protocol::ServerXpeer::Outbound {
+                                generation,
+                                id: request,
+                                origin,
+                                op,
+                            })
+                            .into(),
+                        );
+                    }
+                }
+                ServerEvent::MachineRoute(owner, generation, origin, grant) => {
+                    if machine_handoff.serving(owner, generation)
+                        && !machine_handoff.origin_ended(&origin)
+                        && let Some(dir) = control_state.machine_directory()
+                    {
+                        let exchange = Arc::new(ServingExchange {
+                            events: event_tx.clone(),
+                            origin: origin.clone(),
+                            client: owner,
+                            generation,
+                        });
+                        crate::peer_inbox::xpeer::serve_route(
+                            &dir,
+                            origin,
+                            grant,
+                            exchange,
+                            control_state.machine_home(),
+                        );
+                    }
+                }
+                ServerEvent::Message(id, ClientMessage::Xpeer(packet)) => {
+                    use super::protocol::{ClientXpeer, ServerXpeer};
+                    let Some(client) = clients.get(&id) else {
+                        continue;
+                    };
+                    let Some(dir) = control_state.machine_directory() else {
+                        continue;
+                    };
+                    if crate::peer_inbox::driver::remote_attached() {
+                        machine_handoff.detach(id);
+                        dir.detach_machine_owner(id.0);
+                        continue;
+                    }
+                    match packet {
+                        ClientXpeer::OfferService { generation }
+                            if machine_handoff.offer(id, generation) =>
+                        {
+                            offer_machine_service(&clients, id, generation, dir.host_id());
+                        }
+                        ClientXpeer::Withdraw { generation }
+                            if machine_handoff.negotiated(id, generation) =>
+                        {
+                            if machine_handoff.is_serving(id) {
+                                dir.invalidate_machine_routes();
+                            }
+                            machine_handoff.detach(id);
+                            if let Some((next, generation)) = machine_handoff.reassign() {
+                                offer_machine_service(&clients, next, generation, dir.host_id());
+                            }
+                            dir.detach_machine_owner(id.0);
+                            let _ = client.tx.send(
+                                ServerMessage::Xpeer(ServerXpeer::StopServing { generation })
+                                    .into(),
+                            );
+                        }
+                        ClientXpeer::Owner {
+                            generation,
+                            session,
+                            on,
+                            auto_answer,
+                        } if machine_handoff.negotiated(id, generation)
+                            && driver_board.owner_client(&session) == Some(id) =>
+                        {
+                            dir.set_machine_owner(
+                                &session,
+                                on.then_some(crate::session::message_delivery::PeerOwner::new(
+                                    id.0,
+                                    generation,
+                                    auto_answer,
+                                )),
+                                driver_board.clone(),
+                            );
+                        }
+                        ClientXpeer::Route { generation, origin }
+                            if machine_handoff.serving(id, generation) =>
+                        {
+                            // The grant comes from the serving pager before the route exists (R-459 (2)).
+                            let events = event_tx.clone();
+                            tokio::spawn(async move {
+                                let (answer, response) = tokio::sync::oneshot::channel();
+                                if events
+                                    .try_send(ServerEvent::MachineCheck(
+                                        id,
+                                        generation,
+                                        origin.clone(),
+                                        answer,
+                                    ))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                if let Ok(Ok(grant)) =
+                                    tokio::time::timeout(Duration::from_secs(1), response).await
+                                {
+                                    let _ = events
+                                        .send(ServerEvent::MachineRoute(
+                                            id, generation, origin, grant,
+                                        ))
+                                        .await;
+                                }
+                            });
+                        }
+                        ClientXpeer::Invalidate { generation, origin }
+                            if machine_handoff.serving(id, generation) =>
+                        {
+                            dir.invalidate_machine_origin(&origin);
+                            machine_handoff.end_origin(origin);
+                        }
+                        ClientXpeer::Inbound {
+                            generation,
+                            id: request,
+                            origin,
+                            op,
+                        } if machine_handoff.accept_inbound(id, generation, request) => {
+                            let dir = Arc::clone(&dir);
+                            let tx = client.tx.clone();
+                            let events = event_tx.clone();
+                            tokio::spawn(async move {
+                                let (answer, response) = tokio::sync::oneshot::channel();
+                                if events
+                                    .try_send(ServerEvent::MachineCheck(
+                                        id,
+                                        generation,
+                                        origin.clone(),
+                                        answer,
+                                    ))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                let Ok(Ok(Some(grant))) =
+                                    tokio::time::timeout(Duration::from_secs(1), response).await
+                                else {
+                                    return;
+                                };
+                                if let Some(reply) =
+                                    dir.machine_checked_inbound(&origin, &grant, *op).await
+                                {
+                                    let _ = tx.send(
+                                        ServerMessage::Xpeer(ServerXpeer::Result {
+                                            generation,
+                                            id: request,
+                                            reply,
+                                        })
+                                        .into(),
+                                    );
+                                }
+                            });
+                        }
+                        ClientXpeer::Checked {
+                            generation,
+                            id: request,
+                            grant,
+                        } => {
+                            if let Some(MachineRequest::Check(answer)) =
+                                machine_handoff.checked(id, generation, request, true)
+                            {
+                                let _ = answer.send(grant);
+                            }
+                        }
+                        ClientXpeer::Result {
+                            generation,
+                            id: request,
+                            reply,
+                        } => {
+                            if let Some(MachineRequest::Outbound(answer)) =
+                                machine_handoff.checked(id, generation, request, false)
+                                && reply.validate().is_ok()
+                            {
+                                let _ = answer.send(reply);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 ServerEvent::Message(_, _) => {}
             },
@@ -4131,11 +4624,16 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     match msg_result {
-        Ok(msg @ (ClientMessage::Acp { .. } | ClientMessage::Control { .. })) => {
+        Ok(
+            msg @ (ClientMessage::Acp { .. }
+            | ClientMessage::Control { .. }
+            | ClientMessage::Ping { xpeer_v1: true }
+            | ClientMessage::Xpeer(_)),
+        ) => {
             let _ = event_tx.send(ServerEvent::Message(client_id, msg)).await;
             Ok(ClientSessionAction::Continue)
         }
-        Ok(ClientMessage::Ping) => {
+        Ok(ClientMessage::Ping { .. }) => {
             write_message(writer, &ServerMessage::Pong).await?;
             Ok(ClientSessionAction::Continue)
         }
@@ -4654,6 +5152,20 @@ pub(crate) async fn spawn_leader_server_with_grace(
     grace: Duration,
 ) -> Result<ServerHandle, ServerError> {
     let control_state = default_test_control_state(&socket_path).with_driver_grace(grace);
+    spawn_leader_server_with(socket_path, control_state).await
+}
+/// A leader whose machine directory is `dir`, with the machine switch `on` (phone tests drive a leader-mode pager).
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) async fn spawn_machine_test_leader(
+    socket_path: PathBuf,
+    dir: &Arc<crate::peer_inbox::directory::PeerDirectory>,
+    on: bool,
+    home: Option<PathBuf>,
+) -> Result<ServerHandle, ServerError> {
+    let mut control_state = default_test_control_state(&socket_path);
+    control_state.test_machine_home = home;
+    control_state.test_machine_dir = Arc::downgrade(dir);
+    control_state.test_machines_off = !on;
     spawn_leader_server_with(socket_path, control_state).await
 }
 /// As [`spawn_leader_server`], with a caller-built control state (tests shorten the driver grace window with it).

@@ -16,8 +16,11 @@ pub(crate) fn provider_id(command: &str) -> String {
 
 /// Parse stdout into a session-credential `FuigoAuth`.
 pub(crate) fn parse_output(output: &std::process::Output) -> anyhow::Result<FuigoAuth> {
-    let parsed = parse_token_output(output)?;
-    Ok(FuigoAuth {
+    Ok(from_parsed_token(parse_token_output(output)?))
+}
+
+pub(super) fn from_parsed_token(parsed: super::token_output::ParsedTokenOutput) -> FuigoAuth {
+    FuigoAuth {
         key: parsed.access_token,
         auth_mode: AuthMode::External,
         create_time: chrono::Utc::now(),
@@ -45,7 +48,7 @@ pub(crate) fn parse_output(output: &std::process::Output) -> anyhow::Result<Fuig
         expires_at: parsed.expires_at,
         oidc_issuer: parsed.issuer,
         oidc_client_id: None,
-    })
+    }
 }
 
 /// Short timeout for a mid-session refresh: it must not hang the session.

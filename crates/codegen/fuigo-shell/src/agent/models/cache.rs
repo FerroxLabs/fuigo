@@ -32,6 +32,9 @@ pub(crate) struct ModelsCache {
     pub(crate) origin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) etag: Option<String>,
+    /// The fetch's `Last-Modified`, sent back as `If-Modified-Since` when the catalog is revalidated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_modified: Option<String>,
     pub(crate) models: IndexMap<String, ModelEntry>,
 }
 
@@ -156,8 +159,27 @@ impl ModelsCacheManager {
         expected_auth: &CacheAuthMethod,
         expected_origin: &str,
     ) -> Option<CacheResult> {
+        let cache = self.load_matching(expected_identity, expected_auth, expected_origin)?;
+        if !is_fresh(cache.fetched_at, self.ttl) {
+            tracing::debug!("models cache is stale");
+            return None;
+        }
+        tracing::debug!(count = cache.models.len(), "loaded models from disk cache");
+        Some(CacheResult {
+            models: cache.models,
+            etag: cache.etag,
+        })
+    }
+
+    /// The catalog cached for this account, auth method, origin and build, whatever its age; credentials stripped.
+    pub(crate) fn load_matching(
+        &self,
+        expected_identity: &str,
+        expected_auth: &CacheAuthMethod,
+        expected_origin: &str,
+    ) -> Option<ModelsCache> {
         let data = std::fs::read(&self.path).ok()?;
-        let cache: ModelsCache = serde_json::from_slice(&data).ok()?;
+        let mut cache: ModelsCache = serde_json::from_slice(&data).ok()?;
         if cache.fuigo_version.as_deref() != Some(fuigo_version::VERSION) {
             tracing::debug!("models cache version mismatch");
             return None;
@@ -178,23 +200,26 @@ impl ModelsCacheManager {
             );
             return None;
         }
-        if !is_fresh(cache.fetched_at, self.ttl) {
-            tracing::debug!("models cache is stale");
-            return None;
-        }
-        tracing::debug!(count = cache.models.len(), "loaded models from disk cache");
-        let mut models = cache.models;
-        strip_cached_credentials(&mut models);
-        Some(CacheResult {
-            models,
-            etag: cache.etag,
-        })
+        strip_cached_credentials(&mut cache.models);
+        Some(cache)
     }
 
     pub(crate) fn persist(
         &self,
         models: &IndexMap<String, ModelEntry>,
         etag: Option<&str>,
+        identity: &str,
+        auth_method: CacheAuthMethod,
+        origin: &str,
+    ) {
+        self.persist_validated(models, (etag, None), identity, auth_method, origin);
+    }
+
+    /// [`Self::persist`] with the fetch's validators: its `ETag` and `Last-Modified`.
+    pub(crate) fn persist_validated(
+        &self,
+        models: &IndexMap<String, ModelEntry>,
+        (etag, last_modified): (Option<&str>, Option<&str>),
         identity: &str,
         auth_method: CacheAuthMethod,
         origin: &str,
@@ -206,6 +231,7 @@ impl ModelsCacheManager {
             auth_method: Some(auth_method),
             origin: Some(origin.to_string()),
             etag: etag.map(|s| s.to_string()),
+            last_modified: last_modified.map(str::to_string),
             models: models.clone(),
         };
         self.atomic_write(&cache);

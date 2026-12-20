@@ -554,13 +554,29 @@ pub(crate) fn reconstruct_cross_range_selection_text_with_boundaries(
     head: RangeHit,
 ) -> Option<String> {
     let (start, end) = ordered_endpoints(anchor, head);
-    let mut out = String::new();
-    let mut any = false;
-    for range in &model.ranges {
+    let pieces = cross_range_model_pieces(model, boundaries, &start, &end, None);
+    (!pieces.is_empty()).then(|| pieces.join("\n"))
+}
+
+/// The on-screen share of a cross-range selection, one string per selected range in model order.
+/// `only_entry` limits it to that entry's ranges (what the screen shows of it, e.g. a fold header's label).
+pub(crate) fn cross_range_model_pieces(
+    model: &ResolvedSelectionModel,
+    boundaries: &ResolvedSelectionBoundaries,
+    start: &RangeHit,
+    end: &RangeHit,
+    only_entry: Option<usize>,
+) -> Vec<String> {
+    let mut pieces = Vec::new();
+    for range in model
+        .ranges
+        .iter()
+        .filter(|range| only_entry.is_none_or(|entry| entry == range.entry_idx))
+    {
         let mut piece = String::new();
         let mut first = true;
         for line in &range.lines {
-            let Some(cols) = cross_range_cols_for_line(&start, &end, line) else {
+            let Some(cols) = cross_range_cols_for_line(start, end, line) else {
                 continue;
             };
             if !first {
@@ -573,16 +589,11 @@ pub(crate) fn reconstruct_cross_range_selection_text_with_boundaries(
                 boundaries.boundary_for_line(line),
             ));
         }
-        if first {
-            continue;
+        if !first {
+            pieces.push(piece);
         }
-        if any {
-            out.push('\n');
-        }
-        any = true;
-        out.push_str(&piece);
     }
-    any.then_some(out)
+    pieces
 }
 
 /// Copy text of one entry's share of a cross-range selection, one string per selected range in line order.

@@ -71,7 +71,7 @@ async fn real_speech_round_trips_through_the_batch_transport() {
     let client = BatchSttClient::new().expect("client builds");
     let wav = pcm_to_wav(&pcm, rate);
     let text = client
-        .transcribe(&config, &key, wav)
+        .transcribe(&config, Some(&key), wav)
         .await
         .expect("live transcription should succeed");
 
@@ -105,7 +105,7 @@ async fn silence_would_hallucinate_but_the_gate_stops_the_request() {
     let client = BatchSttClient::new().expect("client builds");
     let wav = pcm_to_wav(&pcm, rate);
     let text = client
-        .transcribe(&config, &key, wav)
+        .transcribe(&config, Some(&key), wav)
         .await
         .expect("the endpoint answers happily -- that is the problem");
 
@@ -134,7 +134,7 @@ async fn a_bad_key_is_reported_as_an_auth_error() {
     let err = client
         .transcribe(
             &config,
-            "sk\x2ddefinitely-not-a-real-key",
+            Some("sk\x2ddefinitely-not-a-real-key"),
             pcm_to_wav(&pcm, rate),
         )
         .await

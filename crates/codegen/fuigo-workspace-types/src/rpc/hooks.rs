@@ -27,13 +27,18 @@ pub struct HookRegistryWire {
 pub const FAIL_CLOSED_NOT_ENFORCED_WARNING: &str = "this workspace server predates failClosed hooks: a hook set to \"failClosed\": true is not enforced by it and fails open";
 
 impl HookRegistryWire {
-    /// Whether any `pre_tool_use` / `user_prompt_submit` hook (the only events `failClosed` applies to) arrived without the
-    /// `fail_closed` field, i.e. from a server that predates it.
+    /// Whether any hook on a gate event (the events `failClosed` applies to) arrived without the `fail_closed` field, i.e.
+    /// from a server that predates it.
     pub fn gate_hooks_without_fail_closed(&self) -> bool {
         self.hooks.iter().any(|(event, specs)| {
             matches!(
                 event,
-                HookEventNameWire::PreToolUse | HookEventNameWire::UserPromptSubmit
+                HookEventNameWire::PreToolUse
+                    | HookEventNameWire::UserPromptSubmit
+                    | HookEventNameWire::PermissionRequest
+                    | HookEventNameWire::PreCompact
+                    | HookEventNameWire::PostToolBatch
+                    | HookEventNameWire::PreModelSwitch
             ) && specs.iter().any(|spec| spec.fail_closed.is_none())
         })
     }
@@ -71,6 +76,18 @@ pub struct HookSpecWire {
     /// The `mcp_tool` handler's target (`server`, `tool`, `input`); absent for every other type and from older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_tool: Option<serde_json::Value>,
+    /// `prompt` and `agent` handlers' instruction; absent for every other type and from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continue_on_block: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    /// The folder on whose trust the hook was loaded; absent for a user or managed hook and from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
 }
 
 /// Hand-written `Debug` (P70): credential values print as `<redacted>` (headers and query parameters by name only), so a `{:?}` of this type in a log, panic or error cannot disclose them. Environment values print by name only: users put API keys there. This leaf crate has no URL redactor, so the hook URL prints as present / absent.
@@ -95,6 +112,11 @@ impl std::fmt::Debug for HookSpecWire {
             extra_env,
             layer,
             mcp_tool,
+            prompt,
+            model,
+            continue_on_block,
+            source_file,
+            folder,
         } = self;
         f.debug_struct("HookSpecWire")
             .field("name", name)
@@ -120,6 +142,11 @@ impl std::fmt::Debug for HookSpecWire {
             )
             .field("layer", layer)
             .field("mcp_tool", &mcp_tool.as_ref().map(|_| "<redacted>"))
+            .field("prompt", &prompt.as_ref().map(String::len))
+            .field("model", model)
+            .field("continue_on_block", continue_on_block)
+            .field("source_file", source_file)
+            .field("folder", folder)
             .finish()
     }
 }
@@ -149,6 +176,14 @@ pub enum HookEventNameWire {
     SubagentEnd,
     PreCompact,
     PostCompact,
+    PostToolBatch,
+    CwdChanged,
+    FileChanged,
+    WorktreeCreate,
+    WorktreeRemove,
+    PreModelSwitch,
+    PostModelSwitch,
+    PreSkillShellCommand,
     Unknown(String),
 }
 
@@ -172,6 +207,14 @@ impl HookEventNameWire {
             Self::SubagentEnd => "subagent_end",
             Self::PreCompact => "pre_compact",
             Self::PostCompact => "post_compact",
+            Self::PostToolBatch => "post_tool_batch",
+            Self::CwdChanged => "cwd_changed",
+            Self::FileChanged => "file_changed",
+            Self::WorktreeCreate => "worktree_create",
+            Self::WorktreeRemove => "worktree_remove",
+            Self::PreModelSwitch => "pre_model_switch",
+            Self::PostModelSwitch => "post_model_switch",
+            Self::PreSkillShellCommand => "pre_skill_shell_command",
             Self::Unknown(s) => s,
         }
     }
@@ -207,6 +250,14 @@ impl<'de> Deserialize<'de> for HookEventNameWire {
             "subagent_end" => Self::SubagentEnd,
             "pre_compact" => Self::PreCompact,
             "post_compact" => Self::PostCompact,
+            "post_tool_batch" => Self::PostToolBatch,
+            "cwd_changed" => Self::CwdChanged,
+            "file_changed" => Self::FileChanged,
+            "worktree_create" => Self::WorktreeCreate,
+            "worktree_remove" => Self::WorktreeRemove,
+            "pre_model_switch" => Self::PreModelSwitch,
+            "post_model_switch" => Self::PostModelSwitch,
+            "pre_skill_shell_command" => Self::PreSkillShellCommand,
             _ => Self::Unknown(s),
         })
     }
@@ -245,6 +296,17 @@ mod tests {
             (HookEventNameWire::SubagentEnd, "subagent_end"),
             (HookEventNameWire::PreCompact, "pre_compact"),
             (HookEventNameWire::PostCompact, "post_compact"),
+            (HookEventNameWire::PostToolBatch, "post_tool_batch"),
+            (HookEventNameWire::CwdChanged, "cwd_changed"),
+            (HookEventNameWire::FileChanged, "file_changed"),
+            (HookEventNameWire::WorktreeCreate, "worktree_create"),
+            (HookEventNameWire::WorktreeRemove, "worktree_remove"),
+            (HookEventNameWire::PreModelSwitch, "pre_model_switch"),
+            (HookEventNameWire::PostModelSwitch, "post_model_switch"),
+            (
+                HookEventNameWire::PreSkillShellCommand,
+                "pre_skill_shell_command",
+            ),
         ] {
             assert_eq!(
                 serde_json::to_value(&variant).unwrap(),
@@ -319,7 +381,14 @@ mod tests {
             assert_eq!(serde_json::to_value(&wire).unwrap(), json);
             assert!(!wire.gate_hooks_without_fail_closed());
         }
-        for event in ["pre_tool_use", "user_prompt_submit"] {
+        for event in [
+            "pre_tool_use",
+            "user_prompt_submit",
+            "permission_request",
+            "pre_compact",
+            "post_tool_batch",
+            "pre_model_switch",
+        ] {
             let json = serde_json::json!({ "hooks": { event: [spec(None)] } });
             let wire: HookRegistryWire = serde_json::from_value(json.clone()).unwrap();
             assert_eq!(wire.hooks.values().next().unwrap()[0].fail_closed, None);

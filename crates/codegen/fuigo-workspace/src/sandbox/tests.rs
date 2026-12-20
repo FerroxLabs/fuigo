@@ -2840,6 +2840,7 @@ fn bash_result(exit_code: i32, output: &[u8]) -> ToolRunResult {
             output_file: String::new(),
             total_bytes: 0,
             output_delta: None,
+            cwd_after: None,
             was_bare_echo: false,
         }),
         prompt_text: "exit 1".to_owned(),
@@ -3225,7 +3226,7 @@ fn r2m_session_dir_gap_with_persistence_off_checks_but_never_creates() {
         out
     };
     let before = listing(&home);
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    let status = fuigo_test_support::env::child_command()
         .args([
             "--exact",
             "sandbox::tests::r2m_session_dir_gap_with_persistence_off_checks_but_never_creates",
@@ -3243,4 +3244,143 @@ fn r2m_session_dir_gap_with_persistence_off_checks_but_never_creates() {
         before,
         "the check created or changed something under sessions/"
     );
+}
+
+/// R-82 (2): a running hub sees `permission.block_writes_outside_working_directories` turned on in the CLI
+/// `config.toml`: its default `off` becomes `enforce` without a restart.
+#[tokio::test]
+async fn a_running_hub_takes_the_block_outside_switch() {
+    let fx = Fixture::new();
+    let sandbox = fx.open_with_backend().await;
+    assert_eq!(SandboxMode::Off, sandbox.mode());
+    std::fs::write(
+        fx.fuigo_home.join("config.toml"),
+        "[permission]\nblock_writes_outside_working_directories = true\n",
+    )
+    .unwrap();
+    assert_eq!(SandboxMode::Enforce, sandbox.mode());
+    assert_eq!(SandboxModeSource::Default, sandbox.resolved_mode().source);
+}
+
+/// R-100 (3): a hub served from `repo/sub` that the block-outside switch put in `enforce` lets a command write the git
+/// root (what `git commit` needs: `repo/.git/index.lock`, objects, refs), while the repository's hooks and config stay
+/// protected, and the hub says it switched. On Linux the hub has no per-command backend, so this pins the policy the
+/// backend is handed; the real `git commit` runs on the macOS gate.
+#[tokio::test]
+async fn hub_switch_lets_a_subfolder_commit_to_its_git_root() {
+    let fx = Fixture::new();
+    let repo = canonical_path(fx._tmp.path());
+    git2::Repository::init(&repo).unwrap();
+    std::fs::write(
+        fx.fuigo_home.join("config.toml"),
+        "[permission]\nblock_writes_outside_working_directories = true\n",
+    )
+    .unwrap();
+    let sandbox = fx.open_with_backend().await;
+    assert_eq!(SandboxMode::Enforce, sandbox.mode());
+    let (mut cmd, original) = fx.command("git commit --allow-empty -m x");
+    sandbox
+        .prepare(&mut cmd, &original, &CallId::tool("commit"))
+        .unwrap();
+    let engaged = sandbox.engaged.get().unwrap();
+    let policy = sandbox.build_policy(engaged, &[], None).unwrap();
+    let writable = |path: &Path| {
+        policy.write_roots.iter().any(|root| path.starts_with(root))
+            && !policy.protected.iter().any(|p| p.covers(path))
+    };
+    // The fixture lives under the temp root, itself a write root: the git root must be one in its own right
+    assert!(
+        policy.write_roots.contains(&repo),
+        "{:?}",
+        policy.write_roots
+    );
+    assert!(writable(&repo.join(".git/index.lock")));
+    assert!(writable(&repo.join(".git/objects/ab/cdef")));
+    assert!(!writable(&repo.join(".git/hooks/pre-commit")));
+    assert!(!writable(&repo.join(".git/config")));
+    assert!(!writable(
+        &canonical_path(&fx.fuigo_home).join("config.toml")
+    ));
+    assert!(
+        fuigo_sandbox::sandbox_config_warnings()
+            .iter()
+            .any(|w| w.contains("hub commands run under the per-command sandbox")),
+        "the hub must say it switched"
+    );
+}
+
+/// R-108 (1): the block-outside switch hands the hub's backend the writes-only policy (reads, network and environment
+/// as unsandboxed, the fuigo home writable, writes outside the roots fenced); an explicit `enforce` keeps the full one.
+#[tokio::test]
+async fn r108_hub_switch_is_writes_only_and_an_explicit_enforce_is_not() {
+    let fx = Fixture::new();
+    std::fs::write(
+        fx.fuigo_home.join("config.toml"),
+        "[permission]\nblock_writes_outside_working_directories = true\n",
+    )
+    .unwrap();
+    let sandbox = fx.open_with_backend().await;
+    assert_eq!(SandboxMode::Enforce, sandbox.mode());
+    let (mut cmd, original) = fx.command("true");
+    sandbox
+        .prepare(&mut cmd, &original, &CallId::tool("r108"))
+        .unwrap();
+    let engaged = sandbox.engaged.get().unwrap();
+    let home = canonical_path(&fx._tmp.path().join("home"));
+    let fuigo_home = canonical_path(&fx.fuigo_home);
+    let net = Blocked::Net {
+        host: Some("example.com".to_owned()),
+        port: Some(443),
+    };
+    let write = |path: PathBuf| Blocked::FsWrite { path };
+    let policy = sandbox.build_policy(engaged, &[], None).unwrap();
+    assert!(policy.read.deny().is_empty(), "{:?}", policy.read);
+    assert!(policy.would_allow(&Blocked::FsRead {
+        path: home.join(".ssh/id_rsa")
+    }));
+    assert!(policy.would_allow(&net));
+    assert!(!policy.env.excludes("GITHUB_TOKEN"));
+    assert!(policy.would_allow(&write(fuigo_home.join("logs/run.log"))));
+    assert!(!policy.would_allow(&write(fuigo_home.join("config.toml"))));
+    assert!(!policy.would_allow(&write(home.join(".ssh/id_rsa"))));
+    // R-123 (1): another folder's session directory can be neither written nor replaced by a rename
+    assert!(!policy.would_allow(&write(fuigo_home.join("sessions/other-ws"))));
+    assert!(!policy.would_allow(&write(PathBuf::from("/opt/fuigo-r108/outside"))));
+    // The user's own `enforce` is a choice, not the switch: the full policy, unchanged
+    std::fs::write(
+        fx.fuigo_home.join("workspaced.toml"),
+        "[sandbox]\nmode = \"enforce\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        SandboxModeSource::UserConfig,
+        sandbox.resolved_mode().source
+    );
+    let explicit = sandbox.build_policy(engaged, &[], None).unwrap();
+    assert!(!explicit.read.deny().is_empty());
+    assert!(!explicit.would_allow(&net));
+    assert!(explicit.env.excludes("GITHUB_TOKEN"));
+    assert!(!explicit.would_allow(&write(fuigo_home.join("logs/run.log"))));
+}
+
+/// R-108 (3): the switch's hub roots take the extra roots and `additionalDirectories`: existing absolute directories,
+/// as the main process takes them.
+#[test]
+fn r108_hub_switch_roots_take_the_extra_roots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let extra = tmp.path().join("extra");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&extra).unwrap();
+    let profile = super::launch::resolve_profile(&ws);
+    let missing = tmp.path().join("missing");
+    let roots = super::launch::with_switch_roots(
+        &profile,
+        &ws,
+        &[extra.clone(), missing.clone(), PathBuf::from("relative")],
+    )
+    .read_write;
+    assert!(roots.contains(&extra), "{roots:?}");
+    assert!(!roots.contains(&missing));
+    assert!(!roots.contains(&PathBuf::from("relative")));
 }

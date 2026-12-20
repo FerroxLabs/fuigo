@@ -2,8 +2,10 @@ use crate::types::requirements::{Expr, ToolRequirement};
 
 use crate::types::tool::{ToolKind, ToolNamespace};
 
-use super::interval::{interval_to_human, parse_interval};
-use super::types::{ScheduledTask, SchedulerCommand, SchedulerHandle, scheduler_tool_error};
+use super::interval::parse_interval;
+use super::types::{
+    ScheduleTrigger, ScheduledTask, SchedulerCommand, SchedulerHandle, scheduler_tool_error,
+};
 
 // Canonical /loop wording lives in the light API crate so other consumers can
 // link it without the tools implementation crate; re-exported to keep paths stable.
@@ -24,9 +26,21 @@ pub struct SchedulerCreateInput {
     #[serde(default)]
     #[schemars(
         description = "Interval between executions, e.g. \"5m\", \"2h\", \"1d\". \
-                       Required to create; optional with task_id"
+                       Choose one of interval, cron or on_files when creating a task."
     )]
     pub interval: Option<String>,
+
+    #[serde(default)]
+    #[schemars(
+        description = "Five-field cron expression in local time (minute hour day month weekday)."
+    )]
+    pub cron: Option<String>,
+
+    #[serde(default)]
+    #[schemars(
+        description = "Workspace-relative file globs. Matching watched changes trigger runs at most once per minute in trusted folders."
+    )]
+    pub on_files: Option<Vec<String>>,
 
     #[serde(default)]
     #[schemars(description = "The prompt text to execute on each scheduled fire. \
@@ -87,6 +101,8 @@ pub struct SchedulerCreateOutput {
     pub human_schedule: String,
     #[serde(default)]
     pub updated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl fuigo_tool_runtime::ToolOutput for SchedulerCreateOutput {}
@@ -108,16 +124,18 @@ impl crate::types::tool_metadata::ToolMetadata for SchedulerCreateTool {
         // being pinned by a duplicate literal.
         static DESCRIPTION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
             format!(
-                r#"Create a scheduled task that runs a prompt on a recurring interval, or update an existing one in place.
+                r#"Create a scheduled task that runs a prompt on an interval, cron schedule or file change, or update an existing one in place.
 
 Use this tool when a user asks you to loop, repeat, or schedule a prompt or a task.
 
-Set fire_immediately: true to also fire once on creation; by default the first run waits for the interval.
+For interval tasks, set fire_immediately: true to also fire once on creation. By default the first run waits for the trigger.
 
 To change an existing task, pass its task_id: provided fields replace old values, omitted ones are unchanged, and the schedule keeps its phase. An unknown id errors.
 
 Usage notes:
 - Interval format: "5m" (minutes), "2h" (hours), "1d" (days), "60s" (seconds, min 60)
+- Cron format: five fields in local time, e.g. "0 9 * * 1-5"
+- File globs match watched paths in trusted folders
 - Maximum 50 scheduled tasks at once
 - Tasks auto-expire after {} days
 - For one-time delayed work, run a background terminal command (e.g. `sleep 1800 && <command>`) instead; its completion notifies you"#,
@@ -178,13 +196,31 @@ impl fuigo_tool_runtime::Tool for SchedulerCreateTool {
         use crate::types::tool_metadata::shared_resources;
         let resources = shared_resources(&ctx)?;
 
-        let interval_secs = input
-            .interval
-            .as_deref()
-            .map(parse_interval)
-            .transpose()
-            .map_err(|e| fuigo_tool_runtime::ToolError::invalid_arguments(e.to_string()))?;
-
+        let trigger = match (input.interval, input.cron, input.on_files) {
+            (Some(interval), None, None) => Some(ScheduleTrigger::Interval(
+                parse_interval(&interval)
+                    .map_err(|e| fuigo_tool_runtime::ToolError::invalid_arguments(e.to_string()))?,
+            )),
+            (None, Some(cron), None) => {
+                Some(cron_trigger(cron).map_err(fuigo_tool_runtime::ToolError::invalid_arguments)?)
+            }
+            (None, None, Some(globs))
+                if !globs.is_empty() && super::files::patterns(&globs).is_some() =>
+            {
+                Some(ScheduleTrigger::Files(globs))
+            }
+            (None, None, Some(_)) => {
+                return Err(fuigo_tool_runtime::ToolError::invalid_arguments(
+                    "on_files requires valid workspace-relative globs",
+                ));
+            }
+            (None, None, None) => None,
+            _ => {
+                return Err(fuigo_tool_runtime::ToolError::invalid_arguments(
+                    "provide only one of interval, cron or on_files",
+                ));
+            }
+        };
         let sender = {
             let res = resources.lock().await;
             res.get::<SchedulerHandle>()
@@ -197,7 +233,7 @@ impl fuigo_tool_runtime::Tool for SchedulerCreateTool {
 
         let send_and_wait = |cmd: SchedulerCommand,
                              reply_rx: tokio::sync::oneshot::Receiver<
-            Result<ScheduledTask, super::types::SchedulerError>,
+            Result<(ScheduledTask, Vec<String>), super::types::SchedulerError>,
         >| async move {
             sender.send(cmd).map_err(|_| {
                 fuigo_tool_runtime::ToolError::custom("process_manager", "Scheduler actor stopped")
@@ -214,17 +250,17 @@ impl fuigo_tool_runtime::Tool for SchedulerCreateTool {
         };
 
         if let Some(task_id) = input.task_id {
-            if input.prompt.is_none() && interval_secs.is_none() {
+            if input.prompt.is_none() && trigger.is_none() {
                 return Err(fuigo_tool_runtime::ToolError::invalid_arguments(
-                    "nothing to update: provide interval and/or prompt alongside task_id",
+                    "nothing to update: provide a trigger and/or prompt alongside task_id",
                 ));
             }
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-            let updated = send_and_wait(
+            let (updated, warnings) = send_and_wait(
                 SchedulerCommand::Update {
                     id: task_id,
                     prompt: input.prompt,
-                    interval_secs,
+                    trigger,
                     reply: reply_tx,
                 },
                 reply_rx,
@@ -232,9 +268,10 @@ impl fuigo_tool_runtime::Tool for SchedulerCreateTool {
             .await?;
 
             return Ok(SchedulerCreateOutput {
+                human_schedule: updated.human_schedule(),
                 id: updated.id,
-                human_schedule: interval_to_human(updated.interval_secs),
                 updated: true,
+                warnings,
             });
         }
 
@@ -245,9 +282,9 @@ impl fuigo_tool_runtime::Tool for SchedulerCreateTool {
             ));
         }
 
-        let interval_secs = interval_secs.ok_or_else(|| {
+        let trigger = trigger.ok_or_else(|| {
             fuigo_tool_runtime::ToolError::invalid_arguments(
-                "interval is required when creating a task",
+                "interval, cron or on_files is required when creating a task",
             )
         })?;
         let prompt = input.prompt.ok_or_else(|| {
@@ -256,18 +293,16 @@ impl fuigo_tool_runtime::Tool for SchedulerCreateTool {
             )
         })?;
 
-        let durable = input.durable.unwrap_or(false);
-        let mut task = ScheduledTask::with_fire_immediately(
-            interval_secs,
+        let mut task = new_task(
+            trigger,
             prompt,
-            true,
-            durable,
+            input.durable.unwrap_or(false),
             input.fire_immediately,
         );
         task.foreground = input.foreground.unwrap_or(false);
 
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        let created = send_and_wait(
+        let (created, warnings) = send_and_wait(
             SchedulerCommand::Create {
                 task,
                 reply: reply_tx,
@@ -277,11 +312,41 @@ impl fuigo_tool_runtime::Tool for SchedulerCreateTool {
         .await?;
 
         Ok(SchedulerCreateOutput {
+            human_schedule: created.human_schedule(),
             id: created.id,
-            human_schedule: interval_to_human(interval_secs),
             updated: false,
+            warnings,
         })
     }
+}
+
+pub fn cron_trigger(cron: String) -> Result<ScheduleTrigger, &'static str> {
+    let parsed = super::cron::Cron::parse(&cron)
+        .ok_or("invalid cron expression; use minute hour day month weekday")?;
+    if !parsed.can_ever_match() {
+        return Err(
+            "cron expression never matches: no allowed month has that day (for example 30 February)",
+        );
+    }
+    Ok(ScheduleTrigger::Cron(
+        cron.split_whitespace().collect::<Vec<_>>().join(" "),
+    ))
+}
+
+pub fn new_task(
+    trigger: ScheduleTrigger,
+    prompt: String,
+    durable: bool,
+    fire_immediately: bool,
+) -> ScheduledTask {
+    let (interval, fire_immediately) = match trigger {
+        ScheduleTrigger::Interval(secs) => (secs, fire_immediately),
+        _ => (0, false),
+    };
+    let mut task =
+        ScheduledTask::with_fire_immediately(interval, prompt, true, durable, fire_immediately);
+    trigger.apply(&mut task);
+    task
 }
 
 #[cfg(test)]
@@ -331,6 +396,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ignored_folder_warns_once_and_creates_file_trigger() {
+        use super::super::types::SchedulerFolderTrust;
+        use crate::types::resources::{Cwd, GitignoreFilter};
+        let (resources, cancel) = scheduler_resources();
+        let root = std::path::PathBuf::from("/repo");
+        let mut ignore = ignore::gitignore::GitignoreBuilder::new(&root);
+        ignore.add_line(None, "build/").unwrap();
+        {
+            let mut resources = resources.lock().await;
+            resources.insert(Cwd(root.clone()));
+            resources.insert(SchedulerFolderTrust(|_| true));
+            resources.insert(GitignoreFilter::new(ignore.build().unwrap(), root));
+        }
+        let created = SchedulerCreateTool
+            .run(
+                test_ctx(resources.clone()),
+                input(serde_json::json!({
+                    "on_files": ["build/**/*.rs", "build/*.log"], "prompt": "check"
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.warnings.len(), 1);
+        assert!(created.warnings[0].contains("Git-ignored"));
+        assert_eq!(task_count(&resources).await, 1);
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn tool_lists_cron_and_file_trigger_with_pause_and_next() {
+        use crate::implementations::fuigo_build::scheduler::list::{
+            SchedulerListInput, SchedulerListTool,
+        };
+        let (resources, cancel) = scheduler_resources();
+        for args in [
+            serde_json::json!({"cron": "* * * * *", "prompt": "check"}),
+            serde_json::json!({"on_files": ["src/**"], "prompt": "check"}),
+        ] {
+            let created = SchedulerCreateTool
+                .run(test_ctx(resources.clone()), input(args))
+                .await
+                .unwrap();
+            if created.human_schedule == "on file changes" {
+                assert_eq!(
+                    created.warnings,
+                    ["File triggers are inactive until this folder is trusted."]
+                );
+            }
+        }
+        let listed = SchedulerListTool
+            .run(test_ctx(resources), SchedulerListInput {})
+            .await
+            .unwrap();
+        assert_eq!(listed.tasks.len(), 2);
+        assert!(listed.tasks[0].next.is_some());
+        assert_eq!(listed.tasks[1].next, None);
+        assert!(listed.tasks.iter().all(|task| !task.paused));
+        cancel.cancel();
+    }
+
+    #[tokio::test]
     async fn create_requires_interval_and_prompt() {
         let (resources, cancel) = scheduler_resources();
 
@@ -338,7 +464,10 @@ mod tests {
             .run(test_ctx(resources.clone()), input(serde_json::json!({})))
             .await
             .expect_err("create without interval must fail");
-        assert!(err.to_string().contains("interval is required"));
+        assert!(
+            err.to_string()
+                .contains("interval, cron or on_files is required")
+        );
 
         let err = SchedulerCreateTool
             .run(

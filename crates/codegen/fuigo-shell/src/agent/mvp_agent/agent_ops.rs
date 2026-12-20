@@ -3,6 +3,7 @@
 //! Inherent [`MvpAgent`] helpers (MCP/clients/gateway, settings/models, session ops, spawn).
 //! Co-located child of `mvp_agent` (`use super::*`).
 use super::*;
+use crate::session::tool_policy::ToolPolicy;
 use super::reasoning_effort::EffortTarget;
 use crate::auth::PreferredAuthMethod;
 use crate::upload::trace::PromptMetadataParams;
@@ -102,6 +103,17 @@ pub(super) fn reapply_config_after_settings_refresh(
         },
     }
 }
+/// The plugin set of a session of `cwd`, with its local installs refreshed from disk (a genuine session start).
+fn build_session_plugins(
+    handle: &fuigo_agent::plugins::SharedPluginRegistryHandle,
+    cwd: &std::path::Path,
+    session_plugin_dirs: &[std::path::PathBuf],
+    trusted: bool,
+) -> Option<Arc<fuigo_agent::plugins::PluginRegistry>> {
+    let disk_cfg = crate::config::resolve_effective_plugins_config(cwd).to_discovery_config();
+    handle.refresh_and_build_for_cwd(cwd, &disk_cfg, session_plugin_dirs, trusted)
+}
+
 impl MvpAgent {
     /// Announce a session's new title over ACP.
     /// ACP scopes `session/update` to sessions the client established, and a rename can name a history row it never loaded.
@@ -552,23 +564,57 @@ impl MvpAgent {
     }
     /// Admit client servers and merge local / plugin / client sources.
     ///
-    /// Plugin registry is ensured first; admit and merge then share one compat snapshot.
+    /// The plugins are the session's own (R-440): those of `resident`, or a set built for `cwd`, which is returned for the
+    /// spawn. The process-wide registry is ensured first for what has no session.
     pub(super) async fn resolve_mcp_servers(
         &self,
         client_servers: Vec<acp::McpServer>,
         cwd: &std::path::Path,
-    ) -> (crate::session::managed_mcp::ClientMcpSeed, Vec<acp::McpServer>) {
+        session_plugin_dirs: Vec<std::path::PathBuf>,
+        resident: Option<crate::session::LivePluginRegistry>,
+    ) -> Result<
+        (
+            crate::session::managed_mcp::ClientMcpSeed,
+            Vec<acp::McpServer>,
+            Option<super::SessionPlugins>,
+        ),
+        acp::Error,
+    > {
         self.ensure_plugin_registry();
         let compat = self.cfg.borrow().compat_resolved;
-        let plugins = self.plugin_registry_handle.snapshot();
-        let crate::session::managed_mcp::AdmittedClientServers { seed, merged } =
-            crate::session::managed_mcp::admit_client_mcp_servers_for_seed(
+        let plugin_handle = self.plugin_registry_handle.clone();
+        // The merge records held campaign definitions in the approvals store: blocking file I/O, off the agent thread.
+        let cwd = cwd.to_path_buf();
+        let merge = move || {
+            let (plugins, built) = match resident {
+                Some(live) => (live.get(), None),
+                None => {
+                    let trusted = folder_trust::project_scope_allowed(&cwd);
+                    let registry =
+                        build_session_plugins(&plugin_handle, &cwd, &session_plugin_dirs, trusted);
+                    (registry.clone(), Some(super::SessionPlugins { trusted, registry }))
+                }
+            };
+            let admitted = crate::session::managed_mcp::admit_client_mcp_servers_for_seed(
                 client_servers,
-                cwd,
+                &cwd,
                 &compat,
                 plugins.as_deref(),
             );
-        (seed, merged)
+            (admitted, built)
+        };
+        let (crate::session::managed_mcp::AdmittedClientServers { seed, merged }, plugins) =
+            match crate::session::managed_mcp::on_pool_in_scope(merge).await {
+                Ok(admitted) => admitted,
+                Err(e) => {
+                    // As `handle_update_mcp_servers`: a session without its MCP servers must not start silently.
+                    tracing::warn!(error = %e, "MCP merge not run: the blocking pool did not run it");
+                    return Err(crate::acp_error::internal_error(
+                        "the blocking pool did not run the MCP merge".to_string(),
+                    ));
+                }
+            };
+        Ok((seed, merged, plugins))
     }
     /// Send [`SessionCommand::Shutdown`] to every live session actor and wait up to `grace` for them to exit (SessionEnd hooks, memory save, etc.).
     ///
@@ -577,6 +623,10 @@ impl MvpAgent {
     /// Mirrors the leader auto-update / relaunch flush path ([`crate::agent::activity::AgentActivity::flush_all_sessions`]).
     pub async fn flush_all_sessions(&self, grace: std::time::Duration) {
         self.activity.flush_all_sessions(grace).await;
+    }
+    /// F2-SHARE: adopt the host's sharing pool. Only a host that closes it on every exit calls this.
+    pub fn set_share_pool(&self, pool: fuigo_mcp::share_pool::SharePool) {
+        let _ = self.share_pool.set(pool);
     }
     /// Best-effort fan-out of a new session's `cwd` to the leader's `ConfigFileWatcher` for dynamic non-recursive registration.
     /// No-op if `set_config_watcher_path_tx` was never called (simple mode, tests) or if the receiver has been dropped.
@@ -1485,6 +1535,26 @@ impl MvpAgent {
                 .await;
         }
     }
+    /// [`Self::resolve_model_id`] for a model asked for by name. While a list that may name it is missing, another model's
+    /// effort variant of that name does not stand in for it, and never one that cannot send the name.
+    pub(super) fn resolve_asked_model(
+        &self,
+        requested: &acp::ModelId,
+    ) -> Result<ModelEntry, acp::Error> {
+        let (models, id) = (&self.models_manager, requested.0.as_ref());
+        if !models.names_model(id) {
+            if models.model_lists_incomplete(id) {
+                if !models.adopt_cached_list(id) {
+                    return Err(crate::acp_error::invalid_params(
+                        "unknown model id: the model list could not be loaded, so this model may exist; try again",
+                    ));
+                }
+            } else if models.effort_variant(id).is_none() {
+                return Err(crate::acp_error::invalid_params("unknown model id"));
+            }
+        }
+        self.resolve_model_id(requested)
+    }
     /// Pure id-to-entry resolver (the `allowed_models` gate lives in `set_session_model`).
     pub(crate) fn resolve_model_id(
         &self,
@@ -1911,6 +1981,8 @@ impl MvpAgent {
             session_registry: SessionRegistry::default(),
             resident_roster_titles: RefCell::new(HashMap::new()),
             initialize_request: OnceLock::new(),
+            share_pool: std::cell::OnceCell::new(),
+            display_clients: RefCell::default(),
             gateway,
             park_hold: crate::agent::park_hold::ParkFrameHold::new(),
             launch_cwd: std::env::current_dir()
@@ -1997,6 +2069,11 @@ impl MvpAgent {
             workspace_ops: RefCell::new(None),
             supervisor_started: std::cell::Cell::new(false),
             helper_watcher_started: std::cell::Cell::new(false),
+            catalog_drop_watcher_started: std::cell::Cell::new(false),
+            pinned_model_sessions: RefCell::default(),
+            stand_in_sessions: RefCell::default(),
+            model_picks: RefCell::default(),
+            prompt_cancels: tokio::sync::broadcast::channel(64).0,
             settings_reapply_in_flight: std::rc::Rc::new(std::cell::Cell::new(false)),
             post_auth_settings_in_flight: std::rc::Rc::new(std::cell::Cell::new(false)),
             announcements_gen: std::cell::Cell::new(0),
@@ -2117,6 +2194,8 @@ impl MvpAgent {
             if busy {
                 if let Some(handle) = self.resident_handle(&id) {
                     handle.set_status_line_wanted(false);
+                    // R-449: nobody draws thumbnails now; the next attach decides again.
+                    handle.set_inline_image_previews_wanted(false);
                 }
                 self.set_session_live_state(&id, SessionLiveState::Working);
                 kept_resident += 1;
@@ -2128,6 +2207,16 @@ impl MvpAgent {
             }
             if let Some(handle) = self.resident_handle(&id) {
                 handle.persist_resume_status().await;
+            }
+            // F5-C2: a load that began during the persist found the session resident and took no writer claim; unloading
+            // it now would refuse that load with `still closing`. Nothing awaits from here to `take_session`.
+            if self.session_registry.is_attaching(&id) {
+                kept_resident += 1;
+                tracing::info!(
+                    session_id = %id.0,
+                    "kept session resident across client disconnect (attach in flight)"
+                );
+                continue;
             }
             self.request_session_shutdown(&id);
             if self.take_session(&id).is_some() {
@@ -2876,28 +2965,36 @@ impl MvpAgent {
             );
             info.meta = Some(map);
         }
-        // The session's `/context-window` selection rides on the current model's meta
-        if let Some(window) = session_id
-            .and_then(|sid| self.resident_handle(sid))
-            .and_then(|h| {
-                crate::session::handle::load_context_window_selection(&h.context_window_selection)
-            })
-            && let Some(info) = available_models
-                .iter_mut()
-                .find(|info| info.model_id == model_id)
-        {
-            info.meta.get_or_insert_default().insert(
-                fuigo_sampling_types::CONTEXT_WINDOW_META_KEY.to_string(),
-                fuigo_sampling_types::context_window_meta_value(window),
-            );
-        }
         acp::SessionModelState::new(model_id, available_models)
     }
     pub(crate) async fn session_model_state(
         &self,
         session_id: &acp::SessionId,
     ) -> acp::SessionModelState {
-        self.model_state(Some(session_id))
+        let mut state = self.model_state(Some(session_id));
+        // The session's `/context-window` selection rides on the current model's meta (R-119: the effective window).
+        if let Some(window) = self.effective_window_selection(session_id).await
+            && let Some(info) = state
+                .available_models
+                .iter_mut()
+                .find(|info| info.model_id == state.current_model_id)
+        {
+            info.meta.get_or_insert_default().insert(
+                fuigo_sampling_types::CONTEXT_WINDOW_META_KEY.to_string(),
+                fuigo_sampling_types::context_window_meta_value(window),
+            );
+        }
+        state
+    }
+    /// R-119 (Fable M3): the window selection the client is told. The stored selection is kept, but the client sees the
+    /// session's effective window (the actor's `effective_window`). R-127 (a): that window also when the row does not
+    /// list the selection and the row's own window applies.
+    pub(crate) async fn effective_window_selection(&self, session_id: &acp::SessionId) -> Option<std::num::NonZeroU64> {
+        let handle = self.resident_handle(session_id)?;
+        let selection =
+            crate::session::handle::load_context_window_selection(&handle.context_window_selection)?;
+        let window = handle.chat_state_handle.get_sampling_config().await;
+        Some(window.map_or(selection, |cfg| cfg.context_window))
     }
     pub(crate) async fn acp_config_options_for_session(
         &self,
@@ -3015,6 +3112,9 @@ impl MvpAgent {
             serde_json::json!({ "options": config_options }),
         );
         meta.insert("fuigo/sessionDetail".to_string(), serde_json::json!(detail));
+        if let Some(model) = self.pending_model(session_id) {
+            meta.insert(super::session_setup::PENDING_MODEL_META_KEY.to_owned(), serde_json::json!(model));
+        }
         if let Some(background_loops) = self
             .resident_handle(session_id)
             .map(|handle| handle.scheduler_background_loops)
@@ -3427,6 +3527,72 @@ impl MvpAgent {
             auth_manager: self.auth_manager.clone(),
         })
     }
+    fn fallback_profile(name: &str) -> fuigo_agent::AgentDefinition {
+        fuigo_config::mcp_bearer_file::record_note(format!(
+            "Could not load agent profile '{}'. Starting without tools.",
+            fuigo_config::config_override::tidy_note_text(name, 160),
+        ));
+        ToolPolicy::empty("unavailable-profile")
+    }
+
+    fn cli_profile(path: &std::path::Path) -> fuigo_agent::AgentDefinition {
+        fuigo_agent::AgentDefinition::from_file(path).unwrap_or_else(|e| {
+            tracing::error!(
+                path = %path.display(),
+                error = %e,
+                "Failed to load agent profile from --agent-profile path"
+            );
+            fuigo_tty_utils::cli_eprintln!(
+                "error: failed to load agent profile '{}': {}",
+                fuigo_tty_utils::untrusted(&path.display()),
+                fuigo_tty_utils::untrusted(&e)
+            );
+            crate::instrumentation::finalize_and_exit(1);
+        })
+    }
+
+    fn named_profile(name: &str, cwd: &std::path::Path) -> fuigo_agent::AgentDefinition {
+        fuigo_agent::discovery::by_name_in_cwd(name, cwd)
+            .map(Self::checked_profile)
+            .unwrap_or_else(|| Self::fallback_profile(name))
+    }
+
+    fn checked_profile(mut def: fuigo_agent::AgentDefinition) -> fuigo_agent::AgentDefinition {
+        use fuigo_config::config_override::tidy_note_text;
+        let builder = fuigo_tools::bridge::ToolBridge::get_builder();
+        // Dependencies are checked after filtering in AgentBuilder.
+        let invalid = |config: &fuigo_tools::registry::types::ToolServerConfig| {
+            builder.validate_config(config).iter()
+                .any(|error| error.category.as_deref() != Some("requirements"))
+        };
+        if def.name.trim().is_empty() {
+            return Self::fallback_profile("unnamed");
+        }
+        if !invalid(&def.tool_config) {
+            return def;
+        }
+        // Keep the profile and both permission lists. On conflicts the first valid entry wins.
+        let tools = std::mem::take(&mut def.tool_config.tools);
+        if invalid(&def.tool_config) {
+            // Even the empty configuration is invalid (unknown behavior preset).
+            return Self::fallback_profile(&def.name);
+        }
+        let mut dropped = Vec::new();
+        for tool in tools {
+            def.tool_config.tools.push(tool);
+            if invalid(&def.tool_config)
+                && let Some(tool) = def.tool_config.tools.pop()
+            {
+                dropped.push(tidy_note_text(&tool.id, 160));
+            }
+        }
+        fuigo_config::mcp_bearer_file::record_note(format!(
+            "Agent profile '{}' dropped invalid tools: {}.",
+            tidy_note_text(&def.name, 160), dropped.join(", "),
+        ));
+        def
+    }
+
     /// Resolve the agent definition for a session.
     ///
     /// Priority (highest to lowest):
@@ -3437,7 +3603,7 @@ impl MvpAgent {
     /// 5. `FUIGO_AGENT` env var.
     /// 6. Built-in default agent.
     ///
-    /// `FUIGO_AGENT` and an explicit `[agent] name` bypass step 1.
+    /// `--agent-profile`, `FUIGO_AGENT` and an explicit `[agent] name` bypass step 1.
     /// Strict-harness classification is structural; see [`fuigo_agent::config::is_strict_harness_agent_type`].
     ///
     /// Harness inheritance for a profile that pins its own model is applied by the caller via [`inherited_harness_template`], not here.
@@ -3481,7 +3647,7 @@ impl MvpAgent {
                 }));
         let model_requires_strict_harness = !inferred_harness_yields
             && model_agent_type.is_some_and(fuigo_agent::config::is_strict_harness_agent_type);
-        if !fuigo_agent_env_set && !config_agent_explicitly_set
+        if !fuigo_agent_env_set && !config_agent_explicitly_set && agent_profile_path.is_none()
             && model_requires_strict_harness && let Some(required) = model_agent_type
             && let Some(def) = fuigo_agent::discovery::by_name_in_cwd(required, cwd)
         {
@@ -3496,106 +3662,61 @@ impl MvpAgent {
                 agent_name = %def.name,
                 "Using agent profile from ACP _meta.agentProfile"
             );
-            return def;
+            return Self::checked_profile(def);
         }
         if let Some(path) = agent_profile_path {
-            match AgentDefinition::from_file(path) {
-                Ok(def) => return def,
-                Err(e) => {
-                    tracing::error!(
-                        path = %path.display(),
-                        error = %e,
-                        "Failed to load agent profile from --agent-profile path"
-                    );
-                    fuigo_tty_utils::cli_eprintln!(
-                        "error: failed to load agent profile '{}': {}",
-                        fuigo_tty_utils::untrusted(&path.display()),
-                        fuigo_tty_utils::untrusted(&e)
-                    );
-                    crate::instrumentation::finalize_and_exit(1);
-                }
-            }
+            return Self::checked_profile(Self::cli_profile(path));
         }
-        if let Some(ref path) = agent_config.definition {
-            match AgentDefinition::from_file(path) {
-                Ok(def) => {
-                    tracing::info!(
-                        agent_name = %def.name,
-                        path = %path.display(),
-                        "Using agent definition from config.toml [agent] definition"
-                    );
-                    return def;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %e,
-                        "Failed to load agent definition from config.toml [agent] definition, \
-                         falling through to next source"
-                    );
-                }
-            }
-        }
-        if let Some(ref name) = agent_config.name {
-            tracing::info!(
-                agent_name = %name,
-                "Resolving agent definition from config.toml [agent] name"
-            );
-            if let Some(def) = fuigo_agent::discovery::by_name_in_cwd(name, cwd) {
-                return def;
-            }
-            tracing::warn!(
-                agent_name = %name,
-                "Agent '{}' not found via discovery, falling through to next source",
-                name
-            );
-        }
-        let agent_name = std::env::var("FUIGO_AGENT").ok();
-        let resolved = match agent_name.as_deref() {
-            Some("browser-use") | Some("browser_use") => AgentDefinition::browser_use(),
-            Some("fuigo-build-concise") | Some("fuigo_build_concise") => {
-                AgentDefinition::fuigo_build_concise()
-            }
-            Some(path) if std::path::Path::new(path).is_absolute() => {
-                match AgentDefinition::from_file(path) {
-                    Ok(def) => def,
-                    Err(e) => {
-                        tracing::warn!(
-                            path = path,
-                            error = %e,
-                            "Failed to load agent definition from file, falling back to default"
-                        );
-                        AgentDefinition::fuigo_build_plan()
-                    }
-                }
-            }
-            Some(name) => {
-                fuigo_agent::discovery::by_name_in_cwd(name, cwd)
-                    .unwrap_or_else(AgentDefinition::fuigo_build_plan)
-            }
-            None => AgentDefinition::fuigo_build_plan(),
+        let from_path = |path: &std::path::Path| {
+            AgentDefinition::from_file(path).map(Self::checked_profile)
+                .unwrap_or_else(|_| Self::fallback_profile(&path.to_string_lossy()))
         };
-        if !fuigo_agent_env_set && !config_agent_explicitly_set
-            && model_requires_strict_harness && let Some(required) = model_agent_type
-            && resolved.name != required
-        {
-            tracing::info!(
-                resolved_agent = %resolved.name,
-                model_agent_type = %required,
-                "resolve_agent_definition: model requires different agent, re-resolving"
-            );
-            if let Some(def) = fuigo_agent::discovery::by_name_in_cwd(required, cwd) {
-                return def;
-            }
-            tracing::warn!(
-                model_agent_type = %required,
-                fallback_agent = %resolved.name,
-                "resolve_agent_definition: model agent_type '{}' not found via discovery, \
-                 keeping chain-resolved agent",
-                required,
-            );
+        if let Some(path) = agent_config.definition.as_deref() {
+            return from_path(path);
         }
-        resolved
+        if let Some(name) = &agent_config.name {
+            return Self::named_profile(name, cwd);
+        }
+        match std::env::var("FUIGO_AGENT").as_deref() {
+            Ok("browser-use" | "browser_use") => AgentDefinition::browser_use(),
+            Ok("fuigo-build-concise" | "fuigo_build_concise") => AgentDefinition::fuigo_build_concise(),
+            Ok(path) if std::path::Path::new(path).is_absolute() => from_path(path.as_ref()),
+            Ok(name) if fuigo_agent_env_set => Self::named_profile(name, cwd),
+            _ => AgentDefinition::fuigo_build_plan(),
+        }
+    }
+
+    fn saved_profile(
+        &self,
+        persistence: &crate::session::persistence::PersistenceHandle,
+        cwd: &std::path::Path,
+        client_profile: bool,
+    ) -> Option<fuigo_agent::AgentDefinition> {
+        use fuigo_agent::AgentDefinition;
+        Some(match (&persistence.tool_policy, persistence.saved_agent.as_deref()) {
+            (ToolPolicy::Fresh | ToolPolicy::Legacy, _) | (ToolPolicy::Stock { .. }, Some(_)) => return None,
+            (ToolPolicy::Restricted { .. }, Some(_)) if client_profile => return None,
+            (ToolPolicy::Restricted { grant, .. }, Some(name)) if grant.file => {
+                let cfg = self.cfg.borrow();
+                let cli_profile = cfg.agent_profile_path.as_deref().map(Self::cli_profile);
+                let env = std::env::var_os("FUIGO_AGENT").map(std::path::PathBuf::from);
+                cli_profile.or_else(|| cfg.agent.definition.as_deref()
+                    .or(env.as_deref().filter(|p| p.is_absolute()))
+                    .and_then(|path| AgentDefinition::from_file(path).ok()))
+                    .filter(|def| def.name == name)
+                    .or_else(|| fuigo_agent::discovery::by_name_in_cwd(name, cwd).filter(|def| def.source_path.is_some()))
+                    .map(Self::checked_profile)
+                    .unwrap_or_else(|| Self::fallback_profile(name))
+            }
+            (ToolPolicy::Restricted { grant, .. }, Some(name)) => {
+                if name == "unavailable-profile" && grant.declared_ids.is_empty() && !grant.inject_default_tools {
+                    Self::fallback_profile(name)
+                } else {
+                    Self::checked_profile(grant.inline_definition(name))
+                }
+            }
+            _ => ToolPolicy::interrupted(),
+        })
     }
     /// Whether the requesting client will draw a status row.
     /// Session `_meta` first, for the same reason as [`Self::resolve_client_io_caps`].
@@ -3640,7 +3761,31 @@ impl MvpAgent {
             false,
         )
     }
-    /// Assign live prompt echo for the reused resident actor. Can turn it off.
+    /// Whether the requesting client draws MCP image thumbnails (R-449). Session `_meta` first, as above. A request a
+    /// leader forwarded (it carries the leader's connection id) is decided by its session `_meta` alone: the leader stamps
+    /// `clientInlineImagePreviews` only when a client on the session draws them, and the process `initialize` belongs
+    /// to whichever client started the leader.
+    pub(super) fn resolve_inline_image_previews_capability(
+        meta: Option<&acp::Meta>,
+        init: &acp::InitializeRequest,
+    ) -> bool {
+        if let Some(meta) = meta
+            && meta.contains_key(crate::leader::protocol::LEADER_CONNECTION_ID_KEY)
+        {
+            return meta
+                .get(crate::session::notifications::CLIENT_INLINE_IMAGE_PREVIEWS_META)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        }
+        Self::resolve_bool_capability(
+            meta,
+            init,
+            crate::session::notifications::CLIENT_INLINE_IMAGE_PREVIEWS_META,
+            crate::session::notifications::INLINE_IMAGE_PREVIEWS_CAPABILITY,
+            false,
+        )
+    }
+    /// Assign live prompt echo and MCP image previews for the reused resident actor. Can turn them off.
     pub(super) fn attach_user_message_echo(
         &self,
         session_id: &acp::SessionId,
@@ -3654,6 +3799,9 @@ impl MvpAgent {
             .set_user_message_echo_wanted(
                 Self::resolve_user_message_echo_capability(meta, init),
             );
+        handle.set_inline_image_previews_wanted(
+            Self::resolve_inline_image_previews_capability(meta, init),
+        );
     }
     /// Switch the row on for the resident actor an attach reuses and ask it to fill it.
     /// The store precedes the request because the emitter re-reads the capability when the wake lands.
@@ -3692,7 +3840,7 @@ impl MvpAgent {
             .unwrap_or(init.client_capabilities.fs.write_text_file);
         (terminal, fs_read, fs_write)
     }
-    /// Spawn and register a session actor given a session id and session parameters.
+    /// Spawn and register a session actor, returning the model selected by a supplied client profile.
     ///
     /// Parameters are bundled in [`SessionSpawnOptions`] (named fields) rather than passed positionally.
     /// There are too many same-typed args (`bool`s, `Option<…>`s) for positional calls to be transposition-safe.
@@ -3700,13 +3848,14 @@ impl MvpAgent {
         &self,
         init: &acp::InitializeRequest,
         spec: SessionSpawnOptions<'_>,
-    ) -> Result<(), acp::Error> {
+    ) -> Result<Option<acp::ModelId>, acp::Error> {
         let SessionSpawnOptions {
             session_info,
             cwd,
             mcp_servers,
             initial_client_mcp_servers,
             mcp_meta_config_map,
+            plugins: session_plugins,
             persistence,
             mut chat_history,
             rewind_points_file_path,
@@ -3824,9 +3973,24 @@ impl MvpAgent {
             .into_iter()
             .flatten()
             .any(|m| m.get("fuigo/permissionPrompts").and_then(|v| v.as_bool()) == Some(true));
-        let startup_hints = crate::session::StartupHints {
+        // F3-SNAP-14 (R-106): a TUI launched with a mode flag says so in the session meta; a headless one in its overrides.
+        let explicit_permission_mode = session_meta
+            .and_then(|m| m.get(super::session_setup::PERMISSION_MODE_FROM_CLI_META))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || self.cfg.borrow().permission_mode_explicit
+            || self.cfg.borrow().cli_agent_overrides.permission_mode.is_some();
+        let mut startup_hints = crate::session::StartupHints {
             headless_session: is_headless,
+            idle_compaction: self.cfg.borrow().is_idle_compaction_enabled(),
+            idle_compaction_sources: Some(
+                self.cfg
+                    .borrow()
+                    .feature_sources(crate::agent::config::Feature::IdleCompaction),
+            ),
             client_prompts,
+            foreign_start: self.is_foreign_driver_meta(session_meta),
+            explicit_permission_mode,
             ..startup_hints_from_meta(session_meta, init.meta.as_ref())
         };
         let hunk_plan = plan_hunk_tracking(
@@ -3940,6 +4104,10 @@ impl MvpAgent {
             .with_hunk_tracking_enabled(hunk_tracking_enabled);
         // P189: a session cgroup only with FUIGO_SESSION_PARK_STOP=on and a usable probe.
         tool_ctx.process_scope = Some(ProcessScope::new_session());
+        if !startup_hints.is_subagent {
+            tool_ctx.share_pool = self.share_pool.get().cloned();
+            tool_ctx.share_host_wide = self.leader_mode;
+        }
         let workspace_ops = self
             .resolve_workspace_ops()
             .map_err(|_| {
@@ -3985,16 +4153,6 @@ impl MvpAgent {
             ?startup_hints,
             "startup hints"
         );
-        let auto_compact_threshold_percent = {
-            let cfg = self.cfg.borrow();
-            let models = self.models_manager.models();
-            let model = config::find_model_by_id(&models, &session_model_id.0);
-            crate::util::config::resolve_auto_compact_threshold_percent(
-                &cfg,
-                &session_model_id.0,
-                model.map(|e| &e.info),
-            )
-        };
         let system_prompt_label = {
             let cfg = self.cfg.borrow();
             let models = self.models_manager.models();
@@ -4031,29 +4189,52 @@ impl MvpAgent {
         );
         let skills = self.cfg.borrow().skills.clone();
         let compat = self.cfg.borrow().compat_resolved;
-        let acp_agent_profile = parse_agent_profile_from_meta(session_meta);
-        let session_default_agent_profile = acp_agent_profile
-            .as_ref()
-            .map(|d| d.name.clone());
-        let mut agent_definition = {
+        let profile = session_meta.and_then(|m| m.get("agentProfile"));
+        let explicit_profile = profile.is_some_and(|p| p.as_str().is_none_or(|name| !is_stock_session_profile(name)));
+        let saved = self.saved_profile(&persistence, cwd.as_path(), explicit_profile);
+        let profile = profile.filter(|_| saved.is_none());
+        let acp_agent_profile = profile.map(|value| {
+            parse_agent_profile_from_meta(session_meta).unwrap_or_else(|| {
+                let name = value.as_str().or_else(|| value.get("name")?.as_str());
+                Self::fallback_profile(name.unwrap_or("agentProfile"))
+            })
+        });
+        let session_default_agent_profile = acp_agent_profile.as_ref().map(|d| d.name.clone());
+        let mut agent_definition = saved.unwrap_or_else(|| {
             let cfg = self.cfg.borrow();
+            let restricted = persistence.tool_policy.grant().is_some()
+                || profile.is_some_and(|p| !p.is_string())
+                || acp_agent_profile.as_ref().is_some_and(|d| d.source_path.is_some() || d.has_empty_curated_toolset())
+                || cfg.agent_profile_path.is_some() || cfg.agent.definition.is_some();
+            let harness = match persistence.tool_policy {
+                ToolPolicy::Stock { .. } => persistence.saved_agent.as_deref(),
+                _ => model_agent_type,
+            };
             Self::resolve_agent_definition_for_model(
                 cwd.as_path(),
                 cfg.agent_profile_path.as_deref(),
                 &cfg.agent,
                 acp_agent_profile,
-                model_agent_type,
+                harness.filter(|_| !restricted),
                 model_agent_type_inferred,
             )
-        };
+        });
+        if let Some(grant) = persistence.tool_policy.grant() {
+            grant.constrain(&mut agent_definition);
+        } else {
+            agent_definition.profile_grant = agent_definition.profile_grant().map(Arc::new);
+        }
         crate::agent::mvp_agent::carry_stock_profile_subagent_choice(
             &mut agent_definition,
-            session_default_agent_profile.as_deref(),
+            session_meta.and_then(|m| m.get("agentProfile")?.as_str()).or(session_default_agent_profile.as_deref()),
         );
         {
             let cfg = self.cfg.borrow();
             let overrides = &cfg.cli_agent_overrides;
             overrides.apply_to_definition(&mut agent_definition);
+            for note in cfg.apply_disabled_tools(&mut agent_definition) {
+                fuigo_config::mcp_bearer_file::record_note(note);
+            }
             if overrides.has_definition_overrides() {
                 tracing::debug!(
                     agent = %agent_definition.name,
@@ -4064,6 +4245,8 @@ impl MvpAgent {
                 );
             }
         }
+        persistence.bind_tools(&mut agent_definition, &session_writer).await
+            .map_err(|e| crate::session::persistence::io_error_to_acp(&e))?;
         let pinned_model: Option<(acp::ModelId, ModelEntry)> = match &agent_definition
             .model
         {
@@ -4123,6 +4306,16 @@ impl MvpAgent {
                 sampling_config,
                 origin_client.clone(),
             );
+        let auto_compact_threshold = {
+            let cfg = self.cfg.borrow();
+            let models = self.models_manager.models();
+            let key = resolve_catalog_key(&models, &session_model_id).unwrap_or_else(|| session_model_id.clone());
+            crate::util::config::resolve_auto_compact_threshold(
+                &cfg,
+                &key.0,
+                models.get(key.0.as_ref()).map(|e| &e.info),
+            )
+        };
         self.models_manager
             .apply_supported_effort(
                 &mut sampling_config,
@@ -4156,7 +4349,11 @@ impl MvpAgent {
             .borrow()
             .is_feature_enabled(crate::agent::config::Feature::LspTools);
         if lsp_tools_enabled && tool_ctx.lsp.is_none() {
-            let snapshot = self.plugin_registry_handle.snapshot();
+            // As the MCP merge: the session's own set
+            let snapshot = match session_plugins.as_ref() {
+                Some(plugins) => plugins.registry.clone(),
+                None => self.plugin_registry_handle.snapshot(),
+            };
             let active: Vec<_> = snapshot
                 .iter()
                 .flat_map(|reg| reg.active_plugins())
@@ -4368,17 +4565,17 @@ impl MvpAgent {
                 std::path::Path::new(&session_info.cwd),
                 remote_settings_for_spawn.as_ref(),
             );
-            let session_plugin_registry = {
-                let spawn_cwd = std::path::Path::new(&session_info.cwd);
-                let disk_cfg =
-                    crate::config::resolve_effective_plugins_config(spawn_cwd).to_discovery_config();
-                self.plugin_registry_handle.refresh_and_build_for_cwd(
-                    spawn_cwd,
-                    &disk_cfg,
+            let session_plugin_registry = match session_plugins {
+                // The set the MCP merge used, unless the verdict changed since
+                Some(built) if built.trusted == hooks_trusted => built.registry,
+                _ => build_session_plugins(
+                    &self.plugin_registry_handle,
+                    std::path::Path::new(&session_info.cwd),
                     &parse_session_plugin_dirs(session_meta),
                     hooks_trusted,
-                )
+                ),
             };
+            startup_hints.plugins_trusted = Some(hooks_trusted);
             // An agent with inline hooks replaces the spawn-time load, so the override carries the same sources (disk and config hooks,
             // then plugin hooks) plus the agent's own, all under the one verdict
             let agent_hook_registry_override = {
@@ -4403,7 +4600,7 @@ impl MvpAgent {
                         tracing::warn!(error = ?e, "hook loading error");
                     }
                     merged.append_specs(agent_specs);
-                    std::sync::Arc::new(merged)
+                    (std::sync::Arc::new(merged), disk_errors)
                 })
             };
             let reasoning_effort_to_persist = chat_history
@@ -4412,7 +4609,8 @@ impl MvpAgent {
             let _ = persistence
                 .tx
                 .send(crate::session::persistence::PersistenceMsg::CurrentModel {
-                    model_id: session_model_id.clone(),
+                    // R-234: never the one that stands in: the file has the model asked for.
+                    model_id: (!self.stands_in(&session_info.id)).then(|| session_model_id.clone()),
                     agent_name: Some(agent_definition.name.clone()),
                     reasoning_effort: reasoning_effort_to_persist,
                     context_window: None,
@@ -4430,6 +4628,10 @@ impl MvpAgent {
                 Self::resolve_status_line_capability(session_meta, init),
                 Self::resolve_user_message_echo_capability(session_meta, init),
             )
+            .with_inline_image_previews(Self::resolve_inline_image_previews_capability(
+                session_meta,
+                init,
+            ))
             .with_folder_trust_grants(self.folder_trust_grant_tx.clone());
             let session_cwd = std::path::Path::new(&session_info.cwd);
             let fs_watch_caps = crate::session::fs_watch::FsWatchCapabilities::resolve(crate::session::fs_watch::CapabilityInputs {
@@ -4466,7 +4668,7 @@ impl MvpAgent {
                     initial_total_tokens,
                     startup_hints,
                     client_type,
-                    auto_compact_threshold_percent,
+                    auto_compact_threshold,
                     system_prompt_label,
                     compaction_mode,
                     compaction_verbatim_input,
@@ -4685,7 +4887,7 @@ impl MvpAgent {
             crate::session::prompt_history::truncate_if_needed_async(cwd_for_maintenance)
                 .await;
         });
-        Ok(())
+        Ok(pinned_model.filter(|_| profile.is_some()).map(|(id, _)| id))
     }
     /// Collects all pending permission events from a session's receiver.
     /// Returns only the events from the current turn (since last collection).

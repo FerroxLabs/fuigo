@@ -208,6 +208,17 @@ impl SessionActor {
         #[cfg(test)]
         REDISCOVERY_PROBE.with(|probe| probe.applied.set(probe.applied.get() + 1));
 
+        // R-92(D): concise mode sends no touch reminders, so the files the grant left out are listed by path now, in the
+        // block a trusted start puts in the first message (its agent-fetched rules too, which no touch would list).
+        let bridge = self.agent.borrow().tool_bridge().clone();
+        let listing = if fuigo_agent::builder::reminders_enabled(&bridge).await {
+            None
+        } else {
+            self.requestable_rules_block().await
+        };
+        // This runs before the turn is promoted, so before its start cancels idle work: hold it off around the
+        // read and the write of the history.
+        let _idle_hold = self.hold_idle_work().await;
         let mut conversation = self.chat_state_handle.get_conversation().await;
         let instructions = self.withheld_instructions();
         let inherited_prefix_len = self.startup_hints.inherited_prefix_len;
@@ -221,7 +232,20 @@ impl SessionActor {
             || conversation
                 .iter()
                 .any(ConversationItem::project_files_withheld);
-        if delivered
+        // Once: a grant that delivered nothing keeps the bit and runs again at the next start.
+        let listed = match listing {
+            Some(block)
+                if !conversation.iter().any(|item| {
+                    matches!(item, ConversationItem::User(user)
+                        if matches!(user.content.as_slice(), [ContentPart::Text { text }] if **text == *block))
+                }) =>
+            {
+                conversation.push(ConversationItem::system_reminder(block));
+                true
+            }
+            _ => false,
+        };
+        if (delivered || listed)
             && let Err(error) = self
                 .chat_state_handle
                 .replace_conversation_persisted(conversation)
@@ -269,12 +293,50 @@ impl SessionActor {
             assert!(!panic, "rediscovery panic requested by the test");
         }
         let cwd = &self.session_info.cwd;
-        let mut files = fuigo_agent::prompt::agents_md::read_agents_config_with_paths(
+        let bridge = self.agent.borrow().tool_bridge().clone();
+        let mut startup = fuigo_agent::prompt::agents_md::read_startup_rules_with_paths(
             cwd,
             self.rebuild_spec.compat,
             true,
+            fuigo_agent::builder::reminders_enabled(&bridge).await,
         )
         .await;
+        // R-68, R-81(1): text written since the session began is never sent; the touch tracker announces it by path.
+        let cutoffs = fuigo_agent::prompt::agents_md::rule_cutoffs(
+            self.rebuild_spec.rule_cutoffs.rules,
+            self.rebuild_spec
+                .rule_cutoffs
+                .project_root
+                .as_deref()
+                .map(|root| (self.rebuild_spec.rule_cutoffs.project, root)),
+            std::path::Path::new(cwd),
+        );
+        let dropped =
+            fuigo_agent::prompt::agents_md::drop_written_since(&mut startup, cutoffs.clone());
+        // Seed the touch tracker as a trusted start does (R-62): discovery root, held rules and the session start. The
+        // first message listed none of the agent-fetched rules, so the next touch lists them.
+        let mut seed = fuigo_agent::builder::instruction_seed(
+            startup.held,
+            startup.agent_fetched,
+            cutoffs,
+            std::path::PathBuf::from(cwd),
+        );
+        seed.list_on_touch = true;
+        seed.announce = dropped;
+        fuigo_agent::builder::seed_instruction_tracker(
+            &bridge,
+            std::path::Path::new(cwd),
+            startup
+                .files
+                .iter()
+                .map(|file| std::path::PathBuf::from(&file.file_path))
+                .collect(),
+            true,
+            self.rebuild_spec.compat,
+            seed,
+        )
+        .await;
+        let mut files = startup.files;
         if let Some(display_cwd) = self.display_cwd.get() {
             fuigo_agent::prompt::agents_md::rewrite_display_paths(&mut files, cwd, display_cwd);
         }

@@ -375,8 +375,8 @@ mod tests {
     #[tokio::test]
     async fn refresh_token_never_goes_to_a_token_endpoint_off_the_issuer_origin() {
         let (foreign, bodies, collector) = spawn_collector().await;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let (listener, issuer) =
+            crate::auth::oidc::test_helpers::bind_mock_issuer("127.0.0.1:0").await;
         let authorize = format!("{issuer}/authorize");
         let app = axum::Router::new().route(
             "/.well-known/openid-configuration",
@@ -429,8 +429,8 @@ mod tests {
             axum::http::StatusCode::PERMANENT_REDIRECT,
         ] {
             let (foreign, bodies, collector) = spawn_collector().await;
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let issuer = format!("http://{}", listener.local_addr().unwrap());
+            let (listener, issuer) =
+                crate::auth::oidc::test_helpers::bind_mock_issuer("127.0.0.1:0").await;
             let document = serde_json::json!({
                 "authorization_endpoint": format!("{issuer}/authorize"),
                 "token_endpoint": format!("{issuer}/token"),
@@ -518,8 +518,8 @@ mod tests {
     /// up to the client's hop limit, and then reported as a loop. It is not retried from the start.
     #[tokio::test]
     async fn a_same_origin_redirect_loop_is_reported_as_one() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let (listener, issuer) =
+            crate::auth::oidc::test_helpers::bind_mock_issuer("127.0.0.1:0").await;
         let document = serde_json::json!({
             "authorization_endpoint": format!("{issuer}/authorize"),
             "token_endpoint": format!("{issuer}/token"),

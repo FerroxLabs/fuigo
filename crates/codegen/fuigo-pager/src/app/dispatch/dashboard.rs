@@ -1,8 +1,6 @@
 //! Dashboard dispatchers: attach, overlays, rows, renames, and permissions.
 
-use super::ctx::{
-    show_welcome, surface_yolo_launch_block_notice, sync_active_permission_mode_mirror,
-};
+use super::ctx::{show_welcome, surface_yolo_launch_block_notice};
 use super::dashboard_telemetry::{
     log_dashboard_attached, log_dashboard_closed, log_dashboard_launched, log_dashboard_opened,
 };
@@ -198,6 +196,13 @@ pub(super) fn dispatch_open_dashboard(app: &mut AppView) -> Vec<Effect> {
     // Reply is opt-in: navigating (↑/↓ or j/k) or clicking a row selects it, which arms "reply to that agent"
     // Pre-seeding `selected` used to silently arm reply, and the reply path never clears it, so every later dispatch stuck to the same agent
     configure_dashboard_state(app);
+    if let Some(d) = app.dashboard.as_mut() {
+        d.load_seen = true;
+        d.last_peek = None;
+        d.stop_confirm = None;
+        d.remote.clear();
+        d.repos.clear();
+    }
     app.active_view = ActiveView::AgentDashboard;
     log_dashboard_opened(app);
     if app.workspace_dashboard_enabled {
@@ -321,6 +326,15 @@ pub(super) fn dispatch_dashboard_attach(
     // The legacy popup row-click path reaches here without a key press, so the key-press disarm never ran
     clear_pending_overlay_stop(app);
     if let Some(d) = app.dashboard.as_mut() {
+        if let Some(remote) = d.remote_row(&id) {
+            let message = remote.pid.map_or_else(
+                || "Running in an older Fuigo".into(),
+                |pid| format!("running in another Fuigo (pid {pid})"),
+            );
+            d.set_error_toast(&message);
+            return vec![];
+        }
+        d.mark(&id, false);
         d.restore_peek_viewport(&mut app.agents);
     }
     match id {
@@ -587,7 +601,8 @@ fn snapshot_prompt_widget(
     prompt: &mut crate::views::prompt_widget::PromptWidget,
     text: String,
 ) -> crate::views::prompt_widget::StashedPrompt {
-    if prompt.text() == text
+    if prompt.dictated()
+        || prompt.text() == text
         || !prompt.images.is_empty()
         || !prompt.textarea().elements().is_empty()
     {
@@ -704,7 +719,6 @@ pub(super) fn dispatch_dashboard_create_new_agent_with_detail(app: &mut AppView)
         d.attached_agent = Some(new_id);
     }
     app.active_view = ActiveView::Agent(new_id);
-    sync_active_permission_mode_mirror(app);
     surface_yolo_launch_block_notice(app, new_id);
     effects
 }
@@ -939,7 +953,12 @@ pub(super) fn dispatch_dashboard_change_location(app: &mut AppView, input: Strin
 
     // Change the process cwd via an effect, not inline, so the reducer stays side-effect free
     // Parallel tests would otherwise leak the process cwd into each other
-    vec![Effect::SetWorkingDir { path }]
+    let mut effects = vec![Effect::SetWorkingDir { path }];
+    if changed {
+        // The unused session made ahead of the first prompt runs in the old folder; the next one is made in the new folder
+        effects.extend(super::session::lifecycle::abandon_unused_home_session(app));
+    }
+    effects
 }
 
 /// Confirm the dashboard worktree-label dialog: create the agent in a fresh worktree at `app.cwd`, replaying any prompt stashed at dialog open.
@@ -970,6 +989,9 @@ pub(super) fn dispatch_dashboard_confirm_worktree(
         return vec![];
     }
     let (pending_mode, policy_block) = resolve_pending_dispatch_mode(app);
+    let dictated = prompt
+        .as_ref()
+        .is_some_and(|stashed| stashed.dictated.is_present());
     let (prompt_text, mut images, chip_elements) = if let Some(stashed) = prompt.take() {
         let (text, images, chip_elements) = stashed.into_submission();
         (Some(text), images, chip_elements)
@@ -994,6 +1016,11 @@ pub(super) fn dispatch_dashboard_confirm_worktree(
                 policy_block,
             );
             if let Some(entry) = agent.session.pending_prompts.back_mut() {
+                if dictated {
+                    entry.text = fuigo_shell::extensions::prompt_meta::PromptText::dictated(
+                        std::mem::take(&mut entry.text.text),
+                    );
+                }
                 entry.images = std::mem::take(&mut images);
                 entry.chip_elements = chip_elements;
             }
@@ -1005,7 +1032,6 @@ pub(super) fn dispatch_dashboard_confirm_worktree(
                 d.focus_row(crate::views::dashboard::DashboardRowId::TopLevel(new_id));
                 d.attached_agent = Some(new_id);
             }
-            sync_active_permission_mode_mirror(app);
         } else {
             // Plain Enter: undo the view switch `dispatch_new_worktree_session` made and stay on the dashboard
             app.active_view = ActiveView::AgentDashboard;
@@ -1118,8 +1144,12 @@ pub(super) fn dispatch_dashboard_dispatch(
         return vec![];
     }
     let trimmed = text.trim().to_string();
+    let dictated = app
+        .dashboard
+        .as_ref()
+        .is_some_and(|d| d.dispatch.dictated());
     // Match the agent prompt's send behaviour; do not spawn a session
-    if crate::slash::commands::exit::is_exit_alias(&trimmed) {
+    if !dictated && crate::slash::commands::exit::is_exit_alias(&trimmed) {
         if let Some(d) = app.dashboard.as_mut() {
             d.dispatch.set_text("");
             d.error_toast = None;
@@ -1186,7 +1216,14 @@ pub(super) fn dispatch_dashboard_dispatch(
     let (new_id, mut effects) = dispatch_new_session_inner_with_id(app, model_id, false);
     set_create_permission_mode(&mut effects, pending_mode);
     if let Some(agent) = app.agents.get_mut(&new_id) {
-        agent.session.enqueue_prompt(prompt_text);
+        let prompt = if dictated {
+            fuigo_shell::extensions::prompt_meta::PromptText::dictated(prompt_text)
+        } else {
+            prompt_text.into()
+        };
+        agent
+            .session
+            .enqueue_prompt_with_skill_tokens(prompt, Vec::new());
         if let Some(entry) = agent.session.pending_prompts.back_mut() {
             entry.images = std::mem::take(&mut pasted_images);
             entry.chip_elements = chip_elements;
@@ -1212,7 +1249,6 @@ pub(super) fn dispatch_dashboard_dispatch(
             d.attached_agent = Some(new_id);
         }
         app.active_view = ActiveView::Agent(new_id);
-        sync_active_permission_mode_mirror(app);
         surface_yolo_launch_block_notice(app, new_id);
     } else {
         // Plain Enter (Send) stays on the dashboard, no auto-select.
@@ -1252,6 +1288,13 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
     use crate::slash::parse_invocation;
 
     let text = merge_prompt_with_voice_interim(text, voice_stop_on_submit(app));
+    if app
+        .dashboard
+        .as_ref()
+        .is_some_and(|d| d.dispatch.dictated())
+    {
+        return dispatch_dashboard_dispatch(app, text, false);
+    }
     let trimmed = text.trim().to_string();
     if trimmed.is_empty() || !trimmed.starts_with('/') {
         return vec![];
@@ -1301,6 +1344,12 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
         // They must not fall through to the unknown-command path below, which would spawn a session with the raw slash text as its first prompt
         // The dashboard has no question modal, so say so via the feedback toast
         if reg.is_restricted(invocation.token) {
+            if crate::slash::commands::voice::is_talk(invocation.token, invocation.args) {
+                return dashboard_slash_action(app, Action::VoiceSlash { talk: true });
+            }
+            if invocation.token.eq_ignore_ascii_case("voice") {
+                app.disable_voice_talk();
+            }
             let token = invocation.token.to_string();
             if let Some(d) = app.dashboard.as_mut() {
                 d.dispatch.set_text("");
@@ -1385,6 +1434,7 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
                 subagent_model_inheritance: subagent_model_inheritance_from_app,
                 voice_stt_language: voice_stt_language_from_app,
                 scheduler_background_loops: scheduler_background_loops_seed,
+                scheduled_task_ids: None,
             },
         };
         command.run(&mut ctx, invocation.args)
@@ -1474,13 +1524,7 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
             }
             vec![]
         }
-        CommandResult::Action(action) => {
-            if let Some(d) = app.dashboard.as_mut() {
-                d.dispatch.set_text("");
-                d.error_toast = None;
-            }
-            dispatch(action, app)
-        }
+        CommandResult::Action(action) => dashboard_slash_action(app, action),
         CommandResult::Doctor(_) => {
             if let Some(d) = app.dashboard.as_mut() {
                 d.dispatch.set_text("");
@@ -1495,6 +1539,39 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
             // The dashboard has none, so route the text through the "new session with this as the first prompt" path so the user's typing isn't lost
             dispatch_dashboard_dispatch(app, text, /* attach */ false)
         }
+    }
+}
+
+/// Run a slash command's action from the full dashboard.
+/// `/help`, `/docs` and `/release-notes` open windows that only an agent view can host, so they get the dashboard's own
+/// shortcuts sheet or a toast instead of doing nothing.
+pub(super) fn dashboard_slash_action(app: &mut AppView, action: Action) -> Vec<Effect> {
+    let on_dashboard = matches!(app.active_view, ActiveView::AgentDashboard);
+    if let Some(d) = app.dashboard.as_mut() {
+        d.dispatch.set_text("");
+        d.error_toast = None;
+        if on_dashboard {
+            let command = match &action {
+                Action::OpenHowtoGuides => Some("/docs"),
+                // `/docs <guide>` and `/release-notes` share this viewer
+                Action::ShowReleaseNotes { title, .. } => Some(title.as_str()),
+                _ => None,
+            };
+            if let Some(command) = command {
+                d.set_error_toast(&format!("Open a session to see {command}"));
+                return vec![];
+            }
+            if matches!(action, Action::ControlScheduler(_)) {
+                d.set_error_toast("Open a session to manage its scheduled tasks");
+                return vec![];
+            }
+        }
+    }
+    match action {
+        Action::OpenCommandPalette if on_dashboard => {
+            dispatch(Action::DashboardOpenShortcutsHelp, app)
+        }
+        action => dispatch(action, app),
     }
 }
 
@@ -1546,6 +1623,7 @@ pub(super) fn apply_pending_dispatch_config(
             effort: Some(e),
             // Effort-only push; no display change to roll back.
             prev_model_id: None,
+            source: "command",
         });
     }
     let pending_mode =
@@ -1680,34 +1758,26 @@ pub(super) fn dispatch_dashboard_peek_reply(
                 Vec::new(),
             )
         });
+    let dictated = prompt_state.dictated.is_present();
     let (text, images, chip_elements) = prompt_state.into_submission();
 
     if text.trim().is_empty() && images.is_empty() {
         return vec![];
     }
 
-    let drain = {
-        let Some(agent) = app.agents.get_mut(&agent_id) else {
-            if let Some(d) = app.dashboard.as_mut() {
-                d.set_peek(None);
-                d.set_error_toast("Session no longer exists");
-            }
-            return vec![];
-        };
-
-        // Enqueue then drain: an idle agent sends now, a running one stays queued
-        // Untrimmed so `chip_elements` byte ranges stay aligned with the stored text.
-        agent.session.enqueue_prompt(text);
-        if let Some(entry) = agent.session.pending_prompts.back_mut() {
-            entry.chip_elements = chip_elements;
-            if !images.is_empty() {
-                entry.images = images;
-            }
-        }
-        maybe_drain_queue(agent, &mut app.pending_image_notices)
+    // Untrimmed so `chip_elements` byte ranges stay aligned with the stored text.
+    let prompt = if dictated {
+        fuigo_shell::extensions::prompt_meta::PromptText::dictated(text)
+    } else {
+        text.into()
     };
-    note_peek_page_flip(app, agent_id, drain.page_flip_entry);
-    let effects = drain.effects;
+    let Some(effects) = enqueue_user_prompt(app, agent_id, prompt, images, chip_elements) else {
+        if let Some(d) = app.dashboard.as_mut() {
+            d.set_peek(None);
+            d.set_error_toast("Session no longer exists");
+        }
+        return vec![];
+    };
 
     // Clear the reply draft now that it's been accepted, and drop any stale error toast
     if let Some(d) = app.dashboard.as_mut() {
@@ -1727,6 +1797,33 @@ pub(super) fn dispatch_dashboard_peek_reply(
     }
 
     effects
+}
+
+/// The prompt core shared by the dashboard reply and the phone (W-REMOTE 2, 3.4): queue `prompt` as the user's own
+/// prompt of the top-level session `agent_id`, the same queue as typing, then drain it (an idle agent sends now, a
+/// running one keeps it queued). No dashboard focus, draft or toast. `None` when the session is gone.
+pub(crate) fn enqueue_user_prompt(
+    app: &mut AppView,
+    agent_id: AgentId,
+    prompt: fuigo_shell::extensions::prompt_meta::PromptText,
+    images: Vec<crate::prompt_images::PastedImage>,
+    chip_elements: Vec<crate::app::agent::ChipElement>,
+) -> Option<Vec<Effect>> {
+    let drain = {
+        let agent = app.agents.get_mut(&agent_id)?;
+        agent
+            .session
+            .enqueue_prompt_with_skill_tokens(prompt, Vec::new());
+        if let Some(entry) = agent.session.pending_prompts.back_mut() {
+            entry.chip_elements = chip_elements;
+            if !images.is_empty() {
+                entry.images = images;
+            }
+        }
+        maybe_drain_queue(agent, &mut app.pending_image_notices)
+    };
+    note_peek_page_flip(app, agent_id, drain.page_flip_entry);
+    Some(drain.effects)
 }
 
 pub(super) fn dispatch_dashboard_toggle_pin(app: &mut AppView) -> Vec<Effect> {
@@ -1820,32 +1917,17 @@ pub(super) fn dashboard_neighbor_row(
 ) -> Option<crate::views::dashboard::DashboardRowId> {
     use crate::views::dashboard::Focusable;
     let d = app.dashboard.as_ref()?;
-    let home = crate::views::dashboard::render::cached_home();
-    let roster: &[crate::app::roster::RosterEntry] = if app.leader_mode {
+    let roster = if app.leader_mode {
         &app.leader_roster
     } else {
         &app.dashboard_local_sessions
     };
-    let rows = if app.workspace_dashboard_enabled {
-        let snapshot = app.workspace_snapshot.as_ref();
-        let provisional = crate::app::workspace_sync::provisional_agent_ids(&app.agents, snapshot);
-        crate::views::dashboard::build_rows_with_workspace(
-            &app.agents,
-            snapshot,
-            &provisional,
-            home,
-        )
-    } else {
-        crate::views::dashboard::build_rows_with_roster(
-            &app.agents,
-            &d.pinned,
-            &d.reorder,
-            d.grouping,
-            &d.filter,
-            home,
-            roster,
-        )
-    };
+    let rows = d.rows(
+        &app.agents,
+        roster,
+        app.workspace_dashboard_enabled,
+        app.workspace_snapshot.as_ref(),
+    );
     let focusables = crate::views::dashboard::render::focusables(
         &rows,
         d.grouping,
@@ -1884,6 +1966,13 @@ pub(super) fn dispatch_dashboard_stop(app: &mut AppView) -> Vec<Effect> {
     let Some(sel) = app.dashboard.as_ref().and_then(|d| d.selected.clone()) else {
         return vec![];
     };
+    if let Some(d) = app.dashboard.as_mut()
+        && d.remote_row(&sel).is_some()
+    {
+        d.delete_confirm = None;
+        d.set_error_toast("Open in another Fuigo. Press x twice to stop the turn there.");
+        return vec![];
+    }
     match &sel {
         DashboardRowId::TopLevel(id) => {
             let id = *id;
@@ -1891,16 +1980,12 @@ pub(super) fn dispatch_dashboard_stop(app: &mut AppView) -> Vec<Effect> {
                 return vec![];
             };
             if !crate::views::dashboard::classify_top_level(agent).allows_delete() {
-                let stopped = stop_top_level_activity(agent);
+                let stopped = stop_session(app, id);
                 if let Some(d) = app.dashboard.as_mut() {
                     d.delete_confirm = None;
                 }
                 return match stopped {
-                    Some(mut effects) => {
-                        // The `/workflow stop` lines queued by the stop go out now when the row is idle, or when its turn ends
-                        effects.extend(super::queue::maybe_drain_queue_and_note_peek(app, id));
-                        effects
-                    }
+                    Some(effects) => effects,
                     None => {
                         app.show_toast("Stop the session before deleting");
                         vec![]
@@ -1960,6 +2045,22 @@ pub(super) fn dispatch_dashboard_stop(app: &mut AppView) -> Vec<Effect> {
         }
         DashboardRowId::Workspace { .. } => vec![],
     }
+}
+
+/// The stop core shared by the dashboard row and the phone (W-REMOTE 2): stop everything that keeps the top-level
+/// session `id` busy, then send the `/workflow stop` lines the stop queued (now when idle, or when its turn ends).
+/// `None` when nothing was stoppable or the session is gone.
+pub(crate) fn stop_session(app: &mut AppView, id: AgentId) -> Option<Vec<Effect>> {
+    let mut effects = stop_top_level_activity(app.agents.get_mut(&id)?)?;
+    effects.extend(super::queue::maybe_drain_queue_and_note_peek(app, id));
+    Some(effects)
+}
+
+/// The cancel core for the phone: the turn of session `id` itself, never a picker in the terminal and never only the
+/// child view that happens to be open (R-441 (2)); the saved preference decides for its subagents, without one they
+/// stop too. The terminal's view is left as it is.
+pub(crate) fn cancel_session(app: &mut AppView, id: AgentId) -> Vec<Effect> {
+    super::turn::cancel_top_level_turn(app, id, /* ask */ false)
 }
 
 /// Stop what keeps a busy top-level row out of Idle: a running turn, background tasks/monitors, scheduled `/loop`s, running subagents, and queued (unsent) prompts.
@@ -2056,7 +2157,7 @@ fn stop_top_level_activity(agent: &mut crate::app::agent_view::AgentView) -> Opt
     for line in stop_lines {
         agent
             .session
-            .enqueue_prompt_with_skill_tokens(line, Vec::new());
+            .enqueue_prompt_with_skill_tokens(line.into(), Vec::new());
     }
     if stopped_workflows {
         agent.sync_queue_pane();
@@ -2076,10 +2177,58 @@ fn arm_or_delete(app: &mut AppView, sel: crate::views::dashboard::DashboardRowId
     if armed {
         return delete_dashboard_row(app, sel);
     }
+    let check = match &sel {
+        // In leader mode the leader holds the sessions, and refuses itself
+        crate::views::dashboard::DashboardRowId::Roster { session_id } if !app.leader_mode => app
+            .dashboard_local_sessions
+            .iter()
+            .find(|e| e.session_id == *session_id)
+            .map(|e| Effect::CheckSessionOwner {
+                session_id: e.session_id.clone(),
+            }),
+        _ => None,
+    };
     if let Some(d) = app.dashboard.as_mut() {
         d.arm_delete(sel);
+        if app.leader_mode {
+            d.delete_owner = Some(crate::app::roster::SessionOwner::Unknown);
+        }
     }
-    vec![]
+    check.into_iter().collect()
+}
+
+/// The owner check for the armed on-disk session `session_id` has answered.
+pub(super) fn dashboard_owner_checked(
+    app: &mut AppView,
+    session_id: &str,
+    owner: crate::app::roster::SessionOwner,
+) {
+    use crate::app::roster::SessionOwner;
+    use crate::views::dashboard::DashboardRowId;
+    let Some(d) = app.dashboard.as_mut() else {
+        return;
+    };
+    // The cursor has moved on, or the arm ran out: the next press asks again
+    let Some(_) = d.armed_delete_row().filter(
+        |row| matches!(row, DashboardRowId::Roster { session_id: armed } if armed == session_id),
+    ) else {
+        return;
+    };
+    match owner {
+        SessionOwner::Free | SessionOwner::Unknown => d.delete_owner = Some(owner),
+        SessionOwner::Elsewhere => {
+            d.delete_confirm = None;
+            let place = app
+                .dashboard_local_sessions
+                .iter()
+                .find(|e| e.session_id == session_id)
+                .map(|e| format!(" ({})", e.cwd))
+                .unwrap_or_default();
+            app.show_toast(&format!(
+                "Open in another Fuigo{place}. Stop or close it there first"
+            ));
+        }
+    }
 }
 
 pub(super) fn dispatch_dashboard_delete(app: &mut AppView) -> Vec<Effect> {
@@ -2106,6 +2255,23 @@ fn delete_dashboard_row(
 ) -> Vec<Effect> {
     use crate::views::dashboard::DashboardRowId;
 
+    if app
+        .dashboard
+        .as_ref()
+        .is_some_and(|d| d.remote_row(&row).is_some())
+    {
+        return vec![];
+    }
+    if matches!(row, DashboardRowId::Roster { .. })
+        && !app.leader_mode
+        && app
+            .dashboard
+            .as_ref()
+            .is_some_and(|d| d.delete_owner.is_none())
+    {
+        app.show_toast("Checking whether another Fuigo has this session open\u{2026}");
+        return vec![];
+    }
     if let Some(d) = app.dashboard.as_mut() {
         d.delete_confirm = None;
     }
@@ -2177,41 +2343,29 @@ pub(super) fn dispatch_dashboard_toggle_grouping(app: &mut AppView) -> Vec<Effec
 }
 
 pub(super) fn dispatch_dashboard_select(app: &mut AppView, next: bool) {
+    move_dashboard_cursor(app, next, false);
+}
+
+/// Shift+↑/↓: move the cursor to the previous / next group.
+pub(super) fn dispatch_dashboard_select_group(app: &mut AppView, next: bool) {
+    move_dashboard_cursor(app, next, true);
+}
+
+fn move_dashboard_cursor(app: &mut AppView, next: bool, by_group: bool) {
     let Some(d) = app.dashboard.as_mut() else {
         return;
     };
-    // We don't have rows cached here; reconstruct from agents.
-    // Use the shared `cached_home()` instead of re-reading the env var on every keystroke
-    let home = crate::views::dashboard::render::cached_home();
-    // Same roster source the renderer uses, so navigation matches the visible rows: leader roster in leader mode, local idle sessions otherwise
-    // Disjoint field borrows (`app.dashboard` is held mutably via `d`).
-    let roster: &[crate::app::roster::RosterEntry] = if app.leader_mode {
+    let roster = if app.leader_mode {
         &app.leader_roster
     } else {
         &app.dashboard_local_sessions
     };
-    let rows = if app.workspace_dashboard_enabled {
-        let snapshot = app.workspace_snapshot.as_ref();
-        let provisional = crate::app::workspace_sync::provisional_agent_ids(&app.agents, snapshot);
-        crate::views::dashboard::build_rows_with_workspace(
-            &app.agents,
-            snapshot,
-            &provisional,
-            home,
-        )
-    } else {
-        crate::views::dashboard::build_rows_with_roster(
-            &app.agents,
-            &d.pinned,
-            &d.reorder,
-            d.grouping,
-            &d.filter,
-            home,
-            roster,
-        )
-    };
-    // Unified, display-order cursor targets: section headers AND visible rows (a collapsed section contributes only its header)
-    // Placeholders are excluded
+    let rows = d.rows(
+        &app.agents,
+        roster,
+        app.workspace_dashboard_enabled,
+        app.workspace_snapshot.as_ref(),
+    );
     let focusables = crate::views::dashboard::render::focusables(
         &rows,
         d.grouping,
@@ -2252,6 +2406,35 @@ pub(super) fn dispatch_dashboard_select(app: &mut AppView, next: bool) {
             crate::views::dashboard::Focusable::IdleOverflow => d.selected_idle_overflow,
         })
         .unwrap_or(0);
+    if by_group {
+        // A group starts at its header, or (grouped by folder, which paints no header) at the first row of another folder
+        let cwd = |id: &crate::views::dashboard::DashboardRowId| {
+            rows.iter().find(|r| r.id == *id).map(|r| d.group_key(r))
+        };
+        let starts = |i: usize| match &focusables[i] {
+            crate::views::dashboard::Focusable::Section(_) => true,
+            crate::views::dashboard::Focusable::IdleOverflow => false,
+            crate::views::dashboard::Focusable::Row(id) => {
+                d.grouping != crate::views::dashboard::Grouping::State
+                    && match i.checked_sub(1).map(|p| &focusables[p]) {
+                        Some(crate::views::dashboard::Focusable::Row(prev)) => cwd(prev) != cwd(id),
+                        _ => true,
+                    }
+            }
+        };
+        let target = if next {
+            (cur + 1..focusables.len()).find(|&i| starts(i))
+        } else {
+            (0..cur).rev().find(|&i| starts(i))
+        };
+        match target {
+            Some(i) => set_cursor(d, &focusables[i]),
+            None if !next => d.focus_new_agent_button(),
+            None => {}
+        }
+        d.clear_manual_scroll();
+        return;
+    }
     // Up on the first focusable focuses the `[+ New Agent]` button
     // The button acts as a sentinel above index 0, exactly like the agent's tabs in the agents modal
     if !next && cur == 0 {
@@ -2331,6 +2514,7 @@ pub(super) fn dispatch_dashboard_permission_select(
     row: crate::views::dashboard::DashboardRowId,
     request_id: usize,
     option_id: acp::PermissionOptionId,
+    (key, arrived): (crossterm::event::KeyEvent, std::time::Instant),
 ) -> Vec<Effect> {
     // Determine the owning AgentId.
     let target_id = match &row {
@@ -2347,25 +2531,69 @@ pub(super) fn dispatch_dashboard_permission_select(
         return vec![];
     };
     // Stale-snapshot guard.
-    let front_matches = agent
+    let Some(front) = agent
         .permission_queue
         .front()
-        .is_some_and(|p| p.id == request_id);
-    if !front_matches {
+        .filter(|p| p.id == request_id)
+    else {
         if let Some(d) = app.dashboard.as_mut() {
             d.set_peek(None);
             d.set_error_toast("Permission has changed: re-open peek");
         }
         return vec![];
-    }
-    let Some(perm) = agent.permission_queue.pop_front() else {
+    };
+    let Some((idx, option)) = front
+        .options
+        .iter()
+        .enumerate()
+        .find(|(_, o)| o.option_id == option_id)
+    else {
         return vec![];
     };
+    use acp::PermissionOptionKind::{RejectAlways, RejectOnce};
+    let painted = app
+        .dashboard
+        .as_ref()
+        .and_then(|d| d.peek.as_ref())
+        .filter(|p| p.row == row && p.request_id == Some(request_id))
+        .and_then(|p| {
+            use unicode_width::UnicodeWidthStr;
+            let (rows, since) = p.painted_options?;
+            let (id, label) = p.options.get(idx)?;
+            // The marker and numbered prefix occupy five cells in the peek.
+            let fits =
+                !front.is_scoped_option(option) || label.width() + 5 <= usize::from(rows.width);
+            (id == option_id.0.as_ref() && idx < usize::from(rows.height) && fits).then_some(since)
+        });
+    let allowed = matches!(option.kind, RejectOnce | RejectAlways)
+        || agent.grant_is_timely(&crossterm::event::Event::Key(key), arrived, false, painted);
+    agent.typed_at = Some(arrived);
+    if !allowed {
+        return vec![];
+    }
+    if !answer_front_permission(agent, option_id) {
+        return vec![];
+    }
 
-    // Share the main dispatch's meta logic so dashboard peek honors an edited pattern (and the glob routing) identically instead of dropping it
+    // Refresh the peek (it likely no longer has a question).
+    if let Some(d) = app.dashboard.as_mut() {
+        d.set_peek(None);
+    }
+    vec![]
+}
+
+/// The permission core shared by the dashboard peek and the phone (W-REMOTE 2): answer the FRONT request of `agent`'s
+/// permission queue with `option_id`, through the main dispatch's meta logic (so an edited pattern and the glob routing
+/// apply identically), then advance the queue. Callers check the front, the option and their own grant rules first.
+pub(crate) fn answer_front_permission(
+    agent: &mut crate::app::agent_view::AgentView,
+    option_id: acp::PermissionOptionId,
+) -> bool {
+    let Some(perm) = agent.permission_queue.pop_front() else {
+        return false;
+    };
     let edited_pattern = super::permissions::take_edited_pattern(agent, &perm);
     let meta = super::permissions::build_selection_meta(&perm, &option_id, edited_pattern);
-
     perm.request
         .response_tx
         .send(Ok(acp::RequestPermissionResponse::new(
@@ -2373,14 +2601,8 @@ pub(super) fn dispatch_dashboard_permission_select(
         )
         .meta(meta)))
         .ok();
-
     resolve_permission_queue_transition(agent);
-
-    // Refresh the peek (it likely no longer has a question).
-    if let Some(d) = app.dashboard.as_mut() {
-        d.set_peek(None);
-    }
-    vec![]
+    true
 }
 
 /// Reject the peeked agent's pending permission with a typed feedback message: the peek panel's "No, type to add feedback" path.
@@ -2494,4 +2716,47 @@ pub(super) fn dispatch_dashboard_question_answer(
         crate::app::agent_view::PeekAnswerOutcome::NoOp => {}
     }
     vec![]
+}
+
+pub(super) fn stop_remote(app: &mut AppView) -> Vec<Effect> {
+    use crate::views::dashboard::state::CONFIRM_WINDOW;
+    let Some(d) = app.dashboard.as_mut() else {
+        return vec![];
+    };
+    let Some(row) = d.selected_remote() else {
+        return vec![];
+    };
+    if row.pid.is_none() {
+        d.set_error_toast("Older Fuigo. Stop the turn in that window.");
+        return vec![];
+    }
+    let address = row.address.clone();
+    if d.stop_confirm
+        .take()
+        .is_some_and(|(first, at)| first == address && at.elapsed() < CONFIRM_WINDOW)
+        && let Ok(host) = fuigo_peer::HostId::new(address.host_id())
+    {
+        return vec![Effect::StopRemote {
+            host,
+            session_id: address.session_id().to_owned(),
+        }];
+    }
+    d.stop_confirm = Some((address, std::time::Instant::now()));
+    d.set_error_toast("Press x again to stop the turn in the other Fuigo");
+    vec![]
+}
+
+pub(super) fn search_past(app: &mut AppView) -> Vec<Effect> {
+    let Some(d) = app.dashboard.as_mut() else {
+        return vec![];
+    };
+    let query = d.dispatch.text().trim().to_owned();
+    d.exit_search_mode();
+    show_welcome(app);
+    app.session_picker_source_filter = Default::default();
+    app.session_picker_pending_delete = None;
+    let mut effects = dispatch(Action::FetchSessionList, app);
+    app.session_picker_state = crate::views::session_picker::with_query(&query);
+    effects.extend(dispatch(Action::TriggerDeepSearch, app));
+    effects
 }

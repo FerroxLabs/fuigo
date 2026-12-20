@@ -982,3 +982,82 @@ fn write_leaves_the_cli_config_toml_alone() {
         std::fs::read_to_string(&path).unwrap()
     );
 }
+
+/// R-82 (2): with the block-outside flag on, a hub session whose mode nobody chose runs `enforce`, and so does one
+/// whose folder file says `off` (it may only tighten); an `off` the user's file chose is kept and warned.
+#[test]
+fn block_outside_flag_switches_a_default_off_to_enforce_and_keeps_an_explicit_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    assert_eq!(SandboxMode::Off, resolve(&ws, &home, None).mode);
+    std::fs::write(
+        home.join("config.toml"),
+        "[permission]\nblock_writes_outside_working_directories = true\n",
+    )
+    .unwrap();
+    assert_eq!(
+        ResolvedSandboxMode::new(SandboxMode::Enforce, SandboxModeSource::Default),
+        resolve(&ws, &home, None)
+    );
+    // No backend: the switch's enforce runs off, loudly, and never refuses.
+    let unbacked = resolve_with(&ws, &home, None, None, false);
+    assert_eq!(SandboxMode::Off, unbacked.mode);
+    assert!(unbacked.degraded.is_some());
+    write_sandbox_table(&ws, ".fuigo/workspaced.toml", "off");
+    assert_eq!(SandboxMode::Enforce, resolve(&ws, &home, None).mode);
+    assert_eq!(
+        ResolvedSandboxMode::new(SandboxMode::Off, SandboxModeSource::Env),
+        resolve(&ws, &home, Some("off"))
+    );
+    write_sandbox_table(&home, "workspaced.toml", "off");
+    assert_eq!(
+        ResolvedSandboxMode::new(SandboxMode::Off, SandboxModeSource::UserConfig),
+        resolve(&ws, &home, None)
+    );
+    assert!(
+        fuigo_sandbox::sandbox_config_warnings()
+            .iter()
+            .any(|w| w.contains("hub sandbox mode is set to off")),
+        "an explicit off must warn"
+    );
+}
+
+/// R-108 (2): with the flag on and no hub backend (Linux), the hub warns once that its commands are not sandboxed and
+/// runs on (R-70(a)); it never refuses.
+#[test]
+fn r108_switch_without_a_hub_backend_warns_once_and_runs_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        "[permission]\nblock_writes_outside_working_directories = true\n",
+    )
+    .unwrap();
+    assert_eq!(
+        SandboxMode::Off,
+        resolve_with(&ws, &home, None, None, false).mode
+    );
+    assert_eq!(
+        SandboxMode::Off,
+        resolve_with(&ws, &home, None, None, false).mode
+    );
+    let text = "strict mode: hub commands are not sandboxed on this platform; tool writes outside the project are \
+                still blocked";
+    assert!(
+        fuigo_sandbox::sandbox_config_warnings()
+            .iter()
+            .any(|w| w.contains(text)),
+        "{:?}",
+        fuigo_sandbox::sandbox_config_warnings()
+    );
+    assert!(
+        !fuigo_sandbox::warn_once("hub-block-outside-no-backend".into(), String::new()),
+        "said once"
+    );
+}

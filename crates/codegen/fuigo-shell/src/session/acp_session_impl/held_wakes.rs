@@ -42,6 +42,7 @@ fn deserialize_origin<'de, D: serde::Deserializer<'de>>(
         },
         "SubagentCompleted" => O::SubagentCompleted {
             subagent_id: String::new(),
+            origin_prompt_id: None,
         },
         "ParentAgentMessage" => O::ParentAgentMessage {
             message_id: String::new(),

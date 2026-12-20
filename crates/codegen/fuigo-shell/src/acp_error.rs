@@ -28,6 +28,15 @@ pub const ERROR_KIND_SESSION_STORAGE: &str = "session_storage";
 pub const ERROR_KIND_COMPACTION: &str = "compaction";
 /// A budgeted execution (a workflow child, a goal) stopped before its work finished: a budget ran out, or it ended with a partial receipt.
 pub const ERROR_KIND_EXECUTION_INCOMPLETE: &str = "execution_incomplete";
+/// A `PreModelSwitch` hook asks a person to confirm the switch (F4 B4). `data.reason` is the hook's reason and
+/// `data.confirmToken` a shell-minted, single-use token: resent as `_meta` [`MODEL_SWITCH_CONFIRM_META_KEY`] it confirms.
+pub const ERROR_KIND_MODEL_SWITCH_ASK: &str = "model_switch_ask";
+
+/// `set_session_model` `_meta`: a label (`"command"`, `"picker"`; absent or other is `"sdk"`) copied into the hook's
+/// `source`. It confirms nothing.
+pub const MODEL_SWITCH_SOURCE_META_KEY: &str = "fuigo/modelSwitchSource";
+/// `set_session_model` `_meta`: the `confirmToken` of a [`ERROR_KIND_MODEL_SWITCH_ASK`] error.
+pub const MODEL_SWITCH_CONFIRM_META_KEY: &str = "fuigo/modelSwitchConfirm";
 
 /// The `error_kind` of an `acp::Error`: a model-request failure kind, or one of the agent-side kinds above.
 /// The strings are frozen wire format and documented in the agent-mode guide ("Errors").
@@ -42,6 +51,7 @@ pub enum AcpErrorKind {
     SessionStorage,
     Compaction,
     ExecutionIncomplete,
+    ModelSwitchAsk,
 }
 
 impl AcpErrorKind {
@@ -55,6 +65,7 @@ impl AcpErrorKind {
             AcpErrorKind::SessionStorage => ERROR_KIND_SESSION_STORAGE,
             AcpErrorKind::Compaction => ERROR_KIND_COMPACTION,
             AcpErrorKind::ExecutionIncomplete => ERROR_KIND_EXECUTION_INCOMPLETE,
+            AcpErrorKind::ModelSwitchAsk => ERROR_KIND_MODEL_SWITCH_ASK,
         }
     }
 }
@@ -116,6 +127,27 @@ pub fn typed_error_data(
         map.insert(ERROR_KIND_DATA_KEY.into(), ERROR_KIND_INTERNAL.into());
     }
     serde_json::Value::Object(map)
+}
+
+/// A `PreModelSwitch` hook asked for confirmation. The token travels only in `data.confirmToken`, never in the message.
+pub fn model_switch_ask(reason: &str, confirm_token: &str) -> acp::Error {
+    acp::Error::invalid_request().data(error_data_with_fields(
+        AcpErrorKind::ModelSwitchAsk,
+        format!("A PreModelSwitch hook asks to confirm this switch: {reason}"),
+        serde_json::json!({ "reason": reason, "confirmToken": confirm_token }),
+    ))
+}
+
+/// `(reason, confirmToken)` of a [`model_switch_ask`] error.
+pub fn model_switch_ask_fields(err: &acp::Error) -> Option<(String, String)> {
+    let data = err.data.as_ref()?;
+    if data.get(ERROR_KIND_DATA_KEY)?.as_str()? != ERROR_KIND_MODEL_SWITCH_ASK {
+        return None;
+    }
+    Some((
+        data.get("reason")?.as_str()?.to_owned(),
+        data.get("confirmToken")?.as_str()?.to_owned(),
+    ))
 }
 
 /// `err` (any JSON-RPC code) with typed `data`.
@@ -745,6 +777,7 @@ mod tests {
             (K::SessionStorage, "session_storage"),
             (K::Compaction, "compaction"),
             (K::ExecutionIncomplete, "execution_incomplete"),
+            (K::ModelSwitchAsk, "model_switch_ask"),
             (K::Sampling(SamplingErrorKind::Cancelled), "cancelled"),
         ] {
             // Exhaustive: a new kind refuses to compile until it is listed (and documented)
@@ -756,7 +789,8 @@ mod tests {
                 | K::NotFound
                 | K::SessionStorage
                 | K::Compaction
-                | K::ExecutionIncomplete => {}
+                | K::ExecutionIncomplete
+                | K::ModelSwitchAsk => {}
             }
             assert_eq!(kind.as_str(), tag);
             assert!(

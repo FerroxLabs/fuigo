@@ -44,6 +44,30 @@ fn capture_frames(
     frames
 }
 
+thread_local! {
+    /// What reached the persistence actor as `updates.jsonl` lines (what a replay sends), as JSON text.
+    static PERSISTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn note_persisted(msg: &crate::session::persistence::PersistenceMsg) {
+    if let crate::session::persistence::PersistenceMsg::Update(update) = msg
+        && let Ok(text) = serde_json::to_string(update)
+    {
+        PERSISTED.with(|p| p.borrow_mut().push(text));
+    }
+}
+
+/// Saved lines of `kind`, as `(promptId, originPromptId)` text found in each.
+fn persisted_of(kind: &str) -> Vec<String> {
+    PERSISTED.with(|p| {
+        p.borrow()
+            .iter()
+            .filter(|l| l.contains(&format!("\"{kind}\"")))
+            .cloned()
+            .collect()
+    })
+}
+
 fn text_input(
     prompt_id: &str,
     origin: crate::session::PromptOrigin,
@@ -125,7 +149,12 @@ async fn scripted_actor(
         );
     }
     let (persistence_tx, persistence_rx) = tokio::sync::mpsc::unbounded_channel();
-    super::disk_full_tests::spawn_persistence_stub(persistence_rx, || Ok(()));
+    PERSISTED.with(|p| p.borrow_mut().clear());
+    super::disk_full_tests::spawn_persistence_stub_observing(
+        persistence_rx,
+        || Ok(()),
+        note_persisted,
+    );
     let (gateway_tx, gateway_rx) = tokio::sync::mpsc::unbounded_channel();
     let frames = capture_frames(gateway_rx);
     // The run loop owns the event pipeline in production; here a pump feeds every queued event through the same
@@ -284,6 +313,75 @@ fn wf1_drain_turn_for_p1_task_names_p1_while_p2_is_latest() {
             assert!(frames.iter().any(|f| f.0 == "acp"
                 && meta_str(f, ps::META_PROMPT_ID) == Some("wf1-p2")
                 && meta_str(f, ps::META_ORIGIN_PROMPT_ID) == Some("wf1-p2")));
+        });
+    });
+}
+
+/// R-177. The child finishes P1's work, P2 wakes it while that completion is still queued, and the woken run's completion
+/// queues behind it under the same prompt id. Each completion runs as its own turn and names the prompt whose work it reports.
+#[test]
+fn queued_subagent_completions_each_name_the_prompt_whose_work_finished() {
+    block_on_session(|| {
+        current_thread_local(async {
+            let sid = "pscope-r177";
+            let (actor, frames, _server) = scripted_actor(sid, 2).await;
+            ps::register_session(sid, &actor.tool_context.prompt_scope);
+            // The spawn by P1, then the wake by P2 (a wake has no parent prompt).
+            for (parent_prompt, origin) in [(Some("r177-p1"), "r177-p1"), (None, "r177-p2")] {
+                ps::bind_subagent(sid, parent_prompt, Some(origin), "r177-sub");
+                let mut prompts = 0;
+                for command in crate::agent::subagent::tests::commands_of_completed_run(
+                    sid,
+                    "r177-sub",
+                    parent_prompt,
+                    Some(origin),
+                ) {
+                    if let SessionCommand::Prompt {
+                        prompt_id,
+                        prompt_blocks,
+                        origin,
+                        respond_to,
+                        ..
+                    } = command
+                    {
+                        let mut request =
+                            queue_input_request(prompt_blocks, &prompt_id, respond_to);
+                        request.input_origin = InputOrigin::new(origin);
+                        let _ = actor.queue_input(request).await;
+                        prompts += 1;
+                    }
+                }
+                assert_eq!(prompts, 1, "the completion wakes the parent once");
+            }
+            assert_eq!(actor.state.lock().await.pending_inputs.len(), 2);
+            for _ in 0..2 {
+                assert_eq!(run_queued_turn(&actor).await, "subagent-completed-r177-sub");
+            }
+
+            let frames = frames.lock().unwrap().clone();
+            let mut started = Vec::new();
+            let mut updates = Vec::new();
+            let mut completed = Vec::new();
+            for f in &frames {
+                if f.0 == "acp" {
+                    let origin = meta_str(f, ps::META_ORIGIN_PROMPT_ID).map(str::to_owned);
+                    if updates.last() != Some(&origin) {
+                        updates.push(origin);
+                    }
+                } else if update_kind(f) == Some("turn_started") {
+                    started.push(
+                        f.1["update"]["origin_prompt_id"]
+                            .as_str()
+                            .map(str::to_owned),
+                    );
+                } else if update_kind(f) == Some("turn_completed") {
+                    completed.push(meta_str(f, ps::META_ORIGIN_PROMPT_ID).map(str::to_owned));
+                }
+            }
+            let want = [Some("r177-p1".to_string()), Some("r177-p2".to_string())];
+            assert_eq!(started, want, "turn_started");
+            assert_eq!(completed, want, "turn_completed");
+            assert_eq!(updates, want, "session/update");
         });
     });
 }
@@ -687,4 +785,447 @@ fn wf4e_scan_counts_every_call_form_of_a_send() {
         8,
         "ACP sends the WF-4 scan does not see"
     );
+}
+
+// ---- Frame ids: a frame that belongs to a prompt carries its pair, stamped when it is queued (1.0.51 FRAMEID) ----
+
+use super::image_strip_tests::{completed_event, images_stripped, own_request, seed_image};
+
+fn fuigo_update(json: serde_json::Value) -> crate::extensions::notification::SessionUpdate {
+    serde_json::from_value(json).expect("a valid update")
+}
+
+/// Everything queued so far reaches the gateway.
+async fn flush_events(actor: &Arc<SessionActor>) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let _ = actor.event_tx.send(SessionEvent::FlushReplay {
+        respond_to: Some(tx),
+    });
+    let _ = rx.await;
+    drain_gateway_turns().await;
+}
+
+fn kinds_seen(frames: &Frames) -> Vec<String> {
+    let frames = frames.lock().unwrap();
+    frames
+        .iter()
+        .map(|f| format!("{}:{}", f.0, update_kind(f).unwrap_or("?")))
+        .collect()
+}
+
+/// The `(promptId, originPromptId)` of every frame of `kind`, in arrival order.
+fn pairs_of(frames: &Frames, kind: &str) -> Vec<(Option<String>, Option<String>)> {
+    let pair = |f: &(&'static str, serde_json::Value)| {
+        (
+            meta_str(f, ps::META_PROMPT_ID).map(str::to_owned),
+            meta_str(f, ps::META_ORIGIN_PROMPT_ID).map(str::to_owned),
+        )
+    };
+    let hits: Vec<_> = frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| update_kind(f) == Some(kind))
+        .map(pair)
+        .collect();
+    assert!(
+        !hits.is_empty(),
+        "no {kind} frame in {:?}",
+        kinds_seen(frames)
+    );
+    hits
+}
+
+fn named(p: &str, o: &str) -> (Option<String>, Option<String>) {
+    (Some(p.to_owned()), Some(o.to_owned()))
+}
+
+/// The four sampler frames the actor loop sends, and the turn's `response_completed`, ride the buffered rail: queued by
+/// the turn (or the sampler event handler, bound to the running turn) and sent later by the loop, which is bound to no
+/// prompt. Each carries the pair it was queued with,.
+#[test]
+fn frameid_buffered_frames_carry_the_pair_they_were_queued_with() {
+    block_on_session(|| {
+        current_thread_local(async {
+            let (actor, frames, _server) = scripted_actor("frameid-buffered", 0).await;
+            let scope = PromptScope::internal("fid-p", Some("fid-o".to_owned()));
+            let updates = [
+                serde_json::json!({"sessionUpdate": "tool_call_delta_chunk", "tool_index": 0, "tool_call_id": "c1", "name": "n", "arguments_delta": "{\"a\":"}),
+                serde_json::json!({"sessionUpdate": "tool_call_delta_chunk", "tool_index": 0, "arguments_delta": "1}"}),
+                serde_json::json!({"sessionUpdate": "response_started", "message_id": "m1"}),
+                serde_json::json!({"sessionUpdate": "reasoning_completed", "signature": "sig"}),
+                serde_json::json!({"sessionUpdate": "redacted_thinking", "data": "blob"}),
+                serde_json::json!({"sessionUpdate": "response_completed", "message_id": "m1"}),
+            ];
+            for update in updates {
+                let actor = actor.clone();
+                scope
+                    .clone()
+                    .scope(async move {
+                        actor.send_buffered_fuigo_update(fuigo_update(update)).await;
+                    })
+                    .await;
+            }
+            flush_events(&actor).await;
+            for kind in [
+                "tool_call_delta_chunk",
+                "response_started",
+                "reasoning_completed",
+                "redacted_thinking",
+                "response_completed",
+            ] {
+                for pair in pairs_of(&frames, kind) {
+                    assert_eq!(pair, named("fid-p", "fid-o"), "{kind}");
+                }
+            }
+        });
+    });
+}
+
+/// A mode change the turn causes carries the turn's pair; the client's own change (no prompt bound) stays `null`.
+#[test]
+fn frameid_current_mode_update_follows_who_caused_it() {
+    block_on_session(|| {
+        current_thread_local(async {
+            let (actor, frames, _server) = scripted_actor("frameid-mode", 0).await;
+            let turn = actor.clone();
+            PromptScope::internal("fid-p", Some("fid-o".to_owned()))
+                .scope(async move {
+                    turn.enqueue_current_mode_update(acp::SessionModeId::new("plan"));
+                })
+                .await;
+            actor.enqueue_current_mode_update(acp::SessionModeId::new("agent"));
+            flush_events(&actor).await;
+            assert_eq!(
+                pairs_of(&frames, "current_mode_update"),
+                vec![named("fid-p", "fid-o"), (None, None)]
+            );
+            // The mode change is saved, so its pair is written and replayed with it: one saved line names the turn.
+            let saved = persisted_of("current_mode_update");
+            assert_eq!(saved.len(), 2, "{saved:?}");
+            assert_eq!(
+                saved.iter().filter(|l| l.contains("fid-p")).count(),
+                1,
+                "{saved:?}"
+            );
+        });
+    });
+}
+
+/// The retry line (the standard-rail mirror of a `retrying` state) is built on the actor loop; it takes the pair the
+/// state was queued with, and both ids (before, `originPromptId` was left to the gateway's `null`).
+#[test]
+fn frameid_retry_line_carries_both_ids() {
+    block_on_session(|| {
+        current_thread_local(async {
+            let (actor, frames, _server) = scripted_actor("frameid-retry", 0).await;
+            let sender = actor.clone();
+            PromptScope::internal("fid-p", Some("fid-o".to_owned()))
+                .scope(async move {
+                    sender
+                        .send_fuigo_notification_with_extra_meta(
+                            crate::extensions::notification::SessionUpdate::RetryState(
+                                crate::extensions::notification::RetryState::Retrying {
+                                    attempt: 1,
+                                    max_retries: 3,
+                                    reason: "Server error; retrying request".to_string(),
+                                    error_type: Some("api".to_string()),
+                                    upstream: Default::default(),
+                                    verdicts: None,
+                                    discard_emitted: false,
+                                    message_id: None,
+                                    stream_start_ms: None,
+                                },
+                            ),
+                            None,
+                            crate::session::storage::jsonl::AppendDurability::Buffered,
+                        )
+                        .await;
+                })
+                .await;
+            flush_events(&actor).await;
+            let lines: Vec<_> = frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|f| {
+                    f.0 == "acp"
+                        && f.1["update"]["_meta"]
+                            .get(crate::extensions::notification::RETRY_STATUS_META_KEY)
+                            .is_some()
+                })
+                .map(|f| {
+                    (
+                        meta_str(f, ps::META_PROMPT_ID).map(str::to_owned),
+                        meta_str(f, ps::META_ORIGIN_PROMPT_ID).map(str::to_owned),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                lines,
+                vec![named("fid-p", "fid-o")],
+                "{:?}",
+                kinds_seen(&frames)
+            );
+        });
+    });
+}
+
+/// MCP tool progress is queued by the registry's handler, which runs in no prompt; it takes the pair recorded for its
+/// tool call when that call's `tool_call` frame was sent.
+#[test]
+fn frameid_mcp_progress_takes_the_pair_of_its_tool_call() {
+    block_on_session(|| {
+        current_thread_local(async {
+            let (actor, frames, _server) = scripted_actor("frameid-progress", 0).await;
+            let sender = actor.clone();
+            PromptScope::internal("fid-p", Some("fid-o".to_owned()))
+                .scope(async move {
+                    sender
+                        .send_update(
+                            acp::SessionUpdate::ToolCall(
+                                acp::ToolCall::new(acp::ToolCallId::new("fid-call"), "mcp_tool")
+                                    .status(acp::ToolCallStatus::Pending),
+                            ),
+                            None,
+                        )
+                        .await;
+                })
+                .await;
+            let sink = crate::tools::mcp_progress::progress_sink(
+                actor.event_tx.clone(),
+                actor.session_info.id.clone(),
+                actor.notifications.gateway_enabled.clone(),
+                actor.tool_context.prompt_scope.clone(),
+            );
+            sink(fuigo_mcp::progress::McpToolProgress {
+                server: "srv".to_owned(),
+                tool_call_id: "fid-call".to_owned(),
+                progress: 1.0,
+                total: None,
+                message: None,
+            });
+            flush_events(&actor).await;
+            assert_eq!(
+                pairs_of(&frames, "tool_call_update"),
+                vec![named("fid-p", "fid-o")]
+            );
+        });
+    });
+}
+
+/// The note that images were dropped is written by a task spawned when the retry succeeds; the task carries the scope.
+#[test]
+fn frameid_image_dropped_after_a_retry_carries_the_pair() {
+    block_on_session(|| {
+        current_thread_local(async {
+            let (gateway_tx, gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (persistence_tx, persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+            PERSISTED.with(|p| p.borrow_mut().clear());
+            super::disk_full_tests::spawn_persistence_stub_observing(
+                persistence_rx,
+                || Ok(()),
+                note_persisted,
+            );
+            let actor =
+                Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
+            let frames = capture_frames(gateway_rx);
+            let uri = "data:image/png;base64,FRAMEID";
+            seed_image(&actor, uri).await;
+            let rid = fuigo_sampler::RequestId::from("req-frameid");
+            own_request(&actor, &rid);
+            let scoped = actor.clone();
+            PromptScope::internal("fid-p", Some("fid-o".to_owned()))
+                .scope(async move {
+                    scoped
+                        .handle_sampling_event(images_stripped(
+                            &rid,
+                            &[uri],
+                            fuigo_sampler::StripReason::ServerRejected,
+                        ))
+                        .await;
+                    scoped.handle_sampling_event(completed_event(&rid)).await;
+                })
+                .await;
+            for _ in 0..200 {
+                if frames
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|f| update_kind(f) == Some("image_dropped"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                pairs_of(&frames, "image_dropped"),
+                vec![named("fid-p", "fid-o")]
+            );
+            // The note is saved too, so a replay carries the pair: exactly one saved line.
+            let saved = persisted_of("image_dropped");
+            assert_eq!(saved.len(), 1, "{saved:?}");
+            assert!(
+                saved[0].contains("fid-p") && saved[0].contains("fid-o"),
+                "{saved:?}"
+            );
+        });
+    });
+}
+
+/// R-293. P1's request timed out waiting for its stream to drain and its strip survived into P2; the late `Completed`
+/// arrives while P2 runs. The note names P1 (the prompt the request ran under), never P2.
+#[test]
+fn frameid_late_image_completion_names_the_prompt_the_request_ran_under() {
+    block_on_session(|| {
+        current_thread_local(async {
+            let (gateway_tx, gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (persistence_tx, persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+            PERSISTED.with(|p| p.borrow_mut().clear());
+            super::disk_full_tests::spawn_persistence_stub_observing(
+                persistence_rx,
+                || Ok(()),
+                note_persisted,
+            );
+            let actor =
+                Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
+            let frames = capture_frames(gateway_rx);
+            let uri = "data:image/png;base64,LATE";
+            seed_image(&actor, uri).await;
+            let rid = fuigo_sampler::RequestId::from("req-late");
+            own_request(&actor, &rid);
+            let p1 = actor.clone();
+            let stripped =
+                images_stripped(&rid, &[uri], fuigo_sampler::StripReason::ServerRejected);
+            PromptScope::internal("late-p1", Some("late-o1".to_owned()))
+                .scope(async move { p1.handle_sampling_event(stripped).await })
+                .await;
+            // The drain times out; the next turn keeps only the timed-out strip.
+            actor
+                .turn_stream_drained
+                .lock()
+                .get_mut(&rid)
+                .expect("owned")
+                .take();
+            actor.retain_timed_out_image_strips_for_new_turn();
+            actor.turn_stream_drained.lock().clear();
+            own_request(&actor, &fuigo_sampler::RequestId::from("req-p2"));
+            let p2 = actor.clone();
+            let completed = completed_event(&rid);
+            PromptScope::internal("late-p2", Some("late-o2".to_owned()))
+                .scope(async move { p2.handle_sampling_event(completed).await })
+                .await;
+            for _ in 0..200 {
+                if frames
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|f| update_kind(f) == Some("image_dropped"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                pairs_of(&frames, "image_dropped"),
+                vec![named("late-p1", "late-o1")]
+            );
+            let saved = persisted_of("image_dropped");
+            assert_eq!(saved.len(), 1, "{saved:?}");
+            assert!(
+                saved[0].contains("late-p1") && !saved[0].contains("late-p2"),
+                "{saved:?}"
+            );
+        });
+    });
+}
+
+/// Frames that belong to no prompt, by `sessionUpdate`: session-level state and notices, and what the client itself did.
+/// A frame of any other kind with a `null` pair on a real turn is a gap.
+const BELONGS_TO_NO_PROMPT: &[&str] = &[
+    "available_commands_update",
+    "session_info_update",
+    "last_turn_summary",
+];
+
+/// One real turn: reasoning, a retry, a tool call with deltas, MCP progress for it, then the answer. Every frame the
+/// turn produces names the prompt, except the kinds on [`BELONGS_TO_NO_PROMPT`].
+#[test]
+fn frameid_real_turn_has_no_null_outside_the_list() {
+    block_on_session(|| {
+        current_thread_local(async {
+            let (actor, frames, server) = scripted_actor("frameid-turn", 0).await;
+            server.enqueue_response(
+                "/v1/responses",
+                fuigo_test_support::ScriptedResponse::text(503, "upstream overloaded"),
+            );
+            server.enqueue_response(
+                "/v1/responses",
+                ScriptedResponse::sse(
+                    fuigo_test_support::sse::responses_api_reasoning_then_tool_call_events(
+                        "think about it",
+                        "fid-call-1",
+                        "todo_write",
+                        super::disk_full_tests::TODO_ARGS,
+                        "test",
+                    ),
+                ),
+            );
+            server.enqueue_response(
+                "/v1/responses",
+                ScriptedResponse::sse(responses_api_script_exact("done", "test")),
+            );
+            run_client_prompt(&actor, "fid-turn").await;
+            let sink = crate::tools::mcp_progress::progress_sink(
+                actor.event_tx.clone(),
+                actor.session_info.id.clone(),
+                actor.notifications.gateway_enabled.clone(),
+                actor.tool_context.prompt_scope.clone(),
+            );
+            sink(fuigo_mcp::progress::McpToolProgress {
+                server: "srv".to_owned(),
+                tool_call_id: "fid-call-1".to_owned(),
+                progress: 1.0,
+                total: None,
+                message: None,
+            });
+            flush_events(&actor).await;
+
+            let seen = kinds_seen(&frames);
+            let frames = frames.lock().unwrap().clone();
+            // The scripted stream sends no delta chunk (the row test covers that kind); every frame it does send is checked.
+            for expected in [
+                "response_completed",
+                "agent_thought_chunk",
+                "tool_call",
+                "tool_call_update",
+                "retry_state",
+            ] {
+                assert!(
+                    frames.iter().any(|f| update_kind(f) == Some(expected)),
+                    "the turn sent no {expected}: {seen:?}"
+                );
+            }
+            assert!(
+                frames.iter().any(|f| f.0 == "acp"
+                    && f.1["update"]["_meta"]
+                        .get(crate::extensions::notification::RETRY_STATUS_META_KEY)
+                        .is_some()),
+                "the turn sent no retry line: {seen:?}"
+            );
+            let gaps: Vec<_> = frames
+                .iter()
+                .filter(|f| !BELONGS_TO_NO_PROMPT.contains(&update_kind(f).unwrap_or("?")))
+                .filter(|f| {
+                    meta_str(f, ps::META_PROMPT_ID).is_none()
+                        || meta_str(f, ps::META_ORIGIN_PROMPT_ID).is_none()
+                })
+                .map(|f| format!("{}:{} {}", f.0, update_kind(f).unwrap_or("?"), f.1["_meta"]))
+                .collect();
+            assert!(
+                gaps.is_empty(),
+                "frames of the turn without a prompt id: {gaps:#?}"
+            );
+        });
+    });
 }

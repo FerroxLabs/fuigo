@@ -250,3 +250,20 @@ fn f11_refresh_clamps_selection() {
     assert_eq!(state.selected, 0);
     assert_eq!(state.confirm, None);
 }
+
+#[test]
+fn recently_blocked_preserves_server_order_scrubs_and_scrolls() {
+    let mut state = TrustModalState::new(list());
+    state.blocked = vec![
+        "Network denied new.example:443".into(),
+        "Policy denied old\x1b".into(),
+    ];
+    let text = render(&mut state);
+    assert!(text.contains("Recently blocked"));
+    assert!(text.find("new.example").unwrap() < text.find("Policy denied old").unwrap());
+    assert!(!text.contains('\x1b'));
+    handle_trust_key(&mut state, &ch('j'));
+    assert!(!render(&mut state).contains("new.example"));
+    handle_trust_key(&mut state, &ch('u'));
+    assert!(render(&mut state).contains("Stop trusting"));
+}

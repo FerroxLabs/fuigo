@@ -1178,6 +1178,51 @@ async fn copy_session_data_inherits_source_summary_fields() {
     assert_eq!(loaded.sandbox_profile.as_deref(), Some("workspace"));
 }
 
+/// R-143 (Fable M2): a copy into a worktree keeps the parent's automatic-switch flag while it keeps the parent's model.
+#[tokio::test]
+#[serial_test::serial]
+async fn worktree_copy_carries_the_auto_window_flag() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = TempDir::new().unwrap();
+    let _env = fuigo_test_support::EnvGuard::set("FUIGO_HOME", home.path());
+    let adapter = JsonlStorageAdapter::with_root(home.path().join("sessions-root"));
+    let source_info = Info {
+        id: acp::SessionId::new("src-auto-window"),
+        cwd: "/src".to_string(),
+    };
+    adapter
+        .init_session(&source_info, default_model_id())
+        .await
+        .unwrap();
+    let mut src_summary = adapter.read_summary_sync(&source_info).unwrap();
+    src_summary.auto_window = true;
+    adapter
+        .write_summary_sync(&source_info, &src_summary)
+        .unwrap();
+    for (name, new_model_id, expected) in [
+        ("kept", None, true),
+        ("new-model", Some("other".to_string()), false),
+    ] {
+        let target_info = Info {
+            id: acp::SessionId::new(format!("tgt-auto-window-{name}")),
+            cwd: worktree_target_cwd(home.path()),
+        };
+        let options = CopySessionOptions {
+            new_model_id,
+            ..Default::default()
+        };
+        adapter
+            .copy_session_data(&source_info, &target_info, options)
+            .await
+            .unwrap();
+        let summary = adapter.load_summary(&target_info).await.unwrap();
+        assert_eq!(summary.session_kind.as_deref(), Some("worktree"));
+        assert_eq!(summary.auto_window, expected, "{name}");
+    }
+}
+
 fn worktree_target_cwd(home: &std::path::Path) -> String {
     let cwd = home
         .join("worktrees")
@@ -1762,10 +1807,15 @@ async fn fork_truncation_clears_announced_failure_episodes() {
 fn capped_line_reader_discards_overlong_lines_without_shifting_indexes() {
     fn collect(input: &[u8], cap: usize) -> Vec<(usize, Vec<u8>)> {
         let mut seen = Vec::new();
-        super::for_each_jsonl_line_capped(std::io::Cursor::new(input), cap, |index, line| {
-            seen.push((index, line.to_vec()));
-            Ok(std::ops::ControlFlow::Continue(()))
-        })
+        super::for_each_jsonl_line_capped(
+            std::io::Cursor::new(input),
+            cap,
+            false,
+            |index, line| {
+                seen.push((index, line.to_vec()));
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )
         .unwrap();
         seen
     }
@@ -3219,7 +3269,7 @@ fn a_fork_does_not_need_the_system_temp_dir() {
             .split_once("::")
             .map_or(module_path!(), |(_, rest)| rest)
     );
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let output = fuigo_test_support::env::child_command()
         .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
         .env(INNER, &root)
         .output()
@@ -4252,4 +4302,116 @@ async fn fork_at_an_archived_turn_gets_exact_totals() {
             .with_file_name(USAGE_ARCHIVE_FILE)
             .exists()
     );
+}
+
+/// F3-SNAP-07 (L-191): a worktree fork carries the source's title (and its manual pin) as of the copy.
+#[tokio::test]
+async fn worktree_fork_keeps_source_title_after_rename() {
+    let temp_dir = TempDir::new().unwrap();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    let source_info = Info {
+        id: acp::SessionId::new("src-titled"),
+        cwd: "/src".to_string(),
+    };
+    adapter
+        .init_session(&source_info, default_model_id())
+        .await
+        .unwrap();
+    adapter
+        .update_session_title(&source_info, "First name".into())
+        .await
+        .unwrap();
+    // The rename lands while the worktree is still being created, before the copy runs.
+    adapter
+        .update_session_title(&source_info, "Renamed during creation".into())
+        .await
+        .unwrap();
+    let target_info = Info {
+        id: acp::SessionId::new("wt-fork"),
+        cwd: "/wt".to_string(),
+    };
+    let options = CopySessionOptions {
+        session_kind: Some("worktree".into()),
+        ..Default::default()
+    };
+    adapter
+        .copy_session_data(&source_info, &target_info, options)
+        .await
+        .unwrap();
+    let fork = adapter.read_summary_sync(&target_info).unwrap();
+    assert_eq!(fork.display_title(), "Renamed during creation");
+    assert!(fork.title_is_manual, "the manual pin carries over");
+}
+
+/// F3-SNAP-14 (R-87): resume, fork and worktree fork keep the approval mode (with Auto's reviewer), the sandbox profile
+/// and the cwd the session runs in. Resume is a summary rewrite (any patch on load); the forks are copies.
+#[tokio::test]
+async fn resume_and_forks_keep_approvals_sandbox_cwd_and_reviewer() {
+    let read_raw = |dir: &std::path::Path| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(dir.join("summary.json")).unwrap()).unwrap()
+    };
+    for mode in ["default", "ask", "auto", "always-approve"] {
+        for path in ["resume", "fork", "worktree fork"] {
+            let temp_dir = TempDir::new().unwrap();
+            let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+            let source = Info {
+                id: acp::SessionId::new("src"),
+                cwd: "/src".to_string(),
+            };
+            adapter
+                .init_session(&source, default_model_id())
+                .await
+                .unwrap();
+            let source_dir = adapter.session_dir(&source);
+            let mut raw = read_raw(&source_dir);
+            raw["permission_mode"] = serde_json::json!(mode);
+            raw["sandbox_profile"] = serde_json::json!("strict");
+            std::fs::write(
+                source_dir.join("summary.json"),
+                serde_json::to_vec(&raw).unwrap(),
+            )
+            .unwrap();
+            let target = match path {
+                "resume" => {
+                    adapter
+                        .update_session_title(&source, "resumed".into())
+                        .await
+                        .unwrap();
+                    source.clone()
+                }
+                _ => {
+                    let target = Info {
+                        id: acp::SessionId::new("child"),
+                        cwd: if path == "fork" { "/src" } else { "/wt" }.to_string(),
+                    };
+                    let options = CopySessionOptions {
+                        session_kind: (path == "worktree fork").then(|| "worktree".into()),
+                        ..Default::default()
+                    };
+                    adapter
+                        .copy_session_data(&source, &target, options)
+                        .await
+                        .unwrap();
+                    target
+                }
+            };
+            let got = read_raw(&adapter.session_dir(&target));
+            let cell = format!("{mode} x {path}");
+            assert_eq!(
+                got["permission_mode"],
+                serde_json::json!(mode),
+                "{cell}: approvals (and Auto's reviewer)"
+            );
+            assert_eq!(
+                got["sandbox_profile"],
+                serde_json::json!("strict"),
+                "{cell}: sandbox"
+            );
+            assert_eq!(
+                got["info"]["cwd"],
+                serde_json::json!(target.cwd),
+                "{cell}: cwd"
+            );
+        }
+    }
 }

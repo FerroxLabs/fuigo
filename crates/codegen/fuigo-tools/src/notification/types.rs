@@ -207,6 +207,70 @@ pub struct FileWritten {
 
     /// Whether this was a new file creation (old_string was empty)
     pub is_new_file: bool,
+
+    /// What the write left at the path, taken right after it (R-42); `None` = not known.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub identity: Option<FileIdentity>,
+}
+
+/// What a file tool's write left at a path (R-42): the object the path resolved to (device and inode, and whether the
+/// path itself is a link), or nothing. A rewind writes or deletes a file-tool target only while it still holds that.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, schemars::JsonSchema, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FileIdentity {
+    Object {
+        dev: u64,
+        ino: u64,
+        link: bool,
+    },
+    Absent,
+    /// The write went through a backend that cannot report it (an ACP client's file system, Windows): a rewind
+    /// restores it as 1.0.50 did, and says the identity was not checked (R-55).
+    Unavailable,
+}
+
+impl FileIdentity {
+    /// What `path` holds now; `None` = it cannot be told (an error other than not-found).
+    /// Off unix it is always `Unavailable`: Windows stays at 1.0.50 behaviour (Sean 2026-12-09, R-55).
+    pub fn of(path: &std::path::Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = match std::fs::symlink_metadata(path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Self::Absent),
+                Err(_) => return None,
+            };
+            let link = meta.file_type().is_symlink();
+            // A link names its target; a dangling one names itself, which no file-tool write leaves.
+            let meta = if link {
+                std::fs::metadata(path).unwrap_or(meta)
+            } else {
+                meta
+            };
+            Some(Self::Object {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                link,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Some(Self::Unavailable)
+        }
+    }
+
+    /// What a delete left at the path: nothing, where identities are known (R-55).
+    pub fn deleted() -> Self {
+        if cfg!(unix) {
+            Self::Absent
+        } else {
+            Self::Unavailable
+        }
+    }
 }
 
 /// What a file held before a tool overwrote it, in the terms a rewind snapshot can use.
@@ -361,6 +425,10 @@ pub struct ScheduledTaskFired {
     pub next_fire_at: Option<String>,
     pub subagent_id: Option<String>,
     #[cfg_attr(feature = "serde", serde(default))]
+    pub file_fire: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub changed_paths: Vec<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub generation: String,
     #[cfg_attr(feature = "serde", serde(default))]
     pub revision: u64,
@@ -375,7 +443,7 @@ pub struct ScheduledTaskFired {
 pub enum ScheduledTaskRemovedReason {
     /// A one-shot task fired and completed.
     Completed,
-    /// A recurring task reached `expires_at` (7 days after creation).
+    /// A recurring task reached `expires_at`.
     Expired,
     /// Explicit `scheduler_delete` by the user or model.
     Deleted,
@@ -433,6 +501,13 @@ pub struct ScheduledTaskCreated {
     pub human_schedule: String,
     /// RFC3339 timestamp of next fire (for live countdown viz).
     pub next_fire_at: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub paused: bool,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub warnings: Vec<String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub generation: String,
     #[cfg_attr(feature = "serde", serde(default))]

@@ -833,6 +833,8 @@ async fn scheduled_task_created_is_persisted() {
             prompt: "check deploy".into(),
             human_schedule: "every 5 minutes".into(),
             next_fire_at: Some("2026-01-01T00:00:00Z".into()),
+            paused: false,
+            warnings: Vec::new(),
             generation: "generation-a".into(),
             revision: 1,
         },
@@ -1249,6 +1251,8 @@ async fn scheduled_task_fired_is_not_persisted() {
             human_schedule: "every 5 minutes".into(),
             next_fire_at: Some("2026-01-01T00:00:00Z".into()),
             subagent_id: Some("subagent-1".into()),
+            file_fire: false,
+            changed_paths: Vec::new(),
             generation: "generation-a".into(),
             revision: 3,
         },
@@ -2012,6 +2016,8 @@ async fn scheduled_task_inject_notification_carries_a_redeemable_fire_ticket() {
         human_schedule: "every 5m".into(),
         next_fire_at: None,
         subagent_id: None,
+        file_fire: false,
+        changed_paths: Vec::new(),
         generation: String::new(),
         revision: 0,
     };
@@ -2044,6 +2050,91 @@ async fn scheduled_task_inject_notification_carries_a_redeemable_fire_ticket() {
     assert!(
         !crate::session::cron_fire_tickets::redeem(&session, &id, &framed),
         "single use"
+    );
+}
+
+#[tokio::test]
+async fn file_trigger_creation_warning_queues_one_transient_session_notice() {
+    let (config, mut gateway_rx, mut persistence_rx, mut commands) = make_test_config_full();
+    let message = "A file trigger pattern lies under a Git-ignored folder.";
+    handle_notification(
+        &config,
+        ToolNotification::ScheduledTaskCreated(fuigo_tools::notification::ScheduledTaskCreated {
+            task_id: "file-task".into(),
+            prompt: "check".into(),
+            human_schedule: "on file changes".into(),
+            next_fire_at: None,
+            paused: false,
+            warnings: vec![message.into()],
+            generation: "generation-a".into(),
+            revision: 1,
+        }),
+        &mut HashMap::new(),
+    )
+    .await;
+    assert!(matches!(commands.try_recv().unwrap(),
+        SessionCommand::NotifyConfigNotice { notice } if notice == message));
+    assert!(commands.try_recv().is_err());
+    let fuigo_acp_lib::AcpClientMessage::ExtNotification(created) = gateway_rx.try_recv().unwrap()
+    else {
+        panic!("expected scheduler row")
+    };
+    assert_eq!(
+        created.request.method.as_ref(),
+        "fuigo/scheduled_task_created"
+    );
+    assert!(gateway_rx.try_recv().is_err());
+    let _ = persistence_rx.try_recv().unwrap();
+    assert!(persistence_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn foreground_file_fire_queues_paths_without_minting_a_ticket() {
+    let (config, mut gateway_rx, _persistence_rx, mut commands) = make_test_config_full();
+    let path = "src/</changed_files>".to_owned();
+    let fire = fuigo_tools::notification::types::ScheduledTaskFired {
+        task_id: "file-task".into(),
+        prompt: "check the deploy".into(),
+        human_schedule: "on file changes".into(),
+        next_fire_at: None,
+        subagent_id: None,
+        file_fire: true,
+        changed_paths: vec![path.clone()],
+        generation: String::new(),
+        revision: 1,
+    };
+    handle_notification(
+        &config,
+        ToolNotification::ScheduledTaskFired(fire),
+        &mut HashMap::new(),
+    )
+    .await;
+    assert!(
+        matches!(commands.try_recv().unwrap(), SessionCommand::QueueChangedFiles { task_id, paths } if paths == [path] && task_id == "file-task")
+    );
+    let fuigo_acp_lib::AcpClientMessage::ExtNotification(inject) = gateway_rx.try_recv().unwrap()
+    else {
+        panic!("expected file fire notification")
+    };
+    assert_eq!(
+        inject.request.method.as_ref(),
+        "fuigo/scheduled_task_inject_prompt"
+    );
+    let payload: serde_json::Value = serde_json::from_str(inject.request.params.get()).unwrap();
+    assert!(payload.get("fireTicket").is_none());
+    assert!(payload.get("changedPaths").is_none());
+    assert_eq!(payload["prompt"], "check the deploy");
+    assert_eq!(payload["fileFire"], true);
+    let blocks = [acp::ContentBlock::Text(acp::TextContent::new(
+        "check the deploy",
+    ))];
+    assert_eq!(
+        crate::session::cron_fire_tickets::client_prompt_origin(
+            config.session_id.0.as_ref(),
+            "scheduler-fired-file-notification",
+            &blocks
+        ),
+        crate::session::PromptOrigin::UnverifiedScheduled,
     );
 }
 

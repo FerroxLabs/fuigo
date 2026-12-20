@@ -13,6 +13,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::file_system::{AsyncFileSystem, AsyncFsWrapper, bytes_to_string};
+pub use fuigo_tools::notification::FileIdentity;
 // Minimal duplicate of the shell crate's ToolContext, kept to break a dependency cycle
 // Only the fields and methods the rewind logic needs survive, with the public API unchanged
 #[derive(Clone)]
@@ -201,6 +202,9 @@ pub struct FileSnapshot {
     /// None if the file didn't exist
     pub content: Option<String>,
     pub captured_at: DateTime<Utc>,
+    /// What the prompt's newest file-tool write left at the path (R-42); `None` = a legacy record, restored as 1.0.50.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<FileIdentity>,
 }
 
 impl FileSnapshot {
@@ -209,6 +213,7 @@ impl FileSnapshot {
             path: FlexiblePath::Relative(path),
             content,
             captured_at: Utc::now(),
+            identity: None,
         }
     }
 
@@ -217,6 +222,7 @@ impl FileSnapshot {
             path,
             content,
             captured_at: Utc::now(),
+            identity: None,
         }
     }
 
@@ -235,6 +241,7 @@ impl FileSnapshot {
             path: self.path.try_to_relative(root),
             content: self.content.clone(),
             captured_at: self.captured_at,
+            identity: self.identity,
         }
     }
 
@@ -256,6 +263,64 @@ pub struct RewindPoint {
     /// Used to detect external modifications: if the current file differs from its after-snapshot, something else changed it.
     #[serde(default, with = "flexible_path_map_serde")]
     pub after_snapshots: HashMap<FlexiblePath, FileSnapshot>,
+    /// Workspace tree snapshots of this prompt (one per window; a conversation-only rewind merges by concatenation).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shell_windows: Vec<ShellWindow>,
+    /// A shell, MCP or subagent tool ran in this prompt (set even when snapshots are off): the P-29 floor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shell_ran: bool,
+    /// The prompt's shell changes are only partly known (R-42 (6), (7)): a window skipped a path, or a command hook ran
+    /// outside the tools. The picker shows the unknown note.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shell_partial: bool,
+}
+
+/// One workspace tree snapshot window: the trees before and after a prompt's tools ran (F3 §3.1).
+/// Tree paths are repo-root-relative; `scope` is the repo-root-relative cwd prefix the snapshot covered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellWindow {
+    /// Git tree id at prompt start.
+    pub start_tree: String,
+    /// Git tree id at prompt end; `None` = the end was not captured (crash or kill), so its paths are unknown.
+    pub end_tree: Option<String>,
+    /// Orders the window against `FileSnapshot::captured_at`; survives the fold.
+    pub started_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+    /// Repo-root-relative cwd prefix the snapshot covered (`""` = the whole repo).
+    pub scope: String,
+    /// HEAD at start and end, to warn when a command moved HEAD (never restored).
+    pub head_before: Option<String>,
+    pub head_after: Option<String>,
+    /// Paths changed in the window but not saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedPath>,
+}
+
+/// A path a snapshot did not save, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedPath {
+    pub path: String,
+    pub reason: SkipReason,
+    /// Only the end pass could not vouch for it: the start pass read it, so its state before the turn is known (R-23).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub end_only: bool,
+}
+
+/// Why a snapshot did not save a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum SkipReason {
+    TooLarge,
+    SecretName,
+    Filtered,
+    Submodule,
+    NestedRepo,
+    OverPathCap,
+    OverByteCap,
+    StoreFull,
+    /// Fuigo could not tell what the path held: unreadable, ignored by git at one end of the window, changed while it
+    /// was being saved, or a name that is not UTF-8 (shown lossily). Never deleted or written by rewind.
+    Unknown,
 }
 
 impl RewindPoint {
@@ -265,6 +330,9 @@ impl RewindPoint {
             created_at: Utc::now(),
             file_snapshots: HashMap::new(),
             after_snapshots: HashMap::new(),
+            shell_windows: Vec::new(),
+            shell_ran: false,
+            shell_partial: false,
         }
     }
 
@@ -314,6 +382,55 @@ impl RewindPoint {
     }
 }
 
+/// What a rewind left at a file-tool target it wrote or deleted (R-55 (a), R-65 (1)): the record key and the new
+/// identity. Carried from the in-memory records to the saved ones, and named in the rewind's journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewoundIdentity {
+    #[serde(with = "flexible_path_serde")]
+    pub path: FlexiblePath,
+    pub identity: FileIdentity,
+}
+
+/// Give every record in `point` of a path in `rewound` its new identity; records without a known identity keep theirs
+/// (they restore as 1.0.50). Whether anything changed.
+fn note_rewound(point: &mut RewindPoint, rewound: &[RewoundIdentity]) -> bool {
+    let mut changed = false;
+    for r in rewound {
+        if let Some(snap) = point.file_snapshots.get_mut(&r.path)
+            && !matches!(snap.identity, None | Some(FileIdentity::Unavailable))
+            && snap.identity != Some(r.identity)
+        {
+            snap.identity = Some(r.identity);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// The bytes of a saved `rewind_points.jsonl` (a put-back of a rewind that did not go through, R-65 (1)) with
+/// `rewound` applied: a row that changes is written again, every other row (damaged ones included) is kept byte for
+/// byte.
+pub fn note_rewound_in_bytes(bytes: &[u8], rewound: &[RewoundIdentity]) -> Vec<u8> {
+    if rewound.is_empty() {
+        return bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    for (i, row) in bytes.split(|b| *b == b'\n').enumerate() {
+        if i > 0 {
+            out.push(b'\n');
+        }
+        let edited = serde_json::from_slice::<RewindPoint>(row.trim_ascii())
+            .ok()
+            .and_then(|mut point| {
+                note_rewound(&mut point, rewound)
+                    .then(|| serde_json::to_vec(&point).ok())
+                    .flatten()
+            });
+        out.extend_from_slice(edited.as_deref().unwrap_or(row));
+    }
+    out
+}
+
 /// Lightweight metadata for a single rewind point: what the rewind picker needs (which prompts have snapshots, and when).
 /// It carries none of the (potentially huge) file contents. Produced by [`scan_rewind_point_metas`].
 #[derive(Debug)]
@@ -321,6 +438,12 @@ pub struct RewindPointMeta {
     pub prompt_index: usize,
     pub created_at: DateTime<Utc>,
     pub num_file_snapshots: usize,
+    /// How many workspace tree snapshot windows the point holds.
+    pub num_shell_windows: usize,
+    /// A shell-class tool ran in the prompt (the P-29 floor).
+    pub shell_ran: bool,
+    /// Its shell changes are only partly known ([`RewindPoint::shell_partial`]).
+    pub shell_partial: bool,
 }
 
 /// Open a `rewind_points.jsonl` for streaming. `NotFound` becomes `Ok(None)` (no file yet).
@@ -787,6 +910,23 @@ pub fn truncate_rewind_points_lines(
         .collect()
 }
 
+/// [`truncate_rewind_points_lines`], then what the rewind left at the paths it wrote (`rewound`) on the rows that stay
+/// (R-65 (1)), so a later rewind, also after a resume, finds those files. `from_index == usize::MAX` keeps every row:
+/// a rewind that stopped part way.
+pub fn truncate_rewind_points_lines_with(
+    lines: Vec<RewindPointsLine>,
+    from_index: usize,
+    rewound: &[RewoundIdentity],
+) -> Vec<RewindPointsLine> {
+    let mut lines = truncate_rewind_points_lines(lines, from_index);
+    for line in &mut lines {
+        if let RewindPointsLine::Point(point) = line {
+            note_rewound(point, rewound);
+        }
+    }
+    lines
+}
+
 /// `rewind_points.jsonl` after a conversation-only rewind to `target_index`: [`merge_rewind_points_from`] on the
 /// readable rows, then every damaged row, kept for the reason [`truncate_rewind_points_lines`] gives.
 pub fn merge_rewind_points_lines(
@@ -838,6 +978,32 @@ impl<'de> Deserialize<'de> for MapEntryCount {
     }
 }
 
+/// Counts a sequence's elements without materializing them (the picker's `shell_windows` count).
+struct SeqEntryCount(usize);
+
+impl<'de> Deserialize<'de> for SeqEntryCount {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = usize;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sequence")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<usize, A::Error> {
+                let mut n = 0;
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    n += 1;
+                }
+                Ok(n)
+            }
+        }
+        deserializer.deserialize_seq(V).map(SeqEntryCount)
+    }
+}
+
 /// Cheaply scan `rewind_points.jsonl` for per-point metadata, streaming without allocating file-content `String`s.
 /// `MapEntryCount` just counts `file_snapshots`; serde skips the other fields.
 /// `file_snapshots` is required, mirroring `RewindPoint`, so the picker rejects exactly the lines the on-rewind full load would.
@@ -848,6 +1014,12 @@ fn scan_rewind_point_metas(path: &Path) -> io::Result<Vec<RewindPointMeta>> {
         prompt_index: usize,
         created_at: DateTime<Utc>,
         file_snapshots: MapEntryCount,
+        #[serde(default)]
+        shell_windows: Option<SeqEntryCount>,
+        #[serde(default)]
+        shell_ran: bool,
+        #[serde(default)]
+        shell_partial: bool,
     }
     Ok(read_rewind_jsonl_lines::<MetaRow>(path)?
         .into_iter()
@@ -855,12 +1027,16 @@ fn scan_rewind_point_metas(path: &Path) -> io::Result<Vec<RewindPointMeta>> {
             prompt_index: r.prompt_index,
             created_at: r.created_at,
             num_file_snapshots: r.file_snapshots.0,
+            num_shell_windows: r.shell_windows.map_or(0, |c| c.0),
+            shell_ran: r.shell_ran,
+            shell_partial: r.shell_partial,
         })
         .collect())
 }
 
 /// Fold rewind points at indices `>= target_index` into the point at `target_index - 1`, drop the folded points, and return the survivors.
-/// Before-snapshots keep the earliest (via `or_insert`), after-snapshots the latest.
+/// Before-snapshots keep the earliest (via `or_insert`), after-snapshots the latest; shell windows concatenate in prompt
+/// order and `shell_ran` is ORed.
 /// `target_index == 0` clears everything (no predecessor).
 ///
 /// Pure (no I/O), so the in-memory tracker and the persistence path that treats the disk as authoritative share it and can't diverge.
@@ -885,12 +1061,22 @@ pub fn merge_rewind_points_from(
         // Consume `to_merge` by value: the large file-content snapshots move into `previous` instead of being cloned
         for merged in to_merge {
             for (path, snapshot) in merged.file_snapshots {
-                // or_insert: we own `snapshot`; earliest before-snapshot wins.
-                previous.file_snapshots.entry(path).or_insert(snapshot);
+                // The earliest before-image wins; the newest write's identity is what a rewind must find (R-42).
+                match previous.file_snapshots.entry(path) {
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        e.get_mut().identity = snapshot.identity
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(snapshot);
+                    }
+                }
             }
             for (path, snapshot) in merged.after_snapshots {
                 previous.after_snapshots.insert(path, snapshot);
             }
+            previous.shell_windows.extend(merged.shell_windows);
+            previous.shell_ran |= merged.shell_ran;
+            previous.shell_partial |= merged.shell_partial;
         }
     }
     points
@@ -918,6 +1104,8 @@ pub struct FileStateTracker {
     /// of this tracker's life, so [`FileStateTracker::try_get_rewind_points_for`] refuses every rewind that may need
     /// them (each names its prompt when what survives of it says so; see [`damaged_row_prompt`]).
     damaged_rows: Arc<Mutex<Vec<DamagedRewindRow>>>,
+    /// The session's workspace tree snapshot lifecycle (F3 §3.3), driven by the shell at prompt start, first tool and end.
+    shell: Arc<Mutex<super::shell_snapshot::ShellSnapshotSession>>,
 }
 
 impl Default for FileStateTracker {
@@ -933,6 +1121,7 @@ impl FileStateTracker {
             current_prompt_index: Arc::new(Mutex::new(None)),
             lazy_source: Arc::new(Mutex::new(None)),
             damaged_rows: Arc::new(Mutex::new(Vec::new())),
+            shell: Arc::default(),
         }
     }
 
@@ -944,6 +1133,7 @@ impl FileStateTracker {
             current_prompt_index: Arc::new(Mutex::new(None)),
             lazy_source: Arc::new(Mutex::new(Some(lazy_path))),
             damaged_rows: Arc::new(Mutex::new(Vec::new())),
+            shell: Arc::default(),
         }
     }
 
@@ -1007,6 +1197,29 @@ impl FileStateTracker {
         points
             .entry(prompt_index)
             .or_insert_with(|| RewindPoint::new(prompt_index));
+    }
+
+    /// The session's workspace tree snapshot lifecycle (F3 §3.3).
+    pub fn shell_snapshots(&self) -> &Mutex<super::shell_snapshot::ShellSnapshotSession> {
+        &self.shell
+    }
+
+    /// Put a prompt's shell window and shell flags on its point (F3 §3.3), so the in-memory point and the row the end of
+    /// the prompt persists carry the same window.
+    pub async fn set_shell_window(
+        &self,
+        prompt_index: usize,
+        window: Option<ShellWindow>,
+        shell_ran: bool,
+        partial: bool,
+    ) {
+        let mut points = self.rewind_points.lock().await;
+        let point = points
+            .entry(prompt_index)
+            .or_insert_with(|| RewindPoint::new(prompt_index));
+        point.shell_windows.extend(window);
+        point.shell_ran |= shell_ran;
+        point.shell_partial |= partial;
     }
 
     /// This captures after-snapshots for all files that were touched during the prompt.
@@ -1148,18 +1361,69 @@ impl FileStateTracker {
         cwd: &Path,
         content: Option<String>,
     ) {
+        self.add_written_snapshot_for_prompt(prompt_index, path, cwd, content, None)
+            .await
+    }
+
+    /// A file tool's write (R-42): `content` is what the path held before it (the prompt's first write keeps it), and
+    /// `identity` what the write left there (the newest write's replaces it).
+    pub async fn add_written_snapshot_for_prompt(
+        &self,
+        prompt_index: usize,
+        path: &Path,
+        cwd: &Path,
+        content: Option<String>,
+        identity: Option<FileIdentity>,
+    ) {
         // Skip files outside the CWD
         let Ok(rel_path) = RelPathBuf::from_absolute(cwd, path) else {
             return;
         };
 
-        let snapshot = FileSnapshot::new(rel_path, content);
-
         let mut points = self.rewind_points.lock().await;
         let point = points
             .entry(prompt_index)
             .or_insert_with(|| RewindPoint::new(prompt_index));
-        point.add_snapshot(snapshot);
+        point
+            .file_snapshots
+            .entry(FlexiblePath::Relative(rel_path.clone()))
+            .or_insert_with(|| FileSnapshot::new(rel_path, content))
+            .identity = identity;
+    }
+
+    /// R-55 (a): a rewind wrote or deleted `now` (absolute paths): every record of them with a known identity now holds
+    /// what the rewind left there, so a later rewind (or a retry) still finds the file. R-71 (2): each identity comes
+    /// from the rewind's own write (its temp file before the rename) or delete (`Absent`), never a later look at the
+    /// path. Returns what it applied, for the saved rows (R-65 (1)).
+    pub async fn note_rewind_writes(
+        &self,
+        cwd: &Path,
+        now: &[(PathBuf, FileIdentity)],
+    ) -> Vec<RewoundIdentity> {
+        let mut rewound: Vec<RewoundIdentity> = Vec::new();
+        if now.is_empty() {
+            return rewound;
+        }
+        let mut points = self.rewind_points.lock().await;
+        for (key, snap) in points
+            .values_mut()
+            .flat_map(|p| p.file_snapshots.iter_mut())
+        {
+            if matches!(snap.identity, None | Some(FileIdentity::Unavailable)) {
+                continue;
+            }
+            let abs = snap.to_absolute_path(cwd);
+            if let Some((_, id)) = now.iter().rev().find(|(p, _)| *p == abs) {
+                snap.identity = Some(*id);
+                if !rewound.iter().any(|r| r.path == *key) {
+                    rewound.push(RewoundIdentity {
+                        path: key.clone(),
+                        identity: *id,
+                    });
+                }
+            }
+        }
+        rewound
     }
 
     /// The rewind points a file rewind to `target` restores from, or why they cannot all be read.
@@ -1234,6 +1498,9 @@ impl FileStateTracker {
                             prompt_index: p.prompt_index,
                             created_at: p.created_at,
                             num_file_snapshots: p.file_snapshots.len(),
+                            num_shell_windows: p.shell_windows.len(),
+                            shell_ran: p.shell_ran,
+                            shell_partial: p.shell_partial,
                         },
                     )
                 })
@@ -1651,6 +1918,35 @@ mod tests {
 
         assert_eq!(snapshot.as_path(), Path::new("src/file.txt"));
         assert_eq!(snapshot.content, Some("content".into()));
+    }
+
+    /// R-42: the saved point (the row a resumed session loads) keeps each target's identity; a row without one loads
+    /// as a legacy record.
+    #[test]
+    fn a_saved_point_keeps_the_file_identity() {
+        let id = FileIdentity::Object {
+            dev: 1,
+            ino: 2,
+            link: true,
+        };
+        let mut point = RewindPoint::new(0);
+        let mut snap = FileSnapshot::new(RelPathBuf::new("a.txt").unwrap(), Some("v0".into()));
+        snap.identity = Some(id);
+        point.add_snapshot(snap);
+        let mut gone = FileSnapshot::new(RelPathBuf::new("b.txt").unwrap(), Some("v0".into()));
+        gone.identity = Some(FileIdentity::Absent);
+        point.add_snapshot(gone);
+        point.add_snapshot(FileSnapshot::new(RelPathBuf::new("c.txt").unwrap(), None));
+        let back: RewindPoint =
+            serde_json::from_str(&serde_json::to_string(&point).unwrap()).unwrap();
+        let of = |p: &str| {
+            back.get_snapshot_by_rel(&RelPathBuf::new(p).unwrap())
+                .unwrap()
+                .identity
+        };
+        assert_eq!(of("a.txt"), Some(id));
+        assert_eq!(of("b.txt"), Some(FileIdentity::Absent));
+        assert_eq!(of("c.txt"), None);
     }
 
     #[test]
@@ -2148,6 +2444,105 @@ mod tests {
             final_all.iter().map(|p| p.prompt_index).collect::<Vec<_>>(),
             vec![0, 1, 2]
         );
+    }
+
+    // ── F3/S1: shell windows on rewind points ───────────────────────────────
+
+    fn window(start: &str, at: i64) -> ShellWindow {
+        ShellWindow {
+            start_tree: start.into(),
+            end_tree: Some(format!("{start}-end")),
+            started_at: DateTime::from_timestamp(at, 0).unwrap(),
+            ended_at: Some(DateTime::from_timestamp(at + 1, 0).unwrap()),
+            scope: String::new(),
+            head_before: None,
+            head_after: None,
+            skipped: vec![SkippedPath {
+                path: "big.bin".into(),
+                reason: SkipReason::TooLarge,
+                end_only: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn f3_old_row_without_shell_fields_deserializes() {
+        // Pin (passes on 696f6671 too): a 1.0.50 row loads with no windows and no flag.
+        let row = r#"{"prompt_index":2,"created_at":"2026-12-01T00:00:00Z","file_snapshots":{}}"#;
+        let p: RewindPoint = serde_json::from_str(row).unwrap();
+        assert!(p.shell_windows.is_empty());
+        assert!(!p.shell_ran);
+        // A point with neither writes neither, so old readers see the old shape.
+        let json = serde_json::to_string(&RewindPoint::new(0)).unwrap();
+        assert!(
+            !json.contains("shell_windows") && !json.contains("shell_ran"),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn f3_unknown_fields_are_ignored_by_point_and_meta_readers() {
+        // Pin: no `deny_unknown_fields`, so an older Fuigo reading a newer row keeps working.
+        let row = r#"{"prompt_index":1,"created_at":"2026-12-01T00:00:00Z","file_snapshots":{},"future_field":[1]}"#;
+        let p: RewindPoint = serde_json::from_str(row).unwrap();
+        assert_eq!(p.prompt_index, 1);
+        let file = write_rewind_raw(&format!("{row}\n"));
+        assert_eq!(scan_rewind_point_metas(file.path()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn f3_shell_windows_round_trip_and_meta_counts_them() {
+        let mut p = point_with_files(3, &[("a.rs", "x")]);
+        p.shell_windows = vec![window("t1", 100), window("t2", 200)];
+        p.shell_ran = true;
+        let back: RewindPoint = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back.shell_windows, p.shell_windows);
+        assert!(back.shell_ran);
+        let file = write_rewind_file(&[p, point_with_files(4, &[])]);
+        let metas = scan_rewind_point_metas(file.path()).unwrap();
+        assert_eq!((metas[0].num_shell_windows, metas[0].shell_ran), (2, true));
+        assert_eq!((metas[1].num_shell_windows, metas[1].shell_ran), (0, false));
+    }
+
+    #[test]
+    fn f3_merge_concatenates_shell_windows_and_ors_shell_ran() {
+        let p0 = point_with_files(0, &[]);
+        let mut p1 = point_with_files(1, &[]);
+        p1.shell_windows = vec![window("a", 100)];
+        let mut p2 = point_with_files(2, &[]);
+        p2.shell_windows = vec![window("b", 200)];
+        p2.shell_ran = true;
+        let mut p3 = point_with_files(3, &[]);
+        p3.shell_windows = vec![window("c", 300)];
+        let merged = merge_rewind_points_from(vec![p0, p1, p2, p3], 2);
+        assert_eq!(merged.len(), 2);
+        let survivor = &merged[1];
+        assert_eq!(survivor.prompt_index, 1);
+        let starts: Vec<_> = survivor
+            .shell_windows
+            .iter()
+            .map(|w| w.start_tree.as_str())
+            .collect();
+        assert_eq!(starts, ["a", "b", "c"]);
+        assert!(survivor.shell_ran);
+    }
+
+    #[test]
+    fn f3_truncation_drops_windows_with_their_rows() {
+        let mut p0 = point_with_files(0, &[]);
+        p0.shell_windows = vec![window("keep", 100)];
+        let mut p1 = point_with_files(1, &[]);
+        p1.shell_windows = vec![window("drop", 200)];
+        p1.shell_ran = true;
+        let lines = truncate_rewind_points_lines(
+            vec![RewindPointsLine::Point(p0), RewindPointsLine::Point(p1)],
+            1,
+        );
+        assert_eq!(lines.len(), 1);
+        let RewindPointsLine::Point(p) = &lines[0] else {
+            panic!("damaged")
+        };
+        assert_eq!(p.shell_windows[0].start_tree, "keep");
     }
 
     #[test]

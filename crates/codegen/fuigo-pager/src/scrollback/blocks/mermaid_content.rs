@@ -275,6 +275,8 @@ pub(crate) enum AffordanceKind {
     CopySource,
     /// Copy the registered text verbatim (the `[Copy]` rows under code blocks and tables).
     CopyText,
+    /// Copy a table's registered TSV as an HTML table plus the TSV as its text (`[Copy as TSV]`, W-TUI-97).
+    CopyHtml,
 }
 
 /// One button in a diagram's affordance row, with its start column so the painted label and the click hit-rect can't drift.

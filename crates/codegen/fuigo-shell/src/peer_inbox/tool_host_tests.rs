@@ -26,8 +26,10 @@ impl PeerHost for Fake {
                     name: "<script>\u{202E}x".into(),
                     session_ref: "aaaaaaaa".into(),
                     relation: Relation::Peer,
+                    remote: None,
                 }],
                 more: false,
+                partial: false,
             })
         })
     }
@@ -207,6 +209,7 @@ mod p9b_conversation {
             name: String::new(),
             session_ref: format!("r{i}"),
             relation: fuigo_peer::host::Relation::Peer,
+            remote: None,
         };
         let local: Vec<_> = (0..64).map(row).collect();
         let remote: Vec<_> = (64..64 + 8 * 64).map(row).collect();
@@ -234,6 +237,7 @@ mod p9c_remote_attached {
             std::sync::Arc::new(|| fuigo_peer::OperatorKind::Human),
         );
         let req = || SendRequest {
+            pair: None,
             to: Address::new(H, "other", 1).unwrap(),
             message: "hi".into(),
             summary: None,
@@ -255,5 +259,102 @@ mod p9c_remote_attached {
         assert!(
             !matches!(h.send(req()).await, Err(PeerHostError::Unavailable(r)) if r == REMOTE_ATTACHED)
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn exact_remote_only_bounds_live_pages() {
+    use super::directory::PeerDirectory;
+    use super::xpeer::{Exchange, Route, VerifiedOrigin, exact_target};
+    use fuigo_peer::{HostId, Op, Reply, SessionRow};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    enum Pages {
+        Four,
+        Overflow,
+        Empty,
+        Timeout,
+        Conflict,
+    }
+    struct LiveRows(Pages, AtomicUsize);
+    impl Exchange for LiveRows {
+        fn exchange(&self, op: Op) -> HostFuture<'_, Option<Reply>> {
+            Box::pin(async move {
+                let Op::List { page } = op else {
+                    panic!("a list probe never sends")
+                };
+                self.1.fetch_add(1, Ordering::Relaxed);
+                if matches!(self.0, Pages::Timeout) {
+                    std::future::pending::<()>().await;
+                }
+                let row = SessionRow {
+                    address: Address::new(H, &format!("remote-{page}"), 1).unwrap(),
+                    name: "same".into(),
+                    session_ref: "ref".into(),
+                };
+                let (rows, more) = match self.0 {
+                    Pages::Four => (vec![row], page < 3),
+                    Pages::Overflow => (vec![row], true),
+                    Pages::Empty => (vec![], false),
+                    Pages::Conflict => (
+                        vec![
+                            SessionRow {
+                                name: "conflicting alias".into(),
+                                ..row.clone()
+                            },
+                            row,
+                        ],
+                        false,
+                    ),
+                    Pages::Timeout => unreachable!(),
+                };
+                Some(Reply::List { rows, more })
+            })
+        }
+    }
+
+    let home = HostId::new("fedcba9876543210fedcba9876543210").unwrap();
+    let target = Address::new(H, "remote-3", 1).unwrap();
+    for (number, pages, expected, requests) in [
+        (1, Pages::Four, Some((4, false)), 4),
+        (2, Pages::Overflow, Some((4, true)), 4),
+        (3, Pages::Empty, Some((0, false)), 1),
+        (4, Pages::Timeout, None, 1),
+        (5, Pages::Conflict, None, 1),
+    ] {
+        let directory = PeerDirectory::new(home.clone());
+        let exchange = Arc::new(LiveRows(pages, 0.into()));
+        let route = Route::fake(
+            VerifiedOrigin {
+                sub: [0; 16],
+                host: HostId::new(H).unwrap(),
+                pair: PairRef([number; 16]),
+                generation: 1,
+            },
+            "Remote",
+            exchange.clone(),
+        );
+        directory.machine_routes.install(Arc::clone(&route));
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            machine_rows(&directory, Arc::clone(&route)),
+        )
+        .await;
+        assert_eq!(
+            result
+                .ok()
+                .flatten()
+                .map(|(rows, partial)| (rows.len(), partial)),
+            expected
+        );
+        assert_eq!(exchange.1.load(Ordering::Relaxed), requests);
+        if matches!(exchange.0, Pages::Four | Pages::Overflow) {
+            assert_eq!(
+                exact_target(&route, &target).await,
+                matches!(exchange.0, Pages::Four)
+            );
+        }
     }
 }

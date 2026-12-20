@@ -198,6 +198,112 @@ fn write_tmux_buffer(text: &str) -> bool {
     result.is_ok()
 }
 
+/// A table as the clipboard's HTML flavour (W-TUI-97): structure plus escaped text, nothing else.
+///
+/// `rows` are the cells' plain text (header row first), the same strings the text copy uses.
+/// The only tags are `<table>`, `<tr>`, `<th>` (header row) and `<td>`, with no attributes, and every cell is an escaped
+/// text node, so a mail or chat client that reads the HTML has no markup to run and no URL to fetch.
+pub fn table_html(rows: &[Vec<String>]) -> String {
+    fn escape(text: &str, out: &mut String) {
+        for c in text.chars() {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&#39;"),
+                c => out.push(c),
+            }
+        }
+    }
+    let mut html = String::from("<table>");
+    for (i, row) in rows.iter().enumerate() {
+        let tag = if i == 0 { "th" } else { "td" };
+        html.push_str("<tr>");
+        for cell in row {
+            html.push_str(&format!("<{tag}>"));
+            escape(cell, &mut html);
+            html.push_str(&format!("</{tag}>"));
+        }
+        html.push_str("</tr>");
+    }
+    html.push_str("</table>");
+    html
+}
+
+/// Copy a table as HTML with `text` as its plain flavour (W-TUI-97).
+///
+/// `text` goes through the normal route first (toast, backup file, tmux, OSC 52). A local session then sets both
+/// flavours on the one clipboard handle (R-102); when that handle is unavailable or busy, the text copy stands.
+/// Over SSH only the text travels: OSC 52 carries no HTML.
+pub fn try_set_html(html: &str, text: &str) -> CopyDelivery {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(delivery) = test_support::capture_html(html, text) {
+        return delivery;
+    }
+    let delivery = copy_text_or_file(text);
+    if !is_remote()
+        && !is_container_no_display()
+        && let Err(e) = set_html_native(html, text)
+    {
+        tracing::debug!("HTML clipboard flavour not set ({e}); the text copy stands");
+    }
+    delivery
+}
+
+/// Off macOS the HTML flavour rides the `fuigo_shared` clipboard lease, the process's one arboard handle.
+#[cfg(not(target_os = "macos"))]
+fn set_html_native(html: &str, text: &str) -> anyhow::Result<()> {
+    fuigo_shared::clipboard::set_html(html, text)
+}
+
+/// macOS has no lease (text rides pbcopy), so the HTML flavour keeps one process-lifetime arboard handle.
+/// It is built off the UI thread within the lease's 2 s deadline; a failed or late build is cached.
+#[cfg(target_os = "macos")]
+fn set_html_native(html: &str, text: &str) -> anyhow::Result<()> {
+    static HANDLE: OnceLock<Option<std::sync::Mutex<arboard::Clipboard>>> = OnceLock::new();
+    let handle = HANDLE
+        .get_or_init(|| {
+            build_within(std::time::Duration::from_secs(2), arboard::Clipboard::new)
+                .map(std::sync::Mutex::new)
+        })
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("no clipboard handle"))?;
+    // R-107: the set runs on the shared deadline worker, so a hung pasteboard cannot freeze the UI; the text copy stands.
+    static WRITE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (html, text) = (html.to_owned(), text.to_owned());
+    fuigo_shared::clipboard::write_with_deadline(
+        &WRITE_GEN,
+        std::time::Duration::from_secs(2),
+        move |current| {
+            let Ok(mut clipboard) = handle.try_lock() else {
+                anyhow::bail!("clipboard handle busy");
+            };
+            if !current() {
+                anyhow::bail!("clipboard write superseded by a newer copy");
+            }
+            clipboard.set().html(&html, Some(&text))?;
+            Ok(())
+        },
+    )
+}
+
+/// Build a value on a worker thread and give up after `wait`; a late worker is abandoned (a leaked thread beats a frozen UI).
+#[cfg(any(target_os = "macos", test))]
+fn build_within<C: Send + 'static, E>(
+    wait: std::time::Duration,
+    build: impl FnOnce() -> Result<C, E> + Send + 'static,
+) -> Option<C> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("clipboard-html-init".to_owned())
+        .spawn(move || {
+            let _ = tx.send(build().ok());
+        })
+        .ok()?;
+    rx.recv_timeout(wait).ok().flatten()
+}
+
 /// Delegates to [`fuigo_shared::clipboard`], which uses `pbcopy`/`pbpaste` on macOS (avoiding AppKit GPU overhead) and `arboard` elsewhere.
 ///
 /// In tmux-backed environments, clipboard writes follow the full three-leg contract: native clipboard, tmux buffer, and OSC 52.
@@ -651,6 +757,10 @@ fn resolve_delivery(
 /// clipboard over SSH (notably Apple Terminal without `fuigo wrap`); a failed
 /// file write never fails a copy whose clipboard leg succeeded.
 pub fn copy_text_or_file(text: &str) -> CopyDelivery {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(delivery) = test_support::capture_text(text) {
+        return delivery;
+    }
     let clipboard = copy_text(text);
     let file = write_copy_fallback(text);
     match &file {
@@ -1174,8 +1284,58 @@ pub fn system_clipboard_get_image() -> Option<ImageData> {
 /// Tests exercise deferral by asserting the enqueued effect and then driving `complete_clipboard_attachment_paste` directly with a canned outcome.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
-    use super::{ClipboardProbeError, ClipboardTextReadError, ImageData};
+    use super::{ClipboardProbeError, ClipboardTextReadError, CopyDelivery, ImageData};
     use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static HTML_COPIES: RefCell<Option<Vec<(String, String)>>> = const { RefCell::new(None) };
+    }
+
+    /// Divert [`try_set_html`](super::try_set_html) on this thread into a capture list; nothing reaches the clipboard.
+    pub fn capture_html_copies() {
+        HTML_COPIES.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    }
+
+    /// The `(html, text)` pairs captured since [`capture_html_copies`]; ends the capture.
+    pub fn take_html_copies() -> Vec<(String, String)> {
+        HTML_COPIES.with(|c| c.borrow_mut().take().unwrap_or_default())
+    }
+
+    pub(super) fn capture_html(html: &str, text: &str) -> Option<CopyDelivery> {
+        HTML_COPIES.with(|c| {
+            c.borrow_mut().as_mut().map(|copies| {
+                copies.push((html.to_owned(), text.to_owned()));
+                CopyDelivery::File {
+                    path: std::path::PathBuf::from("captured"),
+                }
+            })
+        })
+    }
+
+    thread_local! {
+        static TEXT_COPIES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+
+    /// Divert [`copy_text_or_file`](super::copy_text_or_file) on this thread into a capture list; nothing reaches the clipboard or the backup file.
+    pub fn capture_text_copies() {
+        TEXT_COPIES.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    }
+
+    /// The texts captured since [`capture_text_copies`]; ends the capture.
+    pub fn take_text_copies() -> Vec<String> {
+        TEXT_COPIES.with(|c| c.borrow_mut().take().unwrap_or_default())
+    }
+
+    pub(super) fn capture_text(text: &str) -> Option<CopyDelivery> {
+        TEXT_COPIES.with(|c| {
+            c.borrow_mut().as_mut().map(|copies| {
+                copies.push(text.to_owned());
+                CopyDelivery::File {
+                    path: std::path::PathBuf::from("captured"),
+                }
+            })
+        })
+    }
 
     pub(super) type AttachmentProbeResult =
         Result<(Option<ImageData>, Option<String>), ClipboardProbeError>;
@@ -1342,6 +1502,51 @@ pub use test_support::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// W-TUI-97: the table HTML is bare table tags around escaped text; a cell's markup, image or link is inert text.
+    /// R-102: the macOS handle build is bounded: a stuck build gives no handle within the deadline, a quick one is kept.
+    #[test]
+    fn r102_html_handle_build_is_bounded() {
+        let started = std::time::Instant::now();
+        let stuck: Option<u8> = build_within(std::time::Duration::from_millis(50), || {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            Ok::<u8, ()>(1)
+        });
+        assert!(stuck.is_none(), "a stuck build gives no handle");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "no hang"
+        );
+        let quick = build_within(std::time::Duration::from_secs(2), || Ok::<u8, ()>(7));
+        assert_eq!(quick, Some(7));
+        let failed = build_within(std::time::Duration::from_secs(2), || Err::<u8, ()>(()));
+        assert_eq!(failed, None);
+    }
+
+    #[test]
+    fn w_tui_97_table_html_is_escaped_text_in_bare_tags() {
+        let rows = vec![
+            vec!["name".to_string(), "note".to_string()],
+            vec![
+                "<img src=\"https://x.example/?c=S\">".to_string(),
+                "t (https://x.example) & 'q'".to_string(),
+            ],
+        ];
+        let html = table_html(&rows);
+        assert_eq!(
+            html,
+            "<table><tr><th>name</th><th>note</th></tr><tr><td>&lt;img src=&quot;https://x.example/?c=S&quot;&gt;</td>\
+             <td>t (https://x.example) &amp; &#39;q&#39;</td></tr></table>"
+        );
+        assert!(!html.contains("<img") && !html.contains("<a") && !html.contains("href"));
+        // Only the four table tags, never an attribute.
+        let tags: std::collections::BTreeSet<&str> = html
+            .split('<')
+            .skip(1)
+            .map(|t| t.split('>').next().unwrap().trim_start_matches('/'))
+            .collect();
+        assert_eq!(tags, ["table", "td", "th", "tr"].into_iter().collect());
+    }
     use crate::terminal::{
         ByobuBackend, EmbeddedEditor, MultiplexerKind, TerminalContext, TerminalName,
         TmuxClientMeta,

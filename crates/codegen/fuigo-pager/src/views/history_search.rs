@@ -173,7 +173,8 @@ fn build_items(items: Vec<String>) -> Vec<(String, Utf32String)> {
         .into_iter()
         .filter(|s| !s.is_empty())
         .map(|s| {
-            let u = Utf32String::from(s.as_str());
+            let u =
+                Utf32String::from(fuigo_tty_utils::scrub_unsafe_display(&s, Some(' ')).as_ref());
             (s, u)
         })
         .collect()
@@ -777,6 +778,16 @@ mod tests {
         // Opens with the most-recent prompt (bottom) selected.
         assert_eq!(state.selected, 2);
         assert_eq!(state.selected_text(), Some("alpha"));
+    }
+
+    #[test]
+    fn history_matches_visible_text_but_accepts_original_prompt() {
+        let prompt = "\x1b[31m界\nred\x1b[0m";
+        let mut state = HistorySearchState::default();
+        activate_and_poll(&mut state, &entries(&[prompt]), "");
+        query_and_poll(&mut state, "red");
+        assert_eq!(state.result_at(0).unwrap().indices, [2, 3, 4]);
+        assert_eq!(state.selected_text(), Some(prompt));
     }
 
     #[test]

@@ -11,7 +11,7 @@ const DEFAULT_EARLY_INVALIDATION_SECS: u64 = 300; // 5 minutes
 /// Legacy auth.json scope key. Fallback for old devbox auth files.
 pub(super) const LEGACY_SCOPE: &str = "https://accounts.x.ai/sign-in";
 
-/// auth.json scope key for plain API key auth (desktop login, `fuigo login --api-key`).
+/// auth.json scope key for plain API key auth (desktop login, `fuigo login --provider flux`).
 pub(super) const API_KEY_SCOPE: &str = "fuigo::api_key";
 
 const BLOCKED_REASON_NO_LOGS: &str = "BLOCKED_REASON_NO_LOGS";
@@ -35,7 +35,7 @@ pub enum AuthMode {
     Oidc,
     /// External auth provider binary
     External,
-    /// Plain API key (e.g. from fuigo-desktop login or `fuigo login --api-key`)
+    /// Plain API key (e.g. from fuigo-desktop login or `fuigo login --provider flux`)
     ApiKey,
 }
 

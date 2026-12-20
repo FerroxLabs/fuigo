@@ -145,6 +145,9 @@ impl RestartActions for E2eActions {
     fn push_status(&self, payload: &McpServerStatusPayload) {
         self.pushes.borrow_mut().push(payload.clone());
     }
+    async fn park_deferred(&self, _server: &str, _cooling: bool) -> bool {
+        false
+    }
     async fn is_http_server_configured(&self, server: &str) -> bool {
         self.http_configured.borrow().contains(server)
     }

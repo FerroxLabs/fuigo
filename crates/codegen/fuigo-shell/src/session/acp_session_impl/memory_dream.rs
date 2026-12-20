@@ -56,22 +56,36 @@ impl SessionActor {
     ) -> Result<(), String> {
         use fuigo_tools::implementations::memory::{MEMORY_GET_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME};
 
-        bridge
-            .register_mcp_tools(
-                MEMORY_SEARCH_TOOL_NAME.to_owned(),
-                fuigo_tools::implementations::memory::search_tool::MemorySearchImpl,
-                None,
-            )
-            .await
-            .map_err(|e| format!("failed to register memory_search: {e}"))?;
-        bridge
-            .register_mcp_tools(
-                MEMORY_GET_TOOL_NAME.to_owned(),
-                fuigo_tools::implementations::memory::get_tool::MemoryGetImpl,
-                None,
-            )
-            .await
-            .map_err(|e| format!("failed to register memory_get: {e}"))?;
+        if self
+            .agent
+            .borrow()
+            .definition()
+            .permits_memory(MEMORY_SEARCH_TOOL_NAME)
+        {
+            bridge
+                .register_mcp_tools(
+                    MEMORY_SEARCH_TOOL_NAME.to_owned(),
+                    fuigo_tools::implementations::memory::search_tool::MemorySearchImpl,
+                    None,
+                )
+                .await
+                .map_err(|e| format!("failed to register memory_search: {e}"))?;
+        }
+        if self
+            .agent
+            .borrow()
+            .definition()
+            .permits_memory(MEMORY_GET_TOOL_NAME)
+        {
+            bridge
+                .register_mcp_tools(
+                    MEMORY_GET_TOOL_NAME.to_owned(),
+                    fuigo_tools::implementations::memory::get_tool::MemoryGetImpl,
+                    None,
+                )
+                .await
+                .map_err(|e| format!("failed to register memory_get: {e}"))?;
+        }
         Ok(())
     }
 

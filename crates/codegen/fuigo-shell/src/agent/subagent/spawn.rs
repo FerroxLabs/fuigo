@@ -349,6 +349,15 @@ pub(crate) fn will_wake_for(completion: &ChildCompletion<ShellCompletionData>) -
     should_auto_wake_subagent(AutoWakeInputs::from_completion(completion))
         && completion.disposition.should_surface
 }
+/// The scope of the run that completed. Read from its request, not looked up by subagent id: a wake may have rebound the id
+/// by the time the completion is presented.
+fn completed_run_scope(request: &SubagentRequest) -> crate::session::prompt_scope::PromptScope {
+    crate::session::prompt_scope::subagent_run_scope(
+        &request.parent_session_id,
+        request.parent_prompt_id.as_deref(),
+        request.runtime_overrides.origin_prompt_id.as_deref(),
+    )
+}
 pub(crate) fn present_child_completion(
     completion: ChildCompletion<ShellCompletionData>,
     gateway: &GatewaySender,
@@ -361,7 +370,7 @@ pub(crate) fn present_child_completion(
         disposition: _,
     } = completion;
     if completion_data.spawned_notification_emitted || request.run_in_background {
-        emit_subagent_notification(
+        emit_scoped_subagent_notification(
             gateway,
             &request.parent_session_id,
             SessionUpdate::SubagentFinished {
@@ -377,6 +386,7 @@ pub(crate) fn present_child_completion(
                 will_wake,
             },
             completion_data.parent_cmd_tx.as_ref(),
+            Some(completed_run_scope(&request)),
         );
     }
     if will_wake {
@@ -502,6 +512,7 @@ pub(crate) fn inject_subagent_completed_prompt(params: InjectParams) {
     let prompt_blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(wrapped))];
     if cmd_tx
         .send(SessionCommand::Prompt {
+            peer_terminal: None,
             prompt_id: prompt_id.clone(),
             prompt_blocks,
             prompt_mode: crate::session::plan_mode::PromptMode::Agent,
@@ -515,6 +526,7 @@ pub(crate) fn inject_subagent_completed_prompt(params: InjectParams) {
             admission: None,
             origin: crate::session::PromptOrigin::SubagentCompleted {
                 subagent_id: subagent_id.to_string(),
+                origin_prompt_id: completed_run_scope(request).origin_prompt_id,
             },
             tool_overrides_update: None,
             respond_to,
@@ -542,14 +554,9 @@ pub(crate) fn inject_subagent_completed_prompt(params: InjectParams) {
 pub(crate) fn emit_subagent_notification(
     gateway: &GatewaySender,
     parent_session_id: &str,
-    mut update: SessionUpdate,
+    update: SessionUpdate,
     parent_cmd_tx: Option<&mpsc::UnboundedSender<SessionCommand>>,
 ) {
-    // P70b display sink: this rail goes to the client and to the parent's `updates.jsonl` without passing through
-    // the session's notification helpers. A child's failure text has credentials sent upstream replaced here.
-    update.scrub_sent_credentials();
-    let mut meta = None;
-    crate::util::event_id::ensure_event_id_meta(parent_session_id, &mut meta);
     // Prompt scope (1.0.48, WF-5): a subagent's frames carry the parent prompt bound at its spawn, whichever task sends
     // them; one not bound yet (its spawn notice, sent in the spawning turn) takes the sending task's scope at the gateway.
     let subagent_id = match &update {
@@ -558,10 +565,25 @@ pub(crate) fn emit_subagent_notification(
         | SessionUpdate::SubagentFinished { subagent_id, .. } => Some(subagent_id.as_str()),
         _ => None,
     };
-    if let Some(scope) = subagent_id.and_then(|id| {
+    let scope = subagent_id.and_then(|id| {
         crate::session::prompt_scope::registry_for_session(parent_session_id)?
             .scope_of(&crate::session::prompt_scope::subagent_work_id(id))
-    }) {
+    });
+    emit_scoped_subagent_notification(gateway, parent_session_id, update, parent_cmd_tx, scope);
+}
+fn emit_scoped_subagent_notification(
+    gateway: &GatewaySender,
+    parent_session_id: &str,
+    mut update: SessionUpdate,
+    parent_cmd_tx: Option<&mpsc::UnboundedSender<SessionCommand>>,
+    scope: Option<crate::session::prompt_scope::PromptScope>,
+) {
+    // P70b display sink: this rail goes to the client and to the parent's `updates.jsonl` without passing through
+    // the session's notification helpers. A child's failure text has credentials sent upstream replaced here.
+    update.scrub_sent_credentials();
+    let mut meta = None;
+    crate::util::event_id::ensure_event_id_meta(parent_session_id, &mut meta);
+    if let Some(scope) = scope {
         scope.stamp(meta.get_or_insert_with(Default::default));
     }
     let notification = SessionNotification {

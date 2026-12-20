@@ -2632,13 +2632,46 @@ fn only_lasting_smoke_failures_latch_the_version() {
     assert!(SmokeTestFailure::Spawn("os error 8".into()).latches_start_failure());
     assert!(!SmokeTestFailure::Timeout.latches_start_failure());
     assert!(!SmokeTestFailure::SpawnBusy("Text file busy".into()).latches_start_failure());
+    assert!(
+        !SmokeTestFailure::WrongVersion {
+            found: "fuigo 1.0.49".into()
+        }
+        .latches_start_failure()
+    );
+}
+
+/// W-SEC-14: `--version` must print the expected version (a leading `v` ignored) as a whole token.
+#[cfg(unix)]
+#[tokio::test]
+async fn w_sec_14_smoke_test_checks_the_reported_version() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("fake");
+    std::fs::write(
+        &bin,
+        "#!/bin/sh\nprintf 'fuigo 1.0.50 (abc1234) [stable]\\n\\033[2J'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    smoke_test_binary(&bin, "1.0.50").await.unwrap();
+    smoke_test_binary(&bin, "v1.0.50").await.unwrap();
+    match smoke_test_binary(&bin, "1.0.5").await {
+        Err(SmokeTestFailure::WrongVersion { found }) => {
+            assert!(found.starts_with("fuigo 1.0.50"), "{found}");
+            assert!(
+                !found.contains('\u{1b}'),
+                "control characters are dropped: {found:?}"
+            );
+        }
+        other => panic!("a prefix is not the version: {other:?}"),
+    }
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn smoke_test_of_a_missing_binary_is_a_latching_spawn_failure() {
     let dir = tempfile::tempdir().unwrap();
-    let err = smoke_test_binary(&dir.path().join("nope"))
+    let err = smoke_test_binary(&dir.path().join("nope"), "1.0.50")
         .await
         .expect_err("missing binary cannot start");
     assert!(matches!(err, SmokeTestFailure::Spawn(_)), "{err:?}");
@@ -2786,4 +2819,111 @@ async fn l24_a_missing_digest_error_names_the_file_to_publish() {
         "{msg}"
     );
     assert!(msg.contains("RELEASE.md"), "{msg}");
+}
+
+/// R-96 (1): under a group-writable umask the staging dir is still `0700`, and a group-writable parent of ours is
+/// tightened. The check runs in a child test process so the umask never leaks into parallel tests.
+#[cfg(unix)]
+#[test]
+fn r96_staging_dir_is_private_under_a_group_writable_umask() {
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 002 && exec \"$0\" --ignored --test-threads=1 r96_staging_dir_mode_in_child",
+        ])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "child run failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "run by r96_staging_dir_is_private_under_a_group_writable_umask under umask 002"]
+async fn r96_staging_dir_mode_in_child() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    // Proof the umask is group-writable: a plain directory gets 0775.
+    let downloads = dir.path().join("downloads");
+    std::fs::create_dir(&downloads).unwrap();
+    let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&downloads), 0o775);
+    let staged = staging_path(&downloads.join("fuigo-1.2.3")).await.unwrap();
+    assert_eq!(
+        mode(staged.parent().unwrap()),
+        0o700,
+        "staging dir must be 0700"
+    );
+    assert_eq!(
+        mode(&downloads),
+        0o755,
+        "a group-writable parent of ours loses its group/other write bits"
+    );
+}
+
+/// R-96 follow-up: root may stage under a parent another user owns (`sudo fuigo update` with a kept HOME, root in a
+/// container); a non-root caller still may not.
+#[cfg(unix)]
+#[test]
+fn r96_root_may_stage_under_a_parent_it_does_not_own() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    // As root, hand the parent to another uid; as anyone else the chown fails and the owner is already not root.
+    let _ = std::os::unix::fs::chown(dir.path(), Some(54_321), None);
+    let owner = std::fs::metadata(dir.path()).unwrap().uid();
+    assert_ne!(owner, 0, "the parent must be owned by a non-root uid");
+    secure_staging_parent_as(dir.path(), Some(0)).expect("root skips the owner check");
+    let err = secure_staging_parent_as(dir.path(), Some(owner + 1)).unwrap_err();
+    assert!(err.to_string().contains("not owned by you"), "{err}");
+}
+
+/// R-96 (1)(2): a taken staging name (a leftover dir, a file, or a planted symlink) is skipped, never used or
+/// deleted, and the next free name is created instead of failing the update.
+#[cfg(unix)]
+#[tokio::test]
+async fn r96_staging_skips_taken_names_and_never_uses_a_planted_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("fuigo-1.2.3");
+    let elsewhere = tempfile::tempdir().unwrap();
+    // Learn this process's next sequence number from one name, then take the next few names.
+    let probe = unique_temp_sibling(&dest, "tmp");
+    let probe = probe.file_name().unwrap().to_string_lossy().into_owned();
+    let prefix = format!("fuigo-1.2.3.{}-", std::process::id());
+    let seq: u64 = probe
+        .strip_prefix(&prefix)
+        .and_then(|s| s.strip_suffix(".tmp"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut planted = Vec::new();
+    for (i, n) in (seq + 1..=seq + 9).enumerate() {
+        let p = dir.path().join(format!("{prefix}{n}.tmp"));
+        match i % 3 {
+            0 => std::fs::create_dir(&p).unwrap(),
+            1 => std::fs::write(&p, b"leftover").unwrap(),
+            _ => std::os::unix::fs::symlink(elsewhere.path(), &p).unwrap(),
+        }
+        planted.push(p);
+    }
+    let staged = staging_path(&dest).await.unwrap();
+    let staging_dir = staged.parent().unwrap().to_path_buf();
+    assert!(!planted.contains(&staging_dir), "a planted entry was used");
+    assert!(
+        std::fs::symlink_metadata(&staging_dir).unwrap().is_dir(),
+        "staging dir must be a real directory"
+    );
+    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    for p in &planted {
+        assert!(
+            std::fs::symlink_metadata(p).is_ok(),
+            "{} was removed",
+            p.display()
+        );
+    }
 }

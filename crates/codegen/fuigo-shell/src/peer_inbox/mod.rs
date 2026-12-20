@@ -12,7 +12,7 @@ mod conn;
 mod conn_tests;
 #[cfg(unix)]
 mod dial;
-mod directory;
+pub(crate) mod directory;
 mod dirs;
 pub(crate) mod driver;
 #[allow(
@@ -73,6 +73,9 @@ mod win_pipe;
 mod win_policy;
 #[cfg(windows)]
 mod win_watch;
+pub(crate) mod xpeer;
+#[cfg(test)]
+pub(crate) mod xpeer_tests;
 
 #[cfg(unix)]
 pub(crate) use inbox::{PeerInbox, StartOptions};

@@ -8,8 +8,8 @@ use crate::headless::{HeadlessDenial, attach_result_usage};
 use fuigo_shell::extensions::notification::ResponseUsage;
 
 use super::{
-    Lifecycle, Reducer, StreamEvent, TurnEnd, attach_structured_output, to_line,
-    tool_call_status_wire,
+    IDLE_SUBAGENTS_KEPT, Lifecycle, Reducer, StreamEvent, TurnEnd, attach_structured_output,
+    to_line, tool_call_status_wire,
 };
 
 /// `streaming-json` per-response `usage` line (camelCase keys).
@@ -122,6 +122,10 @@ struct AcpEndLine<'a> {
 pub(crate) struct AcpReducer {
     /// The denial record (`HeadlessDenial::wire_record`) for the terminal line, when one was latched.
     permission_denied: Option<Value>,
+    /// Subagent session to the tool call that started it.
+    subagent_calls: std::collections::HashMap<String, String>,
+    /// The finished ones of `subagent_calls`, oldest first.
+    finished_subagents: std::collections::VecDeque<String>,
 }
 
 impl AcpReducer {
@@ -199,6 +203,52 @@ impl Reducer for AcpReducer {
         vec![to_line(&line)]
     }
 
+    fn subagent_spawned(
+        &mut self,
+        child: &str,
+        call: Option<&str>,
+        _model: Option<&str>,
+    ) -> Vec<Value> {
+        if let Some(call) = call {
+            self.finished_subagents.retain(|c| c != child);
+            self.subagent_calls.insert(child.into(), call.into());
+        }
+        Vec::new()
+    }
+
+    /// Only a subagent's tool calls are printed, so a log of what the run did stays whole: its text is the main agent's
+    /// tool result, and a script that joins the `text` lines must get the main answer.
+    fn subagent_event(&mut self, child: &str, event: StreamEvent) -> Vec<Value> {
+        if !matches!(
+            event,
+            StreamEvent::ToolCall(_) | StreamEvent::ToolCallUpdate(_)
+        ) {
+            return Vec::new();
+        }
+        let mut lines = self.reduce(event);
+        for line in &mut lines {
+            line["subagentSessionId"] = child.into();
+            if let Some(call) = self.subagent_calls.get(child) {
+                line["parentToolCallId"] = call.as_str().into();
+            }
+        }
+        lines
+    }
+
+    fn subagent_finished(&mut self, child: &str, _completed: bool) -> Vec<Value> {
+        if self.subagent_calls.contains_key(child)
+            && !self.finished_subagents.iter().any(|c| c == child)
+        {
+            self.finished_subagents.push_back(child.into());
+        }
+        while self.finished_subagents.len() > IDLE_SUBAGENTS_KEPT {
+            if let Some(oldest) = self.finished_subagents.pop_front() {
+                self.subagent_calls.remove(&oldest);
+            }
+        }
+        Vec::new()
+    }
+
     fn max_turns(&mut self) -> Vec<Value> {
         vec![to_line(&AcpLine::MaxTurnsReached)]
     }
@@ -259,6 +309,27 @@ fn acp_lifecycle_line(l: Lifecycle) -> AcpLine {
         Lifecycle::MemoryFlushCompleted { result, path } => {
             AcpLine::MemoryFlushCompleted { result, path }
         }
+    }
+}
+
+#[cfg(test)]
+mod subagent_tests {
+    use super::*;
+
+    #[test]
+    fn hundreds_of_finished_subagents_leave_a_bounded_map() {
+        let mut r = AcpReducer::default();
+        r.subagent_spawned("running", Some("call-r"), None);
+        for i in 0..500 {
+            let child = format!("kid-{i}");
+            r.subagent_spawned(&child, Some("call"), None);
+            r.subagent_finished(&child, true);
+            r.subagent_finished(&child, true);
+        }
+        assert_eq!(r.finished_subagents.len(), IDLE_SUBAGENTS_KEPT);
+        assert_eq!(r.subagent_calls.len(), IDLE_SUBAGENTS_KEPT + 1);
+        assert!(r.subagent_calls.contains_key("running"));
+        assert!(r.subagent_calls.contains_key("kid-499"));
     }
 }
 

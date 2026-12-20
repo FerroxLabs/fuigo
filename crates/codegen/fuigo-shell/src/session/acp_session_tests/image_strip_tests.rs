@@ -30,7 +30,7 @@ fn conversation_has_image(conv: &[ConversationItem], url: &str) -> bool {
     })
 }
 
-async fn seed_image(actor: &SessionActor, url: &str) {
+pub(super) async fn seed_image(actor: &SessionActor, url: &str) {
     actor
         .chat_state_handle
         .push_user_message(user_with_image(url));
@@ -85,7 +85,7 @@ async fn wait_for_conversation(
     }
 }
 
-fn own_request(actor: &SessionActor, request_id: &RequestId) {
+pub(super) fn own_request(actor: &SessionActor, request_id: &RequestId) {
     let (tx, _rx) = tokio::sync::oneshot::channel();
     actor
         .turn_stream_drained
@@ -93,7 +93,7 @@ fn own_request(actor: &SessionActor, request_id: &RequestId) {
         .insert(request_id.clone(), Some(tx));
 }
 
-fn completed_event(request_id: &RequestId) -> SamplingEvent {
+pub(super) fn completed_event(request_id: &RequestId) -> SamplingEvent {
     SamplingEvent::Completed {
         request_id: request_id.clone(),
         response: Box::new(ConversationResponse {
@@ -132,7 +132,11 @@ fn failed_info() -> fuigo_sampler::SamplingErrorInfo {
     }
 }
 
-fn images_stripped(request_id: &RequestId, urls: &[&str], reason: StripReason) -> SamplingEvent {
+pub(super) fn images_stripped(
+    request_id: &RequestId,
+    urls: &[&str],
+    reason: StripReason,
+) -> SamplingEvent {
     SamplingEvent::ImagesStripped {
         request_id: request_id.clone(),
         stripped_urls: urls.iter().map(|u| Arc::<str>::from(*u)).collect(),
@@ -650,6 +654,7 @@ async fn pending_strip_bound_preserves_detached_and_new_url_entries() {
                             urls: Vec::new(),
                             timed_out: true,
                             applying: false,
+                            scope: None,
                         },
                     );
                 }
@@ -717,6 +722,7 @@ async fn timed_out_strip_survives_when_images_stripped_is_still_queued() {
                             urls: vec![PERSIST_GATE_IMAGE_URI.into()],
                             timed_out: false,
                             applying: false,
+                            scope: None,
                         },
                     );
                 }

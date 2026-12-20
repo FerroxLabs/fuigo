@@ -7,7 +7,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::animation::{Animation, NEEDS_INPUT_BLINK_DIVISOR, PaintedAnimations, SPINNER_DIVISOR};
 use super::layout::{MIN_DASHBOARD_WIDTH, compute_layout};
-use super::row::{DashboardRow, RowBadge, build_rows_with_roster, build_rows_with_workspace};
+use super::row::{DashboardRow, RowBadge};
 use super::state::{
     DashboardRowId, DashboardState, Filter, Focusable, Grouping, LocationPickerState, RenameDraft,
     RowState, SectionKey,
@@ -113,22 +113,35 @@ pub fn render_dashboard(
     // Blank rows between the last list row and the dispatch input, and trailing whitespace past short row content, are the usual cases
     buf.set_style(area, ratatui::style::Style::default().bg(theme.bg_base));
 
-    let home = cached_home();
-    let rows = if workspace_dashboard_enabled {
-        let provisional =
-            crate::app::workspace_sync::provisional_agent_ids(agents, workspace_snapshot);
-        build_rows_with_workspace(agents, workspace_snapshot, &provisional, home)
-    } else {
-        build_rows_with_roster(
-            agents,
-            &state.pinned,
-            &state.reorder,
-            state.grouping,
-            &state.filter,
-            home,
-            roster,
-        )
-    };
+    let rows = state.rows(
+        agents,
+        roster,
+        workspace_dashboard_enabled,
+        workspace_snapshot,
+    );
+    state.changes = rows
+        .iter()
+        .filter_map(|row| {
+            let id = match &row.id {
+                DashboardRowId::TopLevel(id) => {
+                    agents.get(id)?.session.session_id.as_ref()?.to_string()
+                }
+                DashboardRowId::Roster { session_id }
+                | DashboardRowId::Workspace { session_id } => session_id.clone(),
+                DashboardRowId::Subagent { .. } => return None,
+            };
+            let change = state.remote_row(&row.id).map_or_else(
+                || {
+                    row.last_change_at
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as i64
+                },
+                |remote| remote.entry.last_change_unix_ms,
+            );
+            Some((row.id.clone(), (id, change)))
+        })
+        .collect();
     // Chat-conversation roster rows can't be deleted from the dashboard yet; record them so the `[✗]` button and the Ctrl+X arm both skip them
     state.conversation_row_ids = if workspace_dashboard_enabled {
         Default::default()
@@ -152,6 +165,9 @@ pub fn render_dashboard(
     // In popup mode we paint ONLY a compact dashboard banner at the top (rows in a bordered panel), and the popup fills the rest
     // The dashboard's header, dispatch input, footer, and bottom margin are all skipped; the attached agent carries its own equivalents
     if state.attached_agent.is_some() {
+        if let Some(panel) = state.peek.as_mut() {
+            panel.painted_options = None;
+        }
         state.peek_close_rect = None;
         state.slash_dropdown_items_area = None;
         state.slash_dropdown_hit = Default::default();
@@ -250,8 +266,23 @@ pub fn render_dashboard(
     }
 
     ensure_peek_viewport_lifecycle(state, agents);
+    state.tail_page = 0;
+    let remote_peek = !state.search_mode
+        && state.selected_remote().is_some_and(|r| r.pid.is_some())
+        && (state.list_focused || state.dispatch.text().is_empty())
+        && area.height > 8;
+    if remote_peek {
+        let alloc = super::layout::allocate_peek(area.height, fixed, 41, 4);
+        layout = super::layout::compute_layout_with_peek_box(area, alloc.peek_box_h.max(3));
+    }
+    state.note_peek(if remote_peek || state.peek.is_some() {
+        state.selected.clone()
+    } else {
+        None
+    });
 
-    if state.peek.is_none() && area.height > 8 && !state.dispatch.text().is_empty() {
+    if !remote_peek && state.peek.is_none() && area.height > 8 && !state.dispatch.text().is_empty()
+    {
         let rows = dispatch_text_rows(state, layout.dispatch.width, area.height);
         if rows > 1 {
             layout = super::layout::compute_layout_with_dispatch(area, false, rows);
@@ -262,8 +293,29 @@ pub fn render_dashboard(
     render_header(buf, layout.header, &theme, &rows, state, upgrade_cta);
 
     // Body: key off visible rows (local agents and roster), not the local map alone
+    state.search_past = None;
     if rows.is_empty() {
-        if state.filter.is_active() {
+        state.row_rects.clear();
+        state.row_delete_rects.clear();
+        state.section_rects.clear();
+        if state.search_mode && !state.dispatch.text().trim().is_empty() && layout.list.area() > 0 {
+            let rect = Rect {
+                height: 1,
+                ..layout.list
+            };
+            let label = format!(
+                "Search past sessions for '{}'",
+                state.dispatch.text().trim()
+            );
+            buf.set_stringn(
+                rect.x,
+                rect.y,
+                label,
+                rect.width as usize,
+                Style::default().fg(theme.accent_user),
+            );
+            state.search_past = Some(rect);
+        } else if state.filter.is_active() {
             render_no_match(buf, layout.list, &theme, &state.filter);
         } else {
             render_empty_state(buf, layout.list, &theme, dashboard_sessions_loading);
@@ -283,7 +335,16 @@ pub fn render_dashboard(
 
     // Peek REPLACES the dispatch input when active (a single rounded box at the same screen position, instead of a separate panel floating above it)
     // When peek is closed, the dispatch input renders normally
-    let dispatch_cursor = if peek_active {
+    let mut option_rows = None;
+    let dispatch_cursor = if remote_peek {
+        state.dispatch_rect = None;
+        state.peek_reply_rect = None;
+        state.peek_tail_rect = None;
+        state.slash_dropdown_items_area = None;
+        state.file_search_dropdown_items_area = None;
+        render_remote_peek(buf, layout.dispatch, &theme, state);
+        None
+    } else if peek_active {
         // Peek has no in-box close button
         // `render_peek_panel` returns the `❯ reply` caret position so the terminal cursor parks in the live reply input
         // It also returns the reply row's rect, recorded for click-to-focus and drag-selection mouse routing
@@ -345,6 +406,7 @@ pub fn render_dashboard(
         } else {
             Default::default()
         };
+        option_rows = render.option_rows;
         state.peek_reply_rect = render.reply_rect;
         // Record the live tail's geometry and painted cells for drag selection, and paint the current selection over it
         state.peek_tail_rect = render.tail_rect;
@@ -405,6 +467,9 @@ pub fn render_dashboard(
         cursor
     };
 
+    if remote_peek || peek_active {
+        paint_dispatch_feedback_badge(buf, layout.dispatch, &theme, state.error_toast.as_deref());
+    }
     // Footer.
     render_footer(
         buf,
@@ -417,6 +482,8 @@ pub fn render_dashboard(
         pending_hint,
     );
 
+    // A modal return below leaves no proof that the peek was visible.
+    let previous = state.peek.as_mut().and_then(|p| p.painted_options.take());
     // Cheatsheet modal paints LAST so it overlays everything: the row list, the dispatch widget, the footer hints
     // The modal lives on `DashboardState` (mirrors `agent_view`'s `active_modal`)
     // When None, nothing paints and the regular cursor logic below proceeds
@@ -464,6 +531,16 @@ pub fn render_dashboard(
         return None;
     }
 
+    if let Some(panel) = state.peek.as_mut()
+        && panel.request_id.is_some()
+        && let Some(rows) = option_rows
+    {
+        panel.painted_options = Some(
+            previous
+                .filter(|(r, _)| *r == rows)
+                .unwrap_or_else(|| (rows, std::time::Instant::now())),
+        );
+    }
     // An active rename replaces the dispatch caret with its row-local editor caret.
     if let Some(pos) = rename_cursor_pos(state, &rows) {
         return Some(pos);
@@ -2125,6 +2202,7 @@ fn render_row(
         && !row.id.is_subagent()
         && !row.id.is_workspace()
         && row.state.allows_delete()
+        && state.remote_row(&row.id).is_none()
         && !state.row_is_conversation(&row.id)
         && (state.hovered_row.as_ref() == Some(&row.id) || armed_delete == Some(&row.id));
     let delete_label = crate::glyphs::ballot_x_button();
@@ -2170,6 +2248,17 @@ fn render_row(
 
     // Title text: `{label}` (bright), then ` · {subtitle}` (dim), then optional `[badge]` chips for failed / pinned
     // The text is trimmed to fit between the icon and the age column
+    let content_start_x = if state.unread(row) && content_start_x + 2 < right_x {
+        buf.set_string(
+            content_start_x,
+            title_y,
+            "● ",
+            Style::default().bg(bg).fg(theme.accent_assistant),
+        );
+        content_start_x + 2
+    } else {
+        content_start_x
+    };
     let title_avail = right_x.saturating_sub(content_start_x).saturating_sub(2);
     let mut cx = content_start_x;
     if title_avail > 0 {
@@ -2500,6 +2589,7 @@ fn render_narrow_rows(
                 && !row.id.is_subagent()
                 && !row.id.is_workspace()
                 && row.state.allows_delete()
+                && state.remote_row(&row.id).is_none()
                 && !state.row_is_conversation(&row.id)
                 && (hovered || armed_here);
             let delete_label = crate::glyphs::ballot_x_button();
@@ -2507,14 +2597,27 @@ fn render_narrow_rows(
             let label_budget = body_width
                 .saturating_sub(chrome)
                 .saturating_sub(if show_delete { delete_w + 1 } else { 0 });
-            let label = truncate_str(&row.label, label_budget as usize);
-            let line = format!("{marker} {indent}{icon} {label}");
+            let dot = if state.unread(row) && label_budget > 2 {
+                "● "
+            } else {
+                ""
+            };
+            let label = truncate_str(&row.label, label_budget as usize - dot.width());
+            let line = format!("{marker} {indent}{icon} {dot}{label}");
             buf.set_string(
                 area.x,
                 y,
                 line,
                 Style::default().fg(theme.text_primary).bg(bg),
             );
+            if !dot.is_empty() {
+                buf.set_string(
+                    area.x + chrome,
+                    y,
+                    dot,
+                    Style::default().fg(theme.accent_assistant).bg(bg),
+                );
+            }
             if show_delete && body_width > chrome + delete_w {
                 let dx = area.x + body_width.saturating_sub(delete_w);
                 let fg = if state.hovered_delete.as_ref() == Some(&row.id) || armed_here {
@@ -2549,6 +2652,50 @@ fn render_narrow_rows(
 }
 
 /// Rendered when agents exist but the filter has hidden every row.
+/// Remote permissions stay in the owning window. This panel has no reply widget or selectable options.
+fn render_remote_peek(buf: &mut Buffer, area: Rect, theme: &Theme, state: &mut DashboardState) {
+    use ratatui::widgets::{Block, Borders, Widget};
+    let Some(remote) = state.selected_remote() else {
+        return;
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(theme.gray))
+        .title(" Read-only · PgUp/PgDn scroll · x twice to stop ");
+    let inner = block.inner(area);
+    block.render(area, buf);
+    if inner.area() == 0 {
+        return;
+    }
+    let pending = remote.pending.as_deref().unwrap_or_default();
+    let status = format!("{:?}  {pending}", remote.entry.activity);
+    buf.set_stringn(
+        inner.x,
+        inner.y,
+        status,
+        inner.width as usize,
+        Style::default().fg(theme.accent_assistant),
+    );
+    if let Some((address, _, lines)) = &state.tail
+        && *address == remote.address
+    {
+        state.tail_page = usize::from(inner.height.saturating_sub(1));
+        let bottom = lines.len().saturating_sub(state.tail_page);
+        state.tail_offset = state.tail_offset.min(bottom);
+        let start = bottom - state.tail_offset;
+        for (y, line) in (inner.y + 1..inner.bottom()).zip(&lines[start..]) {
+            buf.set_stringn(
+                inner.x,
+                y,
+                line,
+                inner.width as usize,
+                Style::default().fg(theme.text_primary),
+            );
+        }
+    }
+}
+
 /// Distinct from the empty-state hint so the user knows their filter is what's hiding the rows.
 fn render_no_match(buf: &mut Buffer, area: Rect, theme: &Theme, filter: &Filter) {
     if area.area() == 0 {
@@ -3245,7 +3392,15 @@ fn render_footer(
     // A live delete-confirm owns the footer: `y`/`n` when the list is focused, else the second-`Ctrl+X` "press again" hint
     // An expired arm falls through to the normal hints
     if state.armed_delete_row_ref().is_some() {
-        if state.list_focused {
+        if state.delete_owner == Some(crate::app::roster::SessionOwner::Unknown) {
+            buf.set_stringn(
+                inner.x,
+                inner.y,
+                "Session may be open in another window. Delete it? Press Ctrl+X again.",
+                inner.width as usize,
+                Style::default().fg(theme.text_primary),
+            );
+        } else if state.list_focused {
             let hints = vec![
                 HintItem::new(key!('y'), "confirm delete"),
                 HintItem::new(key!('n'), "cancel"),

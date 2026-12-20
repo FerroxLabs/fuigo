@@ -273,16 +273,35 @@ impl ToolBridge {
         initial_chain: Vec<std::path::PathBuf>,
         gitignore: Option<ignore::gitignore::Gitignore>,
         compat: crate::types::compat::CompatConfig,
+        instructions: crate::types::agents_md_tracker::InstructionSeed,
     ) {
         let registry = &*self.registry;
         let mut res = registry.resources.lock().await;
         res.insert(AgentsMdDiscoveryRoot(git_root.clone()));
-        if let Some(tracker) = res.get_mut::<AgentsMdTracker>() {
-            tracker.set_compat(compat);
-            tracker
-                .seed(initial_paths, git_root, initial_chain, gitignore)
-                .await;
-        }
+        // Nothing else inserts the tracker, so the seed creates it.
+        let tracker = res.get_or_default::<AgentsMdTracker>();
+        tracker.set_compat(compat);
+        tracker
+            .seed(initial_paths, git_root, initial_chain, gitignore)
+            .await;
+        tracker.seed_instructions(instructions).await;
+    }
+
+    /// The agent-fetched rules seeded at start-up, for the first message listing.
+    pub async fn agent_requestable_rules(&self) -> Vec<crate::types::rule_kind::ParsedRule> {
+        let res = self.registry.resources.lock().await;
+        res.get::<AgentsMdTracker>()
+            .map(|t| t.agent_fetched_rules().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// The start-up files the session-start check left out. Concise mode lists them in the first message, because no
+    /// touch reminder will announce them (R-88(1)).
+    pub async fn dropped_instruction_paths(&self) -> Vec<std::path::PathBuf> {
+        let res = self.registry.resources.lock().await;
+        res.get::<AgentsMdTracker>()
+            .map(|t| t.dropped_paths().to_vec())
+            .unwrap_or_default()
     }
 
     /// The discovery root the session builder last passed to [`Self::seed_agents_md`]: `Some(None)` when it passed
@@ -536,6 +555,24 @@ impl ToolBridge {
         if let Some(terminal) = &self.terminal {
             terminal
                 .kill_foreground_commands_by_owner(owner_session_id)
+                .await;
+        }
+    }
+
+    /// Kill this owner's ordinary foreground command that a step started after its Code Mode batch ended.
+    pub async fn kill_foreground_commands_after_batch(&self, owner_session_id: &str) {
+        if let Some(terminal) = &self.terminal {
+            terminal
+                .kill_foreground_commands_after_batch(owner_session_id)
+                .await;
+        }
+    }
+
+    /// Kill this owner's running foreground processes and wait until they are settled.
+    pub async fn settle_foreground_commands_by_owner(&self, owner_session_id: &str) {
+        if let Some(terminal) = &self.terminal {
+            terminal
+                .settle_foreground_commands_by_owner(owner_session_id)
                 .await;
         }
     }

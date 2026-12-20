@@ -155,7 +155,7 @@ pub(super) fn agent_has_pending_mcps_fetch(app: &AppView, agent_id: AgentId) -> 
 /// The matched agent's extensions modal is patched in-place via [`crate::views::mcps_modal::patch_server_row`] using the per-row delta.
 /// This avoids the full `mcp/list` round trip the legacy `tools_changed` debounced refetch path requires.
 ///
-/// No-ops when:
+/// Row patching is skipped in the following cases. An in-flight sign-in can still receive its URL during a list refresh.
 /// - the `sessionId` does not match any known agent (drop),
 /// - the matched agent has no extensions modal open (cheap path; the next `/mcps` open will pull fresh data anyway),
 /// - the modal's `mcps_data` is not yet `Loaded` (a Loading / Error patch would be incoherent; the in-flight fetch will land a consistent snapshot),
@@ -170,18 +170,14 @@ pub(super) fn agent_has_pending_mcps_fetch(app: &AppView, agent_id: AgentId) -> 
 /// `tools` is decoded loosely as `Option<serde_json::Value>` so a future non-array shape doesn't drop the entire push.
 /// `status` still applies, and `tools` is silently skipped (warn-logged) on shape mismatch.
 ///
-/// Returns `true` (request redraw) only when the row mutation happened AND the matched agent is the currently active view.
+/// Returns `true` (request redraw) only when the row or consent URL changed AND the matched agent is the currently active view.
 pub(super) fn handle_mcp_server_status(notif: &acp::ExtNotification, app: &mut AppView) -> bool {
     use crate::views::extensions_modal::TabDataState;
     use crate::views::mcps_modal::{McpServerDisplayStatus, McpToolDetail, patch_server_row};
     use fuigo_shell::extensions::mcp::{McpServerStatus, McpServerStatusPayload, McpToolEntry};
 
     let Ok(payload) = serde_json::from_str::<McpServerStatusPayload>(notif.params.get()) else {
-        tracing::warn!(
-            "Failed to parse fuigo/mcp/server_status: {}",
-            &notif.params.get()
-                [..crate::render::line_utils::floor_char_boundary(notif.params.get(), 100)]
-        );
+        tracing::warn!("Failed to parse fuigo/mcp/server_status");
         return false;
     };
 
@@ -198,12 +194,25 @@ pub(super) fn handle_mcp_server_status(notif: &acp::ExtNotification, app: &mut A
     let Some(modal) = agent.extensions_modal.as_mut() else {
         return false;
     };
+    // A list refresh or a previous attempt may race the current sign-in.
+    let mut url_changed = false;
+    if payload.status == McpServerStatus::NeedsAuth
+        && agent.session.session_id.as_ref() == Some(&session_id)
+        && let Some(auth) = modal.mcp_sign_in.as_mut()
+        && auth.server == payload.name
+        && payload.request_id == Some(auth.request_id)
+        && let Some(url) = payload.auth_url
+    {
+        auth.url = Some(fuigo_tty_utils::escape_unsafe_display(&url).into_owned());
+        url_changed = true;
+    }
     // Cheap path: list still loading / errored
     // Patching would produce incoherent state; the in-flight fetch will land a consistent snapshot momentarily
     let TabDataState::Loaded(ref mut servers) = modal.mcps_data else {
-        return false;
+        return url_changed && is_active;
     };
     let display_status = match payload.status {
+        McpServerStatus::Ready if payload.deferred => McpServerDisplayStatus::Deferred,
         McpServerStatus::Ready => McpServerDisplayStatus::Ready,
         McpServerStatus::Initializing => McpServerDisplayStatus::Initializing,
         McpServerStatus::Unavailable => McpServerDisplayStatus::Unavailable,
@@ -225,10 +234,8 @@ pub(super) fn handle_mcp_server_status(notif: &acp::ExtNotification, app: &mut A
                     })
                     .collect::<Vec<_>>(),
             ),
-            Err(e) => {
+            Err(_) => {
                 tracing::warn!(
-                    server = %payload.name,
-                    error = %e,
                     "fuigo/mcp/server_status: tools field present but not Vec<McpToolEntry>; status still applied"
                 );
                 None
@@ -236,7 +243,7 @@ pub(super) fn handle_mcp_server_status(notif: &acp::ExtNotification, app: &mut A
         }
     });
     let mutated = patch_server_row(servers, &payload.name, display_status, new_tools);
-    mutated && is_active
+    (mutated || url_changed) && is_active
 }
 
 /// Handle `fuigo/mcp/elicit_complete`: dismiss the matched agent's URL-mode elicitation card that is still waiting on this `elicitation_id`.

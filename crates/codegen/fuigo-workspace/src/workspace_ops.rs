@@ -1019,12 +1019,22 @@ impl WorkspaceOp for ContentSearchRequest {
     }
 }
 /// The `hooks` map is private, so a serde round-trip stands in for field-by-field construction.
+/// Prompt and agent specs stay off the wire: an older peer's `HandlerType` has no such variant, so one of them would fail
+/// that peer's whole registry decode.
 fn hook_registry_to_wire(
     registry: &fuigo_hooks::discovery::HookRegistry,
 ) -> WorkspaceResult<HookRegistryWire> {
+    use fuigo_hooks::config::HandlerType;
     let value =
         serde_json::to_value(registry).map_err(|e| WorkspaceError::HubError(e.to_string()))?;
-    serde_json::from_value(value).map_err(|e| WorkspaceError::HubError(e.to_string()))
+    let mut wire: HookRegistryWire =
+        serde_json::from_value(value).map_err(|e| WorkspaceError::HubError(e.to_string()))?;
+    let off_wire = [HandlerType::Prompt.as_str(), HandlerType::Agent.as_str()];
+    for specs in wire.hooks.values_mut() {
+        specs.retain(|spec| !off_wire.contains(&spec.handler_type.as_str()));
+    }
+    wire.hooks.retain(|_, specs| !specs.is_empty());
+    Ok(wire)
 }
 /// Inverse of [`hook_registry_to_wire`].
 /// Unknown event keys (a newer peer) are dropped so one can't fail the whole decode, and matchers are recompiled fail-closed after decoding.
@@ -2270,6 +2280,11 @@ mod tests {
             extra_env: std::collections::HashMap::from([("FOO".to_string(), "bar".to_string())]),
             layer: fuigo_hooks::config::HookProvenance::File,
             mcp_tool: None,
+            prompt: None,
+            model: None,
+            continue_on_block: false,
+            source_file: None,
+            folder: None,
         };
         let mut registry = fuigo_hooks::discovery::HookRegistry::default();
         registry.append_specs(vec![spec]);
@@ -2309,6 +2324,90 @@ mod tests {
         let registry = wire_to_hook_registry(&new).expect("decodes");
         assert!(registry.hooks_for(fuigo_hooks::event::HookEventName::PreToolUse)[0].fail_closed);
     }
+    /// R-10 (a): a 1.0.50 peer decodes the registry into its own `HookSpec`, whose `HandlerType` has no `prompt` or
+    /// `agent` variant; one such spec on the wire would fail its whole registry decode. The server leaves them out.
+    #[test]
+    fn hook_registry_wire_decodes_with_the_1_0_50_handler_type() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        #[allow(dead_code)]
+        enum HandlerType1050 {
+            Command,
+            Http,
+            McpTool,
+        }
+        // The 1.0.50 `HookSpec` serde shape (`event` kept as its key string; unknown events are dropped before this).
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct HookSpec1050 {
+            name: String,
+            event: String,
+            handler_type: HandlerType1050,
+            configured_matcher: Option<String>,
+            enabled: bool,
+            command: Option<std::path::PathBuf>,
+            command_raw: Option<String>,
+            #[serde(default)]
+            args: Option<Vec<String>>,
+            #[serde(default)]
+            shell: Option<String>,
+            url: Option<String>,
+            url_raw: Option<String>,
+            timeout_ms: u64,
+            #[serde(default)]
+            fail_closed: bool,
+            source_dir: std::path::PathBuf,
+            extra_env: std::collections::HashMap<String, String>,
+            #[serde(default)]
+            layer: Option<String>,
+            #[serde(default)]
+            mcp_tool: Option<serde_json::Value>,
+        }
+        #[derive(serde::Deserialize)]
+        struct HookRegistry1050 {
+            hooks: std::collections::HashMap<String, Vec<HookSpec1050>>,
+        }
+        let spec = |name: &str, handler_type| fuigo_hooks::config::HookSpec {
+            name: name.to_string(),
+            event: fuigo_hooks::event::HookEventName::PreToolUse,
+            handler_type,
+            configured_matcher: None,
+            matcher: None,
+            enabled: true,
+            command: Some(std::path::PathBuf::from("/bin/check.sh")),
+            command_raw: Some("/bin/check.sh".to_string()),
+            args: None,
+            shell: None,
+            url: None,
+            url_raw: None,
+            timeout_ms: 5000,
+            fail_closed: false,
+            source_dir: std::path::PathBuf::from("/home/u/.fuigo/hooks"),
+            extra_env: std::collections::HashMap::new(),
+            layer: fuigo_hooks::config::HookProvenance::File,
+            mcp_tool: None,
+            prompt: None,
+            model: None,
+            continue_on_block: false,
+            source_file: None,
+            folder: None,
+        };
+        use fuigo_hooks::config::HandlerType as H;
+        let mut registry = fuigo_hooks::discovery::HookRegistry::default();
+        registry.append_specs(vec![
+            spec("cmd", H::Command),
+            spec("p", H::Prompt),
+            spec("a", H::Agent),
+        ]);
+        let wire = hook_registry_to_wire(&registry).expect("heavy → wire");
+        let old: HookRegistry1050 = serde_json::from_value(serde_json::to_value(&wire).unwrap())
+            .expect("a 1.0.50 peer decodes the registry");
+        let names: Vec<&str> = old.hooks["pre_tool_use"]
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, ["cmd"]);
+    }
     /// Compile-time drift guard: the lean `HookEventNameWire` can't depend on upstream `HookEventName`.
     /// `hook_registry_to_wire`/`wire_to_hook_registry` only couple them at runtime.
     /// This exhaustive `match` (no wildcard) fails to compile if upstream adds a variant.
@@ -2336,6 +2435,14 @@ mod tests {
                 E::SubagentEnd => HookEventNameWire::SubagentEnd,
                 E::PreCompact => HookEventNameWire::PreCompact,
                 E::PostCompact => HookEventNameWire::PostCompact,
+                E::PostToolBatch => HookEventNameWire::PostToolBatch,
+                E::CwdChanged => HookEventNameWire::CwdChanged,
+                E::FileChanged => HookEventNameWire::FileChanged,
+                E::WorktreeCreate => HookEventNameWire::WorktreeCreate,
+                E::WorktreeRemove => HookEventNameWire::WorktreeRemove,
+                E::PreModelSwitch => HookEventNameWire::PreModelSwitch,
+                E::PostModelSwitch => HookEventNameWire::PostModelSwitch,
+                E::PreSkillShellCommand => HookEventNameWire::PreSkillShellCommand,
             }
         }
         for e in [
@@ -2356,6 +2463,14 @@ mod tests {
             E::SubagentEnd,
             E::PreCompact,
             E::PostCompact,
+            E::PostToolBatch,
+            E::CwdChanged,
+            E::FileChanged,
+            E::WorktreeCreate,
+            E::WorktreeRemove,
+            E::PreModelSwitch,
+            E::PostModelSwitch,
+            E::PreSkillShellCommand,
         ] {
             assert_eq!(
                 serde_json::to_value(e).unwrap(),
@@ -2393,6 +2508,11 @@ mod tests {
                 extra_env,
                 layer,
                 mcp_tool,
+                prompt,
+                model,
+                continue_on_block,
+                source_file,
+                folder,
             } = spec;
             let event = serde_json::from_value(serde_json::to_value(event).unwrap()).unwrap();
             HookSpecWire {
@@ -2413,6 +2533,11 @@ mod tests {
                 extra_env,
                 layer: layer.as_str().to_string(),
                 mcp_tool: mcp_tool.map(|t| serde_json::to_value(t).unwrap()),
+                prompt,
+                model,
+                continue_on_block,
+                source_file,
+                folder,
             }
         }
         let spec = HookSpec {
@@ -2434,6 +2559,11 @@ mod tests {
             extra_env: std::collections::HashMap::from([("FOO".to_string(), "bar".to_string())]),
             layer: fuigo_hooks::config::HookProvenance::Managed,
             mcp_tool: None,
+            prompt: None,
+            model: None,
+            continue_on_block: false,
+            source_file: None,
+            folder: None,
         };
         assert_eq!(
             serde_json::to_value(&spec).unwrap(),

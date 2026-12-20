@@ -36,6 +36,12 @@ use crate::permission::{
     WebFetchDomainFile, WebFetchDomains, settle_violation,
 };
 
+pub(super) struct NetworkDenial {
+    session: String,
+    at: chrono::DateTime<chrono::Utc>,
+    endpoint: String,
+}
+
 /// Where the folder's proxy listens (`sandbox.status`, the tests).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkInfo {
@@ -586,10 +592,39 @@ impl WorkspaceSandbox {
         }
     }
 
+    /// Oldest first. A shared folder must never reveal another session's requests.
+    pub fn recent_network_denials(
+        &self,
+        session: &str,
+    ) -> Vec<(chrono::DateTime<chrono::Utc>, String)> {
+        self.network_denials
+            .lock()
+            .iter()
+            .filter(|entry| entry.session == session)
+            .map(|entry| (entry.at, entry.endpoint.clone()))
+            .collect()
+    }
+
+    fn record_network_denial(&self, session: String, record: &BlockedRequest) {
+        if matches!(
+            record.decided,
+            DeciderOutcome::Denied | DeciderOutcome::Timeout
+        ) {
+            let mut history = self.network_denials.lock();
+            if history.len() == 50 {
+                history.pop_front();
+            }
+            history.push_back(NetworkDenial {
+                session,
+                at: chrono::Utc::now(),
+                endpoint: format!("{}:{}", record.host, record.port),
+            });
+        }
+    }
+
     /// One proxy decision: an observe-mode row whose verdict under `enforce` would not have been
-    /// an allow is a would-block entry carrying that verdict; the rest are
-    /// logged.
-    fn note_blocked_request(&self, record: &BlockedRequest) {
+    /// an allow is a would-block entry carrying that verdict; the rest are logged.
+    pub(super) fn note_blocked_request(&self, record: &BlockedRequest) {
         let verdict = match record.decided {
             DeciderOutcome::Observed { would } => match would {
                 WouldBe::Asked => Some(WouldVerdict::Ask),
@@ -722,6 +757,20 @@ pub(super) struct SandboxGrantView(pub(super) Weak<WorkspaceSandbox>);
 
 #[async_trait]
 impl GrantView for SandboxGrantView {
+    fn decision_observer(
+        &self,
+        call: Option<&CommandTag>,
+    ) -> Option<fuigo_egress_proxy::DecisionObserver> {
+        let call = call.and_then(CommandTag::call_id)?;
+        let session = self.0.upgrade()?.calls.lock().session_of(&call)?;
+        let sandbox = self.0.clone();
+        Some(Box::new(move |record| {
+            if let Some(sandbox) = sandbox.upgrade() {
+                sandbox.record_network_denial(session, record);
+            }
+        }))
+    }
+
     fn mode(&self) -> SandboxMode {
         self.0
             .upgrade()

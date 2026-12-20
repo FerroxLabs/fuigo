@@ -1,6 +1,6 @@
 //! Delivery of withheld project instructions: the one routine, and the turn-start grant check on a real actor.
 use std::panic::AssertUnwindSafe;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use fuigo_agent::prompt::user_message::RuleEntry;
 use fuigo_sampling_types::{ConversationItem, SyntheticReason};
@@ -10,7 +10,7 @@ use super::super::support::{create_test_actor, user_item};
 use super::*;
 // Bound "did not wait" by the wait itself, not a fixed 1 s: a loaded box adds over a second to any turn.
 use crate::agent::folder_trust::{
-    TRUST_REPLY_WAIT, TrustRequestInFlight, VERDICT_READS, record_for_test,
+    TRUST_WAITS, TrustRequestInFlight, VERDICT_READS, record_for_test,
 };
 use fuigo_workspace::trust::workspace_key;
 
@@ -311,10 +311,26 @@ fn planted() -> tempfile::TempDir {
 }
 
 async fn live_actor(dir: tempfile::TempDir, pending: bool, display: Option<&str>) -> Live {
+    live_actor_started(dir, pending, display, None).await
+}
+
+/// `started`: the session start the rebuild spec records (default: now). A file older than it is sent, a newer one is
+/// only announced (R-68).
+async fn live_actor_started(
+    dir: tempfile::TempDir,
+    pending: bool,
+    display: Option<&str>,
+    started: Option<std::time::SystemTime>,
+) -> Live {
     let (gateway_tx, gateway) = tokio::sync::mpsc::unbounded_channel();
     let (persistence_tx, persistence) = tokio::sync::mpsc::unbounded_channel();
     let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
     actor.session_info.cwd = dir.path().to_string_lossy().into_owned();
+    if let Some(started) = started {
+        Arc::get_mut(&mut actor.rebuild_spec)
+            .expect("unshared spec")
+            .rule_cutoffs = crate::session::agent_rebuild::SessionCutoffs::at(started);
+    }
     if let Some(display) = display {
         actor
             .display_cwd
@@ -441,17 +457,13 @@ fn a_trusted_session_reads_no_verdict_and_never_waits_at_start() {
         let _in_flight = TrustRequestInFlight::new(workspace_key(live.dir.path()));
         live.queue("p1").await;
         let reads = VERDICT_READS.with(std::cell::Cell::get);
-        let started = Instant::now();
-        live.kick().await;
+        let waits = waits_in_kick(&live).await;
         assert_eq!(
             VERDICT_READS.with(std::cell::Cell::get),
             reads,
             "no verdict read at start"
         );
-        assert!(
-            started.elapsed() < TRUST_REPLY_WAIT,
-            "a trusted session never waits"
-        );
+        assert!(waits.is_empty(), "a trusted session never waits");
         assert_eq!(live.running().await.as_deref(), Some("p1"));
         live.stop_turn().await;
     });
@@ -542,7 +554,9 @@ fn input_queued_during_a_turn_changes_nothing_until_the_next_start() {
 fn an_empty_workspace_set_keeps_the_bit_on_a_live_grant() {
     on_local(async {
         let dir = tempfile::tempdir().expect("tempdir");
-        let live = live_actor(dir, true, None).await;
+        // The file written below is older than the session start, as a file found late would be.
+        let started = std::time::SystemTime::now() + Duration::from_secs(3600);
+        let live = live_actor_started(dir, true, None, Some(started)).await;
         live.grant(true);
         live.queue("p1").await;
         live.kick().await;
@@ -617,10 +631,12 @@ fn a_grant_before_the_prefix_is_consumed_adds_one_copy() {
     });
 }
 
-async fn elapsed_first_kick(live: &Live) -> Duration {
-    let started = Instant::now();
+/// Start the next turn; for each trust wait on the way, whether the reply ended it (`false`: the limit did). Not the
+/// time the start took: that includes reading the instruction files, which a loaded machine makes slow.
+async fn waits_in_kick(live: &Live) -> Vec<bool> {
+    TRUST_WAITS.take();
     live.kick().await;
-    started.elapsed()
+    TRUST_WAITS.take()
 }
 
 #[test]
@@ -630,16 +646,20 @@ fn no_reply_waits_once_on_the_first_turn_only() {
         live.grant(false);
         let _in_flight = TrustRequestInFlight::new(workspace_key(live.dir.path()));
         live.queue("p1").await;
-        let first = elapsed_first_kick(&live).await;
-        assert!(
-            first >= Duration::from_millis(1900),
-            "first turn waits: {first:?}"
+        // Virtual time: it moves only to the next timer, so it shows the deadline itself on any machine.
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            waits_in_kick(&live).await,
+            [false],
+            "the first turn waits once"
         );
-        assert!(first < Duration::from_secs(4), "and only once: {first:?}");
+        let first = started.elapsed();
+        tokio::time::resume();
+        assert_eq!(first.as_secs_f64().round(), 2.0, "the deadline: {first:?}");
         live.stop_turn().await;
         live.queue("p2").await;
-        let second = elapsed_first_kick(&live).await;
-        assert!(second < TRUST_REPLY_WAIT, "turn 2 never waits: {second:?}");
+        assert!(waits_in_kick(&live).await.is_empty(), "turn 2 never waits");
         live.stop_turn().await;
     });
 }
@@ -651,16 +671,19 @@ fn a_reply_a_second_after_the_prompt_reaches_the_first_turn() {
         live.grant(false);
         let in_flight = TrustRequestInFlight::new(workspace_key(live.dir.path()));
         let cwd = live.dir.path().to_path_buf();
+        // Virtual time up to the reply: a stalled machine cannot let the 2 s limit overtake the 1 s reply.
+        tokio::time::pause();
         tokio::task::spawn_local(async move {
             tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::resume();
             record_for_test(&cwd, true);
             drop(in_flight);
         });
         live.queue("p1").await;
-        let waited = elapsed_first_kick(&live).await;
-        assert!(
-            waited < Duration::from_millis(1900),
-            "the reply ends the wait: {waited:?}"
+        assert_eq!(
+            waits_in_kick(&live).await,
+            [true],
+            "the reply ends the wait"
         );
         assert_eq!(copies(&live.conversation().await), 1);
         live.stop_turn().await;
@@ -679,8 +702,7 @@ fn a_reject_ends_the_wait_early_and_stays_gated() {
             drop(in_flight);
         });
         live.queue("p1").await;
-        let waited = elapsed_first_kick(&live).await;
-        assert!(waited < TRUST_REPLY_WAIT, "{waited:?}");
+        assert_eq!(waits_in_kick(&live).await, [true]);
         assert_eq!(copies(&live.conversation().await), 0);
         live.stop_turn().await;
     });
@@ -694,7 +716,7 @@ fn the_wait_is_per_workspace() {
         let live = live_actor(planted(), true, None).await;
         live.grant(false);
         live.queue("p1").await;
-        assert!(elapsed_first_kick(&live).await < TRUST_REPLY_WAIT);
+        assert_eq!(waits_in_kick(&live).await, [true]);
         live.stop_turn().await;
     });
 }
@@ -1144,4 +1166,246 @@ fn the_checkpoint_field_is_optional_both_ways() {
     let back: crate::extensions::notification::CompactionCheckpointFile =
         serde_json::from_str(&marked).expect("round trip");
     assert!(back.original_head_withheld);
+}
+
+/// R-62(3): a late grant seeds the touch tracker as a trusted start would. The model sees a `paths:` rule when it
+/// touches a matching file, and the agent-fetched rule as a path-and-description line.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures create files in test-owned temp dirs; no product session writer runs there"
+)]
+#[test]
+fn a_late_grant_seeds_held_and_agent_fetched_rules() {
+    use fuigo_tools::types::output::{ApplyPatchFileResult, ApplyPatchOutput, ToolOutput};
+    use fuigo_tools::types::tool::Reminder as _;
+    on_local(async {
+        let dir = planted();
+        git2::Repository::init(dir.path()).expect("git init");
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let rules = root.join(".fuigo/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(
+            rules.join("ts.md"),
+            "---\npaths:\n  - \"src/**/*.ts\"\n---\nLATE-HELD-RULE-BODY\n",
+        )
+        .unwrap();
+        let cursor = root.join(".cursor/rules");
+        std::fs::create_dir_all(&cursor).unwrap();
+        std::fs::write(
+            cursor.join("api.mdc"),
+            "---\ndescription: Use for late api work\n---\napi-rule-body\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let live = live_actor(dir, true, None).await;
+        live.grant(true);
+        live.queue("p1").await;
+        live.kick().await;
+        live.stop_turn().await;
+        let bridge = live.actor.agent.borrow().tool_bridge().clone();
+        let touched = ToolOutput::ApplyPatch(ApplyPatchOutput::Success {
+            files: vec![ApplyPatchFileResult {
+                path: root.join("src/a.ts"),
+                action: "modified".into(),
+                old_text: None,
+                new_text: String::new(),
+                move_to: None,
+            }],
+            tool_output_for_prompt: String::new(),
+        });
+        let items = fuigo_tools::reminders::InstructionReminder
+            .collect_reminders(bridge.shared_resources().await, &touched)
+            .await;
+        assert!(
+            items.iter().any(|i| i.contains("LATE-HELD-RULE-BODY")),
+            "the held rule activates: {items:?}"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| i.contains("api.mdc") && i.contains("Use for late api work")),
+            "the agent-fetched rule is listed: {items:?}"
+        );
+        assert!(!items.iter().any(|i| i.contains("api-rule-body")));
+    });
+}
+
+/// R-68(a): the late grant judges AGENTS.md and Global rule text against the session start too: a rule file written
+/// after the session began, before the grant, is not delivered, while the file that predates the session is.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures create files in test-owned temp dirs; no product session writer runs there"
+)]
+#[test]
+fn a_late_grant_does_not_deliver_text_written_since_the_session_start() {
+    on_local(async {
+        let dir = planted();
+        let path = dir.path().to_path_buf();
+        let live = live_actor(dir, true, None).await;
+        // Past the filesystem's timestamp grain, so the write is after the session start the spec recorded.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let rules = path.join(".fuigo/rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("late.md"), "LATE-GLOBAL-RULE-BODY\n").unwrap();
+        live.grant(true);
+        live.queue("p1").await;
+        live.kick().await;
+        live.stop_turn().await;
+        {
+            let agent = live.actor.agent.borrow();
+            let files = &agent.prompt_context().agents_md_files;
+            assert!(
+                files.iter().any(|f| f.content.contains(CANARY)),
+                "{files:?}"
+            );
+            assert!(
+                !files
+                    .iter()
+                    .any(|f| f.content.contains("LATE-GLOBAL-RULE-BODY")),
+                "{files:?}"
+            );
+        }
+        // R-81(1): the file the grant left out is announced by path on the next touch, never silently lost.
+        use fuigo_tools::types::output::{ApplyPatchFileResult, ApplyPatchOutput, ToolOutput};
+        use fuigo_tools::types::tool::Reminder as _;
+        let bridge = live.actor.agent.borrow().tool_bridge().clone();
+        let touched = ToolOutput::ApplyPatch(ApplyPatchOutput::Success {
+            files: vec![ApplyPatchFileResult {
+                path: path.join("a.rs"),
+                action: "modified".into(),
+                old_text: None,
+                new_text: String::new(),
+                move_to: None,
+            }],
+            tool_output_for_prompt: String::new(),
+        });
+        let items = fuigo_tools::reminders::InstructionReminder
+            .collect_reminders(bridge.shared_resources().await, &touched)
+            .await;
+        assert!(
+            items
+                .iter()
+                .any(|i| i.contains("late.md") && i.contains("status=\"new\"")),
+            "{items:?}"
+        );
+        assert!(!items.iter().any(|i| i.contains("LATE-GLOBAL-RULE-BODY")));
+    });
+}
+
+/// R-88(1): concise mode sends no touch reminders, so a start-up file the session-start check left out is listed by
+/// path only in the first message's requestable block; its text never appears.
+#[test]
+fn concise_mode_lists_a_dropped_start_up_file_by_path_in_the_first_message() {
+    on_local(async {
+        let started = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let mut live = live_actor_started(planted(), false, None, Some(started)).await;
+        live.grant(true);
+        let cwd = live.dir.path().to_path_buf();
+        let actor = Arc::get_mut(&mut live.actor).expect("sole owner");
+        Arc::get_mut(&mut actor.rebuild_spec)
+            .expect("sole owner")
+            .working_directory = cwd;
+        let mut definition = fuigo_agent::AgentDefinition::fuigo_build_concise();
+        definition.agents_md = true;
+        let agent = live
+            .actor
+            .rebuild_spec
+            .build_agent(definition)
+            .await
+            .expect("build");
+        assert!(
+            !fuigo_agent::builder::reminders_enabled(agent.tool_bridge()).await,
+            "premise: concise tools send no reminders"
+        );
+        *live.actor.agent.borrow_mut() = agent;
+        let prefix = live.actor.build_user_message_prefix().await.text;
+        assert!(!prefix.contains(CANARY), "{prefix}");
+        let block = prefix
+            .split("<agent_requestable_workspace_rules")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(block.contains("AGENTS.md"), "{prefix}");
+    });
+}
+
+/// R-103(4): a trusted child in concise mode gets the requestable block in its first message, so a start-up file written
+/// after its cutoff is listed by path (no touch reminder would list it); its text never appears.
+#[test]
+fn a_concise_childs_first_message_lists_a_dropped_file_by_path() {
+    on_local(async {
+        let started = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let mut live = live_actor_started(planted(), false, None, Some(started)).await;
+        live.grant(true);
+        let cwd = live.dir.path().to_path_buf();
+        let actor = Arc::get_mut(&mut live.actor).expect("sole owner");
+        Arc::get_mut(&mut actor.rebuild_spec)
+            .expect("sole owner")
+            .working_directory = cwd.clone();
+        let mut definition = fuigo_agent::AgentDefinition::fuigo_build_concise();
+        definition.agents_md = true;
+        let agent = live
+            .actor
+            .rebuild_spec
+            .build_agent(definition)
+            .await
+            .expect("build");
+        assert!(
+            !fuigo_agent::builder::reminders_enabled(agent.tool_bridge()).await,
+            "premise: concise tools send no reminders"
+        );
+        let first = subagent_first_instructions(&agent, &cwd.to_string_lossy(), None)
+            .await
+            .unwrap_or_default();
+        assert!(!first.contains(CANARY), "{first}");
+        let block = first
+            .split("<agent_requestable_workspace_rules")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(block.contains("AGENTS.md"), "{first}");
+    });
+}
+
+/// R-92(D), Astra H4: concise mode sends no touch reminders, so a late grant delivers, by path only, the start-up files
+/// it left out because they were written after the session began; their text never appears.
+#[test]
+fn a_concise_late_grant_lists_the_files_it_left_out_by_path() {
+    on_local(async {
+        let started = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let mut live = live_actor_started(planted(), true, None, Some(started)).await;
+        let cwd = live.dir.path().to_path_buf();
+        let actor = Arc::get_mut(&mut live.actor).expect("sole owner");
+        Arc::get_mut(&mut actor.rebuild_spec)
+            .expect("sole owner")
+            .working_directory = cwd;
+        let mut definition = fuigo_agent::AgentDefinition::fuigo_build_concise();
+        definition.agents_md = true;
+        let agent = live
+            .actor
+            .rebuild_spec
+            .build_agent(definition)
+            .await
+            .expect("build");
+        assert!(
+            !fuigo_agent::builder::reminders_enabled(agent.tool_bridge()).await,
+            "premise: concise tools send no reminders"
+        );
+        *live.actor.agent.borrow_mut() = agent;
+        live.grant(true);
+        live.queue("p1").await;
+        live.kick().await;
+        live.stop_turn().await;
+        // A grant that delivered nothing runs again at the next start; the listing is not repeated.
+        live.queue("p2").await;
+        live.kick().await;
+        live.stop_turn().await;
+        let conversation = format!("{:?}", live.conversation().await);
+        assert!(!conversation.contains(CANARY), "{conversation}");
+        assert_eq!(
+            conversation
+                .matches("AGENTS.md: instruction file newer than the session start")
+                .count(),
+            1,
+            "{conversation}"
+        );
+    });
 }

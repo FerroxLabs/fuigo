@@ -448,14 +448,17 @@ impl AgentView {
                 if self.hit_sb_view.contains(mouse.column, mouse.row) {
                     return InputOutcome::Action(Action::OpenBlockViewer);
                 }
-                if self.last_btw_area.area() > 0
+                if self.no_input_overlay_pending()
+                    && !self.prompt.any_dropdown_open()
+                    && self.last_btw_area.area() > 0
                     && self
                         .last_btw_area
                         .contains((mouse.column, mouse.row).into())
                     && !self.hit_btw_close.contains(mouse.column, mouse.row)
                 {
-                    self.set_active_pane(AgentPane::Prompt, false);
-                    self.btw_focused = true;
+                    if !self.set_active_pane(AgentPane::Btw, false) {
+                        return InputOutcome::Changed;
+                    }
                     if is_link_modifier_held(mouse.modifiers)
                         && self.try_arm_link_click(mouse.column, mouse.row)
                     {
@@ -581,7 +584,6 @@ impl AgentView {
                         let was_collapsed = self.active_pane != AgentPane::Prompt
                             && self.scrollback.appearance().prompt.collapse_unfocused;
                         self.set_active_pane(AgentPane::Prompt, false);
-                        self.btw_focused = false;
                         if !was_collapsed {
                             if matches!(self.prompt.handle_mouse(mouse), PromptEvent::Edited) {
                                 self.prompt.refresh_slash(&self.session.models);
@@ -706,12 +708,14 @@ impl AgentView {
                                 }
                             }
                         }
-                        self.tasks.handle_mouse(
+                        if !self.tasks.handle_mouse(
                             mouse.kind,
                             mouse.column,
                             mouse.row,
                             self.pane_areas.tasks,
-                        );
+                        ) {
+                            return InputOutcome::Changed;
+                        }
                         if let Some(group) = self.tasks.selected_header_group() {
                             self.tasks.toggle_group(group);
                             return InputOutcome::Changed;
@@ -808,7 +812,7 @@ impl AgentView {
                         self.deferred_text_press = Some((mouse.column, mouse.row));
                         InputOutcome::Changed
                     }
-                    None => {
+                    None | Some(AgentPane::Btw) => {
                         let scrollback = self.pane_areas.scrollback;
                         let prompt = self.pane_areas.prompt;
                         let above_prompt_strip = self.block_viewer.is_none()
@@ -1045,7 +1049,8 @@ impl AgentView {
                         | AgentPane::Prompt
                         | AgentPane::Tasks
                         | AgentPane::Catalog
-                        | AgentPane::Dock => None,
+                        | AgentPane::Dock
+                        | AgentPane::Btw => None,
                     })
                 };
                 let new_prompt_hover = hit == Some(AgentPane::Prompt)
@@ -1457,7 +1462,7 @@ mod tests {
         let outcome = click_send_now(&mut agent, ids[1]);
         match outcome {
             InputOutcome::Action(Action::SendPromptNow { text, images, .. }) => {
-                assert_eq!(text, "local one");
+                assert_eq!(text.text, "local one");
                 assert_eq!(images.len(), 1, "row image must ride the send-now");
             }
             other => panic!("expected SendPromptNow action, got {other:?}"),
@@ -1477,7 +1482,7 @@ mod tests {
         let outcome = click_send_now(&mut agent, ids[0]);
         match outcome {
             InputOutcome::Action(Action::SendPromptNow { text, .. }) => {
-                assert_eq!(text, "local one")
+                assert_eq!(text.text, "local one")
             }
             other => panic!("expected SendPromptNow action, got {other:?}"),
         }
@@ -1493,6 +1498,7 @@ mod tests {
         let mut agent = running_agent_local_only();
         let ids = agent.queue.entry_ids();
         agent.stashed_prompt = Some(crate::views::prompt_widget::StashedPrompt {
+            dictated: Default::default(),
             text: "draft".into(),
             cursor: 0,
             images: Vec::new(),
@@ -1510,7 +1516,7 @@ mod tests {
         let outcome = click_send_now(&mut agent, ids[0]);
         match outcome {
             InputOutcome::Action(Action::SendPromptNow { text, .. }) => {
-                assert_eq!(text, "local one")
+                assert_eq!(text.text, "local one")
             }
             other => panic!("expected SendPromptNow action, got {other:?}"),
         }
@@ -1539,6 +1545,7 @@ mod tests {
         );
         let ids = agent.queue.entry_ids();
         agent.stashed_prompt = Some(crate::views::prompt_widget::StashedPrompt {
+            dictated: Default::default(),
             text: "draft".into(),
             cursor: 0,
             images: Vec::new(),
@@ -1559,7 +1566,7 @@ mod tests {
             "deleting the edited front row must kick the drain, got {outcome:?}"
         );
         assert_eq!(agent.session.pending_prompts.len(), 1);
-        assert_eq!(agent.session.pending_prompts[0].text, "local two");
+        assert_eq!(agent.session.pending_prompts[0].text.text, "local two");
         assert!(matches!(agent.prompt_mode, PromptMode::Normal));
         assert!(agent.active_modal.is_none());
         assert_eq!(agent.prompt.text(), "draft");
@@ -1583,7 +1590,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*id, ids[0]);
-                assert_eq!(original, "local one");
+                assert_eq!(original.text, "local one");
                 assert!(
                     server_id.is_none(),
                     "local row must not take the server edit path"
@@ -1603,6 +1610,7 @@ mod tests {
         let mut agent = make_running_agent();
         let ids = agent.queue.entry_ids();
         agent.stashed_prompt = Some(crate::views::prompt_widget::StashedPrompt {
+            dictated: Default::default(),
             text: "draft".into(),
             cursor: 0,
             images: Vec::new(),
@@ -1623,7 +1631,7 @@ mod tests {
         match &agent.prompt_mode {
             PromptMode::EditingQueued { id, original, .. } => {
                 assert_eq!(*id, ids[1], "the first edit's target row must survive");
-                assert_eq!(original, "local one");
+                assert_eq!(original.text, "local one");
             }
             other => panic!("expected the first edit to stay active, got {other:?}"),
         }
@@ -1675,6 +1683,7 @@ mod tests {
         let mut agent = make_running_agent();
         let ids = agent.queue.entry_ids();
         agent.stashed_prompt = Some(crate::views::prompt_widget::StashedPrompt {
+            dictated: Default::default(),
             text: "draft".into(),
             cursor: 0,
             images: Vec::new(),
@@ -1700,7 +1709,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*id, ids[1], "one click must open the clicked row's edit");
-                assert_eq!(original, "local one");
+                assert_eq!(original.text, "local one");
                 assert!(server_id.is_none());
             }
             other => panic!("expected EditingQueued for the clicked row, got {other:?}"),

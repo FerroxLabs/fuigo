@@ -288,13 +288,23 @@ impl Credential {
 /// Read one secret line from the controlling terminal with echo off (a Flux key at `fuigo login`).
 /// No terminal is an error; the secret never touches argv, the environment or a log.
 pub async fn prompt_secret() -> Result<String> {
+    prompt_secret_with_prompt(|| {}).await
+}
+
+/// Read a secret from the controlling terminal and show the prompt only after echo is disabled.
+pub async fn prompt_secret_with_prompt(show_prompt: impl FnOnce()) -> Result<String> {
     #[cfg(unix)]
     {
         let file = manual::open_terminal().map_err(|_| SubscriptionError::Terminal)?;
-        manual::read_from(file).await
+        manual::read_after_hiding(file, show_prompt).await
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        manual::read_hidden_line(show_prompt).await
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = show_prompt;
         Err(SubscriptionError::Terminal)
     }
 }

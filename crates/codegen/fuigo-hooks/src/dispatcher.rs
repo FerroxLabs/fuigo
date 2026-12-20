@@ -69,6 +69,11 @@ fn eligibility(
                 crate::trust::HookSkipReason::UserDisabled => {
                     tracing::info!(hook_name = %spec.name, "hook skipped (disabled)")
                 }
+                crate::trust::HookSkipReason::FolderUntrusted => {
+                    tracing::info!(hook_name = %spec.name, "hook skipped (its folder is not trusted)");
+                    // As if it was not configured: no result, so nothing is shown and nothing is blocked or allowed.
+                    return Eligibility::Skip;
+                }
             }
             results.push(HookRunResult::Skipped {
                 hook_name: spec.name.clone(),
@@ -91,8 +96,7 @@ fn eligibility(
     // from then on the session skips it silently instead of failing again on every prompt and tool call.
     // A fail-closed gate is the exception: that the hook cannot start is exactly the failure it asked to block on.
     if let Some(detail) = crate::health::config_failure_for(session_id, &spec.name) {
-        if spec.fail_closed && matches!(spec.event.traits().gate, GateKind::Tool | GateKind::Prompt)
-        {
+        if spec.fail_closed && spec.event.traits().gate.honours_on_failure() {
             return Eligibility::Block(format!(
                 "hook '{}' cannot start and failClosed is set: {detail}",
                 spec.name
@@ -119,6 +123,8 @@ pub struct AdditionalContext {
 }
 
 pub struct PreToolUseResult {
+    #[cfg(test)]
+    pub(crate) allowed_by: Option<String>,
     pub decision: HookDecision,
     pub updated_input: Option<InputRewrite>,
     pub additional_context: Vec<AdditionalContext>,
@@ -142,6 +148,31 @@ struct SequentialGateOutcome {
     updated_input: Option<InputRewrite>,
     additional_context: Vec<AdditionalContext>,
     results: Vec<HookRunResult>,
+}
+
+/// A single provider replaces the builder. Never run a second creator or fall back on failure.
+pub async fn dispatch_worktree_create(
+    registry: &HookRegistry,
+    envelope: &HookEventEnvelope,
+    ctx: &RunContext<'_>,
+) -> Result<(std::path::PathBuf, bool), String> {
+    let disabled = crate::trust::DisabledHooks::load();
+    let spec = registry
+        .hooks_for(HookEventName::WorktreeCreate)
+        .iter()
+        .find(|spec| !disabled.blocks(spec))
+        .ok_or("no enabled WorktreeCreate hook")?;
+    if let Some(detail) = crate::health::config_failure_for(ctx.session_id, &spec.name) {
+        return Err(detail);
+    }
+    match runner::run_hook(spec, envelope, ctx, GateKind::Provide)
+        .await
+        .0
+    {
+        HookRunnerResult::Provided { path, by_command } => Ok((path, by_command)),
+        HookRunnerResult::Failed(reason) | HookRunnerResult::TimedOut(reason) => Err(reason),
+        _ => Err(format!("hook '{}' provided no path", spec.name)),
+    }
 }
 
 // SECURITY: a hook that errors fails open (contributes nothing); only a healthy deny blocks.
@@ -220,6 +251,13 @@ async fn dispatch_sequential_gate(
                     .await;
             // Entered only after the await: a span guard held across it would stay entered on the worker while suspended.
             let _in_hook = hook_span.enter();
+            let switch = event.canonical() == HookEventName::PreModelSwitch;
+            let result = if switch {
+                model_switch_answer(result, &spec.name, ctx.session_id)
+            } else {
+                result
+            };
+            let timed_out = matches!(result, HookRunnerResult::TimedOut(_));
 
             match result {
                 HookRunnerResult::Deny { reason, .. } | HookRunnerResult::Block { reason, .. } => {
@@ -345,20 +383,22 @@ async fn dispatch_sequential_gate(
                         system_message,
                     });
                 }
-                HookRunnerResult::Failed(err) => {
-                    // Opt-in (`"failClosed": true`): this hook's failure blocks instead of being ignored.
-                    // Only the tool and prompt gates honour it; a permission-request failure always shows the prompt.
-                    if spec.fail_closed && matches!(gate, GateKind::Tool | GateKind::Prompt) {
+                HookRunnerResult::Failed(err) | HookRunnerResult::TimedOut(err) => {
+                    // Opt-in (`"onFailure": "block"` / `"failClosed": true`): this hook's failure blocks instead of
+                    // being ignored, on every gate that can block (F4 B7). A PreModelSwitch timeout always blocks.
+                    let switch_timeout = switch && timed_out;
+                    if (spec.fail_closed && gate.honours_on_failure()) || switch_timeout {
                         tracing::warn!(
                             hook_name = %spec.name,
                             elapsed_ms = elapsed.as_millis() as u64,
                             hook_failure = %err,
                             "gate hook failed; blocking (failClosed)"
                         );
-                        let reason = format!(
-                            "hook '{}' failed and failClosed is set: {err}",
-                            spec.name
-                        );
+                        let reason = if spec.fail_closed {
+                            format!("hook '{}' failed and failClosed is set: {err}", spec.name)
+                        } else {
+                            format!("hook '{}' {err}; a model switch hook that times out blocks the switch", spec.name)
+                        };
                         run_results.push(HookRunResult::Blocked {
                             hook_name: spec.name.clone(),
                             detail: format!("{block_verb}: {reason}"),
@@ -397,7 +437,9 @@ async fn dispatch_sequential_gate(
                 }
                 HookRunnerResult::Success
                 | HookRunnerResult::Stop(_)
-                | HookRunnerResult::PostToolUse { .. } => {
+                | HookRunnerResult::PostToolUse { .. }
+                | HookRunnerResult::Observed { .. }
+                | HookRunnerResult::Provided { .. } => {
                     tracing::info!(
                         hook_name = %spec.name,
                         elapsed_ms = elapsed.as_millis() as u64,
@@ -426,6 +468,31 @@ async fn dispatch_sequential_gate(
     }
     .instrument(span.clone())
     .await
+}
+
+/// PreModelSwitch takes only allow, deny and ask (F4 B2): a `defer`, or an allow or ask that rewrites the switch
+/// (`updatedInput`), is invalid output and so a failure, which `onFailure: "block"` turns into a denial. `run_hook` has
+/// already recorded the run as healthy, so the failure is recorded here for `/hooks`.
+fn model_switch_answer(
+    result: HookRunnerResult,
+    hook_name: &str,
+    session_id: &str,
+) -> HookRunnerResult {
+    let flaw = match &result {
+        HookRunnerResult::Defer => "answered defer",
+        HookRunnerResult::Allow {
+            updated_input: Some(_),
+            ..
+        }
+        | HookRunnerResult::Ask {
+            updated_input: Some(_),
+            ..
+        } => "sent an updatedInput",
+        _ => return result,
+    };
+    let error = format!("hook '{hook_name}' {flaw}, which a model switch hook cannot do");
+    crate::health::record_runtime_failure(session_id, hook_name, &error);
+    HookRunnerResult::Failed(error)
 }
 
 struct PendingAsk {
@@ -503,6 +570,8 @@ pub async fn dispatch_pre_tool_use(
         },
     };
     PreToolUseResult {
+        #[cfg(test)]
+        allowed_by: outcome.allowed_by,
         decision,
         updated_input: outcome.updated_input,
         additional_context: outcome.additional_context,
@@ -583,6 +652,21 @@ pub async fn dispatch_prompt_gate(
     .await
 }
 
+pub async fn dispatch_post_tool_batch(
+    registry: &HookRegistry,
+    envelope: &HookEventEnvelope,
+    ctx: &RunContext<'_>,
+) -> PromptGateResult {
+    dispatch_text_gate(
+        registry,
+        HookEventName::PostToolBatch,
+        GateKind::Prompt,
+        envelope,
+        ctx,
+    )
+    .await
+}
+
 /// `PreCompact`: a block stops the compaction; `additional_context` holds the hooks' extra summary instructions.
 pub async fn dispatch_pre_compact(
     registry: &HookRegistry,
@@ -597,6 +681,56 @@ pub async fn dispatch_pre_compact(
         ctx,
     )
     .await
+}
+
+/// What `PreModelSwitch` hooks answered for one model switch (F4 B4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelSwitchDecision {
+    Allow,
+    /// Keep the current model; `reason` is returned as the ACP error.
+    Deny {
+        hook_name: String,
+        reason: String,
+    },
+    /// A person must confirm; a surface that cannot ask treats it as a refusal.
+    Ask {
+        hook_name: String,
+        reason: Option<String>,
+    },
+}
+
+pub struct PreModelSwitchResult {
+    pub decision: ModelSwitchDecision,
+    pub results: Vec<HookRunResult>,
+}
+
+/// `PreModelSwitch` on the tool gate's `permissionDecision`: the first deny wins, then any ask. `dispatch_sequential_gate`
+/// already turns a `defer` or an `updatedInput` into a hook failure (blocking only under `onFailure: "block"`) and makes a
+/// timeout always block.
+pub async fn dispatch_pre_model_switch(
+    registry: &HookRegistry,
+    envelope: &HookEventEnvelope,
+    ctx: &RunContext<'_>,
+) -> PreModelSwitchResult {
+    let event = HookEventName::PreModelSwitch;
+    let outcome =
+        dispatch_sequential_gate(registry, event, GateKind::Tool, "denied", envelope, ctx).await;
+    let decision = match outcome.block {
+        Some(GateBlock {
+            hook_name, reason, ..
+        }) => ModelSwitchDecision::Deny { hook_name, reason },
+        None => match outcome.pending_ask {
+            Some(ask) => ModelSwitchDecision::Ask {
+                hook_name: ask.hook_name,
+                reason: ask.reason,
+            },
+            None => ModelSwitchDecision::Allow,
+        },
+    };
+    PreModelSwitchResult {
+        decision,
+        results: outcome.results,
+    }
 }
 
 async fn dispatch_text_gate(
@@ -779,7 +913,7 @@ pub async fn dispatch_stop(
                         },
                     );
                 }
-                HookRunnerResult::Failed(err) => {
+                HookRunnerResult::Failed(err) | HookRunnerResult::TimedOut(err) => {
                     tracing::warn!(
                         hook_name = %spec.name,
                         elapsed_ms = elapsed.as_millis() as u64,
@@ -801,7 +935,9 @@ pub async fn dispatch_stop(
                 | HookRunnerResult::Deny { .. }
                 | HookRunnerResult::Block { .. }
                 | HookRunnerResult::GateStop { .. }
-                | HookRunnerResult::PostToolUse { .. } => {
+                | HookRunnerResult::PostToolUse { .. }
+                | HookRunnerResult::Observed { .. }
+                | HookRunnerResult::Provided { .. } => {
                     out.results.push(HookRunResult::Success {
                         hook_name: spec.name.clone(),
                         elapsed,
@@ -1052,7 +1188,7 @@ pub async fn dispatch_post_tool_use(
                     let run_index = out.results.len() - 1;
                     out.absorb(&spec.name, run_index, outcome);
                 }
-                HookRunnerResult::Failed(err) => {
+                HookRunnerResult::Failed(err) | HookRunnerResult::TimedOut(err) => {
                     tracing::warn!(
                         hook_name = %spec.name,
                         elapsed_ms = elapsed.as_millis() as u64,
@@ -1074,7 +1210,9 @@ pub async fn dispatch_post_tool_use(
                 | HookRunnerResult::Deny { .. }
                 | HookRunnerResult::Block { .. }
                 | HookRunnerResult::GateStop { .. }
-                | HookRunnerResult::Stop(_) => {
+                | HookRunnerResult::Stop(_)
+                | HookRunnerResult::Observed { .. }
+                | HookRunnerResult::Provided { .. } => {
                     out.results.push(HookRunResult::Success {
                         hook_name: spec.name.clone(),
                         elapsed,
@@ -1166,7 +1304,7 @@ pub async fn dispatch_post_tool_use_failure(
                         },
                     });
                 }
-                HookRunnerResult::Failed(err) => {
+                HookRunnerResult::Failed(err) | HookRunnerResult::TimedOut(err) => {
                     tracing::warn!(
                         hook_name = %spec.name,
                         elapsed_ms = elapsed.as_millis() as u64,
@@ -1188,7 +1326,9 @@ pub async fn dispatch_post_tool_use_failure(
                 | HookRunnerResult::Deny { .. }
                 | HookRunnerResult::Block { .. }
                 | HookRunnerResult::GateStop { .. }
-                | HookRunnerResult::Stop(_) => {
+                | HookRunnerResult::Stop(_)
+                | HookRunnerResult::Observed { .. }
+                | HookRunnerResult::Provided { .. } => {
                     out.results.push(HookRunResult::Success {
                         hook_name: spec.name.clone(),
                         elapsed,
@@ -1212,7 +1352,7 @@ pub async fn dispatch_non_blocking(
     envelope: &HookEventEnvelope,
     ctx: &RunContext<'_>,
 ) -> Vec<HookRunResult> {
-    dispatch_observe(registry, event, envelope, ctx, &mut Vec::new()).await
+    dispatch_observe(registry, event, envelope, ctx, &mut Default::default()).await
 }
 
 /// Run the `SessionStart` hooks; also returns their `additionalContext` for the model, in call order.
@@ -1221,24 +1361,31 @@ pub async fn dispatch_session_start(
     envelope: &HookEventEnvelope,
     ctx: &RunContext<'_>,
 ) -> (Vec<HookRunResult>, Vec<AdditionalContext>) {
-    let mut context = Vec::new();
+    let mut output = ObserveOutput::default();
     let results = dispatch_observe(
         registry,
         HookEventName::SessionStart,
         envelope,
         ctx,
-        &mut context,
+        &mut output,
     )
     .await;
-    (results, context)
+    (results, output.context)
 }
 
-async fn dispatch_observe(
+#[derive(Default)]
+pub struct ObserveOutput {
+    pub context: Vec<AdditionalContext>,
+    pub changes: runner::ObserveChanges,
+    pub env_file_unavailable: bool,
+}
+
+pub async fn dispatch_observe(
     registry: &HookRegistry,
     event: HookEventName,
     envelope: &HookEventEnvelope,
     ctx: &RunContext<'_>,
-    context: &mut Vec<AdditionalContext>,
+    output: &mut ObserveOutput,
 ) -> Vec<HookRunResult> {
     debug_assert!(
         event.traits().gate == GateKind::Observe,
@@ -1272,28 +1419,20 @@ async fn dispatch_observe(
                 hook_event = %event,
             );
 
-            let (result, elapsed, http_info, system_message) =
-                runner::run_hook(spec, envelope, ctx, GateKind::Observe)
-                    .instrument(hook_span.clone())
-                    .await;
+            let (result, elapsed, http_info, system_message) = runner::run_hook_recording_env_file(
+                spec,
+                envelope,
+                ctx,
+                GateKind::Observe,
+                &mut output.env_file_unavailable,
+            )
+            .instrument(hook_span.clone())
+            .await;
             // Entered only after the await: a span guard held across it would stay entered on the worker while suspended.
             let _in_hook = hook_span.enter();
 
             match result {
-                HookRunnerResult::Success => {
-                    tracing::info!(
-                        hook_name = %spec.name,
-                        elapsed_ms = elapsed.as_millis() as u64,
-                        "hook completed"
-                    );
-                    results.push(HookRunResult::Success {
-                        hook_name: spec.name.clone(),
-                        elapsed,
-                        http_info,
-                        system_message,
-                    });
-                }
-                HookRunnerResult::Failed(err) => {
+                HookRunnerResult::Failed(err) | HookRunnerResult::TimedOut(err) => {
                     tracing::warn!(
                         hook_name = %spec.name,
                         elapsed_ms = elapsed.as_millis() as u64,
@@ -1308,7 +1447,9 @@ async fn dispatch_observe(
                         system_message,
                     });
                 }
-                HookRunnerResult::Allow { .. }
+                HookRunnerResult::Success
+                | HookRunnerResult::Observed { .. }
+                | HookRunnerResult::Allow { .. }
                 | HookRunnerResult::Ask { .. }
                 | HookRunnerResult::Defer
                 | HookRunnerResult::Deny { .. }
@@ -1319,15 +1460,28 @@ async fn dispatch_observe(
                         elapsed_ms = elapsed.as_millis() as u64,
                         "hook completed"
                     );
-                    if let HookRunnerResult::Allow {
-                        additional_context: Some(text),
-                        ..
-                    } = result
-                    {
-                        context.push(AdditionalContext {
-                            hook_name: spec.name.clone(),
-                            text,
-                        });
+                    let context = match result {
+                        HookRunnerResult::Observed {
+                            changes,
+                            additional_context,
+                        } => {
+                            if changes.watch_paths.is_some() {
+                                output.changes.watch_paths = changes.watch_paths;
+                            }
+                            output.changes.exports_dropped |= changes.exports_dropped;
+                            if !changes.exports.is_empty() {
+                                output.changes.exports.push_str(&changes.exports);
+                                output.changes.exports.push('\n');
+                            }
+                            additional_context
+                        }
+                        HookRunnerResult::Allow {
+                            additional_context, ..
+                        } => additional_context,
+                        _ => None,
+                    };
+                    if let Some(text) = context {
+                        record_additional_context(&mut output.context, &spec.name, text);
                     }
                     results.push(HookRunResult::Success {
                         hook_name: spec.name.clone(),
@@ -1336,7 +1490,9 @@ async fn dispatch_observe(
                         system_message,
                     });
                 }
-                HookRunnerResult::Stop(_) | HookRunnerResult::PostToolUse { .. } => {
+                HookRunnerResult::Stop(_)
+                | HookRunnerResult::PostToolUse { .. }
+                | HookRunnerResult::Provided { .. } => {
                     results.push(HookRunResult::Failed {
                         hook_name: spec.name.clone(),
                         error: "a gate hook result routed to the observe dispatch".to_string(),
@@ -1389,6 +1545,10 @@ fn record_dispatch_counts(span: &tracing::Span, results: &[HookRunResult]) {
 pub fn hub_hook_kind(event: HookEventName) -> Option<String> {
     event.traits().hub_forward.then(|| format!("hook.{event}"))
 }
+
+#[cfg(test)]
+#[path = "dispatcher_r17_tests.rs"]
+mod r17_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1465,11 +1625,14 @@ mod tests {
             client_identifier: None,
             prompt_id: None,
             permission_mode: None,
+            run_kind: None,
+            run_id: None,
+            parent_session_id: None,
             payload: HookPayload::PreToolUse {
                 tool_name: tool_name.into(),
                 tool_use_id: "tu-1".into(),
                 tool_input: serde_json::json!({"command": "ls"}),
-                tool_input_truncated: false,
+                tool_input_truncated: Default::default(),
                 subagent_type: None,
                 origin: None,
                 peer_influenced: None,
@@ -1488,6 +1651,9 @@ mod tests {
             client_identifier: None,
             prompt_id: None,
             permission_mode: None,
+            run_kind: None,
+            run_id: None,
+            parent_session_id: None,
             payload: HookPayload::SessionStart {
                 source: "new".into(),
                 model_id: None,
@@ -1502,6 +1668,7 @@ mod tests {
             workspace_root: "/tmp",
             process_scope: None,
             mcp: None,
+            model: None,
         }
     }
 
@@ -1530,6 +1697,11 @@ mod tests {
             extra_env: HashMap::new(),
             layer: crate::config::HookProvenance::File,
             mcp_tool: None,
+            prompt: None,
+            model: None,
+            continue_on_block: false,
+            source_file: None,
+            folder: None,
         }
     }
 
@@ -1537,6 +1709,42 @@ mod tests {
         let (mut registry, _) = crate::discovery::load_hooks(None, None);
         registry.append_specs(specs);
         registry
+    }
+
+    #[tokio::test]
+    async fn worktree_create_hook_provides_a_path_or_fails_without_falling_back() {
+        let event = HookEventName::WorktreeCreate;
+        let mut envelope = session_start_envelope();
+        envelope.hook_event_name = event;
+        envelope.payload = HookPayload::WorktreeCreate {
+            name: "test".into(),
+        };
+        let provider = |name, enabled, command| HookSpec {
+            event,
+            ..make_command_spec(name, None, enabled, command)
+        };
+        let mut registry = HookRegistry::default();
+        registry.append_specs(vec![
+            provider("off", false, "exit 1"),
+            provider("first", true, "echo progress; echo checkout"),
+            provider("second", true, "echo wrong"),
+        ]);
+        assert_eq!(
+            dispatch_worktree_create(&registry, &envelope, &run_ctx())
+                .await
+                .unwrap(),
+            (PathBuf::from("checkout"), true)
+        );
+        let mut failed = HookRegistry::default();
+        failed.append_specs(vec![
+            provider("broken", true, "exit 1"),
+            provider("later", true, "echo wrong"),
+        ]);
+        assert!(
+            dispatch_worktree_create(&failed, &envelope, &run_ctx())
+                .await
+                .is_err()
+        );
     }
 
     #[test]
@@ -1568,6 +1776,9 @@ mod tests {
             subagent_type: subagent_type.into(),
             stop_hook_active: None,
             last_assistant_message: None,
+            background: false,
+            worktree_path: None,
+            agent_transcript_path: None,
         };
         envelope.payload = payload("explore");
         assert_eq!(envelope.payload.match_value(), Some("explore"));
@@ -1928,6 +2139,9 @@ mod tests {
             client_identifier: None,
             prompt_id: Some("p-1".into()),
             permission_mode: None,
+            run_kind: None,
+            run_id: None,
+            parent_session_id: None,
             payload: HookPayload::UserPromptSubmit {
                 prompt: Some("deploy to prod".into()),
                 shell_command: None,
@@ -2096,7 +2310,7 @@ mod tests {
         envelope.payload = HookPayload::PermissionRequest {
             tool_name: "run_terminal_cmd".into(),
             tool_input: serde_json::json!({"command": "rm -rf node_modules"}),
-            tool_input_truncated: false,
+            tool_input_truncated: Default::default(),
         };
         envelope
     }
@@ -2133,6 +2347,7 @@ mod tests {
             workspace_root: "/tmp",
             process_scope: None,
             mcp: None,
+            model: None,
         };
         dispatch_pre_compact(&registry, &envelope, &ctx).await
     }
@@ -2228,14 +2443,7 @@ mod tests {
             let result = permission_decision(vec![permission_spec("h", script)]).await;
             assert!(result.decision.is_none(), "for {script}");
         }
-        let mut fail_closed = permission_spec("fc", "exit 1");
-        fail_closed.fail_closed = true;
-        assert!(
-            permission_decision(vec![fail_closed])
-                .await
-                .decision
-                .is_none()
-        );
+        // F4/H1 (B7): a fail-closed hook that fails now denies; see fail_closed_denies_permission_request.
     }
 
     #[tokio::test]
@@ -3050,6 +3258,9 @@ mod tests {
             client_identifier: None,
             prompt_id: None,
             permission_mode: None,
+            run_kind: None,
+            run_id: None,
+            parent_session_id: None,
             payload: HookPayload::Stop {
                 reason: "end_turn".into(),
                 stop_hook_active: false,
@@ -3228,6 +3439,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subagent_start_dispatches_background_and_worktree() {
+        let mut spec = make_command_spec(
+            "start",
+            None,
+            true,
+            r#"grep -F '"background":true' | grep -Fq '"worktreePath":"/work/child"'"#,
+        );
+        spec.event = HookEventName::SubagentStart;
+        let mut envelope = session_start_envelope();
+        envelope.hook_event_name = spec.event;
+        envelope.payload = HookPayload::SubagentStart {
+            subagent_id: "child".into(),
+            subagent_type: "explore".into(),
+            description: None,
+            background: true,
+            worktree_path: Some("/work/child".into()),
+        };
+        let results = dispatch_non_blocking(
+            &registry_from_specs(vec![spec]),
+            envelope.hook_event_name,
+            &envelope,
+            &run_ctx(),
+        )
+        .await;
+        assert!(matches!(
+            results.as_slice(),
+            [HookRunResult::Success { .. }]
+        ));
+    }
+
+    #[tokio::test]
+    async fn subagent_stop_dispatches_worktree_and_agent_transcript() {
+        let mut spec = make_command_spec(
+            "stop",
+            None,
+            true,
+            r#"grep -F '"background":true' | grep -F '"worktreePath":"/work/child"' | grep -Fq '"agentTranscriptPath":"/child/updates.jsonl"'"#,
+        );
+        spec.event = HookEventName::SubagentStop;
+        let mut envelope = stop_envelope();
+        envelope.hook_event_name = spec.event;
+        envelope.payload = HookPayload::SubagentStop {
+            phase: crate::event::SubagentStopPhase::Gate,
+            subagent_id: "child".into(),
+            subagent_type: "explore".into(),
+            stop_hook_active: Some(false),
+            last_assistant_message: None,
+            background: true,
+            worktree_path: Some("/work/child".into()),
+            agent_transcript_path: Some("/child/updates.jsonl".into()),
+        };
+        let result = dispatch_stop(
+            &registry_from_specs(vec![spec]),
+            envelope.hook_event_name,
+            &envelope,
+            &run_ctx(),
+        )
+        .await;
+        assert!(matches!(
+            result.results.as_slice(),
+            [HookRunResult::Success { .. }]
+        ));
+    }
+
+    #[tokio::test]
     async fn subagent_stop_consults_alias_specs() {
         let mut canonical = make_command_spec(
             "canonical",
@@ -3253,6 +3529,9 @@ mod tests {
             subagent_type: "explore".into(),
             stop_hook_active: Some(false),
             last_assistant_message: None,
+            background: false,
+            worktree_path: None,
+            agent_transcript_path: None,
         };
         let result = dispatch_stop(
             &registry,
@@ -3290,6 +3569,9 @@ mod tests {
             subagent_type: "explore".into(),
             stop_hook_active: Some(false),
             last_assistant_message: None,
+            background: false,
+            worktree_path: None,
+            agent_transcript_path: None,
         };
         let result = dispatch_stop(
             &registry,
@@ -3346,6 +3628,10 @@ mod tests {
             (HookEventName::SubagentEnd, "hook.subagent_stop"),
             (HookEventName::PreCompact, "hook.pre_compact"),
             (HookEventName::PostCompact, "hook.post_compact"),
+            (HookEventName::PostToolBatch, "hook.post_tool_batch"),
+            (HookEventName::CwdChanged, "hook.cwd_changed"),
+            (HookEventName::FileChanged, "hook.file_changed"),
+            (HookEventName::PostModelSwitch, "hook.post_model_switch"),
         ];
 
         let total_variants = |e: HookEventName| -> usize {
@@ -3366,11 +3652,20 @@ mod tests {
                 | HookEventName::SubagentStop
                 | HookEventName::SubagentEnd
                 | HookEventName::PreCompact
-                | HookEventName::PostCompact => 17,
+                | HookEventName::PostCompact
+                | HookEventName::PostToolBatch
+                | HookEventName::CwdChanged
+                | HookEventName::FileChanged
+                | HookEventName::WorktreeCreate
+                | HookEventName::WorktreeRemove
+                | HookEventName::PreModelSwitch
+                | HookEventName::PostModelSwitch
+                | HookEventName::PreSkillShellCommand => 25,
             }
         };
+        // Not forwarded: PreToolUse, PermissionRequest, WorktreeCreate, WorktreeRemove, PreModelSwitch, PreSkillShellCommand.
         assert_eq!(
-            cases.len() + 2,
+            cases.len() + 6,
             total_variants(HookEventName::SessionStart),
             "update hub_hook_kind test when new HookEventName variants are added"
         );
@@ -3396,13 +3691,16 @@ mod tests {
             client_identifier: None,
             prompt_id: None,
             permission_mode: None,
+            run_kind: None,
+            run_id: None,
+            parent_session_id: None,
             payload: HookPayload::PostToolUse {
                 tool_name: tool_name.into(),
                 tool_use_id: "tu-1".into(),
                 tool_input: serde_json::json!({"command": "ls"}),
                 tool_result: serde_json::json!({"type": "Bash"}),
-                tool_input_truncated: false,
-                tool_result_truncated: false,
+                tool_input_truncated: Default::default(),
+                tool_result_truncated: Default::default(),
                 duration_ms: None,
                 is_backgrounded: false,
                 subagent_type: None,
@@ -3810,7 +4108,7 @@ mod tests {
                 tool_name: "run_terminal_cmd".into(),
                 tool_use_id: "tu-1".into(),
                 tool_input: serde_json::json!({"command": "ls"}),
-                tool_input_truncated: false,
+                tool_input_truncated: Default::default(),
                 error: "exit 1".into(),
                 duration_ms: None,
                 is_interrupt: false,
@@ -3868,5 +4166,279 @@ mod tests {
             std::task::Poll::Ready((suspended, tracing::Span::current().id()))
         })
         .await
+    }
+
+    // --- F4/H1 failing-first: onFailure on every gate event (B7) ---
+
+    /// Failures that are failures on every gate kind (a top-level "maybe" decision is not one on the permission gate).
+    const HARD_FAILURES: &[(&str, &str, u64)] = &[
+        ("timeout", "sleep 5", 300),
+        ("non-zero exit", "echo 'oops' >&2; exit 1", 5000),
+    ];
+
+    #[tokio::test]
+    async fn fail_closed_denies_permission_request() {
+        for &(label, script, timeout_ms) in HARD_FAILURES {
+            let mut spec = permission_spec("flaky", script);
+            spec.timeout_ms = timeout_ms;
+            spec.fail_closed = true;
+            let result = permission_decision(vec![spec]).await;
+            assert!(
+                matches!(
+                    result.decision,
+                    Some(PermissionRequestDecision::Deny { .. })
+                ),
+                "{label}: the request must be denied"
+            );
+        }
+        let mut open = permission_spec("flaky", "exit 1");
+        open.fail_closed = false;
+        assert!(permission_decision(vec![open]).await.decision.is_none());
+    }
+
+    #[tokio::test]
+    async fn fail_closed_ignored_on_stop_and_subagent_stop() {
+        for event in [HookEventName::Stop, HookEventName::SubagentStop] {
+            for &(label, script, timeout_ms) in HARD_FAILURES {
+                let mut spec = stop_spec("flaky", script);
+                spec.event = event;
+                spec.timeout_ms = timeout_ms;
+                spec.fail_closed = true;
+                let registry = registry_from_specs(vec![spec]);
+                let mut envelope = stop_envelope();
+                envelope.hook_event_name = event;
+                let result = dispatch_stop(&registry, event, &envelope, &run_ctx()).await;
+                assert!(
+                    result.blocks.is_empty(),
+                    "{event:?} {label}: {:?}",
+                    result.blocks
+                );
+                assert!(result.prevent_continuation.is_none(), "{event:?} {label}");
+            }
+        }
+    }
+
+    /// The PostToolBatch (prompt gate), PreCompact (compact gate) and PreModelSwitch (tool gate) failures block with
+    /// `onFailure: "block"`, and fail open without it.
+    #[tokio::test]
+    async fn fail_closed_blocks_post_tool_batch_pre_compact_pre_model_switch() {
+        for (event, gate) in [
+            (HookEventName::PostToolBatch, GateKind::Prompt),
+            (HookEventName::PreCompact, GateKind::Compact),
+            (HookEventName::PreModelSwitch, GateKind::Tool),
+        ] {
+            for &(label, script, timeout_ms) in HARD_FAILURES {
+                for fail_closed in [true, false] {
+                    let mut spec = make_command_spec("flaky", None, true, script);
+                    spec.event = event;
+                    spec.timeout_ms = timeout_ms;
+                    spec.fail_closed = fail_closed;
+                    let registry = registry_from_specs(vec![spec]);
+                    let mut envelope = pre_tool_use_envelope("Bash");
+                    envelope.hook_event_name = event;
+                    let outcome = dispatch_sequential_gate(
+                        &registry,
+                        event,
+                        gate,
+                        "blocked",
+                        &envelope,
+                        &run_ctx(),
+                    )
+                    .await;
+                    // A PreModelSwitch timeout blocks even fail-open (B4); that case has its own test.
+                    let switch_timeout =
+                        event == HookEventName::PreModelSwitch && label == "timeout";
+                    assert_eq!(
+                        outcome.block.is_some(),
+                        fail_closed || switch_timeout,
+                        "{event:?} {label} fail_closed={fail_closed}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_model_switch_timeout_blocks() {
+        let mut spec = make_command_spec("slow", None, true, "sleep 5");
+        spec.event = HookEventName::PreModelSwitch;
+        spec.timeout_ms = 300;
+        let registry = registry_from_specs(vec![spec]);
+        let mut envelope = pre_tool_use_envelope("Bash");
+        envelope.hook_event_name = HookEventName::PreModelSwitch;
+        envelope.payload = HookPayload::ModelSwitch {
+            from_model: "a".into(),
+            to_model: "b".into(),
+            requested_model: "b".into(),
+            source: "command".into(),
+            context_tokens: 0,
+        };
+        let outcome = dispatch_sequential_gate(
+            &registry,
+            HookEventName::PreModelSwitch,
+            GateKind::Tool,
+            "denied",
+            &envelope,
+            &run_ctx(),
+        )
+        .await;
+        let block = outcome
+            .block
+            .expect("a timed-out PreModelSwitch hook blocks the switch");
+        assert_eq!(block.hook_name, "slow");
+        assert!(block.reason.contains("timed out"), "{}", block.reason);
+        // Any other failure of a fail-open PreModelSwitch hook does not block.
+        let mut crash = make_command_spec("crash", None, true, "exit 1");
+        crash.event = HookEventName::PreModelSwitch;
+        let outcome = dispatch_sequential_gate(
+            &registry_from_specs(vec![crash]),
+            HookEventName::PreModelSwitch,
+            GateKind::Tool,
+            "denied",
+            &envelope,
+            &run_ctx(),
+        )
+        .await;
+        assert!(outcome.block.is_none());
+    }
+
+    /// R-17: an MCP tool whose own deadline (1 s) passes before the hook's (30 s) is a typed timeout, so a
+    /// PreModelSwitch hook on it blocks the switch like any other timeout.
+    #[tokio::test]
+    async fn pre_model_switch_mcp_tool_timeout_blocks() {
+        struct StalledMcp;
+        impl crate::runner::mcp::McpToolCaller for StalledMcp {
+            fn call<'a>(
+                &'a self,
+                _server: &'a str,
+                _tool: &'a str,
+                _arguments: serde_json::Value,
+            ) -> crate::runner::mcp::McpCallFuture<'a> {
+                Box::pin(async {
+                    Err(crate::runner::mcp::McpCallError::TimedOut(
+                        "tool 'check' timed out after 1s".into(),
+                    ))
+                })
+            }
+        }
+        let mut spec = make_command_spec("guard", None, true, "unused");
+        spec.event = HookEventName::PreModelSwitch;
+        spec.handler_type = crate::config::HandlerType::McpTool;
+        spec.mcp_tool = Some(crate::config::McpToolTarget {
+            server: "guard".into(),
+            tool: "check".into(),
+            input: None,
+        });
+        spec.timeout_ms = 30_000;
+        let mut envelope = pre_tool_use_envelope("Bash");
+        envelope.hook_event_name = HookEventName::PreModelSwitch;
+        envelope.payload = HookPayload::ModelSwitch {
+            from_model: "a".into(),
+            to_model: "b".into(),
+            requested_model: "b".into(),
+            source: "command".into(),
+            context_tokens: 0,
+        };
+        let ctx = RunContext {
+            mcp: Some(std::sync::Arc::new(StalledMcp)),
+            model: None,
+            ..run_ctx()
+        };
+        let outcome = dispatch_sequential_gate(
+            &registry_from_specs(vec![spec]),
+            HookEventName::PreModelSwitch,
+            GateKind::Tool,
+            "denied",
+            &envelope,
+            &ctx,
+        )
+        .await;
+        let block = outcome
+            .block
+            .expect("a timed-out MCP PreModelSwitch hook blocks the switch");
+        assert!(block.reason.contains("timed out"), "{}", block.reason);
+    }
+
+    fn model_switch_envelope() -> HookEventEnvelope {
+        let mut envelope = pre_tool_use_envelope("Bash");
+        envelope.hook_event_name = HookEventName::PreModelSwitch;
+        envelope.payload = HookPayload::ModelSwitch {
+            from_model: "a".into(),
+            to_model: "b".into(),
+            requested_model: "b".into(),
+            source: "command".into(),
+            context_tokens: 0,
+        };
+        envelope
+    }
+
+    async fn pre_model_switch_with(scripts: &[(&str, bool)]) -> ModelSwitchDecision {
+        let specs = scripts
+            .iter()
+            .enumerate()
+            .map(|(i, &(script, fail_closed))| {
+                let mut spec = make_command_spec(&format!("h{i}"), None, true, script);
+                spec.event = HookEventName::PreModelSwitch;
+                spec.fail_closed = fail_closed;
+                spec
+            })
+            .collect();
+        dispatch_pre_model_switch(
+            &registry_from_specs(specs),
+            &model_switch_envelope(),
+            &run_ctx(),
+        )
+        .await
+        .decision
+    }
+
+    #[tokio::test]
+    async fn pre_model_switch_maps_allow_deny_and_ask() {
+        let ask = r#"echo '{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"costly"}}'"#;
+        let deny = r#"echo '{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"no"}}'"#;
+        let allow = r#"echo '{"hookSpecificOutput":{"permissionDecision":"allow"}}'"#;
+        assert_eq!(pre_model_switch_with(&[]).await, ModelSwitchDecision::Allow);
+        assert_eq!(
+            pre_model_switch_with(&[(allow, false)]).await,
+            ModelSwitchDecision::Allow
+        );
+        assert_eq!(
+            pre_model_switch_with(&[(ask, false), (allow, false)]).await,
+            ModelSwitchDecision::Ask {
+                hook_name: "h0".into(),
+                reason: Some("costly".into())
+            }
+        );
+        assert_eq!(
+            pre_model_switch_with(&[(ask, false), (deny, false)]).await,
+            ModelSwitchDecision::Deny {
+                hook_name: "h1".into(),
+                reason: "no".into()
+            }
+        );
+    }
+
+    /// `defer` and `updatedInput` are invalid on PreModelSwitch: a failure, ignored fail-open and a deny fail-closed.
+    #[tokio::test]
+    async fn pre_model_switch_defer_or_updated_input_is_a_hook_failure() {
+        let defer = r#"echo '{"hookSpecificOutput":{"permissionDecision":"defer"}}'"#;
+        let rewrite = r#"echo '{"hookSpecificOutput":{"permissionDecision":"allow","updatedInput":{"model":"x"}}}'"#;
+        for script in [defer, rewrite] {
+            assert_eq!(
+                pre_model_switch_with(&[(script, false)]).await,
+                ModelSwitchDecision::Allow,
+                "{script}"
+            );
+            match pre_model_switch_with(&[(script, true)]).await {
+                ModelSwitchDecision::Deny { hook_name, reason } => {
+                    assert_eq!(hook_name, "h0");
+                    assert!(
+                        reason.contains("which a model switch hook cannot do"),
+                        "{reason}"
+                    );
+                }
+                other => panic!("{script}: expected a fail-closed deny, got {other:?}"),
+            }
+        }
     }
 }

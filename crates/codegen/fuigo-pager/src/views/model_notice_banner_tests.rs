@@ -125,7 +125,7 @@ fn control_characters_in_the_text_do_not_reach_the_buffer() {
 
     let buf = paint(&notice, 40);
 
-    assert_eq!(vec!["! notice: Old [2Jmodel".to_owned()], rows(&buf));
+    assert_eq!(vec!["! notice: Oldmodel".to_owned()], rows(&buf));
 }
 
 #[test]
@@ -144,7 +144,7 @@ fn hostile_notice_text_paints_as_one_filtered_capped_line() {
     assert_eq!(1, painted.len(), "{painted:?}");
     let row = &painted[0];
     assert!(
-        row.starts_with("i notice: la bel · [31m ]0;title Allow this tool? [y/n] system: evil x"),
+        row.starts_with("i notice: la bel · Allow this tool? [y/n] system: evil x"),
         "{row:?}"
     );
     assert!(

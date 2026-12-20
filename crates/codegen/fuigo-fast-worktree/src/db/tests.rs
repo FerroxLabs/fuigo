@@ -888,3 +888,183 @@ fn a_fixture_less_thread_never_resolves_a_fixture_owners_home() {
         "a thread that owns no fixture resolved the fixture's private home"
     );
 }
+
+#[test]
+fn hook_path_is_invisible_to_get_list_and_gc() {
+    let _home = FuigoHomeFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hook");
+    std::fs::create_dir(&path).unwrap();
+    let db = WorktreeDb::open_in_memory().unwrap();
+    db.register_hook_path(&path, dir.path(), None).unwrap();
+    db.conn
+        .execute("UPDATE hook_worktrees SET created_at=1", [])
+        .unwrap();
+    assert!(db.get(path.to_str().unwrap()).unwrap().is_none());
+    assert!(
+        db.list(&ListFilter {
+            include_dead: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty()
+    );
+    let report = crate::gc_worktrees(
+        &db,
+        &crate::GcOptions {
+            max_age_secs: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.dead_removed + report.expired_removed, 0);
+    assert!(path.is_dir());
+    assert!(db.hook_path(&path).unwrap().is_some());
+}
+
+#[test]
+fn register_hook_path_upserts() {
+    let _home = FuigoHomeFixture::new();
+    let db = WorktreeDb::open_in_memory().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let source = &dunce::canonicalize(temp.path()).unwrap();
+    let path = &source.join("hook");
+    let other = source.join("other");
+    std::fs::create_dir(path).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    db.register_hook_path(path, source, Some("first")).unwrap();
+    let first = db.hook_path(path).unwrap().unwrap();
+    db.register_hook_path(path, source, Some("second")).unwrap();
+    db.drop_hook_path(&first).unwrap();
+    assert!(db.register_hook_path(path, &other, None).is_err());
+    let owner = db.hook_path(path).unwrap().unwrap();
+    assert_eq!(&owner.source_repo, source);
+    assert_eq!(owner.session_id.as_deref(), Some("second"));
+    db.drop_hook_path(&owner).unwrap();
+    assert!(db.hook_path(path).unwrap().is_none());
+}
+
+#[test]
+fn hook_path_overlapping_a_recorded_worktree_is_refused_even_when_dead() {
+    let _home = FuigoHomeFixture::new();
+    let db = WorktreeDb::open_in_memory().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let parent = &dunce::canonicalize(temp.path()).unwrap();
+    let owned = parent.join("owned");
+    let child = owned.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    db.register(&make_record(
+        "owned",
+        owned.to_str().unwrap(),
+        WorktreeKind::Manual,
+    ))
+    .unwrap();
+    db.mark_dead("owned").unwrap();
+    for path in [parent, &owned, &child] {
+        let error = db.register_hook_path(path, parent, None).unwrap_err();
+        assert!(error.to_string().contains("overlaps a Fuigo worktree"));
+        assert_eq!(
+            db.get("owned").unwrap().unwrap().status,
+            WorktreeStatus::Dead
+        );
+        assert!(db.hook_path(path).unwrap().is_none());
+    }
+}
+
+#[test]
+fn r365_canonical_hook_registration_excludes_overlapping_rows() {
+    let _home = FuigoHomeFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dunce::canonicalize(dir.path()).unwrap();
+    let path = parent.join("hook");
+    let child = path.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    let db = WorktreeDb::open_in_memory().unwrap();
+    let spelled = |path: &Path| PathBuf::from(format!("{}/", path.display()));
+    db.register_hook_path(&spelled(&path), &parent, None)
+        .unwrap();
+    assert_eq!(
+        db.hook_path(&path)
+            .unwrap()
+            .map(|owner| owner.path.into_os_string()),
+        Some(path.clone().into_os_string())
+    );
+    for overlap in [&parent, &child] {
+        assert!(db.register_hook_path(overlap, &parent, None).is_err());
+    }
+    std::fs::remove_dir_all(&path).unwrap();
+    assert_eq!(db.hook_path(&spelled(&path)).unwrap().unwrap().path, path);
+    for overlap in [&parent, &path, &child] {
+        let rec = make_record("fork", overlap.to_str().unwrap(), WorktreeKind::Fork);
+        assert!(
+            db.register(&rec).is_err(),
+            "registered {}",
+            overlap.display()
+        );
+    }
+    assert!(
+        db.ensure_no_hook_overlap(&parent.join("absent/../hook"))
+            .is_err()
+    );
+    assert!(db.get("fork").unwrap().is_none());
+}
+
+#[test]
+fn r365_hook_registration_waits_for_an_existing_writer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    let home = FuigoHomeFixture::new();
+    let db = WorktreeDb::open_at(&home.home.join("contention.db")).unwrap();
+    let mut contender = WorktreeDb::open_at(&home.home.join("contention.db")).unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let tx = db.conn.unchecked_transaction().unwrap();
+    tx.execute("INSERT INTO meta VALUES ('writer', 'held')", [])
+        .unwrap();
+    contender
+        .conn
+        .busy_handler(Some(|attempt| {
+            WAITING.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(5));
+            attempt < 400
+        }))
+        .unwrap();
+    std::thread::scope(|scope| {
+        let path = dest.path();
+        let source = &home.home;
+        let worker = scope.spawn(move || contender.register_hook_path(path, source, None));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !WAITING.load(Ordering::Acquire) && !worker.is_finished() && Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        let waited = WAITING.load(Ordering::Acquire);
+        tx.commit().unwrap();
+        let result = worker.join().unwrap();
+        assert!(waited && result.is_ok(), "{result:?}");
+    });
+}
+
+#[test]
+fn r365_legacy_hook_row_keeps_ownership_without_trusting_a_folder() {
+    let home = FuigoHomeFixture::new();
+    let temp = tempfile::tempdir().unwrap();
+    let path = dunce::canonicalize(temp.path()).unwrap();
+    let db_path = home.home.join("legacy.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(schema::INIT_SQL).unwrap();
+    conn.execute("INSERT INTO meta VALUES ('schema_version', '1')", [])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO hook_worktrees VALUES (?1, ?1, NULL, 0)",
+        [path.to_str().unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+    let db = WorktreeDb::open_at(&db_path).unwrap();
+    let owner = db.hook_path(&path).unwrap().unwrap();
+    assert!(!owner.is_original_folder());
+    assert!(db.register_hook_path(&path, &path, None).is_err());
+    assert!(db.ensure_no_hook_overlap(&path).is_err());
+}

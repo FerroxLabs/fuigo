@@ -267,9 +267,12 @@ async fn switch_rebuild_definition(
                 SessionCommand::GetActiveAgent { responds_to } => {
                     let _ = responds_to.send(Some(active.to_string()));
                 }
+                SessionCommand::PreModelSwitch { responds_to, .. } => {
+                    let _ = responds_to.send(Ok(()));
+                }
                 SessionCommand::RebuildAgentForDefinition { definition, responds_to } => {
                     rebuilt = Some(definition);
-                    let _ = responds_to.send(Ok(()));
+                    let _ = responds_to.send(Ok(Vec::new()));
                 }
                 SessionCommand::SetSessionModel { sampling_config, responds_to, .. } => {
                     let _ = responds_to.send(Ok(acp::ModelId::new(sampling_config.model.clone())));
@@ -667,11 +670,15 @@ fn session_responses_advertise_modes() {
         // session/new: the four ids, current default.
         let created = tokio::time::timeout(
             Duration::from_secs(120),
-            agent.new_session(acp::NewSessionRequest::new(workdir.path().to_path_buf())),
+            agent.new_session(acp::NewSessionRequest::new(workdir.path().to_path_buf())
+                .meta(json!({"agentProfile": "missing-r297"}).as_object().cloned())),
         )
         .await
         .expect("new timed out")
         .expect("new failed");
+        let meta = created.meta.as_ref().unwrap();
+        assert_eq!(meta["fuigo/agentProfile"], "unavailable-profile");
+        assert_eq!(meta["fuigo/tools"], json!([]));
         let modes = created.modes.expect("session/new advertises modes");
         assert_eq!(ids(&modes), ["default", "plan", "ask", "browser_use"]);
         assert_eq!(modes.current_mode_id.0.as_ref(), "default");
@@ -781,7 +788,8 @@ fn cold_load_of_persisted_plan_advertises_plan() {
             was_previously_active: true,
             reminder_count: 1,
             pending_exit_reminder: false,
-            awaiting_plan_approval: false,
+            // A review was open when the session was saved: the load re-parks it and says so.
+            awaiting_plan_approval: true,
         };
         std::fs::write(
             dir.join(crate::session::storage::PLAN_MODE_FILE),
@@ -840,6 +848,11 @@ fn cold_load_of_persisted_plan_advertises_plan() {
         .await
         .expect("load timed out")
         .expect("load failed");
+        assert_eq!(
+            loaded.meta.as_ref().and_then(|m| m.get("fuigo/planReviewRestoring")),
+            Some(&json!(true)),
+            "the load response tells the client a plan review follows"
+        );
         let modes = loaded.modes.expect("load advertises modes");
         assert_eq!(modes.current_mode_id.0.as_ref(), "plan");
         assert_eq!(modes.available_modes.len(), 4);

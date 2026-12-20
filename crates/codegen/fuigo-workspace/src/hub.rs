@@ -827,6 +827,8 @@ async fn enforce_hub_policy_inner(
     } else {
         base_config.clone()
     };
+    let outside_guard =
+        crate::permission::hub_outside_guard(&session_cwd, base_config.as_ref(), config.as_ref());
     let base_prompt_policy = base_config
         .as_ref()
         .map(|c| c.prompt_policy)
@@ -853,10 +855,19 @@ async fn enforce_hub_policy_inner(
     // session cwd, so the call must pass in both.
     let mut cwds = vec![session_cwd.clone()];
     cwds.extend(facts.exec_cwd.filter(|w| *w != cwds[0]));
+    // R-145(4): a persistent shell starts a command where its last `cd` left it; the session fence judges it there too.
+    let shell_cwd = if judged
+        .iter()
+        .any(|a| matches!(a, crate::permission::AccessKind::Bash(_)))
+    {
+        session.terminal_backend().get_shell_cwd().await
+    } else {
+        None
+    };
+    let fence_cwd = session_cwd.clone();
     let display_cwd = facts.display_cwd;
     // Every spelling of the files a read opens, as the local manager judges them (P198).
     let read_spellings = crate::permission::hub_read_spellings(
-        policy.is_some(),
         &cwds[0],
         display_cwd.as_deref(),
         facts.read_targets.as_ref(),
@@ -872,6 +883,8 @@ async fn enforce_hub_policy_inner(
                 base_policy: base_policy.as_ref(),
                 base_prompt_policy,
                 cwd,
+                session_cwd: &fence_cwd,
+                shell_cwd: shell_cwd.as_deref(),
                 display_cwd: display_cwd.as_deref(),
                 yolo,
                 default_prompts,
@@ -881,6 +894,7 @@ async fn enforce_hub_policy_inner(
                 patch_targets: &patch_targets,
                 read_spellings: &read_spellings,
                 sandbox_cover: sandbox_cover.as_ref(),
+                outside: outside_guard.as_ref(),
             };
             hub_policy_verdict_all(&judged, &ctx)
         })
@@ -2753,6 +2767,7 @@ mod tests {
                     output_file: String::new(),
                     total_bytes: stdout.len(),
                     output_delta: None,
+                    cwd_after: None,
                     was_bare_echo: false,
                 },
             ))

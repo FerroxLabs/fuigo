@@ -173,11 +173,21 @@ impl MvpAgent {
                     session_id: sid.clone(),
                     cmd_tx: h.cmd_tx.clone(),
                     initial_client_mcp_servers: h.initial_client_mcp_servers.clone(),
+                    plugins: h.plugin_registry.clone(),
                     cwd: PathBuf::from(&h.info.cwd),
                 });
             }
         });
         targets
+    }
+
+    /// Tell every resident session, of whatever folder, that a folder's trust changed (R-440); `told` follow it already.
+    fn tell_trust_change(&self, told: &[acp::SessionId]) {
+        self.session_registry.for_each_resident(|sid, h| {
+            if !told.contains(sid) {
+                let _ = h.cmd_tx.send(crate::session::SessionCommand::FolderTrustChanged);
+            }
+        });
     }
 
     /// Start settling the grants sessions make themselves (`/trust`, the `/hooks` Trust action); idempotent. The loop is
@@ -188,8 +198,17 @@ impl MvpAgent {
         };
         self.spawn_bound(move |agent_ref| {
             Box::pin(async move {
-                while let Some(grant) = grants.recv().await {
-                    agent_ref.get().settle_session_grant(grant).await;
+                use crate::session::notifications::SessionTrustChange;
+                while let Some(change) = grants.recv().await {
+                    let agent = agent_ref.get();
+                    match change {
+                        SessionTrustChange::Granted(grant) => agent.settle_session_grant(grant).await,
+                        SessionTrustChange::Revoked { session_id, key } => {
+                            agent.interactive_trust_prompted.borrow_mut().remove(&key);
+                            agent.tell_trust_change(&[session_id]);
+                        }
+                        SessionTrustChange::GrantedByPrompt { reloaded } => agent.tell_trust_change(&reloaded),
+                    }
                 }
             })
         });
@@ -201,6 +220,9 @@ impl MvpAgent {
     /// leader decides per connection). A grant not saved, already durable, held for this process only or refused sends
     /// nothing and owes nothing; a client that opted in to neither sees 1.0.40's frames.
     pub(crate) async fn settle_session_grant(&self, grant: crate::session::notifications::SessionGrant) {
+        if grant.outcome.resolution() == fuigo_workspace::folder_trust::GrantResolution::Trusted {
+            self.tell_trust_change(std::slice::from_ref(&grant.session_id));
+        }
         if !grant_offers_reload(&grant.outcome) {
             return;
         }
@@ -261,6 +283,7 @@ impl MvpAgent {
         let gateway = self.gateway.clone();
         let sessions_announcing = self.sessions_announcing.clone();
         let plugin_handle = self.plugin_registry_handle.clone();
+        let trust_changes = self.folder_trust_grant_tx.clone();
         let compat = self.cfg.borrow().compat_resolved;
         let cwd = cwd.to_path_buf();
         let workspace = key.display().to_string();
@@ -374,6 +397,9 @@ impl MvpAgent {
             }
             // The grant is stored: a first turn waiting on it goes ahead without the MCP reload below.
             drop(in_flight);
+            let _ = trust_changes.send(crate::session::notifications::SessionTrustChange::GrantedByPrompt {
+                reloaded: targets.iter().map(|target| target.session_id.clone()).collect(),
+            });
 
             // A snapshot: the reload awaits, and a session starting meanwhile updates the set.
             let announcing = sessions_announcing.borrow().clone();
@@ -401,6 +427,8 @@ struct ReloadTarget {
     session_id: acp::SessionId,
     cmd_tx: tokio::sync::mpsc::UnboundedSender<crate::session::SessionCommand>,
     initial_client_mcp_servers: crate::session::managed_mcp::ClientMcpSeed,
+    /// The session's own plugin set.
+    plugins: crate::session::LivePluginRegistry,
     cwd: PathBuf,
 }
 
@@ -523,8 +551,6 @@ struct ReloadAfterGrant<'a> {
 /// LSP is baked in at bridge build and applies on the next session open (see module docs).
 /// The caller must have granted and recorded trust first.
 async fn reload_project_servers_after_grant(ctx: ReloadAfterGrant<'_>) {
-    let plugin_snapshot = ctx.plugin_handle.snapshot();
-
     for target in ctx.targets {
         // Per-session cwd: a sibling session in a subdir of the granted workspace must get its own project config, not the prompt's
         let session_cwd = target.cwd.as_path();
@@ -537,7 +563,7 @@ async fn reload_project_servers_after_grant(ctx: ReloadAfterGrant<'_>) {
             session_cwd,
             target.initial_client_mcp_servers,
             ctx.sessions_announcing,
-            plugin_snapshot.as_deref(),
+            target.plugins.get().as_deref(),
             ctx.compat,
         );
         // Plugins (and plugin-contributed hooks) are built for this session's own cwd on the folder-trust verdict
@@ -765,6 +791,7 @@ mod tests {
             session_id: acp::SessionId::new(id),
             cmd_tx,
             initial_client_mcp_servers: Default::default(),
+            plugins: crate::session::LivePluginRegistry::new(None),
             cwd: PathBuf::from("/u40/ws"),
         };
         (target, rx)

@@ -147,6 +147,15 @@ fn is_local_build() -> bool {
     option_env!("FUIGO_VERSION").is_none()
 }
 
+/// What an unstamped (dev) build says about itself: the second line of `--version`, and once in the log. A release
+/// build never says it.
+pub const DEV_BUILD_NOTICE: &str = "dev build: trusts every folder";
+
+fn log_dev_build_once() {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| tracing::warn!("{DEV_BUILD_NOTICE}"));
+}
+
 /// The warning shown once when the user switched folder trust off (owner decision D2).
 pub const DISABLED_WARNING: &str =
     "Folder trust is off: every folder's config and commands run with your authority";
@@ -264,7 +273,7 @@ struct TrustInputs {
     disabled: bool,
     /// `[folder_trust] trusted_folders`, each resolved to its trust key.
     config_keys: Vec<PathBuf>,
-    /// u35 t2 (Astra 6): the user or managed config could not be read or parsed. The decision still uses what did
+    /// u35 t2 (Astra 6): the user or managed config, or the store, could not be read or parsed. The decision still uses what did
     /// load (a store grant counts; a malformed config does not untrust every folder), but neither these inputs nor a
     /// verdict derived from them is cached: the next use reads and decides again.
     load_failed: bool,
@@ -340,6 +349,9 @@ fn load_inputs() -> TrustInputs {
         }
     }
     let store = crate::trust::TrustStore::default_path().map(TrustStore::load_from);
+    // An unreadable store is decided again next time, so hooks and servers come back as soon as it can be read, also when
+    // its file stamp did not change.
+    load_failed |= store.as_ref().is_some_and(|s| !s.disk_readable());
     TrustInputs {
         store,
         disabled: !enabled,
@@ -438,6 +450,7 @@ pub fn trust_generation() -> u64 {
 /// ask the user now (the TUI question, an ACP v2 client); otherwise an undecided or Legacy folder is Untrusted.
 pub fn decide(cwd: &Path, interactive: bool) -> TrustDecision {
     if folder_trust_inert() {
+        log_dev_build_once();
         return TrustDecision::Trusted;
     }
     decide_in(cwd, interactive, &inputs_for(&fingerprint()))
@@ -457,6 +470,7 @@ fn decide_in(cwd: &Path, interactive: bool, inputs: &TrustInputs) -> TrustDecisi
 /// [`decide`] for an already-resolved trust key.
 pub fn decide_key(key: &Path, interactive: bool) -> TrustDecision {
     if folder_trust_inert() {
+        log_dev_build_once();
         return TrustDecision::Trusted;
     }
     let inputs = inputs_for(&fingerprint());
@@ -2239,6 +2253,35 @@ pub(crate) mod tests {
         assert!(
             DIR_CACHE.lock().contains_key(&canonical),
             "a verdict from clean inputs is cached"
+        );
+    }
+
+    /// An unreadable store is decided again at each use: neither the verdict nor the inputs are cached, so the folder is
+    /// trusted again as soon as the store reads, whatever its file stamp says.
+    #[test]
+    fn t2_an_unreadable_store_is_read_again_every_time() {
+        let Some(w) = world() else { return };
+        let repo = repo_tmp();
+        assert!(grant_folder_trust(repo.path()).dismisses_gate());
+        std::fs::write(
+            w.home.path().join(crate::trust::TRUST_FILE_NAME),
+            "[[ not toml",
+        )
+        .unwrap();
+        let _real = TestFolderTrust::real();
+        let canonical = dunce::canonicalize(repo.path()).unwrap();
+        assert!(matches!(
+            dir_trust(repo.path()),
+            CommandTrust::Untrusted(UntrustedReason::Inputs)
+        ));
+        assert!(
+            !DIR_CACHE.lock().contains_key(&canonical),
+            "the verdict of an unreadable store is not cached"
+        );
+        let fp = fingerprint();
+        assert!(
+            !Arc::ptr_eq(&inputs_for(&fp), &inputs_for(&fp)),
+            "the unreadable store is read again"
         );
     }
 

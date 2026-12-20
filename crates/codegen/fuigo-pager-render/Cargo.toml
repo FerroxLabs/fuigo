@@ -95,6 +95,11 @@ url = { workspace = true }
 # Hot-reload config (dev mode)
 notify = { workspace = true, optional = true }
 
+# W-TUI-97: the HTML flavour of a table copy on macOS, where fuigo-shared has no arboard lease
+# (`clipboard::try_set_html`); elsewhere it rides that lease (R-102)
+[target.'cfg(target_os = "macos")'.dependencies]
+arboard = { workspace = true }
+
 # libc: poll/read for non-blocking terminal reads in theme/osc11.rs.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

@@ -1,5 +1,4 @@
 pub mod codex;
-pub mod cursor_rules_on_read;
 pub mod editor_infra;
 pub mod fuigo_build;
 pub mod fuigo_build_concise;

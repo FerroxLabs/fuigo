@@ -3,7 +3,8 @@
 use super::common::*;
 
 /// The fail-closed gate refuses during bootstrap, after the TUI redirects fd 2 to `/dev/null`; its refusal must still reach the real terminal.
-/// A regression that does not restore fd 2 leaves a managed user a blank `exit 1`.
+/// A regression that does not restore fd 2 leaves a managed user a blank `exit 1`. The terminal must be usable too: one left
+/// on the alternate screen or in raw mode hides the refusal or breaks the shell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "PTY e2e; run the owning pty_e2e_* Cargo test with --ignored (see Cargo.toml)"]
 async fn managed_policy_gate_refusal_reaches_real_terminal() {
@@ -74,10 +75,25 @@ async fn managed_policy_gate_refusal_reaches_real_terminal() {
 
     let raw = String::from_utf8_lossy(harness.raw_output()).into_owned();
     assert!(
-        harness.contains_text(gate_msg) || raw.contains(gate_msg),
+        harness.contains_text(gate_msg),
         "fail-closed gate refusal must reach the real terminal (fd 2 restored \
          from the /dev/null redirect); screen:\n{}\nraw:\n{raw}",
         harness.screen_contents()
+    );
+    assert!(
+        raw.contains("\x1b[?1049h"),
+        "the TUI took the terminal before the refusal\nraw:\n{raw}"
+    );
+    let modes = harness.terminal_modes();
+    assert!(
+        !modes.alt_screen
+            && !modes.mouse_reporting
+            && !modes.bracketed_paste
+            && !modes.focus_in_out
+            && modes.show_cursor
+            && harness.is_raw_mode() != Some(true),
+        "the shell must get its terminal back: {modes:?} raw={:?}",
+        harness.is_raw_mode()
     );
     assert_eq!(
         exit_code,

@@ -214,6 +214,35 @@ pub struct HookAsk {
     pub reason: Option<String>,
 }
 pub const HOOK_ASK_META_KEY: &str = "hookAsk";
+/// W-TUI-74 (L-218): why auto mode put this call to the user, shown when the card is expanded (`_meta.autoReview`).
+/// `trigger` is the prompt reason code; `reason` is the classifier's own text (model text: scrubbed and capped).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AutoReview {
+    pub trigger: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+pub const AUTO_REVIEW_META_KEY: &str = "autoReview";
+impl AutoReview {
+    /// The reason is model text that may echo injected content: unsafe display characters are scrubbed and it is capped
+    /// at 500 characters.
+    pub fn new(trigger: &str, reason: Option<&str>) -> Self {
+        const MAX_REASON_CHARS: usize = 500;
+        let reason = reason
+            .map(fuigo_tty_utils::scrub_unsafe_display_keep_text)
+            .map(|text| {
+                text.trim()
+                    .chars()
+                    .take(MAX_REASON_CHARS)
+                    .collect::<String>()
+            })
+            .filter(|text| !text.is_empty());
+        Self {
+            trigger: trigger.to_owned(),
+            reason,
+        }
+    }
+}
 const HOOK_ASK_SEPARATOR: &str = " — ";
 impl HookAsk {
     pub fn ask_line(&self) -> String {
@@ -281,6 +310,11 @@ pub struct PermissionRequest {
     pub outside_change: Option<crate::permission::shell_access::OutsideChange>,
     /// Asked right before the permission prompt is shown (a `PermissionRequest` hook); `None` when no such hook is set.
     pub prompt_hook: Option<PromptHook>,
+    /// Observes only the wait for the user's answer.
+    pub prompt_wait: Option<PromptWait>,
+    /// W-SEC-01: the host declared `fuigo/permissionPrompts`, so a protected edit in bypass is asked there, as S1 asks.
+    /// Set by the permission handle from the session's guard (any value given is overwritten).
+    pub client_prompts: bool,
 }
 /// What a `PermissionRequest` hook answered for a prompt about to be shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,6 +333,32 @@ impl std::fmt::Debug for PromptHook {
         f.write_str("PromptHook")
     }
 }
+#[derive(Clone)]
+pub struct PromptWait(pub std::sync::Arc<dyn Fn(bool) + Send + Sync>);
+
+impl std::fmt::Debug for PromptWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PromptWait")
+    }
+}
+
+pub(super) async fn observe_prompt<T>(
+    observer: Option<&PromptWait>,
+    prompt: impl Future<Output = T>,
+) -> T {
+    struct Waiting<'a>(&'a (dyn Fn(bool) + Send + Sync));
+    impl Drop for Waiting<'_> {
+        fn drop(&mut self) {
+            (self.0)(false);
+        }
+    }
+    let _waiting = observer.map(|observer| {
+        (observer.0)(true);
+        Waiting(observer.0.as_ref())
+    });
+    prompt.await
+}
+
 /// u35 g11 (Astra r10 High): the working directory a bash tool input names (OpenCode bash `workdir`), resolved as the
 /// tool resolves it (absolute, or under `session_cwd`); `None` when the tool runs in the session directory.
 pub fn bash_exec_cwd_for(
@@ -334,6 +394,8 @@ impl PermissionRequest {
             mcp_definition_legacy: None,
             outside_change: None,
             prompt_hook: None,
+            prompt_wait: None,
+            client_prompts: false,
         }
     }
 }
@@ -482,7 +544,7 @@ pub enum PermissionCommand {
     SetSessionPolicyInputs(std::sync::Arc<super::resolution::SessionPolicyInputs>),
     /// S1 (1.0.47): hand the outside-change guard the allow rules loaded at session start (after every earlier
     /// command, so the session's policy inputs are applied), then answer.
-    SealOutsideRules(oneshot::Sender<Vec<PermissionRule>>),
+    SealOutsideRules(oneshot::Sender<(Vec<PermissionRule>, bool, Vec<std::path::PathBuf>)>),
     ResetState,
     Shutdown,
 }
@@ -683,6 +745,22 @@ pub struct PermissionConfig {
     /// `rules`. Filled by the resolver only; empty without a launch policy. Their asks always reach the client.
     #[serde(skip)]
     pub launch_rules: Vec<PermissionRule>,
+    /// W-SEC-06: a loaded settings file set `permissions.denyInsteadOfPrompting`; resolution turns every prompt into a
+    /// policy deny (`prompt_policy` = `Deny`), whatever `defaultMode` said.
+    #[serde(skip)]
+    pub deny_instead_of_prompting: bool,
+    /// W-SEC-08 (P-63): `auto_mode.ask_tools`, as `Ask` rules; in auto mode a matching call goes to the user before the
+    /// fast path and the classifier. Tighten only.
+    #[serde(skip)]
+    pub ask_tools: Vec<PermissionRule>,
+    /// W-SEC-05 (P-32): `permissions.blockWritesOutsideWorkingDirectories` (Claude settings, any tier) or
+    /// `[permission] block_writes_outside_working_directories` (Fuigo config, any tier). Tighten only.
+    #[serde(skip)]
+    pub block_writes_outside: bool,
+    /// W-SEC-05: `permissions.additionalDirectories` from the user and managed tiers only (a project file cannot widen
+    /// the strict check). They widen only the strict check, never S1's destructive ask.
+    #[serde(skip)]
+    pub additional_directories: Vec<std::path::PathBuf>,
 }
 impl PermissionConfig {
     pub fn new(rules: Vec<PermissionRule>) -> Self {
@@ -692,6 +770,10 @@ impl PermissionConfig {
             default_mode_configured: false,
             resolved_base: ResolvedBaseMode::Default,
             launch_rules: Vec::new(),
+            deny_instead_of_prompting: false,
+            ask_tools: Vec::new(),
+            block_writes_outside: false,
+            additional_directories: Vec::new(),
         }
     }
 
@@ -1371,7 +1453,7 @@ pub(crate) mod tests {
                 description: "spawn".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
-                run_in_background: false,
+                run_in_background: Some(false),
                 capability_mode: None,
                 isolation: None,
                 resume_from: None,

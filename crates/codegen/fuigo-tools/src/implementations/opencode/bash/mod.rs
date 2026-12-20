@@ -391,6 +391,21 @@ impl fuigo_tool_runtime::Tool for BashTool {
         let output_log =
             crate::computer::types::OutputLog::open(session_writer.as_ref(), output_rel).await;
 
+        let owner_session_id = {
+            let resources = resources.lock().await;
+            if crate::batch::FOREGROUND_ONLY.try_with(|_| ()).is_ok()
+                || resources
+                    .get::<crate::types::resources::CodeModeOn>()
+                    .is_some()
+            {
+                resources
+                    .get::<crate::types::resources::OwnerSessionId>()
+                    .map(|owner| owner.0.clone())
+            } else {
+                None
+            }
+        };
+
         // --- Foreground execution ---
         let request = TerminalRunRequest {
             request_cwd: Some(session_cwd.clone()),
@@ -412,8 +427,7 @@ impl fuigo_tool_runtime::Tool for BashTool {
             auto_background_on_timeout: false, // OpenCode doesn't support auto-backgrounding
             foreground_block_budget: None,
             kind: crate::computer::types::TaskKind::Bash,
-            // OpenCode doesn't use shared terminal backends.
-            owner_session_id: None,
+            owner_session_id,
             description: None,
         };
 
@@ -470,6 +484,7 @@ impl fuigo_tool_runtime::Tool for BashTool {
             output_file: output_file.to_string_lossy().to_string(),
             total_bytes: result.total_bytes,
             output_delta: None,
+            cwd_after: result.cwd_after,
             was_bare_echo: false,
         }))
     }
@@ -508,6 +523,7 @@ mod tests {
         fn success(output: &str, exit_code: i32) -> Self {
             Self {
                 foreground_result: Ok(TerminalRunResult {
+                    cwd_after: None,
                     combined_output: output.to_string(),
                     exit_code: Some(exit_code),
                     truncated: false,
@@ -523,6 +539,7 @@ mod tests {
         fn timed_out(output: &str) -> Self {
             Self {
                 foreground_result: Ok(TerminalRunResult {
+                    cwd_after: None,
                     combined_output: output.to_string(),
                     exit_code: None,
                     truncated: false,
@@ -777,6 +794,7 @@ mod tests {
     async fn truncated_output() {
         let mock = MockTerminal {
             foreground_result: Ok(TerminalRunResult {
+                cwd_after: None,
                 combined_output: "partial…".to_string(),
                 exit_code: Some(0),
                 truncated: true,
@@ -811,6 +829,7 @@ mod tests {
     async fn signal_field() {
         let mock = MockTerminal {
             foreground_result: Ok(TerminalRunResult {
+                cwd_after: None,
                 combined_output: String::new(),
                 exit_code: None,
                 truncated: false,
@@ -960,6 +979,7 @@ mod tests {
             output_file: "/tmp/out.log".to_string(),
             total_bytes: 5,
             output_delta: None,
+            cwd_after: None,
             was_bare_echo: false,
         });
         let tool_output: ToolOutput = bash.into();
@@ -1054,6 +1074,7 @@ mod tests {
             ) -> Result<TerminalRunResult, ComputerError> {
                 *self.captured_request.lock().unwrap() = Some(request);
                 Ok(TerminalRunResult {
+                    cwd_after: None,
                     combined_output: "ok".to_string(),
                     exit_code: Some(0),
                     truncated: false,
@@ -1126,6 +1147,107 @@ mod tests {
             .as_ref()
             .expect("request should have been captured");
         assert_eq!(req.output_byte_limit, 1000);
+    }
+
+    /// Runs one command and returns the owner the terminal backend was given.
+    async fn owner_of_command(code_mode_on: bool, in_batch: bool) -> Option<String> {
+        struct Capture(std::sync::Mutex<Option<TerminalRunRequest>>);
+
+        #[async_trait::async_trait]
+        impl TerminalBackend for Capture {
+            async fn run(
+                &self,
+                request: TerminalRunRequest,
+            ) -> Result<TerminalRunResult, ComputerError> {
+                *self.0.lock().unwrap() = Some(request);
+                Ok(TerminalRunResult {
+                    cwd_after: None,
+                    combined_output: "ok".to_string(),
+                    exit_code: Some(0),
+                    truncated: false,
+                    signal: None,
+                    timed_out: false,
+                    output_file: PathBuf::from("/tmp/test.log"),
+                    total_bytes: 2,
+                    pid: None,
+                })
+            }
+
+            async fn run_background(
+                &self,
+                _request: TerminalRunRequest,
+            ) -> Result<BackgroundHandle, ComputerError> {
+                Err(ComputerError::io("not supported"))
+            }
+
+            async fn get_task(&self, _task_id: &str) -> Option<TaskSnapshot> {
+                None
+            }
+
+            async fn kill_task(&self, _task_id: &str) -> KillOutcome {
+                KillOutcome::NotFound
+            }
+
+            async fn wait_for_completion(
+                &self,
+                _task_id: &str,
+                _timeout: Option<Duration>,
+            ) -> Option<TaskSnapshot> {
+                None
+            }
+
+            async fn list_tasks(&self) -> Vec<TaskSnapshot> {
+                vec![]
+            }
+        }
+
+        let capture = Arc::new(Capture(std::sync::Mutex::new(None)));
+        let backend: Arc<dyn TerminalBackend> = capture.clone();
+        let mut resources = Resources::new();
+        resources.insert(Terminal(backend));
+        resources.insert(Cwd(PathBuf::from("/tmp")));
+        resources.insert(SessionFolder(PathBuf::from("/tmp/session")));
+        resources.insert(SessionEnv(Arc::new(HashMap::new())));
+        resources.insert(NotificationHandle(ToolNotificationHandle::noop()));
+        resources.insert(crate::types::resources::OwnerSessionId("session-1".into()));
+        if code_mode_on {
+            resources.insert(crate::types::resources::CodeModeOn);
+        }
+        let run = fuigo_tool_runtime::Tool::run(
+            &BashTool,
+            test_ctx(resources.into_shared()),
+            make_input("echo ok"),
+        );
+        let result = if in_batch {
+            crate::batch::FOREGROUND_ONLY.scope((), run).await
+        } else {
+            run.await
+        };
+        assert!(result.is_ok());
+        let request = capture.0.lock().unwrap().take().unwrap();
+        request.owner_session_id
+    }
+
+    #[tokio::test]
+    async fn a_command_carries_its_owner_whenever_code_mode_is_on() {
+        assert_eq!(
+            owner_of_command(true, false).await.as_deref(),
+            Some("session-1"),
+            "a command the step starts after a batch ended must be found by the owner kill"
+        );
+        assert_eq!(
+            owner_of_command(true, true).await.as_deref(),
+            Some("session-1")
+        );
+        assert_eq!(
+            owner_of_command(false, true).await.as_deref(),
+            Some("session-1")
+        );
+        assert_eq!(
+            owner_of_command(false, false).await,
+            None,
+            "Code Mode off: unchanged"
+        );
     }
 
     #[tokio::test]

@@ -89,7 +89,7 @@ pub fn estimate_item_tokens(item: &ConversationItem) -> u64 {
         ConversationItem::Reasoning(r) => {
             // Text and encrypted blob are the same reasoning twice: take the
             // larger, not the sum. The ciphertext is base64, ~4/3 over raw bytes.
-            let text_bytes = fuigo_sampling_types::reasoning_item_text(r).len();
+            let text_bytes = fuigo_sampling_types::reasoning_item_text_len(r);
             let enc_bytes = r.encrypted_content.as_deref().map(str::len).unwrap_or(0);
             (text_bytes.max(enc_bytes * 3 / 4) as u64) / fuigo_token_estimation::BYTES_PER_TOKEN
         }
@@ -100,6 +100,21 @@ pub fn estimate_item_tokens(item: &ConversationItem) -> u64 {
 /// constant defined by [`fuigo_token_estimation::IMAGE_TOKEN_ESTIMATE`].
 pub fn estimate_conversation_tokens(items: &[ConversationItem]) -> u64 {
     items.iter().map(estimate_item_tokens).sum()
+}
+
+/// Estimate of a whole request before trimming: [`estimate_conversation_tokens`], plus the tool schemas and the images
+/// inside tool results. Apart from that function because compaction budgets with it and counts neither.
+pub fn estimate_request_tokens(items: &[ConversationItem], tools: &[ToolSpec]) -> u64 {
+    let result_images: usize = items
+        .iter()
+        .map(|item| match item {
+            ConversationItem::ToolResult(result) => result.images.len(),
+            _ => 0,
+        })
+        .sum();
+    estimate_conversation_tokens(items)
+        + estimate_tool_specs_tokens(tools)
+        + fuigo_token_estimation::estimate_image_tokens(result_images as u64)
 }
 
 /// fuigo-build's [`ItemTokenCounter`](fuigo_compaction::ItemTokenCounter)
@@ -302,8 +317,32 @@ mod tests {
             reasoning_effort: None,
             stream_tool_calls: None,
             mtls_cert_dir: None,
+            prompt_cache_ttl: None,
             rate_limit_retry_threshold: None,
             reasoning_summary: None,
+        }
+    }
+
+    #[test]
+    fn reasoning_text_is_measured_as_it_is_joined() {
+        use fuigo_sampling_types::{reasoning_item_text, reasoning_item_text_len, rs};
+        for (summary, content) in [
+            (vec![], None),
+            (vec!["one"], None),
+            (vec!["é", "", "three"], Some(vec!["four", "five"])),
+            (vec![], Some(vec!["only", "content"])),
+            (vec!["one"], Some(vec![])),
+        ] {
+            let item: rs::ReasoningItem = serde_json::from_value(serde_json::json!({
+                "id": "r",
+                "summary": summary.iter().map(|t| serde_json::json!({"type": "summary_text", "text": t})).collect::<Vec<_>>(),
+                "content": content.map(|c: Vec<&str>| c.iter().map(|t| serde_json::json!({"type": "reasoning_text", "text": t})).collect::<Vec<_>>()),
+            }))
+            .unwrap();
+            assert_eq!(
+                reasoning_item_text_len(&item),
+                reasoning_item_text(&item).len()
+            );
         }
     }
 

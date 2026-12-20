@@ -62,7 +62,7 @@ fn rewind_then_resubmit_drains_immediately_and_discards_orphan() {
     // User edits and re-submits without waiting.
     let effects = dispatch(Action::SendPrompt("second".into()), &mut app);
     assert_eq!(effects.len(), 1);
-    assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text == "second"));
+    assert!(matches!(&effects[0], Effect::SendPrompt { text, .. } if text.text == "second"));
     assert!(app.agents[&id].session.state.is_turn_running());
     let second_pid = app.agents[&id].session.current_prompt_id.clone();
     assert!(second_pid.is_some());
@@ -125,6 +125,7 @@ fn shared_row(id: &str, text: &str, position: usize) -> crate::app::prompt_queue
         owner: None,
         last_editor: None,
         kind: "prompt".into(),
+        send_as_text: false,
         text: text.into(),
         position,
         combined_texts: None,
@@ -252,6 +253,9 @@ fn rewind_point(prompt_index: usize) -> crate::views::rewind::RewindPointInfo {
         num_file_snapshots: 0,
         prompt_preview: Some("fix the bug".into()),
         has_file_changes: false,
+        shell_files: 0,
+        shell_unknown: false,
+        shell_note: None,
     }
 }
 
@@ -275,6 +279,9 @@ fn rewind_success(target: usize, prompt_text: &str) -> crate::views::rewind::Rew
         mode: Some("conversation_only".into()),
         prompt_text: Some(prompt_text.into()),
         context_tokens: None,
+        not_restored: vec![],
+        head_moved: None,
+        unchecked: vec![],
     }
 }
 
@@ -730,6 +737,9 @@ fn rewind_success_truncation_releases_retained_memory() {
         mode: Some("conversation_only".into()),
         prompt_text: Some("alpha".into()),
         context_tokens: None,
+        not_restored: vec![],
+        head_moved: None,
+        unchecked: vec![],
     };
 
     let mut app = test_app_with_agent();
@@ -794,6 +804,9 @@ fn rewind_success_toasts_in_full_tui_and_commits_system_block_in_minimal() {
         mode: Some("conversation_only".into()),
         prompt_text: None,
         context_tokens: None,
+        not_restored: vec![],
+        head_moved: None,
+        unchecked: vec![],
     };
 
     let mut app = test_app_with_agent();
@@ -971,6 +984,9 @@ fn files_response(
         mode: Some(mode.to_string()),
         prompt_text: None,
         context_tokens: None,
+        not_restored: vec![],
+        head_moved: None,
+        unchecked: vec![],
     }
 }
 
@@ -1215,5 +1231,78 @@ fn rewind_result_lists_restored_files_and_files_only_keeps_the_transcript() {
             &[]
         )),
         "Reverted conversation"
+    );
+}
+
+#[test]
+fn f3_result_block_lists_not_restored_and_a_moved_head() {
+    let mut response = files_response("all", true, &["gen.txt"], &[]);
+    response.not_restored = vec![crate::views::rewind::NotRestoredFile {
+        path: "big.bin".into(),
+        reason: "too large".into(),
+    }];
+    response.head_moved = Some(crate::views::rewind::HeadMoved {
+        from: "abc1234".into(),
+        to: "def5678".into(),
+    });
+    let block = crate::app::dispatch::rewind::rewind_result_block(
+        "Reverted conversation and 1 file",
+        &response,
+    );
+    assert!(block.contains("\n  gen.txt"), "{block}");
+    assert!(
+        block.contains("Not restored:\n  big.bin (too large)"),
+        "{block}"
+    );
+    assert!(
+        block.contains("moved HEAD from abc1234 to def5678. Fuigo restored files only"),
+        "{block}"
+    );
+}
+
+/// R-55: files restored without an identity check (an older record, a client's file system, Windows) are listed.
+#[test]
+fn r55_result_block_lists_files_restored_without_an_identity_check() {
+    let response: crate::views::rewind::RewindResponse =
+        serde_json::from_value(serde_json::json!({
+            "success": true,
+            "target_prompt_index": 0,
+            "reverted_files": ["a.txt", "b.txt"],
+            "conflicts": [],
+            "unchecked": ["b.txt"]
+        }))
+        .unwrap();
+    let block = crate::app::dispatch::rewind::rewind_result_block("Reverted 2 files", &response);
+    assert!(
+        block.contains("\nIdentity not checked (restored as before):\n  b.txt"),
+        "{block}"
+    );
+}
+
+/// F3-SNAP-06 (L-34): the /rewind cancel offer sends the session cancel while a `/compact` is summarizing; the shell
+/// aborts the compaction on that same cancel (`acp_session_impl/cancel.rs` `compaction.cancel.request_cancel()`).
+#[test]
+fn rewind_cancel_offer_cancels_running_compaction() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.session_id = Some(acp::SessionId::new("sess-compact"));
+        agent.session.state = AgentState::CommandRunning {
+            command: crate::app::agent::AgentCommand::Compact,
+            started_at: std::time::Instant::now(),
+        };
+    }
+    assert!(dispatch(Action::Rewind, &mut app).is_empty());
+    assert!(matches!(
+        app.agents[&id].rewind_state.as_ref().map(|s| &s.phase),
+        Some(crate::views::rewind::RewindPhase::CancelOffer { .. })
+    ));
+    let effects = dispatch(Action::RewindCancelOffer, &mut app);
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::CancelTurn { session_id, .. } if session_id.0.as_ref() == "sess-compact")),
+        "cancel offer must send session/cancel while compacting: {effects:?}"
     );
 }

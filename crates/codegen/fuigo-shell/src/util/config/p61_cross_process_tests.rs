@@ -10,7 +10,7 @@ const EACH: usize = 12;
 /// Re-run this test binary as a child in `role`, with `FUIGO_HOME` = `home`.
 fn spawn_role(home: &Path, role: &str) -> std::process::Child {
     #[allow(clippy::disallowed_methods)] // test fixture; waited for by the caller
-    std::process::Command::new(std::env::current_exe().unwrap())
+    fuigo_test_support::env::child_command()
         .env("FUIGO_HOME", home)
         .env("FUIGO_P61_SHELL_ROLE", role)
         .args([
@@ -504,7 +504,7 @@ fn a_failed_settings_write_leaves_the_user_config_and_no_temp() {
     let path = home.path().join("config.toml");
     std::fs::write(&path, ORIGINAL).unwrap();
     #[allow(clippy::disallowed_methods)] // test fixture
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
+    let out = fuigo_test_support::env::child_command()
         .env("FUIGO_HOME", home.path())
         .env("FUIGO_TEST_FAIL_STAGE_UNDER", home.path())
         .env("FUIGO_P61_SHELL_ROLE", "fail-user")

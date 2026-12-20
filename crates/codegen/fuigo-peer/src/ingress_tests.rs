@@ -390,3 +390,82 @@ fn flood_100k_envelopes_keep_tables_bounded() {
     assert!(max.replay <= REMEMBERED_MESSAGE_IDS);
     assert!(max.replay_order <= 4 * REMEMBERED_MESSAGE_IDS);
 }
+
+#[test]
+fn separate_pair_limits() {
+    use crate::host::PairRef;
+    let mut ingress = PeerIngress::default();
+    let wire = BoundedId::new("one").unwrap();
+    let request = |ingress: &mut PeerIngress, pair, sender: usize| {
+        ingress.admit_remote(
+            0,
+            1,
+            PairRef([pair; 16]),
+            &from(sender).to_string(),
+            &wire,
+            1,
+            "body",
+        )
+    };
+    for pair in 1..=3 {
+        for sender in 0..10 {
+            assert_eq!(request(&mut ingress, pair, sender), IngressVerdict::Proceed);
+        }
+        assert_eq!(request(&mut ingress, pair, 10), rate_limited());
+    }
+    assert_eq!(request(&mut ingress, 4, 0), rate_limited());
+    for i in 0..30 {
+        assert_eq!(
+            ingress.admit(0, 1, &env(i, "local", "x"), "x"),
+            IngressVerdict::Proceed
+        );
+    }
+    assert_eq!(
+        ingress.admit(0, 1, &env(30, "local", "x"), "x"),
+        rate_limited()
+    );
+    let ledger = ingress.ledger();
+    let held = (0..MAX_MESSAGES_PER_HOST / 2)
+        .map(|_| ledger.reserve_for(1, true).unwrap())
+        .collect::<Vec<_>>();
+    assert!(ledger.reserve_for(1, true).is_err());
+    let local = ledger.reserve(1).unwrap();
+    drop(held);
+    assert_eq!(ledger.usage(), (1, 1));
+    drop(local);
+    assert_eq!(ledger.usage(), (0, 0));
+}
+
+#[test]
+fn separate_pair_limits_and_replay_body() {
+    use crate::host::{PairRef, remote_target};
+    let mut ingress = PeerIngress::default();
+    let pair_a = PairRef([1; 16]);
+    let pair_b = PairRef([2; 16]);
+    let from_a = remote_target(pair_a, &from(0));
+    let from_b = remote_target(pair_b, &from(0));
+    let wire = BoundedId::new("one").unwrap();
+    assert_eq!(
+        ingress.admit_remote(0, 1, pair_a, &from_a, &wire, 1, "a"),
+        IngressVerdict::Proceed
+    );
+    ingress.record_remote(0, 1, &from_a, &wire, "a", &delivered());
+    assert_eq!(
+        ingress.admit_remote(0, 1, pair_a, &from_a, &wire, 1, "a"),
+        IngressVerdict::Replay(delivered())
+    );
+    assert_eq!(
+        ingress.admit_remote(0, 1, pair_a, &from_a, &wire, 1, "b"),
+        IngressVerdict::Refuse(DeliveryOutcome::Rejected {
+            reason: RejectReason::Ambiguous
+        })
+    );
+    assert_eq!(
+        ingress.admit_remote(0, 1, pair_b, &from_b, &wire, 1, "b"),
+        IngressVerdict::Proceed
+    );
+    assert_eq!(
+        ingress.admit(0, 1, &env(0, "one", "a"), "a"),
+        IngressVerdict::Proceed
+    );
+}

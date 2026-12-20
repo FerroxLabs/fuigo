@@ -58,7 +58,14 @@ pub(crate) fn parse_token_output(
     // This way an error object like `{"error":"expired"}` can never be mistaken for a bearer
     if stdout.starts_with('{') {
         let parsed: ExternalAuthOutput = serde_json::from_str(stdout)
-            .map_err(|e| anyhow::anyhow!("produced JSON that is not a token payload: {e}"))?;
+            // Not `{e}`: it can quote a value of the payload.
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "produced JSON that is not a token payload (line {}, column {})",
+                    e.line(),
+                    e.column()
+                )
+            })?;
         let access_token = parsed.access_token.trim().to_owned();
         if access_token.is_empty() {
             anyhow::bail!("produced JSON with an empty access_token");
@@ -81,6 +88,14 @@ pub(crate) fn parse_token_output(
         });
     }
 
+    parse_bare_token(stdout)
+}
+
+pub(super) fn parse_bare_token(stdout: &str) -> anyhow::Result<ParsedTokenOutput> {
+    anyhow::ensure!(
+        !stdout.is_empty() && !stdout.starts_with('{'),
+        "expected a bare token"
+    );
     reject_control_chars(stdout)?;
     tracing::debug!(
         stdout_len = stdout.len(),

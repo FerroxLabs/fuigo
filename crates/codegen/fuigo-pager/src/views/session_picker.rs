@@ -14,6 +14,13 @@ use crate::views::picker::{PickerEntry, PickerField, PickerRow, PickerState};
 // Constants
 // ---------------------------------------------------------------------------
 
+pub(crate) fn with_query(query: &str) -> PickerState {
+    let mut state = PickerState::with_mode(crate::views::picker::PickerMode::FullScreen);
+    state.set_query(query);
+    state.search_active = true;
+    state
+}
+
 /// Offset added to content-hit indices in the picker `expanded` set so they don't collide with fuzzy-entry indices.
 pub const CONTENT_EXPAND_OFFSET: usize = 100_000;
 
@@ -185,11 +192,27 @@ pub(crate) enum SessionPickerPendingNotice {
 /// Native/foreign completion state shared by the welcome and modal session pickers.
 #[derive(Debug, Clone, Default)]
 pub struct SessionPickerLanes {
+    live_ids: HashSet<String>,
+    pub(crate) awaiting_draw: bool,
     pub(crate) foreign_loading: bool,
     pub(crate) pending_notice: Option<SessionPickerPendingNotice>,
 }
 
 impl SessionPickerLanes {
+    pub(crate) fn reload(&mut self, root: &std::path::Path) {
+        self.awaiting_draw = true;
+        self.live_ids = fuigo_active_sessions::list_in(root)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(fuigo_active_sessions::is_session_alive)
+            .map(|s| s.session_id.0.to_string())
+            .collect();
+    }
+
+    pub fn note_draw(&mut self, loading: bool, has_rows: bool) {
+        self.awaiting_draw = loading || !has_rows;
+    }
+
     pub(crate) fn take_ready_notice(&mut self, has_entries: bool) -> Option<String> {
         match self.pending_notice.take() {
             Some(SessionPickerPendingNotice::Empty(message)) if !has_entries => Some(message),
@@ -197,6 +220,13 @@ impl SessionPickerLanes {
             _ => None,
         }
     }
+}
+
+pub(crate) fn session_picker_row_painted(state: &PickerState, index: usize) -> bool {
+    state
+        .hit_areas
+        .as_ref()
+        .is_some_and(|hit| hit.entry_indices.contains(&index))
 }
 
 /// Loading gate for a session picker's spinner.
@@ -737,6 +767,7 @@ pub(crate) fn build_session_entry_data(
     filtered_indices: &[usize],
     state: &PickerState,
     content_width: u16,
+    lanes: &SessionPickerLanes,
 ) -> Vec<SessionEntryData> {
     use crate::render::line_utils::truncate_str;
 
@@ -751,9 +782,12 @@ pub(crate) fn build_session_entry_data(
                 entry.summary.clone()
             };
             // Prefer last_active_at; fall back to updated_at (not created_at) so pre-migration sessions don't jump to their creation date
-            let right_text = format_time_ago(entry.last_active_at.unwrap_or(entry.updated_at));
+            let mut right_text = format_time_ago(entry.last_active_at.unwrap_or(entry.updated_at));
             let is_selected = !state.selection_hidden && fi == state.selected;
             let is_foreign = crate::app::is_foreign_picker_source(&entry.source);
+            if !is_foreign && lanes.live_ids.contains(&entry.id) {
+                right_text.insert_str(0, "open · ");
+            }
             let is_expanded = !is_foreign && state.expanded.contains(&orig_idx);
 
             let mut field_data: Vec<(String, String)> = Vec::new();
@@ -887,6 +921,7 @@ pub(crate) fn build_content_entry_data(
     filtered_indices: &[usize],
     state: &PickerState,
     content_start: usize,
+    lanes: &SessionPickerLanes,
 ) -> Vec<SessionEntryData> {
     let fuzzy_ids: HashSet<&str> = entries_data
         .iter()
@@ -912,11 +947,15 @@ pub(crate) fn build_content_entry_data(
             } else {
                 h.summary.clone()
             };
-            let right_text = if let Ok(dt) = h.updated_at.parse::<chrono::DateTime<chrono::Utc>>() {
-                format_time_ago(dt)
-            } else {
-                String::new()
-            };
+            let mut right_text =
+                if let Ok(dt) = h.updated_at.parse::<chrono::DateTime<chrono::Utc>>() {
+                    format_time_ago(dt)
+                } else {
+                    String::new()
+                };
+            if lanes.live_ids.contains(&h.session_id) {
+                right_text.insert_str(0, "open · ");
+            }
             let is_selected =
                 !state.selection_hidden && state.selected == content_start + row_offset;
             let is_expanded = state.expanded.contains(&(CONTENT_EXPAND_OFFSET + hit_idx));
@@ -930,12 +969,7 @@ pub(crate) fn build_content_entry_data(
 
             let snippet_preview = h.snippet.as_deref().and_then(|s| {
                 let line = s.lines().find(|l| !l.trim().is_empty())?;
-                if line.chars().count() > 80 {
-                    let truncated: String = line.chars().take(77).collect();
-                    Some(format!("{truncated}..."))
-                } else {
-                    Some(line.to_string())
-                }
+                Some(fuigo_pager_render::util::truncate_to_width(line, 80).into_owned())
             });
 
             SessionEntryData {
@@ -1175,6 +1209,150 @@ mod tests {
             score: 1.0,
             matched_fields: vec![],
         }
+    }
+
+    fn picker_agent() -> crate::app::agent_view::AgentView {
+        let mut agent = crate::app::agent_view::test_fixtures::make_agent();
+        let mut state = PickerState::default();
+        state.set_query("match");
+        state.selected = 1;
+        agent.active_modal = Some(crate::views::modal::ActiveModal::SessionPicker {
+            state,
+            entries: Some(vec![make_entry("match", "r")]),
+            loading: false,
+            lanes: Default::default(),
+            previous_palette: None,
+            window: crate::views::modal_window::ModalWindowState::new(),
+            content_results: Some(vec![make_content_hit("hidden")]),
+            content_loading: false,
+            deep_search_seq: 0,
+            generation: 0,
+            detail_seq: 0,
+            entries_query: None,
+            source_filter: SourceFilter::default(),
+            pending_delete: None,
+        });
+        agent
+    }
+
+    #[test]
+    fn minimal_down_at_last_shown_row_skips_hidden_content_hits() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let mut agent = picker_agent();
+        agent
+            .prompt
+            .slash_controller
+            .set_screen_mode(crate::app::ScreenMode::Minimal);
+        let registry = crate::actions::ActionRegistry::defaults();
+        agent.handle_input(
+            &Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            &registry,
+        );
+        let Some(crate::views::modal::ActiveModal::SessionPicker { state, .. }) =
+            &agent.active_modal
+        else {
+            panic!()
+        };
+        assert!(state.selected <= 1);
+        assert!(state.search_active);
+    }
+
+    #[test]
+    fn reload_blocks_keys_and_old_clicks_until_rows_are_drawn() {
+        use crate::app::actions::Action;
+        use crate::app::app_view::InputOutcome;
+        use crate::views::modal::ActiveModal;
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        let mut agent = picker_agent();
+        let registry = crate::actions::ActionRegistry::defaults();
+        let area = ratatui::layout::Rect::new(0, 0, 100, 28);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        agent.draw_active_modal(area, &mut buf, crate::theme::Theme::current(), false);
+        let Some(ActiveModal::SessionPicker { state, lanes, .. }) = &mut agent.active_modal else {
+            panic!()
+        };
+        let row = state.hit_areas.as_ref().unwrap().item_rects[0];
+        let root = tempfile::tempdir().unwrap();
+        lanes.reload(root.path());
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let click = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row.x,
+            row: row.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        for busy in [true, false] {
+            let Some(ActiveModal::SessionPicker { loading, .. }) = &mut agent.active_modal else {
+                panic!()
+            };
+            *loading = busy;
+            for ev in [&enter, &click] {
+                assert!(!matches!(
+                    agent.handle_input(ev, &registry),
+                    InputOutcome::Action(_)
+                ));
+            }
+        }
+        agent.draw_active_modal(area, &mut buf, crate::theme::Theme::current(), false);
+        assert!(matches!(
+            agent.handle_input(&enter, &registry),
+            InputOutcome::Action(Action::PickSession(0))
+        ));
+    }
+
+    #[test]
+    fn cjk_content_preview_fits_picker_columns() {
+        use unicode_width::UnicodeWidthStr;
+        let mut hit = make_content_hit("id");
+        hit.snippet = Some("界".repeat(60));
+        let rows = build_content_entry_data(
+            &[hit],
+            &[],
+            &[],
+            &PickerState::default(),
+            0,
+            &Default::default(),
+        );
+        let preview = rows[0].snippet_preview.as_deref().unwrap();
+        assert!(preview.width() <= 80 && preview.ends_with('…'));
+    }
+
+    #[test]
+    fn open_marker_uses_live_snapshot_without_sweeping_crashed_sessions() {
+        let root = tempfile::tempdir().unwrap();
+        let mut lanes = SessionPickerLanes::default();
+        for (id, pid) in [("live", std::process::id()), ("dead", 999_999_999)] {
+            fuigo_active_sessions::register_in(
+                root.path(),
+                fuigo_active_sessions::ActiveSession {
+                    session_id: agent_client_protocol::SessionId::new(id),
+                    pid,
+                    cwd: String::new(),
+                    opened_at: chrono::Utc::now(),
+                    start_time: None,
+                },
+            )
+            .unwrap();
+        }
+        lanes.reload(root.path());
+        let entries = [make_entry("live", "r"), make_entry("dead", "r")];
+        let rows = build_session_entry_data(&entries, &[0, 1], &PickerState::default(), 80, &lanes);
+        assert!(rows[0].right_text.starts_with("open"));
+        assert!(!rows[1].right_text.contains("open"));
+        assert_eq!(
+            fuigo_active_sessions::list_in(root.path()).unwrap().len(),
+            2
+        );
+        fuigo_active_sessions::unregister_in(
+            root.path(),
+            &agent_client_protocol::SessionId::new("live"),
+        )
+        .unwrap();
+        assert!(lanes.live_ids.contains("live"));
+        lanes.reload(root.path());
+        assert!(lanes.live_ids.is_empty());
     }
 
     /// Grouped entry map places repo headers and resolves mouse-click indices to the correct original session index.
@@ -1445,7 +1623,8 @@ mod tests {
         ));
 
         let state = PickerState::default();
-        let content = build_content_entry_data(&hits, &entries, &[0], &state, 2);
+        let content =
+            build_content_entry_data(&hits, &entries, &[0], &state, 2, &Default::default());
         assert_eq!(content.len(), 1);
         assert_eq!(content[0].summary, "shared");
     }
@@ -1633,7 +1812,7 @@ mod tests {
         let mut state = PickerState::default();
         state.expanded.insert(0);
 
-        let built = build_session_entry_data(&[entry], &[0], &state, 80);
+        let built = build_session_entry_data(&[entry], &[0], &state, 80, &Default::default());
         let has = |label: &str, value: &str| {
             built[0]
                 .field_data
@@ -1647,7 +1826,7 @@ mod tests {
         let bare = make_entry("s_bare", "repo");
         let mut state = PickerState::default();
         state.expanded.insert(0);
-        let built = build_session_entry_data(&[bare], &[0], &state, 80);
+        let built = build_session_entry_data(&[bare], &[0], &state, 80, &Default::default());
         assert!(
             !built[0]
                 .field_data
@@ -1664,7 +1843,7 @@ mod tests {
         let mut state = PickerState::default();
         state.expanded.insert(0);
 
-        let built = build_session_entry_data(&[entry], &[0], &state, 80);
+        let built = build_session_entry_data(&[entry], &[0], &state, 80, &Default::default());
 
         assert_eq!(built[0].badge, "codex");
         assert!(!built[0].collapsible);

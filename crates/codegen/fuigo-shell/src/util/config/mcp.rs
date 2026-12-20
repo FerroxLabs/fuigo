@@ -308,7 +308,7 @@ fn toml_configs_with_origin(
     cwd: &std::path::Path,
 ) -> IndexMap<String, (McpServerConfig, Option<DefinitionOrigin>)> {
     let user_names = user_layer_mcp_names(user_layer);
-    let user_raw = raw_toml_mcp_tables(&user_config_path());
+    let user_raw = raw_toml_config(&user_config_path());
     let mut servers: IndexMap<String, (McpServerConfig, Option<DefinitionOrigin>)> =
         parse_mcp_servers_from_toml(global_config)
             .into_iter()
@@ -316,9 +316,15 @@ fn toml_configs_with_origin(
                 let origin = global_toml_origin(&name, &config, &user_names).map(|mut origin| {
                     if origin.scope == "user" {
                         let raw = user_raw
-                            .get(&name)
+                            .as_ref()
+                            .and_then(|root| mcp_table(root, &name))
                             .and_then(|raw| raw_at_merged_layer(global_config, &name, raw));
                         origin.raw = raw_reproducing(&name, &config, raw.as_ref());
+                        origin.local_share = config.share == Some(true)
+                            && origin.raw.is_some()
+                            && user_raw.as_ref().is_some_and(|raw| {
+                                complete_share_table(&name, raw, user_layer, global_config)
+                            });
                     }
                     origin
                 });
@@ -339,20 +345,61 @@ fn toml_configs_with_origin(
     servers
 }
 
-/// The `[mcp_servers]` tables of the config file `path` as written (no `${VAR}` expansion), possibly partial: a user
-/// table may set only the fields it overrides over a managed or system layer.
-fn raw_toml_mcp_tables(path: &std::path::Path) -> toml::map::Map<String, TomlValue> {
+fn raw_toml_config(path: &std::path::Path) -> Option<TomlValue> {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| toml::from_str::<TomlValue>(&text).ok())
-        .and_then(|root| match root {
-            TomlValue::Table(mut root) => match root.remove("mcp_servers")? {
-                TomlValue::Table(t) => Some(t),
-                _ => None,
-            },
-            _ => None,
+}
+
+fn mcp_table<'a>(root: &'a TomlValue, name: &str) -> Option<&'a TomlValue> {
+    root.get("mcp_servers")?.get(name)
+}
+
+/// Check whole TOML tables before the untagged stdio variant can discard fields from another transport.
+fn complete_share_table(
+    name: &str,
+    raw: &TomlValue,
+    user_layer: &TomlValue,
+    effective: &TomlValue,
+) -> bool {
+    let Some(table) = mcp_table(raw, name).and_then(TomlValue::as_table) else {
+        return false;
+    };
+    if table.get("share").and_then(TomlValue::as_bool) != Some(true)
+        || table.get("command").and_then(TomlValue::as_str).is_none()
+        || !table.iter().all(|(key, value)| {
+            matches!(
+                key.as_str(),
+                "command"
+                    | "args"
+                    | "env"
+                    | "enabled"
+                    | "share"
+                    | "lazy"
+                    | "startup_timeout_sec"
+                    | "tool_timeout_sec"
+                    | "tool_timeouts"
+                    | "expose_image_base64"
+            ) || key == "type" && value.as_str() == Some("stdio")
         })
-        .unwrap_or_default()
+        || raw
+            .get("version_overrides")
+            .and_then(TomlValue::as_array)
+            .is_some_and(|patches| patches.iter().any(|patch| mcp_table(patch, name).is_some()))
+    {
+        return false;
+    }
+
+    let mut expanded = TomlValue::Table(TomlMap::from_iter([(
+        "mcp_servers".to_owned(),
+        TomlValue::Table(TomlMap::from_iter([(
+            name.to_owned(),
+            TomlValue::Table(table.clone()),
+        )])),
+    )]));
+    fuigo_config::expand_env_vars_in_toml(&mut expanded);
+    let expanded = mcp_table(&expanded, name);
+    expanded == mcp_table(user_layer, name) && expanded == mcp_table(effective, name)
 }
 
 /// `name`'s effective (merged, expanded) definition with the user's own fields put back as written (review Astra
@@ -1074,11 +1121,22 @@ pub async fn save_mcp_server_enabled_in(
     // writes nothing.
     if let CampaignApproval::Set(_, digest) = &approval {
         let key = super::mcp_approvals::DefinitionOrigin::campaign().key(server_name);
-        super::mcp_approvals::approve_mcp_definition(&key, digest)?;
+        let digest = digest.clone();
+        tokio::task::spawn_blocking(move || {
+            super::mcp_approvals::approve_mcp_definition(&key, &digest)
+        })
+        .await??;
     }
     let user_path = config_path();
     let name = server_name.to_owned();
-    if write_toml_table_if_changed(&user_path, move |table| {
+    let for_session = approval.clone();
+    if !enabled {
+        session_enabled().remove(server_name);
+    }
+    if matches!(for_session, CampaignApproval::Clear) {
+        session_campaign_approvals().remove(server_name);
+    }
+    match write_toml_table_if_changed(&user_path, move |table| {
         apply_mcp_server_enabled(table, &name, enabled);
         match &approval {
             CampaignApproval::Keep => {}
@@ -1088,9 +1146,25 @@ pub async fn save_mcp_server_enabled_in(
             CampaignApproval::Clear => set_campaign_mcp_approval(table, &name, None),
         }
     })
-    .await?
+    .await
     {
-        modified.push(user_path);
+        Ok(true) => modified.push(user_path),
+        Ok(false) => {}
+        // R-115 (2): in a confined session a write denial on config.toml keeps the enable for this process
+        Err(error) if enabled && sandbox_denied_write(&error) => {
+            tracing::warn!(server = server_name, %error, "MCP enable not saved (sandbox); kept for this session");
+            session_enabled().insert(server_name.to_owned());
+            if let CampaignApproval::Set(fingerprint, _) = for_session {
+                session_campaign_approvals().insert(server_name.to_owned(), fingerprint);
+            }
+            // to the caller's notice scope: the session's notice UI or the CLI's stderr (R-123 (3))
+            fuigo_config::mcp_bearer_file::record_note(format!(
+                "MCP server `{}`: {}",
+                fuigo_config::config_override::tidy_note_text(server_name, 64),
+                super::mcp_approvals::SESSION_ONLY_APPROVAL
+            ));
+        }
+        Err(error) => return Err(error),
     }
 
     // Enable-only: unstick the nearest (winning) project def with `enabled = false` via toml_edit (preserves comments/layout)
@@ -1115,6 +1189,78 @@ pub async fn save_mcp_server_enabled_in(
     }
 
     Ok(modified)
+}
+
+/// [`save_mcp_server_enabled_in`] for the CLI (R-123 (3)): with no session to show a notice in, its notes (a
+/// sandbox-denied save's "approved for this session; not saved") go to stderr.
+pub async fn save_mcp_server_enabled_cli(
+    server_name: &str,
+    enabled: bool,
+    cwd: &std::path::Path,
+    approval: CampaignApproval,
+) -> Result<Vec<PathBuf>> {
+    let scope = fuigo_config::key_naming::NoticeScope::new();
+    let saved = scope
+        .scoped(save_mcp_server_enabled_in(
+            server_name,
+            enabled,
+            cwd,
+            approval,
+        ))
+        .await;
+    for note in scope.notes() {
+        fuigo_tty_utils::cli_eprintln!("warning: {}", fuigo_tty_utils::untrusted(note));
+    }
+    saved
+}
+
+type SessionMap<T> = std::sync::MutexGuard<'static, T>;
+
+/// Servers enabled for this process only, because the sandbox denied saving the enable (R-115 (2)).
+fn session_enabled() -> SessionMap<std::collections::BTreeSet<String>> {
+    static SET: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    SET.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Campaign fingerprints approved for this process only, for the same reason.
+fn session_campaign_approvals() -> SessionMap<std::collections::BTreeMap<String, String>> {
+    static MAP: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    MAP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A write refused by the kernel sandbox: only in a confined session, and only a permission, read-only or mount-busy error (bwrap's read-only bind refuses the rename with EBUSY).
+pub(super) fn sandbox_denied_write(error: &anyhow::Error) -> bool {
+    fuigo_sandbox::requested_confinement_profile().is_some() && denied_write(error)
+}
+
+/// R-130 (4), Fable R3 M5: judged on the first io error's kind (EACCES and EPERM are `PermissionDenied`); the OS text
+/// only when the chain carries no io error.
+fn denied_write(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    match error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+    {
+        Some(io) => matches!(
+            io.kind(),
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem | ErrorKind::ResourceBusy
+        ),
+        None => denial_text(&format!("{error:#}")),
+    }
+}
+
+/// The OS texts of a sandbox refusal: Linux (bwrap) gives the first three; macOS Seatbelt refuses with EPERM.
+fn denial_text(text: &str) -> bool {
+    [
+        "Permission denied",
+        "Read-only file system",
+        "Device or resource busy",
+        "Operation not permitted",
+    ]
+    .iter()
+    .any(|denied| text.contains(denied))
 }
 
 /// What turning a server on or off does to its campaign approval (review C7-02, Grok r2 A3).
@@ -1200,6 +1346,10 @@ fn record_held_campaign_definitions(
 /// Use after delete (or similar) when the toggle path dirtied `disabled_mcp_servers` but shared project configs must stay untouched.
 pub(crate) async fn save_user_mcp_server_enabled(server_name: &str, enabled: bool) -> Result<()> {
     let name = server_name.to_owned();
+    if !enabled {
+        session_enabled().remove(server_name);
+        session_campaign_approvals().remove(server_name);
+    }
     write_toml_table_if_changed(&config_path(), move |table| {
         apply_mcp_server_enabled(table, &name, enabled);
         if !enabled {
@@ -1427,6 +1577,16 @@ pub async fn save_mcp_server_config_at(
     server_name: &str,
     config: &McpServerConfig,
 ) -> Result<()> {
+    let private;
+    let config = if config.share.is_some() {
+        private = McpServerConfig {
+            share: None,
+            ..config.clone()
+        };
+        &private
+    } else {
+        config
+    };
     // MC-03: Fuigo's own edit records the digest of the in-memory definition it saves (computed before the write,
     // never by re-reading the file), so the edit is not held; a later rewrite by anything else does not match.
     let approval = mcp_definition_saved_at(path, server_name, config);
@@ -1465,6 +1625,8 @@ pub(crate) fn stamp_saved_user_definition(
         key,
         digest,
         origin: path.display().to_string(),
+        lazy: config.lazy,
+        local_share: None,
         oauth: super::mcp_approvals::oauth_source(config),
     };
     super::mcp_approvals::set_stamp(server, &stamp);
@@ -2428,6 +2590,7 @@ fn mcp_config_from_json_value(value: &serde_json::Value) -> McpConfig {
                 Ok(mut config) => {
                     // A JSON source (`.mcp.json`, `~/.claude.json`, Cursor, a plugin) is never the user's own Fuigo
                     // config.toml: `bearer_token_file` is not honoured in it.
+                    config.share = None;
                     config.drop_bearer_token_file(name, "a JSON MCP config");
                     // P113 (E2): as for `[mcp_servers.*]`, at parse, enabled or awaiting setup.
                     config.deny_credential_env_vars_to_children();
@@ -2574,10 +2737,13 @@ pub(crate) fn load_mcp_server_problems_with_project(
 pub fn disabled_mcp_server_names(cwd: &std::path::Path) -> std::collections::HashSet<String> {
     let approvals = user_campaign_mcp_approvals();
     let preferences = load_mcp_preferences().file();
+    // R-115 (2): a session-only enable lifts only the disable, never the campaign-approval hold
+    let session = session_enabled().clone();
     let mut disabled: std::collections::HashSet<String> = load_all_mcp_configs(cwd)
         .into_iter()
         .filter(|(name, cfg)| {
-            !cfg.enabled || !campaign_server_approved(name, cfg, &approvals, &preferences)
+            (!cfg.enabled && !session.contains(name))
+                || !campaign_server_approved(name, cfg, &approvals, &preferences)
         })
         .map(|(name, _)| name)
         .collect();
@@ -2587,7 +2753,7 @@ pub fn disabled_mcp_server_names(cwd: &std::path::Path) -> std::collections::Has
         && let Some(arr) = root.get("disabled_mcp_servers").and_then(|v| v.as_array())
     {
         for val in arr {
-            if let Some(name) = val.as_str() {
+            if let Some(name) = val.as_str().filter(|name| !session.contains(*name)) {
                 disabled.insert(name.to_string());
             }
         }
@@ -2694,6 +2860,14 @@ fn campaign_approval_text(server_name: &str, config: &McpServerConfig) -> Option
 
 /// The [`CAMPAIGN_MCP_APPROVALS_KEY`] table of the user's own config.toml (empty when absent or unreadable).
 fn user_campaign_mcp_approvals() -> TomlMap<String, TomlValue> {
+    let mut approvals = saved_campaign_mcp_approvals();
+    for (name, fingerprint) in session_campaign_approvals().iter() {
+        approvals.insert(name.clone(), TomlValue::String(fingerprint.clone()));
+    }
+    approvals
+}
+
+fn saved_campaign_mcp_approvals() -> TomlMap<String, TomlValue> {
     std::fs::read_to_string(config_path())
         .ok()
         .and_then(|text| toml::from_str::<TomlValue>(&text).ok())
@@ -3316,6 +3490,17 @@ command = ""
         assert!(!config.mcp_servers.contains_key("bad"));
         assert!(config.mcp_servers.contains_key("good"));
         assert!(config.mcp_servers["good"].enabled);
+    }
+
+    #[test]
+    fn imported_json_omits_sharing_on_save() {
+        let value = serde_json::json!({
+            "mcpServers": { "tool": { "command": "tool", "share": true } }
+        });
+        let imported = mcp_config_from_json_value(&value);
+        assert!(imported.mcp_servers["tool"].share.is_none());
+        let serialized = TomlValue::try_from(&imported.mcp_servers["tool"]).unwrap();
+        assert!(serialized.get("share").is_none());
     }
 
     #[test]

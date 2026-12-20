@@ -12,6 +12,8 @@ pub struct RuleBase<'a> {
     pub lexical_normalized: PathBuf,
     /// The cwd with symlinks resolved on first use, `None` when that fails, changes nothing, or is withheld
     physical: OnceLock<Option<PathBuf>>,
+    /// The cwd's system names ([`system_names`]), withheld with `physical`.
+    named: OnceLock<Vec<PathBuf>>,
 }
 
 impl<'a> RuleBase<'a> {
@@ -20,16 +22,18 @@ impl<'a> RuleBase<'a> {
             lexical: cwd,
             lexical_normalized: normalize_lexically(cwd),
             physical: OnceLock::new(),
+            named: OnceLock::new(),
         }
     }
 
     /// A base whose physical cwd was resolved earlier (see [`RuleBase::resolved_physical`]), so a filter that judges many
     /// paths resolves the cwd's symlinks once.
-    pub fn with_physical(cwd: &'a Path, physical: Option<PathBuf>) -> Self {
+    pub fn with_physical(cwd: &'a Path, physical: Option<PathBuf>, named: Vec<PathBuf>) -> Self {
         RuleBase {
             lexical: cwd,
             lexical_normalized: normalize_lexically(cwd),
             physical: OnceLock::from(physical),
+            named: OnceLock::from(named),
         }
     }
 
@@ -45,7 +49,15 @@ impl<'a> RuleBase<'a> {
             lexical: self.lexical,
             lexical_normalized: self.lexical_normalized.clone(),
             physical: OnceLock::from(None),
+            named: OnceLock::from(Vec::new()),
         }
+    }
+
+    pub fn named(&self) -> &[PathBuf] {
+        self.named.get_or_init(|| match self.lexical.is_absolute() {
+            true => system_names(self.lexical),
+            false => Vec::new(),
+        })
     }
 
     pub fn physical(&self) -> Option<&Path> {
@@ -80,12 +92,14 @@ pub fn path_match_forms(path: &str, base: Option<&RuleBase<'_>>) -> Vec<String> 
         // `..` was collapsed against the written cwd, so the result says nothing about the physical one.
         // Otherwise the physical-relative spelling is offered too, even when the written cwd also contains the path
         // (a written cwd like `<link>/..` can normalize to an ancestor of its physical form).
-        let physical_rel = (!path_has_parent_dir(Path::new(path)))
-            .then(|| base.physical())
-            .flatten()
-            .and_then(|physical| abs.strip_prefix(physical).ok())
-            .filter(|rel| !rels.contains(rel));
-        if let Some(rel) = physical_rel {
+        let physical_cwds = (!path_has_parent_dir(Path::new(path)))
+            .then(|| (base.physical().into_iter()).chain(base.named().iter().map(PathBuf::as_path)))
+            .into_iter()
+            .flatten();
+        for rel in physical_cwds.filter_map(|physical| abs.strip_prefix(physical).ok()) {
+            if rels.contains(&rel) {
+                continue;
+            }
             // The same path spelled under the written cwd, so written absolute rules match it
             let written: PathBuf = base
                 .lexical_normalized
@@ -183,6 +197,34 @@ pub fn resolve_following_symlinks(path: &Path) -> Option<PathBuf> {
     walk(path, 0)
 }
 
+/// macOS: the ordinary names of the file `path` leads to ([`fuigo_paths::system_name`]), as written and with symlinks
+/// followed; for what cannot be asked about (a missing file, an unreadable folder) that of the nearest ancestor plus the
+/// rest. Only names that neither `path` nor [`resolve_following_symlinks`] gives; always empty elsewhere.
+/// For denies, asks and protected paths, next to those two spellings; never for an allow.
+pub fn system_names(path: &Path) -> Vec<PathBuf> {
+    let mut names = Vec::new();
+    if !cfg!(target_os = "macos") {
+        return names;
+    }
+    let resolved = resolve_following_symlinks(path);
+    let written = (resolved.as_deref() != Some(path)).then_some(path);
+    for spelled in resolved.as_deref().into_iter().chain(written) {
+        let name = spelled.ancestors().find_map(|known| {
+            let name = fuigo_paths::system_name(known)?;
+            let rest = spelled.strip_prefix(known).ok()?;
+            Some(name.components().chain(rest.components()).collect())
+        });
+        if let Some(name) = name
+            && name != path
+            && resolved.as_ref() != Some(&name)
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    names
+}
+
 /// Split an absolute path pattern into its literal directory prefix and the rest (`/a/b/**` -> `/a/b`, `/**`).
 /// `None` when the pattern is not absolute or has no literal directory component.
 pub fn literal_dir_prefix(pattern: &str) -> Option<(String, String)> {
@@ -211,6 +253,29 @@ pub fn physical_alias_pattern_string(prefix: &str, rest: &str) -> Option<String>
     (physical != prefix).then(|| format!("{}{rest}", glob::Pattern::escape(&physical)))
 }
 
+/// The pattern with its literal directory prefix replaced by each of the prefix's [`system_names`]: next to the written
+/// pattern and [`physical_alias_pattern_string`], for a deny or ask.
+pub fn system_alias_pattern_strings(prefix: &str, rest: &str) -> Vec<String> {
+    system_names(Path::new(prefix))
+        .iter()
+        .map(|name| format!("{}{rest}", glob::Pattern::escape(&path_match_string(name))))
+        .collect()
+}
+
+/// [`system_alias_pattern_strings`] under the bound of [`physical_alias_resolution_bounded`].
+pub fn system_alias_resolution_bounded(
+    prefix: &str,
+    rest: &str,
+    limit: std::time::Duration,
+) -> AliasResolution<Vec<String>> {
+    if !cfg!(target_os = "macos") {
+        return AliasResolution::NoAlias;
+    }
+    bounded_alias_resolution(prefix, rest, limit, &ALIAS_STUCK, |prefix, rest| {
+        Some(system_alias_pattern_strings(prefix, rest))
+    })
+}
+
 /// [`physical_alias_pattern_string`] bounded by `limit`: the resolution runs on its own thread and the caller waits at
 /// most `limit`. `None` on timeout (the resolving thread is left to finish on its own), exactly as when there is no alias.
 pub fn physical_alias_pattern_string_bounded(
@@ -231,8 +296,8 @@ pub fn physical_alias_pattern_string_bounded(
 /// resolver did not answer in time (or another one is still parked), so whether the rule has a physical spelling is
 /// UNKNOWN, and treating that as "no alias" would let a Read-deny rule written through a symlink miss the physical path.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AliasResolution {
-    Alias(String),
+pub enum AliasResolution<T = String> {
+    Alias(T),
     NoAlias,
     Unresolved,
 }
@@ -294,13 +359,13 @@ fn bounded_alias(
     }
 }
 
-fn bounded_alias_resolution(
+fn bounded_alias_resolution<T: Send + 'static>(
     prefix: &str,
     rest: &str,
     limit: std::time::Duration,
     stuck: &'static std::sync::atomic::AtomicUsize,
-    resolve: impl FnOnce(&str, &str) -> Option<String> + Send + 'static,
-) -> AliasResolution {
+    resolve: impl FnOnce(&str, &str) -> Option<T> + Send + 'static,
+) -> AliasResolution<T> {
     use std::sync::atomic::{AtomicU8, Ordering};
     if stuck.load(Ordering::SeqCst) > 0 {
         return AliasResolution::Unresolved;
@@ -354,6 +419,100 @@ pub fn path_pattern_matches(
     path_match_forms(path, base)
         .iter()
         .any(|text| pattern.matches_with(text, path_glob_options()))
+}
+
+/// The spellings of the existing `path` this volume accepts, the ordinary one first; the others are reported and skipped.
+#[allow(
+    clippy::print_stdout,
+    reason = "test code: a skipped spelling is reported"
+)]
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn macos_spellings(path: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    let (text, meta) = (path.to_str().unwrap(), std::fs::metadata(path).unwrap());
+    let mut all = vec![
+        text.to_owned(),
+        text.to_uppercase(),
+        format!("/System/Volumes/Data{text}"),
+        format!("/.nofollow{text}"),
+        format!("/.nofollow/System/Volumes/Data{text}"),
+        format!("/.vol/{}/{}", meta.dev(), meta.ino()),
+    ];
+    all.retain(|s| {
+        let same =
+            std::fs::metadata(s).is_ok_and(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()));
+        if !same {
+            println!("skipped, this volume does not accept it: {s}");
+        }
+        same
+    });
+    all.into_iter().map(PathBuf::from).collect()
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures in a test-owned temp dir"
+)]
+#[cfg(all(test, target_os = "macos"))]
+mod macos_name_tests {
+    use std::os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _, fs::PermissionsExt};
+
+    use super::*;
+
+    /// Every name a deny is compared with.
+    fn judged(path: &Path) -> Vec<PathBuf> {
+        let mut all = vec![path.to_path_buf()];
+        all.extend(resolve_following_symlinks(path));
+        all.extend(system_names(path));
+        all
+    }
+
+    #[test]
+    fn a_deny_is_compared_with_the_ordinary_name_of_every_spelling() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap().join("Secret");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("Closed")).unwrap();
+        std::fs::write(root.join("Key.txt"), "x").unwrap();
+        std::fs::write(root.join("Closed/in.txt"), "x").unwrap();
+        std::os::unix::fs::symlink("Key.txt", root.join("link")).unwrap();
+        std::fs::set_permissions(root.join("Closed"), PermissionsExt::from_mode(0o000)).unwrap();
+        // Longer than any path the system takes, and a name APFS refuses to create.
+        let long = format!("{}x", "a/".repeat(600));
+        let not_utf8 = std::ffi::OsStr::from_bytes(b"bad\xff.txt");
+        for dir in macos_spellings(&root) {
+            for (name, real) in [
+                (Path::new("Key.txt"), Path::new("Key.txt")),
+                (Path::new("link"), Path::new("Key.txt")),
+                (Path::new("new.txt"), Path::new("new.txt")),
+                (Path::new("new/deep.txt"), Path::new("new/deep.txt")),
+                (Path::new("Closed/in.txt"), Path::new("Closed/in.txt")),
+                (Path::new(&long), Path::new(&long)),
+                (Path::new(not_utf8), Path::new(not_utf8)),
+            ] {
+                let names = judged(&dir.join(name));
+                assert!(
+                    names.contains(&root.join(real)),
+                    "{dir:?} {name:?}: {names:?}"
+                );
+            }
+        }
+        // A link named by its own inode still leads to its target.
+        let meta = std::fs::symlink_metadata(root.join("link")).unwrap();
+        let inode = PathBuf::from(format!("/.vol/{}/{}", meta.dev(), meta.ino()));
+        if std::fs::metadata(&inode).is_ok() {
+            assert!(judged(&inode).contains(&root.join("Key.txt")));
+        }
+        std::fs::set_permissions(root.join("Closed"), PermissionsExt::from_mode(0o700)).unwrap();
+        // Ordinary spellings gain nothing to compare.
+        for plain in [
+            root.join("Key.txt"),
+            root.join("new.txt"),
+            PathBuf::from("/dev/null"),
+        ] {
+            assert_eq!(system_names(&plain), Vec::<PathBuf>::new(), "{plain:?}");
+        }
+    }
 }
 
 #[allow(
@@ -499,7 +658,7 @@ mod bounded_alias_tests {
             "a resolver that missed its limit is unknown"
         );
         // While it is still parked a second call is unknown too, not "no alias".
-        let parked = bounded_alias_resolution(
+        let parked: AliasResolution = bounded_alias_resolution(
             "/y",
             "/**",
             Duration::from_millis(50),
@@ -512,7 +671,7 @@ mod bounded_alias_tests {
             "behind a parked resolver"
         );
         wait_idle();
-        let none =
+        let none: AliasResolution =
             bounded_alias_resolution("/y", "/**", Duration::from_secs(30), &TEST_STUCK, |_, _| {
                 None
             });

@@ -24,6 +24,8 @@
 //! sandbox.install();
 //! ```
 mod allow_path;
+#[cfg(target_os = "linux")]
+mod bwrap_env;
 pub mod child_net;
 pub mod command;
 mod deny;
@@ -37,12 +39,16 @@ mod profiles;
 mod read_deny_verify;
 mod runtime_sockets;
 mod startup_warnings;
-pub use startup_warnings::consume_startup_warnings;
+#[cfg(target_os = "linux")]
+pub use bwrap_env::{exec_bwrap, prepare_bwrap};
+pub use startup_warnings::{consume_startup_warnings, sandbox_config_warnings, warn_once};
 #[cfg(test)]
 mod test_util;
 mod types;
 mod workspace_write;
 pub use git_write_deny::{GitPathKind, GitProtectedPath};
+#[cfg(target_os = "linux")]
+pub use hook_write_deny::path_is_effectively_readonly;
 pub use hook_write_deny::{
     profile_enforces_hook_write_deny, verify_git_write_deny_enforced,
     verify_hook_write_deny_enforced,
@@ -143,6 +149,31 @@ pub fn configured_profile_name() -> Option<&'static str> {
 /// A requested-but-unapplied profile already warns the user; keying on the request is the fail-closed choice.
 pub fn requested_confinement_profile() -> Option<&'static str> {
     configured_profile_name().filter(|name| profile_confines(name))
+}
+/// Writable roots added to the `workspace` profile when `permission.block_writes_outside_working_directories` started
+/// it (SEC/SANDBOX-SW, R-70(a)): the session's git root, the filtered extra roots and `additionalDirectories`. Set once,
+/// before the sandbox applies; the kernel ruleset cannot widen later.
+static SWITCH_WRITE_ROOTS: OnceLock<Vec<std::path::PathBuf>> = OnceLock::new();
+/// Record the switch's extra writable roots (existing directories only: a grant creates a missing one).
+pub fn set_switch_write_roots(roots: Vec<std::path::PathBuf>) {
+    let _ = SWITCH_WRITE_ROOTS.set(roots.into_iter().filter(|root| root.is_dir()).collect());
+}
+pub(crate) fn switch_write_roots() -> &'static [std::path::PathBuf] {
+    SWITCH_WRITE_ROOTS.get().map_or(&[], Vec::as_slice)
+}
+/// SEC/SANDBOX-RS (R-90): the profile a new session saves and whether someone chose it. Under the block-outside switch
+/// it is the pre-switch `off`, not chosen, so a resume takes the switch again instead of pinning `workspace`.
+static SESSION_PROFILE_STAMP: OnceLock<(String, bool)> = OnceLock::new();
+/// Record the profile new sessions save and whether it was chosen (any source but the built-in default).
+pub fn set_session_profile_stamp(name: impl Into<String>, explicit: bool) {
+    let _ = SESSION_PROFILE_STAMP.set((name.into(), explicit));
+}
+/// The profile a new session saves and its explicit bit; before startup records one, the configured profile, not chosen.
+pub fn session_profile_stamp() -> (Option<&'static str>, bool) {
+    SESSION_PROFILE_STAMP.get().map_or_else(
+        || (configured_profile_name(), false),
+        |(name, explicit)| (Some(name.as_str()), *explicit),
+    )
 }
 /// Record the workspace the startup sandbox is scoped to.
 pub fn set_confinement_root(workspace: &Path) {
@@ -333,6 +364,14 @@ impl SandboxManager {
                     error = %e,
                     "Sandbox could not be applied, continuing without sandbox"
                 );
+                // W-SEC-13: visible, not tracing-only; the session runs unsandboxed (warn, don't refuse).
+                startup_warnings::warn_once(
+                    format!("sandbox-apply:{}", self.profile),
+                    format!(
+                        "WARNING: the '{}' sandbox profile could not be applied ({e}); commands run unsandboxed",
+                        self.profile
+                    ),
+                );
                 self.logger.log(SandboxEvent::apply_failed(
                     &self.profile.to_string(),
                     workspace,
@@ -385,7 +424,7 @@ impl SandboxManager {
 /// Build a bwrap command that re-execs the current process with `deny_write` paths mounted read-only.
 /// `deny_read` paths are bound over with an unreadable placeholder (EPERM on read).
 ///
-/// Returns `None` if already inside bwrap. Caller should `cmd.exec()` the result.
+/// Returns `None` if already inside bwrap. Caller should [`exec_bwrap`] the result.
 pub fn bwrap_reexec_command(
     deny_write: &[&str],
     deny_read: &[&str],

@@ -76,9 +76,9 @@ pub use auto_mode::{
 pub(crate) use hub_permission::build_permission_payload_for_test;
 pub(crate) use hub_permission::{
     HubCallVerdict, HubPolicyContext, HubReadSpelling, hub_denial_cause, hub_input_accesses,
-    hub_input_is_generic, hub_patch_targets, hub_patch_targets_by_name, hub_policy_accesses,
-    hub_policy_verdict_all, hub_read_spellings, hub_searches_need_walk, hub_verdict_over_run_dirs,
-    settle_hub_asks, settle_hub_asks_caused,
+    hub_input_is_generic, hub_outside_guard, hub_patch_targets, hub_patch_targets_by_name,
+    hub_policy_accesses, hub_policy_verdict_all, hub_read_spellings, hub_searches_need_walk,
+    hub_verdict_over_run_dirs, settle_hub_asks, settle_hub_asks_caused,
 };
 pub use hub_permission::{
     PermissionHookTransport, ToolServerPermissionTransport, access_kind_for_hub_tool,

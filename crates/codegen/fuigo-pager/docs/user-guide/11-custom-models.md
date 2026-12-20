@@ -140,6 +140,27 @@ max_request_bytes = 20000000   # per-model override
 
 **Model notice.** `notice = "preview: may change"` under `[model.<id>]` shows a short message in a banner just above the prompt while that model is selected, and sends it to ACP clients as `_meta.notice` on the model. A table form, `notice = { severity = "warning", text = "...", label = "deprecated" }`, picks the colour (`info`, `warning` or `critical`) and a short badge. The text is plain, single-line and capped at 160 characters: control and escape characters, bidirectional controls and line separators are removed, runs of whitespace collapse, and it is never shown as markdown or as a link. Every banner starts with a fixed `notice:` tag, so it cannot pass for a Fuigo message or a permission prompt. A notice is read only from your own and your administrator's configuration (a project `.fuigo/config.toml` does not define models), and a blank `notice = ""` clears one set by a lower layer. Terminals 16 rows high or less do not show the banner. A campaign cannot set a notice.
 
+### Prompt cache lifetime
+
+`prompt_cache_ttl` asks the provider to keep this model's cached prompt for a set time. When you omit it, Fuigo sends nothing and the provider's default applies.
+
+```toml
+[model.my-claude]
+model = "claude-sonnet-5-5"
+base_url = "https://api.anthropic.com/v1"
+env_key = "ANTHROPIC_API_KEY"
+api_backend = "messages"
+prompt_cache_ttl = "1h"
+```
+
+| `api_backend` | Accepted values |
+| --- | --- |
+| `messages` | `"5m"`, `"1h"` |
+| `responses` | `"in_memory"`, `"24h"` |
+| `chat_completions` | none |
+
+Any other combination is ignored with a warning. The value belongs to the model entry: switching models uses the new entry's value. A longer lifetime can cost more per cache write; check your provider's prices. For `responses`, newer models may reject `"in_memory"`, and OpenAI marks this request field as deprecated.
+
 ### Global Default Headers
 
 To apply the same headers to *every* model in the catalog -- built-in, prefetched from `/v1/models`, or custom -- set them once under the global `[models]` section instead of repeating them per model:
@@ -150,6 +171,21 @@ extra_headers = { "X-Request-Tags" = "team=example,env=prod" }
 ```
 
 These act as a base for each model's inference requests. A per-model `[model.<id>].extra_headers` entry overrides the global default **per key** (matched case-insensitively): a key set on the model wins, while any global-only keys are still inherited by that model. Like the per-model field, they ride on that model's inference calls -- not on separate services such as image generation or video generation -- which makes them handy for attribution tags (for example, cost tracking) without re-declaring them whenever a new model appears.
+
+### OpenRouter Attribution
+
+Direct Fuigo launches send `HTTP-Referer: https://github.com/FerroxLabs/fuigo` and
+`X-OpenRouter-Title: Fuigo` on inference requests to `https://openrouter.ai` on port 443.
+OpenRouter can include this usage in its public app rankings. Set
+`FUIGO_OPENROUTER_ATTRIBUTION=0` before launch to opt out. Fuigo reads the setting once.
+An unset value, `1`, or case-insensitive `true` enables attribution.
+
+These two header names are reserved, including when configured via `extra_headers` or
+`env_http_headers`. If you supply either one for an eligible OpenRouter request, Fuigo
+keeps your values and adds neither default. Fuigo strips both names when attribution is
+off or the final inference URL uses a different host, scheme, port, or URL credentials.
+Embedded agents and shared leader processes always strip both. Model discovery, prewarm
+and subscriptions receive no automatic attribution.
 
 ### Global Default Values
 
@@ -226,6 +262,46 @@ When you override a built-in model, Fuigo starts with the default configuration 
 3. Hardcoded defaults -- lowest priority
 
 ---
+
+## Adding and Editing Providers with `/provider`
+
+`/provider` writes the `[model_providers.<id>]` entry for you. It writes the **name** of the environment variable that holds the key, never the key. New entries take effect the next time Fuigo starts.
+
+| Command | What it does |
+|---------|--------------|
+| `/provider` | Lists your connections and the providers in your `config.toml` |
+| `/provider openai` | Shows the entry and the models the provider offers |
+| `/provider openai <model-id>` | Binds a model to the provider |
+| `/provider gateway https://gw.example/v1 GW_KEY` | Adds an OpenAI-compatible gateway and lists its models. `GW_KEY` is the variable that holds its key (`GATEWAY_API_KEY` if you leave it out) |
+| `/provider <id> <base-url> [ENV_VAR]` | Adds a provider under any name, or changes the address of one you have. To move to another host, name the variable whose key belongs there: an old key, header or query parameter never follows to a new host. If one is in the way, nothing is written and Fuigo names it |
+| `/provider vertex <model-id> <project> <location>` | Adds Vertex AI |
+| `/provider bedrock <model-id> <region>` | Adds Amazon Bedrock |
+
+The model list is the provider's own `GET <base-url>/models` answer. A provider that has none, such as Vertex AI or Bedrock, says so, and you name the model yourself.
+
+A key typed into `/provider` by mistake is refused and kept out of your prompt history.
+
+Providers are read from your own and your administrator's configuration only. A project's `.fuigo/config.toml` cannot add a provider or a credential command.
+
+### Vertex AI
+
+Sign in with `gcloud auth login`, then run `/provider vertex google/<gemini-model> my-project us-central1`. The location can also be `global`. Fuigo reads the project from `GOOGLE_CLOUD_PROJECT` or `CLOUDSDK_CORE_PROJECT` and the location from `GOOGLE_CLOUD_LOCATION` or `CLOUDSDK_COMPUTE_REGION` when you leave both out. The entry it writes:
+
+```toml
+[model_providers.vertex]
+base_url = "https://us-central1-aiplatform.googleapis.com/v1/projects/my-project/locations/us-central1/endpoints/openapi"
+api_backend = "chat_completions"
+auth_scheme = "bearer"
+
+[model_providers.vertex.auth]
+command = "gcloud"
+args = ["auth", "print-access-token"]
+token_ttl_secs = 3000
+```
+
+### Amazon Bedrock
+
+Set `AWS_BEARER_TOKEN_BEDROCK` to a Bedrock API key, then run `/provider bedrock openai.gpt-oss-120b-1:0 us-west-2`. Fuigo reads the region from `AWS_REGION` or `AWS_DEFAULT_REGION` when you leave it out. This uses Bedrock's OpenAI-compatible Chat Completions endpoint, which serves OpenAI gpt-oss and other models that support it. AWS does not serve Claude models there. AWS access keys (SigV4) are not supported.
 
 ## Provider Examples
 

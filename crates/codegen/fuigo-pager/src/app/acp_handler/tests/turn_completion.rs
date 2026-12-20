@@ -509,9 +509,47 @@
         assert_eq!(agent.scrollback.len(), len_before + 1);
         assert!(matches!(
             last_session_event(&agent.scrollback),
-            Some(SessionEvent::TurnCompleted { elapsed: Some(_) })
+            Some(SessionEvent::TurnCompleted { elapsed: Some(_), .. })
         ));
         assert_eq!(agent.turn_started_at, started_at, "replay must not finalize");
+    }
+
+    /// W-TUI-78 on the replay rail: a replayed turn's row carries the turn's tokens from `TurnCompleted.usage`.
+    #[test]
+    fn w_tui_78_replayed_turn_row_shows_its_token_count() {
+        let mut app = make_app_with_agent("sess-r");
+        begin_replay(&mut app);
+        let usage = fuigo_shell::extensions::notification::PromptUsage {
+            totals: fuigo_shell::extensions::notification::PromptUsageModel {
+                input_tokens: 12_000,
+                output_tokens: 345,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let payload = SessionNotification {
+            session_id: acp::SessionId::new("sess-r"),
+            update: FuigoSessionUpdate::TurnCompleted {
+                prompt_id: "p-replayed".into(),
+                stop_reason: "end_turn".into(),
+                agent_result: None,
+                error_kind: None,
+                usage: Some(usage),
+                elapsed_ms: Some(3_000),
+                verdicts: None,
+            },
+            meta: Some(serde_json::json!({ "isReplay": true })),
+        };
+        let notif = acp::ExtNotification::new(
+            "fuigo/session/update",
+            std::sync::Arc::from(serde_json::value::to_raw_value(&payload).unwrap()),
+        );
+        let _ = handle_ext_notification(&notif, &mut app);
+        let agent = app.agents.get(&AgentId(0)).unwrap();
+        assert!(matches!(
+            last_session_event(&agent.scrollback),
+            Some(SessionEvent::TurnCompleted { tokens: Some(12_345), .. })
+        ));
     }
 
     #[test]
@@ -1081,7 +1119,7 @@
         let agent = app.agents.get(&AgentId(0)).unwrap();
         assert!(matches!(
             last_session_event(&agent.scrollback),
-            Some(SessionEvent::TurnCompleted { elapsed: None })
+            Some(SessionEvent::TurnCompleted { elapsed: None, .. })
         ));
     }
 
@@ -1523,6 +1561,8 @@
 
         dispatch(
             Action::TaskComplete(TaskResult::SessionLoaded {
+                restored_permission_mode: None,
+                plan_review_restoring: false,
                 attempt: 0,
                 agent_id: id,
                 session_id: acp::SessionId::new("sess-1"),
@@ -1662,7 +1702,7 @@
         let agent = app.agents.get(&AgentId(0)).unwrap();
         assert!(agent.replayed_terminal_prompts.contains("p1"));
         match last_session_event(&agent.scrollback) {
-            Some(SessionEvent::TurnCompleted { elapsed: Some(d) }) => {
+            Some(SessionEvent::TurnCompleted { elapsed: Some(d), .. }) => {
                 assert_eq!(d, std::time::Duration::from_millis(2500));
             }
             other => panic!("expected Worked-for marker, got {other:?}"),
@@ -1681,7 +1721,7 @@
         );
         let agent = app.agents.get(&AgentId(0)).unwrap();
         match last_session_event(&agent.scrollback) {
-            Some(ev @ SessionEvent::TurnCompleted { elapsed: None }) => {
+            Some(ev @ SessionEvent::TurnCompleted { elapsed: None, .. }) => {
                 assert_eq!(ev.message(), "Turn completed.");
             }
             other => panic!("expected markerless-elapsed completed, got {other:?}"),

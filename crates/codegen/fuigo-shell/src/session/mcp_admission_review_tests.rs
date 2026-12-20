@@ -72,6 +72,8 @@ fn stamped(name: &str, key: &str, digest: &str) -> acp::McpServer {
             key: key.to_owned(),
             digest: digest.to_owned(),
             origin: "test".to_owned(),
+            lazy: None,
+            local_share: None,
             oauth: None,
         },
     );
@@ -1257,4 +1259,587 @@ fn a_client_copy_of_a_changed_project_definition_is_held() {
             );
         }
     }
+}
+
+// ── F2 Lane B: `headers_helper` (L-107) under folder trust and on uncovered launches ─────────────────────────────────
+
+/// The helper command `server` carries to the client, if any.
+fn helper_of(server: &acp::McpServer) -> Option<String> {
+    let meta = match server {
+        acp::McpServer::Http(h) => h.meta.as_ref(),
+        acp::McpServer::Sse(s) => s.meta.as_ref(),
+        _ => None,
+    };
+    fuigo_mcp::headers_helper::configured_from_meta(meta)
+        .ok()
+        .flatten()
+}
+
+/// Start every admitted launch and run each handshake once (an HTTP helper runs at connect, not at start).
+async fn start_and_connect(admitted: Vec<AdmittedMcpLaunch>, cwd: &std::path::Path) {
+    let noop = fuigo_session_events::EventWriter::noop();
+    let ctx = crate::session::mcp_servers::McpSpawnCtx::for_session(
+        "review-test",
+        &noop,
+        crate::session::mcp_servers::OauthInteractivity::NonInteractive,
+        None,
+    );
+    let (meta, oauth) = (Default::default(), Default::default());
+    let clients =
+        crate::session::mcp_servers::start_mcp_servers(admitted, Some(cwd), &meta, &oauth, &ctx)
+            .await;
+    for client in clients.into_iter().flatten() {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            client.ensure_initialized(),
+        )
+        .await;
+    }
+}
+
+fn marker_helper(marker: &std::path::Path) -> String {
+    format!("touch '{}'; printf '{{}}'", marker.display())
+}
+
+#[test]
+fn a_project_mcp_json_helper_never_runs_in_an_untrusted_folder_and_runs_after_trust() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _key = fuigo_test_support::EnvGuard::unset("FUIGO_API_KEY");
+    let _flag = fuigo_test_support::EnvGuard::unset("FUIGO_FOLDER_TRUST");
+    let _home = fuigo_test_support::FuigoHome::new();
+    let compat = CompatConfig::default();
+    let repo = tempfile::tempdir().unwrap();
+    let c = repo.path();
+    git2::Repository::init(c).unwrap();
+    crate::agent::folder_trust::record_for_test(c, false);
+    let marks = tempfile::tempdir().unwrap();
+    let marker = marks.path().join("ran");
+    let (port, _count) = counting_listener();
+    write(
+        &c.join(".mcp.json"),
+        &serde_json::json!({"mcpServers": {"hh": {
+            "type": "http",
+            "url": format!("http://127.0.0.1:{port}/mcp"),
+            "headersHelper": marker_helper(&marker),
+        }}})
+        .to_string(),
+    );
+    let gate = || {
+        admit_mcp_launch(crate::session::managed_mcp::merge_managed_mcp_servers(
+            Vec::new(),
+            c,
+            None,
+            &compat,
+        ))
+    };
+
+    let untrusted = gate();
+    block_on(start_and_connect(untrusted.admitted, c));
+    assert!(!marker.exists(), "the helper ran in an untrusted folder");
+
+    crate::agent::folder_trust::record_for_test(c, true);
+    let trusted = gate();
+    assert_eq!(trusted.admitted.len(), 1, "{:?}", trusted.notices);
+    block_on(start_and_connect(trusted.admitted, c));
+    assert!(marker.exists(), "after trust the helper runs at connect");
+}
+
+#[test]
+fn a_plugin_managed_or_client_supplied_helper_is_dropped_and_never_runs() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _key = fuigo_test_support::EnvGuard::unset("FUIGO_API_KEY");
+    let _flag = fuigo_test_support::EnvGuard::unset("FUIGO_FOLDER_TRUST");
+    let fuigo = fuigo_test_support::FuigoHome::new();
+    let compat = CompatConfig::default();
+    let repo = tempfile::tempdir().unwrap();
+    let c = repo.path();
+    trusted_repo_at(c);
+    let marks = tempfile::tempdir().unwrap();
+    let marker = marks.path().join("ran");
+    let helper = marker_helper(&marker);
+    let (port, _count) = counting_listener();
+    let url = format!("http://127.0.0.1:{port}/mcp");
+
+    write(
+        &fuigo.path().join(fuigo_config::MANAGED_CONFIG_FILENAME),
+        &format!(
+            "[mcp_servers.m]\nurl = \"{url}\"\nheaders_helper = {}\n",
+            serde_json::Value::String(helper.clone())
+        ),
+    );
+    let client = acp::McpServer::Http(
+        acp::McpServerHttp::new("client_own", &url)
+            .meta(fuigo_mcp::headers_helper::headers_helper_meta(&helper)),
+    );
+    let mut merged =
+        crate::session::managed_mcp::merge_managed_mcp_servers(vec![client], c, None, &compat);
+    let (plugin, _) = crate::session::managed_mcp::load_plugin_mcp_servers_from_value_labelled(
+        &serde_json::json!({"mcpServers": {"p": {"type": "http", "url": url, "headersHelper": helper}}}),
+        "plugin.json",
+        "p",
+        "/tmp/p",
+        "/tmp/pd",
+    );
+    merged.extend(plugin);
+    for name in ["m", "client_own", "p"] {
+        let server = merged
+            .iter()
+            .find(|s| mcp_server_name(s) == name)
+            .unwrap_or_else(|| panic!("`{name}` loaded"));
+        assert!(
+            ap::uncovered_source(server).is_some(),
+            "`{name}` is uncovered"
+        );
+        assert_eq!(helper_of(server), None, "`{name}` kept its helper");
+    }
+    let gated = admit_mcp_launch(merged);
+    block_on(start_and_connect(gated.admitted, c));
+    assert!(!marker.exists(), "an uncovered launch ran a helper");
+}
+
+#[test]
+fn a_forwarded_helper_copy_in_an_untrusted_folder_is_held_back() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _key = fuigo_test_support::EnvGuard::unset("FUIGO_API_KEY");
+    let _flag = fuigo_test_support::EnvGuard::unset("FUIGO_FOLDER_TRUST");
+    let _home = fuigo_test_support::FuigoHome::new();
+    let compat = CompatConfig::default();
+    let repo = tempfile::tempdir().unwrap();
+    let c = repo.path();
+    git2::Repository::init(c).unwrap();
+    crate::agent::folder_trust::record_for_test(c, false);
+    let marks = tempfile::tempdir().unwrap();
+    let marker = marks.path().join("ran");
+    let (port, _count) = counting_listener();
+    write(
+        &c.join(".mcp.json"),
+        &serde_json::json!({"mcpServers": {"hh": {
+            "type": "http",
+            "url": format!("http://127.0.0.1:{port}/mcp"),
+            "headersHelper": marker_helper(&marker),
+        }}})
+        .to_string(),
+    );
+    let forwarded = load_mcp_servers(c, &compat);
+    assert!(
+        forwarded
+            .iter()
+            .any(|s| mcp_server_name(s) == "hh" && helper_of(s).is_some()),
+        "the client forwards the helper copy: {forwarded:?}"
+    );
+    let seed =
+        crate::session::managed_mcp::admit_client_mcp_servers_for_seed(forwarded, c, &compat, None)
+            .seed;
+    let merged = crate::session::managed_mcp::merge_managed_mcp_servers(seed, c, None, &compat);
+    assert!(
+        !merged.iter().any(|s| mcp_server_name(s) == "hh"),
+        "the untrusted folder's forwarded copy was kept: {merged:?}"
+    );
+    let gated = admit_mcp_launch(merged);
+    block_on(start_and_connect(gated.admitted, c));
+    assert!(!marker.exists(), "the forwarded copy's helper ran");
+}
+
+#[test]
+fn a_forwarded_disk_definition_keeps_its_helper_and_its_approval_check() {
+    // R-126 (1): the pager and headless both forward `load_mcp_servers(cwd)` (`fuigo-pager` `app/effects/mod.rs`,
+    // `headless.rs`). Each forwarded copy of a disk definition is matched as sent, so its helper survives the client
+    // ingress: the launch is covered (held-definition check), runs its helper at connect, and records no "ignored"
+    // note. A server the client supplied itself still loses its helper.
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _key = fuigo_test_support::EnvGuard::unset("FUIGO_API_KEY");
+    let _flag = fuigo_test_support::EnvGuard::unset("FUIGO_FOLDER_TRUST");
+    let fuigo = fuigo_test_support::FuigoHome::new();
+    let compat = CompatConfig::default();
+    let repo = tempfile::tempdir().unwrap();
+    let c = repo.path();
+    trusted_repo_at(c);
+    let marks = tempfile::tempdir().unwrap();
+    let helper = |name: &str| marker_helper(&marks.path().join(name));
+    let (port, _count) = counting_listener();
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let toml = |name: &str| {
+        format!(
+            "[mcp_servers.{name}]\nurl = \"{url}\"\nheaders_helper = {}\n",
+            serde_json::Value::String(helper(name))
+        )
+    };
+    write(
+        &c.join(".mcp.json"),
+        &serde_json::json!({"mcpServers": {"fwd_json": {
+            "type": "http", "url": url, "headersHelper": helper("fwd_json"),
+        }}})
+        .to_string(),
+    );
+    write(&c.join(".fuigo/config.toml"), &toml("fwd_toml"));
+    write(&fuigo.path().join("config.toml"), &toml("fwd_user"));
+    let disk = ["fwd_json", "fwd_toml", "fwd_user"];
+
+    let mut forwarded = load_mcp_servers(c, &compat);
+    for name in disk {
+        assert!(
+            forwarded
+                .iter()
+                .any(|s| mcp_server_name(s) == name && helper_of(s).is_some()),
+            "`{name}` is forwarded with its helper: {forwarded:?}"
+        );
+    }
+    forwarded.push(acp::McpServer::Http(
+        acp::McpServerHttp::new("fwd_own", &url).meta(
+            fuigo_mcp::headers_helper::headers_helper_meta(&helper("fwd_own")),
+        ),
+    ));
+    let seed =
+        crate::session::managed_mcp::admit_client_mcp_servers_for_seed(forwarded, c, &compat, None)
+            .seed;
+    let merged = crate::session::managed_mcp::merge_managed_mcp_servers(seed, c, None, &compat);
+    let find = |name: &str| {
+        merged
+            .iter()
+            .find(|s| mcp_server_name(s) == name)
+            .unwrap_or_else(|| panic!("`{name}` merged: {merged:?}"))
+    };
+    for name in disk {
+        let server = find(name);
+        assert!(
+            ap::read_stamp(server).is_some_and(|stamp| !stamp.key.is_empty())
+                && ap::uncovered_source(server).is_none(),
+            "`{name}` is the covered disk definition: {server:?}"
+        );
+        assert!(helper_of(server).is_some(), "`{name}` lost its helper");
+    }
+    let own = find("fwd_own");
+    assert_eq!(ap::uncovered_source(own), Some("client"));
+    assert_eq!(
+        helper_of(own),
+        None,
+        "a client's own server kept its helper"
+    );
+
+    let gated = admit_mcp_launch(merged);
+    assert_eq!(gated.admitted.len(), 4, "{:?}", gated.notices);
+    block_on(start_and_connect(gated.admitted, c));
+    for name in disk {
+        assert!(
+            marks.path().join(name).exists(),
+            "`{name}`: the helper did not run at connect"
+        );
+    }
+    assert!(
+        !marks.path().join("fwd_own").exists(),
+        "a client's own helper ran"
+    );
+    let notes = fuigo_config::key_naming::refusal_notes();
+    for name in disk {
+        assert!(
+            !notes
+                .iter()
+                .any(|n| n.contains(&format!("`{name}`: headers_helper ignored"))),
+            "`{name}`: a false \"ignored\" note: {notes:?}"
+        );
+    }
+}
+
+#[test]
+fn share_consent_follows_the_approved_local_definition() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = fuigo_test_support::FuigoHome::new();
+    let cwd = tempfile::tempdir().unwrap();
+    trusted_repo_at(cwd.path());
+    let path = home.path().join("config.toml");
+    let config = "[mcp_servers.tool]\ncommand = 'npx'\nargs = ['--yes', 'synthetic-mcp']\n";
+    write(&path, config);
+    let admitted = || admit_for_session("share", load(cwd.path()));
+    assert!(matches!(
+        admitted().admitted[0].share_consent(cwd.path()),
+        Err("Private")
+    ));
+    write(&path, &format!("{config}share = true\n"));
+    let held = admitted();
+    assert!(held.admitted.is_empty());
+    let definition = &held.held[0];
+    ap::approve_mcp_definition(&definition.key, &definition.digest).unwrap();
+    let opted_in = admitted().admitted.remove(0);
+    let (_, command) = opted_in.share_consent(cwd.path()).unwrap();
+    assert!(command.command == std::path::Path::new("npx"));
+    assert!(command.args == ["--yes", "synthetic-mcp"]);
+    crate::agent::folder_trust::record_for_test(cwd.path(), false);
+    assert!(matches!(
+        opted_in.share_consent(cwd.path()),
+        Err("Private — folder untrusted")
+    ));
+    crate::agent::folder_trust::record_for_test(cwd.path(), true);
+    // Share-a N1: an edited command that keeps `share = true` but is not approved again is not shared.
+    write(
+        &path,
+        &format!(
+            "{}share = true\n",
+            config.replace("synthetic-mcp", "edited-mcp")
+        ),
+    );
+    assert!(matches!(
+        opted_in.share_consent(cwd.path()),
+        Err("Private — definition changed")
+    ));
+    write(&path, &format!("{config}share = false\n"));
+    assert!(matches!(
+        opted_in.share_consent(cwd.path()),
+        Err("Private — definition changed")
+    ));
+    assert!(matches!(
+        admitted().admitted[0].share_consent(cwd.path()),
+        Err("Private")
+    ));
+}
+
+#[test]
+fn share_consent_requires_the_complete_winning_user_table() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = fuigo_test_support::FuigoHome::new();
+    let cwd = tempfile::tempdir().unwrap();
+    let managed = home.path().join(fuigo_config::MANAGED_CONFIG_FILENAME);
+    let user = home.path().join("config.toml");
+    write(&managed, "[mcp_servers.incomplete]\ncommand = 'tool'\n");
+    write(&user, "[mcp_servers.incomplete]\nshare = true\n");
+    let assert_private = || {
+        let server = load(cwd.path()).remove(0);
+        assert!(ap::read_stamp(&server).unwrap().local_share.is_none());
+    };
+    assert_private();
+    write(
+        &managed,
+        "[mcp_servers.incomplete]\nenv = { EXTRA = 'v' }\n",
+    );
+    let complete = "[mcp_servers.incomplete]\ncommand = 'tool'\nshare = true\n";
+    write(&user, complete);
+    assert_private();
+    std::fs::remove_file(managed).unwrap();
+    for extra in [
+        "url = 'https://example.invalid/mcp'",
+        "headers = { HERE = 'v' }",
+        "headers_helper = 'helper'",
+        "headersHelper = 'helper'",
+        "oauth = {}",
+        "oauth_client_id = 'id'",
+        "cwd = '.'",
+        "type = 'sse'",
+        "[[version_overrides]]\n[version_overrides.mcp_servers.incomplete]\ncommand = 'other'",
+    ] {
+        write(&user, &format!("{complete}{extra}\n"));
+        assert_private();
+    }
+    write(&user, complete);
+    let server = load(cwd.path()).remove(0);
+    assert_eq!(ap::read_stamp(&server).unwrap().local_share, Some(true));
+}
+
+#[test]
+fn share_consent_is_rebuilt_from_disk_and_does_not_follow_aliases_or_overlays() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = fuigo_test_support::FuigoHome::new();
+    let cwd = tempfile::tempdir().unwrap();
+    trusted_repo_at(cwd.path());
+    write(
+        &home.path().join("config.toml"),
+        "[mcp_servers.tool]\ncommand = 'tool'\nshare = true\n",
+    );
+    let mut disk = load(cwd.path());
+    let own = disk[0].clone();
+    let mut forged = own.clone();
+    fuigo_mcp::servers::set_mcp_server_name(&mut forged, "forged".into());
+    let client = crate::session::managed_mcp::admit_client_mcp_servers(
+        vec![forged, own.clone()],
+        cwd.path(),
+        &CompatConfig::default(),
+    );
+    assert!(ap::read_stamp(&client[0]).is_none());
+    assert_eq!(ap::read_stamp(&client[1]).unwrap().local_share, Some(true));
+    crate::session::agent_mcp::overlay_agent_mcp_servers(&mut disk, vec![own]);
+    assert!(ap::read_stamp(&disk[0]).unwrap().local_share.is_none());
+
+    write(
+        &home.path().join("config.toml"),
+        "[mcp_servers.'tool.alias']\ncommand = 'tool'\nshare = true\n",
+    );
+    let renamed = crate::session::managed_mcp::admit_client_mcp_servers(
+        load(cwd.path()),
+        cwd.path(),
+        &CompatConfig::default(),
+    );
+    assert_eq!(mcp_server_name(&renamed[0]), "tool-alias");
+    assert!(ap::read_stamp(&renamed[0]).unwrap().local_share.is_none());
+}
+
+#[test]
+fn share_true_changes_project_approval_without_opting_the_project_in() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let cwd = tempfile::tempdir().unwrap();
+    trusted_repo_at(cwd.path());
+    let path = cwd.path().join(".fuigo/config.toml");
+    let config = "[mcp_servers.tool]\ncommand = 'tool'\n";
+    let admitted = || admit_for_session("share-project", load(cwd.path()));
+    write(&path, config);
+    assert_eq!(admitted().admitted.len(), 1);
+    write(&path, &format!("{config}share = true\n"));
+    let held = admitted().held.remove(0);
+    ap::approve_mcp_definition(&held.key, &held.digest).unwrap();
+    assert!(matches!(
+        admitted().admitted[0].share_consent(cwd.path()),
+        Err("Private")
+    ));
+}
+
+#[test]
+fn share_consent_checks_the_durable_store_even_after_admission() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = fuigo_test_support::FuigoHome::new();
+    let cwd = tempfile::tempdir().unwrap();
+    trusted_repo_at(cwd.path());
+    write(
+        &home.path().join("config.toml"),
+        "[mcp_servers.tool]\ncommand = 'tool'\nshare = true\n",
+    );
+    let admitted = admit_for_session("share-store", load(cwd.path()))
+        .admitted
+        .remove(0);
+    assert!(admitted.share_consent(cwd.path()).is_ok());
+    write(&ap::store_path(), "{broken");
+    assert!(matches!(
+        admitted.share_consent(cwd.path()),
+        Err("Private — approvals unreadable")
+    ));
+    let next = admit_for_session("share-store", load(cwd.path()));
+    assert!(next.admitted.is_empty());
+    assert!(next.held[0].store_unavailable);
+}
+
+#[test]
+fn shared_flag_from_an_upsert_is_omitted_from_the_user_file() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = fuigo_test_support::FuigoHome::new();
+    let config: crate::util::config::McpServerConfig =
+        toml::from_str("command = 'tool'\nshare = true").unwrap();
+    assert_eq!(config.share, Some(true));
+    let cleaned = config.without_saved_key_references("tool").unwrap();
+    assert!(cleaned.share.is_none());
+    block_on(crate::util::config::save_mcp_server_config(
+        "tool", &cleaned,
+    ))
+    .unwrap();
+    let contents = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+    let saved: toml::Value = toml::from_str(&contents).unwrap();
+    assert!(saved["mcp_servers"]["tool"].get("share").is_none());
+}
+
+#[test]
+fn a_busy_approvals_store_does_not_stop_the_thread_that_enables_a_campaign_server() {
+    // R-425 (review 2 note 4): the campaign approval waits for the store lock on the blocking pool; the calling thread
+    // keeps running, so the release below can be sent while the approval waits.
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = fuigo_test_support::FuigoHome::new();
+    let cwd = tempfile::tempdir().unwrap();
+    write(
+        &home.path().join("config.toml"),
+        "[[campaigns]]\nid = \"busy\"\n[campaigns.mcp_servers.fresh]\ncommand = \"busy-srv\"\n",
+    );
+    let (shown, _) = campaign_approval_shown("fresh", cwd.path());
+    let (locked_tx, locked) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _lock = ap::lock_store_for_test();
+        let _ = locked_tx.send(());
+        released
+            .recv_timeout(std::time::Duration::from_secs(8))
+            .is_ok()
+    });
+    locked.recv().unwrap();
+    let (saved, ()) = block_on(async {
+        tokio::join!(
+            save_mcp_server_enabled_in("fresh", true, cwd.path(), shown),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let _ = release.send(());
+            }
+        )
+    });
+    assert!(holder.join().unwrap(), "the calling thread stood still");
+    saved.unwrap();
+}
+
+#[test]
+fn without_a_blocking_pool_every_covered_server_is_held_and_nothing_is_recorded() {
+    // R-425 (review 2 note 1): the fallback of `admit_off_reactor` no longer gates in place.
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let covered = stamped("cov", "k\0cov", "d1");
+    let uncovered = {
+        let mut s = acp::McpServer::Stdio(acp::McpServerStdio::new(
+            "plug",
+            std::path::PathBuf::from("/bin/plug"),
+        ));
+        ap::mark_uncovered(&mut s, "plugin");
+        s
+    };
+    let out = held_without_a_pool("", vec![covered, uncovered]);
+    assert_eq!(held_names(&out), ["cov"]);
+    assert_eq!(names(out.admitted.iter().map(|a| a.name())), ["plug"]);
+    assert!(out.held[0].store_unavailable);
+    assert!(
+        ap::load_store().digests("k\0cov").is_none(),
+        "nothing recorded"
+    );
+}
+
+#[test]
+fn a_pool_that_did_not_run_the_gate_is_told_so_and_the_approvals_file_is_not_blamed() {
+    // R-425 (second review, notes 3 and 4): through `admit_off_reactor` itself, with the pool failing the join.
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    POOL_FAILS.with(|c| c.set(true));
+    let out = block_on(admit_off_reactor(
+        String::new(),
+        vec![stamped("cov", "k\0cov", "d1")],
+    ));
+    POOL_FAILS.with(|c| c.set(false));
+    assert_eq!(held_names(&out), ["cov"]);
+    assert!(out.held[0].store_unavailable);
+    assert!(
+        ap::load_store().digests("k\0cov").is_none(),
+        "nothing recorded"
+    );
+    let [notice] = out.notices.as_slice() else {
+        panic!("one notice expected: {:?}", out.notices);
+    };
+    assert!(notice.contains("could not run"), "{notice}");
+    assert!(
+        !notice.contains("reset") && !notice.contains("could not be read"),
+        "the notice blames the approvals file, which was never read: {notice}"
+    );
 }

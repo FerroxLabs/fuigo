@@ -26,6 +26,8 @@ pub enum BgTaskKind {
         exit_code: Option<i32>,
         signal: Option<String>,
     },
+    /// Task was killed on purpose (quit teardown, kill tool or UI).
+    Cancelled { elapsed: Duration },
 }
 
 /// The block is always collapsed, not foldable, groupable, and selectable.
@@ -79,6 +81,19 @@ impl BgTaskBlock {
                 exit_code,
                 signal,
             },
+            description: None,
+        }
+    }
+
+    pub fn cancelled(
+        command: impl Into<String>,
+        task_id: impl Into<String>,
+        elapsed: Duration,
+    ) -> Self {
+        Self {
+            command: command.into(),
+            task_id: task_id.into(),
+            kind: BgTaskKind::Cancelled { elapsed },
             description: None,
         }
     }
@@ -173,6 +188,14 @@ impl BlockContent for BgTaskBlock {
                     Span::styled(format!("{}{}", display, detail), muted),
                 ])
             }
+            BgTaskKind::Cancelled { elapsed } => Line::from(vec![
+                Span::styled("Task ", bold),
+                Span::styled(
+                    format!("cancelled in {}: ", format_duration(*elapsed)),
+                    muted,
+                ),
+                Span::styled(display, muted),
+            ]),
         };
 
         BlockOutput {
@@ -208,6 +231,7 @@ impl BlockContent for BgTaskBlock {
             }
             BgTaskKind::Completed { .. } => Some(AccentStyle::static_color(theme.accent_success)),
             BgTaskKind::Failed { .. } => Some(AccentStyle::static_color(theme.accent_error)),
+            BgTaskKind::Cancelled { .. } => None,
         }
     }
 
@@ -553,5 +577,18 @@ mod tests {
             text.contains("a b"),
             "newlines should become spaces in failed variant, got: {text:?}"
         );
+    }
+
+    #[test]
+    fn cancelled_block_says_cancelled_not_failed() {
+        let block = BgTaskBlock::cancelled("sleep 99", "t1", std::time::Duration::from_secs(2));
+        let text: String = block.output(&test_ctx()).lines[0]
+            .content
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(text.contains("cancelled"), "got: {text:?}");
+        assert!(!text.contains("failed"), "got: {text:?}");
     }
 }

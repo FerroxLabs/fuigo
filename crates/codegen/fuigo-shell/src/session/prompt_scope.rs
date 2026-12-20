@@ -134,15 +134,22 @@ pub(crate) const SEND_SITES: &[(&str, usize, Coverage)] = &[
         Coverage::Scoped("tools/call params stamped on the calling task (A7)"),
     ),
     (
+        "fuigo-mcp/src/share_pool.rs",
+        2,
+        Coverage::Scoped(
+            "F2-SHARE: `Lease::call_tool` -> `ShareCall::call_tool` sends through `McpClient::call_legacy_tool`, which stamps the calling task's pair (A7); the other is a #[cfg(test)] call",
+        ),
+    ),
+    (
         "fuigo-shell-terminal/src/acp_terminal.rs",
         6,
         Coverage::Scoped("terminal/* requests of a foreground command, on the turn's tool task"),
     ),
     (
         "fuigo-shell-terminal/src/adapter.rs",
-        14,
+        15,
         Coverage::Scoped(
-            "tool-task terminal/* requests; the exit watcher inherits the starting turn's scope",
+            "tool-task terminal/* requests; the exit watcher and a batch end's kill and release inherit the starting turn's scope",
         ),
     ),
     (
@@ -236,9 +243,9 @@ pub(crate) const SEND_SITES: &[(&str, usize, Coverage)] = &[
     ),
     (
         "fuigo-shell/src/extensions/mcp.rs",
-        2,
+        3,
         Coverage::Scoped(
-            "servers_updated is MCP status (session-level); the debug call_tool stamps on the calling task",
+            "servers_updated is MCP status (session-level); the debug call_tool stamps on the calling task; F2-SHARE: the pooled direct call goes through `ShareCall::call_tool` -> `McpClient::call_legacy_tool`, which stamps the calling task's pair (A7)",
         ),
     ),
     (
@@ -293,8 +300,8 @@ pub(crate) const SEND_SITES: &[(&str, usize, Coverage)] = &[
     ),
     (
         "fuigo-shell/src/session/acp_session_impl/mcp.rs",
-        7,
-        Coverage::Session("MCP server status and tool registration"),
+        10,
+        Coverage::Session("MCP server status and tool registration, plus two test-only tool calls"),
     ),
     (
         "fuigo-shell/src/session/acp_session_impl/prompt_queue.rs",
@@ -449,6 +456,16 @@ pub(crate) fn with_scope(
     Some(stamped)
 }
 
+/// The pair a frame's `_meta` already carries (`None` when it was queued with none), to give a mirror built later on the actor loop.
+pub(crate) fn scope_in(meta: &serde_json::Value) -> Option<PromptScope> {
+    let meta = meta.as_object()?;
+    let id = |key: &str| meta.get(key)?.as_str().map(str::to_owned);
+    meta.contains_key(META_PROMPT_ID).then(|| PromptScope {
+        prompt_id: id(META_PROMPT_ID),
+        origin_prompt_id: id(META_ORIGIN_PROMPT_ID),
+    })
+}
+
 /// Per-session record of which client prompt is the root of each piece of background work, and which of it is live.
 ///
 /// A work id is bound once, when the work starts ([`Self::bind`]), with the scope of the turn that started it, and never
@@ -495,6 +512,12 @@ impl PromptScopeRegistry {
             inner.bound.retain(|k, _| live.contains(k));
         }
         inner.bound.entry(work_id.to_string()).or_insert(scope);
+    }
+
+    /// Replace `work_id`'s scope: a woken subagent keeps its id but is new work, of the prompt that woke it.
+    fn rebind(&self, work_id: &str, scope: PromptScope) {
+        self.lock().bound.remove(work_id);
+        self.record(work_id, scope);
     }
 
     /// Bind `work_id` to the scope recorded for the tool call that started it (bound at that call's `ToolCall` frame,
@@ -560,6 +583,15 @@ impl PromptScopeRegistry {
         inner.internal_origins.insert(prompt_id.to_string(), origin);
     }
 
+    /// The queued internal turn `prompt_id` will also report work of `origin`: mixed roots give `null`.
+    pub fn join_internal_origin(&self, prompt_id: &str, origin: Option<String>) {
+        if let Some(recorded) = self.lock().internal_origins.get_mut(prompt_id)
+            && *recorded != origin
+        {
+            *recorded = None;
+        }
+    }
+
     /// Take the origin recorded for an internal turn when it starts.
     pub fn take_internal_origin(&self, prompt_id: &str) -> Option<Option<String>> {
         self.lock().internal_origins.remove(prompt_id)
@@ -602,26 +634,35 @@ pub(crate) fn registry_for_session(
         .and_then(std::sync::Weak::upgrade)
 }
 
-/// Bind a subagent at spawn to its parent prompt (bound by the task tool when the turn spawned it) and that prompt's root.
-/// Returns the scope its frames carry. An unknown parent session or prompt gives session-level `null`s.
+/// The scope of one subagent run, from that run's own request: its parent prompt (a wake has none) and `origin_prompt_id`,
+/// the client prompt recorded when the spawn or wake was asked for; a harness spawn that recorded none takes its parent
+/// prompt's root. An unknown parent session or prompt gives session-level `null`s.
+pub(crate) fn subagent_run_scope(
+    parent_session_id: &str,
+    parent_prompt_id: Option<&str>,
+    origin_prompt_id: Option<&str>,
+) -> PromptScope {
+    let origin = origin_prompt_id.map(str::to_owned).or_else(|| {
+        registry_for_session(parent_session_id)?
+            .turn_origin(parent_prompt_id?)
+            .flatten()
+    });
+    PromptScope {
+        prompt_id: parent_prompt_id.map(str::to_owned),
+        origin_prompt_id: origin,
+    }
+}
+
+/// Bind a subagent at spawn or wake to that run's scope ([`subagent_run_scope`]). Returns the scope its frames carry.
 pub(crate) fn bind_subagent(
     parent_session_id: &str,
     parent_prompt_id: Option<&str>,
+    origin_prompt_id: Option<&str>,
     subagent_id: &str,
 ) -> PromptScope {
-    let registry = registry_for_session(parent_session_id);
-    let scope = match parent_prompt_id {
-        Some(parent) => {
-            let origin = registry
-                .as_ref()
-                .and_then(|r| r.turn_origin(parent))
-                .flatten();
-            PromptScope::internal(parent, origin)
-        }
-        None => PromptScope::session(),
-    };
-    if let Some(registry) = registry {
-        registry.record(&subagent_work_id(subagent_id), scope.clone());
+    let scope = subagent_run_scope(parent_session_id, parent_prompt_id, origin_prompt_id);
+    if let Some(registry) = registry_for_session(parent_session_id) {
+        registry.rebind(&subagent_work_id(subagent_id), scope.clone());
     }
     scope
 }
@@ -675,6 +716,21 @@ pub fn subagent_work_id(subagent_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_queued_turn_that_reports_two_roots_names_neither() {
+        let reg = PromptScopeRegistry::default();
+        reg.set_internal_origin("wake", Some("p1".to_string()));
+        reg.join_internal_origin("wake", Some("p1".to_string()));
+        assert_eq!(
+            reg.lock().internal_origins["wake"].as_deref(),
+            Some("p1"),
+            "the same root keeps it"
+        );
+        reg.join_internal_origin("wake", Some("p2".to_string()));
+        reg.join_internal_origin("wake", Some("p1".to_string()));
+        assert_eq!(reg.take_internal_origin("wake"), Some(None));
+    }
 
     #[test]
     fn stamp_writes_explicit_nulls_for_session_level_work() {

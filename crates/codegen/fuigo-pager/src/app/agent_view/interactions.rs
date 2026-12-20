@@ -1,4 +1,5 @@
 //! Blocking interaction cards: permission prompts, the question view, and the cancel-turn confirm flow (keys, mouse, and submit paths).
+use super::key_owner::{BlockingCard, CardId, KeyOwner};
 #[cfg(test)]
 use super::test_fixtures;
 use super::{
@@ -29,11 +30,45 @@ const PERMISSION_TYPING_WINDOW: std::time::Duration = std::time::Duration::from_
 /// Shown when a key that would answer the permission prompt arrived inside a burst of typing and was held.
 const PERMISSION_TYPING_HELD_NOTICE: &str =
     "Typing paused: answer the permission prompt with the arrow keys and Enter";
+/// How long a card must have been on the screen before a key can be an answer to it, when the last key went elsewhere.
+const CARD_REACTION_TIME: std::time::Duration = std::time::Duration::from_millis(300);
+const _: () = assert!(MULTI_CLICK_TIMEOUT_MS <= CARD_REACTION_TIME.as_millis());
+/// Shown when a key or click meant for what was there before arrived at a card that had just opened or come to the front.
+const CARD_HELD_NOTICE: &str = "This card just opened: pause a moment, then answer it";
+/// Shown when the chosen row was not readable in the last frame, so it was not answered.
+const OPTION_NOT_SHOWN_NOTICE: &str =
+    "That option is not fully on the screen: enlarge the terminal, or Ctrl+C to cancel";
+const RULE_NOT_SHOWN_NOTICE: &str =
+    "That rule does not fit on the screen: widen the terminal, or shorten it with \u{2190} or e";
+/// Shown when the Enter that ended a message typed into the composer arrived at a card that had just opened over it.
+const QUESTION_TYPING_HELD_NOTICE: &str =
+    "Typing paused: answer the question with the arrow keys and Enter";
+const CARRIED_ENTER_HELD_NOTICE: &str =
+    "Typing paused: press Enter again to send what is on the card";
+/// The run of plain keys typed on a question card's answer rows (W-TUI-54): a key that follows another inside the typing
+/// window is part of a typed answer, unless it repeats navigation (`jj`) or digits (`12`).
+#[derive(Debug, Clone)]
+pub(super) struct QuestionBurst {
+    at: Instant,
+    last: QuestionKey,
+    /// What the run typed so far that did not pick anything; it opens the typed answer.
+    typed: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuestionKey {
+    Move,
+    Digit,
+    Letter,
+}
 /// A permission option that grants beyond the current call: Fuigo's global always-approve row, or an ACP
 /// `AllowAlways` option (P152).
 fn is_broad_grant(opt: &agent_client_protocol::PermissionOption) -> bool {
     fuigo_workspace::permission::is_enable_always_approve_option(opt)
         || opt.kind == agent_client_protocol::PermissionOptionKind::AllowAlways
+}
+fn is_reject(opt: &agent_client_protocol::PermissionOption) -> bool {
+    use agent_client_protocol::PermissionOptionKind::{RejectAlways, RejectOnce};
+    matches!(opt.kind, RejectOnce | RejectAlways)
 }
 /// Move `perm`'s cursor off a broad grant onto its first `AllowOnce` row, if it has one (P152, Astra r2 #3).
 fn unfocus_broad_grant(perm: &mut crate::views::permission_view::PermissionViewState) {
@@ -64,16 +99,25 @@ impl AgentView {
             .filter(|p| p.focus == PermissionFocus::Options)
             .map(|p| p.id);
         let front_id = front?;
-        let now = Instant::now();
+        let now = self.arrived();
         // A burst belongs to the card it was typed at; a new card starts clean.
-        let typing = self.permission_typed_at.is_some_and(|(id, t)| {
-            id == front_id && now.saturating_duration_since(t) < PERMISSION_TYPING_WINDOW
-        });
+        let typing = self.recently_typed(now)
+            || self.permission_typed_at.is_some_and(|(id, t)| {
+                id == front_id && now.saturating_duration_since(t) < PERMISSION_TYPING_WINDOW
+            });
         let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
         match key.code {
+            // R-325: a reject is never held, whatever was typed before it
+            KeyCode::Char(c) if plain && self.digit_is_reject(c) => None,
             KeyCode::Char(c) if plain => {
-                let answers_or_moves =
-                    c.is_ascii_digit() || matches!(c, 'e' | 'j' | 'k' | '<' | '>');
+                let shortcut = self.permission_shortcut(c);
+                if !c.is_ascii_digit()
+                    && (typing || !shortcut)
+                    && self.start_permission_feedback(key)
+                {
+                    return Some(InputOutcome::Changed);
+                }
+                let answers_or_moves = c.is_ascii_digit() || shortcut;
                 if answers_or_moves && !typing {
                     // A deliberate selector key, not typing. A digit that lands on a broad grant only moves the
                     // cursor there, and it starts the typing window: `1`, Enter typed as a one-character message
@@ -97,10 +141,12 @@ impl AgentView {
                     self.show_toast(PERMISSION_TYPING_HELD_NOTICE);
                     return Some(InputOutcome::Changed);
                 }
-                // A letter: its own handling (ignored, or the reject row's followup) is unchanged.
+                // A letter on a card with no reject row: there is nowhere to put the text.
                 None
             }
-            KeyCode::Enter if typing => {
+            KeyCode::Enter if typing && !self.active_is_reject() => {
+                // A held-down Enter repeats: only a pause or an arrow key ends the window.
+                self.permission_typed_at = Some((front_id, now));
                 self.show_toast(PERMISSION_TYPING_HELD_NOTICE);
                 Some(InputOutcome::Changed)
             }
@@ -117,9 +163,85 @@ impl AgentView {
                 // Arrow keys, Tab, PageUp/PageDown and Ctrl chords (Ctrl+J/K move rows too) are deliberate
                 // navigation: they end a burst, so the Enter the held-key notice asks for is honoured (Astra r1/r2 #5).
                 self.permission_typed_at = None;
+                self.typed_at = None;
                 None
             }
         }
+    }
+    fn digit_is_reject(&self, c: char) -> bool {
+        c.to_digit(10)
+            .and_then(|d| d.checked_sub(1))
+            .and_then(|idx| self.permission_queue.front()?.options.get(idx as usize))
+            .is_some_and(is_reject)
+    }
+    fn active_is_reject(&self) -> bool {
+        self.permission_queue
+            .front()
+            .and_then(|p| p.options.get(p.active_idx))
+            .is_some_and(is_reject)
+    }
+    /// Whether `c` is a control on the front card's option rows rather than text (W-TUI-35). Digits are handled apart.
+    fn permission_shortcut(&self, c: char) -> bool {
+        let Some(perm) = self.permission_queue.front() else {
+            return false;
+        };
+        match c {
+            'j' | 'k' => self.vim_mode,
+            '<' | '>' => perm.has_adjustable_scope(),
+            'e' => {
+                perm.has_editable_bash_pattern()
+                    && perm.options.get(perm.active_idx).is_none_or(|o| {
+                        o.kind != agent_client_protocol::PermissionOptionKind::RejectOnce
+                    })
+            }
+            _ => false,
+        }
+    }
+    /// W-TUI-35: text typed on the option rows is feedback to the agent, on the card's reject row. `false` when the card has
+    /// no such row.
+    fn start_permission_feedback(&mut self, key: &KeyEvent) -> bool {
+        let Some(perm) = self.permission_queue.front_mut() else {
+            return false;
+        };
+        let Some(idx) = perm
+            .options
+            .iter()
+            .position(|o| o.kind == agent_client_protocol::PermissionOptionKind::RejectOnce)
+        else {
+            return false;
+        };
+        perm.active_idx = idx;
+        perm.focus = crate::views::permission_view::PermissionFocus::FollowupInput;
+        self.permission_typed_at = None;
+        self.composer_key_at = None;
+        let _ = self.prompt.handle_key(key);
+        true
+    }
+    /// Whether the last composer key is still inside the typing window.
+    fn composing(&self) -> bool {
+        let now = self.arrived();
+        self.composer_key_at
+            .is_some_and(|t| now.saturating_duration_since(t) < PERMISSION_TYPING_WINDOW)
+    }
+    /// A card's text field took over a message the user was typing into the composer: the Enter that ends that message must
+    /// not send the card's text. It is held once, or until a pause when `grants` (the text is an always-allow pattern) or the
+    /// card has just come to the front.
+    fn carried_enter_guard(&mut self, key: &KeyEvent, grants: bool) -> Option<InputOutcome> {
+        let now = self.arrived();
+        let carried = self.recently_typed(now);
+        if !self.composing() && !carried {
+            return None;
+        }
+        self.composer_key_at = match key.code {
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete => Some(now),
+            KeyCode::Enter if grants || carried => Some(now),
+            _ if grants => self.composer_key_at,
+            _ => None,
+        };
+        (key.code == KeyCode::Enter).then(|| {
+            self.show_toast(CARRIED_ENTER_HELD_NOTICE);
+            InputOutcome::Changed
+        })
     }
     /// Move the front permission card's cursor off a broad grant (an `AllowAlways` row or the global always-approve
     /// row) onto its first `AllowOnce` row, if it has one (P152, Astra r2 #3).
@@ -128,40 +250,261 @@ impl AgentView {
             unfocus_broad_grant(perm);
         }
     }
-    /// Remember a key the user typed into the composer (no card open), for [`Self::guard_new_permission_card`].
-    pub(super) fn note_composer_key(&mut self, ev: &crossterm::event::Event) {
+    /// Whether a plain text key arrived inside the typing window before `now` and no card answered it: the user is in the
+    /// middle of a message, so the keys that follow are more of it.
+    fn recently_typed(&self, now: Instant) -> bool {
+        self.typed_at
+            .is_some_and(|t| now.saturating_duration_since(t) < PERMISSION_TYPING_WINDOW)
+    }
+    /// When the input being handled was read by the app.
+    pub(super) fn arrived(&self) -> Instant {
+        self.input_arrived.unwrap_or_else(Instant::now)
+    }
+    /// R-319 (1) for the cards whose answers are not actions the check above sees (a question, the plan approval, the
+    /// cancel-turn panel, an MCP elicitation): an input read before the card was painted, or inside the reaction time after
+    /// it, never answers it. Typed text still opens the typing window. Returns whether the input is dropped.
+    pub(super) fn holds_early_card_input(&mut self, ev: &crossterm::event::Event) -> bool {
+        use crossterm::event::{Event, KeyEventKind};
+        let Some(card) = self.front_card() else {
+            return false;
+        };
+        let arrived = self.arrived();
+        if let CardId::Permission(id) = card {
+            let Some(perm) = self.permission_queue.front() else {
+                return false;
+            };
+            // Drop text typed through newly visible options. With no room for options, text can still reject.
+            let fresh = self.painted_card.as_ref().is_some_and(|(painted, since)| {
+                painted.as_ref() != Some(&card)
+                    || arrived < *since
+                    || !perm.painted_rows.is_empty() && arrived < *since + PERMISSION_TYPING_WINDOW
+            });
+            let text = matches!(ev, Event::Key(key) if key.kind != KeyEventKind::Release
+                && matches!(key.code, KeyCode::Char(c) if !c.is_ascii_digit())
+                && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT));
+            let on_rows = perm.focus == crate::views::permission_view::PermissionFocus::Options;
+            if !(fresh && text && on_rows) {
+                return false;
+            }
+            self.typed_at = Some(arrived);
+            self.permission_typed_at = Some((id, arrived));
+            self.unfocus_broad_grant_while_typing();
+            return true;
+        }
+        let early = self.painted_card.as_ref().is_some_and(|(painted, since)| {
+            painted.as_ref() != Some(&card) || arrived < *since + CARD_REACTION_TIME
+        }) && matches!(self.key_owner(), KeyOwner::Card(_) | KeyOwner::PlanApproval);
+        if !early {
+            return false;
+        }
+        match ev {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let text = matches!(key.code, KeyCode::Char(_))
+                    && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+                    || matches!(key.code, KeyCode::Backspace | KeyCode::Delete);
+                if text {
+                    self.typed_at = Some(arrived);
+                }
+                text || key.code == KeyCode::Enter
+            }
+            Event::Mouse(mouse) => mouse.kind == MouseEventKind::Down(MouseButton::Left),
+            Event::Paste(_) => true,
+            _ => false,
+        }
+    }
+    /// R-325: what a key does to the typing window. Text typed at the composer, in a dashboard peek or at a
+    /// question card (not the keys of a permission card's own rows, which `permission_typing_guard` sorts) opens it; the Enter that sends a message with no card open, and Tab or Esc with one, end it. An answer stamps
+    /// it too (see `check_permission_answer`), so a held key never carries on into the next card.
+    pub(crate) fn note_typing(
+        &mut self,
+        ev: &crossterm::event::Event,
+        card_open: bool,
+        permission_open: bool,
+    ) {
         use crossterm::event::{Event, KeyEventKind};
         let Event::Key(key) = ev else {
             return;
         };
-        if key.kind == KeyEventKind::Release || self.focused_card().is_some() {
+        if key.kind == KeyEventKind::Release {
             return;
         }
+        let arrived = self.arrived();
         let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
-        if plain
-            && matches!(
-                key.code,
-                KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete | KeyCode::Enter
-            )
-        {
-            self.composer_key_at = Some(Instant::now());
+        match key.code {
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+                if plain && !permission_open =>
+            {
+                self.typed_at = Some(arrived);
+            }
+            KeyCode::Enter if !card_open => self.typed_at = None,
+            KeyCode::Tab | KeyCode::Esc if card_open => self.typed_at = None,
+            _ => {}
         }
     }
-    /// Audit S9-F4: a card that opens inside the typing window of the last composer key starts with the typing guard
-    /// on, so the Enter or digit that was meant for the draft is held rather than answering it, and its cursor does
-    /// not start on a broad grant. Call right after the card is queued.
-    pub(crate) fn guard_new_permission_card(&mut self) {
-        let now = Instant::now();
-        let composing = self
-            .composer_key_at
-            .is_some_and(|t| now.saturating_duration_since(t) < PERMISSION_TYPING_WINDOW);
-        if !composing || self.permission_queue.len() != 1 {
-            return;
+    pub(super) fn show_card_held_notice(&mut self) {
+        self.show_toast(CARD_HELD_NOTICE);
+    }
+    /// The one way out for an answer to a permission card, by key, digit, click or pattern editor (W-SEC-11, W-SEC-17).
+    /// R-325: agent cards and dashboard peeks share `grant_is_timely`. A grant counts only if it is a
+    /// fresh press (never a key repeat, no modifier but the binding's own), arrived after the card was painted while
+    /// visible, after its last change of rows, and after the last answer or typing, each plus a reaction time, and if the
+    /// last frame showed the row with the rule as it would be saved. Anything that rejects, Ctrl+C included, is never held.
+    /// Every answer, held or not, opens the typing window, so a held key cannot carry on into the next card.
+    pub(super) fn check_permission_answer(
+        &mut self,
+        ev: &crossterm::event::Event,
+        outcome: InputOutcome,
+        digit: bool,
+    ) -> InputOutcome {
+        let Some(perm) = self.permission_queue.front() else {
+            return outcome;
+        };
+        let (idx, rejects) = match &outcome {
+            InputOutcome::Action(Action::PermissionSelect(id)) => {
+                let idx = perm.options.iter().position(|o| o.option_id == *id);
+                (idx, idx.is_some_and(|i| is_reject(&perm.options[i])))
+            }
+            InputOutcome::Action(Action::PermissionFollowup(_) | Action::PermissionCancel) => {
+                (None, true)
+            }
+            InputOutcome::Action(Action::SetYoloMode(true)) => (None, false),
+            _ => return outcome,
+        };
+        let arrived = self.arrived();
+        let yolo = matches!(outcome, InputOutcome::Action(Action::SetYoloMode(_)));
+        let painted = self.painted_card.as_ref().and_then(|(card, since)| {
+            (card.is_some() && *card == self.front_card()).then_some(*since)
+        });
+        if !rejects && !self.grant_is_timely(ev, arrived, yolo, painted) {
+            // Held, and counted as typing: a held key keeps itself held, and the cursor leaves a broad grant
+            self.typed_at = Some(arrived);
+            self.permission_typed_at = Some((perm.id, arrived));
+            self.unfocus_broad_grant_while_typing();
+            self.show_card_held_notice();
+            return InputOutcome::Changed;
         }
-        if let Some(perm) = self.permission_queue.front_mut() {
-            self.permission_typed_at = Some((perm.id, now));
+        let pattern = self
+            .permission_pattern_edit
+            .as_ref()
+            .map(|edit| edit.buffer.as_str());
+        if !rejects
+            && let Some(i) = idx
+            && !perm.shows(i, pattern)
+        {
+            let rule = perm.is_scoped_option(&perm.options[i]);
+            self.show_toast(if rule && !perm.painted_rows.is_empty() {
+                RULE_NOT_SHOWN_NOTICE
+            } else {
+                OPTION_NOT_SHOWN_NOTICE
+            });
+            return InputOutcome::Changed;
+        }
+        if digit && let Some(next) = self.permission_queue.get_mut(1) {
+            unfocus_broad_grant(next);
+        }
+        self.typed_at = Some(arrived);
+        outcome
+    }
+    /// Whether a grant that `ev` led to may count: see `check_permission_answer`.
+    pub(in crate::app) fn grant_is_timely(
+        &self,
+        ev: &crossterm::event::Event,
+        arrived: Instant,
+        yolo: bool,
+        painted: Option<Instant>,
+    ) -> bool {
+        use crossterm::event::{Event, KeyEventKind};
+        if let Event::Key(key) = ev {
+            let own = if yolo {
+                KeyModifiers::CONTROL
+            } else {
+                KeyModifiers::NONE
+            };
+            if key.kind != KeyEventKind::Press || key.modifiers != own {
+                return false;
+            }
+        }
+        if let Event::Mouse(mouse) = ev
+            && !mouse.modifiers.is_empty()
+        {
+            return false;
+        }
+        let Some(perm) = self.permission_queue.front() else {
+            return false;
+        };
+        let settled = |since: Instant| arrived >= since + CARD_REACTION_TIME;
+        let quiet = |at: Instant| arrived >= at + PERMISSION_TYPING_WINDOW + CARD_REACTION_TIME;
+        // R-325 (c): while an `e` editor is still inside its window it may yet turn out to be a message
+        painted.is_some_and(settled)
+            && self.pattern_opened_at.is_none_or(quiet)
+            && self.geometry_at.is_none_or(settled)
+            && self.typed_at.is_none_or(quiet)
+            && self
+                .permission_typed_at
+                .is_none_or(|(id, at)| id != perm.id || quiet(at))
+    }
+    /// Audit S9-F4: a card that opens while the user is busy elsewhere does not start on a broad grant. Call right after the
+    /// card is queued.
+    pub(crate) fn guard_new_permission_card(&mut self) {
+        let busy = self.recently_typed(Instant::now());
+        if busy
+            && self.permission_queue.len() == 1
+            && let Some(perm) = self.permission_queue.front_mut()
+        {
             unfocus_broad_grant(perm);
         }
+    }
+    /// `e` opened the pattern editor, but an edit follows at once (R-319 (3), R-325 (c)): it is a message that begins with
+    /// `e`, so all of it is feedback, and none of it reaches a pattern. The editor closes and the `e` goes to the reject
+    /// row's text; where the card has no reject row the text is dropped. Returns whether the editor was closed.
+    fn close_pattern_editor_for_typing(&mut self) -> bool {
+        let now = self.arrived();
+        if self.permission_pattern_edit.is_none()
+            || self
+                .pattern_opened_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= PERMISSION_TYPING_WINDOW)
+        {
+            return false;
+        }
+        self.permission_pattern_edit = None;
+        self.pattern_opened_at = None;
+        let Some(perm) = self.permission_queue.front_mut() else {
+            return false;
+        };
+        perm.focus = crate::views::permission_view::PermissionFocus::Options;
+        let id = perm.id;
+        let e = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE);
+        if !self.start_permission_feedback(&e) {
+            self.permission_typed_at = Some((id, now));
+            self.unfocus_broad_grant_while_typing();
+        }
+        true
+    }
+    /// The first edit inside the `e` window: any character, Backspace, Delete or Ctrl chord but Ctrl+C.
+    fn e_typing_guard(&mut self, key: &KeyEvent) -> Option<InputOutcome> {
+        let edits = matches!(key.code, KeyCode::Backspace | KeyCode::Delete)
+            || matches!(key.code, KeyCode::Char(c) if !(c == 'c' && key.modifiers.contains(KeyModifiers::CONTROL)));
+        if !edits || !self.close_pattern_editor_for_typing() {
+            return None;
+        }
+        if self.permission_queue.front().is_some_and(|p| {
+            p.focus == crate::views::permission_view::PermissionFocus::FollowupInput
+        }) {
+            let _ = self.prompt.handle_key(key);
+        }
+        Some(InputOutcome::Changed)
+    }
+    /// A paste inside the `e` window is the same message: it goes to the feedback text, never to the pattern.
+    pub(super) fn e_typing_paste(&mut self, text: &str) -> bool {
+        if !self.close_pattern_editor_for_typing() {
+            return false;
+        }
+        if self.permission_queue.front().is_some_and(|p| {
+            p.focus == crate::views::permission_view::PermissionFocus::FollowupInput
+        }) {
+            let _ = self.route_popup_paste(text);
+        }
+        true
     }
     /// Handle key input for the permission card.
     /// Like the question card it has an option-row mode and text modes (a followup message to the agent, and a hand-written always-allow pattern).
@@ -175,6 +518,17 @@ impl AgentView {
             return outcome;
         }
         if let Some(outcome) = self.permission_typing_guard(key) {
+            return outcome;
+        }
+        if let Some(outcome) = self.e_typing_guard(key) {
+            return outcome;
+        }
+        if self
+            .permission_queue
+            .front()
+            .is_some_and(|p| p.focus == PermissionFocus::PatternEdit)
+            && let Some(outcome) = self.carried_enter_guard(key, true)
+        {
             return outcome;
         }
         let perm_content_w = self
@@ -215,13 +569,14 @@ impl AgentView {
                     perm.active_idx = walk.step(perm.active_idx, perm.options.len());
                     return InputOutcome::Changed;
                 }
-                if key.code == KeyCode::Char('j') || key.code == KeyCode::Down {
+                let moves = self.vim_mode || key.modifiers.contains(KeyModifiers::CONTROL);
+                if (key.code == KeyCode::Char('j') && moves) || key.code == KeyCode::Down {
                     if perm.active_idx + 1 < perm.options.len() {
                         perm.active_idx += 1;
                     }
                     return InputOutcome::Changed;
                 }
-                if key.code == KeyCode::Char('k') || key.code == KeyCode::Up {
+                if (key.code == KeyCode::Char('k') && moves) || key.code == KeyCode::Up {
                     perm.active_idx = perm.active_idx.saturating_sub(1);
                     return InputOutcome::Changed;
                 }
@@ -315,15 +670,11 @@ impl AgentView {
                         crate::views::permission_view::PatternEditState::new(initial),
                     );
                     perm.focus = PermissionFocus::PatternEdit;
-                    return InputOutcome::Changed;
-                }
-                if let Some(opt) = perm.options.get(perm.active_idx)
-                    && opt.kind == agent_client_protocol::PermissionOptionKind::RejectOnce
-                    && crate::input::key::is_text_input_key(key)
-                    && matches!(key.code, KeyCode::Char(c) if !c.is_ascii_digit())
-                {
-                    perm.focus = PermissionFocus::FollowupInput;
-                    let _ = self.prompt.handle_key(key);
+                    // A message that begins with `e` must not save an always-allow pattern: the Enter that ends the run
+                    // of keys this one starts is held.
+                    let now = self.arrived();
+                    self.composer_key_at = Some(now);
+                    self.pattern_opened_at = Some(now);
                     return InputOutcome::Changed;
                 }
                 InputOutcome::Changed
@@ -499,6 +850,7 @@ impl AgentView {
     pub(super) fn handle_question_key(&mut self, key: &KeyEvent) -> InputOutcome {
         use crate::views::question_view::{CursorMotion, QuestionFocus};
         if key.code == KeyCode::Esc {
+            self.question_burst = None;
             return self.handle_card_esc();
         }
         if let Some(outcome) = self.card_swallows_send_now(key) {
@@ -509,6 +861,15 @@ impl AgentView {
         };
         match qv.focus {
             QuestionFocus::InputMode => {
+                if !qv.is_feedback_report()
+                    && !qv.is_worktree_question()
+                    && let Some(outcome) = self.carried_enter_guard(key, false)
+                {
+                    return outcome;
+                }
+                let Some(ref mut qv) = self.question_view else {
+                    return InputOutcome::Unchanged;
+                };
                 if key.code == KeyCode::Up
                     && key.modifiers.is_empty()
                     && !qv.is_feedback_report()
@@ -628,6 +989,12 @@ impl AgentView {
                     let _ = self.prompt.handle_key(key);
                     return InputOutcome::Changed;
                 }
+                if let Some(outcome) = self.question_typing_guard(key) {
+                    return outcome;
+                }
+                let Some(ref mut qv) = self.question_view else {
+                    return InputOutcome::Unchanged;
+                };
                 match key.code {
                     KeyCode::Char('j') | KeyCode::Down
                         if key.modifiers.is_empty() || key.modifiers == KeyModifiers::CONTROL =>
@@ -737,7 +1104,11 @@ impl AgentView {
                             .get(active)
                             .map(|q| q.options.len())
                             .unwrap_or(0);
-                        if idx < opt_count {
+                        if idx < opt_count && c.is_ascii_alphabetic() {
+                            // A letter may begin a sentence, so it only moves the cursor; Enter picks the option.
+                            qv.set_cursor(idx);
+                            needs_scroll_update = true;
+                        } else if idx < opt_count {
                             qv.set_cursor(idx);
                             qv.select_option(active, idx);
                             if let Some(sel) = qv.per_question_freeform_selected.get_mut(active) {
@@ -826,6 +1197,88 @@ impl AgentView {
                 InputOutcome::Changed
             }
         }
+    }
+    /// W-TUI-54: the typing guard on a question card's answer rows. One deliberate key picks or moves; a key typed right
+    /// after another, or after a composer key, is text for the typed answer, and the Enter that ends such a run is held.
+    fn question_typing_guard(&mut self, key: &KeyEvent) -> Option<InputOutcome> {
+        let now = self.arrived();
+        let burst = self
+            .question_burst
+            .take()
+            .filter(|b| now.saturating_duration_since(b.at) < PERMISSION_TYPING_WINDOW);
+        let qv = self.question_view.as_ref()?;
+        // The worktree questions answer a command the user just sent, so its Enter does not count as typing.
+        let carried = self.recently_typed(now);
+        let no_freeform = qv.no_freeform;
+        let picks = |c| {
+            crate::views::question_view::option_index_for_key(c)
+                .zip(qv.questions.get(qv.active_tab))
+                .is_some_and(|(idx, q)| idx < q.options.len())
+        };
+        let last = match &burst {
+            Some(b) => Some(b.last),
+            None => carried.then_some(QuestionKey::Letter),
+        };
+        match key.code {
+            KeyCode::Char(c)
+                if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+            {
+                let kind = match c {
+                    'j' | 'k' | 'h' | 'l' | 'g' | 'G' | '[' | ']' | 'y' | ' ' => QuestionKey::Move,
+                    c if c.is_ascii_digit() => QuestionKey::Digit,
+                    _ => QuestionKey::Letter,
+                };
+                let mut typed = burst.map(|b| b.typed).unwrap_or_default();
+                if last
+                    .is_none_or(|last| last != QuestionKey::Letter && kind != QuestionKey::Letter)
+                {
+                    if !picks(c) || c.is_ascii_alphabetic() {
+                        typed.push(c);
+                    }
+                    self.question_burst = Some(QuestionBurst {
+                        at: now,
+                        last: kind,
+                        typed,
+                    });
+                    return None;
+                }
+                if no_freeform {
+                    self.question_burst = Some(QuestionBurst {
+                        at: now,
+                        last: QuestionKey::Letter,
+                        typed: String::new(),
+                    });
+                    self.show_toast(QUESTION_TYPING_HELD_NOTICE);
+                    return Some(InputOutcome::Changed);
+                }
+                self.open_typed_answer();
+                if carried {
+                    self.composer_key_at = Some(now);
+                }
+                for c in typed.chars() {
+                    let _ = self
+                        .prompt
+                        .handle_key(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+                }
+                let _ = self.prompt.handle_key(key);
+                Some(InputOutcome::Changed)
+            }
+            KeyCode::Enter if last.is_some_and(|last| last != QuestionKey::Move) => {
+                self.composer_key_at = None;
+                self.show_toast(QUESTION_TYPING_HELD_NOTICE);
+                Some(InputOutcome::Changed)
+            }
+            _ => None,
+        }
+    }
+    /// Put the cursor on the question's typed-answer row and hand the keyboard to its text field.
+    pub(super) fn open_typed_answer(&mut self) {
+        let Some(qv) = self.question_view.as_mut().filter(|qv| !qv.no_freeform) else {
+            return;
+        };
+        qv.set_cursor(qv.total_items(qv.active_tab).saturating_sub(1));
+        let text = qv.activate_freeform_input();
+        self.prompt.set_text_preserving(&text);
     }
     /// The feedback pane has no navigation to return to, so it follows the composer: clear the report, then dismiss once it is empty.
     fn clear_feedback_then_dismiss(&mut self) -> InputOutcome {
@@ -1577,22 +2030,12 @@ impl AgentView {
         if prompt_area.area() == 0 {
             return None;
         }
-        let content_w = prompt_area.width.saturating_sub(QUESTION_VIEW_HPAD) as usize;
-        let chrome_h = crate::views::permission_view::permission_chrome_height_pub(
-            perm,
-            content_w,
-            prompt_area.height,
-        );
-        let options_start_y = prompt_area.y + chrome_h;
-        if row < options_start_y {
-            return None;
-        }
-        let idx = (row - options_start_y) as usize;
-        if idx < perm.options.len() {
-            Some(idx)
-        } else {
-            None
-        }
+        // R-319 (2): the row that was painted there in the last frame, not one worked out from what the card is now
+        let y = row.checked_sub(prompt_area.y)?;
+        perm.painted_rows
+            .iter()
+            .find(|(_, _, row_y)| *row_y == y)
+            .map(|(idx, _, _)| *idx)
     }
     /// Clean up question-related visual state after the question view is dismissed (submit, cancel, or replacement).
     pub(crate) fn cleanup_question_state(&mut self) {
@@ -1854,7 +2297,21 @@ mod permission_mouse_tests {
             option("opt-reject-once", acp::PermissionOptionKind::RejectOnce),
         ];
         agent.permission_queue.push_back(perm);
-        agent.pane_areas.prompt = Rect::new(0, 20, 80, 10);
+        let area = Rect::new(0, 20, 80, 10);
+        agent.pane_areas.prompt = area;
+        crate::views::permission_view::render_permission_view(
+            &mut ratatui::buffer::Buffer::empty(area),
+            area,
+            agent.permission_queue.back_mut().unwrap(),
+            "",
+            None,
+            None,
+            &crate::theme::Theme::current(),
+            true,
+        );
+        agent.note_painted_card();
+        agent.painted_card.as_mut().unwrap().1 -= Duration::from_secs(2);
+        *agent.geometry_at.as_mut().unwrap() -= Duration::from_secs(2);
         assert_eq!(agent.permission_item_at(10, OPTIONS_START_Y), Some(0));
     }
     /// Option-row hit targets track the planned-args rows in both toggle states (hit-testing and render share the row-budget fn).
@@ -1865,13 +2322,117 @@ mod permission_mouse_tests {
         agent.pane_areas.prompt = Rect::new(0, 20, 80, 20);
         agent.permission_queue.front_mut().unwrap().description =
             (0..10).map(|i| format!("\"k{i}\": {i},")).collect();
+        repaint(&mut agent);
         assert_eq!(agent.permission_item_at(10, 27), None, "chrome row");
         assert_eq!(agent.permission_item_at(10, 28), Some(0));
         assert_eq!(agent.permission_item_at(10, 30), Some(2));
         agent.permission_queue.front_mut().unwrap().args_expanded = true;
+        assert_eq!(
+            agent.permission_item_at(10, 28),
+            Some(0),
+            "not repainted yet"
+        );
+        repaint(&mut agent);
         assert_eq!(agent.permission_item_at(10, 28), None, "now a chrome row");
         assert_eq!(agent.permission_item_at(10, 33), Some(0));
         assert_eq!(agent.permission_item_at(10, 35), Some(2));
+    }
+    fn repaint(agent: &mut AgentView) {
+        let area = agent.pane_areas.prompt;
+        crate::views::permission_view::render_permission_view(
+            &mut ratatui::buffer::Buffer::empty(area),
+            area,
+            agent.permission_queue.front_mut().unwrap(),
+            "",
+            None,
+            None,
+            &crate::theme::Theme::current(),
+            true,
+        );
+    }
+    /// R-319 (2): Ctrl+F opens the argument lines and a double click lands on the row the user saw, not the one now under it.
+    #[test]
+    fn a_double_click_after_ctrl_f_acts_on_the_row_that_was_painted() {
+        let mut agent = make_agent();
+        setup_permission(&mut agent);
+        agent.pane_areas.prompt = Rect::new(0, 20, 80, 20);
+        agent.permission_queue.front_mut().unwrap().description =
+            (0..6).map(|i| format!("\"k{i}\": {i},")).collect();
+        repaint(&mut agent);
+        let reject_y = (20..40)
+            .find(|y| agent.permission_item_at(10, *y) == Some(2))
+            .expect("reject row");
+        let registry = ActionRegistry::defaults();
+        agent.handle_input(
+            &Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+            &registry,
+        );
+        let mut click = |agent: &mut AgentView| {
+            agent.handle_input(
+                &Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 10,
+                    row: reject_y,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &registry,
+            )
+        };
+        click(&mut agent);
+        match click(&mut agent) {
+            InputOutcome::Action(Action::PermissionSelect(id)) => {
+                assert_eq!(id.0.as_ref(), "opt-reject-once");
+            }
+            other => panic!("{other:?}"),
+        }
+        repaint(&mut agent);
+        assert_ne!(
+            agent.permission_item_at(10, reject_y),
+            Some(2),
+            "the rows did move"
+        );
+    }
+    /// R-325 (b), Astra H2: two clicks read on a row before Ctrl+F's redraw moved the rows, handled after it, answer nothing
+    /// (the row under them is now Allow-always); the same two read later do. Failed before: the card's own timestamp had not
+    /// changed, so the clicks were admitted onto the new geometry.
+    #[test]
+    fn two_clicks_read_before_a_redraw_moved_the_rows_answer_nothing() {
+        use std::time::{Duration, Instant};
+        let mut agent = make_agent();
+        setup_permission(&mut agent);
+        agent.pane_areas.prompt = Rect::new(0, 20, 80, 20);
+        agent.permission_queue.front_mut().unwrap().description =
+            (0..6).map(|i| format!("\"k{i}\": {i},")).collect();
+        repaint(&mut agent);
+        agent.note_card_geometry();
+        let registry = ActionRegistry::defaults();
+        let read = Instant::now();
+        agent.handle_input(
+            &Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
+            &registry,
+        );
+        repaint(&mut agent);
+        agent.note_card_geometry();
+        let y = (20..40)
+            .find(|y| agent.permission_item_at(10, *y) == Some(1))
+            .expect("allow-always row");
+        let click = |agent: &mut AgentView, at: Instant| {
+            agent.input_arrived = Some(at);
+            let outcome = click_at(agent, &registry, y);
+            agent.input_arrived = None;
+            outcome
+        };
+        click(&mut agent, read);
+        assert!(!matches!(
+            click(&mut agent, read),
+            InputOutcome::Action(Action::PermissionSelect(_))
+        ));
+        let later = Instant::now() + Duration::from_secs(5);
+        click(&mut agent, later);
+        assert!(matches!(
+            click(&mut agent, later + Duration::from_millis(50)),
+            InputOutcome::Action(Action::PermissionSelect(_))
+        ));
     }
     fn click_at(agent: &mut AgentView, registry: &ActionRegistry, row: u16) -> InputOutcome {
         agent.handle_input(
@@ -2170,6 +2731,7 @@ mod permission_scope_key_tests {
             );
             assert_eq!(perm.active_idx, 1, "`e` must land on allow-always-command");
         }
+        agent.composer_key_at = None; // a pause after `e`
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
         let outcome = agent.handle_permission_key(&enter);
         match outcome {
@@ -2189,6 +2751,7 @@ mod permission_scope_key_tests {
         setup_bash_permission(&mut agent);
         let e = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::empty());
         let _ = agent.handle_permission_key(&e);
+        agent.pattern_opened_at = None; // a pause after `e`
         let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
         let _ = agent.handle_permission_key(&ctrl_u);
         let star = KeyEvent::new(KeyCode::Char('*'), KeyModifiers::empty());
@@ -3035,10 +3598,7 @@ mod p152_permission_typing_guard_tests {
             let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty());
             let _ = agent.handle_input(&Event::Key(key), &registry);
         }
-        assert!(
-            agent.composer_key_at.is_some(),
-            "composer typing is recorded"
-        );
+        assert!(agent.typed_at.is_some(), "composer typing is recorded");
         setup(&mut agent);
         agent.permission_queue.front_mut().unwrap().active_idx = 1; // the sticky allow-always row
         agent.guard_new_permission_card();
@@ -3069,7 +3629,7 @@ mod p152_permission_typing_guard_tests {
             Instant::now().checked_sub(std::time::Duration::from_secs(5)),
         ] {
             let mut agent = make_agent();
-            agent.composer_key_at = stale;
+            agent.typed_at = stale;
             setup(&mut agent);
             agent.permission_queue.front_mut().unwrap().active_idx = 1;
             agent.guard_new_permission_card();
@@ -3111,7 +3671,7 @@ mod p152_permission_typing_guard_tests {
     fn navigation_ends_a_typing_burst() {
         let mut agent = make_agent();
         setup(&mut agent);
-        let _ = press(&mut agent, KeyCode::Char('h'));
+        let _ = press(&mut agent, KeyCode::Backspace);
         let _ = press(&mut agent, KeyCode::Up);
         let enter = press(&mut agent, KeyCode::Enter);
         match enter {
@@ -3157,9 +3717,8 @@ mod p152_permission_typing_guard_tests {
         );
     }
 
-    /// Astra r2 #3: `1 line`, Backspace, Enter grants nothing broad. The text after the digit moves the cursor off the
-    /// always-approve row, Backspace keeps the burst alive, the Enter is held, and an Enter after the burst expires
-    /// answers only the narrowest allow row.
+    /// Astra r2 #3: `1 line`, Backspace, Enter grants nothing. The text after the digit is feedback on the reject row
+    /// (W-TUI-35), and Enter immediately rejects with the edited text.
     #[test]
     fn typed_text_after_a_digit_never_grants_broadly() {
         let mut agent = make_agent();
@@ -3169,21 +3728,13 @@ mod p152_permission_typing_guard_tests {
         }
         assert_eq!(
             agent.permission_queue.front().unwrap().active_idx,
-            2,
-            "typing leaves allow-once focused"
+            3,
+            "typing leaves the reject row focused"
         );
         let _ = press(&mut agent, KeyCode::Backspace);
-        let enter = press(&mut agent, KeyCode::Enter);
-        assert!(
-            !is_select(&enter),
-            "Backspace is typing; the Enter is held: {enter:?}"
-        );
-        agent.permission_typed_at = None; // the burst has expired
         match press(&mut agent, KeyCode::Enter) {
-            InputOutcome::Action(Action::PermissionSelect(id)) => {
-                assert_eq!(id.0.as_ref(), "allow-once")
-            }
-            other => panic!("a later Enter answers allow-once only, got {other:?}"),
+            InputOutcome::Action(Action::PermissionFollowup(text)) => assert_eq!(text, " lin"),
+            other => panic!("Enter must reject with the text, got {other:?}"),
         }
     }
 
@@ -3251,7 +3802,7 @@ mod p152_permission_typing_guard_tests {
     fn ctrl_navigation_ends_a_typing_burst() {
         let mut agent = make_agent();
         setup(&mut agent);
-        let _ = press(&mut agent, KeyCode::Char('h'));
+        let _ = press(&mut agent, KeyCode::Backspace);
         let _ =
             agent.handle_permission_key(&KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
         match press(&mut agent, KeyCode::Enter) {

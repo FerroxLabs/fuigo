@@ -14,27 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::session::persistence::Summary;
 
-/// Coarse activity of a session as rendered in the dashboard's status column.
-///
-/// Mirrors the design's `SessionActivity` at dashboard granularity.
-/// A full background-work breakdown (bg tasks / monitors / scheduler / subagents) lands with a richer `SessionActivity`.
-/// The dashboard only needs this coarse signal to pick a status glyph.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RosterActivity {
-    /// A turn (user-originated or autonomous) is running.
-    Working,
-    /// Resident, no turn in flight.
-    Idle,
-    /// A permission / question / plan-approval is pending.
-    NeedsInput,
-    /// On disk, not resident.
-    Dormant,
-    /// Finished and resumable.
-    Completed,
-    /// Actor panicked / load failed.
-    Dead,
-}
+/// Coarse activity of a session as rendered in the dashboard's status column. Lives in `fuigo-peer` since F1 lane A, so
+/// the cross-process registry rows and the leader roster speak one enum.
+pub use fuigo_peer::RosterActivity;
 
 /// Where the session lives.
 /// Only `Local` is produced today; `Remote` is reserved for cross-machine roster aggregation.

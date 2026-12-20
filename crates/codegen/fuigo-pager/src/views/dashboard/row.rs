@@ -1,5 +1,5 @@
 //! Dashboard rows: classification, build, filter, sort.
-use super::state::{DashboardRowId, Filter, RowState};
+use super::state::{DashboardRowId, DashboardState, Filter, Grouping, RowState};
 use crate::acp::tracker::TurnActivity;
 use crate::app::agent::AgentId;
 use crate::app::agent_view::AgentView;
@@ -112,14 +112,14 @@ pub fn build_rows(
 /// Local `AgentView` rows are built first (richest data).
 /// Then, for each [`RosterEntry`] whose `session_id` is not already represented by a local agent, a synthetic [`DashboardRow`] is appended.
 /// In non-leader mode `roster` is empty.
-pub fn build_rows_with_roster(
+pub fn build_rows_with_roster<'a>(
     agents: &IndexMap<AgentId, AgentView>,
     pinned: &std::collections::BTreeSet<DashboardRowId>,
     reorder: &[DashboardRowId],
     grouping: super::state::Grouping,
     filter: &Filter,
     home: Option<&str>,
-    roster: &[RosterEntry],
+    roster: impl IntoIterator<Item = &'a RosterEntry>,
 ) -> Vec<DashboardRow> {
     let mut rows = build_local_rows(agents, pinned, home, false);
     append_roster_rows(&mut rows, roster, agents, pinned, home);
@@ -127,6 +127,127 @@ pub fn build_rows_with_roster(
     sort_rows(&mut rows, grouping, reorder);
     rows
 }
+impl DashboardState {
+    pub(crate) fn remote_row(&self, id: &DashboardRowId) -> Option<&crate::app::roster::Remote> {
+        match id {
+            DashboardRowId::Roster { session_id } => self.remote.get(session_id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn selected_remote(&self) -> Option<&crate::app::roster::Remote> {
+        self.remote_row(self.selected.as_ref()?)
+    }
+
+    fn repo(&self, row: &DashboardRow) -> Option<&(String, String)> {
+        if let Some(remote) = self.remote_row(&row.id) {
+            return remote.repo.as_ref();
+        }
+        self.repos.get(row.cwd.to_str()?)?.as_ref()
+    }
+
+    pub(crate) fn group_key<'a>(&'a self, row: &'a DashboardRow) -> &'a str {
+        if self.grouping == Grouping::Repo
+            && let Some((key, _)) = self.repo(row)
+        {
+            return key;
+        }
+        &row.cwd_display
+    }
+
+    /// The renderer, cursor jumps and selection after delete must see exactly the same ordering.
+    pub(crate) fn rows(
+        &self,
+        agents: &IndexMap<AgentId, AgentView>,
+        roster: &[RosterEntry],
+        workspace: bool,
+        snapshot: Option<&fuigo_dashboard_store::WorkspaceSnapshot>,
+    ) -> Vec<DashboardRow> {
+        let home = super::render::cached_home();
+        let mut rows = if workspace {
+            let provisional = crate::app::workspace_sync::provisional_agent_ids(agents, snapshot);
+            let mut rows = build_rows_with_workspace(agents, snapshot, &provisional, home);
+            rows.retain(|row| !matches!(&row.id, DashboardRowId::Workspace { session_id } if self.remote.contains_key(session_id)));
+            append_roster_rows(
+                &mut rows,
+                self.remote.values().map(|r| &r.entry),
+                agents,
+                &self.pinned,
+                home,
+            );
+            apply_filter(&mut rows, &self.filter, home);
+            rows
+        } else {
+            let entries = roster
+                .iter()
+                .filter(|e| !self.remote.contains_key(&e.session_id))
+                .chain(self.remote.values().map(|r| &r.entry));
+            build_rows_with_roster(
+                agents,
+                &self.pinned,
+                &self.reorder,
+                self.grouping,
+                &self.filter,
+                home,
+                entries,
+            )
+        };
+        for row in &mut rows {
+            if let Some(remote) = self.remote_row(&row.id) {
+                row.subtitle = Some(
+                    remote
+                        .pid
+                        .map_or_else(|| "older Fuigo".into(), |pid| format!("Fuigo · pid {pid}")),
+                );
+            }
+            if self.grouping == Grouping::Repo
+                && let Some((_, name)) = self.repo(row)
+                && !name.is_empty()
+            {
+                row.subtitle = Some(format!("{} · {}", sanitize(name), row.cwd_display));
+            }
+        }
+        if self.grouping == Grouping::Repo {
+            rows.sort_by(|a, b| self.group_key(a).cmp(self.group_key(b)));
+        }
+        rows
+    }
+
+    pub(crate) fn unread(&self, row: &DashboardRow) -> bool {
+        row.state != RowState::Working
+            && self.changes.get(&row.id).is_some_and(|(id, change)| {
+                *change > self.seen.get(id).copied().unwrap_or_default()
+            })
+    }
+
+    pub(crate) fn mark(&mut self, row: &DashboardRowId, toggle: bool) {
+        let Some((id, change)) = self.changes.get(row) else {
+            return;
+        };
+        let old = self.seen.get(id).copied().unwrap_or_default();
+        let value = if toggle && old >= *change {
+            change.saturating_sub(1)
+        } else {
+            *change
+        };
+        if old != value {
+            self.seen.insert(id.clone(), value);
+            self.dirty_seen.insert(id.clone(), value);
+        }
+    }
+
+    pub(crate) fn note_peek(&mut self, peek: Option<DashboardRowId>) {
+        let next = peek.and_then(|id| Some((id.clone(), self.changes.get(&id)?.1)));
+        if next != self.last_peek {
+            self.tail_offset = 0;
+            if let Some((id, _)) = &next {
+                self.mark(id, false);
+            }
+            self.last_peek = next;
+        }
+    }
+}
+
 /// Build dashboard v2 rows from the persisted workspace membership.
 ///
 /// The snapshot is authoritative for membership and sessions this process has not loaded; a matching live agent
@@ -334,16 +455,13 @@ pub fn roster_activity_to_state(activity: RosterActivity) -> RowState {
 }
 /// Append "roster-only" rows for leader sessions not represented by a local `AgentView`.
 /// Skips any roster entry whose `session_id` already matches a locally-attached agent (those carry richer data via [`build_local_rows`]).
-fn append_roster_rows(
+fn append_roster_rows<'a>(
     rows: &mut Vec<DashboardRow>,
-    roster: &[RosterEntry],
+    roster: impl IntoIterator<Item = &'a RosterEntry>,
     agents: &IndexMap<AgentId, AgentView>,
     pinned: &std::collections::BTreeSet<DashboardRowId>,
     home: Option<&str>,
 ) {
-    if roster.is_empty() {
-        return;
-    }
     let local_ids: std::collections::HashSet<&str> = agents
         .values()
         .filter_map(|a| a.session.session_id.as_ref().map(|s| s.0.as_ref()))
@@ -381,7 +499,11 @@ fn append_roster_rows(
                     .map(sanitize)
             })
             .unwrap_or_else(|| sanitize(&entry.session_id));
-        let state = roster_activity_to_state(entry.activity);
+        let state = if entry.origin.kind == "registry" && entry.activity == RosterActivity::Idle {
+            RowState::Idle
+        } else {
+            roster_activity_to_state(entry.activity)
+        };
         let activity = match state {
             RowState::NeedsInput => Some("Awaiting input".to_string()),
             RowState::Working => Some("Working".to_string()),
@@ -512,10 +634,27 @@ pub(crate) fn is_empty_top_level(agent: &AgentView) -> bool {
     if !agent.subagent_sessions.is_empty() || !agent.session.bg_tasks.is_empty() {
         return false;
     }
+    if has_btw_content(agent) {
+        return false;
+    }
     if super::peek::extract_first_user_message(agent).is_some() {
         return false;
     }
     true
+}
+/// Open side tabs and saved side answers are session content: a session that has them is never an unused husk.
+pub(crate) fn has_btw_content(agent: &AgentView) -> bool {
+    !agent.btw_tabs.is_empty()
+        || agent.btw_state.is_some()
+        || agent
+            .session
+            .pending_prompts
+            .iter()
+            .any(|row| row.kind == crate::app::agent::QueueEntryKind::SideQuestion)
+        || agent
+            .scrollback
+            .iter_entries()
+            .any(|(_, entry)| matches!(entry.block, crate::scrollback::block::RenderBlock::Btw(_)))
 }
 fn top_level_label(agent: &AgentView) -> String {
     if let Some(name) = agent.display_name.as_deref() {
@@ -531,7 +670,7 @@ fn top_level_label(agent: &AgentView) -> String {
         }
     }
     if let Some(first) = agent.session.pending_prompts.front() {
-        let preview: String = first.text.trim().chars().take(30).collect();
+        let preview: String = first.text.text.trim().chars().take(30).collect();
         if !preview.is_empty() {
             return sanitize(&preview);
         }
@@ -902,7 +1041,7 @@ pub fn apply_filter(rows: &mut Vec<DashboardRow>, filter: &Filter, _home: Option
 /// Order:
 ///  1. Pinned first (regardless of group).
 ///  2. Group primitive: descending state-priority in `State` grouping; `cwd` in `Directory` grouping.
-///  3. `reorder` overrides (Shift+↑/↓) float a row to its declared index INSIDE its group only, never across groups.
+///  3. `reorder` overrides (Alt+Shift+↑/↓) float a row to its declared index INSIDE its group only, never across groups.
 ///     In `State` grouping that means within the same state, so the group can't be split into `Idle → Working → Idle`.
 ///     In `Directory` grouping it means within the same cwd. See [`sort_cluster_key`].
 ///  4. Then descending by `last_change_at`.
@@ -917,7 +1056,7 @@ pub fn sort_rows(
 ) {
     use super::state::Grouping;
     match grouping {
-        Grouping::State => sort_within_groups(rows, reorder),
+        Grouping::State | Grouping::Repo => sort_within_groups(rows, reorder),
         Grouping::Directory => sort_within_directory_groups(rows, reorder),
     }
 }
@@ -991,7 +1130,7 @@ struct ClusterKey {
 }
 /// Compare two cluster sort keys.
 ///
-/// `state_before_reorder` decides where the explicit-reorder override (Shift+↑/↓) sits relative to the state-priority key.
+/// `state_before_reorder` decides where the explicit-reorder override (Alt+Shift+↑/↓) sits relative to the state-priority key.
 /// That choice keeps the rendered groups contiguous:
 ///
 /// - **State grouping (`true`)**: state is the grouping primitive and the primary sort key, so a reorder may only float a row within its state group.
@@ -1220,6 +1359,7 @@ mod tests {
             context_normalized: false,
             transcript: Default::default(),
             parent_prompt_id: None,
+            parent_subagent_id: None,
             started_at: now,
             last_progress_at: now,
             finished,
@@ -1524,7 +1664,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].state, RowState::Idle);
     }
-    /// Sort: explicit reorderings (Shift+↑/↓) float a row to its declared position WITHIN its state group.
+    /// Sort: explicit reorderings (Alt+Shift+↑/↓) float a row to its declared position WITHIN its state group.
     /// Two Working rows: the older one (id2) is reordered above the more-recent one (id1).
     #[test]
     fn sort_reorder_floats_within_state_group() {
@@ -2036,6 +2176,7 @@ mod tests {
             human_schedule: "every 5m".into(),
             created_at: std::time::Instant::now(),
             next_fire_at: None,
+            paused: false,
             tag: "loop".into(),
             last_subagent_id: None,
         }

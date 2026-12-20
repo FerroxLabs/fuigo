@@ -109,6 +109,8 @@ fn validate_script_with_agent_budget_and_cancel(
                         cancelled: false,
                         tokens_used: 1,
                         duration_ms: 1,
+                        worktree: None,
+                        diff_stat: None,
                     }));
                 }
                 R::BudgetQuery { reply } => {

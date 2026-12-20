@@ -40,12 +40,15 @@ jobs:
           echo "PROTOC=$RUNNER_TEMP/protoc/bin/protoc" >> "$GITHUB_ENV"
       # The process tests drive the Linux sandbox, which re-execs under bubblewrap and refuses to start without it.
       # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor, and bwrap needs them.
-      - name: Install bubblewrap
+      # Debug builds do not bundle ripgrep (fuigo-tools build.rs bundles it only in release), so the grep tool runs
+      # `rg` from PATH; the runner image has none, and the review-skill test proves grep works outside the deny roots.
+      - name: Install bubblewrap and ripgrep
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq bubblewrap
+          sudo apt-get install -y -qq bubblewrap ripgrep
+          rg --version
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           bwrap --unshare-all --die-with-parent --ro-bind / / true
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

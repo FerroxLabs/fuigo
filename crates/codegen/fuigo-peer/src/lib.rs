@@ -37,8 +37,8 @@ pub use locator_row::{
 pub use mode::{KnownPeerMode, PeerBase, PeerMode};
 pub use outcome::{DeliveryOutcome, HoldReason, RejectReason};
 pub use wire::{
-    BoundedId, Hello, HostId, NoticeKind, Op, ReasonText, Reply, SessionRow, WIRE_VERSION,
-    WireError, check_wire_frame,
+    BoundedId, Hello, HostId, NoticeKind, Op, ROSTER_PAGE_ROWS, ReasonText, Reply, RosterActivity,
+    RosterRow, SessionRow, WIRE_VERSION, WireError, check_wire_frame, roster_text, wire_len,
 };
 
 #[cfg(test)]

@@ -274,7 +274,9 @@ fn hard_link_refusal(linked: HardLinked) -> PolicyError {
 
 #[cfg(target_os = "macos")]
 pub mod seatbelt;
-#[cfg(target_os = "macos")]
+// Compiled in every test build too, so the profile text is checked on Linux; the macOS gate runs it for real
+#[cfg(any(target_os = "macos", all(test, feature = "enforce", unix)))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) mod seatbelt_profile;
 
 #[cfg(test)]

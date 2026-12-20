@@ -9,7 +9,7 @@
 use std::ops::Range;
 
 use anstyle::Style;
-use pulldown_cmark::{CodeBlockKind, CowStr, Event, Tag, TagEnd, TextMergeWithOffset};
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Tag, TagEnd, TextMergeWithOffset};
 use ratatui::style::Stylize as RatatuiStylize;
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
@@ -135,7 +135,7 @@ fn find_substring(
 ///
 /// Delegates to [`html_escape`] for the full HTML5 named set plus numeric references (decimal `&#NN;` and hexadecimal `&#xNN;`).
 /// That is the set pulldown-cmark decodes in table cells, so prose and tables stay consistent.
-/// Returns `None` when the reference is unrecognized (`html_escape` leaves it unchanged) or decodes to a control character (`&#27;`, `&#0;`).
+/// Returns `None` for unrecognized references and terminal controls such as ESC or NUL.
 /// Substituting raw control bytes would let untrusted markdown inject terminal escape sequences, so the raw source is left literal instead.
 fn decode_html_entity(entity: &str) -> Option<String> {
     let decoded = html_escape::decode_html_entities(entity);
@@ -143,7 +143,10 @@ fn decode_html_entity(entity: &str) -> Option<String> {
     if decoded.as_ref() == entity {
         return None;
     }
-    if decoded.chars().any(char::is_control) {
+    if decoded
+        .chars()
+        .any(|c| c.is_control() && !crate::keep_terminal_text_char(c))
+    {
         return None;
     }
     Some(decoded.into_owned())
@@ -207,6 +210,9 @@ pub struct MarkdownParser<'a, 'b, 'syn, 'oc> {
     collapse_soft_breaks: bool,
     /// In-progress fenced code block, set between its start and end events.
     pending_code_block: Option<PendingCodeBlock>,
+    /// Source spans of `[id]: url` reference definitions not yet blanked, in source order (W-TUI-24).
+    /// Pulldown emits no event for them, so they are blanked as the event walk passes them.
+    pending_link_defs: std::collections::VecDeque<Range<usize>>,
 }
 
 /// Custom word separator for table cells.
@@ -220,6 +226,22 @@ pub struct MarkdownParser<'a, 'b, 'syn, 'oc> {
 /// Only `,` and `.` between digits suppress the break; these are number formatting (e.g. `$145,000`, `3.14`).
 /// All other punctuation can break even between digits, so phone numbers (`555-0101`), dates (`2019-03-15`) etc. become breakable.
 ///
+/// Source spans of the `[id]: url` reference definitions in `text`, in source order (W-TUI-24).
+/// Only text holding `]:` pays for the extra block pass.
+fn reference_definition_spans(text: &str) -> std::collections::VecDeque<Range<usize>> {
+    if !text.contains("]:") {
+        return std::collections::VecDeque::new();
+    }
+    let parser = pulldown_cmark::Parser::new_ext(text, fuigo_markdown_core::parser_options());
+    let mut spans: Vec<Range<usize>> = parser
+        .reference_definitions()
+        .iter()
+        .map(|(_, def)| def.span.clone())
+        .collect();
+    spans.sort_by_key(|r| r.start);
+    spans.into()
+}
+
 /// Returns `true` for `<br>`, `<br/>`, `<br />`, etc. (case-insensitive).
 fn is_br_tag(html: &str) -> bool {
     let Some(inner) = html
@@ -469,6 +491,7 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
             link_id_counter: 0,
             collapse_soft_breaks: true,
             pending_code_block: None,
+            pending_link_defs: std::collections::VecDeque::new(),
         }
     }
 
@@ -518,11 +541,19 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
         self.depth = 0;
         self.last_checkpoint = None;
         self.pending_code_block = None;
+        self.pending_link_defs = reference_definition_spans(self.text);
 
         for (event, range) in
             TextMergeWithOffset::new(fuigo_markdown_core::offset_events(self.text))
         {
+            self.blank_link_defs_before(range.start);
             self.on_event(event, range);
+        }
+        self.blank_link_defs_before(usize::MAX);
+
+        // Replacements contain decoded prose and link labels, and feed both rendering and copy.
+        for transform in &mut self.buffers.transforms {
+            transform.to.retain(crate::keep_terminal_text_char);
         }
 
         ParsedMarkdown::new(
@@ -532,6 +563,26 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
             self.last_checkpoint,
             self.link_id_counter,
         )
+    }
+
+    /// Hide (pretty mode only) every reference definition that starts before `pos`, keeping transforms in source order.
+    fn blank_link_defs_before(&mut self, pos: usize) {
+        while self
+            .pending_link_defs
+            .front()
+            .is_some_and(|d| d.start < pos)
+        {
+            let Some(span) = self.pending_link_defs.pop_front() else {
+                break;
+            };
+            // The highlight routes the span through the pretty chunk path (text past the last event renders raw)
+            self.push_highlight(None, &span);
+            self.buffers.transforms.push(Transform {
+                range: span,
+                to: String::new(),
+                force: false,
+            });
+        }
     }
 
     fn push_highlight(&mut self, style: Option<Style>, range: &Range<usize>) {
@@ -606,7 +657,17 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
             Event::End(tag_end) => self.on_end(tag_end, range),
             Event::Text(text) => {
                 // Capture text into table cell if we're inside a table
-                self.push_table_text_linking_urls(&text);
+                // A decoded control entity takes the prose refusal (`decode_html_entity`): the cell keeps the literal source
+                let source = self.text;
+                let cell_text = if text
+                    .chars()
+                    .any(|c| c.is_control() && !crate::keep_terminal_text_char(c))
+                {
+                    source.get(range.clone()).unwrap_or_default()
+                } else {
+                    &text
+                };
+                self.push_table_text_linking_urls(cell_text);
 
                 // Record the enclosing fenced block's raw byte range and its de-prefixed body content
                 // pulldown merges the body into one text event, but accumulate defensively in case it is split
@@ -1090,10 +1151,16 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
                 Some(self.ms.strikethrough_outer)
             }
             Tag::Link {
-                dest_url, title, ..
+                link_type,
+                dest_url,
+                title,
+                ..
             }
             | Tag::Image {
-                dest_url, title, ..
+                link_type,
+                dest_url,
+                title,
+                ..
             } => {
                 // Links inside a table cell go through the table renderer's own hyperlink path (TableHyperlink in TableReplace)
                 // The paragraph link path (LinkTarget + chunk_link_offsets) can't project links onto rendered table cells
@@ -1105,12 +1172,85 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
                 if let Some(ref mut state) = self.table_state {
                     let id = self.link_id_counter;
                     self.link_id_counter += 1;
-                    state.cell_link = Some((dest_url.to_string(), id));
+                    // A decoded control character never becomes a click target (the prose refusal)
+                    state.cell_link = (!dest_url
+                        .chars()
+                        .any(|c| c.is_control() || !crate::keep_terminal_text_char(c)))
+                    .then(|| (dest_url.to_string(), id));
                     self.tag_stack.push(tag);
                     return;
                 }
 
                 let tag_str = &self.text[range.clone()];
+
+                // W-TUI-24: a resolved reference link has no `](url)` in the source; it renders like the inline form
+                // `[t][id]` closes its text at the last `][` (a label holds no `]`); `[t]` and `[t][]` at the final `]`
+                // Pulldown ends a collapsed link's range before its `[]`, so the suffix reaches past it
+                let ref_text_end = match link_type {
+                    LinkType::Reference => tag_str.rfind("]["),
+                    LinkType::Collapsed | LinkType::Shortcut => {
+                        tag_str.strip_suffix(']').map(str::len)
+                    }
+                    _ => None,
+                }
+                // Pulldown decodes a definition's entities (`&#27;` becomes ESC), so a control character there takes the
+                // prose refusal (`decode_html_entity`): no rewrite, and the source stays literal
+                .filter(|_| {
+                    !dest_url
+                        .chars()
+                        .any(|c| c.is_control() || !crate::keep_terminal_text_char(c))
+                });
+                if let Some(text_end_rel) = ref_text_end {
+                    let open_bracket = usize::from(tag_str.starts_with("!["));
+                    let text_start = range.start + open_bracket + 1;
+                    let text_end = range.start + text_end_rel;
+                    let suffix_end = if matches!(link_type, LinkType::Collapsed)
+                        && self.text[range.end..].starts_with("[]")
+                    {
+                        range.end + 2
+                    } else {
+                        range.end
+                    };
+                    for i in 0..=open_bracket {
+                        more.push(Highlight {
+                            style: Some(self.ms.link_outer),
+                            range: range.start + i..range.start + i + 1,
+                        });
+                    }
+                    if text_end > text_start {
+                        more.push(Highlight {
+                            style: Some(self.ms.link_text),
+                            range: text_start..text_end,
+                        });
+                    }
+                    more.push(Highlight {
+                        style: Some(self.ms.link_url),
+                        range: text_end..suffix_end,
+                    });
+                    self.buffers.transforms.push(Transform {
+                        range: range.start..text_start,
+                        to: String::new(),
+                        force: false,
+                    });
+                    self.buffers.transforms.push(Transform {
+                        range: text_end..suffix_end,
+                        to: format!(" ({dest_url})"),
+                        force: false,
+                    });
+                    if text_end > text_start {
+                        self.buffers.link_targets.push(LinkTarget {
+                            source_range: text_start..text_end,
+                            url: dest_url.to_string(),
+                            id: self.link_id_counter,
+                        });
+                        self.link_id_counter += 1;
+                    }
+                    for hl in more {
+                        self.buffers.highlights.push(hl);
+                    }
+                    self.tag_stack.push(tag);
+                    return;
+                }
 
                 if !title.is_empty() {
                     for t in [format!("\"{title}\""), format!("'{title}'")].map(CowStr::from) {
@@ -1197,12 +1337,18 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
                     }
                     None
                 } else {
-                    self.buffers.link_targets.push(LinkTarget {
-                        source_range: range.clone(),
-                        url: dest_url.to_string(),
-                        id: self.link_id_counter,
-                    });
-                    self.link_id_counter += 1;
+                    // A decoded control character never becomes a click target (same refusal as above)
+                    if !dest_url
+                        .chars()
+                        .any(|c| c.is_control() || !crate::keep_terminal_text_char(c))
+                    {
+                        self.buffers.link_targets.push(LinkTarget {
+                            source_range: range.clone(),
+                            url: dest_url.to_string(),
+                            id: self.link_id_counter,
+                        });
+                        self.link_id_counter += 1;
+                    }
                     Some(self.ms.link_outer)
                 }
             }
@@ -1413,8 +1559,9 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
             return;
         }
 
+        let text = crate::scrub_terminal_text(text);
         let mut cursor = 0;
-        url_scan::for_each_plain_link(text, |range, url| {
+        url_scan::for_each_plain_link(&text, |range, url| {
             if range.start > cursor
                 && let Some(prefix) = text.get(cursor..range.start)
             {

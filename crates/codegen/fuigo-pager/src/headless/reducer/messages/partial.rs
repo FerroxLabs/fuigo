@@ -17,6 +17,7 @@ impl MessagesReducer {
     fn partial_wrap(&self, event: StreamEventBody) -> Value {
         to_line(&MessagesLine::StreamEvent(PartialEventLine {
             event: to_line(&event),
+            // Only the main conversation has partial events
             parent_tool_use_id: None,
             session_id: self.session_id().to_string(),
             uuid: new_uuid(),

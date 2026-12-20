@@ -2,6 +2,7 @@
 //! Pager and desktop forward entries over ACP (`fuigo/log` notifications).
 //! Shell receives them in [`ingest_client_entries()`] and writes on their behalf.
 
+use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::path::PathBuf;
@@ -296,7 +297,28 @@ impl LogWriter {
     }
 }
 
+/// P70b: a log sink. Credentials this process sent upstream are replaced (exact match) before the bytes land.
+fn scrubbed(lines: &[u8]) -> Cow<'_, [u8]> {
+    match fuigo_secrets::sent_credentials::scrub_record(lines) {
+        Some(scrubbed) => Cow::Owned(fuigo_secrets::at_rest::transform_owned(scrubbed)),
+        None => fuigo_secrets::at_rest::transform_whole(lines),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once on this thread between the scrub of its next line and the writer lock.
+    static AFTER_SCRUB: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 fn write_lines(lines: &[u8]) {
+    // Scrubbed before the lock, which every session of the process shares (R-431).
+    let generation = fuigo_secrets::generation();
+    let mut ready = scrubbed(lines);
+    #[cfg(test)]
+    if let Some(hook) = AFTER_SCRUB.take() {
+        hook();
+    }
     let Ok(mut guard) = WRITER.lock() else { return };
     let writer = match guard.as_mut() {
         Some(w) => w,
@@ -306,11 +328,11 @@ fn write_lines(lines: &[u8]) {
         return;
     }
 
-    // P70b: a log sink. Credentials this process sent upstream are replaced (exact match) before the bytes land.
-    let scrubbed = fuigo_secrets::sent_credentials::scrub_record(lines);
-    let lines = scrubbed.as_deref().unwrap_or(lines);
-    let lines = &*fuigo_secrets::at_rest::transform_whole(lines);
-    if let Err(e) = writer.file.write_all(lines) {
+    // A credential recorded while this line waited for the lock is replaced in it too.
+    if fuigo_secrets::generation() != generation {
+        ready = scrubbed(lines);
+    }
+    if let Err(e) = writer.file.write_all(&ready) {
         tracing::warn!("[unified_log] write failed: {e}");
     }
 }
@@ -562,6 +584,58 @@ mod tests {
         assert!(!line.contains("unified\\\\cred"), "{line}");
         assert!(line.contains("Incorrect API key <redacted>"), "{line}");
         assert!(line.contains("bad key <redacted> / <redacted>"), "{line}");
+    }
+
+    /// R-431: one session's slow scrub must not hold up the log lines of the others.
+    #[test]
+    fn a_line_is_scrubbed_before_the_log_is_locked() {
+        let (scrubbed, in_scrub) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let slow = std::thread::spawn(move || {
+            AFTER_SCRUB.set(Some(Box::new(move || {
+                scrubbed.send(()).unwrap();
+                // This write must not hold the log lock while it scrubs. Another test's line may hold it for a moment; this line
+                // holding it would never end, so the wait is bounded.
+                let until = std::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    match WRITER.try_lock() {
+                        Ok(_) | Err(std::sync::TryLockError::Poisoned(_)) => break,
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            assert!(
+                                std::time::Instant::now() < until,
+                                "the log lock is held while this line is scrubbed"
+                            );
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                }
+                // Ends early on `go`; the limit only turns a writer blocked by this line into a failure, not a hang.
+                let _ = wait.recv_timeout(Duration::from_secs(10));
+            })));
+            info("r431 slow line", None, None);
+        });
+        in_scrub.recv().unwrap();
+        info("r431 quick line", None, None);
+        let _ = go.send(());
+        slow.join().unwrap();
+        let text = String::from_utf8_lossy(&snapshot_log().expect("snapshot")).into_owned();
+        let at = |line: &str| text.find(line).expect("the line was written");
+        assert!(
+            at("r431 quick line") < at("r431 slow line"),
+            "the other thread's line waited for this one's scrub"
+        );
+    }
+
+    #[test]
+    fn a_credential_recorded_while_a_line_waits_for_the_lock_is_replaced() {
+        let late = "r431-late-cred-0123456789";
+        AFTER_SCRUB.set(Some(Box::new(move || {
+            fuigo_secrets::sent_credentials::record(late);
+        })));
+        info(&format!("r431 waiting line {late}"), None, None);
+        let text = String::from_utf8_lossy(&snapshot_log().expect("snapshot")).into_owned();
+        assert!(text.contains("r431 waiting line <redacted>"), "{text}");
+        assert!(!text.contains(late), "{text}");
     }
 
     #[test]

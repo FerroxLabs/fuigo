@@ -215,7 +215,21 @@ fn finish_skills(
         }
     }
 
+    // A skill whose `metadata.requires-bin` is not on PATH stays in `/skills` but leaves the prompt listing.
+    for skill in &mut merged {
+        if let Some(bin) = skill.metadata.as_ref().and_then(|m| m.get("requires-bin"))
+            && !bin_on_path(bin)
+        {
+            skill.enabled = false;
+        }
+    }
+
     merged
+}
+
+fn bin_on_path(bin: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
 }
 
 // ── Session-start skill discovery: bounded, off-worker, and cached ──────────────────────
@@ -2092,7 +2106,7 @@ mod tests {
             paths: None,
             enabled: true,
             body: None,
-            content_root: None,
+            ..Default::default()
         }
     }
 
@@ -2192,6 +2206,7 @@ mod tests {
                 hooks: None,
                 mcp_servers: None,
                 lsp_servers: None,
+                engines: None,
             },
             id: PluginId::new(scope, root, name),
             root: root.to_path_buf(),
@@ -2693,6 +2708,44 @@ mod tests {
 
     // ── Disabled skills marking ─────────────────────────────────────
 
+    fn write_requires_bin_skill(dir: &Path, name: &str, bin: Option<&str>) {
+        fs::create_dir_all(dir).unwrap();
+        let meta = bin.map_or(String::new(), |b| {
+            format!("metadata:\n  requires-bin: {b}\n")
+        });
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: test {name}\n{meta}---\n\nBody.\n"),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn requires_bin_gates_enabled_on_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+        let base = repo.join(".fuigo").join("skills");
+        write_requires_bin_skill(
+            &base.join("needs-absent"),
+            "needs-absent",
+            Some("fuigo-no-such-bin-7f3a"),
+        );
+        write_requires_bin_skill(&base.join("needs-sh"), "needs-sh", Some("sh"));
+        write_requires_bin_skill(&base.join("plain"), "plain", None);
+        let skills = list_skills(
+            Some(repo.to_str().unwrap()),
+            &SkillsConfig::default(),
+            CompatConfig::default(),
+            /*project_trusted*/ true,
+        )
+        .await;
+        let enabled = |n: &str| skills.iter().find(|s| s.name == n).unwrap().enabled;
+        assert!(!enabled("needs-absent"), "absent bin hides the skill");
+        assert!(enabled("needs-sh"), "present bin keeps it");
+        assert!(enabled("plain"), "no key changes nothing");
+    }
     #[tokio::test]
     async fn disabled_config_marks_skill_enabled_false() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2771,7 +2824,11 @@ mod tests {
         )
         .await;
         assert!(
-            skills.iter().all(|s| s.enabled),
+            // agent-browser is PATH-gated (requires_bin), so it is disabled when the binary is absent.
+            skills
+                .iter()
+                .filter(|s| s.name != "agent-browser")
+                .all(|s| s.enabled),
             "all skills should be enabled when disabled list is empty"
         );
     }

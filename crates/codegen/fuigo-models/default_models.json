@@ -34,19 +34,19 @@
       "model_family": "flux",
       "name": "Flux Auto",
       "description": "FluxRouter picks the model per request; effort selects the tier",
-      "context_window": 128000,
+      "context_window": 129024,
+      "auto_compact_threshold_percent": 75,
       "api_backend": "responses",
       "supports_backend_search": false,
       "system_prompt_label": "Flux Auto",
       "supports_reasoning_effort": true,
       "reasoning_effort": "medium",
-      "auto_compact_threshold_percent": 80,
       "compaction_at_tokens": true,
       "compactions_remaining": 1,
       "variants": [
         { "effort": "low", "model_id": "flux-fast" },
         { "effort": "medium", "model_id": "flux-standard" },
-        { "effort": "high", "model_id": "flux-reasoning" }
+        { "effort": "high", "model_id": "flux-reasoning", "context_window": 500000 }
       ],
       "reasoning_efforts": [
         {
@@ -73,10 +73,9 @@
       "model_family": "flux",
       "name": "Flux Fast",
       "description": "Cheapest tier; also backs web search, image description and session titles",
-      "context_window": 128000,
+      "context_window": 922000,
       "api_backend": "responses",
       "system_prompt_label": "Flux Fast",
-      "auto_compact_threshold_percent": 80,
       "compaction_at_tokens": true,
       "compactions_remaining": 1,
       "hidden": true
@@ -90,7 +89,6 @@
       "context_window": 1000000,
       "api_backend": "responses",
       "system_prompt_label": "Claude Opus 5",
-      "auto_compact_threshold_percent": 80,
       "compaction_at_tokens": true,
       "compactions_remaining": 1
     },
@@ -100,10 +98,9 @@
       "model_family": "openai",
       "name": "GPT-5",
       "description": "Pinned through FluxRouter",
-      "context_window": 128000,
+      "context_window": 922000,
       "api_backend": "responses",
       "system_prompt_label": "GPT-5",
-      "auto_compact_threshold_percent": 80,
       "compaction_at_tokens": true,
       "compactions_remaining": 1
     },
@@ -113,11 +110,10 @@
       "model_family": "openai",
       "name": "GPT-5.6 Sol",
       "description": "OpenAI GPT-5.6 Sol (1.05M context, 128K output)",
-      "context_window": 1050000,
+      "context_window": 922000,
       "max_completion_tokens": 128000,
       "api_backend": "responses",
       "system_prompt_label": "GPT-5.6",
-      "auto_compact_threshold_percent": 80,
       "compaction_at_tokens": true,
       "compactions_remaining": 1,
       "hidden": true
@@ -128,11 +124,10 @@
       "model_family": "openai",
       "name": "GPT-5.6 Terra",
       "description": "OpenAI GPT-5.6 Terra (1.05M context, 128K output)",
-      "context_window": 1050000,
+      "context_window": 922000,
       "max_completion_tokens": 128000,
       "api_backend": "responses",
       "system_prompt_label": "GPT-5.6",
-      "auto_compact_threshold_percent": 80,
       "compaction_at_tokens": true,
       "compactions_remaining": 1,
       "hidden": true
@@ -143,11 +138,10 @@
       "model_family": "openai",
       "name": "GPT-5.6 Luna",
       "description": "OpenAI GPT-5.6 Luna (1.05M context, 128K output)",
-      "context_window": 1050000,
+      "context_window": 922000,
       "max_completion_tokens": 128000,
       "api_backend": "responses",
       "system_prompt_label": "GPT-5.6",
-      "auto_compact_threshold_percent": 80,
       "compaction_at_tokens": true,
       "compactions_remaining": 1,
       "hidden": true
@@ -161,7 +155,6 @@
       "context_window": 1048576,
       "api_backend": "responses",
       "system_prompt_label": "Gemini 3.1 Pro",
-      "auto_compact_threshold_percent": 80,
       "compaction_at_tokens": true,
       "compactions_remaining": 1
     }

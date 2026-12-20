@@ -1,10 +1,13 @@
 #![cfg_attr(rustfmt, rustfmt::skip)]
 use fuigo_shell::sampling::error::acp_error_text;
 use std::path::Path;
+use crate::config_write_queue::WriteFailure;
 use agent_client_protocol as acp;
 use tokio::task::JoinSet;
 use fuigo_acp_lib::{AcpAgentTx, acp_send};
-use super::actions::{PermissionModePersist, ProbedAttachment, SubagentKillOutcome, TaskResult};
+use super::actions::{
+    PermissionModePersist, PermissionModeResult, ProbedAttachment, SubagentKillOutcome, TaskResult,
+};
 use super::agent::AgentId;
 use crate::unified_log as ulog;
 use fuigo_shell::sampling::error::{
@@ -101,6 +104,48 @@ pub(super) fn bracketed_origin_verdict<E>(
 pub(super) const CLIPBOARD_PROBE_TIMEOUT_SECS: u64 = 10;
 /// Picker search debounce ([`Effect::DebounceSessionSearch`]): long enough to coalesce a typing burst, short enough to feel live.
 pub(super) const SESSION_SEARCH_DEBOUNCE_MS: u64 = 250;
+/// Serializes ext-method params; `serde_json::Value` params cannot fail, so the logged `null` fallback is unreachable.
+pub(super) fn raw_params<T: serde::Serialize>(params: &T) -> Box<serde_json::value::RawValue> {
+    serde_json::value::to_raw_value(params).unwrap_or_else(|error| {
+        tracing::error!(%error, "ext params did not serialize");
+        serde_json::value::RawValue::NULL.to_owned()
+    })
+}
+pub(crate) async fn fetch_working_diff(
+    agent_view_id: AgentId,
+    session_id: acp::SessionId,
+    tx: AcpAgentTx,
+) -> TaskResult {
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_LINES: usize = 20_000;
+    let params = serde_json::json!({
+        "sessionId": session_id.0.as_ref(), "from": "HEAD", "to": "working",
+        "includePatch": true, "maxPatchBytes": MAX_BYTES, "maxPatchLines": MAX_LINES,
+    });
+    let req = acp::ExtRequest::new(
+        "fuigo/git/diffs",
+        raw_params(&params).into(),
+    );
+    let result = acp_send(req, &tx).await.map_err(|e| acp_error_user_text(&e)).and_then(|resp| {
+        let reply: ExtMethodResult<fuigo_workspace::session::git::GitDiffsData> =
+            serde_json::from_str(resp.0.get()).map_err(|_| "Invalid git diff response")?;
+        if let Some(error) = reply.error {
+            let message = error.as_str().or_else(|| error["message"].as_str()).unwrap_or("Could not load git diff");
+            return Err(sanitize_user_error(message));
+        }
+        let data = reply.result.ok_or("Missing git diff result")?;
+        // Bound each patch even if an older peer ignores the request limits.
+        for patch in data.files.iter().filter_map(|file| file.patch.as_deref()) {
+            if patch.len() > MAX_BYTES || patch.lines().count() > MAX_LINES {
+                return Err("Diff exceeds size limits".into());
+            }
+        }
+        data.collect_patches().filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| if data.files.is_empty() { "No working tree changes" } else { "No text patch available" }.to_owned())
+    });
+    TaskResult::WorkingDiffLoaded { agent_view_id, session_id, result }
+}
+
 /// Run the `fuigo/mcp/list` read after a CTA install and map it into a `TaskResult::PluginCtaMcpsLoaded`.
 /// The read is uncached, which also nudges the shell to retry auth-required servers.
 /// Shared by the immediate fetch and the delayed re-probe.
@@ -140,6 +185,23 @@ pub(super) async fn fetch_plugin_cta_mcps(
         plugin_name,
         result,
     }
+}
+pub(super) async fn fetch_btw_history(
+    agent_id: AgentId,
+    session_id: acp::SessionId,
+    binding_epoch: u32,
+    tx: AcpAgentTx,
+) -> TaskResult {
+    let req = acp::ExtRequest::new(
+        "fuigo/btw/history",
+        raw_params(&serde_json::json!({ "sessionId": session_id })).into(),
+    );
+    let result = match acp_send_bounded(req, &tx, "fuigo/btw/history").await {
+        Ok(resp) => serde_json::from_str(resp.0.get())
+            .map_err(|error| error.to_string()),
+        Err(error) => Err(acp_error_text(&error)),
+    };
+    TaskResult::BtwHistoryLoaded { agent_id, binding_epoch, result }
 }
 /// Convert an ACP error to a user-friendly string for display.
 /// Rate-limit errors render the free-usage paywall, else the server detail, else the auth-aware fallback (see [`format_rate_limited_user_message_with`]).
@@ -382,6 +444,9 @@ pub(crate) struct SessionFlags {
     /// Startup resume target deferred to the worktree handler after missing local id/title resolution.
     /// Worktree failure messages append the no-match hint only when the failing target equals this value.
     pub resume_local_miss: Option<String>,
+    pub pinned_local_resume: Option<(String, std::path::PathBuf)>,
+    /// `--always-approve` / `--permission-mode` was given: it wins over a resumed session's stored mode (F3-SNAP-14).
+    pub permission_mode_from_cli: bool,
 }
 impl SessionFlags {
     /// Resolve the agent profile name from the flags.
@@ -436,6 +501,10 @@ impl SessionFlags {
                 self.auto_mode
             )),
         );
+        // F3-SNAP-14 (R-106): the shell stores a command-line mode, even `ask`, so a later resume is never looser.
+        if self.permission_mode_from_cli {
+            meta.insert("fuigo/permissionModeFromCli".into(), serde_json::json!(true));
+        }
         if meta.is_empty() { None } else { Some(meta) }
     }
 }
@@ -1426,22 +1495,159 @@ pub(crate) async fn persist_setting(
         other => Err(format!("unknown setting key for persist: `{other}`")),
     }
 }
+/// R-117: [`persist_permission_mode_and_notify`] with the tab and mode its result settles.
+pub(crate) async fn persist_permission_mode_tracked(
+    canonical: &'static str,
+    session_id: Option<acp::SessionId>,
+    persist: PermissionModePersist,
+    before: crate::app::actions::PermissionModeSnapshot,
+    tx: AcpAgentTx,
+) -> TaskResult {
+    persist_permission_mode_latest(canonical, session_id, persist, before, tx, None, None).await
+}
+/// Enqueue synchronously. Only the disk work runs on the FIFO, never an ACP round trip.
+pub(crate) fn queue_config_write<T: Send + 'static>(
+    write: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> impl Future<Output = Result<T, WriteFailure>> {
+    let runtime = tokio::runtime::Handle::current();
+    let done = crate::config_write_queue::run(move || runtime.block_on(write));
+    async move {
+        done.await.unwrap_or_else(|_| Err(WriteFailure::unqueued("the write did not finish")))
+    }
+}
+/// R-152 (Fable R7 M3): [`persist_permission_mode_tracked`] where `latest` holds the newest change asked for on the tab.
+/// A change that loosens the tab and is no longer the newest is neither checked, saved nor sent (checked before the
+/// owner check and again before the save). R-154: `stale` holds the window default's newest writer, the request id
+/// through which the tab's changes are void (it closed or runs another session), and the state shared with the event loop
+/// (the window default when it was tightened with no save). A later writer saves its own value, so this one never writes
+/// over it; a change that did not loosen the window default applied to it at once, so it is saved even when void, as the
+/// window default of now when that is tighter.
+pub(crate) async fn persist_permission_mode_latest(
+    canonical: &'static str,
+    session_id: Option<acp::SessionId>,
+    persist: PermissionModePersist,
+    before: crate::app::actions::PermissionModeSnapshot,
+    tx: AcpAgentTx,
+    latest: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    stale: Option<(
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        crate::app::actions::SharedModeSaves,
+    )>,
+) -> TaskResult {
+    let (tab, request) = (before.tab, before.request);
+    let (loosening, tab_waits) = change_waits(canonical, persist, &before);
+    let superseded = move || {
+        tab_waits
+            && latest
+                .as_ref()
+                .is_some_and(|l| l.load(std::sync::atomic::Ordering::SeqCst) != request)
+    };
+    let loosens_window = crate::app::actions::approval_rank(canonical)
+        > crate::app::actions::approval_rank(before.window_canonical());
+    // The window default to save, decided when asked; `None` when this change's does not apply (for a tightening: only
+    // when a later one was saved, as a later one that is refused saves nothing). A loosening with one to save has started
+    // its save (quit then waits for it).
+    let settle = stale.as_ref().map(|(_, _, saves)| saves.clone());
+    let save_value = move || {
+        let Some((window, void, saves)) = stale.as_ref() else {
+            return Some(canonical);
+        };
+        let after = |id: &std::sync::atomic::AtomicU64| id.load(std::sync::atomic::Ordering::SeqCst) > request;
+        let mut saves = crate::app::actions::ModeSaves::lock(saves);
+        let tightened = saves.tightened_since(request);
+        if !loosening {
+            saves.note_tightening_saved(request);
+        }
+        if after(window) || loosens_window && (tightened.is_some() || void.as_deref().is_some_and(after)) {
+            return (!loosening && !saves.tightening_saved_after(request)).then_some(canonical);
+        }
+        if loosening {
+            saves.start(request);
+        }
+        // The file may still hold the looser default this change replaced, so a tighter one of now is saved, not skipped.
+        Some(
+            tightened
+                .filter(|now| {
+                    crate::app::actions::approval_rank(now) < crate::app::actions::approval_rank(canonical)
+                })
+                .unwrap_or(canonical),
+        )
+    };
+    let result = if superseded() {
+        PermissionModeResult::Superseded
+    } else {
+        permission_mode_result(canonical, session_id, persist, before, tx, superseded, save_value).await
+    };
+    // A best-effort (pre-session) save or a restore was never counted in flight, so it settles nothing.
+    if matches!(
+        persist,
+        PermissionModePersist::BestEffort | PermissionModePersist::Restore(_)
+    ) {
+        if let Some(saves) = settle.as_ref() {
+            crate::app::actions::ModeSaves::lock(saves).settle(request);
+        }
+        return result.into_task_result();
+    }
+    TaskResult::PermissionModeResolved { tab, canonical, request, loosening, tab_waits, result }
+}
 /// Body for `Effect::PersistPermissionMode`. Factored out for testability.
 ///
 /// 0. For an existing session, ask whether this window may change it (with the shared leader only its owner may); a refused
 ///    change is reported like a failed save and neither saved nor announced.
 /// 1. Persist `ui.permission_mode` to disk.
 /// 2. Fire ACP `fuigo/yolo_mode_changed` (gated on disk success for `WithRollback`; always for `BestEffort`).
+///    R-154: a loosening swaps 1 and 2: it is told to the session first and saved only on the session's ack.
 /// 3. Return the matching `TaskResult`.
 pub(crate) async fn persist_permission_mode_and_notify(
     canonical: &'static str,
     session_id: Option<acp::SessionId>,
     persist: PermissionModePersist,
+    before: crate::app::actions::PermissionModeSnapshot,
     tx: AcpAgentTx,
 ) -> TaskResult {
-    let enabled = canonical == "always-approve";
-    let auto_mode = canonical == "auto";
+    permission_mode_result(canonical, session_id, persist, before, tx, || false, move || Some(canonical))
+        .await
+        .into_task_result()
+}
+/// R-140: whether a refusable change loosens its tab or the window default (so that part waits), and whether it loosens
+/// the tab itself. A pre-session change is never refusable, so nothing of it waits.
+fn change_waits(
+    canonical: &'static str,
+    persist: PermissionModePersist,
+    before: &crate::app::actions::PermissionModeSnapshot,
+) -> (bool, bool) {
+    use crate::app::actions::{approval_rank, loosens};
+    match persist {
+        PermissionModePersist::WithRollback(tab_mode) | PermissionModePersist::Cycle(tab_mode) => (
+            loosens(canonical, tab_mode, before),
+            approval_rank(canonical) > approval_rank(tab_mode),
+        ),
+        PermissionModePersist::BestEffort | PermissionModePersist::Restore(_) => (false, false),
+    }
+}
+/// [`persist_permission_mode_and_notify`] as a [`PermissionModeResult`] (R-124 (2)).
+async fn permission_mode_result(
+    canonical: &'static str,
+    session_id: Option<acp::SessionId>,
+    persist: PermissionModePersist,
+    before: crate::app::actions::PermissionModeSnapshot,
+    tx: AcpAgentTx,
+    superseded: impl Fn() -> bool + Send + Sync + 'static,
+    save_value: impl Fn() -> Option<&'static str> + Send + Sync + 'static,
+) -> PermissionModeResult {
     let config_str: &'static str = canonical;
+    if let PermissionModePersist::Restore(written) = persist {
+        // R-152 (Fable R7 M1, Low 7): only a file still holding the unapplied value goes back; retried once.
+        let put_back = queue_config_write(async move {
+            use fuigo_shell::util::config::restore_ui_permission_mode;
+            if restore_ui_permission_mode(written, config_str).await.is_err() {
+                restore_ui_permission_mode(written, config_str).await.map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }).await;
+        return permission_mode_outcome(put_back, persist, config_str, before);
+    }
     // `ui.permission_mode` is the default every new window starts from: a change the leader refuses for this session (a
     // window that does not own it) must not become that default (1.0.30 Windows check).
     if let Some(sid) = session_id.as_ref() {
@@ -1451,40 +1657,156 @@ pub(crate) async fn persist_permission_mode_and_notify(
                 tracing::warn!(%refusal, "permission mode change refused for this session; not saved as the default");
                 return match persist {
                     PermissionModePersist::WithRollback(rollback) | PermissionModePersist::Cycle(rollback) => {
-                        TaskResult::PermissionModeRefused { session_id: sid.clone(), rollback, error: refusal }
+                        PermissionModeResult::Refused { session_id: sid.clone(), rollback, before, error: refusal }
                     }
-                    PermissionModePersist::BestEffort => route_permission_mode_result(Err(refusal), persist, config_str),
+                    PermissionModePersist::BestEffort | PermissionModePersist::Restore(_) => {
+                        permission_mode_outcome(Err(WriteFailure::unqueued(refusal)), persist, config_str, before)
+                    }
                 };
             }
             OwnerCheck::OutOfDateLeader => {
-                tracing::warn!("the shared leader predates owner_check; permission mode not saved as the default");
-                return TaskResult::PermissionModeNotSavedOldLeader;
+                tracing::warn!("the shared leader predates owner_check; permission mode not saved or sent");
+                return match persist {
+                    PermissionModePersist::WithRollback(rollback) | PermissionModePersist::Cycle(rollback) => {
+                        PermissionModeResult::NotSavedOldLeader { rollback, before }
+                    }
+                    PermissionModePersist::BestEffort | PermissionModePersist::Restore(_) => permission_mode_outcome(
+                        Err(WriteFailure::unqueued("the shared leader is out of date")),
+                        persist,
+                        config_str,
+                        before,
+                    ),
+                };
             }
         }
     }
-    let disk_result = fuigo_shell::util::config::update_config_as_user(|cfg| {
-            cfg.ui.permission_mode = Some(config_str.to_string());
-        })
-        .await;
-    let disk_outcome: Result<(), String> = disk_result.map_err(|e| e.to_string());
-    if should_send_yolo_acp_notification(&disk_outcome, persist) && session_id.is_some()
+    // The owner check can be slow: a newer change asked for meanwhile wins before anything is sent (Fable R7 M3).
+    if superseded() {
+        return PermissionModeResult::Superseded;
+    }
+    let (loosening, tab_waits) = change_waits(canonical, persist, &before);
+    // R-154: a loosening is sent first and saved only once the session has it, so the file is never looser than the
+    // last confirmed mode on any exit (a failed send, a newer change, quit) and never needs a restore.
+    if loosening
+        && let Some(sid) = session_id.as_ref()
+        && let PermissionModePersist::WithRollback(rollback) | PermissionModePersist::Cycle(rollback) = persist
     {
-        let params = serde_json::json!({
-            "yolo_mode": enabled,
-            "auto_mode": auto_mode,
-            "permission_mode": config_str,
-        });
-        let notification = acp::ExtNotification::new(
-            "fuigo/yolo_mode_changed",
-            serde_json::value::to_raw_value(&params)
-                .expect("serialize yolo_mode_changed params")
-                .into(),
-        );
-        if let Err(e) = acp_send(notification, &tx).await {
+        let mut sent = send_yolo_mode_changed(config_str, sid, &tx).await;
+        if sent.is_err() && !tab_waits {
+            // R-146 (4): the tab already shows the tighter mode, so try once more before the session is left looser.
+            sent = send_yolo_mode_changed(config_str, sid, &tx).await;
+        }
+        if let Err(e) = sent {
             tracing::warn!("Failed to send yolo_mode_changed notification: {}", acp_error_text(&e));
+            return PermissionModeResult::NotNotified { rollback, before, error: WriteFailure::unqueued(acp_error_text(&e)) };
+        }
+        // R-154 (3): a newer change asked for while the session was being told, or while this save waited for the file,
+        // wins; nothing of this one is saved.
+        let saved = if superseded() {
+            Ok(false)
+        } else if save_value().is_none() {
+            // The tab still confirms, but a later window default keeps the file.
+            Ok(true)
+        } else {
+            queue_config_write(async move {
+                if superseded() {
+                    return Ok(false);
+                }
+                let mut skipped = false;
+                let result = fuigo_shell::util::config::update_config_as_user(|cfg| {
+                    skipped = superseded();
+                    if !skipped && let Some(value) = save_value() {
+                        cfg.ui.permission_mode = Some(value.to_string());
+                    }
+                }).await;
+                if skipped { Ok(false) } else { result.map(|()| true).map_err(|e| e.to_string()) }
+            }).await
+        };
+        if let Ok(true) = saved {
+            return PermissionModeResult::Saved { value: config_str };
+        }
+        // R-154 (2): a tab that waited is not loosened after all, so its session goes straight back (a tightening).
+        let mut back = Ok(());
+        if tab_waits {
+            back = send_yolo_mode_changed(rollback, sid, &tx).await;
+            if back.is_err() {
+                back = send_yolo_mode_changed(rollback, sid, &tx).await;
+            }
+        }
+        if let Err(e) = &back {
+            tracing::warn!("could not put the session back to {rollback}: {}", acp_error_text(e));
+        }
+        return match saved {
+            Err(mut error) => {
+                if let Err(e) = back {
+                    error.message.push_str(&format!("; the session could not be put back: {}", acp_error_text(&e)));
+                }
+                permission_mode_outcome(Err(error), persist, config_str, before)
+            }
+            _ => PermissionModeResult::Superseded,
+        };
+    }
+    let disk_outcome = queue_config_write(async move {
+        fuigo_shell::util::config::update_config_as_user(|cfg| {
+            let value = save_value();
+            let held = cfg
+                .ui
+                .permission_mode
+                .as_deref()
+                .and_then(crate::app::actions::PermissionModeKind::from_canonical);
+            // `None`: a change asked for after this one was saved. Its value stays when it is stricter.
+            let keep = value.is_none()
+                && held.is_some_and(|held| held.approval_rank() < crate::app::actions::approval_rank(config_str));
+            if !keep {
+                cfg.ui.permission_mode = Some(value.unwrap_or(config_str).to_string());
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }).await;
+    // R-140: a tab that tightened stays tighter even when its save fails, so the session is told about it either way.
+    if let Some(sid) = session_id.as_ref()
+        && (should_send_yolo_acp_notification(&disk_outcome, persist) || !tab_waits)
+    {
+        let mut sent = send_yolo_mode_changed(config_str, sid, &tx).await;
+        if sent.is_err() && !tab_waits {
+            // R-146 (4): the tab already shows the tighter mode, so try once more before the session is left looser.
+            sent = send_yolo_mode_changed(config_str, sid, &tx).await;
+        }
+        if let Err(e) = sent {
+            tracing::warn!("Failed to send yolo_mode_changed notification: {}", acp_error_text(&e));
+            if let PermissionModePersist::WithRollback(rollback) | PermissionModePersist::Cycle(rollback) = persist {
+                let error = match disk_outcome {
+                    Ok(()) => WriteFailure::unqueued(acp_error_text(&e)),
+                    Err(mut error) => {
+                        error.message = format!("{}; also could not save the default: {}", acp_error_text(&e), error.message);
+                        error
+                    }
+                };
+                return PermissionModeResult::NotNotified { rollback, before, error };
+            }
         }
     }
-    route_permission_mode_result(disk_outcome, persist, config_str)
+    permission_mode_outcome(disk_outcome, persist, config_str, before)
+}
+/// `fuigo/yolo_mode_changed` for `canonical`, sent to the agent for the tab's session `session_id` only (R-150 (3), Astra
+/// R6 H1: a tab's change never reaches its sibling sessions in the window).
+async fn send_yolo_mode_changed(
+    canonical: &'static str,
+    session_id: &acp::SessionId,
+    tx: &AcpAgentTx,
+) -> Result<(), acp::Error> {
+    let params = serde_json::json!({
+        "yolo_mode": canonical == "always-approve",
+        "auto_mode": canonical == "auto",
+        "permission_mode": canonical,
+        "sessionId": session_id.0.as_ref(),
+    });
+    let notification = acp::ExtNotification::new(
+        "fuigo/yolo_mode_changed",
+        raw_params(&params).into(),
+    );
+    acp_send(notification, tx).await
 }
 /// Whether this client may change `session_id`: [`fuigo_shell::leader::protocol::SESSION_OWNER_CHECK_METHOD`] (refused
 /// for a window that does not own the session under the shared leader; always allowed in direct mode).
@@ -1510,15 +1832,17 @@ enum OwnerCheck {
     OutOfDateLeader,
 }
 /// Whether to fire the ACP `fuigo/yolo_mode_changed` notification.
-/// `WithRollback` suppresses on disk failure (the agent must not see the optimistic value); `BestEffort` always fires.
-pub(super) fn should_send_yolo_acp_notification(
-    disk_outcome: &Result<(), String>,
+/// `WithRollback` and `Cycle` suppress on disk failure (the change rolls back, so the agent must not see the optimistic
+/// value; R-124 (2)); `BestEffort` always fires.
+pub(super) fn should_send_yolo_acp_notification<E>(
+    disk_outcome: &Result<(), E>,
     persist: PermissionModePersist,
 ) -> bool {
     match (disk_outcome, persist) {
-        (_, PermissionModePersist::BestEffort | PermissionModePersist::Cycle(_)) => true,
-        (Ok(()), PermissionModePersist::WithRollback(_)) => true,
-        (Err(_), PermissionModePersist::WithRollback(_)) => false,
+        (_, PermissionModePersist::BestEffort) => true,
+        (_, PermissionModePersist::Restore(_)) => false,
+        (Ok(()), PermissionModePersist::WithRollback(_) | PermissionModePersist::Cycle(_)) => true,
+        (Err(_), PermissionModePersist::WithRollback(_) | PermissionModePersist::Cycle(_)) => false,
     }
 }
 pub(super) fn marketplace_outcome_succeeded(
@@ -1585,28 +1909,34 @@ pub(super) fn route_permission_mode_result(
     disk_outcome: Result<(), String>,
     persist: PermissionModePersist,
     config_str: &'static str,
+    before: crate::app::actions::PermissionModeSnapshot,
 ) -> TaskResult {
+    permission_mode_outcome(disk_outcome.map_err(WriteFailure::unqueued), persist, config_str, before).into_task_result()
+}
+/// [`route_permission_mode_result`] as a [`PermissionModeResult`]. A failed save of a change that can roll back
+/// (`WithRollback`, and a Shift+Tab `Cycle`, R-124 (2)) rolls it back; only a pre-session save keeps the optimistic mode.
+fn permission_mode_outcome(
+    disk_outcome: Result<(), WriteFailure>,
+    persist: PermissionModePersist,
+    config_str: &'static str,
+    before: crate::app::actions::PermissionModeSnapshot,
+) -> PermissionModeResult {
     match (disk_outcome, persist) {
-        (Ok(()), _) => {
-            TaskResult::SettingPersisted {
-                key: "permission_mode",
-                value: crate::settings::SettingValue::Enum(config_str),
-            }
-        }
-        (Err(e), PermissionModePersist::WithRollback(prev_canonical)) => {
-            tracing::warn!("failed to save permission mode preference: {e} — rolling back");
-            TaskResult::SettingPersistFailed {
-                key: "permission_mode",
-                rollback_value: crate::settings::SettingValue::Enum(prev_canonical),
+        (Ok(()), _) => PermissionModeResult::Saved { value: config_str },
+        (
+            Err(e),
+            PermissionModePersist::WithRollback(prev_canonical) | PermissionModePersist::Cycle(prev_canonical),
+        ) => {
+            tracing::warn!("failed to save permission mode preference: {} — rolling back", e.message);
+            PermissionModeResult::SaveFailed {
+                rollback: prev_canonical,
+                before,
                 error: e,
             }
         }
-        (Err(e), PermissionModePersist::BestEffort | PermissionModePersist::Cycle(_)) => {
-            tracing::warn!("failed to save permission mode preference (best-effort): {e}");
-            TaskResult::SettingPersistFailedBestEffort {
-                key: "permission_mode",
-                error: e,
-            }
+        (Err(e), PermissionModePersist::BestEffort | PermissionModePersist::Restore(_)) => {
+            tracing::warn!("failed to save permission mode preference (best-effort): {}", e.message);
+            PermissionModeResult::BestEffortSaveFailed { error: e }
         }
     }
 }

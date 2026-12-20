@@ -249,10 +249,47 @@ const IMAGE_CONTENT_PATH_MARKER: &str = ".image.source.";
 /// - Token-tier code or token/size text: fail fast via [`SamplingError::is_retry_vetoed`].
 ///   Detected by [`SamplingError::is_context_length_error`]; the compaction host steps its input ladder down instead.
 pub fn is_size_overflow_error_code(code: &str) -> bool {
-    is_byte_size_overflow_error_code(code)
-        // Token-tier slugs: size overflows image stripping cannot remedy.
-        || code.eq_ignore_ascii_case("exceed_context_size_error")
-        || code.eq_ignore_ascii_case("context_length_exceeded")
+    is_byte_size_overflow_error_code(code) || is_token_overflow_error_code(code)
+}
+
+/// Token-tier slugs: size overflows image stripping cannot remedy.
+fn is_token_overflow_error_code(code: &str) -> bool {
+    [
+        "exceed_context_size_error",
+        "context_length_exceeded",
+        "context_window_exceeded",
+        "ContextWindowExceededError",
+    ]
+    .iter()
+    .any(|slug| code.eq_ignore_ascii_case(slug))
+}
+
+/// Flux's 413 for a model whose window it does not know: a smaller request gets the same answer.
+pub const CONTEXT_WINDOW_UNKNOWN_CODE: &str = "context_window_unknown";
+
+/// `code`, or the context-window slug of `body` where the server put it in another field of its error: `type`, `error`
+/// (all that Flux's Responses refusals have), the flat `error`, `provider_specific_fields.error` or the whole message
+/// (Flux's Chat Completions refusals, whose `code` is only "413"), or LiteLLM's exception name in front of the message.
+/// Any other message is prose and may echo the request. A rate-limit code wins.
+fn with_window_code(body: &[u8], code: Option<ApiErrorCode>) -> Option<ApiErrorCode> {
+    if matches!(&code, Some(c) if is_rate_limit_error_code(c.as_str())) {
+        return code;
+    }
+    let error = &crate::selective_error::from_slice(body).unwrap_or_default()["error"];
+    let message = error["message"].as_str().unwrap_or_default();
+    let exceptions = message
+        .split(": ")
+        .map_while(|s| s.strip_prefix("litellm."));
+    let provider = &error["provider_specific_fields"]["error"];
+    let fields = ["code", "type", "error", "message"].map(|field| &error[field]);
+    fields
+        .into_iter()
+        .chain([error, provider])
+        .filter_map(serde_json::Value::as_str)
+        .chain(exceptions)
+        .find(|s| is_token_overflow_error_code(s) || *s == CONTEXT_WINDOW_UNKNOWN_CODE)
+        .map(ApiErrorCode::parse)
+        .or(code)
 }
 
 /// True when a wire `code` slot means the server refused for rate/quota reasons rather than request size.
@@ -451,8 +488,9 @@ impl SamplingError {
             self,
             SamplingError::Api {
                 status: StatusCode::PAYLOAD_TOO_LARGE,
+                error_code,
                 ..
-            }
+            } if error_code.as_ref().map(ApiErrorCode::as_str) != Some(CONTEXT_WINDOW_UNKNOWN_CODE)
         )
     }
 
@@ -585,13 +623,12 @@ impl SamplingError {
                 let size_coded = error_code
                     .as_ref()
                     .is_some_and(ApiErrorCode::is_size_overflow);
-                if *status == StatusCode::TOO_MANY_REQUESTS
-                    && retry_after_secs.is_some()
-                    && !size_coded
-                {
-                    return false;
-                }
-                size_coded || is_context_length_error(message)
+                let rate_coded = error_code
+                    .as_ref()
+                    .is_some_and(|c| is_rate_limit_error_code(c.as_str()));
+                let promised =
+                    *status == StatusCode::TOO_MANY_REQUESTS && retry_after_secs.is_some();
+                size_coded || !promised && !rate_coded && is_context_length_error(message)
             }
             SamplingError::StreamError {
                 error_type,
@@ -829,10 +866,11 @@ fn try_parse_error(data: &str) -> Option<ParsedError> {
 /// Semantic `error.code` from a raw error body. Nested envelopes yield their code verbatim.
 /// The flat envelope overloads its `code` slot with gRPC kebab codes and type slots, so only exact semantic values surface from it.
 pub fn parse_error_code(bytes: &[u8]) -> Option<ApiErrorCode> {
-    std::str::from_utf8(bytes)
+    let code = std::str::from_utf8(bytes)
         .ok()
-        .and_then(try_parse_error)?
-        .code
+        .and_then(try_parse_error)
+        .and_then(|parsed| parsed.code);
+    with_window_code(bytes, code)
 }
 
 /// The frozen upstream wire vocabulary accepts code words, never free text.
@@ -911,6 +949,9 @@ pub struct UpstreamError {
         skip_serializing_if = "Option::is_none"
     )]
     pub retry_after_s: Option<u64>,
+    /// Retain long Retry-After deadlines locally without changing the bounded refusal or ACP fields.
+    #[serde(skip)]
+    pub limit_retry_after_s: Option<u64>,
     #[serde(
         default,
         deserialize_with = "deserialize_reset",
@@ -988,7 +1029,9 @@ impl UpstreamError {
         let headers = serde_json::Value::Object(headers);
         let u = crate::refusal::fuigo_upstream(status, &headers, &body);
         let flux_routed = self.flux_routed;
+        let long_wait = self.limit_retry_after_s;
         self = u;
+        self.limit_retry_after_s = long_wait.or(self.limit_retry_after_s);
         self.flux_routed = flux_routed;
         self.state = self.state.or_else(|| parse_error_state(bytes));
         self.error_type = self.error_type.or_else(|| parse_error_type(bytes));
@@ -1273,7 +1316,7 @@ pub fn try_parse_stream_error_for_request(data: &str, flux_routed: bool) -> Opti
         upstream,
         error_type,
         message,
-        code,
+        code: with_window_code(data.as_bytes(), code),
     })
 }
 

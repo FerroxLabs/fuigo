@@ -206,6 +206,10 @@ fn policy_ms() -> fuigo_workspace::permission::resolution::ManagedSettings {
         source: PathBuf::from("/etc/fuigo/managed_config.toml"),
         ownership: PolicyLayerOwnership::Admin,
     };
+    ms.non_managed_status_line = PolicyPin::Disabled {
+        source: PathBuf::from("/etc/fuigo/requirements.toml"),
+        ownership: PolicyLayerOwnership::Admin,
+    };
     ms
 }
 
@@ -243,6 +247,11 @@ fn inspect_policy_rows_name_every_enforcing_source() {
                 "managedHooksOnly",
                 "/etc/fuigo/managed_config.toml",
                 "only managed hooks run (allow_managed_hooks_only = true)"
+            ),
+            (
+                "managedStatusLineOnly",
+                "/etc/fuigo/requirements.toml",
+                "a status line command from your own config does not run (allow_managed_status_line_only = true)"
             ),
         ]
     );

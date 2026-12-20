@@ -163,6 +163,82 @@ async fn flux() -> anyhow::Result<()> {
     Ok(())
 }
 
+pub async fn run_acp_terminal_login() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+        "ACP terminal sign-in requires an interactive terminal"
+    );
+    let config = fuigo_shell::config::load_agent_config_disk_only()
+        .map_err(|_| anyhow::anyhow!("could not load sign-in policy"))?;
+    anyhow::ensure!(
+        config.fuigo_com_config.allows_acp_terminal_login(),
+        "Flux Router key sign-in is disabled by policy"
+    );
+    let destination = key_destination(
+        &config.endpoints.fuigo_api_base_url,
+        std::env::var("FUIGO_API_BASE_URL").ok().as_deref(),
+    )?;
+    let home = fuigo_dirs::resolve_fuigo_home()
+        .ok_or_else(|| anyhow::anyhow!("cannot locate the Fuigo home directory"))?;
+    let path = fuigo_shell::auth::auth_json_path(&home);
+    let prompt = subscription::prompt_secret_with_prompt(|| match &destination {
+        Some(destination) => fuigo_tty_utils::cli_eprintln!(
+            "Your key will be saved to {}.\nPaste your Flux Router API key for {}. Input is hidden.",
+            fuigo_tty_utils::untrusted(path.display()),
+            fuigo_tty_utils::untrusted(destination)
+        ),
+        None => fuigo_tty_utils::cli_eprintln!(
+            "Your key will be saved to {}.\nPaste your Flux Router key ({FLUX_SIGNUP}). Input is hidden.",
+            fuigo_tty_utils::untrusted(path.display())
+        ),
+    });
+    let key = tokio::select! {
+        biased;
+        _ = tokio::signal::ctrl_c() => anyhow::bail!("terminal sign-in cancelled"),
+        key = prompt => key.map_err(|_| anyhow::anyhow!("no key read from the terminal"))?,
+    };
+    fuigo_shell::auth::store_api_key(&home, &key)
+        .map_err(|_| anyhow::anyhow!("could not save the Flux Router key"))?;
+    fuigo_tty_utils::cli_eprintln!("Flux Router key saved.");
+    Ok(())
+}
+
+/// Where the key will be used, when the API base URL is not the built-in one: `host[:port] (set by NAME)`.
+/// Plain http off loopback (or an address that cannot be read) is refused before any prompt.
+fn key_destination(base: &str, env_base: Option<&str>) -> anyhow::Result<Option<String>> {
+    use url::Host;
+    let base = base.trim();
+    let default = fuigo_shell::agent::config::FUIGO_API_BASE_URL_DEFAULT;
+    if base.trim_end_matches('/') == default.trim_end_matches('/') {
+        return Ok(None);
+    }
+    let url = url::Url::parse(base)
+        .ok()
+        .filter(|u| u.host().is_some())
+        .ok_or_else(|| anyhow::anyhow!("the API base URL is not a valid address"))?;
+    let host = match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{host}:{port}"),
+        (Some(host), None) => host.to_owned(),
+        (None, _) => unreachable!("filtered above"),
+    };
+    let loopback = match url.host() {
+        Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(a)) => a.is_loopback(),
+        Some(Host::Ipv6(a)) => a.is_loopback(),
+        None => false,
+    };
+    anyhow::ensure!(
+        url.scheme() == "https" || loopback,
+        "refusing to ask for a key: the API base URL {host} is plain http, not https"
+    );
+    let name = if env_base.map(str::trim) == Some(base) {
+        "FUIGO_API_BASE_URL"
+    } else {
+        "[endpoints] fuigo_api_base_url"
+    };
+    Ok(Some(format!("{host} (set by {name})")))
+}
+
 /// The first line of a piped stdin, as the key: `None` when the stream is empty or unreadable. The caller trims it
 /// and applies the same checks as the terminal path.
 fn read_key_line(reader: &mut impl BufRead) -> Option<String> {
@@ -187,15 +263,16 @@ async fn provider_key(id: &str) -> i32 {
         // The key is set: list that provider's models now (its standard /models endpoint), so /model
         // offers them with no further step.
         if let Some(home) = fuigo_dirs::resolve_fuigo_home() {
-            let user_base = fuigo_shell::config::load_agent_config_disk_only()
+            let providers = fuigo_shell::config::load_agent_config_disk_only()
                 .ok()
-                .and_then(|c| c.model_providers.get(id).and_then(|p| p.base_url.clone()));
+                .map(|c| c.model_providers)
+                .unwrap_or_default();
             let results = fuigo_shell::auth::key_models::refresh(
                 std::path::Path::new(&home),
                 |name| std::env::var(name).ok(),
                 Some(id),
                 true,
-                |p| fuigo_shell::auth::key_models::base_url_for(p, user_base.as_deref()),
+                |p, var| fuigo_shell::auth::key_models::base_url_for(p, var, &providers),
             )
             .await;
             for r in results {
@@ -306,6 +383,30 @@ async fn provider_key_list(status: &ProviderStatus) -> anyhow::Result<Next> {
 mod tests {
     use super::*;
     use fuigo_shell::auth::provider_status::ProviderStatus;
+
+    #[test]
+    fn the_key_destination_is_named_off_default_and_plain_http_is_refused() {
+        let default = fuigo_shell::agent::config::FUIGO_API_BASE_URL_DEFAULT;
+        assert_eq!(key_destination(default, None).unwrap(), None);
+        assert_eq!(
+            key_destination(
+                "https://example.com:8443/v1",
+                Some("https://example.com:8443/v1")
+            )
+            .unwrap()
+            .as_deref(),
+            Some("example.com:8443 (set by FUIGO_API_BASE_URL)")
+        );
+        assert_eq!(
+            key_destination("http://127.0.0.1:9/v1", None)
+                .unwrap()
+                .as_deref(),
+            Some("127.0.0.1:9 (set by [endpoints] fuigo_api_base_url)")
+        );
+        for bad in ["http://example.com/v1", "not a url", "http://[::2]/v1"] {
+            assert!(key_destination(bad, None).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn a_piped_key_is_read_as_one_line() {

@@ -27,11 +27,22 @@ A harness or ACP client that launches `fuigo agent stdio` can inject settings wi
 - **`FUIGO_CONFIG`**: an inline JSON object overlay.
 - **`FUIGO_CONFIG_PATH`**: an *additional* file overlay (not a replacement for `config.toml`), a JSON or TOML file read by its extension (`.json` → JSON, else TOML). `FUIGO_CONFIG` wins if both are set. An empty `FUIGO_CONFIG` is treated as unset, and a malformed one logs a warning and falls through to `FUIGO_CONFIG_PATH`.
 
-The overlay is **deep-merged** on top of your `config.toml` (it overrides only the keys it sets), placed above the user/managed layers but **below** `requirements.toml` / MDM so an enterprise pin still wins. A malformed blob is ignored with a warning. This mirrors `CODEX_CONFIG` from the `codex-acp` adapter (a JSON object merged into the session config); Fuigo is ACP-native, so the overlay lives in the agent itself. It only affects settings read from the merged config, and it is **not** a permission-escalation path. The overlay is confined, fail-closed, to an **allowlist** of soft settings (`models`, `features`, a narrowed `toolset`, a `shell_environment_policy` limited to its filter fields, which select among env names the launcher already controls and cannot inject an env value into tool subprocesses, and `plugins.auto_discover`, which can only turn implicit plugin discovery off); every other table is dropped at the choke point, so the overlay cannot spawn commands, set auth policy, redirect network traffic, elevate trust, or add a discovery source. Even on the allowlisted settings, a specific set of security gates read the raw disk layers rather than the overlay. The `ConfigLayers::env_overlay` rustdoc is the canonical list of what the overlay can and cannot reach and which gates read it overlay-free; see also the [internal environment-variables reference](../internal/22-environment-variables.md). Use `FUIGO_DEFAULT_SELECTED_PERMISSION` for headless permission control. For example, to set the default reasoning effort:
+The overlay is **deep-merged** on top of your `config.toml` (it overrides only the keys it sets), placed above the user/managed layers but **below** `requirements.toml` / MDM so an enterprise pin still wins. A malformed blob is ignored with a warning. This mirrors `CODEX_CONFIG` from the `codex-acp` adapter (a JSON object merged into the session config); Fuigo is ACP-native, so the overlay lives in the agent itself. It only affects settings read from the merged config, and it is **not** a permission-escalation path. The overlay is confined, fail-closed, to an **allowlist** of soft settings (`models`, `features`, a narrowed `toolset`, a `shell_environment_policy` limited to its filter fields, which select among env names the launcher already controls and cannot inject an env value into tool subprocesses, `plugins.auto_discover`, which can only turn implicit plugin discovery off, `session.title_policy`, `skills.disabled`, which adds to the skills you disabled yourself, `toolset.disabled`, which adds to the tools every other file turned off, and `permission.deny`, which can only forbid more); every other key is dropped at the choke point and named in a warning, so the overlay cannot spawn commands, set auth policy, redirect network traffic, elevate trust, or add a discovery source. Even on the allowlisted settings, a specific set of security gates read the raw disk layers rather than the overlay. The `ConfigLayers::env_overlay` rustdoc is the canonical list of what the overlay can and cannot reach and which gates read it overlay-free; see also the [internal environment-variables reference](../internal/22-environment-variables.md). Use `FUIGO_DEFAULT_SELECTED_PERMISSION` for headless permission control. For example, to set the default reasoning effort:
 
 ```bash
 FUIGO_CONFIG='{"models": {"default_reasoning_effort": "high"}}' fuigo agent stdio
 ```
+
+The one permission setting an overlay can carry is `permission.deny`, a list of [permission rules](22-permissions-and-safety.md#rule-matching-reference). It adds to every other deny rule and holds in every mode, always-approve included, for the main agent and its subagents; a file named by `FUIGO_CONFIG_PATH` may carry it wherever it lies, and adds its list even when `FUIGO_CONFIG` is set too. `allow`, `ask`, `[[permission.rules]]` and every other `[permission]` key are dropped:
+
+```bash
+FUIGO_CONFIG='{"permission": {"deny": ["image_gen", "Bash(git push*)"]}}' fuigo agent stdio
+```
+
+- The rules are taken as written: an environment variable in one (`$HOME`) is not expanded.
+- They are read once, when Fuigo starts: to apply a change of the file, restart. A list inside `version_overrides` does not count.
+- A process whose overlay has `permission.deny` runs without a shared leader, whatever `[cli] use_leader` or `--leader` say (an overridden `--leader` is named on stderr). `fuigo workspace`, which needs a leader, refuses to start, restart or resume: put the rules in `[permission] deny` in `~/.fuigo/config.toml` instead. For an `agent leader` you start yourself with such an overlay, the rules hold for all its sessions.
+- A deny rule Fuigo cannot read is skipped with a warning, as everywhere else, so check the warning: when the session opens, one note names what the overlay loses (keys and places such as `permission.deny[2]`, never values), and `fuigo inspect` shows the same note.
 
 An app that embeds Fuigo can keep the machine owner's plugins (and the MCP servers, hooks and skills they bring) out of its sessions with `FUIGO_CONFIG='{"plugins": {"auto_discover": false}}'`, together with the `FUIGO_CLAUDE_*_ENABLED=0` and `FUIGO_CURSOR_*_ENABLED=0` switches for configuration imported from Claude Code and Cursor.
 
@@ -70,7 +81,7 @@ default_selected_permission = "allow_once" # preselected row on the FIRST approv
 remember_tool_approvals = true         # show per-command "Always allow" options on permission prompts;
                                        # grants are remembered per project (default: true); see 22-permissions-and-safety.md
 show_thinking_blocks = true            # show agent thinking blocks in the TUI (default: true)
-group_tool_verbs = true                # fold runs of read/search/list tool calls and subagent rows
+group_tool_verbs = true                # fold runs of read, search, list and command tool calls and subagent rows
                                        # — and finished thoughts among them — into one row (default: true)
 collapsed_edit_blocks = false          # show edits as one-line +N/-M diffstat summaries and merge
                                        # back-to-back same-file edits into one row, expand for the
@@ -98,12 +109,14 @@ feedback = true                        # feedback system (default: true)
 lsp_tools = false                      # expose the lsp tool
 codebase_indexing = true               # code graph indexing (default: true)
 two_pass_compaction = true             # prefire two-pass compaction (default: true)
+idle_compaction = true                 # compact a 200K+ token session after 5 idle minutes (default: true)
 remote_fetch = true                    # allow optional online model-catalog fetches (default: true;
                                        # set false for firewalled/air-gapped deployments; background
                                        # managed-config sync has its own switch: managed_config)
 
 [session]
-auto_compact_threshold_percent = 85    # auto-compact at this % of context window (default: 85)
+# auto_compact_threshold_percent = 85   # explicit percentage of the context window
+# auto_compact_max_tokens = 400000      # explicit token cap for all sessions, including headless
 load_envrc = true                      # load .envrc environment variables
 
 [tools]
@@ -119,6 +132,14 @@ respect_gitignore = false              # default: false; set true to make every 
 # max_parallel_image_gen_calls = 8
 # max_parallel_video_gen_calls = 4
 ```
+
+#### Automatic compaction
+
+Fuigo normally summarizes at 85% of the context window, or 40% for windows of 800,000 tokens or more. On models where Flux Router trims history, Fuigo starts by 75% unless you set a percentage. A provider can supply a model-specific percentage.
+
+Interactive sessions also default to a 400,000-token cap. Fuigo uses the earlier threshold and rounds the cap down to a whole percentage point, with a minimum of 1%. A 2,000,000-token window therefore stays at its full size and compacts at 20%. Headless, SDK and benchmark runs keep their percentage unless you set a cap yourself. Subagents inherit the session type and use their own windows.
+
+For the equivalent of `compaction.buffer = 15%`, set `auto_compact_threshold_percent = 85`. Setting a percentage yourself disables the default cap. To also limit the token count, set `auto_compact_max_tokens` under `[session]`. Use `0` to turn the cap off.
 
 #### Input mode
 
@@ -221,7 +242,14 @@ Each setting also has an environment-variable override, applied on first load on
 
 ### Tool configuration
 
+Run `FUIGO_TOOL_PRESENTATION=compact fuigo` to shorten matching built-in tool descriptions and save prompt tokens. Tool names, order, parameters and permissions stay the same. Custom or changed definitions keep their full text. New sessions use full descriptions by default. To override a saved compact setting on resume, set `FUIGO_TOOL_PRESENTATION=full`.
+
+Set `image_edit = false` under `[features]` or `enabled = false` under `[goal]` to remove `image_edit` or `update_goal` respectively, including for subagents.
+
 ```toml
+[toolset]
+disabled = ["image_gen", "image_edit"] # built-in tools the model is never offered (default: none)
+
 [toolset.bash]
 timeout_secs = 120.0                   # foreground command timeout in seconds (default: 120)
 output_byte_limit = 20000              # max captured output in bytes (default: 20000)
@@ -243,11 +271,82 @@ allowed_domains = ["fluxrouter.ai", "arxiv.org"]
 # excluded_domains = ["reddit.com", "pinterest.com"]
 ```
 
+`[toolset] disabled` removes the built-in tools you name from every model request, in every way of running Fuigo and in sub-agents too. Each tool description costs tokens in every request, so a tool you never use is worth turning off. Tools that need a removed tool are removed too, transitively; descriptions follow the tools left.
+
+- The list is the sum of your `config.toml`, the managed and requirements files, and `FUIGO_CONFIG`: no file can turn on a tool that another one turned off. What an agent profile or `--disallowed-tools` removes stays removed as well.
+- A project's `.fuigo/config.toml` cannot set it, trusted or not, like every other `[toolset]` key: a repository has no say in which tools you have.
+- It is read when Fuigo starts. Restart Fuigo (and the leader, if you use one) after changing it.
+- A name that no built-in tool has is ignored, with one warning in the session. For MCP tools, turn off the server.
+- A removed tool is never restored, whether removed by config, a profile, `--disallowed-tools`, `--tools`, or a session deny list. Each dependant removed for missing support is named in one note, and the session starts.
+
+Use either name of a tool:
+
+| Name | Name the model sees, if different | |
+| --- | --- | --- |
+| `run_terminal_cmd` | `run_terminal_command` | Shell commands |
+| `read_file` | | File reads; disabling it also removes `search_replace` |
+| `search_replace`, `write` | | File edits |
+| `list_dir`, `grep` | | |
+| `todo_write`, `update_goal`, `workflow` | | |
+| `task` | `spawn_subagent` | Sub-agents. Also disables background commands; a remaining monitor keeps its controls unless you name them too |
+| `get_task_output` | `get_command_or_subagent_output` | Disabling it also removes tools that need output retrieval |
+| `kill_task` | `kill_command_or_subagent` | Disabling it also removes tools that need cancellation |
+| `wait_tasks` | `wait_commands_or_subagents` | |
+| `send_subagent_message`, `list_agents`, `send_message`, `refuse_peer_message` | | |
+| `scheduler_create` | | Also removes `scheduler_delete` and `scheduler_list` |
+| `scheduler_delete`, `scheduler_list`, `monitor` | | |
+| `enter_plan_mode`, `exit_plan_mode` | | Either one removes both |
+| `ask_user_question` | | |
+| `web_search`, `x_search`, `web_fetch` | | |
+| `image_gen`, `image_edit`, `image_to_video`, `reference_to_video` | | |
+| `memory_search`, `memory_get`, `lsp` | | |
+| `search_tool`, `use_tool` | | How the model reaches MCP tools |
+| `apply_patch`, `grep_files`, `hashline_read`, `hashline_edit`, `hashline_grep` | | Only in the Codex and hashline tool sets |
+
+`Agent` is the same as `task`. `Agent(explore)` removes that type from an explicit sub-agent type allowlist; it does not restrict an unrestricted type list. With the plan tools off you can still enter and leave plan mode yourself (Shift+Tab, or the client's mode switch): edits stay blocked, the model gives its plan in its reply, and there is no approval dialog.
+
 `allow_local` is off by default (SSRF fail-closed). Turn it on (or set `FUIGO_WEB_FETCH_ALLOW_LOCAL=1`) and `web_fetch` may reach **explicit** loopback hosts only — private, link-local, and cloud-metadata ranges stay blocked. Resolution: TOML > env > default off.
 
 `[toolset.web_search]` constrains the `web_search` tool's domains — the allowlist/blocklist the search itself runs under (not a post-filter). `allowed_domains` and `excluded_domains` are **mutually exclusive**; if you set both, the allowlist wins and the blocklist is dropped with a warning. An empty or absent list is unbounded. This applies to both the backend-hosted search (models with server-side search) and the client-side fallback. A configured policy is **authoritative**: it cannot be bypassed by the model — the model's own per-call `allowed_domains` is ignored whenever you have set `allowed_domains` or `excluded_domains` here (so a blocklist is a real block). The model's per-call allowlist only applies when you have configured nothing. Resolution: requirements → user `config.toml` → managed → default (unset). Config is read at session start, so edit it before starting a session — changes don't apply mid-session.
 
 `[toolset.ask_user_question]` is honored across **requirements.toml**, **managed config**, and your user **`config.toml`**. Precedence: requirements → env (`FUIGO_ASK_USER_QUESTION_TIMEOUT_ENABLED` / `FUIGO_ASK_USER_QUESTION_TIMEOUT_SECS`) → user config → managed → defaults. Set `timeout_enabled = false` in your user config to disable the automatic questionnaire timeout for yourself; `timeout_secs` must be a positive integer. You can also toggle `timeout_enabled` from `/settings` → **Ask-Question timeout** (under Agent & Approval); changes apply to newly started sessions.
+
+### Local Flux forwarder
+
+If a local service forwards requests to Flux, put `flux_forwarder` at the top of your own `config.toml`, before any table. Point the API endpoint at the same base.
+
+```toml
+flux_forwarder = "http://127.0.0.1:8080/v1"
+
+[endpoints]
+fuigo_api_base_url = "http://127.0.0.1:8080/v1"
+```
+
+Restart Fuigo after editing. Fuigo reads the first declaration in your config, the managed config in your Fuigo home, or the system managed config, in that order. Project files, environment overrides and variable expansion cannot set it. It is unset by default.
+
+Use a literal HTTP or HTTPS URL on `127.0.0.0/8` or `[::1]`, without credentials, query or fragment. Fuigo ignores invalid values with one warning. Names such as `localhost` are refused because they depend on name resolution. Use `127.0.0.1` instead.
+
+Only the matching scheme, host, port and base path (including child paths) get Flux request handling. Connections to that origin bypass proxies, including the Flux key check at `/key/info`.
+
+Use a listener you trust. Web search can send the API key already authorized for that endpoint over loopback HTTP. The declaration grants no new trusted origin, identity headers or session-token access.
+
+### Network proxy
+
+Fuigo uses the proxy named in `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY`, minus the hosts in `NO_PROXY`. To use the macOS or Windows proxy settings instead, opt in:
+
+```toml
+[network]
+use_system_proxy = true
+```
+
+- The system settings apply only when none of those proxy variables is set (an empty value counts as set). They are read once at start, so restart Fuigo after changing them.
+- The system's bypass list, `NO_PROXY`, and this machine itself (`localhost`, `127.0.0.1`, `::1`) always connect directly. In both lists `*` stands for any characters (`*-api.corp.example`, `10.*`), and `*.corp.example` also covers `corp.example`.
+- Automatic configuration (PAC scripts and auto-discovery) and SOCKS are not supported: Fuigo logs a warning and connects directly. Set `HTTPS_PROXY` instead.
+- A client with its own proxy setting, such as `[toolset.web_fetch] proxy_endpoint`, keeps it except for the declared Flux forwarder origin. Crash reports and OpenTelemetry export do not use the system proxy.
+- On Linux the key has no effect; use the environment variables.
+- The key is read from your own and your administrator's configuration, never from a project's `.fuigo/config.toml`.
+
+For a proxy that inspects TLS, name its CA file in `FUIGO_EXTRA_CA_BUNDLE`. Without it Fuigo reads `SSL_CERT_FILE`, then `NODE_EXTRA_CA_CERTS`. Only the first one set is loaded, in addition to the system's own certificates, and an empty `FUIGO_EXTRA_CA_BUNDLE` turns all three off.
 
 ### Authentication
 
@@ -573,6 +672,14 @@ These are independent knobs (see [Monitoring Usage](24-monitoring-usage.md#relat
 - **`[telemetry] trace_upload`** / `FUIGO_TELEMETRY_TRACE_UPLOAD` — session traces; follows telemetry when unset.
 - **`[telemetry] otel_*`** / `FUIGO_EXTERNAL_OTEL` — external OTEL to your own collector (below).
 
+None of these affect the model requests themselves. A model request that goes to FluxRouter (or to the gateway set as the Fuigo API base URL) carries a header saying what the call is for, so your usage page can split spend by purpose:
+
+```
+x-litellm-tags: fuigo-purpose:answer,fuigo-agent:main
+```
+
+`fuigo-purpose` is one of `answer`, `title`, `title_refresh`, `turn_summary`, `recap`, `compaction`, `memory`, `verification`, `goal`, `web_search` or `other`; `fuigo-agent` is `main` or `subagent`. It never holds prompt text, names, paths or ids, and Fuigo doesn't add it to requests sent to any other host. If you configure your own `x-litellm-tags` header, its value is kept and these two are added after it.
+
 When telemetry is on, enterprises running their own collector can redirect it or turn parts off under `[telemetry]`:
 
 ```toml
@@ -635,6 +742,8 @@ required_maximum_version = "0.2.200" # refuse to start above this
   value is ignored so a bad policy can't block startup.
 - An explicit `fuigo update --version X` is allowed above the ceiling, to recover
   from a too-new install, and rejected below the hard floor.
+- `fuigo update X` and `fuigo install X` mean the same as `fuigo update --version X`. A bare `fuigo install` is a plain
+  update, not a prompt.
 
 ### Enterprise deployment
 
@@ -661,6 +770,12 @@ context_window = 128000
 [features]
 telemetry = false
 ```
+
+### Experimental Code Mode
+
+Set `code_mode = true` under `[features]` in your user or managed configuration to let the model combine tool calls in a Rhai script. `FUIGO_CODE_MODE` takes precedence. Fuigo reads the setting when a session starts or resumes. Code Mode is off by default. A registered tool named `batch_tools` takes precedence. A resumed session that already ran a batch retains the declaration for its history. The session's current setting governs new batches.
+
+Each script can make up to 50 calls to file tools, search, code lookup, foreground shell, web search and fetch, and MCP tools and tool discovery. The usual permissions and hooks apply. Time spent waiting for approval pauses the ten-minute limit. If a batch is interrupted, Fuigo stops its foreground command before reporting which calls finished, failed, stopped, or never started. The model receives one report per batch, including the script's final value when available. The tool activity shows each inner call.
 
 ---
 

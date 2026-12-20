@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import * as os from 'node:os';
 import * as vscode from 'vscode';
 import { AgentController } from './acp/agent';
@@ -5,6 +6,7 @@ import { AcpConnection } from './acp/connection';
 import { ToolCallCache } from './acp/permission';
 import { INSTALL_COMMAND, resolveBinary, spawnAgent, userSetting } from './acp/process';
 import { onDidShowPrompt, registerPromptUi } from './acp/ui';
+import { registerFuigoCommands } from './commands';
 import { IDE_MCP_SERVERS, IDE_SERVER_NAME, registerIdeTools } from './context';
 import { registerEdits } from './edits';
 import { ChatPanel } from './panel/ChatPanel';
@@ -72,6 +74,22 @@ export function activate(context: vscode.ExtensionContext) {
       vscode.window.createTerminal({ name: 'Fuigo', shellPath: bin, cwd: cwd() }).show();
     }),
   );
+
+  registerFuigoCommands(context, {
+    send: async (text) => {
+      await vscode.commands.executeCommand('fuigo.focus');
+      return panel.send(text);
+    },
+    conflictedFiles: () =>
+      new Promise((resolve) =>
+        execFile('git', ['diff', '--name-only', '--diff-filter=U'], { cwd: cwd(), timeout: 10_000 }, (err, out) =>
+          resolve(err ? [] : out.split('\n').filter(Boolean)),
+        ),
+      ),
+    openEdits: async () => {
+      await vscode.commands.executeCommand('fuigo.edits.focus');
+    },
+  });
 
   // Test/automation surface (the integration test drives the real agent through this).
   return { client: conn, agent, panel, onDidShowPrompt: onDidShowPrompt.event, ideServerName: IDE_SERVER_NAME };

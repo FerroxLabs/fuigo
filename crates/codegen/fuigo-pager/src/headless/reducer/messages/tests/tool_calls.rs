@@ -172,3 +172,35 @@ fn messages_parallel_tool_results_ordered_by_tool_use_not_completion() {
     assert_eq!(content[1]["tool_use_id"], "t2");
     assert_eq!(content[1]["content"], "b-result");
 }
+
+/// W-CLI-12: an image an MCP tool returned rides in its `tool_result`, after the text.
+#[test]
+fn stream_json_emits_mcp_tool_result_image() {
+    let mut r = messages(false);
+    r.reduce(StreamEvent::AgentMessage("looking".into()));
+    let mut done = tool_update("completed", json!("[Image extracted]"));
+    done.content = json!([
+        {"type": "content", "content": {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"}}
+    ]);
+    r.reduce(StreamEvent::ToolCallUpdate(done));
+    let fin = r.finish(&end_turn());
+    let user = fin.iter().find(|m| m["type"] == "user").unwrap();
+    let content = &user["message"]["content"][0]["content"];
+    assert_eq!(
+        content,
+        &json!([
+            {"type": "text", "text": "[Image extracted]"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}}
+        ])
+    );
+    // A result without an image keeps the plain string form.
+    let mut r = messages(false);
+    r.reduce(StreamEvent::AgentMessage("running".into()));
+    r.reduce(StreamEvent::ToolCallUpdate(tool_update(
+        "completed",
+        json!("done"),
+    )));
+    let fin = r.finish(&end_turn());
+    let user = fin.iter().find(|m| m["type"] == "user").unwrap();
+    assert_eq!(user["message"]["content"][0]["content"], "done");
+}

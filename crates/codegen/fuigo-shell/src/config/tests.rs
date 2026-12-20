@@ -1130,6 +1130,39 @@ fn subagents_max_depth_clamps_below_one_to_one() {
             1
         );
 }
+/// F1/E (R2): the clamp floor is its own constant, and an explicit value holds at every tier, alone or over a lower tier.
+#[test]
+fn subagents_max_depth_floor_split_and_explicit_values_hold_at_every_tier() {
+    assert_eq!(SubagentsConfig::DEFAULT_MAX_DEPTH, 1);
+    assert_eq!(SubagentsConfig::MIN_MAX_DEPTH, 1);
+    for v in [1u32, 2] {
+        let s = v.to_string();
+        assert_eq!(SubagentsConfig::resolve_max_depth(Some(&s), None, None), v, "env alone");
+        assert_eq!(SubagentsConfig::resolve_max_depth(None, Some(i64::from(v)), None), v, "toml alone");
+        assert_eq!(SubagentsConfig::resolve_max_depth(None, None, Some(v)), v, "remote alone");
+    }
+    assert_eq!(SubagentsConfig::resolve_max_depth(Some("1"), Some(3), Some(4)), 1);
+    assert_eq!(SubagentsConfig::resolve_max_depth(None, Some(1), Some(4)), 1);
+    for raw in [0i64, -1, i64::MIN] {
+        assert_eq!(
+            SubagentsConfig::clamp_max_depth(raw, "test"),
+            SubagentsConfig::MIN_MAX_DEPTH
+        );
+    }
+}
+/// F1/E (R-3): the per-agent spawn budget defaults to 8; env beats TOML; a bad or negative value falls through.
+#[test]
+fn subagents_max_spawns_resolves_env_over_toml_over_default() {
+    let resolve = SubagentsConfig::resolve_max_spawns;
+    assert_eq!(SubagentsConfig::DEFAULT_MAX_SPAWNS, 8);
+    assert_eq!(resolve(None, None), 8);
+    assert_eq!(resolve(None, Some(3)), 3);
+    assert_eq!(resolve(Some("5"), Some(3)), 5);
+    assert_eq!(resolve(Some("nope"), Some(3)), 3);
+    // R-18 (g): a negative value is rejected with a warning and the default applies.
+    assert_eq!(resolve(Some("-1"), None), 8);
+    assert_eq!(resolve(None, Some(-3)), 8);
+}
 #[test]
 fn subagents_max_depth_invalid_env_falls_through() {
     assert_eq!(
@@ -4370,4 +4403,223 @@ fn m5_project_roles_and_personas_linked_outside_the_project_are_not_loaded() {
     assert!(!cfg.roles.contains_key("evil"), "roles folder linked outside must be skipped");
     assert!(!cfg.personas.contains_key("p"), "persona file linked outside must be skipped");
     assert!(cfg.personas.contains_key("ok"), "in-project persona loads");
+}
+
+/// R-46(4): the flag with no sandbox warns once; with a sandbox, or without the flag, it never does.
+#[test]
+fn block_outside_without_a_sandbox_warns_once() {
+    let warned = std::sync::atomic::AtomicBool::new(false);
+    assert_eq!(block_outside_without_sandbox_warning(false, false, &warned), None);
+    assert_eq!(block_outside_without_sandbox_warning(true, true, &warned), None);
+    assert_eq!(block_outside_without_sandbox_warning(true, false, &warned), Some(BLOCK_OUTSIDE_WITHOUT_SANDBOX));
+    assert_eq!(block_outside_without_sandbox_warning(true, false, &warned), None, "once per process");
+}
+
+/// R-52(c): the welcome banner is assembled before any session spawns, so it must not depend on spawn state.
+/// Real startup order: banner condition first (the spawn-time once-flag is still unset), spawn's warning after.
+#[test]
+#[serial_test::serial]
+fn block_outside_banner_condition_is_independent_of_spawn() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    use fuigo_test_support::EnvGuard;
+    let home = tempfile::tempdir().unwrap();
+    let _env = EnvGuard::set("FUIGO_HOME", home.path());
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[permission]\nblock_writes_outside_working_directories = true\n",
+    )
+    .unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    BLOCK_OUTSIDE_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    // 1. The pager assembles the welcome warnings (spawn.rs has not run).
+    assert!(rt.block_on(block_outside_without_sandbox_now(cwd.path())), "banner needs the flag, not spawn state");
+    // 2. The session spawns: its stderr warning fires once and does not change the banner condition.
+    assert!(block_outside_without_sandbox_warning(true, false, &BLOCK_OUTSIDE_WARNED).is_some());
+    assert!(rt.block_on(block_outside_without_sandbox_now(cwd.path())));
+    // Flag off: no banner.
+    std::fs::write(home.path().join("config.toml"), "").unwrap();
+    assert!(!rt.block_on(block_outside_without_sandbox_now(cwd.path())));
+}
+
+/// W-SEC-02/03: `--sandbox disabled` records `off` and `--sandbox enabled` records `workspace`.
+#[test]
+fn w_sec_02_configured_profile_reads_off_for_disabled() {
+    let workspace = tempfile::tempdir().unwrap();
+    let off = super::select_startup_profile("disabled".parse().unwrap(), workspace.path());
+    assert_eq!(off.to_string(), "off");
+    let on = super::select_startup_profile("enabled".parse().unwrap(), workspace.path());
+    assert_eq!(on.to_string(), "workspace");
+}
+
+/// SEC/SANDBOX-SW (R-70(a)): only an `off` nobody chose is replaced; a chosen `off` is kept (with a warning) and any
+/// other profile is kept as is.
+#[test]
+fn sw_switch_engages_only_for_the_default_off() {
+    use fuigo_sandbox::ProfileName;
+    assert_eq!(
+        block_outside_switch(&ProfileName::Off, true, true),
+        BlockOutsideSwitch::Engage
+    );
+    assert_eq!(
+        block_outside_switch(&ProfileName::Off, false, true),
+        BlockOutsideSwitch::KeepExplicitOff
+    );
+    assert_eq!(
+        block_outside_switch(&ProfileName::Off, true, false),
+        BlockOutsideSwitch::Keep
+    );
+    for chosen in [ProfileName::Strict, ProfileName::Devbox, ProfileName::Custom("mine".into())] {
+        assert_eq!(block_outside_switch(&chosen, false, true), BlockOutsideSwitch::Keep);
+    }
+    assert!(BLOCK_OUTSIDE_SWITCH_ON.contains("Leader mode is off"));
+}
+
+/// SEC/SANDBOX-SW: where the platform cannot enforce the switched profile, Fuigo warns and keeps running.
+#[test]
+fn sw_platform_without_a_sandbox_warns_for_the_switched_profile() {
+    let warning = fuigo_sandbox::unavailable_warning_for("workspace", true).expect("a warning");
+    assert!(warning.contains("not available"), "{warning}");
+}
+
+/// SEC/SANDBOX-SW (R-66 test): the flag on with no profile chosen starts the workspace sandbox, and a write outside the
+/// working directories fails at the OS, while the workspace, the git root, temp and Fuigo's home stay writable.
+/// The sandbox is irreversible, so this runs in a child process (which re-execs itself under bwrap).
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(clippy::print_stdout, clippy::print_stderr)] // the child-process protocol is this test's own stdout/stderr
+fn sw_flag_on_profile_off_fences_outside_writes_at_the_os() {
+    const CHILD: &str = "FUIGO_SW_E2E_CHILD";
+    const NAME: &str = "config::tests::sw_flag_on_profile_off_fences_outside_writes_at_the_os";
+    if let Some(base) = std::env::var_os(CHILD) {
+        let base = std::path::PathBuf::from(base);
+        let workspace = base.join("repo").join("sub");
+        apply_sandbox(None, None, Some(&workspace));
+        assert_eq!(fuigo_sandbox::configured_profile_name(), Some("workspace"));
+        // R-90: new sessions save the pre-switch default off, not the switched workspace.
+        assert_eq!(fuigo_sandbox::session_profile_stamp(), (Some("off"), false));
+        assert!(fuigo_sandbox::is_active(), "the switched sandbox must be applied");
+        std::fs::write(workspace.join("in-workspace"), "ok").expect("workspace writable");
+        std::fs::write(base.join("repo").join("in-git-root"), "ok").expect("git root writable");
+        std::fs::write(base.join("fuigo-home").join("in-home"), "ok").expect("FUIGO_HOME writable");
+        let tmp = std::env::temp_dir().join(format!("fuigo-sw-e2e-{}", std::process::id()));
+        std::fs::write(&tmp, "ok").expect("temp writable");
+        let _ = std::fs::remove_file(&tmp);
+        let error = std::fs::write(base.join("outside").join("escape"), "bad")
+            .expect_err("a write outside the working directories must fail at the OS");
+        assert!(
+            matches!(
+                error.raw_os_error(),
+                Some(libc::EACCES | libc::EPERM | libc::EROFS)
+            ),
+            "{error}"
+        );
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap());
+        println!("SW_E2E_OK uid={uid}");
+        return;
+    }
+    // Outside the temp grant, so "outside" is really outside every writable root.
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+    let base = tempfile::Builder::new()
+        .prefix("fuigo-sw-e2e")
+        .tempdir_in(&home)
+        .unwrap();
+    let repo = base.path().join("repo");
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    std::fs::create_dir_all(base.path().join("outside")).unwrap();
+    std::fs::create_dir_all(base.path().join("fuigo-home")).unwrap();
+    std::fs::write(
+        base.path().join("fuigo-home").join("config.toml"),
+        "[permission]\nblock_writes_outside_working_directories = true\n",
+    )
+    .unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let output = fuigo_test_support::env::child_command()
+        .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+        .env(CHILD, base.path())
+        .env("FUIGO_HOME", base.path().join("fuigo-home"))
+        .env_remove("FUIGO_SANDBOX")
+        .current_dir(repo.join("sub"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    eprintln!("child stdout:\n{stdout}\nchild stderr:\n{stderr}");
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout.contains("SW_E2E_OK"), "{stdout}");
+    assert!(stderr.contains("started the sandbox's workspace profile"), "{stderr}");
+    assert!(!base.path().join("outside").join("escape").exists());
+}
+
+/// R-115(1) merge test: under the block-outside switch an `additionalDirectories` path from the user's Claude settings
+/// is writable at the OS (SEC/PERM's resolver feeds the switch's extra roots), while a write beside it still fails.
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(clippy::print_stdout, clippy::print_stderr)] // the child-process protocol is this test's own stdout/stderr
+fn sw_additional_directory_is_writable_under_the_switch() {
+    const CHILD: &str = "FUIGO_SW_EXTRA_CHILD";
+    const NAME: &str = "config::tests::sw_additional_directory_is_writable_under_the_switch";
+    if let Some(base) = std::env::var_os(CHILD) {
+        let base = std::path::PathBuf::from(base);
+        apply_sandbox(None, None, Some(&base.join("repo")));
+        assert!(fuigo_sandbox::is_active(), "the switched sandbox must be applied");
+        std::fs::write(base.join("extra").join("in-extra"), "ok").expect("additionalDirectories path writable");
+        let error = std::fs::write(base.join("outside").join("escape"), "bad")
+            .expect_err("a write outside the working directories must fail at the OS");
+        assert!(
+            matches!(
+                error.raw_os_error(),
+                Some(libc::EACCES | libc::EPERM | libc::EROFS)
+            ),
+            "{error}"
+        );
+        println!("SW_EXTRA_OK");
+        return;
+    }
+    // Outside the temp grant, so "outside" is really outside every writable root.
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+    let base = tempfile::Builder::new()
+        .prefix("fuigo-sw-extra")
+        .tempdir_in(&home)
+        .unwrap();
+    for dir in ["repo", "extra", "outside", "fuigo-home", ".claude"] {
+        std::fs::create_dir_all(base.path().join(dir)).unwrap();
+    }
+    std::fs::write(
+        base.path().join("fuigo-home").join("config.toml"),
+        "[permission]\nblock_writes_outside_working_directories = true\n",
+    )
+    .unwrap();
+    let settings = serde_json::json!({"permissions": {"additionalDirectories": [base.path().join("extra")]}});
+    std::fs::write(base.path().join(".claude").join("settings.json"), settings.to_string()).unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(base.path().join("repo"))
+        .status()
+        .unwrap();
+    assert!(init.success());
+    // The child's home is `base`, so `~/.claude/settings.json` is the file above (user tier).
+    let output = fuigo_test_support::env::child_command()
+        .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+        .env(CHILD, base.path())
+        .env("HOME", base.path())
+        .env("FUIGO_HOME", base.path().join("fuigo-home"))
+        .env_remove("FUIGO_SANDBOX")
+        .current_dir(base.path().join("repo"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    eprintln!("child stdout:\n{stdout}\nchild stderr:\n{stderr}");
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout.contains("SW_EXTRA_OK"), "{stdout}");
+    assert!(base.path().join("extra").join("in-extra").exists());
+    assert!(!base.path().join("outside").join("escape").exists());
 }

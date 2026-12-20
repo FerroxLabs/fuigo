@@ -33,7 +33,7 @@ Apache-2.0. Yours to own.
 
 ## Install
 
-Requires Node.js 20 or newer. The npm launcher installs the native binary for macOS, Linux or Windows (arm64 and x64); you can also take the binaries straight from [Releases](https://github.com/FerroxLabs/fuigo/releases).
+The npm launcher requires Node.js 20 or newer and installs the native binary for macOS, Linux or Windows (arm64 and x64). You can also download the binaries from [Releases](https://github.com/FerroxLabs/fuigo/releases).
 
 ```sh
 npm install -g fuigo
@@ -48,6 +48,19 @@ fuigo -p "Summarise this repo"     # same engine, one answer, no UI
 ```
 
 On first launch Fuigo asks for a key, or offers one it finds in your environment. Every model route, including ChatGPT and Grok subscriptions, local servers and gateways, is in [Connect a model](docs/connect-a-model.md). Update later with `fuigo update` or `npm install -g fuigo@latest`.
+
+### Package managers
+
+| Channel | Install command | Availability |
+|---|---|---|
+| Homebrew | `brew install FerroxLabs/fuigo/fuigo` | After the FerroxLabs tap is public and populated |
+| Scoop | `scoop bucket add fuigo https://github.com/FerroxLabs/scoop-fuigo`, then `scoop install fuigo/fuigo` | After the FerroxLabs bucket is public and populated |
+| WinGet | `winget install --id FerroxLabs.Fuigo --exact` | After Microsoft accepts and indexes the manifest |
+
+These installs update and uninstall through their package manager (`brew upgrade fuigo`, `scoop update fuigo`,
+`winget upgrade --id FerroxLabs.Fuigo --exact`), not through `fuigo update`. The matching [release
+tag](https://github.com/FerroxLabs/fuigo/tags) contains [LICENSE](LICENSE) and
+[NOTICE](NOTICE).
 
 <div align="center">
 

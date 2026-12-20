@@ -242,10 +242,11 @@ fn dispatch_load_session_ungated(
         .registry_mut()
         .set_plugins_visible(!app.appearance.disable_plugins);
     switch_to_agent(app, agent_id, SwitchCause::Load);
+    let restore = super::load::load_asks_mode_restore(app, chat_kind);
     let attempt = app
         .agents
         .get_mut(&agent_id)
-        .map_or(0, |a| a.begin_load_attempt());
+        .map_or(0, |a| a.begin_restoring_load_attempt(restore));
     effects.push(Effect::LoadSession {
         agent_id,
         session_id,
@@ -567,6 +568,7 @@ fn advance_session_source_filter(
     *source_filter = source_filter.next();
     state.selected = 0;
     state.scroll_offset = None;
+    state.hit_areas = None;
     *pending_delete = None;
     previous == SourceFilter::Headless || *source_filter == SourceFilter::Headless
 }
@@ -1083,25 +1085,36 @@ pub(in crate::app::dispatch) fn handle_session_loaded(
     running_prompt_id: Option<String>,
     scheduler_background_loops: Option<bool>,
     attempt: u64,
+    restored_permission_mode: Option<crate::app::actions::PermissionModeKind>,
+    plan_review_restoring: bool,
 ) -> Vec<Effect> {
     tracing::info!(
         "Session loaded for agent {:?} session {:?}",
         agent_id,
         session_id,
     );
+    if let Some(agent) = app.agents.get(&agent_id)
+        && agent.load_result_is_stale(attempt)
+    {
+        tracing::warn!(agent = ?agent_id, attempt, current = agent.load_attempt, "ignoring the success of a superseded session load");
+        return vec![];
+    }
+    // R-106 (3): applied (and the notice pushed) before a deferral, so a load inside a reload window still shows it.
+    apply_reported_permission_mode(app, agent_id, restored_permission_mode);
     if let Some(agent) = app.agents.get_mut(&agent_id) {
-        if agent.load_result_is_stale(attempt) {
-            tracing::warn!(agent = ?agent_id, attempt, current = agent.load_attempt, "ignoring the success of a superseded session load");
-            return vec![];
-        }
         if defer_to_open_reload_window(agent, agent_id, "SessionLoaded") {
             return vec![];
         }
         let hydrate_sid = session_id.clone();
         agent.bind_session_id(session_id);
         agent.scheduler_background_loops = scheduler_background_loops;
+        // The restored review reaches this pane after the load response; until it does (or the shell says it ended),
+        // no drain may start a turn, the one below included. A review this pane already shows holds by itself.
+        agent.hold_for_restoring_plan_review(plan_review_restoring);
+        agent.rearm_plan_resume_hold(running_prompt_id.as_deref());
         agent.scrollback.end_batch();
         agent.session.loading_replay = false;
+        agent.ask_again_for_take_backs();
         agent.arm_late_replay_grace();
         agent.session.restore_degree = restore_degree;
         agent.session.finish_turn(&mut agent.scrollback);
@@ -1158,7 +1171,12 @@ pub(in crate::app::dispatch) fn handle_session_loaded(
                 child.scrollback.finish_all_running();
             }
         }
-        let mut effects = Vec::new();
+        let mut effects = std::mem::take(&mut agent.pending_effects);
+        if !app.screen_mode.is_minimal() {
+            effects.extend(crate::app::dispatch::notes::fetch_btw_history_after_load(
+                agent,
+            ));
+        }
         if let Some(directive) = agent.pending_first_prompt.take() {
             agent.session.enqueue_prompt_front(directive);
         }
@@ -1207,6 +1225,8 @@ pub(in crate::app::dispatch) fn handle_session_loaded(
                 model_id: switch.model_id,
                 effort: switch.effort,
                 prev_model_id: switch.prev_model_id,
+                source: switch.source,
+                confirm_token: None,
             });
         }
         if std::mem::take(&mut agent.pending_extensions_fetch)
@@ -1229,6 +1249,64 @@ pub(in crate::app::dispatch) fn handle_session_loaded(
     }
     vec![]
 }
+/// F3-SNAP-14 (R-93, R-112 (4)): a load result reached tab `agent_id` (a resume, or the reconnect load that asked again):
+/// the tab runs in the mode the shell reports it applied, says so when it is looser than the user's default, and owes no
+/// further report. `None`: the shell reported no mode (a foreign attach, or a load that did not ask).
+pub(crate) fn apply_reported_permission_mode(
+    app: &mut AppView,
+    agent_id: AgentId,
+    reported: Option<crate::app::actions::PermissionModeKind>,
+) {
+    let approvals = reported.map(|mode| restored_approvals(app, mode));
+    let Some(agent) = app.agents.get_mut(&agent_id) else {
+        return;
+    };
+    agent.mode_report_owed = false;
+    let Some((yolo, auto, notice)) = approvals else {
+        return;
+    };
+    if (yolo, auto) != (agent.session.yolo_mode, agent.session.auto_mode) {
+        app.mode_from_session.insert(agent_id);
+    }
+    agent.session.yolo_mode = yolo;
+    agent.session.auto_mode = auto;
+    if let Some(mode) = notice {
+        agent.scrollback.push_block(RenderBlock::system(format!(
+            "resumed with approvals: {mode}"
+        )));
+    }
+    // R-124 (2): what the shell runs is this tab's confirmed mode; a refusal settling later goes back to it.
+    let canonical = if yolo {
+        "always-approve"
+    } else if auto {
+        "auto"
+    } else {
+        "ask"
+    };
+    let restored = app.mode_from_session.contains(&agent_id);
+    app.confirmed_modes.report(agent_id, canonical, restored);
+}
+/// R-112 (4): whether a load of a session asks the shell for its stored approval mode, as `Effect::LoadSession` does:
+/// never with a command-line mode flag, and never for chat (no modes).
+pub(in crate::app::dispatch) fn load_asks_mode_restore(app: &AppView, chat_kind: bool) -> bool {
+    !app.permission_mode_from_cli && !chat_kind && !app.chat_mode
+}
+/// F3-SNAP-14 (R-87, R-93): the mode the shell reports it applied, with the clamps a live switch gets (the always-approve
+/// pin, the Auto gate). Returns the session's yolo and auto flags, and the mode's name when it is looser than the user's
+/// default (warn, don't refuse). The user's saved `ui.permission_mode` and the default for new sessions are left alone.
+fn restored_approvals(
+    app: &AppView,
+    mode: crate::app::actions::PermissionModeKind,
+) -> (bool, bool, Option<&'static str>) {
+    let yolo = mode.is_always_approve() && app.yolo_policy_block.is_none();
+    let auto = mode.is_auto() && app.auto_mode_gate && !yolo;
+    let rank = |yolo: bool, auto: bool| 2 * u8::from(yolo) + u8::from(auto);
+    let default_auto =
+        app.auto_mode_gate && app.current_ui.permission_mode.as_deref() == Some("auto");
+    let looser = rank(yolo, auto) > rank(app.default_yolo, default_auto && !app.default_yolo);
+    let name = if yolo { "always-approve" } else { "auto" };
+    (yolo, auto, looser.then_some(name))
+}
 pub(in crate::app::dispatch) fn handle_session_load_failed(
     app: &mut AppView,
     agent_id: AgentId,
@@ -1242,11 +1320,12 @@ pub(in crate::app::dispatch) fn handle_session_load_failed(
             tracing::warn!(agent = ?agent_id, attempt, current = agent.load_attempt, "ignoring the failure of a superseded session load");
             return vec![];
         }
+        agent.mode_report_owed = false;
         if defer_to_open_reload_window(agent, agent_id, "SessionLoadFailed") {
             return vec![];
         }
     }
-    if let Some(effects) = return_from_load_held_elsewhere(app, agent_id, &error) {
+    if let Some(effects) = return_from_load_held_elsewhere(app, agent_id, &session_id, &error) {
         return effects;
     }
     if let Some(agent) = app.agents.get_mut(&agent_id) {
@@ -1269,8 +1348,23 @@ pub(in crate::app::dispatch) fn handle_session_load_failed(
                 ),
                 elapsed: None,
             }));
+        push_fork_hint(agent, &session_id, &error);
     }
     vec![]
+}
+/// R-75 (F3-SNAP-04): a session another window holds can be worked on as a copy; the refusal itself stays as it is.
+pub(super) fn fork_hint(session_id: &acp::SessionId) -> String {
+    format!(
+        "To work on a copy instead: fuigo -r {} --fork-session",
+        session_id.0
+    )
+}
+fn push_fork_hint(agent: &mut AgentView, session_id: &acp::SessionId, error: &str) {
+    if error == fuigo_shell::session::session_writer_lock::HELD_ELSEWHERE {
+        agent
+            .scrollback
+            .push_block(RenderBlock::system(fork_hint(session_id)));
+    }
 }
 /// 1.0.30 (Windows check D2): `/resume` of a session that is open in another window is refused. The tab opened for it
 /// has nothing to show and nothing to send to (a prompt there was refused, so the window looked stuck), so it is closed
@@ -1280,6 +1374,7 @@ pub(in crate::app::dispatch) fn handle_session_load_failed(
 fn return_from_load_held_elsewhere(
     app: &mut AppView,
     failed: AgentId,
+    session_id: &acp::SessionId,
     error: &str,
 ) -> Option<Vec<Effect>> {
     if error != fuigo_shell::session::session_writer_lock::HELD_ELSEWHERE {
@@ -1328,6 +1423,7 @@ fn return_from_load_held_elsewhere(
                 ),
                 elapsed: None,
             }));
+        push_fork_hint(agent, session_id, error);
     }
     if picker_closed {
         invalidate_picker_fetch_on_dismiss(app);
@@ -1364,7 +1460,7 @@ pub(in crate::app::dispatch) fn restore_prompts_held_during_load(agent: &mut Age
         if agent.prompt.text().trim().is_empty() {
             agent.exit_editing_mode();
         } else {
-            agent.save_local_queued_edit(id);
+            agent.save_local_queued_edit(id, None);
         }
     }
     let held: Vec<_> = agent.session.pending_prompts.drain(..).collect();
@@ -1374,13 +1470,16 @@ pub(in crate::app::dispatch) fn restore_prompts_held_during_load(agent: &mut Age
     if agent.prompt.text().is_empty()
         && let [row] = held.as_slice()
     {
-        agent
-            .prompt
-            .restore(crate::views::prompt_widget::StashedPrompt::from_submission(
-                row.text.clone(),
-                row.images.clone(),
-                row.chip_elements.clone(),
-            ));
+        let mut draft = crate::views::prompt_widget::StashedPrompt::from_submission(
+            row.text.text.clone(),
+            row.images.clone(),
+            row.chip_elements.clone(),
+        );
+        // Only a row the pager marked as dictated returns as a transcript (R-412).
+        if row.text.is_dictated() {
+            draft.dictated = crate::views::prompt_widget::Dictation::Literal;
+        }
+        agent.prompt.restore(draft);
         agent.prompt_input_mode = if row.kind == crate::app::agent::QueueEntryKind::BashCommand {
             crate::app::agent_view::PromptInputMode::Bash
         } else {
@@ -1395,8 +1494,8 @@ pub(in crate::app::dispatch) fn restore_prompts_held_during_load(agent: &mut Age
             dropped_images += row.images.len();
             crate::prompt_images::drain_and_cleanup(&mut row.images);
             match row.kind {
-                crate::app::agent::QueueEntryKind::BashCommand => format!("!{}", row.text),
-                _ => row.text,
+                crate::app::agent::QueueEntryKind::BashCommand => format!("!{}", row.text.text),
+                _ => row.text.text,
             }
         })
         .collect();
@@ -1506,10 +1605,11 @@ pub(in crate::app::dispatch) fn handle_session_restored(
         )));
     }
     let cwd = app.cwd.clone();
+    let restore = super::load::load_asks_mode_restore(app, false);
     let attempt = app
         .agents
         .get_mut(&agent_id)
-        .map_or(0, |a| a.begin_load_attempt());
+        .map_or(0, |a| a.begin_restoring_load_attempt(restore));
     vec![Effect::LoadSession {
         agent_id,
         session_id: local_session_id,
@@ -1576,6 +1676,7 @@ pub(in crate::app::dispatch) fn handle_deep_search_results(
     }
     *target.content_results = Some(results);
     *target.content_loading = false;
+    target.state.hit_areas = None;
     vec![]
 }
 /// `/resume <id or name>`.

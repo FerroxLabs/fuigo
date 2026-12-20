@@ -1,4 +1,5 @@
 use super::*;
+use fuigo_tools::util::path_match::path_match_string;
 
 impl CompiledPolicy {
     /// Escalate (never auto-allow) a shell reader/writer/redirect touching a restricted path; unpinnable operands return `Ask`.
@@ -310,7 +311,11 @@ impl CompiledPolicy {
             } else {
                 normalize_shell_path(&cwd.join(&path).to_string_lossy())
             };
-            match follow_absolute_symlink(&raw_absolute, &absolute) {
+            let named = fuigo_tools::util::path_match::system_names(Path::new(&raw_absolute))
+                .into_iter()
+                .map(|name| escalate(&shell_access(mode, path_match_string(&name)), rule_base))
+                .fold(None, combine_gate_decisions);
+            let followed = match follow_absolute_symlink(&raw_absolute, &absolute) {
                 SymlinkFollow::Target(resolved) => {
                     escalate(&shell_access(mode, resolved), rule_base)
                 }
@@ -319,7 +324,8 @@ impl CompiledPolicy {
                 }
                 SymlinkFollow::Unresolvable => Some(GateDecision::AskFailClosed),
                 SymlinkFollow::None => None,
-            }
+            };
+            combine_gate_decisions(followed, named)
         });
         let path_decision = escalate(&shell_access(mode, path.clone()), path_rule_base);
         // WHY: unknown cwd permits text matches only, never original-cwd resolution.

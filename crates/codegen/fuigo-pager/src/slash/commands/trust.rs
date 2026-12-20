@@ -9,7 +9,7 @@ pub struct TrustCommand;
 impl SlashCommand for TrustCommand {
     slash_meta! {
         name: "trust",
-        description: "See and manage folder trust: this folder, trust or stop trusting it, and your trusted folders",
+        description: "Manage folder trust and see recently blocked requests",
         usage: "/trust",
         session_scoped: true,
     }

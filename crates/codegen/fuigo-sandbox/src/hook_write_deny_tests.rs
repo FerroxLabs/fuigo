@@ -173,3 +173,130 @@ fn reject_hardlinked_files_on_registry_source() {
     assert!(matches!(err, HookWriteDenyError::HardLink { .. }));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// The Remote slot sits on a mount that shows one fixed mode (drvfs, vfat, some network mounts).
+    pub(super) static MODELESS_MOUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn show_fixed_mount_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn remote_slot_plan(home: &Path) -> Result<HookWriteDenyBwrapPlan, HookWriteDenyError> {
+    match prepare_hook_write_deny(&ProfileName::Workspace)? {
+        HookWriteDenyPrepare::Plan(plan) => {
+            assert_eq!(fuigo_home(), home);
+            Ok(plan)
+        }
+        HookWriteDenyPrepare::NotRequired => panic!("the workspace profile enforces the plan"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn remote_slot_mode(home: &Path) -> u32 {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::symlink_metadata(home.join(fuigo_config::REMOTE_PAIRING_DIR))
+        .unwrap()
+        .mode()
+        & 0o7777
+}
+
+#[cfg(target_os = "linux")]
+fn binds_remote_slot(plan: &HookWriteDenyBwrapPlan, home: &Path) -> bool {
+    let remote = home.join(fuigo_config::REMOTE_PAIRING_DIR);
+    plan.leaves.iter().any(|leaf| leaf.path == remote)
+}
+
+/// R-396(1): with Remote off, a setgid FUIGO_HOME gives the new slot 02700; the start must not fail.
+#[cfg(target_os = "linux")]
+#[test]
+fn remote_slot_in_a_setgid_home_is_created_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(home) = fuigo_test_support::env::fresh_process_home(
+        "hook_write_deny::tests::remote_slot_in_a_setgid_home_is_created_owner_only",
+    ) else {
+        return;
+    };
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o2700)).unwrap();
+    let plan = remote_slot_plan(&home).expect("a setgid home must not stop the sandbox");
+    assert_eq!(remote_slot_mode(&home), 0o700);
+    assert!(binds_remote_slot(&plan, &home));
+}
+
+/// R-396(1): a pre-existing 0755 `remote/` owned by this user is accepted and still bound read-only.
+#[cfg(target_os = "linux")]
+#[test]
+fn remote_slot_preexisting_0755_is_accepted_and_bound() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    let Some(home) = fuigo_test_support::env::fresh_process_home(
+        "hook_write_deny::tests::remote_slot_preexisting_0755_is_accepted_and_bound",
+    ) else {
+        return;
+    };
+    let remote = home.join(fuigo_config::REMOTE_PAIRING_DIR);
+    std::fs::DirBuilder::new()
+        .mode(0o755)
+        .create(&remote)
+        .unwrap();
+    std::fs::set_permissions(&remote, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let plan = remote_slot_plan(&home).expect("a 0755 slot must not stop the sandbox");
+    assert_eq!(remote_slot_mode(&home), 0o755);
+    assert!(binds_remote_slot(&plan, &home));
+}
+
+/// R-396(1): on a mount that cannot show 0700 the created slot is accepted and still bound read-only.
+#[cfg(target_os = "linux")]
+#[test]
+fn remote_slot_on_a_mount_without_modes_is_accepted_and_bound() {
+    let Some(home) = fuigo_test_support::env::fresh_process_home(
+        "hook_write_deny::tests::remote_slot_on_a_mount_without_modes_is_accepted_and_bound",
+    ) else {
+        return;
+    };
+    MODELESS_MOUNT.set(true);
+    let plan = remote_slot_plan(&home);
+    MODELESS_MOUNT.set(false);
+    let plan = plan.expect("a mount without modes must not stop the sandbox");
+    assert_eq!(remote_slot_mode(&home), 0o755);
+    assert!(binds_remote_slot(&plan, &home));
+}
+
+/// R-396(1): with Remote off a symlinked or non-directory slot is only a warning; with Remote on it stops the plan.
+#[cfg(target_os = "linux")]
+#[test]
+fn remote_slot_problems_warn_while_remote_is_off_and_stop_when_on() {
+    let Some(home) = fuigo_test_support::env::fresh_process_home(
+        "hook_write_deny::tests::remote_slot_problems_warn_while_remote_is_off_and_stop_when_on",
+    ) else {
+        return;
+    };
+    let remote = home.join(fuigo_config::REMOTE_PAIRING_DIR);
+    let elsewhere = home.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    for planted in ["symlink", "file"] {
+        match planted {
+            "symlink" => std::os::unix::fs::symlink(&elsewhere, &remote).unwrap(),
+            _ => std::fs::write(&remote, b"not a folder").unwrap(),
+        }
+        // SAFETY: this test runs alone in its own process (fresh_process_home).
+        unsafe { std::env::remove_var("FUIGO_REMOTE") };
+        let plan = remote_slot_plan(&home).unwrap_or_else(|error| {
+            panic!("Remote off, {planted} slot stopped the sandbox: {error}")
+        });
+        assert!(!binds_remote_slot(&plan, &home), "{planted}");
+        // SAFETY: as above.
+        unsafe { std::env::set_var("FUIGO_REMOTE", "1") };
+        assert!(
+            remote_slot_plan(&home).is_err(),
+            "Remote on, {planted} slot"
+        );
+        std::fs::remove_file(&remote).unwrap();
+    }
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("FUIGO_REMOTE") };
+}

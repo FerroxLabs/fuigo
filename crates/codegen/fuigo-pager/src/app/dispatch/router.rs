@@ -2,8 +2,9 @@
 use super::auth::{
     dispatch_cancel_login, dispatch_cancel_picker, dispatch_cancel_sign_in, dispatch_enter_api_key,
     dispatch_login, dispatch_logout, dispatch_open_sign_in_picker, dispatch_pick_welcome_model,
-    dispatch_provider_key_info, dispatch_sign_in_subscription, dispatch_submit_api_key,
-    dispatch_submit_auth_code, dispatch_switch_account, dispatch_use_detected_key,
+    dispatch_provider_key_info, dispatch_sign_in_subscription, dispatch_sign_out_subscription,
+    dispatch_submit_api_key, dispatch_submit_auth_code, dispatch_switch_account,
+    dispatch_use_detected_key,
 };
 use super::ctx::{
     active_agent_session_id, get_active_agent_mut, navigate_clearing_selection, open_url_or_show,
@@ -31,8 +32,8 @@ use super::import_claude::{
 use super::interject::dispatch_interject;
 use super::jump::{dispatch_jump_dismiss, dispatch_jump_picker_select, dispatch_jump_show_picker};
 use super::modes::{
-    dispatch_cycle_mode, dispatch_enter_plan_mode, dispatch_show_plan, dispatch_toggle_yolo,
-    set_permission_mode, set_plan_mode, set_yolo_mode,
+    dispatch_cycle_mode, dispatch_enter_plan_mode, dispatch_implement_plan_in_new_tab,
+    dispatch_show_plan, dispatch_toggle_yolo, set_permission_mode, set_plan_mode, set_yolo_mode,
 };
 use super::notes::{
     dispatch_enter_remember_mode, dispatch_open_feedback_pane,
@@ -116,7 +117,9 @@ use super::turn::{
     dispatch_cancel_scheduled_task, dispatch_cancel_turn, dispatch_cancel_turn_choice,
     dispatch_demote_to_background, dispatch_kill_bg_task, dispatch_kill_subagent,
 };
-use super::voice::{dispatch_enable_voice_mode, dispatch_voice_stop, dispatch_voice_toggle};
+use super::voice::{
+    dispatch_enable_voice_mode, dispatch_voice_slash, dispatch_voice_stop, dispatch_voice_toggle,
+};
 use crate::app::actions::{Action, Effect};
 use crate::app::agent_view::ActivePane;
 use crate::app::app_view::{ActiveView, AppView, AuthState};
@@ -149,6 +152,34 @@ pub(super) fn dispatch_copy_auth_url(
 /// Do not extract a returning arm into a handler: as a delegation its `return`s become plain arm values and start flowing through the tail.
 /// The fat inline arms stayed inline for this reason; audit an arm's `return`s before moving it.
 pub(crate) fn dispatch(action: Action, app: &mut AppView) -> Vec<Effect> {
+    if fuigo_shell::auth::is_launch_run()
+        && matches!(
+            action,
+            Action::Login
+                | Action::Logout
+                | Action::SwitchAccount
+                | Action::OpenSignInPicker
+                | Action::SignInSubscription(_)
+                | Action::SignOutSubscription(_)
+                | Action::EnterApiKey
+                | Action::UseDetectedKey(_)
+                | Action::SubmitApiKey(_)
+                | Action::SubmitAuthCode(_)
+        )
+    {
+        let line = fuigo_shell::auth::launch_auth_refusal();
+        if let ActiveView::Agent(id) = app.active_view
+            && let Some(agent) = app.agents.get_mut(&id)
+        {
+            agent
+                .scrollback
+                .push_block(crate::scrollback::block::RenderBlock::system(line));
+        } else {
+            app.note_leader_notice(line.to_owned());
+            app.show_toast(line);
+        }
+        return vec![];
+    }
     // Packet 12b: any change of which view is active or fullscreen disturbs the screen and closes an open peer dialog.
     let before = app.focus_signature();
     // Every action enters here, including the nested dispatches a slash command or task result issues.
@@ -158,6 +189,50 @@ pub(crate) fn dispatch(action: Action, app: &mut AppView) -> Vec<Effect> {
     let mut effects = dispatch_inner(action, app);
     app.dispatch_depth = app.dispatch_depth.saturating_sub(1);
     if app.dispatch_depth == 0 {
+        // R-140: a change on a tab that applies at once supersedes that tab's pending loosening.
+        super::modes::clear_superseded_loosening(app, &effects);
+        // R-152: a tab bound to a session by a load or a fork drops what it held unsent before it had one.
+        super::modes::drop_held_loosenings_of_bound_tabs(app);
+        // R-154: a tab closed or bound to another session voids the writes of the changes it sent before.
+        super::modes::void_unbound_mode_changes(app);
+        // R-117: count the mode changes the leader can refuse; the save task's result settles each one.
+        for effect in &effects {
+            if let Effect::SwitchModel { agent_id, .. } = effect
+                && let Some(agent) = app.agents.get_mut(agent_id)
+            {
+                agent.limit_prompt = None;
+            }
+            if let Effect::PersistPermissionMode {
+                before,
+                persist:
+                    crate::app::actions::PermissionModePersist::WithRollback(mode)
+                    | crate::app::actions::PermissionModePersist::Cycle(mode),
+                ..
+            } = effect
+            {
+                app.confirmed_modes.begin(*before, mode);
+            }
+            // R-150 (5): a change whose window default applies at once (it does not loosen the window) wrote it now. A
+            // restore is not a change (R-152, Fable R7 M1).
+            if let Effect::PersistPermissionMode {
+                before,
+                canonical,
+                persist,
+                ..
+            } = effect
+                && !matches!(
+                    persist,
+                    crate::app::actions::PermissionModePersist::Restore(_)
+                )
+                && (matches!(
+                    persist,
+                    crate::app::actions::PermissionModePersist::BestEffort
+                ) || crate::app::actions::approval_rank(canonical)
+                    <= crate::app::actions::approval_rank(before.window_canonical()))
+            {
+                app.confirmed_modes.note_window_request(before.request);
+            }
+        }
         // F5-P: an owed folder-trust reload starts as soon as the action left its session idle (R3).
         effects.extend(crate::app::folder_trust_reload::poll(app));
         flush_image_notices(app);
@@ -202,6 +277,22 @@ fn join_image_notices(pending: &mut Vec<String>) -> String {
         }
     }
     notices.join("; ")
+}
+
+thread_local! {
+    /// The hook label for a `/model` switch dispatched from a slash command: `"picker"` for a picker-sent one,
+    /// `"command"` for a typed one. Dispatch is synchronous on one thread and it is cleared when the command returns.
+    static SWITCH_SOURCE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Consume the in-flight slash command's label; `default` when the switch did not come from a slash command.
+pub(in crate::app::dispatch) fn take_switch_source(default: &'static str) -> &'static str {
+    SWITCH_SOURCE.with(std::cell::Cell::take).unwrap_or(default)
+}
+
+/// Label (or clear) the in-flight switch for callers that reach the send path without `SendPrompt`.
+pub(in crate::app::dispatch) fn set_switch_source(label: Option<&'static str>) {
+    SWITCH_SOURCE.with(|s| s.set(label));
 }
 
 fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
@@ -403,11 +494,30 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             }
             vec![]
         }
-        Action::SendPrompt(text) => dispatch_send_prompt(app, text),
-        Action::SubmitFollowUp(text) => dispatch_send_prompt_inner(app, text, false, true, true),
+        Action::SendPrompt(text) => dispatch_send_prompt(app, text.into()),
+        Action::ResumePromptAfterPaste(prompt) => dispatch_send_prompt(app, prompt),
+        Action::ChooseLimit { switch } => get_active_agent_mut(app)
+            .and_then(|agent| agent.choose_limit(switch, None))
+            .into_iter()
+            .collect(),
+        Action::SubmitFollowUp(text) => dispatch_send_prompt_inner(
+            app,
+            fuigo_shell::extensions::prompt_meta::PromptText::literal(text),
+            false,
+            true,
+        ),
         Action::SendSlashCommandPreservingDraft(text) => {
-            dispatch_send_prompt_inner(app, text, false, false, false)
+            // Pickers send their choice this way; a typed command goes through `SendPrompt`.
+            let picked_model = text
+                .split_whitespace()
+                .next()
+                .is_some_and(|c| matches!(c, "/model" | "/m"));
+            SWITCH_SOURCE.with(|s| s.set(picked_model.then_some("picker")));
+            let effects = dispatch_send_prompt_inner(app, text.into(), false, false);
+            SWITCH_SOURCE.with(|s| s.set(None));
+            effects
         }
+        Action::CloseForkTab(id) => super::session::modal::dispatch_close_fork_tab(app, id),
         Action::Interject { text, images } => dispatch_interject(app, text, images),
         Action::SendPromptNow {
             text,
@@ -423,7 +533,9 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         ),
         Action::EnableVoiceMode => dispatch_enable_voice_mode(app, true),
         Action::VoiceToggle => dispatch_voice_toggle(app),
+        Action::VoiceSlash { talk } => dispatch_voice_slash(app, talk),
         Action::VoiceStop => dispatch_voice_stop(app),
+        Action::Remote { args } => crate::phone::remote::command(app, &args),
         Action::SendBashCommand(cmd) => dispatch_send_bash_command(app, cmd),
         Action::ShowUndoTip => dispatch_show_undo_tip(app),
         Action::ShowPlanNudge => dispatch_show_plan_nudge(app),
@@ -711,11 +823,15 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             dispatch_open_block_viewer(app);
             vec![]
         }
-        Action::OpenExtensionsModal { tab, trigger } => {
+        Action::OpenExtensionsModal {
+            tab,
+            trigger,
+            query,
+        } => {
             if app.appearance.disable_plugins {
                 return vec![];
             }
-            dispatch_open_extensions_modal(app, tab, trigger)
+            dispatch_open_extensions_modal(app, tab, trigger, query)
         }
         Action::OpenConfigAgentsModal(tab) => dispatch_open_config_agents_modal(app, tab),
         Action::McpAuthTrigger { server_name } => {
@@ -728,7 +844,11 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let Some(session_id) = agent.session.session_id.clone() else {
                 return vec![];
             };
+            let Some(modal) = agent.extensions_modal.as_mut() else {
+                return vec![];
+            };
             vec![Effect::McpAuthTrigger {
+                request_id: modal.begin_mcp_sign_in(&server_name),
                 agent_id: id,
                 session_id,
                 server_name,
@@ -747,7 +867,11 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let Some(session_id) = agent.session.session_id.clone() else {
                 return vec![];
             };
+            let Some(modal) = agent.extensions_modal.as_mut() else {
+                return vec![];
+            };
             vec![Effect::McpSetupSubmit {
+                request_id: modal.begin_mcp_sign_in(&server_name),
                 agent_id: id,
                 session_id,
                 server_name,
@@ -943,6 +1067,63 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                 enabled,
             }]
         }
+        Action::RefreshModels => vec![Effect::RefreshModels { force: true }],
+        Action::AutoModeSetup => {
+            let guide = crate::slash::commands::auto_mode_setup::guide(
+                app.auto_mode_gate,
+                app.active_agent()
+                    .is_some_and(|agent| agent.session.is_auto()),
+                app.yolo_policy_block,
+            );
+            with_scrollback(app, |sb| {
+                super::queue::push_and_page_flip(
+                    sb,
+                    crate::scrollback::block::RenderBlock::system(guide),
+                )
+            });
+            vec![]
+        }
+        Action::SavePreset(slot) => {
+            let Some(agent) = app.active_agent() else {
+                return vec![];
+            };
+            let models = &agent.session.models;
+            let Some(id) = models.current_model_id_str() else {
+                app.show_toast("Pick a model with /model before saving a preset.");
+                return vec![];
+            };
+            let mode = match agent.session.permission_label() {
+                crate::app::actions::PermissionLabel::Ask
+                    if app.current_ui.permission_mode.as_deref() == Some("default") =>
+                {
+                    "default"
+                }
+                label => label.as_canonical(),
+            };
+            vec![Effect::SavePreset {
+                path: crate::slash::commands::provider::absolute_config_path(
+                    fuigo_shell::util::config::user_config_path(),
+                ),
+                slot,
+                preset: fuigo_shell::agent::config::Preset {
+                    model: id.to_owned(),
+                    effort: models
+                        .reasoning_effort
+                        .filter(|_| !models.reasoning_effort_options().is_empty())
+                        .map(|v| v.as_str().to_owned()),
+                    permission_mode: mode.into(),
+                },
+            }]
+        }
+        Action::ApplyPreset {
+            model_id,
+            effort,
+            mode,
+        } => {
+            let mut effects = dispatch(Action::SwitchModel { model_id, effort }, app);
+            effects.extend(dispatch(Action::SetPermissionMode(mode), app));
+            effects
+        }
         Action::NextModel => vec![],
         Action::SwitchModel { model_id, effort } => {
             let ActiveView::Agent(id) = app.active_view else {
@@ -969,6 +1150,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                         model_id: model_id.clone(),
                         effort,
                         prev_model_id: rollback_prev,
+                        source: take_switch_source("command"),
                     });
                 return if unchanged {
                     vec![]
@@ -986,6 +1168,8 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                 model_id,
                 effort,
                 prev_model_id: None,
+                source: take_switch_source("command"),
+                confirm_token: None,
             }]
         }
         Action::SetContextWindow { model_id, window } => {
@@ -1082,6 +1266,25 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::CancelTurnChoice(choice) => dispatch_cancel_turn_choice(app, choice),
         Action::KillBgTask(task_id) => dispatch_kill_bg_task(app, task_id),
         Action::KillSubagent(subagent_id) => dispatch_kill_subagent(app, subagent_id),
+        Action::ControlScheduler(control) => {
+            let ActiveView::Agent(agent_id) = app.active_view else {
+                return vec![];
+            };
+            let Some(session_id) = app
+                .agents
+                .get(&agent_id)
+                .and_then(|agent| agent.session.session_id.as_ref())
+            else {
+                return vec![];
+            };
+            vec![Effect::ControlScheduler {
+                agent_id,
+                request: fuigo_shell::extensions::task::SchedulerControlRequest {
+                    session_id: session_id.0.to_string(),
+                    control,
+                },
+            }]
+        }
         Action::CancelScheduledTask(task_id) => dispatch_cancel_scheduled_task(app, task_id),
         Action::DemoteToBackground => dispatch_demote_to_background(app),
         Action::RequestBundleStatus => vec![Effect::FetchBundleStatus],
@@ -1100,6 +1303,15 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::RenameSession { title } => dispatch_rename_session(app, title),
         Action::ResetSessionTitleToAuto => dispatch_reset_session_title(app),
         Action::ShowContextInfo => dispatch_show_context_info(app),
+        Action::ShowWorkingDiff => match (app.active_view, active_agent_session_id(app)) {
+            (ActiveView::Agent(agent_view_id), Some(session_id)) => {
+                vec![Effect::FetchWorkingDiff {
+                    agent_view_id,
+                    session_id,
+                }]
+            }
+            _ => vec![],
+        },
         Action::ShowUsage => dispatch_show_usage(app),
         Action::ManageBilling => dispatch_manage_billing(app),
         Action::ShowQueue => dispatch_show_queue(app),
@@ -1171,6 +1383,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::ToggleTimestamps => dispatch_toggle_timestamps(app),
         Action::SetYoloMode(v) => set_yolo_mode(app, v),
         Action::SetPermissionMode(kind) => set_permission_mode(app, kind),
+        Action::ImplementPlanInNewTab => dispatch_implement_plan_in_new_tab(app),
         Action::SetMultilineMode(v) => set_multiline_mode(app, v),
         Action::SetRenderMermaid(kind) => set_render_mermaid(app, kind),
         Action::SetCompactMode(v) => set_compact_mode(app, v),
@@ -1268,9 +1481,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::CancelPicker => dispatch_cancel_picker(app),
         Action::SignInSubscription(provider) => dispatch_sign_in_subscription(app, provider),
         Action::CancelSignIn => dispatch_cancel_sign_in(app),
-        Action::SignOutSubscription(provider) => {
-            vec![Effect::SubscriptionSignOut { provider }]
-        }
+        Action::SignOutSubscription(provider) => dispatch_sign_out_subscription(app, provider),
         Action::ProviderKeysPage => {
             app.invalidate_welcome_input();
             app.picker_page = crate::app::pending_menu::PickerPage::ProviderKeys;
@@ -1357,9 +1568,10 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::ForkAnswered {
             worktree,
             directive,
+            at_turn,
             persist_mode,
         } => {
-            let mut effects = dispatch_fork_resolved(app, worktree, directive);
+            let mut effects = dispatch_fork_resolved(app, worktree, directive, at_turn);
             apply_persist_worktree_mode(
                 &mut app.fork_worktree_mode,
                 &mut effects,
@@ -1418,6 +1630,20 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             model_id,
             effort,
         } => dispatch_agent_type_mismatch_answered(app, start_new, model_id, effort),
+        Action::ModelSwitchConfirmAnswered {
+            confirmed,
+            model_id,
+            effort,
+            confirm_token,
+            source,
+        } => super::session::lifecycle::dispatch_model_switch_confirm_answered(
+            app,
+            confirmed,
+            model_id,
+            effort,
+            confirm_token,
+            source,
+        ),
         Action::PersistMemoryFullscreen(fs) => {
             vec![Effect::PersistMemoryFullscreen { fullscreen: fs }]
         }
@@ -1451,7 +1677,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                 return vec![Effect::SendPrompt {
                     agent_id: id,
                     session_id,
-                    text: "/memory".to_string(),
+                    text: "/memory".into(),
                     prompt_id: uuid::Uuid::new_v4().to_string(),
                     skill_token_ranges: Vec::new(),
                 }];
@@ -1499,6 +1725,8 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             }
             vec![]
         }
+        Action::DashboardRemoteStop => super::dashboard::stop_remote(app),
+        Action::DashboardSearchPast => super::dashboard::search_past(app),
         Action::DashboardStop => dispatch_dashboard_stop(app),
         Action::DashboardDelete => dispatch_dashboard_delete(app),
         Action::DashboardCycleMode => {
@@ -1530,6 +1758,10 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         }
         Action::DashboardSelectPrev => {
             dispatch_dashboard_select(app, false);
+            vec![]
+        }
+        Action::DashboardSelectGroup { next } => {
+            super::dashboard::dispatch_dashboard_select_group(app, next);
             vec![]
         }
         Action::DashboardReorderUp => dispatch_dashboard_reorder(app, true),
@@ -1575,10 +1807,11 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             dispatch_dashboard_confirm_worktree(app, label)
         }
         Action::DashboardPermissionSelect {
+            input,
             row,
             request_id,
             option_id,
-        } => dispatch_dashboard_permission_select(app, row, request_id, option_id),
+        } => dispatch_dashboard_permission_select(app, row, request_id, option_id, input),
         Action::DashboardPermissionFollowup {
             row,
             request_id,
@@ -1667,13 +1900,22 @@ pub(super) fn dispatch_action_result(
     let Some(agent) = app.agents.get_mut(&agent_id) else {
         return vec![];
     };
+    let show_error = |agent: &mut crate::app::agent_view::AgentView, message: String| {
+        if let Some(ref mut modal) = agent.extensions_modal {
+            modal.pending_action = None;
+            modal.pending_entry_index = None;
+            modal.modal_message =
+                Some(crate::views::extensions_modal::ModalMessage::Error(message));
+        } else {
+            super::queue::push_and_page_flip(
+                &mut agent.scrollback,
+                crate::scrollback::block::RenderBlock::system(message),
+            );
+        }
+    };
     match result {
         Err(e) => {
-            if let Some(ref mut modal) = agent.extensions_modal {
-                modal.pending_action = None;
-                modal.pending_entry_index = None;
-                modal.modal_message = Some(crate::views::extensions_modal::ModalMessage::Error(e));
-            }
+            show_error(agent, e);
             vec![]
         }
         Ok(outcome) => match outcome.status {
@@ -1766,13 +2008,7 @@ pub(super) fn dispatch_action_result(
             | OutcomeStatus::NotFound
             | OutcomeStatus::InternalError
             | OutcomeStatus::Unsupported => {
-                if let Some(ref mut modal) = agent.extensions_modal {
-                    modal.pending_action = None;
-                    modal.pending_entry_index = None;
-                    modal.modal_message = Some(
-                        crate::views::extensions_modal::ModalMessage::Error(outcome.message),
-                    );
-                }
+                show_error(agent, outcome.message);
                 vec![]
             }
         },

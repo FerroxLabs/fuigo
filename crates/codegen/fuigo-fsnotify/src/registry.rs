@@ -24,7 +24,10 @@ static RUNTIME_HANDLE: OnceLock<Handle> = OnceLock::new();
 /// Process-wide registry of shared sources keyed by canonical watch path.
 /// Holds [`Weak`] refs so a watcher is torn down once its last subscriber
 /// (the last [`Arc`] returned by [`shared`]) is dropped.
-static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<FsEventSource>>>> = OnceLock::new();
+/// Canonical path plus whether the source is git-only.
+type Key = (PathBuf, bool);
+
+static REGISTRY: OnceLock<Mutex<HashMap<Key, Weak<FsEventSource>>>> = OnceLock::new();
 
 /// Monotonic count of OS watchers actually created by [`shared`] (cache miss).
 static WATCHERS_CREATED: AtomicU64 = AtomicU64::new(0);
@@ -74,7 +77,7 @@ pub fn set_runtime_handle(handle: Handle) {
     let _ = RUNTIME_HANDLE.set(handle);
 }
 
-fn registry() -> &'static Mutex<HashMap<PathBuf, Weak<FsEventSource>>> {
+fn registry() -> &'static Mutex<HashMap<Key, Weak<FsEventSource>>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -103,14 +106,14 @@ fn event_loop_handle() -> Result<Handle, FsNotifyError> {
 /// for the same directory is reused as-is regardless of the requested config.
 #[tracing::instrument(name = "fsnotify.watcher_install", skip_all)]
 pub fn shared(cwd: PathBuf, config: FsConfig) -> Result<Arc<FsEventSource>, FsNotifyError> {
-    let key = canonical_key(&cwd);
+    let key = (canonical_key(&cwd), config.git_only);
 
     // Fast path: an existing live watcher for this directory.
     {
         let mut map = registry().lock().unwrap_or_else(PoisonError::into_inner);
         map.retain(|_, w| w.strong_count() > 0);
         if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
-            record_reuse(&key, map.len());
+            record_reuse(&key.0, map.len());
             return Ok(existing);
         }
     }
@@ -125,11 +128,11 @@ pub fn shared(cwd: PathBuf, config: FsConfig) -> Result<Arc<FsEventSource>, FsNo
     // Another caller may have created the watcher while we were initializing;
     // prefer theirs and let ours drop (tearing down the redundant watcher).
     if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
-        record_reuse(&key, map.len());
+        record_reuse(&key.0, map.len());
         return Ok(existing);
     }
     map.insert(key.clone(), Arc::downgrade(&source));
-    record_create(&key, map.len());
+    record_create(&key.0, map.len());
     Ok(source)
 }
 

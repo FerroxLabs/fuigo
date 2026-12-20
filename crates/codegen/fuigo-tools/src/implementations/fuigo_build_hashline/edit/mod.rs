@@ -13,9 +13,10 @@ pub use types::{HashlineEditInput, HashlineEditOutput, HashlineOp};
 
 use super::config::HashlineSchemeParams;
 
+use crate::notification::types::{FileWritten, ToolNotificationHandle};
 use crate::types::requirements::{Expr, ToolRequirement};
 use crate::types::resources::{
-    Cwd, DisplayCwd, FileSystem, Params, PathNotFoundHints, display_cwd_or_cwd,
+    Cwd, DisplayCwd, FileSystem, NotificationHandle, Params, PathNotFoundHints, display_cwd_or_cwd,
 };
 use crate::types::tool::{ToolKind, ToolNamespace};
 
@@ -252,6 +253,9 @@ impl crate::types::tool_metadata::ToolMetadata for HashlineEditTool {
     fn requires_expr(&self) -> Expr<ToolRequirement> {
         Expr::True
     }
+    fn emitted_notifications(&self) -> &'static [&'static str] {
+        &["FileWritten"]
+    }
 }
 
 impl fuigo_tool_runtime::Tool for HashlineEditTool {
@@ -299,7 +303,8 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
             ));
         }
 
-        let (cwd, display_cwd, fs, scheme, hints_enabled) = {
+        let tool_call_id = ctx.call_id.as_str().to_owned();
+        let (cwd, display_cwd, fs, scheme, hints_enabled, notification_handle) = {
             let res = resources.lock().await;
             let cwd = match ctx.extensions.get::<fuigo_tool_runtime::Cwd>() {
                 Some(dir) => dir.0.clone(),
@@ -316,7 +321,17 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
                 .build_scheme()
                 .map_err(fuigo_tool_runtime::ToolError::invalid_arguments)?;
             let hints_enabled = res.get::<PathNotFoundHints>().is_some_and(|h| h.0);
-            (cwd, display_cwd, fs, scheme, hints_enabled)
+            let notification_handle = res
+                .get::<NotificationHandle>()
+                .map_or_else(ToolNotificationHandle::noop, |h| h.0.clone());
+            (
+                cwd,
+                display_cwd,
+                fs,
+                scheme,
+                hints_enabled,
+                notification_handle,
+            )
         };
 
         let display_dcwd = display_cwd_or_cwd(&cwd, display_cwd.as_deref());
@@ -353,25 +368,45 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
                     if input.edits.len() == 1
                         && let HashlineOp::Write { ref content } = input.edits[0]
                     {
-                        if let Err(e) = fs.write_file(&joined_path, content.as_bytes()).await {
-                            let display_path = display_dcwd.join(&input.file_path);
-                            return Ok(match e.io_error_kind() {
-                                Some(std::io::ErrorKind::NotFound) => {
-                                    Self::file_not_found(
-                                        &display_path,
-                                        &joined_path,
-                                        &cwd,
-                                        &display_dcwd,
-                                        hints_enabled,
-                                    )
-                                    .await
-                                }
-                                _ => crate::types::output::SearchReplaceOutput::InvalidInput(
-                                    format!("Failed to write file: {e}"),
-                                ),
-                            });
-                        }
+                        // Fable R5 M3: a canonicalize error is not proof the file is new (a slow file system, a
+                        // client's file system): it is new only when a read finds nothing there.
+                        let prior = crate::notification::types::PriorContent::from_read(
+                            fs.read_file(&joined_path).await,
+                        );
+                        let identity = match fs
+                            .write_file_identity(&joined_path, content.as_bytes())
+                            .await
+                        {
+                            Ok(identity) => identity,
+                            Err(e) => {
+                                let display_path = display_dcwd.join(&input.file_path);
+                                return Ok(match e.io_error_kind() {
+                                    Some(std::io::ErrorKind::NotFound) => {
+                                        Self::file_not_found(
+                                            &display_path,
+                                            &joined_path,
+                                            &cwd,
+                                            &display_dcwd,
+                                            hints_enabled,
+                                        )
+                                        .await
+                                    }
+                                    _ => crate::types::output::SearchReplaceOutput::InvalidInput(
+                                        format!("Failed to write file: {e}"),
+                                    ),
+                                });
+                            }
+                        };
                         let abs = crate::util::fs::canonicalize_with_timeout(joined_path).await;
+                        // Fable R4 M4: reported as the other file tools report a write, so a rewind restores it.
+                        notification_handle.send_file_written(FileWritten {
+                            tool_call_id: tool_call_id.clone(),
+                            absolute_path: abs.clone(),
+                            content: content.clone(),
+                            previous_content: prior.previous_content(),
+                            is_new_file: prior.is_new_file(),
+                            identity,
+                        });
                         let r = apply::apply_edits(content, &input.edits, &abs, &*scheme);
                         let edit_details = r.edit_details;
                         return Ok(to_search_replace(
@@ -449,27 +484,38 @@ impl fuigo_tool_runtime::Tool for HashlineEditTool {
 
         let apply_result = apply::apply_edits(&old_content, &input.edits, &path, &*scheme);
 
-        if let Some(ref new_content) = apply_result.new_content
-            && let Err(e) = fs.write_file(&path, new_content.as_bytes()).await
-        {
-            let err_output = HashlineEditOutput::Error(types::HashlineEditError {
-                error: types::HashlineEditErrorKind::IoError,
-                message: format!("Edits validated but failed to write file: {e}."),
-                requested_anchor: None,
-                current: None,
-                context: None,
-                context_start_line: None,
-                shifted_to: None,
-                shifted_anchor: None,
-                ambiguous_candidates: vec![],
-            });
-            return Ok(to_search_replace(
-                err_output,
-                &path,
-                &old_content,
-                None,
-                vec![],
-            ));
+        if let Some(ref new_content) = apply_result.new_content {
+            match fs.write_file_identity(&path, new_content.as_bytes()).await {
+                // Fable R4 M4: reported as the other file tools report a write, so a rewind restores it.
+                Ok(identity) => notification_handle.send_file_written(FileWritten {
+                    tool_call_id,
+                    absolute_path: path.clone(),
+                    content: new_content.clone(),
+                    previous_content: Some(old_content.clone()),
+                    is_new_file: false,
+                    identity,
+                }),
+                Err(e) => {
+                    let err_output = HashlineEditOutput::Error(types::HashlineEditError {
+                        error: types::HashlineEditErrorKind::IoError,
+                        message: format!("Edits validated but failed to write file: {e}."),
+                        requested_anchor: None,
+                        current: None,
+                        context: None,
+                        context_start_line: None,
+                        shifted_to: None,
+                        shifted_anchor: None,
+                        ambiguous_candidates: vec![],
+                    });
+                    return Ok(to_search_replace(
+                        err_output,
+                        &path,
+                        &old_content,
+                        None,
+                        vec![],
+                    ));
+                }
+            }
         }
 
         let edit_details = apply_result.edit_details;
@@ -582,6 +628,103 @@ mod tests {
             }
             other => panic!("Expected FileNotFound, got {:?}", other),
         }
+    }
+
+    /// R-65 (3), Fable R4 M4: an edit and a new file both report the write as the other file tools do (`FileWritten`
+    /// with the content before it and what the write left at the path), so a rewind restores them and an older tracked
+    /// edit of the same file still finds it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edits_and_new_files_report_the_write_with_its_identity() {
+        let tmp = TempDir::new().unwrap();
+        let original = "line1\nline2\n";
+        std::fs::write(tmp.path().join("test.txt"), original).unwrap();
+        let anchors = anchors_for(original);
+        for (file, op, previous) in [
+            (
+                "test.txt",
+                HashlineOp::InsertAfter {
+                    anchor: anchors[0].clone(),
+                    content: "inserted".to_owned(),
+                },
+                Some(original),
+            ),
+            (
+                "new.txt",
+                HashlineOp::Write {
+                    content: "fresh\n".to_owned(),
+                },
+                None,
+            ),
+        ] {
+            let (handle, mut rx) = ToolNotificationHandle::channel();
+            let mut resources = test_resources(tmp.path());
+            resources.insert(NotificationHandle(handle));
+            let input = HashlineEditInput {
+                file_path: file.to_string(),
+                edits: vec![op],
+            };
+            fuigo_tool_runtime::Tool::run(
+                &HashlineEditTool,
+                test_ctx(resources.into_shared()),
+                input,
+            )
+            .await
+            .unwrap();
+            let written = std::iter::from_fn(|| rx.try_recv().ok())
+                .find_map(|n| match n {
+                    crate::notification::ToolNotification::FileWritten(w) => Some(w),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{file}: a FileWritten notification"));
+            let path = tmp.path().join(file);
+            assert_eq!(written.previous_content.as_deref(), previous, "{file}");
+            assert_eq!(written.is_new_file, previous.is_none(), "{file}");
+            assert_eq!(
+                written.content,
+                std::fs::read_to_string(&path).unwrap(),
+                "{file}"
+            );
+            assert!(written.identity.is_some(), "{file}");
+            assert_eq!(
+                written.identity,
+                crate::notification::types::FileIdentity::of(&path),
+                "{file}"
+            );
+        }
+    }
+
+    /// Fable R5 M3: a whole-file write to a path the local disk cannot resolve (here a file only the tool's file system
+    /// holds, as with a client's file system) is not claimed as a new file: its content before the write is reported,
+    /// so a rewind writes it back instead of deleting it.
+    #[tokio::test]
+    async fn a_write_where_canonicalize_fails_reports_the_existing_file() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("remote.txt");
+        let fs = Arc::new(crate::computer::local::mock_fs::MockFs::new());
+        fs.set_file(&path, b"before\n").await;
+        let (handle, mut rx) = ToolNotificationHandle::channel();
+        let mut resources = test_resources(tmp.path());
+        resources.insert(FileSystem(fs.clone()));
+        resources.insert(NotificationHandle(handle));
+        let input = HashlineEditInput {
+            file_path: "remote.txt".to_string(),
+            edits: vec![HashlineOp::Write {
+                content: "after\n".to_owned(),
+            }],
+        };
+        fuigo_tool_runtime::Tool::run(&HashlineEditTool, test_ctx(resources.into_shared()), input)
+            .await
+            .unwrap();
+        assert_eq!(fs.get_file(&path).await.as_deref(), Some(&b"after\n"[..]));
+        let written = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|n| match n {
+                crate::notification::ToolNotification::FileWritten(w) => Some(w),
+                _ => None,
+            })
+            .expect("a FileWritten notification");
+        assert!(!written.is_new_file, "{written:?}");
+        assert_eq!(written.previous_content.as_deref(), Some("before\n"));
     }
 
     /// Integration: same-anchor insertions preserve request order on disk.

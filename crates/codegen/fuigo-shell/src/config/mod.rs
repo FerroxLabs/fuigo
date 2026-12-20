@@ -281,17 +281,59 @@ impl SubagentsConfig {
             }
         }
     }
+    pub const ENV_MAX_SPAWNS: &'static str = "FUIGO_SUBAGENTS_MAX_SPAWNS";
+    /// Spawns one session at depth >= 1 may make over its life (design F1 §3.4). Inert at the default depth of 1.
+    pub const DEFAULT_MAX_SPAWNS: u32 = 8;
+    /// Precedence: env > `[subagents] max_spawns_per_agent` > [`Self::DEFAULT_MAX_SPAWNS`]. An invalid or negative
+    /// value warns and falls through (R-18 g).
+    pub(crate) fn resolve_max_spawns(env: Option<&str>, config: Option<i64>) -> u32 {
+        let valid = |v: i64, source: &str| match u32::try_from(v) {
+            Ok(v) => Some(v),
+            Err(_) if v > 0 => Some(u32::MAX),
+            Err(_) => {
+                tracing::warn!(
+                    source,
+                    value = v,
+                    "negative subagents max_spawns_per_agent; ignoring"
+                );
+                None
+            }
+        };
+        let env = env.and_then(|raw| match raw.trim().parse::<i64>() {
+            Ok(v) => valid(v, Self::ENV_MAX_SPAWNS),
+            Err(_) => {
+                tracing::warn!(
+                    value = %raw,
+                    "invalid FUIGO_SUBAGENTS_MAX_SPAWNS (expected integer); ignoring"
+                );
+                None
+            }
+        });
+        env.or_else(|| config.and_then(|v| valid(v, "config.toml")))
+            .unwrap_or(Self::DEFAULT_MAX_SPAWNS)
+    }
+    /// [`Self::resolve_max_spawns`] from the process env and the effective config, read when a nested spawn is charged.
+    pub(crate) fn max_spawns_per_agent() -> u32 {
+        let config = load_effective_config().ok().and_then(|c| {
+            c.get("subagents")?
+                .get("max_spawns_per_agent")?
+                .as_integer()
+        });
+        Self::resolve_max_spawns(std::env::var(Self::ENV_MAX_SPAWNS).ok().as_deref(), config)
+    }
     pub const ENV_MAX_DEPTH: &'static str = "FUIGO_SUBAGENTS_MAX_DEPTH";
     pub const DEFAULT_MAX_DEPTH: u32 = 1;
-    /// Clamp to `1..=u32::MAX`. Values below 1 (including 0 and negatives) warn and become 1 so nesting is never accidentally disabled.
+    /// The clamp floor, kept apart from [`Self::DEFAULT_MAX_DEPTH`] so a later default change never rewrites an explicit 1.
+    pub const MIN_MAX_DEPTH: u32 = 1;
+    /// Clamp to `MIN_MAX_DEPTH..=u32::MAX`. Values below 1 (including 0 and negatives) warn and become 1 so the top-level session can always spawn.
     pub(crate) fn clamp_max_depth(raw: i64, source: &str) -> u32 {
-        if raw < i64::from(Self::DEFAULT_MAX_DEPTH) {
+        if raw < i64::from(Self::MIN_MAX_DEPTH) {
             tracing::warn!(
                 source,
                 value = raw,
                 "subagents max_depth < 1; clamping to 1"
             );
-            Self::DEFAULT_MAX_DEPTH
+            Self::MIN_MAX_DEPTH
         } else if raw > i64::from(u32::MAX) {
             tracing::warn!(
                 source,
@@ -1617,12 +1659,67 @@ fn route_bwrap_startup<T>(
         None => BwrapStartup::Continue,
     }
 }
+/// R-100 (1): run the bwrap plan that would re-exec Fuigo once, with `true` as the program. The cause when bwrap cannot
+/// set it up (its namespaces refused, a mount that fails), `None` when it can.
+#[cfg(target_os = "linux")]
+fn bwrap_preflight_failure(plan: &std::process::Command) -> Option<String> {
+    let mut probe = std::process::Command::new(plan.get_program());
+    probe
+        .args(
+            plan.get_args()
+                .take_while(|arg| *arg != std::ffi::OsStr::new("--")),
+        )
+        .args(["--", "true"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null());
+    for (key, value) in plan.get_envs() {
+        match value {
+            Some(value) => probe.env(key, value),
+            None => probe.env_remove(key),
+        };
+    }
+    match probe.output() {
+        Ok(output) if output.status.success() => None,
+        Ok(output) => Some(format!(
+            "bwrap could not start the sandbox ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Err(error) => Some(format!("bwrap could not run: {error}")),
+    }
+}
 /// The stderr line for the "sandbox unavailable" warning (`warning:` like the other startup warnings).
 pub(crate) fn sandbox_unavailable_stderr_line(warning: &str) -> String {
     format!(
         "warning: {}",
         fuigo_tty_utils::scrub_unsafe_display(warning, Some(' '))
     )
+}
+/// W-SEC-05 (R-46(4)): `permission.block_writes_outside_working_directories` stops only the writes Fuigo parses.
+pub(crate) const BLOCK_OUTSIDE_WITHOUT_SANDBOX: &str = "warning: shell and file-tool writes outside the working \
+     directories are blocked; other programs' writes need a sandbox profile";
+/// Set once the warning below has been given in this process.
+pub(crate) static BLOCK_OUTSIDE_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// The welcome-banner condition: the policy blocks outside writes and no sandbox profile confines the process.
+/// Computed from config here, never from [`BLOCK_OUTSIDE_WARNED`]: the pager assembles its welcome warnings before
+/// the session spawns (spawn.rs sets that flag later).
+pub async fn block_outside_without_sandbox_now(cwd: &std::path::Path) -> bool {
+    let trusted = crate::agent::folder_trust::project_scope_allowed(cwd);
+    fuigo_workspace::permission::resolution::resolve_permission_config_with_fallback(cwd, trusted)
+        .await
+        .is_some_and(|c| c.block_writes_outside)
+        && fuigo_sandbox::requested_confinement_profile().is_none()
+}
+/// The warning for a session whose policy blocks outside writes while no sandbox profile confines the process, the
+/// first time only (`warned` records it); warn, don't refuse.
+pub(crate) fn block_outside_without_sandbox_warning(
+    block_outside: bool,
+    confined: bool,
+    warned: &std::sync::atomic::AtomicBool,
+) -> Option<&'static str> {
+    (block_outside && !confined && !warned.swap(true, std::sync::atomic::Ordering::Relaxed))
+        .then_some(BLOCK_OUTSIDE_WITHOUT_SANDBOX)
 }
 /// The stderr line for `fuigo wrap` (which returns before `apply_sandbox` and runs its command unsandboxed) for `profile`.
 /// `None` off Windows and for profile `off`.
@@ -1643,6 +1740,115 @@ pub fn wrap_sandbox_warning_line() -> Option<String> {
         .and_then(|v| v.get("sandbox")?.get("profile")?.as_str());
     let resolved = config.resolve_profile(None, profile_req);
     wrap_sandbox_warning_line_for(&resolved.value, true)
+}
+/// The startup profile after aliases and shadowing (`ProfileName::selected`) for every profile; only names that can
+/// change read the sandbox config.
+pub(crate) fn select_startup_profile(
+    profile: fuigo_sandbox::ProfileName,
+    workspace: &std::path::Path,
+) -> fuigo_sandbox::ProfileName {
+    use fuigo_sandbox::ProfileName;
+    if !matches!(profile, ProfileName::Minimal | ProfileName::Custom(_)) {
+        return profile;
+    }
+    profile
+        .selected(&fuigo_sandbox::load_sandbox_config(workspace))
+        .into_owned()
+}
+/// SEC/SANDBOX-SW (R-70(a)): what `permission.block_writes_outside_working_directories` does to the startup profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockOutsideSwitch {
+    /// The profile stays as resolved.
+    Keep,
+    /// The flag is on and no profile was chosen: start the built-in `workspace` profile.
+    Engage,
+    /// The flag is on and `off` was chosen explicitly: a choice, kept with a warning.
+    KeepExplicitOff,
+}
+/// The switch only replaces an `off` nobody chose (the built-in default); any chosen profile, `off` included, is kept.
+pub(crate) fn block_outside_switch(
+    profile: &fuigo_sandbox::ProfileName,
+    profile_is_default: bool,
+    block_outside: bool,
+) -> BlockOutsideSwitch {
+    match (block_outside, profile, profile_is_default) {
+        (true, fuigo_sandbox::ProfileName::Off, true) => BlockOutsideSwitch::Engage,
+        (true, fuigo_sandbox::ProfileName::Off, false) => BlockOutsideSwitch::KeepExplicitOff,
+        _ => BlockOutsideSwitch::Keep,
+    }
+}
+/// The startup profile after the switch, and what a new session saves (SEC/SANDBOX-RS, R-90). The saved profile is
+/// taken BEFORE the switch: under it, the unchosen `off`, never `workspace`, so a resume runs the switch again (git-root
+/// writes, warn-not-quit), and an explicit `off` stays a choice.
+pub(crate) fn startup_profile(
+    resolved: fuigo_sandbox::ProfileName,
+    profile_is_default: bool,
+    block_outside: bool,
+) -> (
+    BlockOutsideSwitch,
+    fuigo_sandbox::ProfileName,
+    (String, bool),
+) {
+    let switch = block_outside_switch(&resolved, profile_is_default, block_outside);
+    let stamp = (resolved.to_string(), !profile_is_default);
+    let profile = match switch {
+        BlockOutsideSwitch::Engage => fuigo_sandbox::ProfileName::Workspace,
+        BlockOutsideSwitch::KeepExplicitOff | BlockOutsideSwitch::Keep => resolved,
+    };
+    (switch, profile, stamp)
+}
+/// Whether `permission.block_writes_outside_working_directories` is on for `workspace` (the switch's own reading).
+pub(crate) fn block_outside_switch_on(workspace: &std::path::Path) -> bool {
+    block_outside_switch_inputs(workspace).0
+}
+pub(crate) const BLOCK_OUTSIDE_SWITCH_ON: &str = "note: permission.block_writes_outside_working_directories is on, \
+     so Fuigo started the sandbox's workspace profile: writes are fenced to the working directories, the git root, \
+     the extra roots, Fuigo's home and temp. Leader mode is off while it is active.";
+pub(crate) const BLOCK_OUTSIDE_EXPLICIT_OFF: &str = "warning: permission.block_writes_outside_working_directories \
+     is on but the sandbox profile is set to off, so no sandbox runs: only the shell and file-tool writes Fuigo parses \
+     are blocked.";
+pub(crate) const BLOCK_OUTSIDE_SWITCH_UNAPPLIED: &str = "The workspace sandbox that \
+     permission.block_writes_outside_working_directories turned on is not fully in effect; Fuigo keeps running and \
+     still blocks the shell and file-tool writes it parses.";
+/// A required sandbox protection is missing: refuse to start, unless the profile came from the block-outside switch,
+/// which warns on stderr and in the banner and keeps running (R-70(a): never quit).
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn refuse_or_warn(switched: bool, cause: &str, refusal: String) {
+    if switched {
+        fuigo_sandbox::warn_once(
+            "block-outside-switch-unapplied".into(),
+            format!("warning: {cause}. {BLOCK_OUTSIDE_SWITCH_UNAPPLIED}"),
+        );
+        return;
+    }
+    fuigo_tty_utils::cli_eprintln!("{refusal}");
+    std::process::exit(1);
+}
+/// `workflows.advisor_model`: the model `second-opinion` asks. It receives the conversation, so no project file sets it:
+/// the effective config has no project layer, and `FUIGO_CONFIG` is confined to an allowlist without this key.
+pub(crate) fn workflows_advisor_model() -> Option<String> {
+    let config = load_effective_config().ok()?;
+    let model = config.get("workflows")?.get("advisor_model")?.as_str()?;
+    let model = model.trim();
+    (!model.is_empty()).then(|| model.to_owned())
+}
+/// The switch's inputs: the flag, and its extra roots from SEC/PERM's resolver (R-115(1)), resolved only when it is on.
+/// shortcut: the flag reads only the Fuigo config key from the effective config (the Claude settings and managed flag
+/// reach the strict check, not the switch); upgrade it to SEC/PERM's `block_writes_outside` when a ruling asks.
+fn block_outside_switch_inputs(workspace: &std::path::Path) -> (bool, Vec<std::path::PathBuf>) {
+    let on = load_effective_config().ok().is_some_and(|config| {
+        config
+            .get("permission")
+            .and_then(|p| p.get("block_writes_outside_working_directories"))
+            .and_then(toml::Value::as_bool)
+            == Some(true)
+    });
+    let roots = if on {
+        fuigo_workspace::permission::resolution::block_outside_extra_roots(workspace)
+    } else {
+        Vec::new()
+    };
+    (on, roots)
 }
 /// Resolve sandbox profile and apply OS-level enforcement. Called once at startup.
 ///
@@ -1677,22 +1883,49 @@ pub fn apply_sandbox(
         );
         fuigo_sandbox::ProfileName::Off
     });
-    fuigo_sandbox::set_configured_profile(&resolved.value);
-    // A profile is set but this platform or build cannot enforce it: say so on stderr at every start (headless included).
-    if let Some(warning) = fuigo_sandbox::unavailable_warning() {
-        fuigo_tty_utils::cli_eprintln!("{}", sandbox_unavailable_stderr_line(&warning));
-    }
     let workspace = cwd
         .and_then(|p| dunce::canonicalize(p).ok())
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let sandbox_profile = if sandbox_profile == fuigo_sandbox::ProfileName::Minimal {
-        sandbox_profile
-            .selected(&fuigo_sandbox::load_sandbox_config(&workspace))
-            .into_owned()
-    } else {
-        sandbox_profile
-    };
+    let sandbox_profile = select_startup_profile(sandbox_profile, &workspace);
+    let (block_outside, extra_roots) = block_outside_switch_inputs(&workspace);
+    // A resumed session's saved profile that nobody chose stays unchosen (R-90), so its new sessions save it that way.
+    let profile_is_default = resolved.source == crate::agent::config::ConfigSource::Default
+        || (cli_profile.is_some()
+            && resolved.source != crate::agent::config::ConfigSource::Requirement
+            && crate::session::persistence::resumed_pin_is_default());
+    let (switch, sandbox_profile, (stamp, stamp_explicit)) =
+        startup_profile(sandbox_profile, profile_is_default, block_outside);
+    fuigo_sandbox::set_session_profile_stamp(stamp, stamp_explicit);
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        allow(unused_variables)
+    )]
+    let switched = switch == BlockOutsideSwitch::Engage;
+    match switch {
+        BlockOutsideSwitch::Engage => {
+            let mut roots = extra_roots;
+            roots.extend(fuigo_workspace::session::git::find_git_root_from_path(&workspace).ok());
+            fuigo_sandbox::set_switch_write_roots(roots);
+            fuigo_sandbox::warn_once(
+                "block-outside-switch".into(),
+                BLOCK_OUTSIDE_SWITCH_ON.into(),
+            );
+        }
+        BlockOutsideSwitch::KeepExplicitOff => {
+            fuigo_sandbox::warn_once(
+                "block-outside-explicit-off".into(),
+                BLOCK_OUTSIDE_EXPLICIT_OFF.into(),
+            );
+        }
+        BlockOutsideSwitch::Keep => {}
+    }
+    // The selected name, so an alias (`disabled`, `enabled`) is recorded as what it means (W-SEC-02/03).
+    fuigo_sandbox::set_configured_profile(sandbox_profile.to_string());
+    // A profile is set but this platform or build cannot enforce it: say so on stderr at every start (headless included).
+    if let Some(warning) = fuigo_sandbox::unavailable_warning() {
+        fuigo_tty_utils::cli_eprintln!("{}", sandbox_unavailable_stderr_line(&warning));
+    }
     fuigo_sandbox::set_confinement_root(&workspace);
     #[cfg(target_os = "linux")]
     let requires_read_deny = fuigo_sandbox::requires_read_deny(&sandbox_profile, &workspace);
@@ -1715,26 +1948,33 @@ pub fn apply_sandbox(
     #[cfg(target_os = "linux")]
     {
         let refuse_unprotected = |cause: &str| {
-            fuigo_tty_utils::cli_eprintln!(
-                "error: this sandbox could not enforce its deny list or read-only launch folder on Linux: \
-                 {} Refusing to start with denied paths unprotected.",
-                fuigo_tty_utils::untrusted(&cause)
+            refuse_or_warn(
+                switched,
+                cause,
+                format!(
+                    "error: this sandbox could not enforce its deny list or read-only launch folder on Linux: \
+                     {} Refusing to start with denied paths unprotected.",
+                    fuigo_tty_utils::untrusted(&cause)
+                ),
             );
         };
-        let command = fuigo_sandbox::bwrap_reexec_for_profile(&sandbox_profile, &workspace);
+        let mut command = fuigo_sandbox::bwrap_reexec_for_profile(&sandbox_profile, &workspace);
+        // R-100 (1): the exec replaces Fuigo, so a switch-engaged profile first probes the same plan; a host that refuses
+        // bwrap its namespaces then warns and keeps running. A chosen profile keeps today's exec.
+        if switched && let Some(cause) = command.as_ref().and_then(bwrap_preflight_failure) {
+            refuse_unprotected(&cause);
+            command = None;
+        }
         match route_bwrap_startup(command, fuigo_sandbox::is_inside_bwrap(), requires_bwrap) {
-            BwrapStartup::ReexecRequired(mut cmd) => {
-                use std::os::unix::process::CommandExt;
-                let err = cmd.exec();
+            BwrapStartup::ReexecRequired(cmd) => {
+                let err = crate::auth::launch::exec_bwrap(cmd);
                 refuse_unprotected(&format!(
                     "bwrap exec failed: {err}. Install bubblewrap with \
                      `apt install -y bubblewrap`."
                 ));
-                std::process::exit(1);
             }
-            BwrapStartup::ReexecOptional(mut cmd) => {
-                use std::os::unix::process::CommandExt;
-                let err = cmd.exec();
+            BwrapStartup::ReexecOptional(cmd) => {
+                let err = crate::auth::launch::exec_bwrap(cmd);
                 fuigo_tty_utils::cli_eprintln!(
                     "WARNING: bwrap exec failed: {}. \
                      Falling back to Landlock sandbox. \
@@ -1752,37 +1992,46 @@ pub fn apply_sandbox(
                             )
                         })
                 {
-                    fuigo_tty_utils::cli_eprintln!(
-                        "error: sandbox reports bwrap but required hook write-deny \
-                         mounts are missing or writable ({}); refusing to start \
-                         (possible __FUIGO_INSIDE_BWRAP spoof)",
-                        fuigo_tty_utils::untrusted(&e)
+                    refuse_or_warn(
+                        switched,
+                        "the hook write-deny mounts are not in effect",
+                        format!(
+                            "error: sandbox reports bwrap but required hook write-deny \
+                             mounts are missing or writable ({}); refusing to start \
+                             (possible __FUIGO_INSIDE_BWRAP spoof)",
+                            fuigo_tty_utils::untrusted(&e)
+                        ),
                     );
-                    std::process::exit(1);
                 }
                 if requires_read_deny
                     && let Err(e) =
                         fuigo_sandbox::verify_read_deny_enforced(&sandbox_profile, &workspace)
                 {
-                    fuigo_tty_utils::cli_eprintln!(
-                        "error: sandbox reports bwrap but required read-deny mounts \
-                         are not in effect ({}); refusing to start \
-                         (possible __FUIGO_INSIDE_BWRAP spoof)",
-                        fuigo_tty_utils::untrusted(&e)
+                    refuse_or_warn(
+                        switched,
+                        "the read-deny mounts are not in effect",
+                        format!(
+                            "error: sandbox reports bwrap but required read-deny mounts \
+                             are not in effect ({}); refusing to start \
+                             (possible __FUIGO_INSIDE_BWRAP spoof)",
+                            fuigo_tty_utils::untrusted(&e)
+                        ),
                     );
-                    std::process::exit(1);
                 }
                 if requires_data_write_deny
                     && let Err(e) =
                         fuigo_sandbox::verify_data_write_deny_enforced(&sandbox_profile, &workspace)
                 {
-                    fuigo_tty_utils::cli_eprintln!(
-                        "error: sandbox reports bwrap but the required /data write-deny \
-                         mount is not in effect ({}); refusing to start \
-                         (possible __FUIGO_INSIDE_BWRAP spoof)",
-                        fuigo_tty_utils::untrusted(&e)
+                    refuse_or_warn(
+                        switched,
+                        "the /data write-deny mount is not in effect",
+                        format!(
+                            "error: sandbox reports bwrap but the required /data write-deny \
+                             mount is not in effect ({}); refusing to start \
+                             (possible __FUIGO_INSIDE_BWRAP spoof)",
+                            fuigo_tty_utils::untrusted(&e)
+                        ),
                     );
-                    std::process::exit(1);
                 }
             }
             BwrapStartup::Refuse => {
@@ -1790,7 +2039,6 @@ pub fn apply_sandbox(
                     "the required bwrap plan could not be prepared; see the error above \
                      for the specific cause.",
                 );
-                std::process::exit(1);
             }
             BwrapStartup::Continue => {}
         }
@@ -1813,13 +2061,16 @@ pub fn apply_sandbox(
         {
             let unappliable = requires_protection && !sandbox.is_applied();
             if unappliable {
-                fuigo_tty_utils::cli_eprintln!(
-                    "error: could not apply the '{}' sandbox profile; see the \
-                     warning above for the cause. Refusing to start with its \
-                     protections missing.",
-                    fuigo_tty_utils::untrusted(&sandbox.profile())
+                refuse_or_warn(
+                    switched,
+                    "the profile could not be applied",
+                    format!(
+                        "error: could not apply the '{}' sandbox profile; see the \
+                         warning above for the cause. Refusing to start with its \
+                         protections missing.",
+                        fuigo_tty_utils::untrusted(&sandbox.profile())
+                    ),
                 );
-                std::process::exit(1);
             }
             #[cfg(target_os = "linux")]
             if requires_hook_write_deny
@@ -1828,12 +2079,15 @@ pub fn apply_sandbox(
                     fuigo_sandbox::verify_git_write_deny_enforced(sandbox.profile(), &workspace)
                 })
             {
-                fuigo_tty_utils::cli_eprintln!(
-                    "error: required hook write-deny mounts not verified after apply ({}); \
-                     refusing to start",
-                    fuigo_tty_utils::untrusted(&e)
+                refuse_or_warn(
+                    switched,
+                    "the hook write-deny mounts were not verified after apply",
+                    format!(
+                        "error: required hook write-deny mounts not verified after apply ({}); \
+                         refusing to start",
+                        fuigo_tty_utils::untrusted(&e)
+                    ),
                 );
-                std::process::exit(1);
             }
         }
         sandbox.install();

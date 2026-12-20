@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use fuigo_tools::implementations::fuigo_build::task::backend::{ChannelBackend, SubagentBackend};
 use fuigo_tools::implementations::fuigo_build::task::types::{
-    ModelOverrideProvenance, SubagentCancelRequest, SubagentCancelTarget, SubagentEvent,
-    SubagentOwner, SubagentRequest, SubagentRuntimeOverrides,
+    ChildGuard, ModelOverrideProvenance, RunKind, RunRef, SubagentCancelRequest,
+    SubagentCancelTarget, SubagentEvent, SubagentOwner, SubagentRequest, SubagentRuntimeOverrides,
 };
 use fuigo_workflow::{AgentOpts, AgentResult, BudgetState, HostError, WorkflowHostRequest};
 use tokio::sync::{mpsc, oneshot};
@@ -16,7 +16,7 @@ use super::notify::WorkflowNotifySender;
 use super::schema_contract::{
     SCHEMA_CONTRACT_RETRIES, compile_contract_schema, contract_prompt, validate_contract_output,
 };
-use super::tracker::WorkflowTracker;
+use super::tracker::{WorkflowRunState, WorkflowTracker};
 
 pub(crate) const WORKFLOW_MAX_AGENT_RUNS: u32 =
     (fuigo_workflow::MAX_AGENT_BUDGET as u32) * (SCHEMA_CONTRACT_RETRIES + 1);
@@ -70,6 +70,8 @@ pub(crate) struct WorkflowAgentStats {
 }
 
 pub(crate) struct WorkflowHostParams {
+    pub limit: Arc<parking_lot::Mutex<Option<super::tracker::LimitPause>>>,
+    pub resume: Option<(super::tracker::LimitPause, Option<String>)>,
     pub run_id: String,
     /// Agents this run keeps live at once; wider fan-outs queue in order.
     pub max_concurrent_agents: usize,
@@ -84,7 +86,8 @@ pub(crate) struct WorkflowHostParams {
     pub parent_session_id: String,
     /// Design A7: the launching turn's client prompt, carried to every agent the run spawns.
     pub origin_prompt_id: Option<String>,
-    pub allow_fork_context: bool,
+    /// See [`super::tracker::WorkflowRunState::builtin`].
+    pub builtin: Option<String>,
     pub effort: Option<fuigo_sampling_types::ReasoningEffort>,
     pub templates: std::collections::HashMap<String, String>,
     pub telemetry: TelemetryHook,
@@ -259,10 +262,10 @@ impl HostService {
                 };
                 let _ = reply.send(result);
             }
-            WorkflowHostRequest::SpawnAgent { opts, reply } => {
+            WorkflowHostRequest::SpawnAgent { seq, opts, reply } => {
                 let svc = self.clone();
                 tokio::spawn(async move {
-                    let result = svc.spawn_agent(opts).await;
+                    let result = svc.spawn_agent(seq, opts).await;
                     let _ = reply.send(result);
                 });
             }
@@ -433,7 +436,17 @@ impl HostService {
         }
     }
 
-    async fn spawn_agent(&self, mut opts: AgentOpts) -> Result<AgentResult, HostError> {
+    /// Waits for the durable write of a recorded `seq -> child` (design F1 §3.2). Awaited before every
+    /// `backend.spawn`, so an acked entry precedes each dispatch; a failure means nothing was dispatched.
+    async fn ack_dispatched(&self, state: &WorkflowRunState) -> Result<(), HostError> {
+        self.params.store.persist_ack(state).await.map_err(|error| {
+            HostError::NotDispatched(format!(
+                "workflow agent dispatch record could not be persisted: {error}"
+            ))
+        })
+    }
+
+    async fn spawn_agent(&self, seq: u64, mut opts: AgentOpts) -> Result<AgentResult, HostError> {
         if self.params.cancel.is_cancelled() {
             return Err(HostError::Cancelled);
         }
@@ -442,7 +455,14 @@ impl HostService {
                 "agent prompt exceeds {WORKFLOW_MAX_AGENT_PROMPT_BYTES} bytes"
             )));
         }
-        if opts.fork_context && !self.params.allow_fork_context {
+        let previous = self.params.resume.as_ref();
+        let failover = previous.filter(|(pause, target)| {
+            pause.seq == seq && target.is_some() && opts.resume_from.is_some()
+        });
+        if let Some((_, target)) = failover {
+            opts.model.clone_from(target);
+        }
+        if opts.fork_context && self.params.builtin.is_none() {
             return Err(HostError::Unsupported(
                 "fork_context is restricted to built-in workflows".into(),
             ));
@@ -536,9 +556,19 @@ impl HostService {
             finished: false,
         };
         let cancel_token = CancellationToken::new();
+        let child_guard = match self.params.builtin.as_deref() {
+            Some("best-of-n") | None if opts.isolation_worktree => Some(ChildGuard::StayInWorktree),
+            Some("best-of-n" | "second-opinion") => Some(ChildGuard::ReadFiles),
+            None if capability_mode == Some(fuigo_tool_types::SubagentCapabilityMode::ReadOnly) => {
+                Some(ChildGuard::ReadFiles)
+            }
+            _ => None,
+        };
 
         let spawn_once =
             |child_id: String, prompt: String, resume_from: Option<String>, fork_context: bool| {
+                // A schema correction already resumes the approved model.
+                let failover = failover.filter(|_| child_id == id);
                 SubagentRequest {
                     id: child_id,
                     prompt,
@@ -549,10 +579,17 @@ impl HostService {
                     resume_from,
                     cwd: None,
                     runtime_overrides: SubagentRuntimeOverrides {
+                        child_guard,
+                        run: Some(RunRef::new(RunKind::Workflow, &self.params.run_id)),
                         model: opts.model.clone(),
                         reasoning_effort: reasoning_effort.map(|effort| effort.to_string()),
                         output_token_budget: None,
-                        model_override_provenance: ModelOverrideProvenance::Tool,
+                        failover_from: failover.map(|(pause, _)| pause.hit.clone()),
+                        model_override_provenance: if failover.is_some() {
+                            ModelOverrideProvenance::LimitFailover
+                        } else {
+                            ModelOverrideProvenance::Tool
+                        },
                         capability_mode,
                         isolation,
                         output_schema: None,
@@ -593,6 +630,46 @@ impl HostService {
                 row.rebind(&retry_id);
                 retry_id
             };
+            // Nothing to ack for a legacy run. The wait races the run's stop like every other host wait, so a
+            // stalled write cannot wedge a pause (P38).
+            let recorded =
+                self.params
+                    .tracker
+                    .lock()
+                    .record_dispatched(&self.params.run_id, seq, &child_id);
+            let acked = match &recorded {
+                None => Ok(()),
+                Some((state, _)) => tokio::select! {
+                    biased;
+                    _ = self.params.cancel.cancelled() => Err(HostError::Cancelled),
+                    acked = self.ack_dispatched(state) => acked,
+                },
+            };
+            if let Err(error) = acked {
+                // R-53: `NotDispatched` only when no attempt of this call ever dispatched. A contract retry or a
+                // resumed child has an earlier acked child at this seq, so the call is an effect-bearing failure.
+                let error = match error {
+                    HostError::NotDispatched(message) if matches!(recorded, Some((_, Some(_)))) => {
+                        HostError::Failed(message)
+                    }
+                    error => error,
+                };
+                // This attempt dispatched nothing: put the seq's record back as it was (R-12(a)).
+                if let Some((_, previous)) = recorded {
+                    self.params.tracker.lock().restore_dispatched(
+                        &self.params.run_id,
+                        seq,
+                        previous,
+                    );
+                }
+                let state = if matches!(error, HostError::Cancelled) {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
+                row.finish(state, total_tokens, total_duration);
+                return Err(error);
+            }
             let request = spawn_once(
                 child_id.clone(),
                 next_prompt.clone(),
@@ -634,6 +711,44 @@ impl HostService {
                 return Err(HostError::Cancelled);
             }
 
+            let hit = if result.failover_refused
+                && let Some((pause, _)) = failover
+            {
+                self.params.tracker.lock().restore_dispatched(
+                    &self.params.run_id,
+                    seq,
+                    opts.resume_from.clone(),
+                );
+                Some(pause.hit.clone())
+            } else {
+                result.limit.clone().filter(|hit| {
+                    hit.reset_at.is_some() || hit.kind == crate::sampling::LimitKind::Usage
+                })
+            };
+            if let Some(hit) = hit {
+                row.finish("paused", total_tokens, total_duration);
+                let mut pause = super::tracker::LimitPause {
+                    seq,
+                    hit,
+                    paused_at_ms: chrono::Utc::now().timestamp_millis(),
+                    tried_failover: failover.is_some()
+                        || previous.is_some_and(|(p, _)| p.seq == seq && p.tried_failover),
+                    auto_resumes: previous.map_or(0, |(p, _)| p.auto_resumes + 1),
+                    switch_refused: result.failover_refused,
+                };
+                let mut pending = self.params.limit.lock();
+                if let Some(other) = pending.take() {
+                    // One batch resumes together, at the last known reset or manually if any is unknown.
+                    if other.hit.reset_at.is_none()
+                        || (pause.hit.reset_at.is_some() && other.hit.reset_at > pause.hit.reset_at)
+                    {
+                        pause = other;
+                    }
+                    pause.tried_failover = true;
+                }
+                *pending = Some(pause);
+                return Err(HostError::Limited);
+            }
             if result.backgrounded {
                 row.finish("failed", total_tokens, total_duration);
                 self.tick();
@@ -698,6 +813,15 @@ impl HostService {
         );
         self.tick();
 
+        let worktree = result
+            .worktree_path
+            .clone()
+            .filter(|_| opts.isolation_worktree);
+        let diff_stat = match &worktree {
+            Some(worktree) => worktree_diff_stat(&self.params.cwd, Path::new(worktree)).await,
+            None => None,
+        };
+
         Ok(AgentResult {
             agent_id: id,
             success: result.success,
@@ -705,6 +829,8 @@ impl HostService {
             cancelled: result.cancelled,
             tokens_used: total_tokens,
             duration_ms: total_duration,
+            worktree,
+            diff_stat,
         })
     }
 
@@ -954,7 +1080,6 @@ impl HostService {
     }
 
     async fn git_diff_since(&self, commit: &str) -> Result<String, HostError> {
-        const DIFF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
         const DIFF_CAP_BYTES: usize = 256 * 1024;
 
         if commit.is_empty() || !commit.chars().all(|c| c.is_ascii_alphanumeric()) {
@@ -962,40 +1087,154 @@ impl HostService {
                 "git_diff_since expects a commit hash, got: {commit}"
             )));
         }
-
-        // Untrusted folder: no git runs; the diff reads as failed.
-        let mut cmd = tokio::process::Command::from(
-            fuigo_tty_utils::git_command_in(&self.params.cwd)
-                .map_err(|e| HostError::Failed(format!("git diff: {e}")))?,
-        );
-        cmd.arg("diff")
-            .arg(commit)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-
-        let output = tokio::time::timeout(DIFF_TIMEOUT, cmd.output())
-            .await
-            .map_err(|_| HostError::Failed("git diff timed out".into()))?
-            .map_err(|e| HostError::Failed(format!("git diff: {e}")))?;
-
-        if !output.status.success() {
-            return Err(HostError::Failed(format!(
-                "git diff exited with {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-        let mut text = String::from_utf8_lossy(&output.stdout).to_string();
-        if text.len() > DIFF_CAP_BYTES {
-            let mut end = DIFF_CAP_BYTES;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.truncate(end);
-            text.push_str("\n… [diff truncated]");
-        }
+        let mut text = git_text(&self.params.cwd, &["diff", commit]).await?;
+        cap_diff(&mut text, DIFF_CAP_BYTES);
         Ok(text)
+    }
+}
+
+/// The files an isolated agent changed. Its worktree starts as a copy of the launching checkout, uncommitted work
+/// included, so a file that still equals the checkout's is not the agent's change.
+async fn worktree_diff_stat(cwd: &Path, worktree: &Path) -> Option<String> {
+    const STAT_CAP_BYTES: usize = 16 * 1024;
+
+    let source = super::registry::project_root(cwd);
+    // Both trees against one commit, so an edit of the user's that the agent took back is a change too.
+    let listed = async {
+        let base = git_text(&source, &["rev-parse", "HEAD"]).await?;
+        let numstat = [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--numstat",
+            "-z",
+            base.trim(),
+            "--",
+        ];
+        let others = ["ls-files", "--others", "--exclude-standard", "-z"];
+        Ok::<_, HostError>([
+            git_text(worktree, &numstat).await?,
+            git_text(worktree, &others).await?,
+            git_text(&source, &numstat).await?,
+            git_text(&source, &others).await?,
+        ])
+    };
+    let [tracked, untracked, user_tracked, user_untracked] = match listed.await {
+        Ok(listed) => listed,
+        Err(error) => {
+            tracing::debug!(%error, worktree = %worktree.display(), "no diff stat for workflow agent");
+            return None;
+        }
+    };
+    let worktree = worktree.to_path_buf();
+    let mut stat = tokio::task::spawn_blocking(move || {
+        let path_of = |row: &'_ str| row.splitn(3, '\t').nth(2).unwrap_or_default().to_owned();
+        let tracked = tracked
+            .split_terminator('\0')
+            .map(|row| (row.to_owned(), path_of(row)));
+        let untracked = untracked
+            .split_terminator('\0')
+            .map(|path| (format!("new\t0\t{path}"), path.to_owned()));
+        let user_edits = user_tracked
+            .split_terminator('\0')
+            .map(path_of)
+            .chain(user_untracked.split_terminator('\0').map(str::to_owned))
+            .map(|path| (format!("undone\t0\t{path}"), path));
+        let mut seen = std::collections::HashSet::new();
+        tracked
+            .chain(untracked)
+            .chain(user_edits)
+            .filter(|(_, path)| seen.insert(path.clone()))
+            .filter(|(_, path)| !same_file(&worktree.join(path), &source.join(path)))
+            .map(|(row, _)| row.replace('\n', "\\n"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+    .await
+    .ok()?;
+    cap_diff(&mut stat, STAT_CAP_BYTES);
+    Some(stat)
+}
+
+/// Run a read-only git command in `dir`. Untrusted folder: no git runs; it reads as failed.
+async fn git_text(dir: &Path, args: &[&str]) -> Result<String, HostError> {
+    const GIT_TIMEOUT: Duration = Duration::from_secs(20);
+
+    let verb = args.first().copied().unwrap_or_default();
+    let mut cmd = tokio::process::Command::from(
+        fuigo_tty_utils::git_command_in(dir)
+            .map_err(|e| HostError::Failed(format!("git {verb}: {e}")))?,
+    );
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let output = tokio::time::timeout(GIT_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| HostError::Failed(format!("git {verb} timed out")))?
+        .map_err(|e| HostError::Failed(format!("git {verb}: {e}")))?;
+
+    if !output.status.success() {
+        return Err(HostError::Failed(format!(
+            "git {verb} exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn cap_diff(text: &mut String, max: usize) {
+    if text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str("\n… [diff truncated]");
+    }
+}
+
+/// Same kind, mode and content. Links are compared as links: an agent can point one at an endless file.
+fn same_file(left: &Path, right: &Path) -> bool {
+    match (
+        std::fs::symlink_metadata(left),
+        std::fs::symlink_metadata(right),
+    ) {
+        (Ok(l), Ok(r)) if l.is_symlink() && r.is_symlink() => {
+            std::fs::read_link(left).ok() == std::fs::read_link(right).ok()
+        }
+        (Ok(l), Ok(r)) => {
+            l.is_file()
+                && r.is_file()
+                && l.len() == r.len()
+                && l.permissions() == r.permissions()
+                && same_bytes(left, right).unwrap_or(false)
+        }
+        (Err(_), Err(_)) => true,
+        _ => false,
+    }
+}
+
+/// Reads both a piece at a time and stops at the first difference.
+fn same_bytes(left: &Path, right: &Path) -> std::io::Result<bool> {
+    use std::io::BufRead as _;
+    let open =
+        |path| std::fs::File::open(path).map(|f| std::io::BufReader::with_capacity(64 * 1024, f));
+    let (mut left, mut right) = (open(left)?, open(right)?);
+    loop {
+        let (l, r) = (left.fill_buf()?, right.fill_buf()?);
+        let n = l.len().min(r.len());
+        if n == 0 {
+            return Ok(l.len() == r.len());
+        }
+        if l[..n] != r[..n] {
+            return Ok(false);
+        }
+        left.consume(n);
+        right.consume(n);
     }
 }
 
@@ -1028,6 +1267,8 @@ mod tests {
         );
         (
             WorkflowHostParams {
+                limit: Default::default(),
+                resume: None,
                 run_id: run_id.to_owned(),
                 max_concurrent_agents,
                 cwd: std::env::temp_dir(),
@@ -1038,7 +1279,7 @@ mod tests {
                 subagent_event_tx,
                 parent_session_id: "parent".into(),
                 origin_prompt_id: None,
-                allow_fork_context: false,
+                builtin: None,
                 effort: None,
                 templates: Default::default(),
                 telemetry: Arc::new(|_, _, _| {}),
@@ -1264,13 +1505,14 @@ mod tests {
         );
         let tracker = Arc::new(parking_lot::Mutex::new(tracker));
         let (subagent_tx, mut subagent_rx) = mpsc::unbounded_channel();
-        let (params, _persist_rx) = test_host_params(
+        let (params, persist_rx) = test_host_params(
             &run_id,
             1,
             "wf-scratch-agent-slots",
             tracker.clone(),
             subagent_tx,
         );
+        ack_persistence(&params, persist_rx);
         let cancel = params.cancel.clone();
         let (host_tx, host_rx) = mpsc::unbounded_channel();
         let (handle, _drained) = spawn_workflow_host_service(params, host_rx);
@@ -1279,6 +1521,7 @@ mod tests {
             let (reply_tx, reply_rx) = oneshot::channel();
             host_tx
                 .send(WorkflowHostRequest::SpawnAgent {
+                    seq: 0,
                     opts: AgentOpts {
                         prompt: prompt.to_owned(),
                         ..Default::default()
@@ -1350,5 +1593,480 @@ mod tests {
         drop(host_tx);
         cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    /// Registers the run's resume source and answers every acknowledged manifest write with `Ok`, so acked
+    /// dispatch records (F1 §3.2) go through.
+    fn ack_persistence(
+        params: &WorkflowHostParams,
+        mut persist_rx: mpsc::UnboundedReceiver<PersistenceMsg>,
+    ) {
+        params
+            .store
+            .register(&params.run_id, "complete(1);", &serde_json::json!({}), None)
+            .unwrap();
+        tokio::spawn(async move {
+            while let Some(message) = persist_rx.recv().await {
+                if let PersistenceMsg::WorkflowRunStateAndAck { respond_to, .. } = message {
+                    let _ = respond_to.send(Ok(()));
+                }
+            }
+        });
+    }
+
+    type AckRx = mpsc::UnboundedReceiver<PersistenceMsg>;
+
+    /// A host for one tracked, registered run whose persistence acks the test answers by hand.
+    fn manual_ack_host(
+        run_id: &str,
+    ) -> (
+        mpsc::UnboundedSender<WorkflowHostRequest>,
+        mpsc::UnboundedReceiver<SubagentEvent>,
+        AckRx,
+        Arc<parking_lot::Mutex<WorkflowTracker>>,
+        CancellationToken,
+    ) {
+        let mut tracker = WorkflowTracker::default();
+        tracker.start_run(
+            run_id.into(),
+            "demo".into(),
+            "objective".into(),
+            vec![],
+            Some(1000),
+            None,
+        );
+        let tracker = Arc::new(parking_lot::Mutex::new(tracker));
+        let (subagent_tx, subagent_rx) = mpsc::unbounded_channel();
+        let (params, persist_rx) =
+            test_host_params(run_id, 4, "wf-scratch-ack", tracker.clone(), subagent_tx);
+        params
+            .store
+            .register(run_id, "complete(1);", &serde_json::json!({}), None)
+            .unwrap();
+        let cancel = params.cancel.clone();
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let _ = spawn_workflow_host_service(params, host_rx);
+        (host_tx, subagent_rx, persist_rx, tracker, cancel)
+    }
+
+    /// The next acknowledged manifest write, skipping fire-and-forget state messages.
+    async fn next_ack(
+        persist_rx: &mut AckRx,
+    ) -> (
+        super::super::store::WorkflowRunManifest,
+        oneshot::Sender<std::io::Result<()>>,
+    ) {
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(5), persist_rx.recv())
+                .await
+                .expect("an acknowledged dispatch record is written")
+                .expect("persistence channel open");
+            if let PersistenceMsg::WorkflowRunStateAndAck {
+                manifest,
+                respond_to,
+            } = message
+            {
+                return (manifest, respond_to);
+            }
+        }
+    }
+
+    async fn no_spawn_for(subagent_rx: &mut mpsc::UnboundedReceiver<SubagentEvent>, why: &str) {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), subagent_rx.recv())
+                .await
+                .is_err(),
+            "{why}"
+        );
+    }
+
+    async fn next_spawn(
+        subagent_rx: &mut mpsc::UnboundedReceiver<SubagentEvent>,
+    ) -> fuigo_tools::implementations::fuigo_build::task::types::SubagentSpawnRequest {
+        match tokio::time::timeout(Duration::from_secs(5), subagent_rx.recv())
+            .await
+            .expect("the agent reaches the coordinator")
+            .expect("subagent channel open")
+        {
+            SubagentEvent::Spawn(spawn) => spawn,
+            _ => panic!("expected a spawn event"),
+        }
+    }
+
+    fn send_spawn(
+        host_tx: &mpsc::UnboundedSender<WorkflowHostRequest>,
+        seq: u64,
+        opts: AgentOpts,
+    ) -> oneshot::Receiver<Result<AgentResult, HostError>> {
+        let (reply, reply_rx) = oneshot::channel();
+        host_tx
+            .send(WorkflowHostRequest::SpawnAgent { seq, opts, reply })
+            .unwrap();
+        reply_rx
+    }
+
+    #[tokio::test]
+    async fn f1g_custom_workflow_guards_isolated_and_read_only_children() {
+        let (host, mut events, mut writes, _tracker, cancel) = manual_ack_host("custom");
+        for (seq, guard) in [ChildGuard::StayInWorktree, ChildGuard::ReadFiles]
+            .into_iter()
+            .enumerate()
+        {
+            let opts = AgentOpts {
+                isolation_worktree: guard == ChildGuard::StayInWorktree,
+                capability_mode: (guard == ChildGuard::ReadFiles).then(|| "read-only".into()),
+                ..Default::default()
+            };
+            let _reply = send_spawn(&host, seq as u64, opts);
+            next_ack(&mut writes).await.1.send(Ok(())).unwrap();
+            let spawn = next_spawn(&mut events).await;
+            assert_eq!(spawn.owner.workflow_run_id(), Some("custom"));
+            assert_eq!(spawn.runtime_overrides.child_guard, Some(guard));
+        }
+        cancel.cancel();
+    }
+
+    /// F1 §3.2: the `seq -> child` record is durably written before the child is dispatched. A stalled
+    /// persistence actor means no dispatch; the dispatched child is the one the record names.
+    #[tokio::test]
+    async fn spawn_waits_for_the_acked_dispatch_record() {
+        let (host_tx, mut subagent_rx, mut persist_rx, _tracker, cancel) =
+            manual_ack_host("wf_ack_wait");
+        let reply = send_spawn(
+            &host_tx,
+            7,
+            AgentOpts {
+                prompt: "work".into(),
+                ..Default::default()
+            },
+        );
+        let (manifest, ack) = next_ack(&mut persist_rx).await;
+        let dispatched = manifest
+            .state
+            .dispatched
+            .clone()
+            .expect("a new run has evidence");
+        let child = dispatched.get(&7).expect("seq 7 recorded").clone();
+        no_spawn_for(&mut subagent_rx, "no dispatch before the ack").await;
+        ack.send(Ok(())).unwrap();
+        let spawn = next_spawn(&mut subagent_rx).await;
+        assert_eq!(
+            spawn.runtime_overrides.run,
+            Some(RunRef::new(RunKind::Workflow, "wf_ack_wait"))
+        );
+        assert_eq!(spawn.id, child, "the dispatched child is the acked one");
+        spawn
+            .respond_with(|request| {
+                fuigo_tools::implementations::fuigo_build::task::types::SubagentResult {
+                    success: true,
+                    output: Arc::from("done"),
+                    subagent_id: request.id.clone(),
+                    child_session_id: request.id.clone(),
+                    ..Default::default()
+                }
+            })
+            .unwrap();
+        assert!(reply.await.unwrap().unwrap().success);
+        cancel.cancel();
+    }
+
+    /// F1 §3.2: a failed ack (a disk error, or the cleared-run marker the storage now reports) fails the
+    /// agent and dispatches nothing.
+    #[tokio::test]
+    async fn failed_dispatch_ack_fails_the_agent_with_nothing_dispatched() {
+        let (host_tx, mut subagent_rx, mut persist_rx, tracker, cancel) =
+            manual_ack_host("wf_ack_fail");
+        let reply = send_spawn(
+            &host_tx,
+            0,
+            AgentOpts {
+                prompt: "work".into(),
+                ..Default::default()
+            },
+        );
+        let (_manifest, ack) = next_ack(&mut persist_rx).await;
+        ack.send(Err(std::io::Error::other("workflow run cleared")))
+            .unwrap();
+        let error = reply.await.unwrap().unwrap_err();
+        assert!(
+            matches!(&error, HostError::NotDispatched(message) if message.contains("workflow run cleared")),
+            "{error:?}"
+        );
+        no_spawn_for(&mut subagent_rx, "nothing is dispatched after a failed ack").await;
+        assert_eq!(
+            tracker.lock().get("wf_ack_fail").unwrap().agents[0].state,
+            "failed"
+        );
+        assert_eq!(
+            tracker.lock().get("wf_ack_fail").unwrap().dispatched,
+            Some(std::collections::BTreeMap::new()),
+            "R-12(a): a failed ack leaves no record of a child that never started"
+        );
+        cancel.cancel();
+    }
+
+    /// R-12(a): a stop during the dispatch-record write puts the seq back as it was (vacant here), with a newer
+    /// revision than the in-flight write, so a pause never persists a child that never started.
+    #[tokio::test]
+    async fn stop_during_a_dispatch_ack_restores_the_seq_record() {
+        let (host_tx, _subagent_rx, mut persist_rx, tracker, cancel) =
+            manual_ack_host("wf_ack_stop_restore");
+        let reply = send_spawn(
+            &host_tx,
+            5,
+            AgentOpts {
+                prompt: "work".into(),
+                ..Default::default()
+            },
+        );
+        let (manifest, _held_ack) = next_ack(&mut persist_rx).await;
+        assert!(manifest.state.dispatched.as_ref().unwrap().contains_key(&5));
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), reply)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err(HostError::Cancelled)), "{result:?}");
+        let state = tracker.lock().get("wf_ack_stop_restore").unwrap();
+        assert_eq!(state.dispatched, Some(std::collections::BTreeMap::new()));
+        assert!(state.revision > manifest.state.revision);
+    }
+
+    /// R-12(a): a failed ack for a contract retry puts the seq back on the first child, which did run.
+    #[tokio::test]
+    async fn failed_retry_ack_restores_the_first_child_record() {
+        let (host_tx, mut subagent_rx, mut persist_rx, tracker, cancel) =
+            manual_ack_host("wf_ack_retry_fail");
+        let reply = send_spawn(
+            &host_tx,
+            3,
+            AgentOpts {
+                prompt: "work".into(),
+                output_schema: Some(serde_json::json!({
+                    "type": "object", "required": ["ok"],
+                    "properties": { "ok": { "type": "boolean" } }
+                })),
+                ..Default::default()
+            },
+        );
+        let (_first, ack) = next_ack(&mut persist_rx).await;
+        ack.send(Ok(())).unwrap();
+        let spawn = next_spawn(&mut subagent_rx).await;
+        let first_child = spawn.id.clone();
+        spawn
+            .respond_with(|request| {
+                fuigo_tools::implementations::fuigo_build::task::types::SubagentResult {
+                    success: true,
+                    output: Arc::from("not json"),
+                    subagent_id: request.id.clone(),
+                    child_session_id: request.id.clone(),
+                    ..Default::default()
+                }
+            })
+            .unwrap();
+        let (second, ack) = next_ack(&mut persist_rx).await;
+        assert_ne!(second.state.dispatched.as_ref().unwrap()[&3], first_child);
+        ack.send(Err(std::io::Error::other("disk full"))).unwrap();
+        let error = reply.await.unwrap().unwrap_err();
+        // R-53: the first attempt dispatched, so the call is an effect-bearing failure, never `NotDispatched`.
+        assert!(
+            matches!(&error, HostError::Failed(message) if message.contains("disk full")),
+            "{error:?}"
+        );
+        let dispatched = tracker
+            .lock()
+            .get("wf_ack_retry_fail")
+            .unwrap()
+            .dispatched
+            .unwrap();
+        assert_eq!(dispatched.get(&3), Some(&first_child));
+        cancel.cancel();
+    }
+
+    /// A stop during a stalled dispatch-record write ends the agent as cancelled at once and dispatches nothing.
+    #[tokio::test]
+    async fn stop_during_a_stalled_dispatch_ack_cancels_without_dispatch() {
+        let (host_tx, mut subagent_rx, mut persist_rx, _tracker, cancel) =
+            manual_ack_host("wf_ack_stop");
+        let reply = send_spawn(
+            &host_tx,
+            0,
+            AgentOpts {
+                prompt: "work".into(),
+                ..Default::default()
+            },
+        );
+        let (_manifest, _held_ack) = next_ack(&mut persist_rx).await;
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), reply)
+            .await
+            .expect("a stop never waits on the stalled write")
+            .unwrap();
+        assert!(matches!(result, Err(HostError::Cancelled)), "{result:?}");
+        loop {
+            match tokio::time::timeout(Duration::from_millis(200), subagent_rx.recv()).await {
+                Ok(Some(SubagentEvent::Spawn(_))) => panic!("nothing is dispatched"),
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
+
+    /// F1 §3.2: a contract retry rebinds the seq to its new child and acks that before dispatching it. Every
+    /// manifest written after the upsert is a later clone that still holds the entry (the storage skips a
+    /// lower revision, so the record can never be overwritten by an older state).
+    #[tokio::test]
+    async fn contract_retry_acks_the_rebound_child_first() {
+        let (host_tx, mut subagent_rx, mut persist_rx, _tracker, cancel) =
+            manual_ack_host("wf_ack_retry");
+        let reply = send_spawn(
+            &host_tx,
+            3,
+            AgentOpts {
+                prompt: "work".into(),
+                output_schema: Some(serde_json::json!({
+                    "type": "object", "required": ["ok"],
+                    "properties": { "ok": { "type": "boolean" } }
+                })),
+                ..Default::default()
+            },
+        );
+        let (first, ack) = next_ack(&mut persist_rx).await;
+        ack.send(Ok(())).unwrap();
+        let spawn = next_spawn(&mut subagent_rx).await;
+        assert_eq!(first.state.dispatched.as_ref().unwrap()[&3], spawn.id);
+        let first_child = spawn.id.clone();
+        spawn
+            .respond_with(|request| {
+                fuigo_tools::implementations::fuigo_build::task::types::SubagentResult {
+                    success: true,
+                    output: Arc::from("not json"),
+                    subagent_id: request.id.clone(),
+                    child_session_id: request.id.clone(),
+                    ..Default::default()
+                }
+            })
+            .unwrap();
+
+        let (second, ack) = loop {
+            let message = tokio::time::timeout(Duration::from_secs(5), persist_rx.recv())
+                .await
+                .expect("the retry writes its record")
+                .expect("persistence channel open");
+            let (manifest, respond_to) = match message {
+                PersistenceMsg::WorkflowRunStateAndAck {
+                    manifest,
+                    respond_to,
+                } => (manifest, Some(respond_to)),
+                PersistenceMsg::WorkflowRunState(manifest) => (manifest, None),
+                _ => continue,
+            };
+            assert!(
+                manifest.state.revision >= first.state.revision,
+                "a manifest after the upsert is a clone of it or later"
+            );
+            assert!(manifest.state.dispatched.as_ref().unwrap().contains_key(&3));
+            if let Some(respond_to) = respond_to {
+                break (manifest, respond_to);
+            }
+        };
+        let rebound = second.state.dispatched.as_ref().unwrap()[&3].clone();
+        assert_ne!(rebound, first_child, "the seq follows the retry child");
+        assert_eq!(second.state.dispatched.as_ref().unwrap().len(), 1, "upsert");
+        no_spawn_for(&mut subagent_rx, "the retry waits for its ack").await;
+        ack.send(Ok(())).unwrap();
+        let retry = next_spawn(&mut subagent_rx).await;
+        assert_eq!(retry.id, rebound);
+        assert_eq!(retry.resume_from.as_deref(), Some(first_child.as_str()));
+        retry
+            .respond_with(|request| {
+                fuigo_tools::implementations::fuigo_build::task::types::SubagentResult {
+                    success: true,
+                    output: Arc::from("```json\n{\"ok\": true}\n```"),
+                    subagent_id: request.id.clone(),
+                    child_session_id: request.id.clone(),
+                    ..Default::default()
+                }
+            })
+            .unwrap();
+        assert!(reply.await.unwrap().unwrap().success);
+        cancel.cancel();
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test code: writes fixtures into a test-owned temp dir; no product session writer runs there"
+    )]
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn diff_stat_lists_only_what_the_agent_changed() {
+        use std::process::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let (source, copy) = (dir.path().join("source"), dir.path().join("copy"));
+        std::fs::create_dir_all(&source).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(&source)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        for name in [
+            "edited.txt",
+            "mine.txt",
+            "gone.txt",
+            "same.txt",
+            "undone.txt",
+        ] {
+            std::fs::write(source.join(name), "one\n").unwrap();
+        }
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        // The user's uncommitted work, in both trees.
+        std::fs::write(source.join("mine.txt"), "two\n").unwrap();
+        std::fs::write(source.join("mine-new.txt"), "two\n").unwrap();
+        std::fs::write(source.join("undone.txt"), "two\n").unwrap();
+        assert!(
+            Command::new("cp")
+                .arg("-a")
+                .args([&source, &copy])
+                .status()
+                .unwrap()
+                .success()
+        );
+        // The agent's: an edit, a deletion, a new file, and a link to a file without an end.
+        std::fs::write(copy.join("edited.txt"), "one\nmore\n").unwrap();
+        std::fs::remove_file(copy.join("gone.txt")).unwrap();
+        // The user's own edit taken back to the commit, and the user's new file removed.
+        std::fs::write(copy.join("undone.txt"), "one\n").unwrap();
+        std::fs::remove_file(copy.join("mine-new.txt")).unwrap();
+        std::fs::write(copy.join("new file.txt"), "x").unwrap();
+        std::os::unix::fs::symlink("/dev/zero", copy.join("link")).unwrap();
+
+        for path in [&source, &copy] {
+            crate::agent::folder_trust::record_for_test(path, true);
+        }
+        let stat = worktree_diff_stat(&source, &copy).await.expect("stat");
+        let mut rows: Vec<&str> = stat.lines().collect();
+        rows.sort_unstable();
+        assert_eq!(
+            rows,
+            [
+                "0\t1\tgone.txt",
+                "1\t0\tedited.txt",
+                "new\t0\tlink",
+                "new\t0\tnew file.txt",
+                "undone\t0\tmine-new.txt",
+                "undone\t0\tundone.txt"
+            ]
+        );
+        assert_eq!(
+            worktree_diff_stat(&source, dir.path()).await,
+            None,
+            "no repository"
+        );
     }
 }

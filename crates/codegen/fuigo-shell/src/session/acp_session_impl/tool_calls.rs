@@ -1,8 +1,13 @@
 //! Tool-call execution for `SessionActor`: a `#[path]` child of `acp_session`.
+use super::code_mode::{self, code_mode_inner, code_mode_tool_meta};
 use super::hooks::RewriteProblem;
 use super::mcp_argument_coercion;
 use super::*;
+use fuigo_agent::prompt::context::PromptAudience;
 use fuigo_hooks::result::HookDecision;
+use fuigo_tool_types::SubagentCapabilityMode;
+use fuigo_tools::registry::types::FinalizedToolset;
+use fuigo_tools::types::tool::ToolKind;
 use futures::StreamExt;
 use tracing::Instrument;
 #[path = "wait_interrupt.rs"]
@@ -126,7 +131,7 @@ fn should_flush_held_queue_before_wait(
 ) -> bool {
     has_interruptible_wait && steer && !goal_loop_active
 }
-async fn wait_for_pending_interjection(buf: &InterjectionBuffer<acp::ImageContent>) {
+async fn wait_for_pending_interjection(buf: &InterjectionBuffer) {
     loop {
         if !buf.is_empty() {
             return;
@@ -135,6 +140,24 @@ async fn wait_for_pending_interjection(buf: &InterjectionBuffer<acp::ImageConten
     }
 }
 use crate::tools::tool_context::BlockingWaitGuard;
+/// One restore of a plan review in flight: while any is held, `maybe_start_running_task` starts no queued turn, so no
+/// prompt, wake, goal, peer or scheduled turn runs ahead of the review or of the plan turn its decision starts. Taken by the
+/// `RestorePlanApproval` arm before it spawns the restore, released when the restore is done or its task is dropped.
+pub(crate) struct PlanRestoreHold(Arc<SessionActor>);
+impl PlanRestoreHold {
+    pub(crate) fn new(session: Arc<SessionActor>) -> Self {
+        session
+            .plan_restore_holds
+            .set(session.plan_restore_holds.get() + 1);
+        Self(session)
+    }
+}
+impl Drop for PlanRestoreHold {
+    fn drop(&mut self) {
+        let holds = &self.0.plan_restore_holds;
+        holds.set(holds.get().saturating_sub(1));
+    }
+}
 /// Clears `awaiting_plan_approval` (and re-persists) when the [`SessionActor::request_plan_approval`] await resolves or is dropped.
 /// Resolve means a decision came back; drop means the model turn was cancelled, so a cancelled in-session approval can never strand the bit `true`.
 ///
@@ -310,13 +333,24 @@ pub(super) enum ResumeAction {
     StayAndRevise(String),
     /// Abandoned: leave plan mode and wait for the user (no turn).
     LeaveOnly,
+    /// A cancel the user did not choose (a client's turn end or dismissal, an unreadable answer): no turn, and the review
+    /// stays owed (R-451).
+    KeepPending,
 }
-fn resume_action_for(outcome: PlanApprovalOutcome, feedback: Option<String>) -> ResumeAction {
+/// Only a cancel the user chose starts a paid revise: it carries feedback or the `revise` mark. A client's automatic
+/// cancel carries neither, an old client's included.
+fn resume_action_for(
+    outcome: PlanApprovalOutcome,
+    feedback: Option<String>,
+    revise: bool,
+) -> ResumeAction {
+    let feedback = feedback.filter(|f| !f.trim().is_empty());
     match outcome {
         PlanApprovalOutcome::Approved => ResumeAction::LeaveAndImplement,
-        PlanApprovalOutcome::Cancelled => {
+        PlanApprovalOutcome::Cancelled if revise || feedback.is_some() => {
             ResumeAction::StayAndRevise(revise_plan_message(feedback.as_deref().unwrap_or("")))
         }
+        PlanApprovalOutcome::Cancelled => ResumeAction::KeepPending,
         PlanApprovalOutcome::Abandoned => ResumeAction::LeaveOnly,
     }
 }
@@ -328,6 +362,26 @@ pub(crate) mod bridge_fault {
     use agent_client_protocol as acp;
     thread_local! {
         static FAIL_CALL_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
+    thread_local! {
+        static FAIL_PREPARE_CALL_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
+    /// Make preparing one named call report an ACP error before it has produced any result.
+    #[allow(dead_code)] // used by the unix-only shell batch tests
+    pub(crate) fn arm_prepare(call_id: &str) {
+        FAIL_PREPARE_CALL_ID.with(|c| *c.borrow_mut() = Some(call_id.to_owned()));
+    }
+    #[allow(dead_code)] // called from `prepare_tool_call` in test builds
+    pub(crate) fn apply_prepare(call_id: &str) -> Result<(), acp::Error> {
+        let hit = FAIL_PREPARE_CALL_ID.with(|c| {
+            let mut c = c.borrow_mut();
+            (c.as_deref() == Some(call_id)).then(|| c.take()).is_some()
+        });
+        if hit {
+            Err(acp::Error::internal_error().data("injected ACP error while preparing a call"))
+        } else {
+            Ok(())
+        }
     }
     #[allow(dead_code)] // used by the unix-only shell batch tests
     pub(crate) fn arm(call_id: &str) {
@@ -365,7 +419,149 @@ pub(super) struct BridgeToolSuccess<'a> {
     pub tool_parsed_args: &'a serde_json::Value,
     pub model_output_override: Option<String>,
 }
+// A skill's nested Task has no assistant tool_use in chat. Return its one result to the skill instead.
+tokio::task_local! {
+    pub(crate) static SKILL_RESULT: std::cell::Cell<Option<Result<String, String>>>;
+}
+
 impl SessionActor {
+    pub(super) fn record_tool_result(&self, call_id: &str, item: ConversationItem, success: bool) {
+        if code_mode::record_result(call_id, &item, success) {
+            return;
+        }
+        if SKILL_RESULT
+            .try_with(|slot| {
+                let text = item.text_content();
+                slot.set(Some(if success { Ok(text) } else { Err(text) }));
+            })
+            .is_err()
+        {
+            self.chat_state_handle.push_tool_result(item);
+        }
+    }
+
+    pub(super) async fn send_tool_call_update(&self, mut update: acp::ToolCallUpdate) {
+        update.meta = code_mode_tool_meta(&update.tool_call_id.0, update.meta);
+        self.send_update(acp::SessionUpdate::ToolCallUpdate(update), None)
+            .await;
+    }
+
+    pub(super) async fn dispatch_skill_forks(
+        &self,
+        skills: Option<slash_commands::PreparedSkills>,
+        dispatches: &mut SkillDispatches,
+        outcome: &mut Option<ToolLoop>,
+    ) -> Option<String> {
+        let mut skills = skills?;
+        for mut fork in skills.forks.drain(..) {
+            use std::collections::btree_map::Entry;
+            if outcome.is_some() {
+                break;
+            }
+            let dispatch = match dispatches.entry(fork.offset) {
+                Entry::Occupied(slot) => slot.into_mut(),
+                Entry::Vacant(slot) => {
+                    // Record the id before yielding so cancellation cannot re-launch an in-flight child.
+                    let dispatch = slot.insert(SkillDispatch {
+                        id: uuid::Uuid::now_v7().to_string(),
+                        result: None,
+                        outcome: None,
+                    });
+                    fork.task.task_id = Some(dispatch.id.clone());
+                    // No call of a batch is open here, so the nested task's follow-ups are stored right away.
+                    let mut followups = Vec::new();
+                    let result = self
+                        .run_skill_task(fork.task, &mut followups, &mut dispatch.outcome)
+                        .await;
+                    for item in followups {
+                        self.chat_state_handle.push_user_message(item);
+                    }
+                    dispatch.result = Some(result.unwrap_or_else(|reason| reason));
+                    dispatch
+                }
+            };
+            *outcome = dispatch.outcome.clone();
+            skills.blocks[fork.block] = dispatch
+                .result
+                .clone()
+                .unwrap_or_else(|| format!("Skill task {} cancelled", dispatch.id));
+        }
+        Some(skills.render())
+    }
+
+    /// The nested task's follow-ups go to `followups`: inside a tool batch they are the batch's deferred follow-ups,
+    /// stored after every result of the batch, since a user item pushed while a call is open repairs it as cancelled.
+    pub(super) async fn run_skill_task(
+        &self,
+        task: fuigo_tool_types::TaskToolInput,
+        followups: &mut Vec<ConversationItem>,
+        outcome: &mut Option<ToolLoop>,
+    ) -> Result<String, String> {
+        if outcome.is_some() {
+            return Err("Skill task cancelled by an earlier call".into());
+        }
+        use fuigo_tools::types::tool::ToolKind;
+        let toolset = self.tool_bridge_handle().toolset();
+        let name = toolset
+            .tool_name_for_kind(ToolKind::Task)
+            .ok_or("Task tool unavailable")?;
+        let id = task
+            .task_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+        let mut args = serde_json::to_value(&task).map_err(|error| error.to_string())?;
+        if let Some(names) = toolset.template_param_names().get(&ToolKind::Task) {
+            args = fuigo_tools::util::remap_json_keys(args, names);
+        }
+        let call = crate::sampling::types::ToolCallResponse {
+            id: id.clone(),
+            kind: "function".into(),
+            function: crate::sampling::types::ToolCallFunction::from_json(name, &args),
+        };
+        // OpenCode's outer skill call is already admitted as part of the model's batch.
+        let execution = task.task_id.as_ref().and_then(|_| {
+            let prompt = self
+                .current_prompt_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::session::execution_state::Execution::for_prompt(
+                &self.session_id_string(),
+                prompt.as_deref()?,
+            )
+        });
+        if let Some(execution) = &execution {
+            execution
+                .tools(vec![id.clone()])
+                .await
+                .map_err(|_| "Skill task execution not admitted")?;
+        }
+        let result = SKILL_RESULT
+            .scope(Default::default(), async {
+                let batch =
+                    Box::pin(self.execute_tool_calls_batch(vec![call], followups, outcome, None))
+                        .await;
+                // A failed prepare answers through the cell ("did not run: <error>"); take it before the error moves on
+                let cell = SKILL_RESULT.with(std::cell::Cell::take);
+                if let Err(error) = batch {
+                    return Err(match cell {
+                        Some(Ok(text) | Err(text)) => text,
+                        None => error.message.to_string(),
+                    });
+                }
+                cell.ok_or("Skill task returned no result")?
+            })
+            .await;
+        if let Some(execution) = execution
+            && !matches!(outcome, Some(ToolLoop::Cancelled))
+        {
+            execution
+                .tools_settled(vec![id])
+                .await
+                .map_err(|_| "Skill task settlement failed")?;
+        }
+        result
+    }
+
     /// Merge the canonical `fuigo/tool` identity envelope into a tool-call event's `_meta`, resolving the tool from the live toolset by wire name.
     pub(super) fn stamp_tool_meta(
         &self,
@@ -404,6 +600,75 @@ impl SessionActor {
         result
     }
 
+    async fn dispatch_post_tool_batch(
+        &self,
+        calls: Vec<crate::sampling::types::ToolCallResponse>,
+        mut prepared: std::collections::HashMap<String, serde_json::Value>,
+        notes: &mut Vec<ConversationItem>,
+    ) -> Option<ToolLoop> {
+        use fuigo_hooks::event::{HookEventName::PostToolBatch, HookPayload, PostToolBatchCall};
+        // Read the delivered results, including hook replacements, errors and cancelled siblings.
+        let history = self.chat_state_handle.get_conversation_for_model().await;
+        let tool_calls = calls
+            .into_iter()
+            .map(|call| {
+                let response = history.iter().rev().find_map(|item| match item {
+                    ConversationItem::ToolResult(r) if r.tool_call_id == call.id => {
+                        Some(r.content.as_ref())
+                    }
+                    _ => None,
+                });
+                let tool_input = prepared.remove(&call.id).unwrap_or_else(|| {
+                    serde_json::from_str(&call.function.arguments).unwrap_or_default()
+                });
+                PostToolBatchCall {
+                    tool_use_id: call.id,
+                    tool_name: call.function.name,
+                    tool_input,
+                    tool_response: serde_json::json!(response),
+                }
+            })
+            .collect();
+        let envelope = self.fire_hook(
+            PostToolBatch,
+            None,
+            HookPayload::PostToolBatch { tool_calls },
+        );
+        let registry = self.hook_registry.borrow().clone()?;
+        let gate = fuigo_hooks::dispatcher::dispatch_post_tool_batch(
+            &registry,
+            &envelope,
+            &self.hook_run_ctx(),
+        )
+        .await;
+        let event = PostToolBatch.to_string();
+        self.send_hook_execution(&event, None, None, None, &gate.results)
+            .await;
+        self.emit_hook_executed_telemetry(&event, None, &gate.results)
+            .await;
+        for context in gate.additional_context {
+            notes.push(self.wrap_hook_note(
+                PostToolBatch,
+                HookNoteKind::Context,
+                &context.hook_name,
+                &context.text,
+            ));
+        }
+        if let fuigo_hooks::result::PromptDecision::Block { hook_name, reason } = gate.decision {
+            notes.push(self.wrap_hook_note(
+                PostToolBatch,
+                HookNoteKind::Feedback,
+                &hook_name,
+                &reason,
+            ));
+            return Some(ToolLoop::HookStop {
+                hook_name,
+                reason: Some(reason),
+            });
+        }
+        None
+    }
+
     async fn execute_tool_calls_inner(
         &self,
         tool_calls: Vec<crate::sampling::types::ToolCallResponse>,
@@ -413,6 +678,10 @@ impl SessionActor {
         }
         let mut final_result: Option<ToolLoop> = None;
         let mut deferred_followups: Vec<ConversationItem> = Vec::new();
+        let batch = (!tool_calls.is_empty()
+            && self.has_enabled_hooks_for(fuigo_hooks::event::HookEventName::PostToolBatch))
+        .then(|| tool_calls.clone());
+        let mut prepared = batch.as_ref().map(|_| std::collections::HashMap::new());
         let tool_calls = self.reject_excess_media_gen_calls(tool_calls).await?;
         // A batch that fails still answers every call it was given and still hands over its follow-ups; the error is
         // returned after that, so no tool_use is left without a tool_result.
@@ -423,7 +692,12 @@ impl SessionActor {
                 let (body, tail) = split_exit_plan_tail(tool_calls, kind_of);
                 if !body.is_empty()
                     && let Err(error) = self
-                        .execute_tool_calls_batch(body, &mut deferred_followups, &mut final_result)
+                        .execute_tool_calls_batch(
+                            body,
+                            &mut deferred_followups,
+                            &mut final_result,
+                            prepared.as_mut(),
+                        )
                         .await
                 {
                     batch_error = Some(error);
@@ -431,27 +705,47 @@ impl SessionActor {
                 if !tail.is_empty() {
                     if batch_error.is_some() {
                         for call in tail {
-                            self.chat_state_handle.push_tool_result(ConversationItem::tool_result(
-                                call.id.clone(),
-                                format!(
+                            self.record_tool_result(
+                                &call.id,
+                                ConversationItem::tool_result(call.id.clone(), format!(
                                     "Tool execution cancelled because an earlier tool call in this batch failed, for tool `{}`",
                                     call.function.name
-                                ),
-                            ));
+                                )),
+                                false,
+                            );
                         }
                     } else if let Err(error) = self
-                        .execute_tool_calls_batch(tail, &mut deferred_followups, &mut final_result)
+                        .execute_tool_calls_batch(
+                            tail,
+                            &mut deferred_followups,
+                            &mut final_result,
+                            prepared.as_mut(),
+                        )
                         .await
                     {
                         batch_error = Some(error);
                     }
                 }
             } else if let Err(error) = self
-                .execute_tool_calls_batch(tool_calls, &mut deferred_followups, &mut final_result)
+                .execute_tool_calls_batch(
+                    tool_calls,
+                    &mut deferred_followups,
+                    &mut final_result,
+                    prepared.as_mut(),
+                )
                 .await
             {
                 batch_error = Some(error);
             }
+        }
+        if final_result.is_none()
+            && let Some(calls) = batch
+            && let Some(prepared) = prepared
+            && let Some(stop) = self
+                .dispatch_post_tool_batch(calls, prepared, &mut deferred_followups)
+                .await
+        {
+            final_result = Some(stop);
         }
         {
             let _span = if !deferred_followups.is_empty() {
@@ -474,7 +768,11 @@ impl SessionActor {
         }
         self.recheck_peer_integrity().await;
         self.persist_peer_state().await;
-        self.drain_interjections_at_safe_point().await;
+        if final_result.is_none()
+            && let Err(outcome) = self.drain_interjections_at_safe_point().await
+        {
+            final_result = Some(outcome);
+        }
         self.flush_pending_skill_reminders().await;
         if let Some(final_result) = final_result {
             return Ok(final_result);
@@ -611,12 +909,47 @@ impl SessionActor {
     }
     /// Runs prepare, then dispatch, then post-flight.
     /// Caller owns the outer tail flush.
-    async fn execute_tool_calls_batch(
+    pub(super) async fn execute_tool_calls_batch(
         &self,
-        tool_calls: Vec<crate::sampling::types::ToolCallResponse>,
+        mut tool_calls: Vec<crate::sampling::types::ToolCallResponse>,
         deferred_followups: &mut Vec<ConversationItem>,
         final_result: &mut Option<ToolLoop>,
+        mut batch_inputs: Option<&mut std::collections::HashMap<String, serde_json::Value>>,
     ) -> Result<(), acp::Error> {
+        // A Code Mode batch runs while its step is prepared, so the calls before it are dispatched first:
+        // execution and history then follow call order.
+        if let Some(cut) = self.code_mode_cut(&tool_calls) {
+            let rest = tool_calls.split_off(cut);
+            if let Err(error) = Box::pin(self.execute_tool_calls_batch(
+                tool_calls,
+                deferred_followups,
+                final_result,
+                batch_inputs.as_deref_mut(),
+            ))
+            .await
+            {
+                for call in rest {
+                    self.record_tool_result(
+                        &call.id,
+                        ConversationItem::tool_result(call.id.clone(), format!(
+                            "Tool execution cancelled because an earlier tool call in this batch failed, for tool `{}`",
+                            call.function.name
+                        )),
+                        false,
+                    );
+                }
+                return Err(error);
+            }
+            return Box::pin(self.execute_tool_calls_batch(
+                rest,
+                deferred_followups,
+                final_result,
+                batch_inputs,
+            ))
+            .await;
+        }
+        // F3 §3.3: the prompt's start snapshot is joined before any tool runs (a no-op after the first batch).
+        self.shell_snapshot_join().await;
         if self.permissions.is_auto_mode() {
             let conversation = self.chat_state_handle.get_conversation_for_model().await;
             super::refresh_classifier_transcript(&self.permissions, &conversation);
@@ -632,7 +965,8 @@ impl SessionActor {
                     .contains(crate::session::mcp_servers::MCP_TOOL_NAME_DELIMITER)
         });
         let mut approved: Vec<PreparedToolCall> = Vec::new();
-        for call in tool_calls.into_iter() {
+        let mut calls = tool_calls.into_iter();
+        while let Some(call) = calls.next() {
             if final_result.is_some() {
                 let message = match &*final_result {
                     Some(ToolLoop::PermissionReject { .. }) => {
@@ -663,8 +997,37 @@ impl SessionActor {
                         format!("Tool execution cancelled for tool `{}`", call.function.name)
                     }
                 };
-                self.chat_state_handle
-                    .push_tool_result(ConversationItem::tool_result(call.id.clone(), message));
+                self.record_tool_result(
+                    &call.id,
+                    ConversationItem::tool_result(call.id.clone(), message),
+                    false,
+                );
+                continue;
+            }
+            // R-443: in a turn started by a remote message delivered without asking, only the approved tools run.
+            let gate = self.peer_admission.gate();
+            if gate.turn_tools_sealed()
+                && !self
+                    .agent
+                    .borrow()
+                    .tool_bridge()
+                    .toolset()
+                    .tool_definitions()
+                    .iter()
+                    .find(|def| def.function.name == call.function.name)
+                    .is_some_and(|def| gate.turn_tool_approved(def))
+            {
+                self.record_tool_result(
+                    &call.id,
+                    ConversationItem::tool_result(
+                        call.id.clone(),
+                        format!(
+                            "Tool `{}` is not available in this turn.",
+                            call.function.name
+                        ),
+                    ),
+                    false,
+                );
                 continue;
             }
             self.emit_event(crate::session::events::Event::ToolStarted {
@@ -680,7 +1043,55 @@ impl SessionActor {
                 )
                 .await;
             let call_name = call.function.name.clone();
-            match self.prepare_tool_call(call, deferred_followups).await? {
+            let call_id = call.id.clone();
+            let prepare_result = match self.prepare_tool_call(call, deferred_followups).await {
+                Ok(result) => result,
+                Err(error) => {
+                    // Every call that did not run gets its own result naming the error, before the follow-ups are stored.
+                    let answered: std::collections::HashSet<String> = self
+                        .chat_state_handle
+                        .get_conversation_for_model()
+                        .await
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            ConversationItem::ToolResult(result) => Some(result.tool_call_id),
+                            _ => None,
+                        })
+                        .collect();
+                    let mut registered: std::collections::HashSet<String> =
+                        approved.iter().map(|p| p.call_id.clone()).collect();
+                    registered.insert(call_id.clone());
+                    let unrun = approved
+                        .iter()
+                        .map(|p| (p.call_id.clone(), p.tool_name.clone()))
+                        .chain(std::iter::once((call_id, call_name)))
+                        .chain(calls.map(|c| (c.id, c.function.name)));
+                    let error_text = crate::sampling::error::acp_error_text(&error);
+                    for (id, name) in unrun.filter(|(id, _)| !answered.contains(id)) {
+                        let tool_call_id = acp::ToolCallId::new(Arc::from(id.clone()));
+                        if !registered.contains(&id) {
+                            // A Failed update for an id the client never saw would be orphaned.
+                            self.send_update(
+                                acp::SessionUpdate::ToolCall(
+                                    acp::ToolCall::new(tool_call_id.clone(), name.clone())
+                                        .kind(acp::ToolKind::Other)
+                                        .status(acp::ToolCallStatus::Pending),
+                                ),
+                                None,
+                            )
+                            .await;
+                        }
+                        let reason = format!(
+                            "Tool `{name}` did not run: preparing a tool call failed: {error_text}"
+                        );
+                        self.handle_tool_not_executed(&id, &tool_call_id, reason)
+                            .await?;
+                    }
+                    self.events.tool_finished();
+                    return Err(error);
+                }
+            };
+            match prepare_result {
                 Ok(prepared) => approved.push(prepared),
                 Err(tool_loop) => {
                     self.events.tool_finished();
@@ -748,7 +1159,9 @@ impl SessionActor {
                 })
                 .collect()
         };
-        let (dedupe_plans, dedupe_batch_mutates) = self.plan_read_dedupe_batch(&approved).await;
+        let inside_script = code_mode::inside_code_mode();
+        let (dedupe_plans, dedupe_batch_mutates) =
+            self.plan_read_dedupe_batch(&approved, inside_script).await;
         let lock_cwd = dispatch_cwd.clone();
         let lock_paths = tokio::task::spawn_blocking(move || {
             lock_args
@@ -887,6 +1300,12 @@ impl SessionActor {
                             "strip post-interrupt side-work from wait_all"
                         );
                     }
+                    if let Some(inputs) = batch_inputs.as_deref_mut() {
+                        inputs.insert(
+                            dispatch_prepared.call_id.clone(),
+                            dispatch_prepared.parsed_args.clone(),
+                        );
+                    }
                     Arc::new(dispatch_prepared)
                 };
                 let authored_tool_kind = self
@@ -912,6 +1331,12 @@ impl SessionActor {
                     .and_then(|path| file_locks.get(path).cloned());
                 let tools_execute_span = tracing::Span::current();
                 async move {
+                    if inside_script {
+                        code_mode::running(
+                            &prepared.call_id,
+                            authored_tool_kind == Some(ToolKind::Execute),
+                        );
+                    }
                     let exec_start = std::time::Instant::now();
                     let tool_span = tool_execution_span(
                         &tools_execute_span,
@@ -1056,6 +1481,12 @@ impl SessionActor {
                             &finished,
                         );
                     }
+                    if inside_script {
+                        code_mode::settled(
+                            &prepared.call_id,
+                            result.as_ref().is_ok_and(|r| !r.output.is_error()),
+                        );
+                    }
                     let duration_ms = exec_start.elapsed().as_millis() as u64;
                     let outcome = tool_output_span_outcome(&result);
                     let success = record_tool_span_outcome(tool_span_for_record, &result);
@@ -1075,10 +1506,25 @@ impl SessionActor {
             })
             .collect();
         tokio::task::yield_now().await;
-        let mut dispatch_stream = futures::stream::FuturesUnordered::new();
-        for fut in dispatch_futures {
-            dispatch_stream.push(fut);
+        // Resolve OpenCode skills in model order so a later fork cannot race the first Task's decision.
+        let bridge = self.tool_bridge_handle();
+        let other_calls = futures::stream::FuturesUnordered::new();
+        let mut skills = Vec::new();
+        for (call, fut) in approved.iter().zip(dispatch_futures) {
+            if bridge.tool_kind(&call.tool_name) == Some(fuigo_tools::types::tool::ToolKind::Skill)
+            {
+                skills.push(fut);
+            } else {
+                other_calls.push(fut);
+            }
         }
+        let (skill_tx, mut skill_rx) = tokio::sync::mpsc::unbounded_channel();
+        if !skills.is_empty() {
+            use fuigo_tools::implementations::opencode::skill::SkillTaskDispatch;
+            bridge.update_resource::<SkillTaskDispatch>(skill_tx).await;
+        }
+        let dispatch_stream =
+            futures::stream::select(other_calls, futures::stream::iter(skills).buffered(1));
         let mut approved_slots: Vec<Option<PreparedToolCall>> =
             approved.into_iter().map(Some).collect();
         let (dispatch_tx, mut dispatch_rx) = tokio::sync::mpsc::unbounded_channel::<(
@@ -1088,291 +1534,64 @@ impl SessionActor {
         )>();
         // Prompt scope (1.0.48): the tool futures are polled on this task, so it carries the turn's scope; every
         // request a tool sends (fs, terminal, permission, MCP) is then stamped with the turn that called it.
-        let drainer = tokio::spawn(crate::session::prompt_scope::PromptScope::inherit(
-            async move {
-                while let Some(item) = dispatch_stream.next().await {
-                    if dispatch_tx.send(item).is_err() {
-                        break;
+        let (mut inline, _drainer_guard) = if inside_script {
+            // Dropping the batch's host future also drops every foreground dispatch before the terminal kill.
+            (Some(dispatch_stream), None)
+        } else {
+            let mut dispatch_stream = dispatch_stream;
+            let drainer = tokio::spawn(crate::session::prompt_scope::PromptScope::inherit(
+                async move {
+                    while let Some(item) = dispatch_stream.next().await {
+                        if dispatch_tx.send(item).is_err() {
+                            break;
+                        }
                     }
                 }
-            }
-            .in_current_span(),
-        ));
-        let _drainer_guard = crate::util::AbortOnDrop(drainer);
+                .in_current_span(),
+            ));
+            (None, Some(crate::util::AbortOnDrop(drainer)))
+        };
         // An ACP error while delivering one call's result must not abandon the calls still running: leaving this loop early
         // drops `_drainer_guard`, which drops every sibling future with its command and its tool result. The first error is
         // kept, every sibling is drained to its own result, and the error is returned once the batch is complete.
         let mut batch_error: Option<acp::Error> = None;
-        while let Some((idx, result, duration_ms)) = dispatch_rx.recv().await {
+        loop {
+            let (idx, result, duration_ms) = if let Some(stream) = inline.as_mut() {
+                let Some(item) = fuigo_tools::batch::FOREGROUND_ONLY
+                    .scope((), stream.next())
+                    .await
+                else {
+                    break;
+                };
+                item
+            } else {
+                tokio::select! {
+                    item = dispatch_rx.recv() => match item {
+                        Some(item) => item,
+                        None => break,
+                    },
+                    Some((task, reply)) = skill_rx.recv() => {
+                        let _ = reply.send(self.run_skill_task(task, deferred_followups, final_result).await);
+                        continue;
+                    }
+                }
+            };
             let prepared = approved_slots[idx]
                 .take()
                 .expect("dispatch index should match an approved slot exactly once");
-            self.signals_handle().record_tool_call(&prepared.tool_name);
-            let tool_call_id = if prepared.call_id.is_empty() {
-                tracing::warn!(
-                    tool = %prepared.tool_name,
-                    batch_idx = idx,
-                    "tool call id empty; synthesizing join key"
-                );
-                format!("missing-call-id-{idx}")
-            } else {
-                prepared.call_id.clone()
-            };
-            self.events.tool_started(
-                prepared.tool_name.clone(),
-                tool_call_id.clone(),
-                duration_ms,
-            );
-            let mut post_tool_use_delivery: Option<PostToolUseDelivery> = None;
-            let mut post_tool_use_failure_contexts: Vec<
-                fuigo_hooks::dispatcher::AdditionalContext,
-            > = Vec::new();
-            let tool_result_size_bytes: Option<u64> = match &result {
-                Ok(tool_result) => Some(tool_result.prompt_text.len() as u64),
-                Err(_) => None,
-            };
-            let tool_failed = match &result {
-                Ok(tool_result) => {
-                    crate::session::telemetry::record_completed_tool_output(
-                        &tool_result.output,
-                        duration_ms,
-                    );
-                    tool_result.output.is_error()
-                }
-                Err(_) => true,
-            };
-            let tool_loop = match result {
-                Ok(tool_result) => {
-                    if !dedupe_batch_mutates {
-                        self.record_read_dedupe(
-                            &prepared,
-                            &tool_result,
-                            dedupe_plans[idx].as_ref().as_ref(),
-                        )
-                        .await;
-                    }
-                    let effective_tool_name = tool_result
-                        .effective_tool_name
-                        .clone()
-                        .or_else(|| prepared.dispatch_target_name.clone())
-                        .unwrap_or_else(|| prepared.tool_name.clone());
-                    let drained = DrainedToolSuccess::new(tool_result);
-                    let mcp_failed = is_mcp_error_result(drained.output());
-                    let (model_output_override, deferred_hook_scrollback) = if mcp_failed {
-                        post_tool_use_failure_contexts = self
-                            .dispatch_tool_failure(
-                                &prepared,
-                                drained.output().to_prompt_format(),
-                                duration_ms,
-                            )
-                            .await;
-                        (None, None)
-                    } else {
-                        let (mut delivery, deferred_hook_scrollback) = self
-                            .dispatch_post_tool_use_hook(
-                                &prepared,
-                                drained.output(),
-                                Some(duration_ms),
-                            )
-                            .await;
-                        let model_output_override = delivery.model_output.take();
-                        post_tool_use_delivery = Some(delivery);
-                        (model_output_override, deferred_hook_scrollback)
-                    };
-                    let bridge_result = self
-                        .handle_bridge_tool_success(BridgeToolSuccess {
-                            tool_call_id: &prepared.tool_call_id,
-                            call_id: &prepared.call_id,
-                            requested_tool_name: &prepared.tool_name,
-                            effective_tool_name: &effective_tool_name,
-                            drained,
-                            concatenated_json_count: prepared.concatenated_json_count,
-                            coercion_note: prepared.coercion_note.as_deref(),
-                            model_id: &prepared.model_id,
-                            tool_parsed_args: &prepared.parsed_args,
-                            model_output_override,
-                        })
-                        .await;
-                    #[cfg(test)]
-                    let bridge_result = bridge_fault::apply(&prepared.call_id, bridge_result);
-                    if let Some(scrollback) = deferred_hook_scrollback {
-                        self.emit_post_tool_use_scrollback(scrollback).await;
-                    }
-                    let hook_stop = post_tool_use_delivery
-                        .as_ref()
-                        .and_then(|delivery| delivery.stop.clone());
-                    // `handle_bridge_tool_success` has pushed this call's tool result before it can fail, so the call is answered.
-                    match bridge_result {
-                        Ok(followups) => deferred_followups.extend(followups),
-                        Err(error) => {
-                            tracing::error!(
-                                session_id = %self.session_info.id.0,
-                                tool = %prepared.tool_name,
-                                call_id = %prepared.call_id,
-                                error = %crate::sampling::error::acp_error_text(&error),
-                                "delivering a tool result failed; letting the sibling calls finish before returning the error"
-                            );
-                            batch_error.get_or_insert(error);
-                        }
-                    }
-                    if prepared.tool_name == "search_tool"
-                        && prepared.parsed_args.get("scope").and_then(|v| v.as_str())
-                            != Some("native")
-                    {
-                        let pi = self.chat_state_handle.get_prompt_index().await as i64;
-                        self.last_search_prompt_index
-                            .store(pi, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    match hook_stop {
-                        Some(stop) => ToolLoop::HookStop {
-                            hook_name: stop.hook_name,
-                            reason: stop.reason,
-                        },
-                        None => ToolLoop::Continue,
-                    }
-                }
-                Err(err) => {
-                    let err: anyhow::Error = err.into();
-                    let err_followups = self
-                        .handle_tool_error(
-                            &prepared.tool_call_id,
-                            &prepared.call_id,
-                            &prepared.tool_name,
-                            prepared.dispatch_target_name.as_deref(),
-                            &err,
-                            &prepared.model_id,
-                            prepared.coercion_note.as_deref(),
-                        )
-                        .await;
-                    deferred_followups.extend(err_followups);
-                    post_tool_use_failure_contexts = self
-                        .dispatch_tool_failure(&prepared, format!("{err:#}"), duration_ms)
-                        .await;
-                    ToolLoop::Continue
-                }
-            };
-            {
-                let bridge = self.agent.borrow().tool_bridge().clone();
-                if let Some(effects) = bridge.apply_pending_skill_update().await {
-                    if let Some(item) = self.wrap_skill_reminder(&effects) {
-                        deferred_followups.push(item);
-                    }
-                    if effects.send_available_commands {
-                        self.send_available_commands_update().await;
-                    }
-                }
-            }
-            for context in &prepared.additional_context {
-                deferred_followups.push(self.wrap_hook_note(
-                    fuigo_hooks::event::HookEventName::PreToolUse,
-                    HookNoteKind::Context,
-                    &context.hook_name,
-                    &context.text,
-                ));
-            }
-            if let Some(delivery) = post_tool_use_delivery {
-                for context in &delivery.additional_context {
-                    deferred_followups.push(self.wrap_hook_note(
-                        fuigo_hooks::event::HookEventName::PostToolUse,
-                        HookNoteKind::Context,
-                        &context.hook_name,
-                        &context.text,
-                    ));
-                }
-                for block in &delivery.blocks {
-                    deferred_followups.push(self.wrap_hook_note(
-                        fuigo_hooks::event::HookEventName::PostToolUse,
-                        HookNoteKind::Feedback,
-                        &block.hook_name,
-                        &block.reason,
-                    ));
-                }
-            }
-            for context in &post_tool_use_failure_contexts {
-                deferred_followups.push(self.wrap_hook_note(
-                    fuigo_hooks::event::HookEventName::PostToolUseFailure,
-                    HookNoteKind::Context,
-                    &context.hook_name,
-                    &context.text,
-                ));
-            }
-            self.events.tool_finished();
-            let tool_outcome = match &tool_loop {
-                _ if tool_failed => crate::session::events::ToolOutcome::Error,
-                ToolLoop::Continue | ToolLoop::HookStop { .. } => {
-                    crate::session::events::ToolOutcome::Success
-                }
-                ToolLoop::PermissionReject { .. } => {
-                    crate::session::events::ToolOutcome::PermissionRejected
-                }
-                ToolLoop::Cancelled => crate::session::events::ToolOutcome::PermissionCancelled,
-                ToolLoop::FollowupMessage(_) => crate::session::events::ToolOutcome::Followup,
-                ToolLoop::HookDenied { .. } => crate::session::events::ToolOutcome::HookDenied,
-                ToolLoop::NonExistingTool | ToolLoop::ToolParsingError => {
-                    crate::session::events::ToolOutcome::InvalidTool
-                }
-            };
-            let rewriting_hook = prepared.rewriting_hook.clone();
-            let hook_rewrote = rewriting_hook.is_some();
-            self.signals_handle().record_tool_duration(
-                &prepared.tool_name,
-                &tool_call_id,
-                duration_ms,
-            );
-            self.emit_event(crate::session::events::Event::ToolCompleted {
-                tool_name: prepared.tool_name.clone(),
-                duration_ms,
-                outcome: tool_outcome,
-                tool_call_id: tool_call_id.clone(),
-                source: crate::session::events::ToolCompletedSource::Shell,
-                rewriting_hook,
-            });
-            self.observability_bridge
-                .emit(
-                    fuigo_tool_protocol::session_event::SessionEvent::ToolCallCompleted {
-                        tool_call_id: prepared.call_id.clone(),
-                        tool_name: prepared.tool_name.clone(),
-                        duration_ms,
-                        outcome: map_tool_outcome(tool_outcome),
-                    },
+            let (tool_loop, delivery_error) = self
+                .run_prepared_call(
+                    prepared,
+                    idx,
+                    result,
+                    duration_ms,
+                    (!dedupe_batch_mutates && !inside_script)
+                        .then(|| dedupe_plans[idx].as_ref().as_ref()),
+                    deferred_followups,
                 )
                 .await;
-            let (ext_file_path, ext_parameters) = if fuigo_telemetry::external::is_active() {
-                let parsed: Option<serde_json::Value> =
-                    serde_json::from_str(&prepared.raw_arguments).ok();
-                let file_path = parsed.as_ref().and_then(|v| {
-                    ["file_path", "target_file", "filePath", "path"]
-                        .iter()
-                        .find_map(|k| v.get(*k).and_then(|p| p.as_str()))
-                        .map(str::to_owned)
-                });
-                (file_path, parsed)
-            } else {
-                (None, None)
-            };
-            fuigo_telemetry::session_ctx::log_event(fuigo_telemetry::events::ToolCallCompleted {
-                tool_name: prepared.tool_name.clone(),
-                outcome: tool_outcome,
-                hook_rewrote,
-                duration_ms,
-                tool_result_size_bytes,
-                file_path: ext_file_path,
-                parameters: ext_parameters,
-            });
-            if let Some(artifact) = compaction_artifact_read(&prepared.parsed_args) {
-                tracing::info_span!(
-                    "compaction.segment_read",
-                    session_id = %self.session_info.id.0,
-                    tool_name = %prepared.tool_name,
-                    artifact = %artifact,
-                    // i64: redact drops u64 (serializes as string)
-                    // None means the field is omitted
-                    segment_index = artifact.segment_index().map(|i| i as i64),
-                    success = tool_outcome.ran_successfully(),
-                    duration_ms = duration_ms as i64,
-                    tool_result_size_bytes = tool_result_size_bytes.map_or(0, |n| n as i64),
-                )
-                .in_scope(|| {});
+            if let Some(error) = delivery_error {
+                batch_error.get_or_insert(error);
             }
             match &tool_loop {
                 ToolLoop::PermissionReject { .. }
@@ -1392,6 +1611,279 @@ impl SessionActor {
             None => Ok(()),
         }
     }
+    async fn run_prepared_call(
+        &self,
+        prepared: PreparedToolCall,
+        idx: usize,
+        result: Result<ToolRunResult, fuigo_tool_runtime::ToolError>,
+        duration_ms: u64,
+        dedupe: Option<Option<&super::read_dedupe_hook::DedupePlan>>,
+        deferred_followups: &mut Vec<ConversationItem>,
+    ) -> (ToolLoop, Option<acp::Error>) {
+        let mut delivery_error = None;
+        self.signals_handle().record_tool_call(&prepared.tool_name);
+        let tool_call_id = if prepared.call_id.is_empty() {
+            tracing::warn!(
+                tool = %prepared.tool_name,
+                batch_idx = idx,
+                "tool call id empty; synthesizing join key"
+            );
+            format!("missing-call-id-{idx}")
+        } else {
+            prepared.call_id.clone()
+        };
+        self.events.tool_started(
+            prepared.tool_name.clone(),
+            tool_call_id.clone(),
+            duration_ms,
+        );
+        let mut post_tool_use_delivery: Option<PostToolUseDelivery> = None;
+        let mut post_tool_use_failure_contexts: Vec<fuigo_hooks::dispatcher::AdditionalContext> =
+            Vec::new();
+        let tool_result_size_bytes: Option<u64> = match &result {
+            Ok(tool_result) => Some(tool_result.prompt_text.len() as u64),
+            Err(_) => None,
+        };
+        let tool_failed = match &result {
+            Ok(tool_result) => {
+                crate::session::telemetry::record_completed_tool_output(
+                    &tool_result.output,
+                    duration_ms,
+                );
+                tool_result.output.is_error()
+            }
+            Err(_) => true,
+        };
+        let tool_loop = match result {
+            Ok(tool_result) => {
+                if let Some(dedupe_plan) = dedupe {
+                    self.record_read_dedupe(&prepared, &tool_result, dedupe_plan)
+                        .await;
+                }
+                let effective_tool_name = tool_result
+                    .effective_tool_name
+                    .clone()
+                    .or_else(|| prepared.dispatch_target_name.clone())
+                    .unwrap_or_else(|| prepared.tool_name.clone());
+                let drained = DrainedToolSuccess::new(tool_result);
+                let mcp_failed = is_mcp_error_result(drained.output());
+                let (model_output_override, deferred_hook_scrollback) = if mcp_failed {
+                    post_tool_use_failure_contexts = self
+                        .dispatch_tool_failure(
+                            &prepared,
+                            drained.output().to_prompt_format(),
+                            duration_ms,
+                        )
+                        .await;
+                    (None, None)
+                } else {
+                    let (mut delivery, deferred_hook_scrollback) = self
+                        .dispatch_post_tool_use_hook(&prepared, drained.output(), Some(duration_ms))
+                        .await;
+                    // R-23: the tool ran, so a command PostToolUse hook that matches it has just run.
+                    if self.command_hook_matches(
+                        fuigo_hooks::event::HookEventName::PostToolUse,
+                        prepared.hook_tool_name(),
+                    ) {
+                        self.note_shell_ran().await;
+                    }
+                    let model_output_override = delivery.model_output.take();
+                    post_tool_use_delivery = Some(delivery);
+                    (model_output_override, deferred_hook_scrollback)
+                };
+                let bridge_result = self
+                    .handle_bridge_tool_success(BridgeToolSuccess {
+                        tool_call_id: &prepared.tool_call_id,
+                        call_id: &prepared.call_id,
+                        requested_tool_name: &prepared.tool_name,
+                        effective_tool_name: &effective_tool_name,
+                        drained,
+                        concatenated_json_count: prepared.concatenated_json_count,
+                        coercion_note: prepared.coercion_note.as_deref(),
+                        model_id: &prepared.model_id,
+                        tool_parsed_args: &prepared.parsed_args,
+                        model_output_override,
+                    })
+                    .await;
+                #[cfg(test)]
+                let bridge_result = bridge_fault::apply(&prepared.call_id, bridge_result);
+                if let Some(scrollback) = deferred_hook_scrollback {
+                    self.emit_post_tool_use_scrollback(scrollback).await;
+                }
+                let hook_stop = post_tool_use_delivery
+                    .as_ref()
+                    .and_then(|delivery| delivery.stop.clone());
+                // `handle_bridge_tool_success` has pushed this call's tool result before it can fail, so the call is answered.
+                match bridge_result {
+                    Ok(followups) => deferred_followups.extend(followups),
+                    Err(error) => {
+                        tracing::error!(
+                            session_id = %self.session_info.id.0,
+                            tool = %prepared.tool_name,
+                            call_id = %prepared.call_id,
+                            error = %crate::sampling::error::acp_error_text(&error),
+                            "delivering a tool result failed; letting the sibling calls finish before returning the error"
+                        );
+                        delivery_error = Some(error);
+                    }
+                }
+                if prepared.tool_name == "search_tool"
+                    && prepared.parsed_args.get("scope").and_then(|v| v.as_str()) != Some("native")
+                {
+                    let pi = self.chat_state_handle.get_prompt_index().await as i64;
+                    self.last_search_prompt_index
+                        .store(pi, std::sync::atomic::Ordering::Relaxed);
+                }
+                match hook_stop {
+                    Some(stop) => ToolLoop::HookStop {
+                        hook_name: stop.hook_name,
+                        reason: stop.reason,
+                    },
+                    None => ToolLoop::Continue,
+                }
+            }
+            Err(err) => {
+                let err: anyhow::Error = err.into();
+                let err_followups = self
+                    .handle_tool_error(
+                        &prepared.tool_call_id,
+                        &prepared.call_id,
+                        &prepared.tool_name,
+                        prepared.dispatch_target_name.as_deref(),
+                        &err,
+                        &prepared.model_id,
+                        prepared.coercion_note.as_deref(),
+                    )
+                    .await;
+                deferred_followups.extend(err_followups);
+                post_tool_use_failure_contexts = self
+                    .dispatch_tool_failure(&prepared, format!("{err:#}"), duration_ms)
+                    .await;
+                ToolLoop::Continue
+            }
+        };
+        {
+            let bridge = self.agent.borrow().tool_bridge().clone();
+            if let Some(effects) = bridge.apply_pending_skill_update().await {
+                if let Some(item) = self.wrap_skill_reminder(&effects) {
+                    deferred_followups.push(item);
+                }
+                if effects.send_available_commands {
+                    self.send_available_commands_update().await;
+                }
+            }
+        }
+        for context in &prepared.additional_context {
+            deferred_followups.push(self.wrap_hook_note(
+                fuigo_hooks::event::HookEventName::PreToolUse,
+                HookNoteKind::Context,
+                &context.hook_name,
+                &context.text,
+            ));
+        }
+        if let Some(delivery) = post_tool_use_delivery {
+            for context in &delivery.additional_context {
+                deferred_followups.push(self.wrap_hook_note(
+                    fuigo_hooks::event::HookEventName::PostToolUse,
+                    HookNoteKind::Context,
+                    &context.hook_name,
+                    &context.text,
+                ));
+            }
+            for block in &delivery.blocks {
+                deferred_followups.push(self.wrap_hook_note(
+                    fuigo_hooks::event::HookEventName::PostToolUse,
+                    HookNoteKind::Feedback,
+                    &block.hook_name,
+                    &block.reason,
+                ));
+            }
+        }
+        for context in &post_tool_use_failure_contexts {
+            deferred_followups.push(self.wrap_hook_note(
+                fuigo_hooks::event::HookEventName::PostToolUseFailure,
+                HookNoteKind::Context,
+                &context.hook_name,
+                &context.text,
+            ));
+        }
+        self.events.tool_finished();
+        let tool_outcome = match &tool_loop {
+            _ if tool_failed => crate::session::events::ToolOutcome::Error,
+            ToolLoop::Continue | ToolLoop::HookStop { .. } => {
+                crate::session::events::ToolOutcome::Success
+            }
+            ToolLoop::PermissionReject { .. } => {
+                crate::session::events::ToolOutcome::PermissionRejected
+            }
+            ToolLoop::Cancelled => crate::session::events::ToolOutcome::PermissionCancelled,
+            ToolLoop::FollowupMessage(_) => crate::session::events::ToolOutcome::Followup,
+            ToolLoop::HookDenied { .. } => crate::session::events::ToolOutcome::HookDenied,
+            ToolLoop::NonExistingTool | ToolLoop::ToolParsingError => {
+                crate::session::events::ToolOutcome::InvalidTool
+            }
+        };
+        let rewriting_hook = prepared.rewriting_hook.clone();
+        let hook_rewrote = rewriting_hook.is_some();
+        self.signals_handle()
+            .record_tool_duration(&prepared.tool_name, &tool_call_id, duration_ms);
+        self.emit_event(crate::session::events::Event::ToolCompleted {
+            tool_name: prepared.tool_name.clone(),
+            duration_ms,
+            outcome: tool_outcome,
+            tool_call_id: tool_call_id.clone(),
+            source: crate::session::events::ToolCompletedSource::Shell,
+            rewriting_hook,
+        });
+        self.observability_bridge
+            .emit(
+                fuigo_tool_protocol::session_event::SessionEvent::ToolCallCompleted {
+                    tool_call_id: prepared.call_id.clone(),
+                    tool_name: prepared.tool_name.clone(),
+                    duration_ms,
+                    outcome: map_tool_outcome(tool_outcome),
+                },
+            )
+            .await;
+        let (ext_file_path, ext_parameters) = if fuigo_telemetry::external::is_active() {
+            let parsed: Option<serde_json::Value> =
+                serde_json::from_str(&prepared.raw_arguments).ok();
+            let file_path = parsed.as_ref().and_then(|v| {
+                ["file_path", "target_file", "filePath", "path"]
+                    .iter()
+                    .find_map(|k| v.get(*k).and_then(|p| p.as_str()))
+                    .map(str::to_owned)
+            });
+            (file_path, parsed)
+        } else {
+            (None, None)
+        };
+        fuigo_telemetry::session_ctx::log_event(fuigo_telemetry::events::ToolCallCompleted {
+            tool_name: prepared.tool_name.clone(),
+            outcome: tool_outcome,
+            hook_rewrote,
+            duration_ms,
+            tool_result_size_bytes,
+            file_path: ext_file_path,
+            parameters: ext_parameters,
+        });
+        if let Some(artifact) = compaction_artifact_read(&prepared.parsed_args) {
+            tracing::info_span!(
+                "compaction.segment_read",
+                session_id = %self.session_info.id.0,
+                tool_name = %prepared.tool_name,
+                artifact = %artifact,
+                // i64: redact drops u64 (serializes as string)
+                // None means the field is omitted
+                segment_index = artifact.segment_index().map(|i| i as i64),
+                success = tool_outcome.ran_successfully(),
+                duration_ms = duration_ms as i64,
+                tool_result_size_bytes = tool_result_size_bytes.map_or(0, |n| n as i64),
+            )
+            .in_scope(|| {});
+        }
+        (tool_loop, delivery_error)
+    }
     async fn apply_pre_tool_use_gate(
         &self,
         call: &crate::sampling::types::ToolCallResponse,
@@ -1407,6 +1899,13 @@ impl SessionActor {
             let ctx = self.hook_run_ctx();
             let pre_result =
                 fuigo_hooks::dispatcher::dispatch_pre_tool_use(&registry, &envelope, &ctx).await;
+            // R-23: a command hook that ran makes the prompt's shell window count, even when it denies the tool.
+            if self.ran_command_hook(
+                fuigo_hooks::event::HookEventName::PreToolUse,
+                &pre_result.results,
+            ) {
+                self.note_shell_ran().await;
+            }
             self.send_hook_execution(
                 "pre_tool_use",
                 Some(resolved_tool_name),
@@ -1531,6 +2030,15 @@ impl SessionActor {
                 )
                 .await?));
         }
+        if code_mode_inner(&call.id)
+            && let Some(message) = self
+                .code_mode_refusal(&call.id, resolved_tool_name, &rewritten)
+                .await
+        {
+            self.handle_tool_not_executed(&call.id, tool_call_id, message)
+                .await?;
+            return Ok(Err(ToolLoop::Continue));
+        }
         Ok(Ok(ValidatedRewrite {
             rewritten,
             updated_json,
@@ -1544,6 +2052,7 @@ impl SessionActor {
     ) -> Result<Result<PreparedToolCall, ToolLoop>, acp::Error> {
         let tool_call_id = acp::ToolCallId::new(Arc::from(call.id.clone()));
         let model_id_str = self.current_model_id().await;
+        let inner = code_mode_inner(&call.id);
         tracing::info!(
             "Model requesting tool: name='{}', call_id='{}'",
             call.function.name,
@@ -1569,21 +2078,40 @@ impl SessionActor {
                     serde_json::Value::Bool(bg),
                 );
             }
+            if inner {
+                code_mode::announce(&call.id);
+            }
             self.send_update(
                 acp::SessionUpdate::ToolCall(
                     acp::ToolCall::new(tool_call_id.clone(), call.function.name.clone())
                         .kind(acp::ToolKind::Other)
                         .status(acp::ToolCallStatus::Pending)
                         .raw_input(early_raw_input)
-                        .meta(meta),
+                        .meta(code_mode_tool_meta(&call.id, meta)),
                 ),
                 None,
             )
             .await;
         }
+        #[cfg(test)]
+        bridge_fault::apply_prepare(&call.id)?;
+        if call.function.name == fuigo_tools::batch::BATCH_TOOLS
+            && !self.code_mode.registry_has_name(&self.tool_bridge_handle())
+        {
+            return Ok(Err(self
+                .execute_code_mode(&call, &tool_call_id, deferred_followups)
+                .await?));
+        }
         let mcp_parts = parse_mcp_tool_name(&call.function.name);
         let is_mcp_tool = mcp_parts.is_some();
-        if is_mcp_tool && !self.mcp_state.lock().await.is_initialized() {
+        if is_mcp_tool
+            && (!inner
+                || self
+                    .tool_bridge_handle()
+                    .tool_kind(&call.function.name)
+                    .is_some())
+            && !self.mcp_state.lock().await.is_initialized()
+        {
             match self.mcp_strategy.get() {
                 McpInitStrategy::Blocking => {
                     let _span = tracing::info_span!("tool.wait_mcp_init").entered();
@@ -1615,16 +2143,19 @@ impl SessionActor {
         // A freeform (Responses `custom`) tool's input is raw text by contract; parsing it as JSON would only mistake
         // braces inside a patch for concatenated objects. It is delivered under the schema's input key (`patch`), so
         // hooks and the tool see the same shape as the JSON function form
-        let freeform_key = self
-            .last_sent_tool_specs
-            .borrow()
-            .as_ref()
-            .and_then(|specs| {
-                specs
-                    .iter()
-                    .find(|t| t.name == call.function.name && t.is_freeform())
-                    .map(fuigo_sampling_types::ToolSpec::freeform_input_key)
-            });
+        let freeform_key = (!inner)
+            .then(|| {
+                self.last_sent_tool_specs
+                    .borrow()
+                    .as_ref()
+                    .and_then(|specs| {
+                        specs
+                            .iter()
+                            .find(|t| t.name == call.function.name && t.is_freeform())
+                            .map(fuigo_sampling_types::ToolSpec::freeform_input_key)
+                    })
+            })
+            .flatten();
         let parse_result = match &freeform_key {
             Some(key) => Ok(json!({ key.as_str(): call.function.arguments.clone() })),
             None => serde_json::from_str::<serde_json::Value>(args_str),
@@ -1681,13 +2212,32 @@ impl SessionActor {
                 }
             }
         };
-        let parsed = self
-            .tool_bridge_handle()
-            .try_parse(&call.function.name, raw_input.clone())
-            .await;
+        // Inherited and later MCP tools are registered by name for every child, advertised or not.
+        let parsed = if self.is_read_only_subagent()
+            && !self.agent.borrow().definition().read_only_keeps_mcp()
+            && crate::session::mcp_servers::parse_mcp_tool_name(&call.function.name).is_some()
+        {
+            Err(FinalizedToolset::tool_not_found_error(&call.function.name))
+        } else {
+            self.tool_bridge_handle()
+                .try_parse(&call.function.name, raw_input.clone())
+                .await
+        };
         let mut tool_input = match parsed {
             Ok(input) => input,
             Err(err) => {
+                if inner {
+                    let kind = self.tool_bridge_handle().tool_kind(&call.function.name);
+                    if !code_mode::allowed_kind(kind) && kind != Some(ToolKind::UseTool) {
+                        self.handle_tool_not_executed(
+                            &call.id,
+                            &tool_call_id,
+                            code_mode::call_directly(&call.function.name),
+                        )
+                        .await?;
+                        return Ok(Err(ToolLoop::NonExistingTool));
+                    }
+                }
                 self.handle_tool_parse_error(
                     &tool_call_id,
                     &call.id,
@@ -1709,6 +2259,20 @@ impl SessionActor {
         let resolved_tool_name = dispatch_target_name
             .clone()
             .unwrap_or_else(|| call.function.name.clone());
+        if inner
+            && let Some(message) = self
+                .code_mode_refusal(&call.id, &resolved_tool_name, &tool_input)
+                .await
+        {
+            self.handle_tool_not_executed(&call.id, &tool_call_id, message)
+                .await?;
+            return Ok(Err(ToolLoop::Continue));
+        }
+        // F3 §3.3: every resolved call passes here, inner calls included; set even when snapshots are off (P-29). Command
+        // hooks set it where they run (the PreToolUse gate, after the PostToolUse dispatch).
+        if self.is_shell_class_call(&resolved_tool_name) {
+            self.note_shell_ran().await;
+        }
         let mut raw_arguments = call.function.arguments.clone();
         let mut rewriting_hook: Option<String> = None;
         let mut hook_ask: Option<HookAsk> = None;
@@ -1808,18 +2372,7 @@ impl SessionActor {
             }
         }
         let mut access_kind = AccessKind::from(&tool_input);
-        let plan_gate = plan_mode_edit_gate(&self.plan_mode.lock(), &tool_input, &access_kind);
-        if plan_gate != PlanEditGate::Allow {
-            tracing::info_span!(
-                "tool.decision",
-                tool_name = %call.function.name,
-                tool_use_id = %call.id,
-                decision = "deny",
-                source = "plan_mode",
-                wait_ms = 0_i64,
-            )
-            .in_scope(|| {});
-            let msg = self.plan_mode_edit_rejected_message().await;
+        if let Some(msg) = self.edit_refusal(&call, &tool_input, &access_kind).await {
             self.handle_tool_not_executed(&call.id, &tool_call_id, msg)
                 .await?;
             return Ok(Err(ToolLoop::Continue));
@@ -1869,7 +2422,10 @@ impl SessionActor {
                     .kind(perm_kind)
                     .raw_input(perm_raw_input),
             )
-            .meta(self.stamp_tool_meta(None, &call.function.name, Some(&tool_input)));
+            .meta(code_mode_tool_meta(
+                &call.id,
+                self.stamp_tool_meta(None, &call.function.name, Some(&tool_input)),
+            ));
             let (telemetry_access_kind, _access_detail) = match &access_kind {
                 fuigo_workspace::permission::AccessKind::Read(p) => (
                     fuigo_telemetry::events::AccessKind::Read,
@@ -1961,17 +2517,32 @@ impl SessionActor {
             };
             // A `PermissionRequest` hook may answer the prompt (only built when one is configured). An allow that rewrites
             // the input is checked against the tool's schema, then the new input is judged once more without the hook.
-            let mut permission_hook = self.permission_prompt_hook(&resolved_tool_name, &raw_input);
+            // An `agent` hook's child has no one to ask: what would ask is refused at once (R-232).
+            let hook_agent = self.is_hook_agent();
+            let refused = hook_agent && self.hook_agent_would_ask(&access_kind, &tool_input).await;
+            let mut permission_hook = if hook_agent {
+                Some(hook_agent_prompt_refusal())
+            } else {
+                self.permission_prompt_hook(&resolved_tool_name, &raw_input)
+            };
             let resolution = loop {
+                if refused {
+                    break fuigo_workspace::permission::PermissionResolution {
+                        decision: Decision::PolicyDeny(HOOK_AGENT_NOT_ALLOWED.to_owned()),
+                        event: None,
+                    };
+                }
                 let resolution = {
-                    let _pending_guard =
+                    let _pending_guard = (!hook_agent).then(|| {
                         crate::session::pending_interaction::PendingInteractionGuard::new(
                             self.pending_interactions.clone(),
                             self.notifications.gateway.clone(),
                             self.session_info.id.clone(),
                             tool_call_id.to_string(),
                             crate::session::pending_interaction::PendingKind::Permission,
-                        );
+                            tool_call_update.fields.title.clone(),
+                        )
+                    });
                     self.permissions
                         .request(PermissionRequest {
                             path_context: path_context.clone(),
@@ -2009,6 +2580,7 @@ impl SessionActor {
                                 .clone()
                                 .filter(|_| self.startup_hints.is_subagent),
                             prompt_hook: permission_hook.as_ref().map(|(hook, _)| hook.clone()),
+                            prompt_wait: code_mode::permission_wait(),
                             ..PermissionRequest::new(access_kind.clone(), tool_call_update.clone())
                         })
                         .await
@@ -2061,6 +2633,11 @@ impl SessionActor {
                 concatenated_json_count = 0;
                 rewriting_hook = Some(validated.hook_name);
                 access_kind = AccessKind::from(&tool_input);
+                if let Some(msg) = self.edit_refusal(&call, &tool_input, &access_kind).await {
+                    self.handle_tool_not_executed(&call.id, &tool_call_id, msg)
+                        .await?;
+                    return Ok(Err(ToolLoop::Continue));
+                }
             };
             approved_without_grant = resolution.approved_without_grant();
             let manager_event = resolution.event;
@@ -2232,10 +2809,9 @@ impl SessionActor {
                                     acp::ContentBlock::Text(acp::TextContent::new(message.clone())),
                                 )])),
                         );
-                        self.send_update(acp::SessionUpdate::ToolCallUpdate(tool_update), None)
-                            .await;
+                        self.send_tool_call_update(tool_update).await;
                         let tool_chat = ConversationItem::tool_result(call.id.clone(), message);
-                        self.chat_state_handle.push_tool_result(tool_chat);
+                        self.record_tool_result(&call.id, tool_chat, true);
                         return Ok(Err(ToolLoop::Continue));
                     }
                     PlanApprovalOutcome::Cancelled => {
@@ -2254,10 +2830,9 @@ impl SessionActor {
                                     acp::ContentBlock::Text(acp::TextContent::new(message.clone())),
                                 )])),
                         );
-                        self.send_update(acp::SessionUpdate::ToolCallUpdate(tool_update), None)
-                            .await;
+                        self.send_tool_call_update(tool_update).await;
                         let tool_chat = ConversationItem::tool_result(call.id.clone(), message);
-                        self.chat_state_handle.push_tool_result(tool_chat);
+                        self.record_tool_result(&call.id, tool_chat, true);
                         return Ok(Err(ToolLoop::Continue));
                     }
                     PlanApprovalOutcome::Approved => {
@@ -2289,29 +2864,9 @@ impl SessionActor {
             );
         }
         let is_read_only = self
-            .agent
-            .borrow()
-            .tool_bridge()
+            .tool_bridge_handle()
             .tool_kind(&call.function.name)
-            .map(|k| {
-                use fuigo_tools::types::tool::ToolKind;
-                matches!(
-                    k,
-                    ToolKind::Read
-                        | ToolKind::Search
-                        | ToolKind::Lsp
-                        | ToolKind::ListDir
-                        | ToolKind::List
-                        | ToolKind::MemorySearch
-                        | ToolKind::MemoryGet
-                        | ToolKind::WebSearch
-                        | ToolKind::WebFetch
-                        | ToolKind::EnterPlan
-                        | ToolKind::ExitPlan
-                        | ToolKind::AskUser
-                )
-            })
-            .unwrap_or(false);
+            .is_some_and(ToolKind::is_read_only);
         let prepared = PreparedToolCall {
             call_id: call.id.clone(),
             tool_call_id,
@@ -2377,6 +2932,7 @@ impl SessionActor {
                 self.session_info.id.clone(),
                 tool_call_id.to_string(),
                 crate::session::pending_interaction::PendingKind::PlanApproval,
+                None,
             );
             self.notifications.gateway.ext_method(ext_request).await
         };
@@ -2392,6 +2948,7 @@ impl SessionActor {
                 ExitPlanModeExtResponse {
                     outcome: "cancelled".into(),
                     feedback: None,
+                    revise: false,
                 }
             }),
         )
@@ -2415,18 +2972,56 @@ impl SessionActor {
     }
     /// Resume hook: re-issue the parked `exit_plan_mode` approval after a session restored with `awaiting_plan_approval == true`.
     /// The client then re-shows approval chrome over a real live waiter.
-    /// Handles the decision with no in-flight turn.
+    /// Handles the decision with no in-flight turn. Holds the session's queue while it runs (see [`PlanRestoreHold`]).
     pub(super) async fn resume_plan_approval(
         self: Arc<Self>,
         completion_tx: mpsc::UnboundedSender<super::turn_task::TurnCompletionMsg>,
     ) {
-        if !self.plan_mode.lock().is_awaiting_plan_approval() {
-            return;
+        let hold = PlanRestoreHold::new(self.clone());
+        self.resume_plan_approval_held(completion_tx, hold).await;
+    }
+    /// [`resume_plan_approval`](Self::resume_plan_approval) with the hold the `RestorePlanApproval` arm took before it
+    /// spawned this task. Every exit releases it and starts what the queue holds: the plan turn first when the decision
+    /// asks for one.
+    pub(super) async fn resume_plan_approval_held(
+        self: Arc<Self>,
+        completion_tx: mpsc::UnboundedSender<super::turn_task::TurnCompletionMsg>,
+        hold: PlanRestoreHold,
+    ) {
+        match self.clone().settle_restored_plan_review().await {
+            Some((text, mode)) => {
+                self.start_resume_turn(text, mode, completion_tx, hold)
+                    .await
+            }
+            None => {
+                drop(hold);
+                SessionActor::maybe_start_running_task(self, completion_tx).await;
+            }
         }
+    }
+    /// Re-park the review and wait for its decision. `Some` is the plan turn the decision starts (approve or revise).
+    async fn settle_restored_plan_review(self: Arc<Self>) -> Option<(String, PromptMode)> {
+        if !self.plan_mode.lock().is_awaiting_plan_approval() {
+            self.broadcast_plan_review_ended();
+            return None;
+        }
+        let tool_call_id = acp::ToolCallId::new(Arc::from(
+            crate::session::plan_resume_tool_call_id(self.session_info.id.0.as_ref()).as_str(),
+        ));
         if crate::session::pending_interaction::has_parked_plan_approval(&self.pending_interactions)
         {
             tracing::debug!("[exit_plan_mode] resume: approval already pending; skip re-park");
-            return;
+            // A restore already re-parked it under `tool_call_id`: its resolution lifts the clients' load hold. A review a
+            // running turn asked for has another id, so tell the clients now; that turn's end drains.
+            let restored = self
+                .pending_interactions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(tool_call_id.0.as_ref());
+            if !restored {
+                self.broadcast_plan_review_ended();
+            }
+            return None;
         }
         let plan_path = self.plan_mode.lock().plan_file_path().to_path_buf();
         let plan_content = match tokio::fs::read_to_string(&plan_path).await {
@@ -2435,12 +3030,10 @@ impl SessionActor {
                 tracing::info!("[exit_plan_mode] resume: no plan.md; clearing awaiting flag");
                 self.plan_mode.lock().set_awaiting_plan_approval(false);
                 self.persist_plan_mode_state();
-                return;
+                self.broadcast_plan_review_ended();
+                return None;
             }
         };
-        let tool_call_id = acp::ToolCallId::new(Arc::from(
-            format!("exit-plan-mode-resume-{}", self.session_info.id.0).as_str(),
-        ));
         tracing::info!(
             tool_call_id = %tool_call_id,
             "[exit_plan_mode] re-parking approval after resume"
@@ -2452,37 +3045,64 @@ impl SessionActor {
             Ok(parsed) => parsed,
             Err(err) => {
                 tracing::debug!(error = %crate::sampling::error::acp_error_text(&err), "resume exit_plan_mode reverse-request failed");
-                return;
+                // The review stays owed (the awaiting bit stays, the next load re-parks it), but no client shows it and no
+                // turn follows: the queue runs, so the clients holding for it are told.
+                self.broadcast_plan_review_ended();
+                return None;
             }
         };
-        match resume_action_for(PlanApprovalOutcome::from_response(&parsed), parsed.feedback) {
+        match resume_action_for(
+            PlanApprovalOutcome::from_response(&parsed),
+            parsed.feedback,
+            parsed.revise,
+        ) {
+            ResumeAction::KeepPending => {
+                tracing::info!(
+                    "[exit_plan_mode] resume: dismissed without a decision; the review stays owed"
+                );
+                // As a failed request: the next load re-parks it, and the queue runs now.
+                self.plan_mode.lock().set_awaiting_plan_approval(true);
+                self.persist_plan_mode_state();
+                self.broadcast_plan_review_ended();
+                None
+            }
             ResumeAction::LeaveOnly => {
                 tracing::info!("[exit_plan_mode] resume: user abandoned plan");
                 self.leave_plan_mode_to_default();
+                self.broadcast_plan_review_ended();
+                None
             }
             ResumeAction::StayAndRevise(text) => {
                 tracing::info!("[exit_plan_mode] resume: user requested changes");
-                self.start_resume_turn(text, PromptMode::Plan, completion_tx)
-                    .await;
+                Some((text, PromptMode::Plan))
             }
             ResumeAction::LeaveAndImplement => {
                 tracing::info!("[exit_plan_mode] resume: user approved plan");
                 self.leave_plan_mode_to_default();
-                self.start_resume_turn(
+                Some((
                     PLAN_APPROVED_IMPLEMENT_MESSAGE.to_string(),
                     PromptMode::Agent,
-                    completion_tx,
-                )
-                .await;
+                ))
             }
         }
     }
+    /// Tell every client the restored review is over and no turn follows, so a prompt queued behind it may go (the load
+    /// response's `fuigo/planReviewRestoring` told them to hold). Approve and revise start a turn instead, whose end drains.
+    fn broadcast_plan_review_ended(&self) {
+        crate::session::pending_interaction::broadcast(
+            &self.notifications.gateway,
+            &self.session_info.id,
+            crate::extensions::notification::SessionUpdate::PlanReviewEnded,
+        );
+    }
     /// Inject a synthetic user turn after a resumed plan decision and kick the scheduler (no in-flight turn exists on resume to continue).
+    /// It goes ahead of every row queued during the review (behind a running front only), then the hold is released.
     async fn start_resume_turn(
         self: Arc<Self>,
         text: String,
         mode: PromptMode,
         completion_tx: mpsc::UnboundedSender<super::turn_task::TurnCompletionMsg>,
+        hold: PlanRestoreHold,
     ) {
         let prompt_id = format!("plan-resume-{}", chrono::Utc::now().timestamp_millis());
         let prompt_blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(text))];
@@ -2490,11 +3110,30 @@ impl SessionActor {
         let _ = self
             .queue_input(plan_resume_request(
                 prompt_blocks,
-                prompt_id,
+                prompt_id.clone(),
                 mode,
                 respond_to,
             ))
             .await;
+        {
+            let mut state = self.state.lock().await;
+            let first = usize::from(
+                state.running_prompt_id().is_some()
+                    && state.pending_inputs.front().map(|i| i.prompt_id.as_str())
+                        == state.running_prompt_id(),
+            );
+            if let Some(at) = state
+                .pending_inputs
+                .iter()
+                .position(|i| i.prompt_id == prompt_id)
+                && at > first
+                && let Some(item) = state.pending_inputs.remove(at)
+            {
+                state.pending_inputs.insert(first, item);
+                self.broadcast_queue_changed(&state);
+            }
+        }
+        drop(hold);
         SessionActor::maybe_start_running_task(self.clone(), completion_tx).await;
     }
     /// Refine the initial (minimal) ToolCall that was registered during tool preparation.
@@ -2864,8 +3503,7 @@ impl SessionActor {
                 .raw_input(Some(raw_input.clone())),
         )
         .meta(canonical_meta);
-        self.send_update(acp::SessionUpdate::ToolCallUpdate(tool_call_update), None)
-            .await;
+        self.send_tool_call_update(tool_call_update).await;
         Ok((title, kind, raw_input))
     }
     /// Resolves the path the way the read tool does, so `~` paths and forked sessions still match.
@@ -2959,21 +3597,18 @@ impl SessionActor {
         let message = build_tool_parse_error_message(function_name, &err, raw_arguments);
         let title = (err.kind == fuigo_tool_runtime::ToolErrorKind::NotFound)
             .then(|| format!("Agent tried calling a tool that doesn't exist: {function_name}"));
-        self.send_update(
-            acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
-                tool_call_id.clone(),
-                acp::ToolCallUpdateFields::new()
-                    .status(Some(acp::ToolCallStatus::Failed))
-                    .title(title)
-                    .content(Some(vec![acp::ToolCallContent::from(
-                        acp::ContentBlock::Text(acp::TextContent::new(message.clone())),
-                    )])),
-            )),
-            None,
-        )
+        self.send_tool_call_update(acp::ToolCallUpdate::new(
+            tool_call_id.clone(),
+            acp::ToolCallUpdateFields::new()
+                .status(Some(acp::ToolCallStatus::Failed))
+                .title(title)
+                .content(Some(vec![acp::ToolCallContent::from(
+                    acp::ContentBlock::Text(acp::TextContent::new(message.clone())),
+                )])),
+        ))
         .await;
         let tool_chat = ConversationItem::tool_result(call_id.to_string(), message);
-        self.chat_state_handle.push_tool_result(tool_chat);
+        self.record_tool_result(call_id, tool_chat, false);
         Ok(())
     }
     /// Sweep `pending_inputs` for entries matching `consumed_ids`, and `pending_notifications` for entries matching `content_ids`.
@@ -3140,6 +3775,12 @@ impl SessionActor {
             model_output_override,
         } = args;
         let (mut result, mut tool_layer_images) = drained.into_parts();
+        if let ToolsToolOutput::Bash(bash) = &result.output
+            && let Some(cwd) = &bash.cwd_after
+            && !self.startup_hints.is_subagent
+        {
+            self.shell_cwd_changed(cwd);
+        }
         let consumed_ids =
             fuigo_tools::reminders::task_completion::consumed_completion_ids(&result.output);
         let content_ids = fuigo_tools::reminders::task_completion::consumed_completion_content_ids(
@@ -3209,8 +3850,7 @@ impl SessionActor {
                 }
             }
             tool_update.tool_call_id = tool_call_id.clone();
-            self.send_update(acp::SessionUpdate::ToolCallUpdate(tool_update), None)
-                .await;
+            self.send_tool_call_update(tool_update).await;
         } else {
             self.signals_handle()
                 .record_tool_success(requested_tool_name);
@@ -3271,9 +3911,10 @@ impl SessionActor {
                 inline_images,
             )
         };
-        self.chat_state_handle.push_tool_result(tool_chat);
+        let inner = code_mode_inner(call_id);
+        self.record_tool_result(call_id, tool_chat, !inner || !result.output.is_error());
         let mut deferred_followups = Vec::new();
-        if !extracted_images.is_empty() {
+        if !inner && !extracted_images.is_empty() {
             let count = extracted_images.len();
             tracing::info!(
                 session_id = %self.session_info.id,
@@ -3447,25 +4088,96 @@ impl SessionActor {
             _ => format!("Tool `{requested_tool_name}` failed: {err_str}"),
         };
         let message = mcp_argument_coercion::append_coercion_reminder(message, coercion_note);
-        self.send_update(
-            acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
-                tool_call_id.clone(),
-                acp::ToolCallUpdateFields::new()
-                    .status(Some(acp::ToolCallStatus::Failed))
-                    .content(Some(vec![acp::ToolCallContent::from(
-                        acp::ContentBlock::Text(acp::TextContent::new(message.clone())),
-                    )]))
-                    .raw_output(Some(json!({
-                        "error": "tool_execution_failed",
-                        "message": err_str,
-                    }))),
-            )),
-            None,
-        )
+        self.send_tool_call_update(acp::ToolCallUpdate::new(
+            tool_call_id.clone(),
+            acp::ToolCallUpdateFields::new()
+                .status(Some(acp::ToolCallStatus::Failed))
+                .content(Some(vec![acp::ToolCallContent::from(
+                    acp::ContentBlock::Text(acp::TextContent::new(message.clone())),
+                )]))
+                .raw_output(Some(json!({
+                    "error": "tool_execution_failed",
+                    "message": err_str,
+                }))),
+        ))
         .await;
         let tool_chat = ConversationItem::tool_result(call_id.to_string(), message);
-        self.chat_state_handle.push_tool_result(tool_chat);
+        self.record_tool_result(call_id, tool_chat, false);
         vec![]
+    }
+    fn is_read_only_subagent(&self) -> bool {
+        self.rebuild_spec.prompt_audience == PromptAudience::Subagent
+            && self.agent.borrow().definition().capability_mode
+                == Some(SubagentCapabilityMode::ReadOnly)
+    }
+    /// The refusal of an edit that plan mode or a read-only subagent's limit does not allow.
+    async fn edit_refusal(
+        &self,
+        call: &crate::sampling::types::ToolCallResponse,
+        input: &ToolInput,
+        access: &AccessKind,
+    ) -> Option<String> {
+        let plan_gate = plan_mode_edit_gate(&self.plan_mode.lock(), input, access);
+        if plan_gate == PlanEditGate::Allow {
+            return self.read_only_edit_refusal(input, access);
+        }
+        tracing::info_span!(
+            "tool.decision",
+            tool_name = %call.function.name,
+            tool_use_id = %call.id,
+            decision = "deny",
+            source = "plan_mode",
+            wait_ms = 0_i64,
+        )
+        .in_scope(|| {});
+        Some(self.plan_mode_edit_rejected_message().await)
+    }
+    /// A read-only subagent with `memory:` keeps its editing tools for its own notes: any other file is refused, in every
+    /// permission mode. No link is followed below the project (project notes) or the notes folder (`memory: user`).
+    fn read_only_edit_refusal(&self, input: &ToolInput, access: &AccessKind) -> Option<String> {
+        let AccessKind::Edit(path) = access else {
+            return None;
+        };
+        if !self.is_read_only_subagent() || matches!(input, ToolInput::Task(_)) {
+            return None;
+        }
+        let (agent, spec) = (self.agent.borrow(), &self.rebuild_spec);
+        let definition = agent.definition();
+        let cwd = self.tool_context.cwd.as_path();
+        let path = fuigo_tools::types::resources::resolve_model_path(
+            cwd,
+            self.display_cwd.get().map(Path::new),
+            path,
+        );
+        let notes = definition.memory.map(|scope| {
+            let dir = scope.resolve_dir(&definition.name, cwd);
+            if !dir.is_project_scoped {
+                return (dir.path.clone(), dir.path);
+            }
+            // A project's notes are in the parent's folder, also for a child in its own worktree.
+            let notes = spec
+                .memory_workspace_path
+                .as_deref()
+                .and_then(|file| Path::new(file).parent())
+                .map_or(dir.path, Path::to_path_buf);
+            let project = notes.ancestors().nth(3).unwrap_or(&notes).to_path_buf();
+            (notes, project)
+        });
+        let allowed = notes.as_ref().is_some_and(|(dir, root)| {
+            path.starts_with(dir)
+                && !path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+                && path
+                    .ancestors()
+                    .take_while(|p| p != root)
+                    .all(|p| !p.is_symlink())
+        });
+        let only = notes.map_or_else(String::new, |(dir, _)| {
+            format!(" except its notes in {}", dir.display())
+        });
+        (!allowed)
+            .then(|| format!("Rejected: this agent is read-only and may not edit any file{only}."))
     }
     /// Model-facing rejection for a non-plan-file edit while plan mode is active.
     /// Rendered via the session's `TemplateRenderer` so `${{ plan_path }}` resolves; falls back if rendering fails.
@@ -3499,10 +4211,9 @@ impl SessionActor {
                     acp::ContentBlock::Text(acp::TextContent::new(reason.clone())),
                 )])),
         );
-        self.send_update(acp::SessionUpdate::ToolCallUpdate(tool_update), None)
-            .await;
+        self.send_tool_call_update(tool_update).await;
         let tool_chat = ConversationItem::tool_result(model_call_id.to_owned(), reason);
-        self.chat_state_handle.push_tool_result(tool_chat);
+        self.record_tool_result(model_call_id, tool_chat, false);
         Ok(())
     }
 }
@@ -3808,7 +4519,7 @@ mod plan_mode_edit_gate_tests {
                     description: "d".into(),
                     subagent_type: "general-purpose".into(),
                     subagent_type_specified: false,
-                    run_in_background: false,
+                    run_in_background: Some(false),
                     capability_mode: None,
                     isolation: None,
                     resume_from: None,
@@ -3870,6 +4581,7 @@ mod plan_approval_helper_tests {
         ExitPlanModeExtResponse {
             outcome: outcome.into(),
             feedback: None,
+            revise: false,
         }
     }
     #[test]
@@ -3910,16 +4622,35 @@ mod plan_approval_helper_tests {
     #[test]
     fn resume_action_maps_each_outcome() {
         assert_eq!(
-            resume_action_for(PlanApprovalOutcome::Approved, None),
+            resume_action_for(PlanApprovalOutcome::Approved, None, false),
             ResumeAction::LeaveAndImplement
         );
         assert_eq!(
-            resume_action_for(PlanApprovalOutcome::Abandoned, Some("ignored".into())),
+            resume_action_for(
+                PlanApprovalOutcome::Abandoned,
+                Some("ignored".into()),
+                false
+            ),
             ResumeAction::LeaveOnly
         );
-        match resume_action_for(PlanApprovalOutcome::Cancelled, Some("tweak it".into())) {
+        match resume_action_for(
+            PlanApprovalOutcome::Cancelled,
+            Some("tweak it".into()),
+            false,
+        ) {
             ResumeAction::StayAndRevise(text) => assert!(text.contains("tweak it")),
             other => panic!("expected StayAndRevise, got {other:?}"),
+        }
+        // R-451: an empty revise the user chose still revises; a cancel with neither feedback nor the mark is automatic.
+        assert!(matches!(
+            resume_action_for(PlanApprovalOutcome::Cancelled, None, true),
+            ResumeAction::StayAndRevise(_)
+        ));
+        for feedback in [None, Some("  ".to_string())] {
+            assert_eq!(
+                resume_action_for(PlanApprovalOutcome::Cancelled, feedback, false),
+                ResumeAction::KeepPending
+            );
         }
     }
 }
@@ -3947,10 +4678,8 @@ mod wait_interrupt_tests {
     /// (Unit-level: tests cannot drive the full dispatch loop.)
     #[tokio::test(start_paused = true)]
     async fn pending_interjection_aborts_in_flight_wait() {
-        use super::InterjectionBuffer;
-        use fuigo_interjection_core::PendingInterjection;
-        let buf: InterjectionBuffer<agent_client_protocol::ImageContent> =
-            InterjectionBuffer::default();
+        use super::{InterjectionBuffer, PendingInterjection};
+        let buf = InterjectionBuffer::default();
         let out = tokio::select! {
             biased;
             r = async { "wait-result" } => r,

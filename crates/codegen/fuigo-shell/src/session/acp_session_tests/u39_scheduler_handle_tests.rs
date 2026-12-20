@@ -131,7 +131,7 @@ async fn write_resumed_state(dir: &std::path::Path, task: &ScheduledTask) {
 /// rebuilt one run their schedulers over the same state file, as a real session's do. Returns
 /// `(ScheduledTaskFired count, loop child spawn count)`.
 fn rs3_fires_across_switch(foreground: bool) -> (usize, usize) {
-    use fuigo_tools::implementations::fuigo_build::task::types::SubagentEvent;
+    use fuigo_tools::implementations::fuigo_build::task::types::{LoopUnitState, SubagentEvent};
     use fuigo_tools::notification::{ToolNotification, ToolNotificationHandle};
     let dir = tempfile::tempdir().expect("tempdir");
     on_local(async {
@@ -147,7 +147,11 @@ fn rs3_fires_across_switch(foreground: bool) -> (usize, usize) {
             while let Some(event) = coordinator_rx.recv().await {
                 match event {
                     SubagentEvent::LoopUnitActive(query) => {
-                        let _ = query.respond_to.send(spawned);
+                        let _ = query.respond_to.send(if spawned {
+                            LoopUnitState::Active
+                        } else {
+                            LoopUnitState::Idle { last_ended: None }
+                        });
                     }
                     event => {
                         spawned |= matches!(event, SubagentEvent::Spawn(_));

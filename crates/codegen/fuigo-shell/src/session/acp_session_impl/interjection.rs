@@ -3,21 +3,32 @@
 
 use super::*;
 
-// Buffer, entry type, and formatting live in the shared fuigo-interjection-core crate so the server-side agent loop can adopt the same behaviour
-// The shell keeps arrival (ACP ext methods), persistence, and pager echo
-//
-// Re-exported for `acp_session.rs`, which does `pub(crate) use interjection::*;`
-// Retained code and co-located tests keep resolving by `acp_session::` path
+// The shared queue handles ordering. Shell entries also carry in-memory Task receipts across retries.
 #[allow(unused_imports)]
 pub(crate) use fuigo_interjection_core::{
-    INTERRUPT_NOTE, InterjectionAuthority, InterjectionBuffer, drain_formatted,
-    format_interjection, format_parent_agent_interjection, format_peer_interjection,
-    frame_user_turn,
+    INTERRUPT_NOTE, InterjectionAuthority, format_interjection, format_parent_agent_interjection,
+    format_peer_interjection, frame_user_turn,
 };
 
-/// Shell instantiation of the shared entry type: images are ACP content.
-pub(crate) type PendingInterjection =
-    fuigo_interjection_core::PendingInterjection<acp::ImageContent>;
+/// Keep the dispatch id and outcome with each slash position across restoration and fallback.
+pub(super) type SkillDispatches = std::collections::BTreeMap<usize, SkillDispatch>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SkillDispatch {
+    pub id: String,
+    pub result: Option<String>,
+    pub outcome: Option<ToolLoop>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PendingInterjection {
+    pub text: crate::extensions::prompt_meta::PromptText,
+    pub attachments: Vec<acp::ImageContent>,
+    pub authority: InterjectionAuthority,
+    pub(super) dispatches: SkillDispatches,
+}
+
+pub(crate) type InterjectionBuffer = fuigo_interjection_core::EventQueue<PendingInterjection>;
 
 /// Prompt-id prefix for interjections that missed their turn and were converted into standalone prompt turns.
 /// They arrived while the session was idle, or after the running turn's final drain.
@@ -49,13 +60,22 @@ impl SessionActor {
     /// history, and out of the "the user re-engaged" task-wake gate.
     pub(super) async fn queue_interjection_fallback_prompt(
         &self,
-        text: String,
-        images: Vec<acp::ImageContent>,
+        entry: PendingInterjection,
         front: bool,
-        authority: InterjectionAuthority,
     ) {
-        let prompt_id = format!("{INTERJECT_FALLBACK_PROMPT_PREFIX}{}", uuid::Uuid::now_v7());
-        let mut prompt_blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(text))];
+        let PendingInterjection {
+            text,
+            attachments: images,
+            authority,
+            dispatches,
+        } = entry;
+        let prompt_id = match &authority {
+            InterjectionAuthority::Peer { message_id, from } if is_machine_peer(from) => {
+                format!("peer-message-{message_id}")
+            }
+            _ => format!("{INTERJECT_FALLBACK_PROMPT_PREFIX}{}", uuid::Uuid::now_v7()),
+        };
+        let mut prompt_blocks = vec![text.into_block(None)];
         prompt_blocks.extend(images.into_iter().map(acp::ContentBlock::Image));
         // Respect an active plan mode: the interjection was aimed at a turn that ran under it, so its fallback turn must not escape the gate
         let prompt_mode = if self.plan_mode.lock().is_active() {
@@ -64,24 +84,44 @@ impl SessionActor {
             crate::session::plan_mode::PromptMode::Agent
         };
         let (respond_to, _) = tokio::sync::oneshot::channel();
-        let input_origin = match authority {
+        let mut input_origin = match authority {
             InterjectionAuthority::User => InputOrigin::new(super::super::PromptOrigin::User),
             InterjectionAuthority::ParentAgent {
                 message_id,
                 sender_session_id,
-            } => InputOrigin::new(super::super::PromptOrigin::ParentAgentMessage {
-                message_id,
-                sender_session_id,
-            }),
+            } => {
+                // The message's origin was recorded under its own row's id; this turn runs under the new one.
+                let scopes = &self.tool_context.prompt_scope;
+                let row_id = super::parent_message::parent_message_prompt_id(&message_id);
+                let origin = scopes.take_internal_origin(&row_id).flatten();
+                scopes.set_internal_origin(&prompt_id, origin);
+                InputOrigin::new(super::super::PromptOrigin::ParentAgentMessage {
+                    message_id,
+                    sender_session_id,
+                })
+            }
             // S1.5: a stranded peer entry comes back as a peer prompt, never as a user prompt.
             InterjectionAuthority::Peer { message_id, from } => {
                 // The stranded message is tracked again so it is rechecked when this row runs as its own turn; if admission
                 // never saw it, it stays untracked and the recheck refuses it.
-                self.peer_admission
-                    .retrack_stranded(&(from.clone(), message_id.clone()));
+                let key = (from.clone(), message_id.clone());
+                self.peer_admission.retrack_stranded(&key);
+                if is_machine_peer(&from)
+                    && self
+                        .peer_admission
+                        .check_remote_queue_commit(
+                            &key,
+                            crate::session::peer_admission::now_mono(),
+                            &self.peer_live(),
+                        )
+                        .is_err()
+                {
+                    return;
+                }
                 InputOrigin::new(super::super::PromptOrigin::PeerMessage { message_id, from })
             }
         };
+        input_origin.dispatches = dispatches;
         let is_peer_fallback = input_origin.as_prompt_origin().is_peer();
         // A real user message (this skips queue_input) invalidates the in-flight
         // recap now; `queue_input` gates the same call on human intent, so a
@@ -138,13 +178,7 @@ impl SessionActor {
         let count = stranded.len();
         // Reversed push_fronts keep entry 0 front-most.
         for entry in stranded.into_iter().rev() {
-            self.queue_interjection_fallback_prompt(
-                entry.text,
-                entry.attachments,
-                true,
-                entry.authority,
-            )
-            .await;
+            self.queue_interjection_fallback_prompt(entry, true).await;
         }
         count
     }
@@ -210,7 +244,7 @@ impl SessionActor {
         images: &[acp::ImageContent],
     ) {
         let model_id = self.current_model_id().await;
-        self.persist_synthetic_user_message_with_model(text, None, images, &model_id);
+        self.persist_synthetic_user_message_with_model(text, None, images, &model_id, false);
 
         // Notify pager (skipped for interjections; the pager has a local block)
         if notify_pager {
@@ -239,9 +273,16 @@ impl SessionActor {
         interjection_display_text: Option<&str>,
         images: &[acp::ImageContent],
         model_id: &str,
+        machine_peer: bool,
     ) {
         let mut user_chunk_meta = serde_json::Map::new();
         user_chunk_meta.insert("modelId".into(), serde_json::json!(model_id));
+        if machine_peer {
+            user_chunk_meta.insert(
+                crate::session::storage::AUTOMATIC_TURN_META_KEY.into(),
+                serde_json::json!(true),
+            );
+        }
         let mut text_block = acp::TextContent::new(text.to_string());
         if let Some(display_text) = interjection_display_text {
             user_chunk_meta.insert(
@@ -290,7 +331,10 @@ impl SessionActor {
     /// Interjections bypass turn-start slash resolution (`slash_commands::resolve`).
     /// Without this, a queued `/skill` row force-sent mid-turn, or a typed `/skill` interjection, reaches the model as a bare, unexpanded slash command.
     /// Returns `None` when the text references no known skill.
-    async fn interjection_skill_information(&self, text: &str) -> Option<String> {
+    async fn interjection_skill_information(
+        &self,
+        text: &str,
+    ) -> Option<slash_commands::PreparedSkills> {
         // Mirror turn-start gating (`parse_slash_prefix`): only a leading slash invokes skills
         // "don't run /commit yet" is steering text, not an invocation
         if !text.trim_start().starts_with('/') {
@@ -341,7 +385,10 @@ impl SessionActor {
     /// its own turn, where `handle_turn_input` actually executes it. Returning
     /// `None` for one would inject the raw `/compact ...` text and drop the
     /// action.
-    async fn parent_agent_skill_information(&self, text: &str) -> Option<String> {
+    async fn parent_agent_skill_information(
+        &self,
+        text: &str,
+    ) -> Option<slash_commands::PreparedSkills> {
         let prompt_blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(
             text.to_string(),
         ))];
@@ -399,7 +446,7 @@ impl SessionActor {
     /// When follow-up behavior is Steer, promote held queue rows into interjections, then drain.
     /// Call after a tool batch, at loop top, and before the turn returns to the user.
     /// Returns `true` if any interjections were drained (caller may `continue` so the model sees them next).
-    pub(super) async fn drain_interjections_at_safe_point(&self) -> bool {
+    pub(super) async fn drain_interjections_at_safe_point(&self) -> Result<bool, ToolLoop> {
         // A message from the owning parent agent is not a human follow-up: it is
         // promoted unconditionally, because `follow_up_behavior` is the user's
         // preference about their own queue and defaults to Queue, which would
@@ -425,43 +472,78 @@ impl SessionActor {
         self.drain_pending_interjections().await
     }
 
-    pub(super) async fn drain_pending_interjections(&self) -> bool {
+    pub(super) async fn drain_pending_interjections(&self) -> Result<bool, ToolLoop> {
         // Manual drain (not `drain_formatted`): skill parsing needs the raw text
         // Parsed after wrapping, the envelope's closing `</user_query>` tag would pollute the trailing skill's args
         //
         // The guard owns the drained entries until the batch is submitted: every await below is a
         // point where a turn abort (send-now or cancel) can drop this future, and entries gone
         // from the buffer but never handed to chat state would be unrecoverable
-        let guard = RestoreOnCancel {
+        let mut guard = RestoreOnCancel {
             buffer: self.pending_interjections.clone(),
             entries: self.pending_interjections.drain_all(),
         };
         if guard.entries.is_empty() {
-            return false;
+            return Ok(false);
         }
 
+        let eligible = |entry: &PendingInterjection| match &entry.authority {
+            InterjectionAuthority::Peer { message_id, from } if is_machine_peer(from) => {
+                self.peer_admission.recheck_queued(
+                    &(from.clone(), message_id.clone()),
+                    crate::session::peer_admission::now_mono(),
+                    &self.peer_live(),
+                )
+            }
+            _ => true,
+        };
+        guard.entries.retain(&eligible);
+        if guard.entries.is_empty() {
+            return Ok(false);
+        }
+        // R-459 (3): remote content taken in without asking seals the turn's tools from here (no await since the recheck).
+        if guard.entries.iter().any(|entry| {
+            matches!(&entry.authority, InterjectionAuthority::Peer { message_id, from }
+                if is_machine_peer(from)
+                    && self
+                        .peer_admission
+                        .delivered_without_asking(&(from.clone(), message_id.clone())))
+        }) {
+            let defs = self
+                .agent
+                .borrow()
+                .tool_bridge()
+                .toolset()
+                .tool_definitions();
+            self.peer_admission.gate().seal_turn_tools(&defs);
+        }
+        let mut outcome = None;
         let mut prepared = Vec::with_capacity(guard.entries.len());
         for PendingInterjection {
             text,
             attachments,
             authority,
-        } in &guard.entries
+            dispatches,
+        } in &mut guard.entries
         {
             // The sanitizer rewrites `[Image #N: <path>]` to `[Image #N]` before the text reaches the model
             // It covers legacy-client raw text AND text harvested from queued rows sent as interjections
             // Wrapping and truncation stay in the shared crate (`format_interjection`)
             // A peer entry is left byte-for-byte as the receive path wrapped it.
             let sanitized = if matches!(authority, InterjectionAuthority::Peer { .. }) {
-                text.clone()
+                text.text.clone()
             } else {
                 crate::session::placeholder_images::strip_paths_from_image_placeholders(
-                    text.clone(),
+                    text.text.clone(),
                 )
             };
             // An owning parent agent's message is model-authored and untrusted:
             // it keeps the narrow leading-command resolver and its own envelope,
             // never the human interjection note (see `InterjectionAuthority`).
             let (skill_information, mut wrapped) = match authority {
+                InterjectionAuthority::User if text.is_literal() => {
+                    (None, format_interjection(sanitized.clone()))
+                }
                 InterjectionAuthority::User => (
                     self.interjection_skill_information(&sanitized).await,
                     format_interjection(sanitized.clone()),
@@ -482,6 +564,9 @@ impl SessionActor {
             // Model-visible text: <skill_information> follows the wrapped <user_query>, the same order as turn-start prompt assembly
             // It is appended after the image pipeline so the template-specific transcription rewrite cannot mangle the envelope
             // The persisted user chunk stays envelope-only (no SKILL.md body); the typed text rides in `displayText` for replay
+            let skill_information = self
+                .dispatch_skill_forks(skill_information, dispatches, &mut outcome)
+                .await;
             let model_text = match &skill_information {
                 Some(skill_information) => {
                     tracing::info!("expanded skill references in mid-turn interjection");
@@ -503,14 +588,36 @@ impl SessionActor {
             for img in &images {
                 item.add_image(pick_user_image_url(img));
             }
-            prepared.push((wrapped, sanitized, images, item));
+            let machine_peer = matches!(authority,
+                InterjectionAuthority::Peer { from, .. } if is_machine_peer(from));
+            prepared.push((wrapped, sanitized, images, machine_peer, item));
         }
         // Last await before the submit; from here persistence is deliberately synchronous so no
         // cancellation point can separate the submitted batch from its persisted user chunks
         let model_id = self.current_model_id().await;
+        let mut prepared = prepared.into_iter();
+        let mut accepted = Vec::with_capacity(prepared.len());
+        guard.entries.retain(|entry| {
+            // One prepared row per entry; if one were missing, keep the entry rather than drop the user's input.
+            let Some(item) = prepared.next() else {
+                return true;
+            };
+            if eligible(entry) {
+                accepted.push(item);
+                true
+            } else {
+                false
+            }
+        });
+        let prepared = accepted;
+        if prepared.is_empty() {
+            return outcome.map_or(Ok(false), Err);
+        }
         let (persist_parts, chat_items): (Vec<_>, Vec<_>) = prepared
             .into_iter()
-            .map(|(wrapped, typed, images, item)| ((wrapped, typed, images), item))
+            .map(|(wrapped, typed, images, machine_peer, item)| {
+                ((wrapped, typed, images, machine_peer), item)
+            })
             .unzip();
         if self
             .chat_state_handle
@@ -522,24 +629,30 @@ impl SessionActor {
                 session_id = %self.session_info.id.0,
                 "interjection drain skipped: chat-state actor unavailable"
             );
-            return false;
+            return outcome.map_or(Ok(false), Err);
         }
         // Persist only after the submit succeeded: on the failure/cancel paths the entries go back
         // to the buffer and the fallback-prompt turn persists them, so persisting here too would
         // duplicate the user chunks in updates.jsonl
-        for (wrapped, typed, images) in persist_parts {
+        for (wrapped, typed, images, machine_peer) in persist_parts {
             self.persist_synthetic_user_message_with_model(
                 &wrapped,
                 Some(&typed),
                 &images,
                 &model_id,
+                machine_peer,
             );
+        }
+        // A joined message never runs as its own turn, so its recorded origin is dropped here.
+        for entry in &guard.entries {
+            if let InterjectionAuthority::ParentAgent { message_id, .. } = &entry.authority {
+                let row_id = super::parent_message::parent_message_prompt_id(message_id);
+                self.tool_context.prompt_scope.take_internal_origin(&row_id);
+            }
         }
         guard.defuse();
         tracing::info!("Injected mid-turn interjections as standalone synthetic user messages");
-        // An interjection never cancels the turn, so it leaves no marker on the next user turn (that field is reserved for fatal aborts)
-        // The interjection itself is recorded at enqueue time via `Event::Interjected` (carrying the shared `redirect_kind`)
-        true
+        outcome.map_or(Ok(true), Err)
     }
 }
 
@@ -550,7 +663,7 @@ impl SessionActor {
 /// back to the front of the buffer, ahead of anything pushed since, keeping arrival order.
 #[must_use]
 struct RestoreOnCancel {
-    buffer: InterjectionBuffer<acp::ImageContent>,
+    buffer: InterjectionBuffer,
     entries: Vec<PendingInterjection>,
 }
 
@@ -572,4 +685,8 @@ impl Drop for RestoreOnCancel {
         );
         self.buffer.restore_front(std::mem::take(&mut self.entries));
     }
+}
+
+fn is_machine_peer(from: &str) -> bool {
+    fuigo_peer::host::parse_remote_target(from).is_ok_and(|value| value.is_some())
 }

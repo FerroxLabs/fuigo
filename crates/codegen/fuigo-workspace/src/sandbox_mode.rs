@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 
 use fuigo_config_types::{SandboxSettings, WORKSPACED_CONFIG_FILENAME};
 use fuigo_sandbox::command::mode::{
-    RefusedLayers, ResolvedSandboxMode, SANDBOX_MODE_ENV, SandboxModeLayers,
+    RefusedLayers, ResolvedSandboxMode, SANDBOX_MODE_ENV, SandboxModeLayers, SandboxModeSource,
 };
 use fuigo_sandbox::command::protected::{FileOwner, HeldDir};
 use fuigo_sandbox::command::{SandboxMode, WritableLocations, canonical_path, is_same_path};
@@ -102,7 +102,82 @@ pub fn resolve_sandbox_mode_in(inputs: SandboxModeInputs<'_>) -> ResolvedSandbox
             workspace: workspace.is_err(),
         },
     };
-    SandboxMode::resolve_on_host(layers, inputs.backend_available)
+    let resolved = SandboxMode::resolve_on_host(layers, inputs.backend_available);
+    block_outside_switch(
+        resolved,
+        block_outside_flag(&inputs),
+        inputs.backend_available,
+    )
+}
+
+/// SEC/SANDBOX-SW for hub sessions (R-70(a), R-82): with `permission.block_writes_outside_working_directories` on, an
+/// `off` nobody chose (the default, or a folder file, which may only tighten) runs as `enforce`; an `off` from the env,
+/// the managed file or the user's file is a choice, kept with one warning. No backend: `enforce` runs `off`, loudly.
+fn block_outside_switch(
+    resolved: ResolvedSandboxMode,
+    block_outside: bool,
+    backend_available: bool,
+) -> ResolvedSandboxMode {
+    if !block_outside || resolved.mode != SandboxMode::Off || resolved.degraded.is_some() {
+        return resolved;
+    }
+    match resolved.source {
+        SandboxModeSource::Default | SandboxModeSource::WorkspaceConfig => {
+            // R-108 (2): no hub backend here (Linux): say so once and run on (R-70(a))
+            if !backend_available {
+                fuigo_sandbox::warn_once(
+                    "hub-block-outside-no-backend".into(),
+                    HUB_BLOCK_OUTSIDE_NO_BACKEND.into(),
+                );
+            }
+            ResolvedSandboxMode::new(SandboxMode::Enforce, SandboxModeSource::Default)
+                .on_host(backend_available)
+        }
+        SandboxModeSource::Env | SandboxModeSource::Managed | SandboxModeSource::UserConfig => {
+            fuigo_sandbox::warn_once(
+                "hub-block-outside-explicit-off".into(),
+                HUB_BLOCK_OUTSIDE_EXPLICIT_OFF.into(),
+            );
+            resolved
+        }
+    }
+}
+
+pub(crate) const HUB_BLOCK_OUTSIDE_SWITCH_ON: &str = "note: permission.block_writes_outside_working_directories is \
+     on, so hub commands run under the per-command sandbox in writes-only mode: writes are fenced to the folder, its \
+     git root, the extra roots, the fuigo home and temp; reads and the network are unchanged.";
+
+pub(crate) const HUB_BLOCK_OUTSIDE_NO_BACKEND: &str = "strict mode: hub commands are not sandboxed on this platform; \
+     tool writes outside the project are still blocked";
+
+/// Whether the block-outside switch produced `resolved` (R-100 (3)): only the switch resolves `enforce` from the
+/// default layer; the default itself is `off`.
+pub(crate) fn is_block_outside_switch(resolved: &ResolvedSandboxMode) -> bool {
+    resolved.mode == SandboxMode::Enforce
+        && resolved.source == SandboxModeSource::Default
+        && resolved.degraded.is_none()
+}
+
+pub(crate) const HUB_BLOCK_OUTSIDE_EXPLICIT_OFF: &str = "warning: permission.block_writes_outside_working_directories \
+     is on but the hub sandbox mode is set to off, so hub commands run without the per-command sandbox.";
+
+/// `permission.block_writes_outside_working_directories` from the fuigo home's managed config, else its user config,
+/// each read as the mode layers are ([`read_layer_text`]); absent, refused or unreadable reads as off.
+/// shortcut: reads only these two files; at the SEC/PERM merge the integrator swaps in SEC/PERM's resolver.
+fn block_outside_flag(inputs: &SandboxModeInputs<'_>) -> bool {
+    let anchor = inputs.fuigo_home.parent().unwrap_or(inputs.fuigo_home);
+    let read = |name: &str| {
+        let path = inputs.fuigo_home.join(name);
+        let text = read_layer_text(&path, anchor, FileOwner::Daemon, inputs).ok()?;
+        text.parse::<toml::Table>()
+            .ok()?
+            .get("permission")?
+            .get("block_writes_outside_working_directories")?
+            .as_bool()
+    };
+    read(fuigo_config::MANAGED_CONFIG_FILENAME)
+        .or_else(|| read(fuigo_config::USER_CONFIG_FILENAME))
+        .unwrap_or(false)
 }
 
 /// The user layer's file: `<fuigo_home>/workspaced.toml`.

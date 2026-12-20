@@ -25,6 +25,9 @@ pub enum VoiceEvent {
     /// one, after the release.
     UtteranceFinal { session: u64, text: String },
 
+    /// Batch recovered text after the recorder exited on its own.
+    UtteranceInterrupted { session: u64, text: String },
+
     /// A batch recording reached the capture cap while the user was still
     /// speaking, so `text` transcribes a recording that was cut short.
     ///
@@ -79,6 +82,7 @@ impl VoiceEvent {
         match self {
             Self::InterimTranscript { session, .. }
             | Self::UtteranceFinal { session, .. }
+            | Self::UtteranceInterrupted { session, .. }
             | Self::UtteranceTruncated { session, .. }
             | Self::SessionEnded { session }
             | Self::Error { session, .. } => *session,

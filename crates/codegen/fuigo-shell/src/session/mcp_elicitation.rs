@@ -111,12 +111,14 @@ async fn handle_one_job(
         }
     };
 
+    let title = Some(ext_req.message.clone());
     let _pending_guard = PendingInteractionGuard::new(
         Arc::clone(pending_interactions),
         gateway.clone(),
         session_id.clone(),
         tool_call_id,
         PendingKind::McpElicitation,
+        title,
     );
 
     // Race the user's answer against the MCP side abandoning the job:

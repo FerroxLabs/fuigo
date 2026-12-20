@@ -109,6 +109,9 @@ Multi-word frontmatter keys use kebab-case (single-word keys like `model` are wr
 | `argument-hint` | Hint text shown in the slash-command autocomplete (for example, `commit message`). |
 | `user-invocable` | Whether you can run the skill as a slash command. Defaults to `true`; set `false` to hide it from slash commands. (To stop the model from invoking a skill, set `disable-model-invocation` instead.) |
 | `disable-model-invocation` | When `true`, only your slash command runs the skill -- the model cannot invoke it automatically. Defaults to `false`. |
+| `context` | Set to `fork` to run the skill in a separate subagent. Skills run inline by default. |
+| `agent` | Subagent type for a forked skill. Defaults to `general-purpose`. |
+| `background` | Set to `true` for a forked skill to return a task ID as soon as the task registers. Defaults to `false`. |
 | `model` | Model override for running the skill. |
 | `effort` | Reasoning-effort override. |
 | `license` | License identifier (for example, `Apache-2.0`). |
@@ -159,13 +162,33 @@ Each skill is a slash command named after the skill. Run one by typing its name:
 /review-pr           # Runs the "review-pr" skill
 ```
 
-Running a skill loads its instructions into the conversation and directs the model to follow them. To pass arguments, type them after the name:
+By default, running a skill loads its instructions into the conversation and directs the model to follow them. To pass arguments, type them after the name:
 
 ```
 /commit fix the build
 ```
 
 To browse your skills, type `/` to open the slash-command menu. Fuigo lists every built-in command and skill and filters them as you type. To list skills from the command line instead, run `fuigo inspect` (see [Viewing Skill Details](#viewing-skill-details)).
+
+### Pass arguments and run a skill in the background
+
+In the skill body, `$ARGUMENTS` or `${ARGUMENTS}` expands to everything after the command name. Use `$ARGUMENTS[0]`, `${ARGUMENTS[0]}` or `$0` for the first whitespace-separated argument. Counting starts at zero. If the body has no argument placeholder, Fuigo appends the arguments at the end.
+
+For example, save this as `.fuigo/skills/check-files/SKILL.md` and run `/check-files src docs`.
+
+```markdown
+---
+name: check-files
+description: Check that the docs match the code.
+context: fork
+agent: explore
+background: true
+---
+Compare the code in `${ARGUMENTS[0]}` with the documentation in `${ARGUMENTS[1]}`.
+Report any discrepancies.
+```
+
+The subagent receives the expanded instructions. Your conversation gets a background notice with the task ID. Omit `background` to wait for the result. The usual task permissions and nesting limits apply. User and model slash commands and OpenCode's `skill` tool (with optional `args`) can start a fork. Reading a skill file directly keeps the instructions inline.
 
 ### Qualified Names
 
@@ -190,6 +213,8 @@ For example, if a skill's description says "Use when the user wants to commit ch
 ---
 
 ## Viewing Skill Details
+
+Run `/context` to see the estimated token cost of the skills listing and each visible skill's entry. The total includes shared listing text. If the listing runs out of space, the skill count still includes qualifying skills that did not fit. Only displayed entries get individual estimates. These rows describe the listing, separate from the cost of loading a skill body.
 
 Run `fuigo inspect` to see every skill Fuigo discovers, along with the rest of your configuration:
 

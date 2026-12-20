@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+pub use fuigo_tool_types::intersect_capability_modes;
 use fuigo_tool_types::{SubagentCapabilityMode, SubagentIsolationMode};
 use fuigo_tools::implementations::fuigo_build::task::types::SubagentRuntimeOverrides;
 use serde::de::DeserializeOwned;
@@ -17,23 +18,6 @@ use crate::types::EffectiveRuntimeConfig;
 /// `SubagentCapabilityMode` and `SubagentIsolationMode` accept kebab-case string variants via `#[serde(rename_all = "kebab-case")]`.
 fn parse_enum_from_str<T: DeserializeOwned>(s: &str) -> Option<T> {
     serde_json::from_value::<T>(serde_json::Value::String(s.to_string())).ok()
-}
-
-pub fn intersect_capability_modes(
-    requested: Option<SubagentCapabilityMode>,
-    ceiling: Option<SubagentCapabilityMode>,
-) -> Option<SubagentCapabilityMode> {
-    use SubagentCapabilityMode as Mode;
-    match (requested, ceiling) {
-        (None, None) => None,
-        (Some(mode), None) | (None, Some(mode)) => Some(mode),
-        (Some(Mode::All), Some(mode)) | (Some(mode), Some(Mode::All)) => Some(mode),
-        (Some(Mode::ReadOnly), Some(_)) | (Some(_), Some(Mode::ReadOnly)) => Some(Mode::ReadOnly),
-        (Some(Mode::ReadWrite), Some(Mode::ReadWrite)) => Some(Mode::ReadWrite),
-        (Some(Mode::Execute), Some(Mode::Execute)) => Some(Mode::Execute),
-        (Some(Mode::ReadWrite), Some(Mode::Execute))
-        | (Some(Mode::Execute), Some(Mode::ReadWrite)) => Some(Mode::ReadOnly),
-    }
 }
 
 /// Resolve effective runtime config from explicit overrides, role defaults, and persona defaults.
@@ -253,8 +237,10 @@ mod tests {
         reasoning_effort: Option<&str>,
     ) -> SubagentRuntimeOverrides {
         SubagentRuntimeOverrides {
+            child_guard: None,
             model: model.map(String::from),
             model_override_provenance: ModelOverrideProvenance::Harness,
+            failover_from: None,
             reasoning_effort: reasoning_effort.map(String::from),
             persona: persona.map(String::from),
             capability_mode,
@@ -262,9 +248,11 @@ mod tests {
             harness_agent_type: None,
             completion_output_cap: None,
             spawn_depth: None,
+            spawned_by: None,
             output_token_budget: None,
             output_schema: None,
             loop_task_id: None,
+            run: None,
             origin_prompt_id: None,
         }
     }

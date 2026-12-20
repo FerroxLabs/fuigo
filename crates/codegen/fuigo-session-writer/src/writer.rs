@@ -366,6 +366,32 @@ impl SessionWriter {
         }
     }
 
+    /// Recheck ownership under the claim before deleting either copy. A recovered hold belongs to the writer
+    /// through the rename, even if the original claim gave up on locking. Only an unlockable session needs consent.
+    pub fn recheck_delete_lock(&self) -> Result<bool, Refusal> {
+        let dir = self.dir();
+        let key = lock::key_for(dir);
+        let mut state = self.0.hold();
+        if persistence_disabled() {
+            return Err(Refusal::PersistenceOff);
+        }
+        if matches!(*state, HoldState::ReleasedForWipe) {
+            return Err(Refusal::Gone);
+        }
+        loop {
+            match lock::try_acquire(dir, &key) {
+                Attempt::Held(hold) => {
+                    *state = HoldState::Held(hold);
+                    return Ok(true);
+                }
+                Attempt::Contended => return Err(Refusal::HeldElsewhere),
+                Attempt::Unlockable => return Ok(false),
+                // The lock classifies repeated failures as Unlockable after eight attempts.
+                Attempt::Transient => continue,
+            }
+        }
+    }
+
     /// Wait until no writer of `id` exists in this process, or until `deadline`. `true` when free.
     pub async fn wait_free(id: &str, deadline: Instant) -> bool {
         loop {
@@ -1046,9 +1072,19 @@ impl SessionWriter {
     /// Delete the whole session folder (design §6.3 step 3), keeping 1.0.39's local order: rename the folder to
     /// `.fuigo-deleting-<id>-<pid>` beside it while still holding the OS hold; release the hold (state `ReleasedForWipe`,
     /// so any later mutating call on any clone returns [`Refusal::Gone`] and writes nothing); remove the tombstone. If
-    /// the rename is refused (Windows: a file inside open without share-delete), release and then remove in place.
+    /// the rename is refused, remove the contents in place and the writer lock last. Windows also uses that order
+    /// inside the tombstone so the lock file is unlinked before the handle closes.
     /// A missing folder is success. The slot stays held throughout; it frees when the caller drops the writer.
     pub fn delete_tree_sync(&self) -> io::Result<()> {
+        self.delete_tree_inner(false)
+    }
+
+    /// A newly copied child must not keep its source's approval mode even on a home without locks.
+    pub async fn delete_unstamped_fork(&self) -> io::Result<()> {
+        self.blocking(|w| w.delete_tree_inner(true)).await
+    }
+
+    fn delete_tree_inner(&self, unstamped_fork: bool) -> io::Result<()> {
         let dir = self.0.dir.clone();
         let mut state = self.0.hold();
         // Normally attached already (delete claims eagerly); a writer that never wrote attaches here, so the folder is
@@ -1069,30 +1105,76 @@ impl SessionWriter {
             );
             dir.parent().map(|parent| parent.join(name))
         });
-        let renamed = tombstone.as_ref().is_some_and(|tombstone| {
+        let renamed = tombstone.filter(|tombstone| {
             trace::op(self.0.generation, &[&dir, tombstone], || {
                 std::fs::rename(&dir, tombstone)
             })
             .is_ok()
         });
-        if renamed {
-            delete_observer::note("local_rename", &dir);
-        }
-        // Release the hold: Windows then has no handle of ours in the folder being removed.
-        drop(std::mem::replace(&mut *state, HoldState::ReleasedForWipe));
+        let hold = std::mem::replace(&mut *state, HoldState::ReleasedForWipe);
         drop(state);
-        delete_observer::note("hold_released", &dir);
-        let target = if renamed {
-            tombstone.unwrap_or_else(|| dir.clone())
-        } else {
-            dir.clone()
+        let locked = matches!(hold, HoldState::Held(_));
+        let release = || {
+            drop(hold);
+            delete_observer::note("hold_released", &dir);
         };
-        let result = match trace::op(self.0.generation, &[&target], || {
-            std::fs::remove_dir_all(&target)
+        let wipe = |target: &Path| match trace::op(self.0.generation, &[target], || {
+            std::fs::remove_dir_all(target)
         }) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
+        };
+        let target = renamed.as_deref().unwrap_or(&dir);
+        if renamed.is_some() {
+            delete_observer::note("local_rename", &dir);
+        }
+        let result = if renamed.is_some() && (!cfg!(windows) || !locked) {
+            release();
+            wipe(target)
+        } else {
+            let result = trace::op(self.0.generation, &[target], || {
+                let meta = match target.symlink_metadata() {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    result => result?,
+                };
+                if !locked && unstamped_fork && meta.is_dir() {
+                    return std::fs::remove_dir_all(target);
+                }
+                if !locked || !meta.is_dir() {
+                    return Err(io::Error::other(
+                        "cannot delete in place without a locked session directory",
+                    ));
+                }
+                // Unlinking the lock sooner lets a competing opener lock a new inode.
+                for entry in target.read_dir()? {
+                    let entry = entry?;
+                    if entry.file_name() == lock::SESSION_WRITER_LOCK_FILE {
+                        continue;
+                    }
+                    let kind = entry.file_type()?;
+                    #[cfg(windows)]
+                    if std::os::windows::fs::FileTypeExt::is_symlink_dir(&kind) {
+                        std::fs::remove_dir(entry.path())?;
+                        continue;
+                    }
+                    if kind.is_dir() {
+                        std::fs::remove_dir_all(entry.path())?;
+                    } else {
+                        std::fs::remove_file(entry.path())?;
+                    }
+                }
+                if renamed.is_none() {
+                    delete_observer::note("before_lock_remove", &dir);
+                }
+                std::fs::remove_file(target.join(lock::SESSION_WRITER_LOCK_FILE))?;
+                #[cfg(windows)]
+                release();
+                std::fs::remove_dir(target)
+            });
+            #[cfg(not(windows))]
+            release();
+            result
         };
         delete_observer::note("local_wipe", &dir);
         result

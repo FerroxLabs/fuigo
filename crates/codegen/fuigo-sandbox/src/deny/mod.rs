@@ -20,7 +20,7 @@ pub(crate) fn is_glob(entry: &str) -> bool {
 }
 #[cfg(all(feature = "enforce", target_os = "linux"))]
 pub(crate) use glob::{DENY_GLOB_CAPS, expand_deny_globs};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, feature = "enforce", unix)))]
 pub(crate) use glob::{
     anchored_glob_regex, seatbelt_regex_filter, split_glob_root, validate_deny_glob,
 };
@@ -212,7 +212,7 @@ pub(crate) fn render_write_deny_rules(
     let mut out = SeatbeltRules::default();
     let mut ancestor_seen = std::collections::HashSet::new();
     for (path, is_dir) in entries {
-        let canonical = dunce::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let canonical = canonicalize_existing_prefix(path);
         let use_subpath = *is_dir
             || deny_path_is_dir(&canonical)
             || std::fs::symlink_metadata(&canonical).is_err();
@@ -382,7 +382,7 @@ pub(crate) fn apply_deny_paths_to_capability_set(
         // Every literal path a deny rule was emitted for, so explicit file caps colliding with a denied path can be removed for all alias forms too
         let mut rule_paths: Vec<PathBuf> = Vec::new();
         for path in deny_paths {
-            let canonical = dunce::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let canonical = canonicalize_existing_prefix(path);
             // The base profile grants `(allow file-read* (subpath "/"))`, which matches every *literal* path
             // macOS reaches /tmp, /var, /etc via symlinks into /private, so denying only the canonical form is bypassable through the alias
             // Emit a deny for each alias form
@@ -437,6 +437,27 @@ pub(crate) fn resolve_deny_paths(workspace: &Path, deny: &[PathBuf]) -> Vec<Path
 }
 
 /// Drop `.` components (`./.env`, `a/./b`) so a deny path is spelled the way the kernel reports it.
+/// Canonicalize the longest existing ancestor of `path` and re-append the rest, so a deny path that does not exist
+/// yet under a symlinked parent still gets its resolved form (W-SEC-09). A path with no resolvable ancestor, or a tail
+/// holding `..`, stays as written.
+#[cfg(all(feature = "enforce", unix, any(target_os = "macos", test)))]
+pub(crate) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    let mut tail = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(base) = dunce::canonicalize(cur) {
+            return tail.iter().rev().fold(base, |acc, name| acc.join(name));
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_owned());
+                cur = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 /// Seatbelt matches literal strings, so `<ws>/./.env` would never match a read of `<ws>/.env`.
 /// `..` is kept: resolving it lexically could change the target through a symlink.
 pub(crate) fn without_cur_dir(path: &Path) -> PathBuf {
@@ -525,6 +546,27 @@ mod tests {
     // All tests here exercise enforce+unix paths; without the gate `super::*` is unused on `--no-default-features`
     #[cfg(all(feature = "enforce", unix))]
     use super::*;
+
+    #[test]
+    #[cfg(all(feature = "enforce", unix))]
+    fn w_sec_09_future_deny_under_a_link_gets_the_resolved_form() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let denied = link.join("future").join("secret");
+        let resolved = dunce::canonicalize(&real)
+            .unwrap()
+            .join("future")
+            .join("secret");
+        assert_eq!(canonicalize_existing_prefix(&denied), resolved);
+        let rules = render_write_deny_rules(&[(denied.clone(), false)], &[]).unwrap();
+        assert!(rules.paths.contains(&resolved), "{:?}", rules.paths);
+        assert!(rules.paths.contains(&denied), "{:?}", rules.paths);
+        let joined = rules.rules.join("\n");
+        assert!(joined.contains(&resolved.display().to_string()), "{joined}");
+    }
 
     #[test]
     #[cfg(all(feature = "enforce", target_os = "macos"))]

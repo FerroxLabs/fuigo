@@ -164,10 +164,10 @@ mod tests {
         .expect("live recurring tasks have a run coming");
         assert_eq!(
             earliest,
-            minutely.next_fire_at().timestamp_millis() as u64,
+            minutely.next_fire_at().unwrap().timestamp_millis() as u64,
             "the earliest coming run wins"
         );
-        assert!(earliest < hourly.next_fire_at().timestamp_millis() as u64);
+        assert!(earliest < hourly.next_fire_at().unwrap().timestamp_millis() as u64);
     }
 
     #[tokio::test]

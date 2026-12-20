@@ -1734,7 +1734,7 @@ allowed_mcp_servers = ["a"]
             .unwrap();
         let sessions = home.join("sessions");
         let before = snap(&sessions);
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let status = fuigo_test_support::env::child_command()
             .args(["--exact", "permission::state::tests::r1h3_without_session_persistence_permission_state_touches_nothing_under_sessions", "--nocapture"])
             .env("R1H3_CHILD", "1")
             .env("FUIGO_HOME", &home)

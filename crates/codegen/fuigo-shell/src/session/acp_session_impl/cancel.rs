@@ -123,12 +123,22 @@ impl SessionActor {
 
     /// Releases the gate's claim here rather than at the aborted task's drop, which runs too late for the cancel to report.
     /// Callers read `epoch` under the lock they take the task from.
-    fn abort_turn_task(&self, task: &AgentTask, epoch: super::turn_report_slot::TurnEpoch) {
+    fn abort_turn_task(
+        &self,
+        task: &AgentTask,
+        epoch: super::turn_report_slot::TurnEpoch,
+        send_now: bool,
+    ) {
+        self.code_mode.request_stop(if send_now {
+            "Code Mode stopped by Send Now"
+        } else {
+            "Code Mode cancelled"
+        });
         task.abort();
         self.turn_report.release_aborted(epoch);
     }
 
-    /// The Ctrl+C teardown, except the running command moves to the background instead of being killed.
+    /// Redirect the turn, settling any Code Mode batch before handing off ordinary foreground commands.
     /// Background tasks, subagents, and the queue are untouched.
     pub(super) async fn cancel_turn_for_send_now(
         &self,
@@ -234,6 +244,9 @@ impl SessionActor {
             None,
             Some(serde_json::json!({ "rewind": true })),
         );
+        // An Esc between a prompt's promotion and its turn start can meet an idle apply: hold it off around the
+        // snapshot and its restore.
+        let _idle_hold = self.hold_idle_work().await;
         if let Some(mut snapshot) = self.chat_state_handle.snapshot().await {
             let target_prompt_index =
                 target_prompt_index.unwrap_or_else(|| snapshot.prompt_index.saturating_sub(1));
@@ -243,6 +256,7 @@ impl SessionActor {
             let keep_count =
                 conversation_truncate_for_prompt(&snapshot.conversation, target_prompt_index);
             snapshot.conversation.truncate(keep_count);
+            self.compaction.density.take();
             self.chat_state_handle.restore_snapshot(snapshot);
             self.file_state_tracker
                 .truncate_from(target_prompt_index)
@@ -313,7 +327,7 @@ impl SessionActor {
                 self.sweep_monitor_buffer_into_pending(&mut state, "monitor-cancel-drain");
                 let turn_epoch = self.turn_report.epoch();
                 if let Some(task) = state.running_task.take_if(|t| t.prompt_id == requested) {
-                    self.abort_turn_task(&task, turn_epoch);
+                    self.abort_turn_task(&task, turn_epoch, false);
                     self.cancel_active_sampling_requests();
                 }
                 if let Some(gate) = &self.tool_context.task_wake_suppressed {
@@ -353,6 +367,7 @@ impl SessionActor {
         // A claimed rewind owns only the old turn
         // The generic teardown targets whatever is running now and must not run; a new turn may already be promoted
         if let Some((input, epoch, target_prompt_index)) = claimed_rewound {
+            self.code_mode.settle().await;
             let _strip_guard = self.prepare_image_strips_for_rewind().await;
             self.cancel_active_sampling_requests();
             self.cancel_pending_image_strips_for_rewind();
@@ -413,6 +428,18 @@ impl SessionActor {
             );
         }
 
+        let send_now = matches!(trigger, Some(crate::session::CancelTrigger::SendNow));
+        // Read before the abort: the batch driver clears it once the batch has settled.
+        let ends_batch = self.code_mode.active();
+        // Lets a test finish the batch and start the step's next command between this read and the abort.
+        #[cfg(feature = "test-support")]
+        if let Some(ms) = std::env::var("FUIGO_TEST_CANCEL_GAP_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+
         // Sample before the abort and the teardown awaits, so the persisted cancel elapsed is turn runtime, not post-abort kill/token work
         // `None` when no running task supplies a start time (do not persist `Some(0)`)
         let cancel_elapsed_ms = {
@@ -425,7 +452,7 @@ impl SessionActor {
                 && let Some(epoch) = claimed_turn_epoch
                 && let Some(task) = state.running_task.as_ref()
             {
-                self.abort_turn_task(task, epoch);
+                self.abort_turn_task(task, epoch, send_now);
                 self.cancel_active_sampling_requests();
             }
             cancel_elapsed_ms
@@ -448,16 +475,8 @@ impl SessionActor {
             self.signals_handle().record_cancellation();
         }
 
-        // A send-now redirect is the user continuing, not stopping, so it never kills an in-flight command.
-        let send_now = matches!(trigger, Some(crate::session::CancelTrigger::SendNow));
-
-        // Kill all running foreground terminal processes before aborting the task. Send-now skips this and backgrounds them after the abort.
-        // Each TerminalBackend implementation knows how to kill its own processes.
-        // Background tasks are left alive for interactive sessions but killed during subagent teardown (kill_background_tasks = true)
-        //
-        // A narrow race exists: the running task could spawn a new terminal between this call and the abort() below
-        // In practice this is negligible; abort() drops the future and any child handle it owns
-        if !send_now {
+        // A regular cancel also kills foreground work outside Code Mode.
+        if !send_now && !ends_batch {
             self.kill_foreground_commands_for_cancel().await;
         }
 
@@ -535,7 +554,7 @@ impl SessionActor {
                 if let Some(task) = state.running_task.take()
                     && let Some(epoch) = turn_epoch
                 {
-                    self.abort_turn_task(&task, epoch);
+                    self.abort_turn_task(&task, epoch, send_now);
                     rewound_task_prompt_id = Some(task.prompt_id);
                 }
                 if let Some(gate) = &self.tool_context.task_wake_suppressed {
@@ -574,14 +593,14 @@ impl SessionActor {
             } else if let CancelFinalization::Keep(_) = &finalization {
                 state.running_task.as_ref().map(|task| {
                     if let Some(epoch) = turn_epoch {
-                        self.abort_turn_task(task, epoch);
+                        self.abort_turn_task(task, epoch, send_now);
                     }
                     task.prompt_id.clone()
                 })
             } else {
                 state.running_task.take().map(|task| {
                     if let Some(epoch) = turn_epoch {
-                        self.abort_turn_task(&task, epoch);
+                        self.abort_turn_task(&task, epoch, send_now);
                     }
                     task.prompt_id
                 })
@@ -678,6 +697,7 @@ impl SessionActor {
         let tore_down_task = cancelled_prompt_id.is_some();
         if tore_down_task {
             self.cancel_active_sampling_requests();
+            self.code_mode.settle().await;
             if rewound_input.is_none() {
                 // A foreground `task` call the turn was blocked in: its child is moved to the background and its tool
                 // result says so. The answers must exist before the repair below writes its generic text.
@@ -762,7 +782,13 @@ impl SessionActor {
 
         // After the abort, so the turn no longer owns the commands it started.
         if send_now {
-            self.background_foreground_commands_for_send_now().await;
+            self.background_foreground_commands_for_send_now(ends_batch)
+                .await;
+        } else if ends_batch && tore_down_task {
+            // The batch's own commands are settled; a command the step started after it ended is still this turn's.
+            self.tool_bridge_handle()
+                .kill_foreground_commands_after_batch(&self.session_info.id.0)
+                .await;
         }
 
         if tore_down_task {
@@ -965,7 +991,8 @@ impl SessionActor {
 
     /// The user sent a message mid-turn: move any running command to the background instead of killing it.
     /// Each one's tool call gets an honest answer saying the command is still running.
-    async fn background_foreground_commands_for_send_now(&self) {
+    /// A batch that was ending has already settled its own commands; a command the step started after it is still moved.
+    async fn background_foreground_commands_for_send_now(&self, ends_batch: bool) {
         // This session and its subagents share one terminal, so move only this session's own commands.
         // Replying to another session's command would put an answer in this session's history for a question it never asked.
         let owner = Some(self.session_info.id.0.as_ref());
@@ -978,7 +1005,14 @@ impl SessionActor {
         // Empty can mean nothing was running, or that this backend cannot background at all. Kill, so the command does not outlive its turn.
         // A kill does not report which commands it stopped, so `repair_dangling_tool_calls` answers the tool call before the next request.
         if backgrounded.is_empty() {
-            self.kill_foreground_commands_for_cancel().await;
+            if ends_batch {
+                // The session-wide kill would reach subagents' commands on the shared terminal.
+                self.tool_bridge_handle()
+                    .kill_foreground_commands_after_batch(&self.session_info.id.0)
+                    .await;
+            } else {
+                self.kill_foreground_commands_for_cancel().await;
+            }
         }
 
         for bg in backgrounded {

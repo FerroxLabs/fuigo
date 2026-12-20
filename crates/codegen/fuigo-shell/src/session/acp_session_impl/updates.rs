@@ -79,7 +79,7 @@ mod inbound_title_scrub_tests {
         let SessionUpdate::SessionSummaryGenerated { session_summary } = &n.update else {
             panic!("variant kept");
         };
-        const PREFIX: &str = "]0;X";
+        const PREFIX: &str = "";
         let expected = format!(
             "{PREFIX}{}",
             "é".repeat(MAX_TITLE_SCALARS - PREFIX.chars().count())
@@ -136,7 +136,7 @@ mod inbound_summary_persist_scrub_tests {
                         })),
                     })
                     .await;
-                const PREFIX: &str = "]0;X";
+                const PREFIX: &str = "";
                 let expected = format!(
                     "{PREFIX}{}",
                     "é".repeat(MAX_TITLE_SCALARS - PREFIX.chars().count())
@@ -380,7 +380,9 @@ impl SessionActor {
         let notification = FuigoSessionNotification {
             session_id: self.session_info.id.clone(),
             update,
-            meta: None,
+            // Stamped when queued: the actor loop that sends it later is bound to no prompt (R-162 holds).
+            meta: crate::session::prompt_scope::with_scope(self.bound_prompt_scope(), None)
+                .map(serde_json::Value::Object),
         };
         let _ = self
             .event_tx
@@ -391,12 +393,16 @@ impl SessionActor {
     /// A direct `emit_notification_direct` here would mint a HIGHER id that is delivered BEFORE those chunks.
     /// The client's in-order dedup would then drop the chunks as stale: silent text loss on a mid-stream plan-mode toggle.
     /// Persist and broadcast happen when the actor loop drains the event through `emit_buffered`.
+    /// The turn's prompt pair is stamped here and saved with the update, so a replay carries it (the client's own change has none).
     pub(super) fn enqueue_current_mode_update(&self, current_mode_id: acp::SessionModeId) {
         let notification = acp::SessionNotification::new(
             self.session_info.id.clone(),
             acp::SessionUpdate::CurrentModeUpdate(acp::CurrentModeUpdate::new(current_mode_id)),
         )
-        .meta(self.build_notification_meta().as_object().cloned());
+        .meta(crate::session::prompt_scope::with_scope(
+            self.bound_prompt_scope(),
+            self.build_notification_meta().as_object().cloned(),
+        ));
         let _ = self
             .event_tx
             .send(SessionEvent::Notification(notification.into()));
@@ -614,18 +620,30 @@ impl SessionActor {
         &self,
         state: &crate::extensions::notification::RetryState,
     ) -> acp::SessionNotification {
-        let prompt_id = self.bound_prompt_scope().and_then(|s| s.prompt_id);
+        self.retry_status_mirror_for(state, self.bound_prompt_scope())
+    }
+    /// [`Self::retry_status_mirror_notification`] for the pair `scope` names (both ids, so `originPromptId` is not left to the gateway's `null`).
+    fn retry_status_mirror_for(
+        &self,
+        state: &crate::extensions::notification::RetryState,
+        scope: Option<crate::session::prompt_scope::PromptScope>,
+    ) -> acp::SessionNotification {
+        let prompt_id = scope.as_ref().and_then(|s| s.prompt_id.clone());
         // Open a paragraph of its own after streamed reasoning; the line ends with a blank
         // line of its own, so the mirror after a mirror needs no second separator.
         let after_thought_text = self
             .turn_thought_text_emitted
             .swap(false, std::sync::atomic::Ordering::Relaxed);
-        crate::extensions::notification::retry_status_notification(
+        let mut mirror = crate::extensions::notification::retry_status_notification(
             self.session_info.id.clone(),
             state,
             prompt_id,
             after_thought_text,
-        )
+        );
+        if let (Some(scope), Some(meta)) = (scope, mirror.meta.as_mut()) {
+            scope.stamp(meta);
+        }
+        mirror
     }
     /// [`Self::send_fuigo_notification`] minus persistence, for updates whose durable copy lives elsewhere (e.g. `LastTurnSummary` in `summary.json`).
     /// Skips the rewind-window close and notification hooks.
@@ -835,6 +853,8 @@ impl SessionActor {
                 subagent_id,
                 subagent_type,
                 description,
+                background,
+                worktree_path,
                 resumed_from,
                 model,
                 ..
@@ -900,6 +920,8 @@ impl SessionActor {
                         subagent_id: subagent_id.clone(),
                         subagent_type: subagent_type.clone(),
                         description: Some(description.clone()),
+                        background: *background,
+                        worktree_path: worktree_path.clone(),
                     },
                 );
                 let hook_registry_snapshot = self.hook_registry.borrow().clone();
@@ -1316,7 +1338,13 @@ impl SessionActor {
         }
         if let FuigoSessionUpdate::RetryState(state) = &notification.update {
             if in_loop {
-                self.emit_transient_notification(self.retry_status_mirror_notification(state));
+                // The loop is bound to no prompt: the pair was stamped when this was queued, so read it back.
+                let queued = notification
+                    .meta
+                    .as_ref()
+                    .and_then(crate::session::prompt_scope::scope_in)
+                    .or_else(|| self.bound_prompt_scope());
+                self.emit_transient_notification(self.retry_status_mirror_for(state, queued));
             } else {
                 self.emit_retry_status_mirror(state);
             }

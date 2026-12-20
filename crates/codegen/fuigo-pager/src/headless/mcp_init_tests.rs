@@ -45,12 +45,14 @@ fn session(
         setup_values: None,
         session: Some(McpsServerSession {
             enabled,
+            deferred: false,
             status: status.map(str::to_string),
             tools: vec![],
             auth_required: auth,
             setup_required: setup,
             blocked_reason: None,
             unavailable_reason: None,
+            share: None,
         }),
         held_digest: None,
     }
@@ -116,10 +118,13 @@ fn configured_pending_cwd() -> tempfile::TempDir {
 
 #[test]
 fn init_wire_status_uses_typed_classifier_and_messages_tokens() {
+    let mut idle = session("idle", true, Some("ready"), false, false);
+    idle.session.as_mut().unwrap().deferred = true;
     let list = McpsListResponse {
         session_mcp_resolved: Some(true),
         servers: vec![
             session("ready", true, Some("ready"), false, false),
+            idle,
             session("auth", true, Some("unavailable"), true, false),
             session("setup", true, Some("setuprequired"), false, true),
             session("down", false, None, false, false),
@@ -130,6 +135,7 @@ fn init_wire_status_uses_typed_classifier_and_messages_tokens() {
     let mapped_servers = super::servers_from_list(list);
     let mapped = status_map(&mapped_servers);
     assert_eq!(mapped.get("ready").copied(), Some("connected"));
+    assert_eq!(mapped.get("idle").copied(), Some("connected"));
     assert_eq!(mapped.get("auth").copied(), Some("needs-auth"));
     assert_eq!(mapped.get("setup").copied(), Some("needs-auth"));
     assert_eq!(mapped.get("down").copied(), Some("disabled"));

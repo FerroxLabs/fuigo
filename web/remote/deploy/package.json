@@ -1,0 +1,8 @@
+{
+  "name": "fuigo-remote-deploy",
+  "private": true,
+  "description": "Pins the Pages deploy tool for the remote-page release job; installed with npm ci.",
+  "dependencies": {
+    "wrangler": "4.56.0"
+  }
+}

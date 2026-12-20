@@ -17,6 +17,7 @@ pub use util::mcp_truncate::{
 };
 
 pub mod attribution;
+pub mod batch;
 
 pub mod bridge;
 pub mod computer;

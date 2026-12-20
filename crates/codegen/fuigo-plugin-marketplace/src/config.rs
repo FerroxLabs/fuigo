@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use crate::types::{MarketplaceSource, SourceKind};
+use crate::types::{MarketplaceSource, SourceKind, SourceTier};
 
 #[derive(Debug, serde::Deserialize)]
 struct RawSource {
@@ -104,9 +104,32 @@ pub fn load_sources(config: &toml::Value) -> Vec<MarketplaceSource> {
             Some(MarketplaceSource {
                 name: raw.name,
                 kind,
+                tier: SourceTier::User,
             })
         })
         .collect()
+}
+
+/// [`load_sources`] over the merged `config`, marking a source `Managed` when a managed layer defines the same source
+/// (name and kind). Everything else is `User`. Tiers are read from the merged result so the scanned set never changes.
+pub fn load_sources_with_tiers(
+    config: &toml::Value,
+    managed_layers: &[&toml::Value],
+) -> Vec<MarketplaceSource> {
+    let managed: Vec<MarketplaceSource> = managed_layers
+        .iter()
+        .flat_map(|layer| load_sources(layer))
+        .collect();
+    let mut sources = load_sources(config);
+    for source in &mut sources {
+        if managed
+            .iter()
+            .any(|m| m.name == source.name && m.kind == source.kind)
+        {
+            source.tier = SourceTier::Managed;
+        }
+    }
+    sources
 }
 
 /// Source descriptor from settings JSON.
@@ -174,6 +197,7 @@ fn extract_marketplace_entries(
         sources.push(MarketplaceSource {
             name: name.clone(),
             kind,
+            tier: SourceTier::User,
         });
     }
 }
@@ -265,6 +289,22 @@ mod tests {
 
     /// Serializes every test that touches the process-global `FUIGO_MARKETPLACE_REQUIRE_SHA`, so they cannot race each other.
     static REQUIRE_SHA_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn sources_defined_by_a_managed_layer_report_the_managed_tier() {
+        let parse = |s: &str| toml::from_str::<toml::Value>(s).unwrap();
+        let managed = parse(
+            "[[marketplace.sources]]\nname = \"Corp\"\ngit = \"https://example.com/corp.git\"\n",
+        );
+        let merged = parse(
+            "[[marketplace.sources]]\nname = \"Corp\"\ngit = \"https://example.com/corp.git\"\n\
+             [[marketplace.sources]]\nname = \"Mine\"\npath = \"/tmp/mine\"\n",
+        );
+        let sources = load_sources_with_tiers(&merged, &[&managed]);
+        assert_eq!(sources[0].tier, SourceTier::Managed);
+        assert_eq!(sources[1].tier, SourceTier::User);
+        assert_eq!(load_sources(&merged)[0].tier, SourceTier::User);
+    }
 
     #[test]
     fn parse_local_source() {

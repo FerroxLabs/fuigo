@@ -453,11 +453,17 @@ async fn test_stdio_client_ping_pong() {
     .unwrap();
     let _: ServerMessage = read_message(&mut reader).await.unwrap();
 
-    write_message(&mut writer, &ClientMessage::Ping)
+    write_message(&mut writer, &ClientMessage::Ping { xpeer_v1: false })
         .await
         .unwrap();
 
     let response: ServerMessage = read_message(&mut reader).await.unwrap();
+    assert!(matches!(response, ServerMessage::Pong));
+
+    write_message(&mut writer, &ClientMessage::Ping { xpeer_v1: true })
+        .await
+        .expect("write optional machine probe");
+    let response: ServerMessage = read_message(&mut reader).await.expect("read fallback pong");
     assert!(matches!(response, ServerMessage::Pong));
 
     cancel.cancel();
@@ -601,7 +607,7 @@ async fn test_runtime_profile_finalizes_on_graceful_shutdown() {
     let output_path = temp.path().join("shutdown-finalized-profile.folded");
 
     let client = LeaderClient::connect(
-        sock_path,
+        sock_path.clone(),
         "client",
         ClientMode::Stdio,
         ClientCapabilities::default(),
@@ -631,7 +637,15 @@ async fn test_runtime_profile_finalizes_on_graceful_shutdown() {
         }
 
         handle.cancel.cancel();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The leader finalizes the profile before it removes its socket (finalize_cpu_profile_on_shutdown, then
+        // remove_file, in run_leader_server), so a gone socket means the server task is done.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while sock_path.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the leader ends after cancel");
         assert!(output_path.exists());
     } else {
         let error = client

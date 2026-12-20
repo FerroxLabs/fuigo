@@ -8,9 +8,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::implementations::fuigo_build::task::types::{
-    SessionIdResource, SubagentEvent, SubagentEventSender, SubagentLoopUnitActiveRequest,
-    SubagentOwner, SubagentQueryRequest, SubagentRequest, SubagentRuntimeOverrides,
-    SubagentSnapshotStatus, SubagentSpawnRequest,
+    LoopUnitState, RunKind, RunRef, SessionIdResource, SubagentEvent, SubagentEventSender,
+    SubagentLoopUnitActiveRequest, SubagentOwner, SubagentQueryRequest, SubagentRequest,
+    SubagentRuntimeOverrides, SubagentSnapshotStatus, SubagentSpawnRequest,
 };
 use crate::notification::types::ToolNotificationHandle;
 use crate::notification::{
@@ -24,14 +24,71 @@ use crate::types::resources::{NativeToolClientNames, SharedResources, State};
 use crate::types::template_renderer::TemplateRenderer;
 use crate::types::tool::ToolKind;
 
-use super::interval::interval_to_human;
 use super::types::{
-    FoldReply, FoldTxn, FoldedFire, LOOP_COMPLETION_OUTPUT_CAP, LOOP_FRESH_CHAIN_EVERY,
-    ScheduledTask, SchedulerClock, SchedulerCommand, SchedulerError, SchedulerPaused,
-    SchedulerSnapshot, SchedulerState, SchedulerVersion,
+    FileFires, FileRun, FoldReply, FoldTxn, FoldedFire, LOOP_COMPLETION_OUTPUT_CAP,
+    LOOP_FRESH_CHAIN_EVERY, ScheduledTask, SchedulerClock, SchedulerCommand, SchedulerError,
+    SchedulerPaused, SchedulerSnapshot, SchedulerState, SchedulerVersion,
 };
 
 const MAX_SCHEDULED_TASKS: usize = 50;
+
+/// A file run that never reports its end ignores its task's changes at most this long.
+const FILE_RUN_MUTE_BOUND: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
+/// Changes reported this soon after a file run ended are still the run's own (watcher latency): they do not fire, but
+/// ride along with the task's next fire.
+const FILE_RUN_END_GRACE: chrono::TimeDelta = chrono::TimeDelta::seconds(5);
+/// How long a change waits for the coordinator to say whether the task's background child still runs.
+const FILE_RUN_QUERY_WAIT: Duration = Duration::from_secs(2);
+/// How long a coordinator that gave no answer is not asked again; the run's bound still ends the wait.
+const FILE_RUN_UNKNOWN_HOLD: chrono::TimeDelta = chrono::TimeDelta::seconds(5);
+
+enum OwnRun {
+    /// No run of the task is queued or running: the change counts.
+    None,
+    /// The task's own run is queued or running: the change is its own and ignored.
+    Running,
+    /// The task's run ended inside its grace: the change may be its own late write, so it does not fire; it is held
+    /// for the task's next fire.
+    Tail,
+    /// A background child of the task may still run: ask the coordinator.
+    Ask,
+}
+
+/// Whether a change to a file task's patterns may be its own run's; drops a run past its bound or grace.
+fn own_run(runs: &mut HashMap<String, FileRun>, task_id: &str, now: DateTime<Utc>) -> OwnRun {
+    let Some(run) = runs.get(task_id) else {
+        return OwnRun::None;
+    };
+    let over = now - run.started >= FILE_RUN_MUTE_BOUND
+        || run
+            .ended
+            .is_some_and(|ended| now - ended >= FILE_RUN_END_GRACE);
+    if over {
+        runs.remove(task_id);
+        OwnRun::None
+    } else if run.ended.is_some() {
+        OwnRun::Tail
+    } else if run.background && run.unknown_until.is_none_or(|until| now >= until) {
+        OwnRun::Ask
+    } else {
+        OwnRun::Running
+    }
+}
+
+/// Holds changes made inside a run's end grace, or while its child still runs, for the task's next fire; they never fire
+/// by themselves.
+fn hold_tail(tail: &mut HashMap<String, Vec<String>>, task_id: String, changed: Vec<String>) {
+    tracing::info!(task_id = %task_id, files = changed.len(), "File change held for the task's next fire: its own run may have made it");
+    let held = tail.entry(task_id).or_default();
+    *held = super::files::merge_changed(std::mem::take(held), changed);
+}
+
+/// When a file task's minute since its last fire closes; a task that never fired has no minute open.
+fn file_window_closes(task: &ScheduledTask) -> DateTime<Utc> {
+    task.last_fired_at.map_or(DateTime::<Utc>::MIN_UTC, |last| {
+        last + chrono::Duration::minutes(1)
+    })
+}
 const DURABILITY_BARRIER_TIMEOUT: Duration = Duration::from_secs(30);
 const FIRE_ADMISSIONS_PER_STATE_FILE: usize = 64;
 
@@ -154,8 +211,10 @@ fn task_created_payload(task: &ScheduledTask, version: SchedulerVersion) -> Sche
     ScheduledTaskCreated {
         task_id: task.id.clone(),
         prompt: task.prompt.clone(),
-        human_schedule: interval_to_human(task.interval_secs),
-        next_fire_at: Some(task.next_fire_at().to_rfc3339()),
+        human_schedule: task.human_schedule(),
+        next_fire_at: task.next_fire_at().map(|next| next.to_rfc3339()),
+        paused: task.paused,
+        warnings: Vec::new(),
         generation: version.generation(),
         revision: version.revision(),
     }
@@ -393,9 +452,11 @@ impl SchedulerActor {
                 let soon = Utc::now() + chrono::Duration::seconds(2);
                 let needs_wiring = enabled
                     && res.get::<State<SchedulerState>>().is_some_and(|s| {
-                        s.tasks
-                            .iter()
-                            .any(|t| t.recurring && !t.foreground && t.next_wake_at() <= soon)
+                        s.tasks.iter().any(|t| {
+                            t.recurring
+                                && !t.foreground
+                                && t.next_fire_at().is_some_and(|next| next <= soon)
+                        })
                     });
                 let wired = res.get::<SubagentEventSender>().is_some()
                     && res.get::<SessionIdResource>().is_some();
@@ -421,12 +482,19 @@ impl SchedulerActor {
             return Duration::MAX;
         }
         let scheduler_state = res.get::<State<SchedulerState>>();
+        let trailing = res.get::<FileFires>().map(|fires| &fires.trailing);
         scheduler_state
             .map(|s| {
                 s.tasks
                     .iter()
                     .filter(|task| !self.blocked_expiries.contains(&task.id))
-                    .map(ScheduledTask::next_wake_at)
+                    .flat_map(|task| {
+                        // Changes held inside a task's minute wake the actor when the minute closes.
+                        let trailing_at = trailing
+                            .is_some_and(|trailing| trailing.contains_key(&task.id))
+                            .then(|| file_window_closes(task));
+                        task.next_wake_at().into_iter().chain(trailing_at)
+                    })
                     .min()
                     .map(|next| {
                         let now = Utc::now();
@@ -452,6 +520,70 @@ impl SchedulerActor {
     }
 
     pub(crate) async fn fire_next_task(&mut self) {
+        if let Some((id, changed)) = self.take_closed_trailing_fire().await {
+            self.fire_task(Some(&id), changed).await;
+            return;
+        }
+        self.fire_task(None, Vec::new()).await;
+    }
+
+    /// Whether a background child of a file task is still queued or running, or when it ended, as the coordinator
+    /// says; `None` when it cannot say (no coordinator, no answer in time).
+    async fn background_file_run_state(&self, task_id: &str) -> Option<LoopUnitState> {
+        let events = {
+            let res = self.resources.lock().await;
+            res.get::<SubagentEventSender>().cloned()
+        };
+        let (respond_to, rx) = tokio::sync::oneshot::channel();
+        events?
+            .0
+            .send(SubagentEvent::LoopUnitActive(
+                SubagentLoopUnitActiveRequest {
+                    task_id: task_id.to_string(),
+                    respond_to,
+                },
+            ))
+            .ok()?;
+        tokio::select! {
+            biased;
+            _ = self.cancel_token.cancelled() => None,
+            active = tokio::time::timeout(FILE_RUN_QUERY_WAIT, rx) => active.ok()?.ok(),
+        }
+    }
+
+    /// The held changes of one file task whose minute has closed, taken out to fire. Changes held for a task that is
+    /// gone, paused, expired or no longer a file task are dropped; nothing is taken while the scheduler is paused.
+    async fn take_closed_trailing_fire(&self) -> Option<(String, Vec<String>)> {
+        let now = Utc::now();
+        let mut res = self.resources.lock().await;
+        if res
+            .get::<SchedulerPaused>()
+            .is_some_and(|paused| paused.0.is_some())
+        {
+            return None;
+        }
+        let closes: HashMap<String, DateTime<Utc>> = res
+            .get::<State<SchedulerState>>()
+            .into_iter()
+            .flat_map(|state| &state.tasks)
+            .filter(|task| {
+                !task.paused
+                    && !task.on_files.is_empty()
+                    && !task.is_expired(now)
+                    && !self.blocked_expiries.contains(&task.id)
+            })
+            .map(|task| (task.id.clone(), file_window_closes(task)))
+            .collect();
+        let trailing = &mut res.get_or_default::<FileFires>().trailing;
+        trailing.retain(|id, _| closes.contains_key(id));
+        let id = trailing
+            .keys()
+            .find(|id| closes[id.as_str()] <= now)?
+            .clone();
+        trailing.remove_entry(&id)
+    }
+
+    async fn fire_task(&mut self, requested_id: Option<&str>, changed_paths: Vec<String>) {
         debug_assert!(self.pending_removal.is_none());
         let now = Utc::now();
         let mut res = self.resources.lock().await;
@@ -466,9 +598,16 @@ impl SchedulerActor {
         {
             return;
         }
+        if !changed_paths.is_empty() && !super::files::trusted(&res) {
+            return;
+        }
         let state = res.get_or_default::<State<SchedulerState>>();
         let idx = state.tasks.iter().position(|task| {
-            task.next_wake_at() <= now && !self.blocked_expiries.contains(&task.id)
+            !self.blocked_expiries.contains(&task.id)
+                && requested_id.map_or_else(
+                    || task.next_wake_at().is_some_and(|next| next <= now),
+                    |id| task.id == id,
+                )
         });
 
         let Some(idx) = idx else {
@@ -477,11 +616,16 @@ impl SchedulerActor {
 
         let task = &state.tasks[idx];
         let task_id = task.id.clone();
-        let due_at = task.next_fire_at();
+        let due_at = if requested_id.is_some() {
+            now
+        } else {
+            task.next_fire_at().unwrap_or(now)
+        };
+        let file_fire = !task.on_files.is_empty();
         let is_expired = task.recurring && task.is_expired(now);
         let should_remove = !task.recurring;
         let prompt = task.prompt.clone();
-        let human_schedule = interval_to_human(task.interval_secs);
+        let human_schedule = task.human_schedule();
         let is_durable = task.durable;
         let foreground = task.foreground;
         let last_subagent_id = task.last_subagent_id.clone();
@@ -617,8 +761,13 @@ impl SchedulerActor {
         // A fire later refused at its commit (`Dead`) keeps this advance and removal, as a 1.0.38 fire racing shutdown
         // does: nothing is undone in memory, so a concurrent persistence snapshot and this state always agree.
         let task = &mut state.tasks[idx];
+        let previous_fire = task.last_fired_at;
         task.last_fired_at = Some(now);
-        let next_fire_at = task.recurring.then(|| task.next_fire_at().to_rfc3339());
+        let next_fire_at = if task.recurring {
+            task.next_fire_at().map(|next| next.to_rfc3339())
+        } else {
+            None
+        };
         if should_remove {
             state.tasks.remove(idx);
         }
@@ -652,6 +801,15 @@ impl SchedulerActor {
 
         let removed_task_id = should_remove.then(|| task_id.clone());
 
+        let run = RunRef {
+            kind: if file_fire {
+                RunKind::Automation
+            } else {
+                RunKind::Scheduled
+            },
+            id: task_id.clone(),
+            changed_paths,
+        };
         let outcome = match spawn_deps {
             Some((events, parent_session_id)) => {
                 self.fire_as_loop_subagent(
@@ -664,6 +822,7 @@ impl SchedulerActor {
                     iterations_since_fresh,
                     chain_reset_pending,
                     due_at,
+                    &run,
                 )
                 .await
             }
@@ -687,13 +846,59 @@ impl SchedulerActor {
             return;
         }
 
+        if file_fire {
+            // Until this run ends the task's changes are its own: a run that edits its own patterns must not fire
+            // itself again. A skipped fire (the coordinator holds a child of the task, or could not say) mutes the
+            // task as that background run, so its writes are not admitted, skipped and announced one by one. The fire
+            // stays as unticketed as before.
+            let mut res = self.resources.lock().await;
+            let live: HashSet<String> = res
+                .get::<State<SchedulerState>>()
+                .into_iter()
+                .flat_map(|state| &state.tasks)
+                .map(|task| task.id.clone())
+                .collect();
+            let fires = res.get_or_default::<FileFires>();
+            fires.tail.retain(|id, _| live.contains(id));
+            let runs = &mut fires.runs;
+            runs.retain(|id, _| live.contains(id));
+            runs.insert(
+                task_id.clone(),
+                FileRun {
+                    started: now,
+                    background: matches!(
+                        outcome,
+                        LoopFireOutcome::Spawned(_) | LoopFireOutcome::Skipped
+                    ),
+                    ended: None,
+                    unknown_until: None,
+                },
+            );
+        }
+
         if matches!(&outcome, LoopFireOutcome::Skipped) {
             let version = self.clock.snapshot();
             let payload = {
-                let res = self.resources.lock().await;
-                res.get::<State<SchedulerState>>()
+                let mut res = self.resources.lock().await;
+                let state = res.get_or_default::<State<SchedulerState>>();
+                let task = state.tasks.iter_mut().find(|task| task.id == task_id);
+                // A skipped file fire does not start the task's minute: the next change fires at once. (A timed task
+                // keeps its advance, or a skip would select it again at once.)
+                let restored = match task {
+                    Some(task) if file_fire && task.last_fired_at == Some(now) => {
+                        task.last_fired_at = previous_fire;
+                        true
+                    }
+                    _ => false,
+                };
+                let payload = res
+                    .get::<State<SchedulerState>>()
                     .and_then(|state| state.tasks.iter().find(|task| task.id == task_id))
-                    .map(|task| task_created_payload(task, version))
+                    .map(|task| task_created_payload(task, version));
+                if restored {
+                    self.resources_persistence.save(&res);
+                }
+                payload
             };
             if let Some(payload) = payload {
                 self.notification_handle
@@ -717,6 +922,8 @@ impl SchedulerActor {
                         human_schedule,
                         next_fire_at,
                         subagent_id: None,
+                        file_fire,
+                        changed_paths: run.changed_paths,
                         generation: fire_version.generation(),
                         revision: fire_version.revision(),
                     });
@@ -732,6 +939,8 @@ impl SchedulerActor {
                         human_schedule,
                         next_fire_at,
                         subagent_id: Some(id),
+                        file_fire,
+                        changed_paths: run.changed_paths,
                         generation: fire_version.generation(),
                         revision: fire_version.revision(),
                     });
@@ -762,6 +971,7 @@ impl SchedulerActor {
         iterations_since_fresh: u32,
         chain_reset_pending: bool,
         due_at: DateTime<Utc>,
+        run: &RunRef,
     ) -> LoopFireOutcome {
         // Held through the spawn send (see `LOOP_FIRE_GATES`). Looked up through a live scope and never created here:
         // a scheduler that persists nothing, or whose scope has already gone, takes no gate.
@@ -866,14 +1076,14 @@ impl SchedulerActor {
                 biased;
                 _ = self.cancel_token.cancelled() => return LoopFireOutcome::Dead,
                 active = rx => match active {
-                    Ok(true) => {
+                    Ok(LoopUnitState::Active) => {
                         tracing::info!(
                             task_id = %task_id,
                             "Skipping loop fire: a child of this loop task is still running or queued"
                         );
                         return LoopFireOutcome::Skipped;
                     }
-                    Ok(false) => {}
+                    Ok(LoopUnitState::Idle { .. }) => {}
                     Err(_) => return LoopFireOutcome::Skipped,
                 },
                 _ = tokio::time::sleep(Duration::from_secs(10)) => {
@@ -917,16 +1127,20 @@ impl SchedulerActor {
             let create = names.and_then(|n| n.0.get("scheduler_create").cloned());
             (poll, delete, create)
         };
-        let framed_prompt = format_loop_iteration_prompt_with_tools(
-            prompt,
-            task_id,
-            human_schedule,
-            prior_summary.as_deref(),
-            ScheduledWakeupTools {
-                child: child_poll(poll.as_deref(), last_subagent_id.as_deref()),
-                schedule: schedule_tool_names(delete.as_deref(), create.as_deref()),
-            },
-        );
+        let framed_prompt = if run.kind == RunKind::Automation {
+            prompt.to_owned()
+        } else {
+            format_loop_iteration_prompt_with_tools(
+                prompt,
+                task_id,
+                human_schedule,
+                prior_summary.as_deref(),
+                ScheduledWakeupTools {
+                    child: child_poll(poll.as_deref(), last_subagent_id.as_deref()),
+                    schedule: schedule_tool_names(delete.as_deref(), create.as_deref()),
+                },
+            )
+        };
         let description = format!(
             "loop: {} ({human_schedule})",
             truncate_chars(prompt.lines().next().unwrap_or(prompt), 60)
@@ -936,6 +1150,9 @@ impl SchedulerActor {
             let Some(mut res) = self.lock_resources_unless_cancelled().await else {
                 return LoopFireOutcome::Dead;
             };
+            if !run.changed_paths.is_empty() && !super::files::trusted(&res) {
+                return LoopFireOutcome::Skipped;
+            }
             let state = res.get_or_default::<State<SchedulerState>>();
             let Some(task) = state.tasks.iter_mut().find(|t| t.id == task_id) else {
                 tracing::info!(task_id = %task_id, "Loop task deleted mid-fire; not spawning");
@@ -966,6 +1183,7 @@ impl SchedulerActor {
                 completion_output_cap: Some(LOOP_COMPLETION_OUTPUT_CAP),
                 spawn_depth: Some(0),
                 loop_task_id: Some(task_id.to_string()),
+                run: Some(run.clone()),
                 ..Default::default()
             },
             run_in_background: true,
@@ -1065,7 +1283,7 @@ impl SchedulerActor {
             state
                 .tasks
                 .iter()
-                .filter(|task| task.recurring || task.next_fire_at() > now)
+                .filter(|task| task.recurring || task.next_fire_at().is_some_and(|next| next > now))
                 .map(|task| task_created_payload(task, version))
                 .collect()
         };
@@ -1092,12 +1310,12 @@ impl SchedulerActor {
             .filter(|task| {
                 !self.blocked_expiries.contains(&task.id)
                     && !task.is_expired(now)
-                    && task.next_fire_at() <= now
+                    && task.next_fire_at().is_some_and(|next| next <= now)
             })
             .map(|task| FoldedFire {
                 task_id: task.id.clone(),
                 prompt: task.prompt.clone(),
-                human_schedule: interval_to_human(task.interval_secs),
+                human_schedule: task.human_schedule(),
             })
             .collect()
     }
@@ -1118,7 +1336,7 @@ impl SchedulerActor {
                 if !ids.contains(task.id.as_str())
                     || blocked.contains(&task.id)
                     || task.is_expired(now)
-                    || task.next_fire_at() > now
+                    || task.next_fire_at().is_none_or(|next| next > now)
                 {
                     return true;
                 }
@@ -1158,6 +1376,40 @@ impl SchedulerActor {
             .await
             .get::<SchedulerPaused>()
             .and_then(|paused| paused.0)
+    }
+
+    async fn set_task_paused(&mut self, id: &str, paused: bool) -> Result<(), SchedulerError> {
+        if let Some(pending) = &self.pending_removal {
+            return Err(SchedulerError::RemovalPending(pending.task_id.clone()));
+        }
+        let mut res = self.resources.lock().await;
+        let state = res.get_or_default::<State<SchedulerState>>();
+        let task = state
+            .tasks
+            .iter_mut()
+            .find(|task| task.id == id)
+            .ok_or_else(|| SchedulerError::TaskNotFound(id.to_owned()))?;
+        if task.paused == paused {
+            return Ok(());
+        }
+        task.paused = paused;
+        // A resume restarts an overdue cadence from now, as a trigger update does, instead of making up the pause
+        // with an immediate fire.
+        if !paused && task.recurring && task.on_files.is_empty() {
+            let now = Utc::now();
+            let anchor = task.last_fired_at.unwrap_or(task.created_at);
+            if task.fire_after(anchor).is_some_and(|next| next <= now) {
+                task.last_fired_at = Some(now);
+            }
+        }
+        let mut reservation = self.clock.prepare_transition(1);
+        let commit = reservation.commit_next(&mut self.clock);
+        let update = task_created_payload(task, commit.version);
+        self.resources_persistence.save(&res);
+        drop(res);
+        log_rollover("set task pause", Some(id), commit.rollover);
+        self.notification_handle.send_scheduled_task_created(update);
+        Ok(())
     }
 
     async fn handle_command(&mut self, cmd: SchedulerCommand) {
@@ -1234,16 +1486,20 @@ impl SchedulerActor {
                 }
                 let mut reservation = self.clock.prepare_transition(1);
                 state.tasks.push(task.clone());
+                let warnings = super::files::warnings(&res, &task.on_files);
+                self.resources_persistence.save(&res);
                 let commit = reservation.commit_next(&mut self.clock);
                 log_rollover("create", Some(&task.id), commit.rollover);
+                let mut payload = task_created_payload(&task, commit.version);
+                payload.warnings = warnings.clone();
                 self.notification_handle
-                    .send_scheduled_task_created(task_created_payload(&task, commit.version));
-                let _ = reply.send(Ok(task));
+                    .send_scheduled_task_created(payload);
+                let _ = reply.send(Ok((task, warnings)));
             }
             SchedulerCommand::Update {
                 id,
                 prompt,
-                interval_secs,
+                trigger,
                 reply,
             } => {
                 if let Some(pending) = &self.pending_removal {
@@ -1259,6 +1515,7 @@ impl SchedulerActor {
                 };
                 let mut reservation = self.clock.prepare_transition(1);
                 let task = &mut state.tasks[index];
+                let trigger_changed = trigger.is_some();
                 if let Some(prompt) = prompt {
                     // A new prompt is a new job: the next fire starts a fresh
                     // transcript. The anchor is kept (not cleared) so the
@@ -1270,20 +1527,151 @@ impl SchedulerActor {
                     }
                     task.prompt = prompt;
                 }
-                if let Some(interval_secs) = interval_secs {
-                    task.interval_secs = interval_secs;
-                    if task.next_fire_at() <= Utc::now() {
-                        task.last_fired_at = Some(Utc::now());
+                if let Some(trigger) = trigger {
+                    trigger.apply(task);
+                    let now = Utc::now();
+                    let anchor = task.last_fired_at.unwrap_or(task.created_at);
+                    if task.fire_after(anchor).is_some_and(|next| next <= now) {
+                        task.last_fired_at = Some(now);
                     }
                 }
                 let updated = task.clone();
+                let warnings = if trigger_changed {
+                    super::files::warnings(&res, &updated.on_files)
+                } else {
+                    Vec::new()
+                };
+                self.resources_persistence.save(&res);
                 drop(res);
 
                 let commit = reservation.commit_next(&mut self.clock);
                 log_rollover("update", Some(&id), commit.rollover);
+                let mut payload = task_created_payload(&updated, commit.version);
+                payload.warnings = warnings.clone();
                 self.notification_handle
-                    .send_scheduled_task_created(task_created_payload(&updated, commit.version));
-                let _ = reply.send(Ok(updated));
+                    .send_scheduled_task_created(payload);
+                let _ = reply.send(Ok((updated, warnings)));
+            }
+            SchedulerCommand::SetTaskPaused { id, paused, reply } => {
+                let _ = reply.send(self.set_task_paused(&id, paused).await);
+            }
+            SchedulerCommand::RunNow { id, reply } => {
+                let result = if let Some(pending) = &self.pending_removal {
+                    Err(SchedulerError::RemovalPending(pending.task_id.clone()))
+                } else {
+                    let res = self.resources.lock().await;
+                    let exists = res.get::<State<SchedulerState>>().is_some_and(|state| {
+                        state
+                            .tasks
+                            .iter()
+                            .any(|task| task.id == id && !task.is_expired(Utc::now()))
+                    });
+                    drop(res);
+                    if exists {
+                        self.fire_task(Some(&id), Vec::new()).await;
+                        Ok(())
+                    } else {
+                        Err(SchedulerError::TaskNotFound(id))
+                    }
+                };
+                let _ = reply.send(result);
+            }
+            SchedulerCommand::Event { paths, seen } => {
+                if self.pending_removal.is_some() {
+                    return;
+                }
+                let now = Utc::now();
+                let (mut matched, ask) = {
+                    let mut res = self.resources.lock().await;
+                    let matched = res
+                        .get::<State<SchedulerState>>()
+                        .into_iter()
+                        .flat_map(|state| &state.tasks)
+                        .filter(|task| {
+                            !task.paused && !task.on_files.is_empty() && !task.is_expired(now)
+                        })
+                        .filter_map(|task| {
+                            let matched = super::files::changed_paths(&task.on_files, &paths);
+                            (!matched.is_empty())
+                                .then(|| (task.id.clone(), file_window_closes(task), matched))
+                        })
+                        .collect::<Vec<_>>();
+                    let fires = res.get_or_default::<FileFires>();
+                    let mut free = Vec::new();
+                    let mut ask = Vec::new();
+                    for entry in matched {
+                        match own_run(&mut fires.runs, &entry.0, seen) {
+                            OwnRun::None => free.push(entry),
+                            OwnRun::Running => {}
+                            OwnRun::Tail => hold_tail(&mut fires.tail, entry.0, entry.2),
+                            OwnRun::Ask => ask.push(entry),
+                        }
+                    }
+                    (free, ask)
+                };
+                // The grace counts from when the coordinator saw the child end to when the watcher saw the change, never
+                // to this question or to when the scheduler got round to it: a change after the grace fires, one inside
+                // it is held. A change made while a child still runs is held the same way, and never fires by itself.
+                // A coordinator that no longer knows the end means it is long past. Unknown counts as running.
+                for entry in ask {
+                    let state = self.background_file_run_state(&entry.0).await;
+                    let now = Utc::now();
+                    let mut res = self.resources.lock().await;
+                    let fires = res.get_or_default::<FileFires>();
+                    let Some(run) = fires.runs.get_mut(&entry.0) else {
+                        continue;
+                    };
+                    match state {
+                        Some(LoopUnitState::Active) => {
+                            hold_tail(&mut fires.tail, entry.0, entry.2);
+                            continue;
+                        }
+                        Some(LoopUnitState::Idle {
+                            last_ended: Some(ended),
+                        }) => run.ended = Some(ended),
+                        Some(LoopUnitState::Idle { last_ended: None }) => {
+                            fires.runs.remove(&entry.0);
+                        }
+                        None => {
+                            run.unknown_until = Some(now + FILE_RUN_UNKNOWN_HOLD);
+                            continue;
+                        }
+                    }
+                    match own_run(&mut fires.runs, &entry.0, seen) {
+                        OwnRun::None => matched.push(entry),
+                        OwnRun::Tail => hold_tail(&mut fires.tail, entry.0, entry.2),
+                        OwnRun::Running | OwnRun::Ask => {}
+                    }
+                }
+                let due = {
+                    let mut res = self.resources.lock().await;
+                    // At most one fire a minute per task: a change inside the minute is held and fires once, with
+                    // every change held since, when the minute closes (`fire_next_task`).
+                    let fires = res.get_or_default::<FileFires>();
+                    let mut due = Vec::new();
+                    for (id, closes, matched) in matched {
+                        let held = super::files::merge_changed(
+                            fires.tail.remove(&id).unwrap_or_default(),
+                            fires.trailing.remove(&id).unwrap_or_default(),
+                        );
+                        let changed = super::files::merge_changed(held, matched);
+                        if closes <= now {
+                            due.push((id, changed));
+                        } else {
+                            fires.trailing.insert(id, changed);
+                        }
+                    }
+                    due
+                };
+                for (id, changed) in due {
+                    self.fire_task(Some(&id), changed).await;
+                }
+            }
+            SchedulerCommand::FileRunEnded { task_id } => {
+                let mut res = self.resources.lock().await;
+                if let Some(run) = res.get_or_default::<FileFires>().runs.get_mut(&task_id) {
+                    run.ended.get_or_insert_with(Utc::now);
+                }
             }
             SchedulerCommand::Delete { id, reply } => {
                 if self
@@ -1486,6 +1874,925 @@ mod tests {
             },
             notifications,
         )
+    }
+
+    #[tokio::test]
+    async fn pause_resume_and_run_now_use_the_same_task() {
+        let mut task = ScheduledTask::new(3600, "check".into(), true, false);
+        task.foreground = true;
+        task.created_at = Utc::now() - chrono::Duration::hours(2);
+        let id = task.id.clone();
+        let (mut actor, mut notifications) = make_boundary_actor(vec![task], 0);
+        for paused in [true, false] {
+            let (reply, result) = tokio::sync::oneshot::channel();
+            actor
+                .handle_command(SchedulerCommand::SetTaskPaused {
+                    id: id.clone(),
+                    paused,
+                    reply,
+                })
+                .await;
+            result.await.unwrap().unwrap();
+            let update = notification!(notifications.try_recv().unwrap(), ScheduledTaskCreated);
+            assert_eq!(update.paused, paused);
+            assert_eq!(update.next_fire_at.is_none(), paused);
+            if paused {
+                actor.fire_next_task().await;
+                assert!(notifications.try_recv().is_err());
+            }
+        }
+        let (reply, result) = tokio::sync::oneshot::channel();
+        actor
+            .handle_command(SchedulerCommand::RunNow {
+                id: id.clone(),
+                reply,
+            })
+            .await;
+        result.await.unwrap().unwrap();
+        let fire = notification!(notifications.try_recv().unwrap(), ScheduledTaskFired);
+        assert_eq!(fire.task_id, id);
+        actor.fire_next_task().await;
+        assert!(notifications.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn overdue_cron_catches_up_once_after_restore() {
+        let mut task = ScheduledTask::new(50_000, "check".into(), true, true);
+        task.foreground = true;
+        task.cron = Some("0 0 * * *".into());
+        task.created_at = Utc::now() - chrono::Duration::days(3);
+        let (mut actor, mut notifications) = make_boundary_actor(vec![task], 0);
+        actor.announce_existing_tasks().await;
+        let created = notification!(notifications.try_recv().unwrap(), ScheduledTaskCreated);
+        assert_eq!(created.human_schedule, "cron 0 0 * * *");
+        actor.fire_next_task().await;
+        let fire = notification!(notifications.try_recv().unwrap(), ScheduledTaskFired);
+        assert!(!fire.file_fire);
+        assert!(fire.changed_paths.is_empty());
+        actor.fire_next_task().await;
+        assert!(notifications.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn file_events_require_trust_and_debounce_before_queueing_foreground() {
+        use super::super::types::SchedulerFolderTrust;
+        use crate::types::resources::Cwd;
+        let mut task = ScheduledTask::new(0, "check".into(), true, false);
+        task.foreground = true;
+        task.on_files = vec!["src/**".into()];
+        let (mut actor, mut notifications) = make_boundary_actor(vec![task], 0);
+        let event = || SchedulerCommand::Event {
+            paths: vec!["src/code.rs".into(), "other".into(), "src/bad\nname".into()],
+            seen: Utc::now(),
+        };
+        actor.handle_command(event()).await;
+        assert!(notifications.try_recv().is_err());
+        {
+            let mut resources = actor.resources.lock().await;
+            resources.insert(Cwd("/repo".into()));
+            resources.insert(SchedulerFolderTrust(|_| true));
+        }
+        actor.handle_command(event()).await;
+        let fired = notification!(notifications.try_recv().unwrap(), ScheduledTaskFired);
+        assert!(fired.file_fire);
+        assert_eq!(fired.prompt, "check");
+        assert_eq!(fired.changed_paths, ["src/code.rs"]);
+        assert_eq!(fired.next_fire_at, None);
+        actor.handle_command(event()).await;
+        assert!(notifications.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn resuming_an_overdue_task_waits_a_full_interval() {
+        let mut task = ScheduledTask::new(3600, "check".into(), true, false);
+        task.foreground = true;
+        task.created_at = Utc::now() - chrono::Duration::hours(2);
+        let id = task.id.clone();
+        let (mut actor, mut notifications) = make_boundary_actor(vec![task], 0);
+        let mut resumed = None;
+        for paused in [true, false] {
+            let (reply, result) = tokio::sync::oneshot::channel();
+            actor
+                .handle_command(SchedulerCommand::SetTaskPaused {
+                    id: id.clone(),
+                    paused,
+                    reply,
+                })
+                .await;
+            result.await.unwrap().unwrap();
+            resumed = Some(notification!(
+                notifications.try_recv().unwrap(),
+                ScheduledTaskCreated
+            ));
+        }
+        let next: DateTime<Utc> = resumed.unwrap().next_fire_at.unwrap().parse().unwrap();
+        assert!(next > Utc::now() + chrono::Duration::minutes(59), "{next}");
+        actor.fire_next_task().await;
+        assert!(
+            notifications.try_recv().is_err(),
+            "a resume must not fire the overdue task at once"
+        );
+    }
+
+    async fn trusted_file_task(resources: &SharedResources, foreground: bool) -> ScheduledTask {
+        use super::super::types::SchedulerFolderTrust;
+        use crate::types::resources::Cwd;
+        let mut resources = resources.lock().await;
+        resources.insert(Cwd("/repo".into()));
+        resources.insert(SchedulerFolderTrust(|_| true));
+        let mut task = ScheduledTask::new(0, "check".into(), true, false);
+        task.foreground = foreground;
+        task.on_files = vec!["src/**".into()];
+        task
+    }
+
+    async fn backdate_last_fire(resources: &SharedResources, id: &str, by: chrono::Duration) {
+        let mut resources = resources.lock().await;
+        let state = resources.get_or_default::<State<SchedulerState>>();
+        let task = state.tasks.iter_mut().find(|t| t.id == id).unwrap();
+        task.last_fired_at = task.last_fired_at.map(|last| last - by);
+    }
+
+    async fn last_fire(resources: &SharedResources, id: &str) -> Option<DateTime<Utc>> {
+        let resources = resources.lock().await;
+        resources
+            .get::<State<SchedulerState>>()
+            .and_then(|state| state.tasks.iter().find(|t| t.id == id))
+            .and_then(|task| task.last_fired_at)
+    }
+
+    fn file_event(path: &str) -> SchedulerCommand {
+        file_event_seen(path, Utc::now())
+    }
+
+    /// A change the watcher saw at `seen`, which the scheduler may handle later.
+    fn file_event_seen(path: &str, seen: DateTime<Utc>) -> SchedulerCommand {
+        SchedulerCommand::Event {
+            paths: vec![path.into()],
+            seen,
+        }
+    }
+
+    /// Answers the coordinator as for a finished child until a spawn arrives; `None` when none comes within `wait`.
+    async fn spawn_within(
+        rx: &mut mpsc::UnboundedReceiver<SubagentEvent>,
+        wait: Duration,
+    ) -> Option<Box<SubagentRequest>> {
+        tokio::time::timeout(wait, async {
+            loop {
+                match rx.recv().await? {
+                    SubagentEvent::LoopUnitActive(req) => {
+                        let _ = req
+                            .respond_to
+                            .send(LoopUnitState::Idle { last_ended: None });
+                    }
+                    SubagentEvent::Query(query) => {
+                        let id = query.subagent_id.clone();
+                        let completed = SubagentSnapshotStatus::Completed {
+                            output: "done".into(),
+                            tool_calls: 1,
+                            turns: 1,
+                            worktree_path: None,
+                        };
+                        let _ = query
+                            .respond_to
+                            .send(Some(subagent_snapshot(&id, completed)));
+                    }
+                    SubagentEvent::Spawn(spawn) => return Some(spawn.request),
+                    _ => panic!("unexpected subagent event"),
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    #[tokio::test]
+    async fn a_change_inside_the_minute_fires_once_when_the_minute_closes() {
+        let (handle, cancel, mut notifications, mut subagents, resources) =
+            make_test_actor_with_subagents_at(0);
+        let task = trusted_file_task(&resources, false).await;
+        let id = task.id.clone();
+        let (reply, result) = tokio::sync::oneshot::channel();
+        handle
+            .0
+            .send(SchedulerCommand::Create { task, reply })
+            .unwrap();
+        result.await.unwrap().unwrap();
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskCreated);
+        handle.0.send(file_event("src/a.rs")).unwrap();
+        let first = next_subagent_spawn(&mut subagents).await;
+        assert_eq!(
+            first.runtime_overrides.run.unwrap().changed_paths,
+            ["src/a.rs"]
+        );
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskFired);
+        // The run ended, past its end grace; the user changes two files inside the minute.
+        resources
+            .lock()
+            .await
+            .get_or_default::<FileFires>()
+            .runs
+            .get_mut(&id)
+            .expect("a file run")
+            .ended = Some(chrono::Utc::now() - FILE_RUN_END_GRACE);
+        handle.0.send(file_event("src/b.rs")).unwrap();
+        handle.0.send(file_event("src/c.rs")).unwrap();
+        assert!(
+            spawn_within(&mut subagents, Duration::from_millis(500))
+                .await
+                .is_none(),
+            "nothing fires inside the minute"
+        );
+        backdate_last_fire(&resources, &id, chrono::Duration::seconds(61)).await;
+        // Any command wakes the actor so it sees the closed window.
+        let (reply, snapshot) = tokio::sync::oneshot::channel();
+        handle.0.send(SchedulerCommand::List { reply }).unwrap();
+        snapshot.await.unwrap();
+        let trailing = spawn_within(&mut subagents, MUST_ARRIVE)
+            .await
+            .expect("the changes inside the minute fire when it closes");
+        assert_eq!(
+            trailing.runtime_overrides.run.unwrap().changed_paths,
+            ["src/b.rs", "src/c.rs"]
+        );
+        // The trailing fire starts a new minute: a later change waits for it again.
+        handle.0.send(file_event("src/d.rs")).unwrap();
+        assert!(
+            spawn_within(&mut subagents, Duration::from_millis(500))
+                .await
+                .is_none()
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_skipped_file_fire_does_not_start_the_minute() {
+        let (handle, cancel, mut notifications, mut subagents, resources) =
+            make_test_actor_with_subagents_at(0);
+        let task = trusted_file_task(&resources, false).await;
+        let id = task.id.clone();
+        let (reply, result) = tokio::sync::oneshot::channel();
+        handle
+            .0
+            .send(SchedulerCommand::Create { task, reply })
+            .unwrap();
+        result.await.unwrap().unwrap();
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskCreated);
+        handle.0.send(file_event("src/a.rs")).unwrap();
+        // A child of this task is still running: the fire is skipped.
+        answer_loop_unit_active(&mut subagents, true).await;
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskCreated);
+        assert_eq!(last_fire(&resources, &id).await, None);
+        // While that child runs its writes are its own: no new admission, no skip, no notification per write.
+        handle.0.send(file_event("src/b.rs")).unwrap();
+        answer_loop_unit_active(&mut subagents, true).await;
+        let (reply, snapshot) = tokio::sync::oneshot::channel();
+        handle.0.send(SchedulerCommand::List { reply }).unwrap();
+        snapshot.await.unwrap();
+        assert!(
+            notifications.try_recv().is_err(),
+            "a skipped file fire mutes its task while the child runs"
+        );
+        assert!(subagents.try_recv().is_err());
+        // The child ended past its grace: the first change after it fires at once, as the skip did not start the
+        // minute.
+        handle.0.send(file_event("src/c.rs")).unwrap();
+        // One second past the grace: the change is stamped when it is sent, before this answer reads its clock.
+        answer_loop_unit_ended(
+            &mut subagents,
+            FILE_RUN_END_GRACE + chrono::Duration::seconds(1),
+        )
+        .await;
+        let spawned = next_subagent_spawn(&mut subagents).await;
+        assert_eq!(
+            spawned.runtime_overrides.run.unwrap().changed_paths,
+            ["src/b.rs", "src/c.rs"],
+            "the change made while the child ran rides along (R-433, point 2)"
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_save_long_after_the_background_run_ended_fires() {
+        let (handle, cancel, mut notifications, mut subagents, resources) =
+            make_test_actor_with_subagents_at(0);
+        let task = trusted_file_task(&resources, false).await;
+        let id = task.id.clone();
+        let (reply, result) = tokio::sync::oneshot::channel();
+        handle
+            .0
+            .send(SchedulerCommand::Create { task, reply })
+            .unwrap();
+        result.await.unwrap().unwrap();
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskCreated);
+        handle.0.send(file_event("src/a.rs")).unwrap();
+        let _ = next_subagent_spawn(&mut subagents).await;
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskFired);
+        backdate_last_fire(&resources, &id, chrono::Duration::minutes(10)).await;
+        // The child ended eight minutes ago; the user saves once.
+        handle.0.send(file_event("src/b.rs")).unwrap();
+        answer_loop_unit_ended(&mut subagents, chrono::Duration::minutes(8)).await;
+        let spawned = spawn_within(&mut subagents, MUST_ARRIVE)
+            .await
+            .expect("a save long after the run ended fires its task");
+        assert_eq!(
+            spawned.runtime_overrides.run.unwrap().changed_paths,
+            ["src/b.rs"]
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_that_forgot_the_run_does_not_mute_its_task() {
+        let (handle, cancel, mut notifications, mut subagents, resources) =
+            make_test_actor_with_subagents_at(0);
+        let task = trusted_file_task(&resources, false).await;
+        let id = task.id.clone();
+        let (reply, result) = tokio::sync::oneshot::channel();
+        handle
+            .0
+            .send(SchedulerCommand::Create { task, reply })
+            .unwrap();
+        result.await.unwrap().unwrap();
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskCreated);
+        handle.0.send(file_event("src/a.rs")).unwrap();
+        let _ = next_subagent_spawn(&mut subagents).await;
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskFired);
+        backdate_last_fire(&resources, &id, chrono::Duration::minutes(10)).await;
+        handle.0.send(file_event("src/b.rs")).unwrap();
+        answer_loop_unit_active(&mut subagents, false).await;
+        let spawned = spawn_within(&mut subagents, MUST_ARRIVE)
+            .await
+            .expect("a run the coordinator no longer knows does not mute its task");
+        assert_eq!(
+            spawned.runtime_overrides.run.unwrap().changed_paths,
+            ["src/b.rs"]
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_run_that_writes_its_watched_file_at_its_very_end_starts_nothing() {
+        let (handle, cancel, mut notifications, mut subagents, resources) =
+            make_test_actor_with_subagents_at(0);
+        let task = trusted_file_task(&resources, false).await;
+        let id = task.id.clone();
+        let (reply, result) = tokio::sync::oneshot::channel();
+        handle
+            .0
+            .send(SchedulerCommand::Create { task, reply })
+            .unwrap();
+        result.await.unwrap().unwrap();
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskCreated);
+        handle.0.send(file_event("src/a.rs")).unwrap();
+        let _ = next_subagent_spawn(&mut subagents).await;
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskFired);
+        backdate_last_fire(&resources, &id, chrono::Duration::minutes(2)).await;
+        // The child's last write reaches the watcher after the child ended.
+        handle.0.send(file_event("src/a.rs")).unwrap();
+        answer_loop_unit_ended(&mut subagents, chrono::Duration::seconds(1)).await;
+        let (reply, snapshot) = tokio::sync::oneshot::channel();
+        handle.0.send(SchedulerCommand::List { reply }).unwrap();
+        snapshot.await.unwrap();
+        assert!(
+            spawn_within(&mut subagents, Duration::from_millis(500))
+                .await
+                .is_none(),
+            "the run's own last write must not start it again"
+        );
+        assert!(notifications.try_recv().is_err(), "nothing fires");
+        // Inside the grace nothing is asked again and nothing starts; the write is held for the next fire.
+        handle.0.send(file_event("src/a.rs")).unwrap();
+        let (reply, snapshot) = tokio::sync::oneshot::channel();
+        handle.0.send(SchedulerCommand::List { reply }).unwrap();
+        snapshot.await.unwrap();
+        assert!(subagents.try_recv().is_err(), "nothing starts");
+        backdate_file_run(
+            &resources,
+            &id,
+            chrono::Duration::zero(),
+            Some(FILE_RUN_END_GRACE),
+        )
+        .await;
+        handle.0.send(file_event("src/b.rs")).unwrap();
+        let spawned = spawn_within(&mut subagents, MUST_ARRIVE)
+            .await
+            .expect("a later change fires");
+        assert_eq!(
+            spawned.runtime_overrides.run.unwrap().changed_paths,
+            ["src/a.rs", "src/b.rs"],
+            "a change inside the grace rides along with the next fire"
+        );
+        cancel.cancel();
+    }
+
+    /// Creates `task` through the handle and waits for its notification.
+    async fn create_file_task(
+        handle: &SchedulerHandle,
+        notifications: &mut mpsc::UnboundedReceiver<ToolNotification>,
+        task: ScheduledTask,
+    ) {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        handle
+            .0
+            .send(SchedulerCommand::Create { task, reply })
+            .unwrap();
+        result.await.unwrap().unwrap();
+        let _ = notification!(next_event(notifications).await, ScheduledTaskCreated);
+    }
+
+    /// Waits until the scheduler has handled everything sent before.
+    async fn scheduler_settled(handle: &SchedulerHandle) {
+        let (reply, snapshot) = tokio::sync::oneshot::channel();
+        handle.0.send(SchedulerCommand::List { reply }).unwrap();
+        snapshot.await.unwrap();
+    }
+
+    /// R-433 (1): the grace counts from when the watcher saw the change. A scheduler that handles the change after the
+    /// grace has passed (busy with other asks) must still hold the child's own last write.
+    #[tokio::test]
+    async fn a_write_the_watcher_saw_inside_the_grace_is_held_though_handled_after_it() {
+        let (handle, cancel, mut notifications, mut subagents, resources) =
+            make_test_actor_with_subagents_at(0);
+        let task = trusted_file_task(&resources, false).await;
+        let id = task.id.clone();
+        create_file_task(&handle, &mut notifications, task).await;
+        handle.0.send(file_event("src/a.rs")).unwrap();
+        let _ = next_subagent_spawn(&mut subagents).await;
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskFired);
+        backdate_last_fire(&resources, &id, chrono::Duration::minutes(2)).await;
+        // The child ended six seconds ago; the watcher saw its last write half a second after that end.
+        let ended = Utc::now() - FILE_RUN_END_GRACE - chrono::Duration::seconds(1);
+        let watcher_saw = ended + chrono::Duration::milliseconds(500);
+        handle
+            .0
+            .send(file_event_seen("src/a.rs", watcher_saw))
+            .unwrap();
+        answer_loop_unit(
+            &mut subagents,
+            LoopUnitState::Idle {
+                last_ended: Some(ended),
+            },
+        )
+        .await;
+        scheduler_settled(&handle).await;
+        assert!(
+            spawn_within(&mut subagents, Duration::from_millis(500))
+                .await
+                .is_none(),
+            "the child's own last write must not start a paid run, however late the scheduler handles it"
+        );
+        // A save the watcher saw past the grace fires, and the held write rides along.
+        handle
+            .0
+            .send(file_event_seen(
+                "src/b.rs",
+                ended + FILE_RUN_END_GRACE + chrono::Duration::seconds(1),
+            ))
+            .unwrap();
+        let spawned = spawn_within(&mut subagents, MUST_ARRIVE)
+            .await
+            .expect("a save past the grace fires");
+        assert_eq!(
+            spawned.runtime_overrides.run.unwrap().changed_paths,
+            ["src/a.rs", "src/b.rs"]
+        );
+        cancel.cancel();
+    }
+
+    /// R-433 (2): a change made while the child still runs is held, never fired by itself, and listed by the next fire.
+    #[tokio::test]
+    async fn a_change_made_while_the_child_runs_is_held_for_the_next_fire() {
+        let (handle, cancel, mut notifications, mut subagents, resources) =
+            make_test_actor_with_subagents_at(0);
+        let task = trusted_file_task(&resources, false).await;
+        let id = task.id.clone();
+        create_file_task(&handle, &mut notifications, task).await;
+        handle.0.send(file_event("src/a.rs")).unwrap();
+        let _ = next_subagent_spawn(&mut subagents).await;
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskFired);
+        backdate_last_fire(&resources, &id, chrono::Duration::minutes(2)).await;
+        handle.0.send(file_event("src/b.rs")).unwrap();
+        answer_loop_unit_active(&mut subagents, true).await;
+        scheduler_settled(&handle).await;
+        assert!(
+            spawn_within(&mut subagents, Duration::from_millis(500))
+                .await
+                .is_none(),
+            "a change while the child runs never fires by itself"
+        );
+        assert_eq!(
+            resources
+                .lock()
+                .await
+                .get_or_default::<FileFires>()
+                .tail
+                .get(&id)
+                .map(Vec::as_slice),
+            Some(["src/b.rs".to_owned()].as_slice()),
+            "the change is held, not lost"
+        );
+        handle.0.send(file_event("src/c.rs")).unwrap();
+        answer_loop_unit_ended(&mut subagents, chrono::Duration::minutes(8)).await;
+        let spawned = spawn_within(&mut subagents, MUST_ARRIVE)
+            .await
+            .expect("a save after the child ended fires");
+        assert_eq!(
+            spawned.runtime_overrides.run.unwrap().changed_paths,
+            ["src/b.rs", "src/c.rs"]
+        );
+        cancel.cancel();
+    }
+
+    /// R-433 (4): the real coordinator and the real scheduler together. The coordinator records when the task's child
+    /// ended and answers with it; the scheduler judges a save by that end. Nothing here answers for the coordinator.
+    #[tokio::test]
+    async fn the_real_coordinator_and_scheduler_judge_a_save_by_the_childs_real_end() {
+        use crate::implementations::fuigo_build::task::coordinator::tests::harness;
+        let mut coordinator = harness(false, Duration::from_secs(60));
+        let (handle, cancel, mut notifications, resources) =
+            make_test_actor_over(0, coordinator.backend.event_sender());
+        let task = trusted_file_task(&resources, false).await;
+        let id = task.id.clone();
+        create_file_task(&handle, &mut notifications, task).await;
+        // The first change fires a background child through the coordinator.
+        handle.0.send(file_event("src/a.rs")).unwrap();
+        let first = tokio::time::timeout(MUST_ARRIVE, coordinator.requests.recv())
+            .await
+            .expect("the first change fires a child")
+            .unwrap();
+        assert_eq!(
+            first.runtime_overrides.loop_task_id.as_deref(),
+            Some(id.as_str())
+        );
+        let _ = coordinator.finish.send(());
+        // The coordinator records the child's end when the child finishes.
+        let ended = tokio::time::timeout(MUST_ARRIVE, async {
+            loop {
+                match loop_unit_active_of(&coordinator.backend, &id).await {
+                    LoopUnitState::Idle {
+                        last_ended: Some(ended),
+                    } => break ended,
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("the coordinator remembers when the task's child ended");
+        backdate_last_fire(&resources, &id, chrono::Duration::minutes(2)).await;
+        // A write the watcher saw a second after the real end is the run's own: held, nothing starts.
+        handle
+            .0
+            .send(file_event_seen(
+                "src/a.rs",
+                ended + chrono::Duration::seconds(1),
+            ))
+            .unwrap();
+        scheduler_settled(&handle).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), coordinator.requests.recv())
+                .await
+                .is_err(),
+            "the child's own last write must not start another run"
+        );
+        // A save the watcher saw eight minutes after the real end fires, carrying the held write.
+        handle
+            .0
+            .send(file_event_seen(
+                "src/b.rs",
+                ended + chrono::Duration::minutes(8),
+            ))
+            .unwrap();
+        let second = tokio::time::timeout(MUST_ARRIVE, coordinator.requests.recv())
+            .await
+            .expect("a save long after the real end fires")
+            .unwrap();
+        assert_eq!(
+            second.runtime_overrides.run.unwrap().changed_paths,
+            ["src/a.rs", "src/b.rs"]
+        );
+        cancel.cancel();
+        coordinator.actor.abort();
+    }
+
+    async fn loop_unit_active_of(
+        backend: &crate::implementations::fuigo_build::task::backend::ChannelBackend,
+        task_id: &str,
+    ) -> LoopUnitState {
+        let (respond_to, rx) = tokio::sync::oneshot::channel();
+        backend
+            .sender()
+            .send(SubagentEvent::LoopUnitActive(
+                crate::implementations::fuigo_build::task::types::SubagentLoopUnitActiveRequest {
+                    task_id: task_id.to_owned(),
+                    respond_to,
+                },
+            ))
+            .unwrap();
+        rx.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_foreground_file_task_ignores_its_own_writes_while_its_fire_runs() {
+        let (mut actor, mut notifications) = make_boundary_actor(Vec::new(), 0);
+        let task = trusted_file_task(&actor.resources, true).await;
+        let id = task.id.clone();
+        actor
+            .resources
+            .lock()
+            .await
+            .get_or_default::<State<SchedulerState>>()
+            .tasks
+            .push(task);
+        actor.handle_command(file_event("src/a.rs")).await;
+        let fired = notification!(notifications.try_recv().unwrap(), ScheduledTaskFired);
+        assert!(fired.file_fire);
+        // The run edits its own pattern more than a minute after the fire.
+        backdate_last_fire(&actor.resources, &id, chrono::Duration::minutes(2)).await;
+        actor.handle_command(file_event("src/a.rs")).await;
+        actor.fire_next_task().await;
+        assert!(
+            notifications.try_recv().is_err(),
+            "the task's own write must not fire it again"
+        );
+    }
+
+    async fn backdate_file_run(
+        resources: &SharedResources,
+        id: &str,
+        started: chrono::Duration,
+        ended: Option<chrono::Duration>,
+    ) {
+        let mut resources = resources.lock().await;
+        let run = resources
+            .get_or_default::<FileFires>()
+            .runs
+            .get_mut(id)
+            .expect("a file run");
+        run.started -= started;
+        if let Some(ended) = ended {
+            run.ended = run.ended.map(|at| at - ended);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_foreground_file_task_sees_changes_again_once_its_run_ends() {
+        let (mut actor, mut notifications) = make_boundary_actor(Vec::new(), 0);
+        let task = trusted_file_task(&actor.resources, true).await;
+        let id = task.id.clone();
+        actor
+            .resources
+            .lock()
+            .await
+            .get_or_default::<State<SchedulerState>>()
+            .tasks
+            .push(task);
+        actor.handle_command(file_event("src/a.rs")).await;
+        let _ = notification!(notifications.try_recv().unwrap(), ScheduledTaskFired);
+        backdate_last_fire(&actor.resources, &id, chrono::Duration::minutes(2)).await;
+        actor
+            .handle_command(SchedulerCommand::FileRunEnded {
+                task_id: id.clone(),
+            })
+            .await;
+        // A write the watcher reports just after the turn ended is still the run's own.
+        actor.handle_command(file_event("src/a.rs")).await;
+        assert!(notifications.try_recv().is_err());
+        backdate_file_run(
+            &actor.resources,
+            &id,
+            chrono::Duration::zero(),
+            Some(FILE_RUN_END_GRACE),
+        )
+        .await;
+        actor.handle_command(file_event("src/b.rs")).await;
+        let fired = notification!(notifications.try_recv().unwrap(), ScheduledTaskFired);
+        assert_eq!(fired.changed_paths, ["src/a.rs", "src/b.rs"]);
+    }
+
+    #[tokio::test]
+    async fn a_lost_run_end_mutes_a_file_task_at_most_its_bound() {
+        let (mut actor, mut notifications) = make_boundary_actor(Vec::new(), 0);
+        let task = trusted_file_task(&actor.resources, true).await;
+        let id = task.id.clone();
+        actor
+            .resources
+            .lock()
+            .await
+            .get_or_default::<State<SchedulerState>>()
+            .tasks
+            .push(task);
+        actor.handle_command(file_event("src/a.rs")).await;
+        let _ = notification!(notifications.try_recv().unwrap(), ScheduledTaskFired);
+        backdate_last_fire(&actor.resources, &id, FILE_RUN_MUTE_BOUND).await;
+        backdate_file_run(
+            &actor.resources,
+            &id,
+            FILE_RUN_MUTE_BOUND - chrono::Duration::seconds(10),
+            None,
+        )
+        .await;
+        actor.handle_command(file_event("src/a.rs")).await;
+        assert!(notifications.try_recv().is_err(), "still inside the bound");
+        backdate_file_run(&actor.resources, &id, chrono::Duration::seconds(10), None).await;
+        actor.handle_command(file_event("src/a.rs")).await;
+        let fired = notification!(notifications.try_recv().unwrap(), ScheduledTaskFired);
+        assert!(fired.file_fire);
+    }
+
+    #[tokio::test]
+    async fn a_background_file_task_ignores_its_own_writes_while_its_child_runs() {
+        let (handle, cancel, mut notifications, mut subagents, resources) =
+            make_test_actor_with_subagents_at(0);
+        let task = trusted_file_task(&resources, false).await;
+        let id = task.id.clone();
+        let (reply, result) = tokio::sync::oneshot::channel();
+        handle
+            .0
+            .send(SchedulerCommand::Create { task, reply })
+            .unwrap();
+        result.await.unwrap().unwrap();
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskCreated);
+        handle.0.send(file_event("src/a.rs")).unwrap();
+        let _ = next_subagent_spawn(&mut subagents).await;
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskFired);
+        // The child writes its own pattern more than a minute after the fire, while it still runs.
+        backdate_last_fire(&resources, &id, chrono::Duration::minutes(2)).await;
+        handle.0.send(file_event("src/a.rs")).unwrap();
+        answer_loop_unit_active(&mut subagents, true).await;
+        // Nothing fires; the write is held for the next fire.
+        let (reply, snapshot) = tokio::sync::oneshot::channel();
+        handle.0.send(SchedulerCommand::List { reply }).unwrap();
+        snapshot.await.unwrap();
+        assert!(
+            spawn_within(&mut subagents, Duration::from_millis(500))
+                .await
+                .is_none(),
+            "the child's own write must not fire its task"
+        );
+        // The coordinator reports the child ended just now: a write the watcher reports just after is still the
+        // child's own.
+        handle.0.send(file_event("src/b.rs")).unwrap();
+        answer_loop_unit_ended(&mut subagents, chrono::Duration::zero()).await;
+        let (reply, snapshot) = tokio::sync::oneshot::channel();
+        handle.0.send(SchedulerCommand::List { reply }).unwrap();
+        snapshot.await.unwrap();
+        assert!(
+            spawn_within(&mut subagents, Duration::from_millis(500))
+                .await
+                .is_none(),
+            "a change inside the end grace must not fire its task"
+        );
+        // Past the grace, a change fires again.
+        backdate_file_run(
+            &resources,
+            &id,
+            chrono::Duration::zero(),
+            Some(FILE_RUN_END_GRACE),
+        )
+        .await;
+        handle.0.send(file_event("src/c.rs")).unwrap();
+        let spawned = spawn_within(&mut subagents, MUST_ARRIVE)
+            .await
+            .expect("a change after the child ended fires");
+        assert_eq!(
+            spawned.runtime_overrides.run.unwrap().changed_paths,
+            ["src/a.rs", "src/b.rs", "src/c.rs"],
+            "the change made while the child ran rides along (R-433, point 2)"
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_coordinator_is_not_asked_again_for_every_change() {
+        let (handle, cancel, mut notifications, mut subagents, resources) =
+            make_test_actor_with_subagents_at(0);
+        let task = trusted_file_task(&resources, false).await;
+        let id = task.id.clone();
+        let (reply, result) = tokio::sync::oneshot::channel();
+        handle
+            .0
+            .send(SchedulerCommand::Create { task, reply })
+            .unwrap();
+        result.await.unwrap().unwrap();
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskCreated);
+        handle.0.send(file_event("src/a.rs")).unwrap();
+        let _ = next_subagent_spawn(&mut subagents).await;
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskFired);
+        backdate_last_fire(&resources, &id, chrono::Duration::minutes(2)).await;
+        // The coordinator never answers whether the child still runs: the change waits its 2 s and is ignored.
+        handle.0.send(file_event("src/b.rs")).unwrap();
+        let SubagentEvent::LoopUnitActive(_unanswered) = next_event(&mut subagents).await else {
+            panic!("expected loop-unit-active query");
+        };
+        // The next change does not wait on the coordinator again.
+        handle.0.send(file_event("src/c.rs")).unwrap();
+        let (reply, snapshot) = tokio::sync::oneshot::channel();
+        handle.0.send(SchedulerCommand::List { reply }).unwrap();
+        snapshot.await.unwrap();
+        assert!(
+            subagents.try_recv().is_err(),
+            "an unknown answer is remembered, not asked again for every change"
+        );
+        assert!(notifications.try_recv().is_err(), "nothing fires");
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_coordinator_is_asked_again_once_its_hold_ends() {
+        let (handle, cancel, mut notifications, mut subagents, resources) =
+            make_test_actor_with_subagents_at(0);
+        let task = trusted_file_task(&resources, false).await;
+        let id = task.id.clone();
+        let (reply, result) = tokio::sync::oneshot::channel();
+        handle
+            .0
+            .send(SchedulerCommand::Create { task, reply })
+            .unwrap();
+        result.await.unwrap().unwrap();
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskCreated);
+        handle.0.send(file_event("src/a.rs")).unwrap();
+        let _ = next_subagent_spawn(&mut subagents).await;
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskFired);
+        backdate_last_fire(&resources, &id, chrono::Duration::minutes(2)).await;
+        handle.0.send(file_event("src/b.rs")).unwrap();
+        let SubagentEvent::LoopUnitActive(_unanswered) = next_event(&mut subagents).await else {
+            panic!("expected loop-unit-active query");
+        };
+        let (reply, snapshot) = tokio::sync::oneshot::channel();
+        handle.0.send(SchedulerCommand::List { reply }).unwrap();
+        snapshot.await.unwrap();
+        // Inside the hold a change does not ask.
+        handle.0.send(file_event("src/b.rs")).unwrap();
+        let (reply, snapshot) = tokio::sync::oneshot::channel();
+        handle.0.send(SchedulerCommand::List { reply }).unwrap();
+        snapshot.await.unwrap();
+        assert!(subagents.try_recv().is_err(), "no query inside the hold");
+        {
+            let mut resources = resources.lock().await;
+            let run = resources
+                .get_or_default::<FileFires>()
+                .runs
+                .get_mut(&id)
+                .expect("a file run");
+            run.unknown_until = run.unknown_until.map(|until| until - FILE_RUN_UNKNOWN_HOLD);
+        }
+        // Past the hold the coordinator is asked again, and its answer counts.
+        handle.0.send(file_event("src/c.rs")).unwrap();
+        answer_loop_unit_active(&mut subagents, true).await;
+        let (reply, snapshot) = tokio::sync::oneshot::channel();
+        handle.0.send(SchedulerCommand::List { reply }).unwrap();
+        snapshot.await.unwrap();
+        assert!(notifications.try_recv().is_err(), "the child still runs");
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn background_file_fire_carries_bounded_paths_in_run_ref() {
+        use super::super::types::SchedulerFolderTrust;
+        use crate::types::resources::Cwd;
+        let (handle, cancel, mut notifications, mut subagents, resources) =
+            make_test_actor_with_subagents_at(0);
+        {
+            let mut resources = resources.lock().await;
+            resources.insert(Cwd("/repo".into()));
+            resources.insert(SchedulerFolderTrust(|_| true));
+        }
+        let mut task = ScheduledTask::new(0, "check".into(), true, false);
+        task.on_files = vec!["src/**".into()];
+        let task_id = task.id.clone();
+        let (reply, result) = tokio::sync::oneshot::channel();
+        assert!(
+            handle
+                .0
+                .send(SchedulerCommand::Create { task, reply })
+                .is_ok()
+        );
+        result.await.unwrap().unwrap();
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskCreated);
+        let paths = (0..55)
+            .map(|i| PathBuf::from(format!("src/{i:02}.rs")))
+            .collect();
+        assert!(
+            handle
+                .0
+                .send(SchedulerCommand::Event {
+                    paths,
+                    seen: Utc::now()
+                })
+                .is_ok()
+        );
+        let spawned = next_subagent_spawn(&mut subagents).await;
+        let run = spawned.runtime_overrides.run.unwrap();
+        assert_eq!(run.kind, RunKind::Automation);
+        assert_eq!(run.id, task_id);
+        assert_eq!(spawned.prompt, "check");
+        assert_eq!(run.changed_paths.len(), 51);
+        assert_eq!(run.changed_paths[0], "src/00.rs");
+        assert_eq!(run.changed_paths[50], "and 5 more");
+        cancel.cancel();
     }
 
     fn make_test_actor() -> (
@@ -1741,7 +3048,7 @@ mod tests {
             .handle_command(SchedulerCommand::Update {
                 id: task_id,
                 prompt: Some("updated".into()),
-                interval_secs: None,
+                trigger: None,
                 reply,
             })
             .await;
@@ -1991,9 +3298,9 @@ mod tests {
             task.last_fired_at
         );
         assert!(
-            task.next_fire_at() > Utc::now() + chrono::Duration::seconds(3500),
+            task.next_fire_at().unwrap() > Utc::now() + chrono::Duration::seconds(3500),
             "the restored loop is due at {} instead of an interval after its last fire",
-            task.next_fire_at()
+            task.next_fire_at().unwrap()
         );
     }
 
@@ -2210,11 +3517,11 @@ mod tests {
             .send(SchedulerCommand::Update {
                 id: task_id.clone(),
                 prompt: None,
-                interval_secs: Some(600),
+                trigger: Some(super::super::types::ScheduleTrigger::Interval(600)),
                 reply: up_tx,
             })
             .unwrap();
-        let updated = up_rx.await.unwrap().unwrap();
+        let (updated, _) = up_rx.await.unwrap().unwrap();
         assert_eq!(updated.id, task_id, "identity preserved");
         assert_eq!(updated.interval_secs, 600);
         assert_eq!(updated.prompt, "check deploy");
@@ -2227,11 +3534,11 @@ mod tests {
             .send(SchedulerCommand::Update {
                 id: task_id.clone(),
                 prompt: Some("check rollback".into()),
-                interval_secs: None,
+                trigger: None,
                 reply: up_tx,
             })
             .unwrap();
-        let updated = up_rx.await.unwrap().unwrap();
+        let (updated, _) = up_rx.await.unwrap().unwrap();
         assert_eq!(updated.interval_secs, 600);
         assert_eq!(updated.prompt, "check rollback");
 
@@ -2268,13 +3575,13 @@ mod tests {
             .send(SchedulerCommand::Update {
                 id: task_id,
                 prompt: None,
-                interval_secs: Some(60),
+                trigger: Some(super::super::types::ScheduleTrigger::Interval(60)),
                 reply: up_tx,
             })
             .unwrap();
-        let updated = up_rx.await.unwrap().unwrap();
+        let (updated, _) = up_rx.await.unwrap().unwrap();
         assert!(
-            updated.next_fire_at() > chrono::Utc::now(),
+            updated.next_fire_at().unwrap() > chrono::Utc::now(),
             "an update must never leave the task immediately due"
         );
 
@@ -2302,7 +3609,7 @@ mod tests {
             .send(SchedulerCommand::Update {
                 id: "nonexistent".into(),
                 prompt: Some("new prompt".into()),
-                interval_secs: Some(300),
+                trigger: Some(super::super::types::ScheduleTrigger::Interval(300)),
                 reply: up_tx,
             })
             .unwrap();
@@ -2345,7 +3652,7 @@ mod tests {
             .send(SchedulerCommand::Update {
                 id: task_id.clone(),
                 prompt: Some("check rollback".into()),
-                interval_secs: None,
+                trigger: None,
                 reply: up_tx,
             })
             .unwrap();
@@ -2433,10 +3740,25 @@ mod tests {
         mpsc::UnboundedReceiver<SubagentEvent>,
         SharedResources,
     ) {
+        let (subagent_tx, subagent_rx) = mpsc::unbounded_channel();
+        let (handle, cancel_token, notif_rx, shared) =
+            make_test_actor_over(revision, SubagentEventSender(subagent_tx));
+        (handle, cancel_token, notif_rx, subagent_rx, shared)
+    }
+
+    /// A scheduler whose subagent events go to `subagents`: a channel the test answers, or a real coordinator.
+    fn make_test_actor_over(
+        revision: u64,
+        subagents: SubagentEventSender,
+    ) -> (
+        SchedulerHandle,
+        CancellationToken,
+        mpsc::UnboundedReceiver<ToolNotification>,
+        SharedResources,
+    ) {
         let mut resources = Resources::new();
         resources.register_state::<SchedulerState>();
-        let (subagent_tx, subagent_rx) = mpsc::unbounded_channel();
-        resources.insert(SubagentEventSender(subagent_tx));
+        resources.insert(subagents);
         resources.insert(
             crate::implementations::fuigo_build::task::types::SessionIdResource(
                 "parent-session".to_string(),
@@ -2461,13 +3783,7 @@ mod tests {
         };
         tokio::spawn(actor.run());
 
-        (
-            SchedulerHandle(cmd_tx),
-            cancel_token,
-            notif_rx,
-            subagent_rx,
-            shared,
-        )
+        (SchedulerHandle(cmd_tx), cancel_token, notif_rx, shared)
     }
 
     fn make_test_actor_with_subagents() -> (
@@ -2542,7 +3858,9 @@ mod tests {
         loop {
             match next_event(rx).await {
                 SubagentEvent::LoopUnitActive(req) => {
-                    req.respond_to.send(false).unwrap();
+                    req.respond_to
+                        .send(LoopUnitState::Idle { last_ended: None })
+                        .unwrap();
                 }
                 SubagentEvent::Spawn(spawn) => return spawn,
                 _ => panic!("expected subagent spawn"),
@@ -2560,10 +3878,31 @@ mod tests {
         rx: &mut mpsc::UnboundedReceiver<SubagentEvent>,
         active: bool,
     ) {
+        let state = if active {
+            LoopUnitState::Active
+        } else {
+            LoopUnitState::Idle { last_ended: None }
+        };
+        answer_loop_unit(rx, state).await;
+    }
+
+    /// Answers that no child of the task runs, the last one having ended `ago`.
+    async fn answer_loop_unit_ended(
+        rx: &mut mpsc::UnboundedReceiver<SubagentEvent>,
+        ago: chrono::Duration,
+    ) {
+        let last_ended = Some(chrono::Utc::now() - ago);
+        answer_loop_unit(rx, LoopUnitState::Idle { last_ended }).await;
+    }
+
+    async fn answer_loop_unit(
+        rx: &mut mpsc::UnboundedReceiver<SubagentEvent>,
+        state: LoopUnitState,
+    ) {
         let SubagentEvent::LoopUnitActive(req) = next_event(rx).await else {
             panic!("expected loop-unit-active query");
         };
-        req.respond_to.send(active).unwrap();
+        req.respond_to.send(state).unwrap();
     }
 
     #[tokio::test]
@@ -2586,6 +3925,10 @@ mod tests {
             Some(LOOP_COMPLETION_OUTPUT_CAP)
         );
         assert_eq!(request.runtime_overrides.spawn_depth, Some(0));
+        assert_eq!(
+            request.runtime_overrides.run,
+            Some(RunRef::new(RunKind::Scheduled, &task_id))
+        );
         assert!(request.description.starts_with("loop: "));
 
         let mut fired_subagent_id = None;
@@ -2704,11 +4047,11 @@ mod tests {
             .send(SchedulerCommand::Update {
                 id: task_id.clone(),
                 prompt: None,
-                interval_secs: Some(3600),
+                trigger: Some(super::super::types::ScheduleTrigger::Interval(3600)),
                 reply: up_tx,
             })
             .unwrap();
-        let updated = up_rx.await.unwrap().unwrap();
+        let (updated, _) = up_rx.await.unwrap().unwrap();
         assert_eq!(updated.last_subagent_id.as_deref(), Some(first.id.as_str()));
         assert_eq!(updated.iterations_since_fresh, 1);
 
@@ -2718,11 +4061,11 @@ mod tests {
             .send(SchedulerCommand::Update {
                 id: task_id,
                 prompt: Some("watch deploys instead".into()),
-                interval_secs: None,
+                trigger: None,
                 reply: up_tx,
             })
             .unwrap();
-        let updated = up_rx.await.unwrap().unwrap();
+        let (updated, _) = up_rx.await.unwrap().unwrap();
         assert_eq!(updated.last_subagent_id.as_deref(), Some(first.id.as_str()));
         assert!(updated.chain_reset_pending);
         assert_eq!(updated.iterations_since_fresh, 0);
@@ -2745,7 +4088,7 @@ mod tests {
             .send(SchedulerCommand::Update {
                 id: task_id,
                 prompt: Some("watch deploys instead".into()),
-                interval_secs: None,
+                trigger: None,
                 reply: up_tx,
             })
             .unwrap();
@@ -2877,7 +4220,7 @@ mod tests {
             .send(SchedulerCommand::Update {
                 id: task_id.clone(),
                 prompt: Some("watch deploys instead".into()),
-                interval_secs: None,
+                trigger: None,
                 reply: up_tx,
             })
             .unwrap();
@@ -3512,7 +4855,7 @@ mod tests {
             .handle_command(SchedulerCommand::Update {
                 id: "replacement".into(),
                 prompt: Some("updated".into()),
-                interval_secs: None,
+                trigger: None,
                 reply,
             })
             .await;
@@ -3930,7 +5273,10 @@ mod tests {
             panic!("expected the loop unit-active query");
         };
         let held = shared.lock().await;
-        query.respond_to.send(false).unwrap();
+        query
+            .respond_to
+            .send(LoopUnitState::Idle { last_ended: None })
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
             !fire.is_finished(),

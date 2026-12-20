@@ -922,8 +922,16 @@ pub fn apply_version_overrides_with_registered(value: &mut toml::Value) -> std::
 /// Both-set (a user error) and both-unset are left alone; the both-set case is handled downstream where the section is read.
 ///
 /// This runs on every input of the merge, not only the disk layers.
-/// Campaign and version-override patches overlay *after* the layer merge, so they are normalized too, in `apply_patches`.
+/// Campaign and version-override patches overlay *after* the layer merge, so they get [`normalize_patch`], in `apply_patches`.
 pub(crate) fn normalize_config_layer(layer: &mut toml::Value) {
+    fold_fuigo_com_config_alias(layer);
+    normalize_patch(layer);
+}
+
+/// The part of [`normalize_config_layer`] every patch gets as well. The `[fuigo_com_config]` fold is not in it: a
+/// version-override patch lands in its own layer before that layer is normalized, so the layer's fold makes its spelling
+/// canonical, and a campaign patch may carry neither policy table.
+pub(crate) fn normalize_patch(layer: &mut toml::Value) {
     let Some(web_search) = layer
         .as_table_mut()
         .and_then(|t| t.get_mut("toolset"))
@@ -951,6 +959,29 @@ pub(crate) fn normalize_config_layer(layer: &mut toml::Value) {
             "allowed_domains".to_string(),
             toml::Value::Array(Vec::new()),
         );
+    }
+}
+
+/// Fold a layer's old `[fuigo_com_config]` spelling into `[auth]` before the layers merge, so a higher layer wins for every
+/// aliased key whichever spelling each layer uses (the shell would otherwise expand the alias only after the merge).
+/// Inside one layer `[fuigo_com_config]` still wins a key both set, as the shell's expansion has always done.
+fn fold_fuigo_com_config_alias(layer: &mut toml::Value) {
+    let Some(table) = layer.as_table_mut() else {
+        return;
+    };
+    if !matches!(table.get("fuigo_com_config"), Some(toml::Value::Table(_)))
+        || table.get("auth").is_some_and(|auth| !auth.is_table())
+    {
+        return;
+    }
+    let Some(toml::Value::Table(old)) = table.remove("fuigo_com_config") else {
+        return;
+    };
+    if let toml::Value::Table(auth) = table
+        .entry("auth")
+        .or_insert_with(|| toml::Value::Table(toml::value::Table::new()))
+    {
+        auth.extend(old);
     }
 }
 
@@ -1044,7 +1075,12 @@ fn expand_env_vars_in_toml_at(value: &mut toml::Value, path: &mut Vec<String>) {
             for (key, item) in table.iter_mut() {
                 // `[[campaigns]]` entries are patches from a source that may be remote or shared: their strings stay
                 // literal, so a `${VAR}` in one can never carry the process environment into the effective config.
-                if path.is_empty() && key == "campaigns" {
+                // A command must not be able to select the Flux forwarder, even in a version override.
+                if (path.is_empty() && key == "campaigns")
+                    || (key == "flux_forwarder"
+                        && (path.is_empty()
+                            || path.as_slice() == [version_overrides::VERSION_OVERRIDES_KEY]))
+                {
                     continue;
                 }
                 path.push(key.clone());
@@ -1376,6 +1412,43 @@ mod tests {
             .collect();
         assert_eq!(arr, vec!["c"]);
         assert_eq!(base["brand_new"]["x"].as_integer(), Some(1));
+    }
+
+    #[test]
+    fn a_layers_old_alias_is_folded_so_the_higher_layer_wins_every_key() {
+        let layer = |text: &str| {
+            let mut layer: toml::Value = toml::from_str(text).unwrap();
+            normalize_config_layer(&mut layer);
+            layer
+        };
+        let mut merged = layer(
+            "[fuigo_com_config]\ndisable_api_key_auth = false\npreferred_method = \"api_key\"\nkeep = 1\n",
+        );
+        deep_merge_toml(
+            &mut merged,
+            &layer("[auth]\ndisable_api_key_auth = true\npreferred_method = \"oidc\"\n"),
+        );
+        assert!(merged.get("fuigo_com_config").is_none());
+        assert_eq!(merged["auth"]["disable_api_key_auth"].as_bool(), Some(true));
+        assert_eq!(merged["auth"]["preferred_method"].as_str(), Some("oidc"));
+        assert_eq!(merged["auth"]["keep"].as_integer(), Some(1));
+        // Within one layer the old name still wins a key both set; one spelling alone is unchanged.
+        let both = layer("[auth]\nk = 1\nonly_auth = 1\n[fuigo_com_config]\nk = 2\n");
+        assert_eq!(both["auth"]["k"].as_integer(), Some(2));
+        assert_eq!(both["auth"]["only_auth"].as_integer(), Some(1));
+        let alone = layer("[auth]\nk = 1\n");
+        assert_eq!(alone["auth"]["k"].as_integer(), Some(1));
+        // A version-override patch keeps its spelling through the strip; its layer's fold then makes it canonical.
+        let mut patched = layer("[auth]\nk = 1\n");
+        crate::config_override::apply_patches(
+            &mut patched,
+            [toml::from_str("[fuigo_com_config]\nk = 2\n").unwrap()],
+            crate::config_override::PATCH_STRIP_KEYS,
+        );
+        assert_eq!(patched["fuigo_com_config"]["k"].as_integer(), Some(2));
+        normalize_config_layer(&mut patched);
+        assert!(patched.get("fuigo_com_config").is_none());
+        assert_eq!(patched["auth"]["k"].as_integer(), Some(2));
     }
 
     fn ws_layer(body: &str) -> toml::Value {

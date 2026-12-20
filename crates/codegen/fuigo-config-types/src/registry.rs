@@ -37,6 +37,8 @@ pub enum Feature {
     CompactionVerbatimInput,
     /// Summarize the earlier part of a long conversation in the background, before compaction.
     TwoPassCompaction,
+    /// Compact a long session in the background once it has sat idle past a prompt-cache lifetime.
+    IdleCompaction,
     /// Server-side execution of `web_search` and `x_search`.
     BackendTools,
     /// Continue the conversation as soon as a background task or subagent finishes.
@@ -52,6 +54,13 @@ pub enum Feature {
     PeerMessaging,
     /// Every subagent runs on the parent model: the `task` tool's `model` argument is withdrawn.
     SubagentModelInheritance,
+    /// This process answers same-user dashboards (`Roster`, `Stop`) on its peer socket.
+    DashboardRegistry,
+    /// Per-turn workspace tree snapshots, so `/rewind` restores what shell commands changed.
+    RewindShellSnapshots,
+    MachinePeers,
+    /// Phone remote control.
+    RemoteControl,
 }
 
 /// How one feature is written on each surface it can be set from.
@@ -193,6 +202,14 @@ pub const FEATURES: &[FeatureSpec] = &[
         remote: Some(|settings| settings.two_pass_compaction_enabled),
     },
     FeatureSpec {
+        id: Feature::IdleCompaction,
+        key: "idle_compaction",
+        path: "features.idle_compaction",
+        env: "FUIGO_IDLE_COMPACTION",
+        default_enabled: true,
+        remote: Some(|settings| settings.idle_compaction_enabled),
+    },
+    FeatureSpec {
         id: Feature::BackendTools,
         key: "backend_tools",
         path: "features.backend_tools",
@@ -248,8 +265,8 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "peer_messaging",
         path: "features.peer_messaging",
         env: "FUIGO_PEER_MESSAGING",
-        // A rollout gate: off until asked for; peer messaging opens no inbox and registers no tool while off.
-        default_enabled: false,
+        // On since 1.0.51 (same machine only). Off: no peer tools, nothing is sent or admitted.
+        default_enabled: true,
         // Local-only feature: pin/env/config only, no remote tier.
         remote: None,
     },
@@ -261,6 +278,41 @@ pub const FEATURES: &[FeatureSpec] = &[
         // Off keeps the explicit `model` argument, so an upgrade changes nothing until asked.
         default_enabled: false,
         // Local-only feature: pin/env/config only, no remote tier.
+        remote: None,
+    },
+    FeatureSpec {
+        id: Feature::DashboardRegistry,
+        key: "dashboard_registry",
+        path: "features.dashboard_registry",
+        env: "FUIGO_DASHBOARD_REGISTRY",
+        // Off hides this process from other dashboards; peer messaging is a separate key.
+        default_enabled: true,
+        // Local-only feature: pin/env/config only, no remote tier.
+        remote: None,
+    },
+    FeatureSpec {
+        id: Feature::RewindShellSnapshots,
+        key: "rewind_shell_snapshots",
+        path: "features.rewind_shell_snapshots",
+        env: "FUIGO_REWIND_SHELL_SNAPSHOTS",
+        default_enabled: true,
+        // Local-only feature: pin/env/config only, no remote tier.
+        remote: None,
+    },
+    FeatureSpec {
+        id: Feature::MachinePeers,
+        key: "machine_peers",
+        path: "features.machine_peers",
+        env: "FUIGO_MACHINE_PEERS",
+        default_enabled: false,
+        remote: None,
+    },
+    FeatureSpec {
+        id: Feature::RemoteControl,
+        key: "remote_control",
+        path: "features.remote_control",
+        env: "FUIGO_REMOTE",
+        default_enabled: false,
         remote: None,
     },
 ];

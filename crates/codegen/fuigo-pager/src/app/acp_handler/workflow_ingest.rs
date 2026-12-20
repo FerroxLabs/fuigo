@@ -188,8 +188,16 @@ pub(super) fn ingest_workflow_update(agent: &mut AgentView, update: FuigoSession
         &name,
         &objective,
         &status,
-        &phases,
-        current_phase.as_deref(),
+        if status == "back_off_paused" && pause_message.is_some() {
+            &[]
+        } else {
+            &phases
+        },
+        if status == "back_off_paused" {
+            pause_message.as_deref().or(current_phase.as_deref())
+        } else {
+            current_phase.as_deref()
+        },
         active,
         elapsed_ms,
     );

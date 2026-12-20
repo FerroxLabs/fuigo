@@ -229,6 +229,9 @@ async fn supersede_session(
     // A closed channel means it already stopped, which is not an error.
     let _ = prev.finish_tx.send(()).await;
     in_flight.retain(|(_, handle)| !handle.is_finished());
+    // Only the audio build reports an evicted upload
+    #[cfg(not(feature = "audio"))]
+    let _ = event_tx;
     #[cfg(feature = "audio")]
     while in_flight.len() >= MAX_IN_FLIGHT_UPLOADS {
         let (evicted, handle) = in_flight.remove(0);
@@ -405,9 +408,12 @@ async fn start_capture_session(
     batch: &BatchClientCell,
     session: u64,
 ) -> Result<ActivePtt, VoiceError> {
-    match config.stt_mode {
-        SttMode::Streaming => start_streaming_session(config, auth, event_tx, session).await,
-        SttMode::Batch => start_batch_session(config, auth, event_tx, batch, session).await,
+    // A local STT server is batch only (D4), whatever `stt_mode` says.
+    match (config.local_stt_url.is_some(), config.stt_mode) {
+        (false, SttMode::Streaming) => {
+            start_streaming_session(config, auth, event_tx, session).await
+        }
+        _ => start_batch_session(config, auth, event_tx, batch, session).await,
     }
 }
 
@@ -781,6 +787,7 @@ fn recording_max_bytes(sample_rate: u32) -> usize {
 struct Recording {
     pcm: Vec<u8>,
     truncated: bool,
+    stopped: bool,
 }
 
 /// Start a batch session: record now, transcribe on release.
@@ -808,7 +815,8 @@ async fn start_batch_session(
     batch: &BatchClientCell,
     session: u64,
 ) -> Result<ActivePtt, VoiceError> {
-    let endpoint = crate::stt::batch::transcription_url(config)?;
+    let endpoint = crate::stt::batch::target_url(config)?;
+    let local = config.local_stt_url.is_some();
 
     let (mic_tx, mic_rx) = mpsc::channel::<Vec<u8>>(64);
     let sample_rate = config.sample_rate;
@@ -819,10 +827,19 @@ async fn start_batch_session(
     // with the device opening. The bearer fetched here is deliberately
     // discarded: it is a permission check, and the value actually sent is
     // resolved again just before the POST. See this function's docs.
+    // A local server (D4) gets no credential, so there is nothing to ask for.
     let prepare = async {
-        let _permitted = crate::auth::require_bearer(auth, &endpoint).await?;
+        if !local {
+            let _permitted = crate::auth::require_bearer(auth, &endpoint).await?;
+        }
         let client = batch
-            .get_or_try_init(|| async { BatchSttClient::new() })
+            .get_or_try_init(|| async {
+                if local {
+                    BatchSttClient::local()
+                } else {
+                    BatchSttClient::new()
+                }
+            })
             .await?;
         Ok::<_, VoiceError>(client.clone())
     };
@@ -913,6 +930,7 @@ async fn record_utterance<C: CaptureControl>(
     let mut truncated = false;
     // Latches when the turn ends, by user release or by supersede.
     let mut finishing = false;
+    let mut stopped = false;
     // Armed until the local gate sees speech. Batch learns nothing from the
     // endpoint until the very end, so without this a user who holds the key
     // with a muted mic would record for the full cap before being told.
@@ -965,6 +983,7 @@ async fn record_utterance<C: CaptureControl>(
                 // channel close as abandonment would discard the finished
                 // recording that supersede exists to preserve.
                 finishing = true;
+                stopped = !mic_rx.is_closed();
                 // Silence is now judged on the whole recording, below, rather
                 // than on a deadline.
                 awaiting_speech = false;
@@ -992,7 +1011,11 @@ async fn record_utterance<C: CaptureControl>(
     }
 
     warn_if_audio_was_shed(&pcm, sample_rate, first_chunk_at, last_chunk_at);
-    Some(Recording { pcm, truncated })
+    Some(Recording {
+        pcm,
+        truncated,
+        stopped,
+    })
 }
 
 /// Compare captured audio against the wall-clock span it was captured over.
@@ -1060,7 +1083,11 @@ async fn transcribe_and_emit(
             .await;
     };
 
-    let Recording { pcm, truncated } = recording;
+    let Recording {
+        pcm,
+        truncated,
+        stopped,
+    } = recording;
 
     // Nothing was said: say so, and send nothing. Two reasons, and the second
     // matters as much as the first. The endpoint hallucinates a stock phrase
@@ -1082,16 +1109,21 @@ async fn transcribe_and_emit(
     // Resolved now, not at press time: this recording may be five minutes old
     // and a rotating session token could have expired in between. There is no
     // retry, so a 401 here would destroy the whole utterance.
-    let bearer = match crate::auth::require_bearer(auth, endpoint).await {
-        Ok(bearer) => bearer,
-        Err(e) => return report_error(e).await,
+    // A local server (D4) never receives a credential, so none is resolved.
+    let bearer = if config.local_stt_url.is_some() {
+        None
+    } else {
+        match crate::auth::require_bearer(auth, endpoint).await {
+            Ok(bearer) => Some(bearer),
+            Err(e) => return report_error(e).await,
+        }
     };
 
     let wav = crate::stt::batch::pcm_to_wav(&pcm, config.sample_rate);
     // Release the PCM before the upload; the WAV is now the only copy.
     drop(pcm);
 
-    match client.transcribe(config, &bearer, wav).await {
+    match client.transcribe(config, bearer.as_deref(), wav).await {
         Ok(text) if text.trim().is_empty() => {
             // The gate said speech and the endpoint disagreed. Report it the
             // same way rather than committing an empty utterance.
@@ -1105,17 +1137,17 @@ async fn transcribe_and_emit(
                 .await;
         }
         Ok(text) => {
+            let text = text.trim().to_owned();
             let event = if truncated {
                 VoiceEvent::UtteranceTruncated {
                     session,
-                    text: text.trim().to_owned(),
+                    text,
                     limit_secs: RECORDING_MAX_SECS,
                 }
+            } else if stopped {
+                VoiceEvent::UtteranceFinal { session, text }
             } else {
-                VoiceEvent::UtteranceFinal {
-                    session,
-                    text: text.trim().to_owned(),
-                }
+                VoiceEvent::UtteranceInterrupted { session, text }
             };
             let _ = out.send(event).await;
         }
@@ -1417,11 +1449,34 @@ mod tests {
             .expect("a released recording is returned");
         assert!(stopped.load(std::sync::atomic::Ordering::Acquire));
         assert!(!recording.truncated);
+        assert!(recording.stopped);
         assert_eq!(
             recording.pcm.len(),
             speechlike(0.1).len() * 4,
             "every queued chunk must survive the drain"
         );
+    }
+
+    #[tokio::test]
+    async fn r383_recorder_exit_cannot_be_reclassified_by_a_late_stop() {
+        let FakeSession { capture, .. } = fake_session();
+        let (mic_tx, mic_rx) = mpsc::channel(1);
+        mic_tx.send(speechlike(0.1)).await.unwrap();
+        drop(mic_tx);
+        let (finish_tx, mut finish_rx) = mpsc::channel(1);
+        finish_tx.send(()).await.unwrap();
+        let (out, _out_rx) = mpsc::channel(8);
+
+        let recording = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            record_utterance(capture, mic_rx, &mut finish_rx, 16_000, 1, &out),
+        )
+        .await
+        .expect("a closed recording channel must finish")
+        .expect("preserve audio already captured");
+        assert!(!recording.stopped);
+        assert!(!recording.truncated);
+        assert_eq!(recording.pcm, speechlike(0.1));
     }
 
     /// At the cap the recording stops, keeps the part of the final chunk that
@@ -1591,5 +1646,56 @@ mod tests {
         // 16 kHz mono 16-bit = 32_000 B/s.
         assert_eq!(recording_max_bytes(16_000), 32_000 * 300);
         assert_eq!(RECORDING_MAX_SECS, 300);
+    }
+
+    /// Counts credential requests and refuses every one.
+    #[derive(Debug, Default)]
+    struct CountingAuth(std::sync::atomic::AtomicUsize);
+
+    impl crate::auth::VoiceAuthProvider for CountingAuth {
+        fn bearer_for(
+            &self,
+            _endpoint: &str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>>
+        {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { None })
+        }
+    }
+
+    /// D4: a local STT server never gets a credential, so none is requested, and its failure
+    /// is reported as the local error (not an auth refusal, not a cloud call).
+    #[tokio::test]
+    async fn local_stt_never_asks_for_a_credential() {
+        // A port that was just closed: the POST fails to connect.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let config = VoiceConfig {
+            api_base: "https://api.example.com/v1".into(),
+            local_stt_url: Some(format!("http://127.0.0.1:{port}/inference")),
+            ..VoiceConfig::default()
+        };
+        let counting = Arc::new(CountingAuth::default());
+        let auth: SharedVoiceAuth = counting.clone();
+        let client = BatchSttClient::local().unwrap();
+        let endpoint = crate::stt::batch::target_url(&config).unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let recording = Recording {
+            pcm: speechlike(1.0),
+            truncated: false,
+            stopped: true,
+        };
+        transcribe_and_emit(&client, &config, &auth, &endpoint, recording, 7, &tx).await;
+        match rx.recv().await {
+            Some(VoiceEvent::Error { message, .. }) => {
+                assert!(message.contains("could not reach"), "{message}");
+                assert!(message.contains("local_stt_url"), "{message}")
+            }
+            other => panic!("expected a connect error, got {other:?}"),
+        }
+        assert_eq!(counting.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

@@ -331,6 +331,11 @@ async fn two_enqueues_drain_fifo_and_stale_edit_is_noop() {
                 last.entries.is_empty(),
                 "final broadcast must show empty queue"
             );
+            assert_eq!(
+                last.withdrawn_ids,
+                Some(vec!["p2".to_string()]),
+                "the removed prompt is named; the drained p1 and the missed edits are not"
+            );
         })
         .await;
 }
@@ -361,7 +366,7 @@ async fn protected_rows_reject_generic_mutations() {
                 .await;
             assert!(
                 !actor
-                    .handle_interject_queued_prompt("parent", 0, None, Some("changed again"))
+                    .handle_interject_queued_prompt("parent", 0, None, Some("changed again".into()))
                     .await
                     .cancel_running_turn
             );
@@ -410,6 +415,7 @@ async fn clear_queue_is_owner_scoped() {
             actor.handle_clear_queue(Some("A")).await;
             let state = actor.state.lock().await;
             assert_eq!(ids(&actor.build_queue_wire(&state)), vec!["b1"]);
+            assert_eq!(state.withdrawn_ids, ["a1", "a2"]);
         })
         .await;
 }
@@ -829,7 +835,7 @@ async fn interject_held_front_then_promote_runs_edited_text() {
             );
 
             let _ = actor
-                .handle_interject_queued_prompt("p1", 0, Some("alice"), Some("edited"))
+                .handle_interject_queued_prompt("p1", 0, Some("alice"), Some("edited".into()))
                 .await;
             actor.clone().maybe_start_running_task(completion_tx).await;
 
@@ -1402,7 +1408,7 @@ async fn interject_queued_prompt_with_new_text_no_running_turn_saves_edit() {
             // current_prompt_id is None, so no turn is running
 
             let _ = actor
-                .handle_interject_queued_prompt("p1", 0, None, Some("EDITED text"))
+                .handle_interject_queued_prompt("p1", 0, None, Some("EDITED text".into()))
                 .await;
 
             {
@@ -1430,7 +1436,7 @@ async fn interject_queued_prompt_with_new_text_no_running_turn_saves_edit() {
 
             // Stale version gets NO fallback even without a running turn; a concurrent edit won and losing ours is correct LWW
             let _ = actor
-                .handle_interject_queued_prompt("p1", 99, None, Some("LOSER edit"))
+                .handle_interject_queued_prompt("p1", 99, None, Some("LOSER edit".into()))
                 .await;
             let state = actor.state.lock().await;
             let wire = actor.build_queue_wire(&state);
@@ -1605,7 +1611,7 @@ async fn promote_queued_as_interjections_sends_plain_and_stops_at_bash() {
                 .pending_interjections
                 .drain_all()
                 .into_iter()
-                .map(|entry| entry.text)
+                .map(|entry| entry.text.text)
                 .collect();
             assert_eq!(interjections, vec!["text for m1", "text for m2"]);
         })
@@ -1645,7 +1651,7 @@ async fn promote_queued_as_interjections_stops_at_edit_hold() {
                 .pending_interjections
                 .drain_all()
                 .into_iter()
-                .map(|entry| entry.text)
+                .map(|entry| entry.text.text)
                 .collect();
             assert_eq!(interjections, vec!["text for m1"]);
         })
@@ -1712,7 +1718,7 @@ async fn drain_at_safe_point_with_steer_off_does_not_promote_held_row() {
                 state.running_task = Some(running_task_stub("running"));
             }
 
-            assert!(!actor.drain_interjections_at_safe_point().await);
+            assert!(!actor.drain_interjections_at_safe_point().await.unwrap());
             let state = actor.state.lock().await;
             let order: Vec<&str> = state
                 .pending_inputs
@@ -1755,7 +1761,7 @@ async fn drain_at_safe_point_with_steer_on_promotes_and_drains_held_row() {
             }
 
             assert!(
-                actor.drain_interjections_at_safe_point().await,
+                actor.drain_interjections_at_safe_point().await.unwrap(),
                 "Steer must promote and drain the held follow-up"
             );
             let state = actor.state.lock().await;
@@ -1812,7 +1818,7 @@ async fn promote_queued_as_interjections_stops_at_other_owner() {
                 .pending_interjections
                 .drain_all()
                 .into_iter()
-                .map(|entry| entry.text)
+                .map(|entry| entry.text.text)
                 .collect();
             assert_eq!(interjections, vec!["text for a1"]);
         })
@@ -1855,7 +1861,7 @@ async fn promote_queued_as_interjections_stops_at_tool_overrides() {
                 .pending_interjections
                 .drain_all()
                 .into_iter()
-                .map(|entry| entry.text)
+                .map(|entry| entry.text.text)
                 .collect();
             assert_eq!(interjections, vec!["text for plain"]);
         })
@@ -1933,7 +1939,7 @@ async fn promote_queued_as_interjections_keeps_protected_rows_pinned() {
                 .pending_interjections
                 .drain_all()
                 .into_iter()
-                .map(|entry| entry.text)
+                .map(|entry| entry.text.text)
                 .collect();
             assert_eq!(interjections, vec!["text for m1"]);
         })
@@ -2000,7 +2006,7 @@ async fn drain_at_safe_point_with_steer_on_leaves_protected_row_queued() {
             }
 
             assert!(
-                !actor.drain_interjections_at_safe_point().await,
+                !actor.drain_interjections_at_safe_point().await.unwrap(),
                 "protected-only held prefix must not arm steer promotion"
             );
             let state = actor.state.lock().await;
@@ -2033,7 +2039,7 @@ async fn interject_queued_bash_row_with_new_text_saves_edit() {
                 .expect("current_prompt_id mutex poisoned") = Some("running".into());
 
             let _ = actor
-                .handle_interject_queued_prompt("p1", 0, None, Some("ls -la"))
+                .handle_interject_queued_prompt("p1", 0, None, Some("ls -la".into()))
                 .await;
 
             let state = actor.state.lock().await;
@@ -2065,7 +2071,7 @@ async fn interject_queued_prompt_with_new_text_stale_version_full_noop() {
                 .expect("current_prompt_id mutex poisoned") = Some("running".into());
 
             let _ = actor
-                .handle_interject_queued_prompt("p1", 99, None, Some("EDITED text"))
+                .handle_interject_queued_prompt("p1", 99, None, Some("EDITED text".into()))
                 .await;
 
             let state = actor.state.lock().await;
@@ -2231,7 +2237,7 @@ async fn queue_input_send_now_during_goal_turn_merges_as_interjections_fifo() {
                 .pending_interjections
                 .drain_all()
                 .into_iter()
-                .map(|entry| entry.text)
+                .map(|entry| entry.text.text)
                 .collect();
             assert_eq!(interjections, vec!["sn-1", "sn-2"]);
         })
@@ -2587,7 +2593,7 @@ async fn queue_send_now_during_goal_routes_by_kind() {
                 .pending_interjections
                 .drain_all()
                 .into_iter()
-                .map(|entry| entry.text)
+                .map(|entry| entry.text.text)
                 .collect();
             assert_eq!(interjections, vec!["text for q1"]);
 
@@ -2629,7 +2635,7 @@ async fn queue_send_now_promotes_row_and_requests_cancel() {
                 .expect("current_prompt_id mutex poisoned") = Some("running".into());
 
             let cancel = actor
-                .handle_interject_queued_prompt("b1", 0, Some("A"), Some("ls -la"))
+                .handle_interject_queued_prompt("b1", 0, Some("A"), Some("ls -la".into()))
                 .await
                 .cancel_running_turn;
             assert!(cancel, "promoting a row behind a running turn cancels it");
@@ -3137,6 +3143,37 @@ async fn agent_rebuild_republishes_the_configured_cutoff() {
         .await;
 }
 
+/// F1/G (R-250 B): a child that may only read files stays so when its harness is rebuilt from another definition.
+#[tokio::test]
+async fn a_rebuild_keeps_a_file_reader_a_file_reader() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (actor, _rx) = build_actor().await;
+            let mut reader = fuigo_agent::AgentDefinition::default_fuigo_build();
+            reader.only_reads_files = true;
+            for definition in [
+                reader,
+                fuigo_agent::AgentDefinition::codex(),
+                fuigo_agent::AgentDefinition::default_fuigo_build(),
+            ] {
+                actor
+                    .handle_rebuild_agent_for_definition(definition)
+                    .await
+                    .expect("zero-turn rebuild should succeed");
+                let mut names: Vec<String> = actor
+                    .prepare_tool_definitions()
+                    .await
+                    .into_iter()
+                    .map(|tool| tool.function.name)
+                    .collect();
+                names.sort_unstable();
+                assert_eq!(names, ["grep", "list_dir", "read_file"]);
+            }
+        })
+        .await;
+}
+
 /// A spawned subagent is seeded via `SetToolOverrides` before its first prompt.
 /// The seed must publish the inheritance cell immediately, before any turn runs, so the child's own subagents read the inherited cutoff.
 #[tokio::test]
@@ -3288,7 +3325,7 @@ async fn send_now_cancel_flushes_buffered_interjections_as_prompts() {
                 .lock()
                 .expect("current_prompt_id mutex poisoned") = Some("wait-turn".into());
             actor.pending_interjections.push(PendingInterjection {
-                text: "buffered steer".to_string(),
+                text: "buffered steer".into(),
                 attachments: vec![],
                 ..Default::default()
             });
@@ -3712,7 +3749,7 @@ async fn builtin_turn_commits_immediately() {
             actor.state.lock().await.front_message_committed = false;
 
             let _ = actor
-                .execute_builtin_slash_command(BuiltinAction::ContextInfo)
+                .execute_builtin_slash_command(BuiltinAction::ContextInfo, None)
                 .await;
 
             assert!(
@@ -4118,7 +4155,7 @@ async fn parent_agent_message_promotes_at_the_next_safe_point_with_steer_off() {
             }
 
             assert!(
-                actor.drain_interjections_at_safe_point().await,
+                actor.drain_interjections_at_safe_point().await.unwrap(),
                 "a parent-agent message must reach the model at the next safe point"
             );
 
@@ -4179,7 +4216,7 @@ async fn parent_agent_message_promotion_leaves_the_user_queue_alone() {
                 state.running_task = Some(running_task_stub("running"));
             }
 
-            assert!(actor.drain_interjections_at_safe_point().await);
+            assert!(actor.drain_interjections_at_safe_point().await.unwrap());
 
             let state = actor.state.lock().await;
             let order: Vec<&str> = state
@@ -4206,7 +4243,7 @@ async fn parent_agent_message_is_not_promoted_while_idle() {
                 state.pending_inputs.push_back(item);
             }
 
-            assert!(!actor.drain_interjections_at_safe_point().await);
+            assert!(!actor.drain_interjections_at_safe_point().await.unwrap());
             let state = actor.state.lock().await;
             let order: Vec<&str> = state
                 .pending_inputs
@@ -4252,7 +4289,7 @@ async fn parent_agent_compact_is_left_queued_to_run_its_own_turn() {
             }
 
             assert!(
-                !actor.drain_interjections_at_safe_point().await,
+                !actor.drain_interjections_at_safe_point().await.unwrap(),
                 "a builtin must not be promoted into the running turn"
             );
 
@@ -4298,7 +4335,7 @@ async fn parent_agent_non_builtin_slash_is_still_promoted() {
                 state.running_task = Some(running_task_stub("running"));
             }
 
-            assert!(actor.drain_interjections_at_safe_point().await);
+            assert!(actor.drain_interjections_at_safe_point().await.unwrap());
 
             let state = actor.state.lock().await;
             let order: Vec<&str> = state
@@ -4594,6 +4631,98 @@ async fn interject_queued_unverified_scheduled_row_during_a_goal_is_not_merged()
                 row.input_origin.as_prompt_origin(),
                 &PromptOrigin::UnverifiedScheduled
             );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn r330_hosted_search_after_local_only_creation() {
+    use fuigo_sampling_types::HostedTool;
+    use fuigo_tools::implementations::web_search::WebSearchConfig;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (actor, _rx) = build_actor().await;
+            let mut spec = crate::session::agent_rebuild::test_rebuild_spec_default();
+            let cfg = Arc::get_mut(&mut spec).unwrap();
+            cfg.web_search_config = WebSearchConfig::Enabled {
+                api_key: Default::default(),
+                base_url: "http://127.0.0.1:9".into(),
+                model: "search".into(),
+                extra_headers: Default::default(),
+                alpha_test_key: None,
+                allowed_domains: None,
+                excluded_domains: None,
+            };
+            let mut def = fuigo_agent::AgentDefinition::builtin_defaults("local", "search");
+            def.tools = vec!["web_search".into()];
+            let grant = def.profile_grant().unwrap();
+            def.profile_grant = Some(Arc::new(grant.clone()));
+            let local = spec.build_agent(def).await.unwrap();
+            assert!(local.hosted_tools().is_empty());
+            let defs = local.tool_definitions().await;
+            assert!(defs.iter().any(|d| d.function.name == "web_search"));
+            let mut restored = grant.inline_definition("local");
+            grant.constrain(&mut restored);
+            Arc::get_mut(&mut spec).unwrap().backend_search = true;
+            *actor.agent.borrow_mut() = spec.build_agent(restored).await.unwrap();
+            for supported in [true, false] {
+                actor.supports_backend_search.set(supported);
+                let hosted = actor.hosted_tools_for_agent_turn();
+                let local = actor.turn_base_tool_specs(&defs);
+                assert_eq!(
+                    hosted
+                        .iter()
+                        .filter(|h| matches!(h, HostedTool::WebSearch { .. }))
+                        .count(),
+                    usize::from(supported)
+                );
+                assert_eq!(
+                    local.iter().filter(|s| s.name == "web_search").count(),
+                    usize::from(!supported)
+                );
+            }
+            actor.supports_backend_search.set(true);
+            *actor.agent.borrow_mut() =
+                test_agent_backend_search(vec![HostedTool::XSearch { options: None }]).await;
+            assert!(
+                actor
+                    .turn_base_tool_specs(&defs)
+                    .iter()
+                    .any(|s| s.name == "web_search")
+            );
+            actor.programmatic_tool_calling.set(true);
+            *actor.agent.borrow_mut() = spec
+                .build_agent(crate::session::tool_policy::ToolPolicy::empty("empty"))
+                .await
+                .unwrap();
+            assert!(actor.hosted_tools_for_agent_turn().is_empty());
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn r330_mirrored_child_cannot_advertise_an_absent_tool() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (mut actor, _rx) = build_actor().await;
+            let actor = Arc::get_mut(&mut actor).unwrap();
+            actor.startup_hints.is_subagent = true;
+            let mut def = fuigo_agent::AgentDefinition::general_purpose();
+            def.disallowed_tools.push("run_terminal_cmd".into());
+            let child = actor.rebuild_spec.build_agent(def).await.unwrap();
+            let parent = actor
+                .rebuild_spec
+                .build_agent(fuigo_agent::AgentDefinition::general_purpose())
+                .await
+                .unwrap();
+            let tools = actor.turn_base_tool_specs(&parent.tool_definitions().await);
+            assert!(tools.iter().any(|t| t.name == "run_terminal_command"));
+            actor.forked_tool_override = Some(tools);
+            let defs = child.tool_definitions().await;
+            *actor.agent.borrow_mut() = child;
+            let offered = actor.main_turn_tool_specs(&defs);
+            assert!(offered.iter().any(|t| t.name == "read_file"));
+            assert!(!offered.iter().any(|t| t.name == "run_terminal_command"));
         })
         .await;
 }

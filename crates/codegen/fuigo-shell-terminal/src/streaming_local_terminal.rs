@@ -765,6 +765,7 @@ impl StreamingLocalTerminalRunner {
             output_file: String::new(),
             total_bytes: output.len(),
             output_delta: None,
+            cwd_after: None,
             was_bare_echo: false,
         };
 
@@ -1024,6 +1025,7 @@ async fn wait_background_completion(
                 output_file: String::new(),
                 total_bytes: 0,
                 output_delta: None,
+                cwd_after: None,
                 was_bare_echo: false,
             };
 

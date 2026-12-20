@@ -23,7 +23,7 @@ fn row(n: u8, token: &str) -> (PeerHold, Token) {
 
 fn parse_hold(v: &Value) -> PeerHold {
     match parse_event(v) {
-        Some(PeerEvent::Held(h)) => h,
+        Some(PeerEvent::Held(h)) => *h,
         other => panic!("not a held event: {other:?}"),
     }
 }
@@ -114,7 +114,7 @@ fn flag_off_state_ignores_everything() {
     let _g = force_peer_ui_for_test(false);
     let mut s = PeerUiState::default();
     assert!(
-        s.apply_event(PeerEvent::Held(parse_hold(&held_update(1, "x"))))
+        s.apply_event(PeerEvent::Held(Box::new(parse_hold(&held_update(1, "x")))))
             .is_none()
     );
     assert_eq!(s.held_count(), 0);
@@ -129,8 +129,10 @@ fn held_row_appears_and_goes_with_a_notice() {
     let _g = force_peer_ui_for_test(true);
     let mut s = PeerUiState::default();
     assert!(
-        s.apply_event(PeerEvent::Held(parse_hold(&held_update(1, "lane a"))))
-            .is_none()
+        s.apply_event(PeerEvent::Held(Box::new(parse_hold(&held_update(
+            1, "lane a"
+        )))))
+        .is_none()
     );
     let t = s.row_text(10).unwrap();
     assert!(
@@ -138,7 +140,9 @@ fn held_row_appears_and_goes_with_a_notice() {
         "{t}"
     );
     assert!(!t.contains('\n'));
-    s.apply_event(PeerEvent::Held(parse_hold(&held_update(2, "lane b"))));
+    s.apply_event(PeerEvent::Held(Box::new(parse_hold(&held_update(
+        2, "lane b",
+    )))));
     assert!(s.row_text(10).unwrap().contains("+1 more"));
     let note = s.apply_event(PeerEvent::Released(Some(hid(1)))).unwrap();
     assert!(
@@ -152,7 +156,9 @@ fn held_row_appears_and_goes_with_a_notice() {
             .contains("refused")
     );
     assert!(s.row_text(10).is_none());
-    s.apply_event(PeerEvent::Held(parse_hold(&held_update(3, "lane c"))));
+    s.apply_event(PeerEvent::Held(Box::new(parse_hold(&held_update(
+        3, "lane c",
+    )))));
     assert!(
         s.apply_event(PeerEvent::Expired(Some(hid(3))))
             .unwrap()
@@ -164,10 +170,10 @@ fn held_row_appears_and_goes_with_a_notice() {
 fn hostile_strings_cannot_forge_a_row_or_an_escape() {
     let _g = force_peer_ui_for_test(true);
     let mut s = PeerUiState::default();
-    s.apply_event(PeerEvent::Held(parse_hold(&held_update(
+    s.apply_event(PeerEvent::Held(Box::new(parse_hold(&held_update(
         1,
         "evil\n\u{1b}[2J\u{202e}/exit\r\u{85}",
-    ))));
+    )))));
     let t = s.row_text(0).unwrap();
     assert!(
         !t.contains(['\n', '\r', '\u{1b}', '\u{202e}', '\u{85}']),
@@ -186,7 +192,9 @@ fn hostile_strings_cannot_forge_a_row_or_an_escape() {
 fn reheld_returns_the_row_and_closes_its_dialog() {
     let _g = force_peer_ui_for_test(true);
     let mut s = PeerUiState::default();
-    s.apply_event(PeerEvent::Held(parse_hold(&held_update(1, "lane a"))));
+    s.apply_event(PeerEvent::Held(Box::new(parse_hold(&held_update(
+        1, "lane a",
+    )))));
     s.apply_list(vec![row(1, "tok")], true);
     assert!(s.dialog_open());
     s.note_decided(&hid(1));
@@ -400,4 +408,71 @@ fn peer_warning_text_is_capped_when_parsed() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn choice_is_inbound_only() {
+    use crate::peer_ui::MachineChoice;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let pin = fuigo_shell::leader::PairRef([1; 16]);
+    let off = MachineChoice {
+        pair: pin,
+        generation: 1,
+        enabled: false,
+    };
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let cancel = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(machine_choice_key(&off, &off, &cancel), None);
+    assert_eq!(
+        machine_choice_key(&off, &off, &enter),
+        Some(SetDelivery {
+            pair: pin,
+            enabled: true
+        })
+    );
+    let stale = MachineChoice {
+        generation: 2,
+        ..off.clone()
+    };
+    assert_eq!(machine_choice_key(&off, &stale, &enter), None);
+    let other = MachineChoice {
+        pair: fuigo_shell::leader::PairRef([2; 16]),
+        ..off.clone()
+    };
+    assert_eq!(machine_choice_key(&off, &other, &enter), None);
+    let enabled = MachineChoice {
+        enabled: true,
+        ..off
+    };
+    assert_eq!(
+        machine_choice_key(&enabled, &enabled, &enter),
+        Some(SetDelivery {
+            pair: pin,
+            enabled: false
+        })
+    );
+}
+
+#[test]
+fn origin_survives_mixed_holds() {
+    let _on = force_peer_ui_for_test(true);
+    let mut state = PeerUiState::default();
+    for index in 0..64 {
+        let mut event = held_update(index, "session");
+        if index >= 32 {
+            event["remote"] = json!({
+                "pairRef": "0123456789abcdef0123456789abcdef",
+                "label": "Laptop"
+            });
+        }
+        let event = parse_event(&event).unwrap();
+        state.apply_event_inner(event);
+    }
+    assert_eq!(state.held_count(), 64);
+    assert!(
+        state
+            .row_text(1)
+            .unwrap()
+            .starts_with("Remote peer · Laptop")
+    );
 }

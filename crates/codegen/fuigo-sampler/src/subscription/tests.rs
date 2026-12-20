@@ -133,6 +133,7 @@ async fn subscription_two_turn_tool_continuation_refreshes_and_preserves_reasoni
         assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
         let received = server.received.lock().unwrap();
         assert_eq!(received.len(), 2);
+        assert_eq!(client.subscription_kind(), Some(kind));
         for (index, (headers, body)) in received.iter().enumerate() {
             assert_eq!(
                 headers["authorization"],

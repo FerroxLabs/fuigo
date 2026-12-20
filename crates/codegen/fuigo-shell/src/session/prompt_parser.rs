@@ -101,7 +101,8 @@ pub(crate) async fn parse_prompt_with_skills(
     // The session's permission manager: `@file` mentions take the read_file tool's Read deny/ask rules.
     read_gate: Option<ReadGate<'_>>,
 ) -> Result<ParsedPrompt, acp::Error> {
-    let allows_file_expansion = file_expansion_allowed(authority);
+    let allows_file_expansion =
+        file_expansion_allowed(authority) && !crate::extensions::prompt_meta::dictated(prompt);
     let mut message_parts: Vec<String> = Vec::new();
     let mut image_parts = Vec::new();
     let mut resource_links = Vec::new();
@@ -1210,6 +1211,57 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+    /// A Read deny keeps an `@` mention and an image out in every spelling macOS accepts; another file still attaches.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn macos_spellings_of_a_denied_file_are_not_attached() {
+        use fuigo_workspace::permission::types::RuleAction;
+        use std::os::unix::fs::MetadataExt as _;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = dunce::canonicalize(tmp.path()).unwrap();
+                for (dir, text) in [("Secret", "DENIED_MARKER"), ("open", "OPEN_MARKER")] {
+                    std::fs::create_dir(root.join(dir)).unwrap();
+                    std::fs::write(root.join(dir).join("key.txt"), text).unwrap();
+                }
+                let rule = format!("Read({}/Secret/**)", root.display());
+                let gate = read_gate_rules(&root, false, false, &[(&rule, RuleAction::Deny)]);
+                let open = format!("see @{}/open/key.txt", root.display());
+                let parsed = parse_text(&root, &gate, &open).await;
+                assert!(parsed.assemble().contains("OPEN_MARKER"));
+
+                let key = root.join("Secret/key.txt");
+                let meta = std::fs::metadata(&key).unwrap();
+                for path in [
+                    format!("/System/Volumes/Data{}", key.display()),
+                    format!("/.nofollow{}", key.display()),
+                    format!("/.vol/{}/{}", meta.dev(), meta.ino()),
+                ] {
+                    if std::fs::metadata(&path).is_err() {
+                        println!("skipped, this volume does not accept it: {path}");
+                        continue;
+                    }
+                    let parsed = parse_text(&root, &gate, &format!("see @{path}")).await;
+                    assert!(!parsed.assemble().contains("DENIED_MARKER"), "{path}");
+                    let meta = fuigo_shared::placeholder_images::display_number_meta_with_source(
+                        1,
+                        Some(Path::new(&path)),
+                    );
+                    let image = acp::ImageContent::new("aGVsbG8=", "image/png")
+                        .uri(Some("file:///session/images/1.png".to_owned()))
+                        .meta(Some(meta));
+                    let mut images = vec![image];
+                    let notices =
+                        drop_read_restricted_images(&mut images, (&gate).into(), &root).await;
+                    assert!(
+                        images.is_empty() && notices.len() == 1,
+                        "{path}: {notices:?}"
+                    );
+                }
+            })
+            .await;
     }
     /// Review L1: the allow prompt policy approves a rule-ask read without a prompt, so `@ask.txt` attaches as the
     /// read_file tool would read it; a deny rule still keeps `.env` out.

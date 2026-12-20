@@ -607,6 +607,24 @@ fn parse_openai_format_uses_id_field() {
     assert_eq!(result.name.as_deref(), Some("grok-3"));
 }
 #[test]
+fn flux_max_input_tokens_is_the_window_and_max_output_tokens_is_never_an_output_cap() {
+    let value = serde_json::json!({
+        "id": "big-flux",
+        "max_input_tokens": 1_000_000,
+        "max_output_tokens": 64_000
+    });
+    let result = parse_remote_model_value(&value, "https://default.url").unwrap();
+    assert_eq!(result.context_window.get(), 1_000_000);
+    assert_eq!(result.max_completion_tokens, None);
+}
+#[test]
+fn a_row_with_no_size_stays_unknown_here_and_the_snapshot_fills_it_by_host_later() {
+    // R-51: only `apply_known_window_limits` consults the snapshot, and only for hosts it describes.
+    let value = serde_json::json!({"id": "flux-pinned-gpt-6-2-astra"});
+    let result = parse_remote_model_value(&value, "https://default.url").unwrap();
+    assert_eq!(result.context_window.get(), 200_000);
+}
+#[test]
 fn parse_model_field_takes_priority_over_id() {
     let value = serde_json::json!({
         "id": "display-key",
@@ -1367,7 +1385,11 @@ fn upsert_test_metadata() -> ExportedMetadata {
         subagent_role: None,
         fork_context_source: None,
         subagent_depth: None,
+        agent_name: None,
+        workflow_child: None,
+        session_tool_policy: Default::default(),
         title_is_manual: None,
+        side_title: None,
     }
 }
 /// P54 hostile: the session-history backend upsert (history sync, share, fork and worktree
@@ -1975,4 +1997,19 @@ async fn read_body_capped_refuses_a_body_over_the_cap() {
         }
         other => panic!("expected a size error, got {other:?}"),
     }
+}
+#[test]
+fn a_zero_max_input_tokens_falls_through_and_does_not_drop_the_row() {
+    let value = serde_json::json!({"id": "zz-zero-model", "max_input_tokens": 0});
+    let result = parse_remote_model_value(&value, "https://default.url").unwrap();
+    assert_eq!(result.context_window.get(), 200_000);
+    let snap = serde_json::json!({"id": "flux-pinned-gpt-6-2-astra", "maxInputTokens": 0});
+    let result = parse_remote_model_value(&snap, "https://default.url").unwrap();
+    assert_eq!(result.context_window.get(), 200_000);
+}
+#[test]
+fn r48_with_both_context_window_and_max_input_tokens_the_smaller_binds() {
+    let value = serde_json::json!({"id": "zz-both", "context_window": 1_050_000, "max_input_tokens": 922_000});
+    let result = parse_remote_model_value(&value, "https://default.url").unwrap();
+    assert_eq!(result.context_window.get(), 922_000);
 }

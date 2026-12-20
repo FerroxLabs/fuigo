@@ -57,6 +57,7 @@ fn scan_builds_a_plan_from_snapshots_hooks_and_server_lists() {
                 ImportableItem::McpServer { .. } => "mcp",
                 ImportableItem::Hook { .. } => "hook",
                 ImportableItem::PathEntry { .. } => "path",
+                ImportableItem::MemoryNote { .. } => "memory",
             })
             .collect::<Vec<_>>()
     };

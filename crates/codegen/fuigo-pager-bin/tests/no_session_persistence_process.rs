@@ -640,3 +640,58 @@ async fn r2_no_session_persistence_matrix_cold_and_warm_home_by_sandbox_mode_wri
         failures.join("\n---\n")
     );
 }
+
+/// R-85(1): `-p --no-session-persistence --max-turns N` stops on the turn limit exactly as the persisted run does,
+/// instead of failing the turn with "Execution state could not be made durable". `--max-turns` opens the durable
+/// execution record; with the flag that record is kept in memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn max_turns_with_no_session_persistence_stops_on_the_limit_like_a_persisted_run() {
+    let (server, sandbox) = fixture().await;
+    let mut outcomes = Vec::new();
+    for (old, new, extra) in [
+        ("one", "two", &[][..]),
+        ("two", "three", &["--no-session-persistence"][..]),
+    ] {
+        let _expectations = script_edit(&server, &sandbox, old, new);
+        let mut args = vec![
+            "-p",
+            "edit the fixture",
+            "--trust",
+            "--yolo",
+            "--output-format",
+            "json",
+            "--max-turns",
+            "1",
+        ];
+        args.extend_from_slice(extra);
+        let result = run(&sandbox, &args).await;
+        let context = format!(
+            "{args:?}\nexit: {:?}\nstdout:\n{}\nstderr:\n{}\nrequests:\n{}",
+            result.status.code(),
+            result.stdout,
+            result.stderr,
+            server.request_log_summary()
+        );
+        assert!(
+            !result.stdout.contains("could not be made durable")
+                && !result.stderr.contains("could not be made durable"),
+            "the turn limit needs no session on disk\n{context}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sandbox.workspace().join("edit_me.txt")).unwrap(),
+            format!("{new}\n"),
+            "the one tool round --max-turns 1 buys ran\n{context}"
+        );
+        let doc: serde_json::Value = serde_json::from_str(result.stdout.trim())
+            .unwrap_or_else(|e| panic!("stdout must stay one JSON value ({e})\n{context}"));
+        assert_eq!(
+            doc["stopReason"], "cancelled",
+            "the run ended on the turn limit\n{context}"
+        );
+        outcomes.push((result.status.code(), doc.get("is_error").cloned()));
+    }
+    assert_eq!(
+        outcomes[0], outcomes[1],
+        "with and without the flag, the limit ends the run the same way"
+    );
+}

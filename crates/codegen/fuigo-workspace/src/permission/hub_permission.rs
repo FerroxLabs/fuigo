@@ -510,6 +510,11 @@ pub(crate) struct HubPolicyContext<'a> {
     pub(crate) base_prompt_policy: crate::permission::types::PromptPolicy,
     /// The session's real working directory (path rules and relative paths anchor here).
     pub(crate) cwd: &'a std::path::Path,
+    /// R-145(1): the session's own cwd, whose folder under `<fuigo home>/sessions/` is its own for the session fence
+    /// (`cwd` is the directory this pass judges, which may be a `workdir`).
+    pub(crate) session_cwd: &'a std::path::Path,
+    /// R-145(4): where the session's persistent shell starts a command (its last `cd`), when its backend keeps one.
+    pub(crate) shell_cwd: Option<&'a std::path::Path>,
     /// The toolset's display cwd ([`fuigo_tools::types::resources::DisplayCwd`]), which the tools resolve model paths
     /// against.
     pub(crate) display_cwd: Option<&'a std::path::Path>,
@@ -535,6 +540,33 @@ pub(crate) struct HubPolicyContext<'a> {
     /// `enforce` (`SandboxCover::for_call`). With it the sandbox card replaces the default prompt when every
     /// reason for it is on the list in `sandbox_card::card_replaces`; `None` changes nothing.
     pub(crate) sandbox_cover: Option<&'a crate::permission::SandboxCover>,
+    /// W-SEC-05 / R-56(f): `Some` when `blockWritesOutsideWorkingDirectories` is on: a guard sealed with the flag and
+    /// the extra roots (user and managed tiers), rooted at the session cwd.
+    pub(crate) outside: Option<&'a crate::permission::shell_access::OutsideGuard>,
+}
+
+/// R-56(f): the strict outside-write flag (any tier) and its extra roots (user and managed tiers only, `base`), sealed
+/// as the local manager seals them, on a guard rooted at the session cwd, so a `workdir` never becomes a root. `None`
+/// when the flag is off.
+pub(crate) fn hub_outside_guard(
+    session_cwd: &std::path::Path,
+    base: Option<&crate::permission::types::PermissionConfig>,
+    project: Option<&crate::permission::types::PermissionConfig>,
+) -> Option<crate::permission::shell_access::OutsideGuard> {
+    [base, project]
+        .into_iter()
+        .any(|c| c.is_some_and(|c| c.block_writes_outside))
+        .then(|| {
+            let guard = crate::permission::shell_access::OutsideGuard::default();
+            guard.ensure_env(session_cwd);
+            guard.seal_once(
+                Vec::new(),
+                true,
+                base.map(|c| c.additional_directories.clone())
+                    .unwrap_or_default(),
+            );
+            guard
+        })
 }
 
 /// One file a hub-routed read opens, in every spelling the policy must judge (P198; see
@@ -549,15 +581,14 @@ pub(crate) struct HubReadSpelling {
     pub(crate) resolved: bool,
 }
 
-/// The spellings of every file `targets` opens (P198), each bounded by the local manager's resolve timeout. Nothing
-/// is resolved without a policy: with no rules there is nothing to judge.
+/// The spellings of every file `targets` opens (P198), each bounded by the local manager's resolve timeout. Resolved
+/// with or without a policy: the process-private check (W-SEC-20) needs no rules.
 pub(crate) async fn hub_read_spellings(
-    policy_present: bool,
     cwd: &std::path::Path,
     display_cwd: Option<&std::path::Path>,
     targets: Option<&crate::permission::types::ReadTargets>,
 ) -> Vec<HubReadSpelling> {
-    let Some(targets) = targets.filter(|_| policy_present) else {
+    let Some(targets) = targets else {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(targets.paths.len());
@@ -639,13 +670,14 @@ fn stricter(a: HubPolicyVerdict, b: HubPolicyVerdict) -> HubPolicyVerdict {
 /// - a deny rule refuses, in every mode (local deny rules are enforced before always-approve);
 /// - the shell gate (a Bash ask rule, or a command it cannot clear against the rules) needs approval in every mode,
 ///   as locally; so does a protected path. The hub asserts always-approve per session, so unlike a local
-///   `--always-approve` it does not waive the protected floor;
+///   `--always-approve` it does not waive the protected floor; a protected path is refused under dontAsk and
+///   `alwaysAllow`, as the local manager refuses it (R-147(3));
 /// - under always-approve everything else runs, as locally;
 /// - otherwise an ask rule needs approval; a side-effecting tool (P165) needs approval unless an allow rule names it;
 /// - what the local manager would prompt for by default (no rule, or a broad allow rule the bash floor defers) is
 ///   refused under dontAsk, allowed under bypassPermissions, sent to the hub prompt under
 ///   `FUIGO_HITL_PERMISSION_LIVE`, and otherwise left to the agent on the hub side, which asks its own user;
-/// - `prompt_policy` dontAsk refuses, and bypassPermissions allows, whatever would need approval, as locally.
+/// - `prompt_policy` dontAsk refuses, and bypassPermissions allows, whatever else would need approval, as locally.
 pub(crate) fn hub_policy_verdict(
     access: &AccessKind,
     ctx: &HubPolicyContext<'_>,
@@ -702,6 +734,28 @@ fn settle_prompt_policy(reason: &'static str, ctx: &HubPolicyContext<'_>) -> Hub
 /// the hub side's agent. Always-approve, an allow rule, `bypassPermissions` and the sandbox card are grants or
 /// overrides (`false`). An approval the hub prompt settles is the user's answer and is not an allow here.
 fn hub_access_judged(access: &AccessKind, ctx: &HubPolicyContext<'_>) -> (HubPolicyVerdict, bool) {
+    // R-56(f): with the strict flag on, a shell or file-tool write outside the working folders is refused before any
+    // allow, in every mode, exactly as the local manager's guard judges it (S1's own asks stay local).
+    if let Some(guard) = ctx.outside {
+        use crate::permission::shell_access::{edit_effects, s1_effects};
+        let effects = match access {
+            AccessKind::Bash(cmd) => s1_effects(cmd, ctx.cwd, guard.home().as_deref()),
+            AccessKind::Edit(path) => edit_effects(
+                ctx.cwd,
+                ctx.display_cwd,
+                std::slice::from_ref(path),
+                ctx.patch_targets.contains(path),
+            ),
+            _ => Vec::new(),
+        };
+        if let Some(change) = guard
+            .evaluate(&effects, matches!(access, AccessKind::Bash(_)))
+            .change
+            .filter(|c| c.strict)
+        {
+            return (HubPolicyVerdict::Deny(change.deny_text()), true);
+        }
+    }
     // u35 t1 (design d2 §4.3): a shell command is judged on the folder trust of the directory it starts in (u35 t3: a
     // folder it names does not count), read from this host's own trust store, never from the message.
     if let AccessKind::Bash(cmd) = access
@@ -736,7 +790,16 @@ fn hub_untrusted_bash_judged(
     if let Some(Decision::Reject(reason) | Decision::PolicyDeny(reason)) = &decision {
         return (HubPolicyVerdict::Deny(reason.clone()), true);
     }
-    let protected = crate::permission::manager::hub_protected_target(access, ctx.cwd).is_some();
+    let protected = crate::permission::manager::hub_protected_target(
+        access,
+        ctx.cwd,
+        ctx.session_cwd,
+        ctx.shell_cwd,
+    );
+    if let Some(refused) = hub_protected_refusal(protected, ctx) {
+        return (refused, true);
+    }
+    let protected = protected.is_some();
     let ask = |ctx: &HubPolicyContext<'_>| match ctx.prompt_policy {
         PromptPolicy::Deny => {
             HubPolicyVerdict::Deny(crate::folder_trust::untrusted_command_refusal(reason))
@@ -767,6 +830,91 @@ fn hub_untrusted_bash_judged(
     (ask(ctx), false)
 }
 
+/// R-145(2) / R-147(3): every protected write (a session-fence hit, `.ssh`, `.git/hooks`, fuigo config, ...) gets the
+/// local manager's refusal rule ([`crate::permission::manager::protected_write_refused`]): refused under dontAsk and
+/// `alwaysAllow`; otherwise asked (the hub can always ask, or refuses when it has no prompt).
+fn hub_protected_refusal(
+    protected: Option<crate::permission::ProtectedEditReason>,
+    ctx: &HubPolicyContext<'_>,
+) -> Option<HubPolicyVerdict> {
+    use crate::permission::ProtectedEditReason;
+    let reason = protected?;
+    // 1.0.36 item a: a pinned launch policy file is never the agent's to edit, in any mode (as locally).
+    if reason == ProtectedEditReason::LaunchPolicy {
+        return Some(HubPolicyVerdict::Deny(
+            crate::permission::manager::LAUNCH_POLICY_EDIT_REFUSAL.to_owned(),
+        ));
+    }
+    crate::permission::manager::protected_write_refused(ctx.prompt_policy, true)
+        .then(|| HubPolicyVerdict::Deny(reason.refusal_text()))
+}
+
+/// R-46(7): `f` on its own thread, `None` when it does not finish within `limit`. The thread is left to end on its
+/// own, as the local helper leaves its blocking task; a thread that cannot start is `None` too (fail closed).
+fn bounded<T: Send + 'static>(
+    limit: std::time::Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("hub-private-check".to_owned())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .ok()?;
+    rx.recv_timeout(limit).ok()
+}
+
+/// W-SEC-20: every spelling and private hop of what one hub access opens, for
+/// [`crate::permission::gate_preflight::process_private_denial`]. Blocking: it walks the filesystem.
+fn hub_private_spellings(
+    reads: &[HubReadSpelling],
+    roots: Option<Vec<std::path::PathBuf>>,
+    edit: Option<(String, bool)>,
+    cwd: &std::path::Path,
+    display_cwd: Option<&std::path::Path>,
+    remote: &fuigo_tools::util::read_deny::RemoteRoots,
+) -> Vec<(Vec<String>, bool)> {
+    use crate::permission::gate_preflight::{
+        EditTargetSpellings, edit_model_path_spellings, followed_spellings, private_hops,
+    };
+    use fuigo_tools::types::resources::resolve_model_path;
+    let mut private: Vec<(Vec<String>, bool)> = reads
+        .iter()
+        .map(|r| (r.spellings.clone(), r.resolved))
+        .collect();
+    // R-27(2): each listed read's opened forms and spellings walked hop by hop (the spellings follow links only to the
+    // end, except the reader's look-alike-name fallback, which names the on-disk link itself).
+    private.extend(reads.iter().map(|r| {
+        let mut walk = vec![
+            resolve_model_path(cwd, display_cwd, &r.path),
+            cwd.join(&r.path),
+        ];
+        walk.extend(r.spellings.iter().map(std::path::PathBuf::from));
+        private_hops(&walk, remote)
+    }));
+    // R-4: a Grep root and a bare Read path (one `read_spellings` does not list) with symlinks followed.
+    if let Some(roots) = roots {
+        private.extend(roots.iter().map(|root| followed_spellings(root)));
+        private.push(private_hops(&roots, remote));
+    }
+    if let Some((path, patch_target)) = edit {
+        // R-46(6): whether an edit target is resolved is the walk's verdict, as in the local helper: a new file in a
+        // directory that does not exist yet has no physical path, but the kernel finds nothing either.
+        let (mut spellings, _) = EditTargetSpellings::new(cwd, &path).process_private_spellings();
+        let mut walk = vec![cwd.join(&path)];
+        // R-4: a single-file Edit also in the form its tool opens (`resolve_model_path`).
+        if !patch_target {
+            spellings.extend(edit_model_path_spellings(cwd, display_cwd, &path).0);
+            walk.push(resolve_model_path(cwd, display_cwd, &path));
+        }
+        let (hops, resolved) = private_hops(&walk, remote);
+        spellings.extend(hops);
+        private.push((spellings, resolved));
+    }
+    private
+}
+
 /// [`hub_access_judged`] for every access but a shell command whose folder is not trusted.
 fn hub_access_judged_in_trusted(
     access: &AccessKind,
@@ -775,6 +923,40 @@ fn hub_access_judged_in_trusted(
     use crate::permission::types::{Decision, PromptPolicy};
     const DONT_ASK: &str = "denied by prompt policy (tool not pre-approved)";
     use crate::permission::gate_preflight::{EditTargetSpellings, GatePreflight};
+    // W-SEC-20: a process's private files, in every mode and with no policy, before any rule or grant. R-46(7): the
+    // walks run under the local helper's bound; one that does not finish in time is refused as unresolved.
+    let roots = match access {
+        AccessKind::Grep { path, .. } => Some(hub_search_roots(path.as_deref(), ctx)),
+        AccessKind::Read(Some(path)) if !ctx.read_spellings.iter().any(|r| &r.path == path) => {
+            Some(hub_search_roots(Some(path.as_str()), ctx))
+        }
+        _ => None,
+    };
+    let edit = match access {
+        AccessKind::Edit(path) => Some((path.clone(), ctx.patch_targets.contains(path))),
+        _ => None,
+    };
+    let (reads, cwd, display_cwd) = (
+        ctx.read_spellings.to_vec(),
+        ctx.cwd.to_path_buf(),
+        ctx.display_cwd.map(std::path::Path::to_path_buf),
+    );
+    // The Remote stores are resolved once for the access, under the same bound (N8).
+    let (private, remote) = bounded(
+        crate::permission::manager::READ_TARGET_RESOLVE_TIMEOUT,
+        move || {
+            let remote = fuigo_tools::util::read_deny::RemoteRoots::resolve();
+            let private =
+                hub_private_spellings(&reads, roots, edit, &cwd, display_cwd.as_deref(), &remote);
+            (private, remote)
+        },
+    )
+    .unwrap_or_else(|| (vec![(Vec::new(), false)], Default::default()));
+    if let Some(reason) =
+        crate::permission::gate_preflight::process_private_denial(&private, &remote)
+    {
+        return (HubPolicyVerdict::Deny(reason), true);
+    }
     let patch_target = match access {
         AccessKind::Edit(path) if ctx.patch_targets.contains(path) => {
             Some(EditTargetSpellings::new(ctx.cwd, path))
@@ -804,16 +986,24 @@ fn hub_access_judged_in_trusted(
         None => GatePreflight::evaluate(ctx.policy, access, ctx.cwd, false),
     };
     let protected = match &patch_target {
-        Some(target) => crate::permission::shell_access::edit_target_protection(
+        Some(target) => crate::permission::shell_access::file_edit_protection(
             std::path::Path::new(&target.written),
-        )
-        .is_some(),
-        None => crate::permission::manager::hub_protected_target(access, ctx.cwd).is_some(),
+        ),
+        None => crate::permission::manager::hub_protected_target(
+            access,
+            ctx.cwd,
+            ctx.session_cwd,
+            ctx.shell_cwd,
+        ),
     };
     let decision = preflight.policy_decision();
     if let Some(Decision::Reject(reason) | Decision::PolicyDeny(reason)) = &decision {
         return (HubPolicyVerdict::Deny(reason.clone()), true);
     }
+    if let Some(refused) = hub_protected_refusal(protected, ctx) {
+        return (refused, true);
+    }
+    let protected = protected.is_some();
     let explicit_ask = if preflight.shell_forced_prompt() {
         Some(hub_ask_reason::SHELL_GATE)
     } else if protected {
@@ -1589,6 +1779,8 @@ mod tests {
             base_policy: policy,
             base_prompt_policy: crate::permission::types::PromptPolicy::Ask,
             cwd,
+            session_cwd: cwd,
+            shell_cwd: None,
             display_cwd: None,
             yolo,
             default_prompts,
@@ -1598,6 +1790,7 @@ mod tests {
             patch_targets: &[],
             read_spellings: &[],
             sandbox_cover: None,
+            outside: None,
         }
     }
 
@@ -2770,7 +2963,7 @@ mod tests {
                 paths: vec![path.to_owned()],
                 resolution: ReadResolution::ModelPath,
             };
-            let spellings = hub_read_spellings(true, cwd, None, Some(&targets)).await;
+            let spellings = hub_read_spellings(cwd, None, Some(&targets)).await;
             let mut c = ctx(Some(&policy), cwd, false, false);
             c.read_spellings = &spellings;
             assert!(
@@ -2788,18 +2981,504 @@ mod tests {
             paths: vec!["public/ok.txt".to_owned()],
             resolution: ReadResolution::ModelPath,
         };
-        let spellings = hub_read_spellings(true, cwd, None, Some(&targets)).await;
+        let spellings = hub_read_spellings(cwd, None, Some(&targets)).await;
         let mut c = ctx(Some(&policy), cwd, false, false);
         c.read_spellings = &spellings;
         assert_eq!(
             hub_policy_verdict(&AccessKind::Read(Some("public/ok.txt".to_owned())), &c),
             HubPolicyVerdict::Allow
         );
+        // W-SEC-20: resolved without a policy too (the process-private check needs no rules).
         assert!(
-            hub_read_spellings(false, cwd, None, Some(&targets))
+            !hub_read_spellings(cwd, None, Some(&targets))
                 .await
                 .is_empty()
         );
+    }
+
+    /// R-46(7): the hub's private check is bounded. Not testable through a real walk (it needs a stalled mount), so
+    /// the bound itself is pinned with a short limit.
+    #[test]
+    fn hub_private_check_is_bounded() {
+        let slow = bounded(std::time::Duration::from_millis(20), || {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        });
+        assert!(slow.is_none());
+        assert_eq!(bounded(std::time::Duration::from_secs(5), || 7), Some(7));
+    }
+
+    /// R-46(6): whether a hub Edit target is resolved is the walk's verdict, as in the local helper. A target the
+    /// symlink resolver cannot finish but the kernel cannot open either (`ok.txt/f.txt` under a file: `ENOTDIR`), or a
+    /// new file in a directory that does not exist yet, is judged like a new file, not refused as unresolved; as a
+    /// single-file edit and as a patch target.
+    #[test]
+    fn hub_edit_of_a_new_file_in_a_new_directory_is_not_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::write(cwd.join("ok.txt"), "x").unwrap();
+        for yolo in [false, true] {
+            for patch in [false, true] {
+                let verdict = |path: &str| {
+                    let targets = [path.to_owned()];
+                    let mut c = ctx(None, cwd, yolo, false);
+                    if patch {
+                        c.patch_targets = &targets;
+                    }
+                    hub_policy_verdict(&AccessKind::Edit(path.to_owned()), &c)
+                };
+                assert_eq!(
+                    verdict("newdir/sub/f.txt"),
+                    verdict("f.txt"),
+                    "yolo {yolo} patch {patch}"
+                );
+                // Under a file the protected floor still fails closed (an ask); the private check no longer refuses.
+                let under_a_file = verdict("ok.txt/f.txt");
+                assert!(
+                    !matches!(&under_a_file, HubPolicyVerdict::Deny(r) if r.contains("could not be resolved")),
+                    "yolo {yolo} patch {patch}: {under_a_file:?}"
+                );
+            }
+        }
+    }
+
+    /// R-46(2): a hub file-tool edit of `.git/config` needs approval even under always-approve; a hub `git config`
+    /// command does not.
+    #[test]
+    fn hub_git_config_edit_is_protected_but_the_command_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
+        std::fs::write(cwd.join(".git/config"), "[core]\n").unwrap();
+        let targets = [".git/config".to_owned()];
+        for patch in [false, true] {
+            let mut c = ctx(None, cwd, true, false);
+            if patch {
+                c.patch_targets = &targets;
+            }
+            let edit = AccessKind::Edit(".git/config".to_owned());
+            assert_ne!(
+                hub_policy_verdict(&edit, &c),
+                HubPolicyVerdict::Allow,
+                "patch {patch}"
+            );
+        }
+        let c = ctx(None, cwd, true, false);
+        assert_eq!(
+            hub_policy_verdict(&AccessKind::Bash("git config user.name x".to_owned()), &c),
+            HubPolicyVerdict::Allow
+        );
+    }
+
+    /// R-56(f): with `blockWritesOutsideWorkingDirectories` on, a hub-routed shell write or Edit outside the working
+    /// folders is refused under always-approve and `bypassPermissions`; the roots stay anchored at the session cwd
+    /// when the call runs in another `workdir`. Writes inside and `git config` are unchanged.
+    #[test]
+    fn r56_hub_strict_denies_outside_writes() {
+        use crate::permission::types::{PermissionConfig, PromptPolicy};
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dunce::canonicalize(dir.path()).unwrap();
+        let mut config = PermissionConfig::new(Vec::new());
+        config.block_writes_outside = true;
+        let guard = hub_outside_guard(&cwd, Some(&config), None).expect("flag on");
+        assert!(hub_outside_guard(&cwd, None, None).is_none());
+        let strict = |v: HubPolicyVerdict| matches!(v, HubPolicyVerdict::Deny(t) if t.contains("blockWritesOutsideWorkingDirectories"));
+        for prompt_policy in [PromptPolicy::Ask, PromptPolicy::Allow] {
+            let mut c = ctx(None, &cwd, true, false);
+            c.prompt_policy = prompt_policy;
+            c.base_prompt_policy = prompt_policy;
+            c.outside = Some(&guard);
+            for access in [
+                AccessKind::Bash("echo bad > /usr/fuigo-r56/victim".to_owned()),
+                AccessKind::Edit("/usr/fuigo-r56/victim".to_owned()),
+            ] {
+                let v = hub_policy_verdict(&access, &c);
+                assert!(strict(v.clone()), "{prompt_policy:?} {access:?}: {v:?}");
+            }
+            for access in [
+                AccessKind::Bash("echo x > out.txt".to_owned()),
+                AccessKind::Bash("git config user.name x".to_owned()),
+                AccessKind::Edit("inside.txt".to_owned()),
+            ] {
+                let v = hub_policy_verdict(&access, &c);
+                assert_eq!(v, HubPolicyVerdict::Allow, "{prompt_policy:?} {access:?}");
+            }
+        }
+        // A `workdir` outside the session folder is judged against the session's roots.
+        let workdir = std::path::Path::new("/usr");
+        let mut c = ctx(None, workdir, true, false);
+        c.outside = Some(&guard);
+        let v = hub_policy_verdict(&AccessKind::Bash("echo bad > victim".to_owned()), &c);
+        assert!(strict(v.clone()), "{v:?}");
+    }
+
+    /// R-56(f) wiring: the flag a trusted project's settings file sets reaches the hub's guard through the resolver
+    /// `hub.rs` uses, and its outside write is refused under always-approve.
+    #[tokio::test]
+    async fn r56_hub_flag_from_settings_reaches_the_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = dunce::canonicalize(tmp.path()).unwrap().join("work");
+        std::fs::create_dir_all(work.join(".claude")).unwrap();
+        git2::Repository::init(&work).unwrap();
+        std::fs::write(
+            work.join(".claude/settings.json"),
+            r#"{"permissions":{"blockWritesOutsideWorkingDirectories":true}}"#,
+        )
+        .unwrap();
+        let _trust = crate::folder_trust::TestFolderTrust::only(&[work.as_path()]);
+        use crate::permission::resolution::resolve_permission_config_with_fallback as resolve;
+        let base = resolve(&work, false).await;
+        let project = resolve(&work, true).await;
+        let guard = hub_outside_guard(&work, base.as_ref(), project.as_ref())
+            .expect("the project flag reaches the hub guard");
+        let mut c = ctx(None, &work, true, false);
+        c.outside = Some(&guard);
+        let v = hub_policy_verdict(
+            &AccessKind::Bash("echo bad > /usr/fuigo-r56/victim".to_owned()),
+            &c,
+        );
+        assert!(
+            matches!(&v, HubPolicyVerdict::Deny(t) if t.contains("blockWritesOutsideWorkingDirectories")),
+            "{v:?}"
+        );
+    }
+
+    /// W-SEC-20: a hub read, search or edit of a process's private files is refused with no policy, even under
+    /// always-approve; an ordinary file is not.
+    #[tokio::test]
+    async fn hub_process_private_files_are_refused_without_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::write(cwd.join("ok.txt"), "x").unwrap();
+        for yolo in [false, true] {
+            for (path, denied) in [
+                ("/proc/self/environ", true),
+                ("/proc/self/cmdline", true),
+                ("/proc/self/cwd/ok.txt", true),
+                ("/proc/self/status", false),
+                ("/proc/self/mounts", false),
+                ("/proc/mounts", false),
+                ("/etc/mtab", false),
+                ("/proc/net/tcp", false),
+                ("ok.txt", false),
+            ] {
+                let targets = crate::permission::types::ReadTargets {
+                    paths: vec![path.to_owned()],
+                    resolution: crate::permission::types::ReadResolution::ModelPath,
+                };
+                let spellings = hub_read_spellings(cwd, None, Some(&targets)).await;
+                let mut c = ctx(None, cwd, yolo, false);
+                c.read_spellings = &spellings;
+                let verdict = hub_policy_verdict(&AccessKind::Read(Some(path.to_owned())), &c);
+                assert_eq!(
+                    matches!(verdict, HubPolicyVerdict::Deny(_)),
+                    denied,
+                    "{path} yolo {yolo}: {verdict:?}"
+                );
+            }
+            let c = ctx(None, cwd, yolo, false);
+            for (root, denied) in [
+                ("/proc/self/environ", true),
+                ("/proc/self/root", true),
+                ("/proc/self", false),
+            ] {
+                let grep = AccessKind::Grep {
+                    path: Some(root.to_owned()),
+                    glob: None,
+                };
+                assert_eq!(
+                    matches!(hub_policy_verdict(&grep, &c), HubPolicyVerdict::Deny(_)),
+                    denied,
+                    "grep {root} yolo {yolo}"
+                );
+            }
+            let edit = AccessKind::Edit("/proc/self/mem".to_owned());
+            assert!(matches!(
+                hub_policy_verdict(&edit, &c),
+                HubPolicyVerdict::Deny(_)
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hub_blocks_local_remote_store_aliases_without_policy() {
+        let Some(home) = fuigo_test_support::env::fresh_process_home(
+            "permission::hub_permission::tests::hub_blocks_local_remote_store_aliases_without_policy",
+        ) else {
+            return;
+        };
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path();
+        for directory in [
+            fuigo_config::REMOTE_PAIRING_DIR,
+            fuigo_config::REMOTE_AUTH_DIR,
+        ] {
+            let path = home.join(directory);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("record"), "synthetic").unwrap();
+            std::os::unix::fs::symlink(path, cwd.join(directory)).unwrap();
+            let target = format!("{directory}/record");
+            for yolo in [false, true] {
+                for access in [
+                    AccessKind::Read(Some(directory.to_owned())),
+                    AccessKind::Read(Some(target.clone())),
+                    AccessKind::Edit(target.clone()),
+                    AccessKind::Grep {
+                        path: Some(directory.to_owned()),
+                        glob: None,
+                    },
+                ] {
+                    let result = hub_policy_verdict(&access, &ctx(None, cwd, yolo, false));
+                    assert!(matches!(result, HubPolicyVerdict::Deny(ref message)
+                        if message.contains("remote-control keys")));
+                }
+                // N9(b): a real patch, judged by its own targets as a hub patch call is.
+                for (label, result) in hub_store_verdicts(&[], &[target.as_str()], cwd, yolo) {
+                    assert!(
+                        matches!(result, HubPolicyVerdict::Deny(ref message)
+                            if message.contains("remote-control keys")),
+                        "yolo {yolo}: {label}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The hub verdict of every native tool call on `files` (read, write, notebook edit, patch) and `dirs` (list,
+    /// search), with each call's accesses, patch targets and read spellings built as the hub builds them.
+    #[cfg(unix)]
+    fn hub_store_verdicts(
+        dirs: &[&str],
+        files: &[&str],
+        cwd: &std::path::Path,
+        yolo: bool,
+    ) -> Vec<(String, HubPolicyVerdict)> {
+        use fuigo_tools::types::ToolInput;
+        let mut inputs: Vec<(String, ToolInput)> = Vec::new();
+        for file in files {
+            inputs.push((
+                format!("read {file}"),
+                ToolInput::ReadFile(
+                    serde_json::from_value(serde_json::json!({ "target_file": file })).unwrap(),
+                ),
+            ));
+            inputs.push((
+                format!("write {file}"),
+                ToolInput::Write(
+                    serde_json::from_value(
+                        serde_json::json!({ "file_path": file, "content": "planted" }),
+                    )
+                    .unwrap(),
+                ),
+            ));
+            inputs.push((
+                format!("notebook {file}.ipynb"),
+                ToolInput::SearchReplace(
+                    serde_json::from_value(serde_json::json!({
+                        "file_path": format!("{file}.ipynb"),
+                        "old_string": "{}",
+                        "new_string": "{\"cells\": []}",
+                    }))
+                    .unwrap(),
+                ),
+            ));
+            inputs.push((
+                format!("patch {file}"),
+                ToolInput::ApplyPatch(
+                    fuigo_tools::implementations::codex::apply_patch::ApplyPatchInput {
+                        patch: format!(
+                            "*** Begin Patch\n*** Add File: {file}\n+planted\n*** End Patch"
+                        ),
+                    },
+                ),
+            ));
+        }
+        for dir in dirs {
+            inputs.push((
+                format!("list {dir}"),
+                ToolInput::ListDir(
+                    fuigo_tools::implementations::fuigo_build::list_dir::ListDirInput {
+                        target_directory: (*dir).to_owned(),
+                    },
+                ),
+            ));
+            inputs.push((
+                format!("grep {dir}"),
+                ToolInput::Grep(
+                    serde_json::from_value(serde_json::json!({ "pattern": "key", "path": dir }))
+                        .unwrap(),
+                ),
+            ));
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut out = Vec::new();
+        for (label, input) in inputs {
+            let patch_targets = match hub_patch_targets(&input) {
+                Some(targets) => targets.expect("the patch parses"),
+                None => Vec::new(),
+            };
+            let reads = crate::permission::types::read_targets_for(&input);
+            let read_spellings = rt.block_on(hub_read_spellings(cwd, None, reads.as_ref()));
+            let accesses = hub_input_accesses(&input);
+            assert!(!accesses.is_empty(), "{label}");
+            for access in accesses {
+                let mut c = ctx(None, cwd, yolo, false);
+                c.patch_targets = &patch_targets;
+                c.read_spellings = &read_spellings;
+                out.push((label.clone(), hub_policy_verdict(&access, &c)));
+            }
+        }
+        out
+    }
+
+    /// R-396 and N9(a): with the case rule of macOS and Windows on, a hub call of every native tool is refused with no
+    /// policy, in every mode, on a case variant of a store that does not exist yet: as written, through a symlink in
+    /// the cwd, and through `..` (lexical, and physical after a link).
+    #[cfg(unix)]
+    #[test]
+    fn hub_blocks_remote_store_case_variants_for_every_tool() {
+        let Some(home) = fuigo_test_support::env::fresh_process_home(
+            "permission::hub_permission::tests::hub_blocks_remote_store_case_variants_for_every_tool",
+        ) else {
+            return;
+        };
+        fuigo_tools::util::read_deny::fold_store_case_for_tests();
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path();
+        std::fs::create_dir(home.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&home, cwd.join("home")).unwrap();
+        std::os::unix::fs::symlink(home.join("sub"), cwd.join("deep")).unwrap();
+        let at_home = |rel: &str| home.join(rel).to_string_lossy().into_owned();
+        let files = [
+            at_home("AUTH-REMOTE/credentials.json"),
+            at_home("REMOTE/host_key"),
+            at_home("sub/../Remote/devices.json"),
+            "home/AUTH-REMOTE/credentials.json".to_owned(),
+            "home/Remote/devices.json".to_owned(),
+            "deep/../REMOTE/host_key".to_owned(),
+        ];
+        let dirs = [
+            at_home("REMOTE"),
+            at_home("sub/../Auth-Remote"),
+            "home/Auth-Remote".to_owned(),
+            "deep/../Remote".to_owned(),
+        ];
+        for name in [
+            "remote",
+            "auth-remote",
+            "REMOTE",
+            "AUTH-REMOTE",
+            "Remote",
+            "Auth-Remote",
+        ] {
+            assert!(!home.join(name).exists(), "{name}");
+        }
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let dirs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        for yolo in [false, true] {
+            for (label, result) in hub_store_verdicts(&dirs, &files, cwd, yolo) {
+                assert!(
+                    matches!(result, HubPolicyVerdict::Deny(ref message)
+                        if message.contains("remote-control keys")),
+                    "yolo {yolo}: {label}: {result:?}"
+                );
+            }
+        }
+    }
+
+    /// R-4: a hub Grep root and a bare hub Read path are judged with symlinks followed, and a single-file Edit in the
+    /// form the edit tools open (`~` is the home), so neither a link nor a `~` folder in the cwd hides `/proc/self`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hub_symlinked_roots_and_model_path_edits_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("a/b/c/d/e/f");
+        std::fs::create_dir_all(cwd.join("~")).unwrap();
+        std::os::unix::fs::symlink("/proc/self/environ", cwd.join("envlink")).unwrap();
+        std::fs::write(cwd.join("ok.txt"), "x").unwrap();
+        let c = ctx(None, &cwd, true, false);
+        let grep = |p: &str| AccessKind::Grep {
+            path: Some(p.to_owned()),
+            glob: None,
+        };
+        let denied =
+            |a: &AccessKind| matches!(hub_policy_verdict(a, &c), HubPolicyVerdict::Deny(_));
+        assert!(denied(&grep("envlink")), "grep envlink");
+        assert!(
+            denied(&AccessKind::Read(Some("envlink".to_owned()))),
+            "read envlink"
+        );
+        let climb = "~/../../../../../proc/self/mem";
+        assert!(denied(&AccessKind::Edit(climb.to_owned())), "edit {climb}");
+        assert!(!denied(&grep("ok.txt")));
+        assert!(!denied(&AccessKind::Read(Some("ok.txt".to_owned()))));
+        assert!(!denied(&AccessKind::Edit("~/new.txt".to_owned())));
+    }
+
+    /// R-27(2) (Astra High): a hub read (listed and bare), grep root and edit through a link is judged at every hop,
+    /// so `key -> /proc/self/fd/N`, whose end is an ordinary (or unlinked) file, is refused even under always-approve.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn hub_links_through_a_process_descriptor_are_refused() {
+        use crate::permission::types::{ReadResolution, ReadTargets};
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dunce::canonicalize(dir.path()).unwrap();
+        let links = crate::permission::gate_preflight::tests::proc_links(&cwd);
+        for (paths, denied) in [(&links.denied, true), (&links.allowed, false)] {
+            for path in paths {
+                let targets = ReadTargets {
+                    paths: vec![path.clone()],
+                    resolution: ReadResolution::ModelPath,
+                };
+                let spellings = hub_read_spellings(&cwd, None, Some(&targets)).await;
+                let mut listed = ctx(None, &cwd, true, false);
+                listed.read_spellings = &spellings;
+                let bare = ctx(None, &cwd, true, false);
+                let read = AccessKind::Read(Some(path.clone()));
+                let grep = AccessKind::Grep {
+                    path: Some(path.clone()),
+                    glob: None,
+                };
+                let edit = AccessKind::Edit(path.clone());
+                for (kind, access, c) in [
+                    ("listed read", &read, &listed),
+                    ("bare read", &read, &bare),
+                    ("grep", &grep, &bare),
+                    ("edit", &edit, &bare),
+                ] {
+                    let verdict = hub_policy_verdict(access, c);
+                    assert_eq!(
+                        matches!(verdict, HubPolicyVerdict::Deny(_)),
+                        denied,
+                        "{kind} {path}: {verdict:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// R-27(2): a hub read the Fuigo reader resolves by a look-alike name to a link is judged at every hop.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn hub_look_alike_name_link_is_refused() {
+        use crate::permission::types::{ReadResolution, ReadTargets};
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dunce::canonicalize(dir.path()).unwrap();
+        let _links = crate::permission::gate_preflight::tests::proc_links(&cwd);
+        let fd = std::fs::read_link(cwd.join("live")).unwrap();
+        std::os::unix::fs::symlink(fd, cwd.join("my\u{202F}key")).unwrap();
+        let targets = ReadTargets {
+            paths: vec!["my key".to_owned()],
+            resolution: ReadResolution::ModelPath,
+        };
+        let spellings = hub_read_spellings(&cwd, None, Some(&targets)).await;
+        let mut c = ctx(None, &cwd, true, false);
+        c.read_spellings = &spellings;
+        let verdict = hub_policy_verdict(&AccessKind::Read(Some("my key".to_owned())), &c);
+        assert!(matches!(verdict, HubPolicyVerdict::Deny(_)), "{verdict:?}");
     }
 
     /// P198 r2: a tool that reads a file but is an `AccessKind::Tool` (an image edit) is judged in the file's spellings.
@@ -2820,7 +3499,7 @@ mod tests {
                 resolution: ReadResolution::ModelPath,
             };
             async move {
-                let spellings = hub_read_spellings(true, cwd, None, Some(&targets)).await;
+                let spellings = hub_read_spellings(cwd, None, Some(&targets)).await;
                 let mut c = ctx(Some(policy_ref), cwd, false, false);
                 c.read_spellings = &spellings;
                 hub_policy_verdict(&AccessKind::Tool("image_edit".to_owned()), &c)
@@ -2834,7 +3513,7 @@ mod tests {
             paths: vec!["ok.png".to_owned()],
             resolution: ReadResolution::ModelPath,
         };
-        let spellings = hub_read_spellings(true, cwd, None, Some(&targets)).await;
+        let spellings = hub_read_spellings(cwd, None, Some(&targets)).await;
         let mut c = ctx(Some(&policy), cwd, false, false);
         c.read_spellings = &spellings;
         assert!(matches!(
@@ -2978,5 +3657,253 @@ mod tests {
             HubPolicyVerdict::Allow,
             "the user's own rule"
         );
+    }
+
+    /// R-145(2): a hub write into another session's folder under `alwaysAllow` (prompt policy Allow) is refused, as the
+    /// local manager refuses it, in a trusted and an untrusted folder; always-approve asks; its own folder is unchanged.
+    #[test]
+    fn sessfence_r145_hub_always_allow_refuses_another_session() {
+        use crate::permission::types::PromptPolicy;
+        let home = fuigo_config::user_fuigo_home().expect("a fuigo home");
+        let sessions = fuigo_config::sessions_root_in(&home);
+        let trusted = tempfile::tempdir().unwrap();
+        let untrusted = tempfile::tempdir().unwrap();
+        let _trust = crate::folder_trust::TestFolderTrust::only(&[trusted.path()]);
+        let other = sessions.join("sessfence-hub-other");
+        let write = AccessKind::Bash(format!("echo x > '{}'", other.join("new.txt").display()));
+        for dir in [trusted.path(), untrusted.path()] {
+            let own = sessions.join(fuigo_config::encode_cwd_dirname(&dir.to_string_lossy()));
+            // R-147(1): a fence hit that also has an older protected reason is refused the same way.
+            let mixed = [
+                format!("echo x > '{}'", other.join("permission.toml").display()),
+                format!(
+                    "printf x > '{}'; rm -rf '{}'",
+                    own.join("permission.toml").display(),
+                    other.join("s1").display()
+                ),
+            ];
+            let own_write = AccessKind::Bash(format!("echo x > '{}'", own.join("n.txt").display()));
+            let mut always_allow = ctx(None, dir, false, true);
+            always_allow.prompt_policy = PromptPolicy::Allow;
+            always_allow.base_prompt_policy = PromptPolicy::Allow;
+            assert!(
+                matches!(
+                    hub_policy_verdict(&write, &always_allow),
+                    HubPolicyVerdict::Deny(_)
+                ),
+                "alwaysAllow refuses a write into another session: {}",
+                dir.display()
+            );
+            for cmd in mixed {
+                assert!(
+                    matches!(
+                        hub_policy_verdict(&AccessKind::Bash(cmd.clone()), &always_allow),
+                        HubPolicyVerdict::Deny(_)
+                    ),
+                    "alwaysAllow refuses a mixed fence hit: {cmd}"
+                );
+            }
+            assert_eq!(
+                hub_policy_verdict(&own_write, &always_allow),
+                HubPolicyVerdict::Allow,
+                "its own folder is unchanged: {}",
+                dir.display()
+            );
+            assert!(
+                matches!(
+                    hub_policy_verdict(&write, &ctx(None, dir, true, true)),
+                    HubPolicyVerdict::Ask(_)
+                ),
+                "always-approve asks: {}",
+                dir.display()
+            );
+        }
+    }
+
+    /// R-147(3) SEC/HUBPARITY: under hub `alwaysAllow` (prompt policy Allow) EVERY protected reason is refused with its
+    /// refusal text, as the local manager refuses it, in a trusted and an untrusted folder; with a prompt it asks. R-148:
+    /// a `read` loop over the fuigo home is a fence hit. Ordinary project commands are unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn hubparity_r147_always_allow_refuses_every_protected_reason() {
+        use crate::permission::ProtectedEditReason as R;
+        use crate::permission::types::PromptPolicy;
+        let home = fuigo_config::user_fuigo_home().expect("a fuigo home");
+        let other = fuigo_config::sessions_root_in(&home).join("hubparity-other");
+        let trusted = tempfile::tempdir().unwrap();
+        let untrusted = tempfile::tempdir().unwrap();
+        let _trust = crate::folder_trust::TestFolderTrust::only(&[trusted.path()]);
+        let rows: Vec<(String, R)> = vec![
+            (
+                "echo x > /home/user/.fuigo/hooks/evil.json".into(),
+                R::HookRoot,
+            ),
+            ("echo x > .git/hooks/pre-commit".into(), R::GitHooks),
+            ("echo x >> /home/user/.ssh/authorized_keys".into(), R::Ssh),
+            ("echo x >> /home/user/.zshrc".into(), R::StartupFile),
+            ("echo x >> /etc/hosts".into(), R::Etc),
+            (
+                "echo x > /home/user/.fuigo/config.toml".into(),
+                R::FuigoConfig,
+            ),
+            ("echo x > .fuigo/sandbox.toml".into(), R::FuigoSandbox),
+            ("echo {} > .claude/settings.json".into(), R::ClaudeSettings),
+            ("echo {} > .cursor/hooks.json".into(), R::CursorHooks),
+            ("echo {} > .mcp.json".into(), R::McpConfig),
+            (
+                "git config core.hooksPath /tmp/evil-hooks".into(),
+                R::Sensitive,
+            ),
+            // Control: a literal fence hit, already refused since SESSFENCE (R-145(2)).
+            (
+                format!("echo x > '{}'", other.join("new.txt").display()),
+                R::OtherSession,
+            ),
+            (
+                "while read d; do rm -rf \"$d\"; done < <(ls -d ~/.fuigo/sessions/*)".into(),
+                R::OtherSession,
+            ),
+            (
+                "ls -d ~/.fuigo/sessions/* | while read -r d; do rm -rf \"$d\"; done".into(),
+                R::OtherSession,
+            ),
+        ];
+        let ordinary = [
+            "ls",
+            "cargo build",
+            "echo ok > out/log.txt",
+            "rm -rf target",
+            "for f in *.rb; do rm \"$f\"; done",
+            "ls | while read f; do rm \"$f\"; done",
+        ];
+        let mut wrong: Vec<String> = Vec::new();
+        for dir in [trusted.path(), untrusted.path()] {
+            let mut always_allow = ctx(None, dir, false, true);
+            always_allow.prompt_policy = PromptPolicy::Allow;
+            always_allow.base_prompt_policy = PromptPolicy::Allow;
+            let mut accesses: Vec<(AccessKind, R)> = rows
+                .iter()
+                .map(|(cmd, r)| (AccessKind::Bash(cmd.clone()), *r))
+                .collect();
+            if dir == trusted.path() {
+                // File-tool edits (folder trust judges only shell commands).
+                accesses.push((
+                    AccessKind::Edit(dir.join(".git/hooks/pre-commit").display().to_string()),
+                    R::GitHooks,
+                ));
+                accesses.push((
+                    AccessKind::Edit("/home/user/.ssh/authorized_keys".into()),
+                    R::Ssh,
+                ));
+            }
+            for (access, reason) in &accesses {
+                let label = format!("{access:?} in {}", dir.display());
+                let class =
+                    crate::permission::manager::hub_protected_target(access, dir, dir, None);
+                if class != Some(*reason) {
+                    wrong.push(format!("reason class {class:?}: {label}"));
+                }
+                let refused = hub_policy_verdict(access, &always_allow);
+                if refused != HubPolicyVerdict::Deny(reason.refusal_text()) {
+                    wrong.push(format!("alwaysAllow gave {refused:?}: {label}"));
+                }
+                let mut dont_ask = ctx(None, dir, false, true);
+                dont_ask.prompt_policy = PromptPolicy::Deny;
+                dont_ask.base_prompt_policy = PromptPolicy::Deny;
+                let denied = hub_policy_verdict(access, &dont_ask);
+                if denied != HubPolicyVerdict::Deny(reason.refusal_text()) {
+                    wrong.push(format!("dontAsk gave {denied:?}: {label}"));
+                }
+                let asked = hub_policy_verdict(access, &ctx(None, dir, false, true));
+                if !matches!(asked, HubPolicyVerdict::Ask(_)) {
+                    wrong.push(format!("a prompt gave {asked:?}: {label}"));
+                }
+            }
+            for cmd in ordinary {
+                let got = hub_policy_verdict(&AccessKind::Bash(cmd.into()), &always_allow);
+                if got != HubPolicyVerdict::Allow {
+                    wrong.push(format!(
+                        "ordinary under alwaysAllow gave {got:?}: {cmd} in {}",
+                        dir.display()
+                    ));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "hub parity mismatches:\n{}",
+            wrong.join("\n")
+        );
+    }
+
+    /// R-147(3): a pinned launch policy file is never the agent's to edit on the hub either, in every mode, as the local
+    /// manager hard-refuses it (`a_pinned_policy_file_is_never_editable`).
+    #[test]
+    fn hubparity_r147_pinned_launch_policy_is_refused_in_every_mode() {
+        use crate::permission::types::PromptPolicy;
+        let dir = tempfile::tempdir().unwrap();
+        let text = "[permission]\nask = [\"Bash(rm *)\"]\n";
+        let file = dir.path().join("hubparity-policy.toml");
+        std::fs::write(&file, text).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        crate::permission::launch_policy::verify_and_pin(
+            &path,
+            Some(&crate::permission::launch_policy::sha256_hex(
+                text.as_bytes(),
+            )),
+        )
+        .unwrap();
+        let refusal = HubPolicyVerdict::Deny(
+            crate::permission::manager::LAUNCH_POLICY_EDIT_REFUSAL.to_owned(),
+        );
+        let home = fuigo_config::user_fuigo_home().expect("a fuigo home");
+        let other = fuigo_config::sessions_root_in(&home).join("hubparity-other");
+        let trusted = tempfile::tempdir().unwrap();
+        let _trust = crate::folder_trust::TestFolderTrust::only(&[trusted.path()]);
+        let mut wrong: Vec<String> = Vec::new();
+        // The overlap rows also hit another session: the pinned policy wins over the fence, as it does locally.
+        for access in [
+            AccessKind::Edit(path.clone()),
+            AccessKind::Bash(format!("echo x > '{path}'")),
+            AccessKind::Bash(format!(
+                "echo x > '{path}'; rm -rf '{}'",
+                other.join("s1").display()
+            )),
+        ] {
+            for folder in [dir.path(), trusted.path()] {
+                for yolo in [false, true] {
+                    for prompt_policy in [
+                        PromptPolicy::Ask,
+                        PromptPolicy::Auto,
+                        PromptPolicy::Allow,
+                        PromptPolicy::Deny,
+                    ] {
+                        let mut c = ctx(None, folder, yolo, true);
+                        c.prompt_policy = prompt_policy;
+                        c.base_prompt_policy = prompt_policy;
+                        let got = hub_policy_verdict(&access, &c);
+                        if got != refusal {
+                            wrong.push(format!(
+                                "{access:?} in {} yolo={yolo} {prompt_policy:?}: {got:?}",
+                                folder.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "launch policy mismatches:\n{}",
+            wrong.join("\n")
+        );
+    }
+
+    /// R-147(3): the fail-closed `Sensitive` refusal says it cannot tell where the command writes, not "protected file".
+    #[test]
+    fn hubparity_sensitive_refusal_text_is_not_a_protected_file() {
+        let text = crate::permission::ProtectedEditReason::Sensitive.refusal_text();
+        assert!(!text.contains("protected file"), "{text}");
+        assert!(text.contains("needs approval"), "{text}");
     }
 }

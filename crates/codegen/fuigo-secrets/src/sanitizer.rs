@@ -2944,6 +2944,10 @@ mod tests {
     /// with the other tests is only held to 30 s, which still fails any quadratic path (hours at this size).
     #[test]
     fn a_one_mib_adversarial_input_is_scanned_in_linear_time() {
+        // These scrub against the registry: a build they cause must not land inside a registry test that counts builds.
+        let _registry = crate::sent_credentials::REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let budget =
             std::time::Duration::from_millis(if cfg!(debug_assertions) { 30_000 } else { 200 });
         let mut texts = vec![
@@ -3095,6 +3099,10 @@ mod tests {
     /// (4 * 10^10 steps).
     #[test]
     fn many_open_values_over_trailing_dots_are_linear() {
+        // These scrub against the registry: a build they cause must not land inside a registry test that counts builds.
+        let _registry = crate::sent_credentials::REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let n = 200_000;
         let text = format!("h:{}{}", "?code=".repeat(n), ".".repeat(n));
         let budget =

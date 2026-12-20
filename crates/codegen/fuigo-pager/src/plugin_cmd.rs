@@ -54,6 +54,12 @@ struct MarketplaceSourceEntry {
     name: String,
     kind: String,
     source: MarketplaceSourceDetail,
+    #[serde(rename = "gitUrl")]
+    git_url: Option<String>,
+    #[serde(rename = "gitRef")]
+    git_ref: Option<String>,
+    /// `user` or `managed`, from the source's provenance. There is no project tier.
+    scope: &'static str,
 }
 
 #[derive(Serialize)]
@@ -70,6 +76,13 @@ impl MarketplaceSourceDetail {
             Self::Local { .. } => "local",
         }
     }
+}
+
+/// `--format` for the marketplace `list`; `--json` stays as the alias of `--format json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ListFormat {
+    Text,
+    Json,
 }
 
 // ── CLI arg definitions ─────────────────────────────────────────────
@@ -167,9 +180,12 @@ pub struct MarketplaceArgs {
 pub enum MarketplaceCommand {
     /// List configured marketplace sources and their plugins
     List {
-        /// Emit machine-readable JSON output.
+        /// Emit machine-readable JSON output (alias of `--format json`).
         #[arg(long)]
         json: bool,
+        /// Output format.
+        #[arg(long, value_enum)]
+        format: Option<ListFormat>,
     },
     /// Add a marketplace source (git URL, GitHub shorthand, or local path)
     Add {
@@ -178,6 +194,9 @@ pub enum MarketplaceCommand {
         /// Skip the reachability probe (e.g. for hosts only reachable on VPN).
         #[arg(long)]
         force: bool,
+        /// Pin a git branch, tag or commit for the source.
+        #[arg(long = "git-ref", value_name = "REF")]
+        git_ref: Option<String>,
     },
     /// Remove a marketplace source and uninstall its plugins
     Remove {
@@ -186,7 +205,7 @@ pub enum MarketplaceCommand {
     },
     /// Refresh marketplace source(s) and sync git caches
     Update {
-        /// Source URL to refresh. Omit to refresh all.
+        /// Source name, git URL or local path to refresh. Omit to refresh all.
         name: Option<String>,
     },
 }
@@ -227,13 +246,14 @@ fn abbreviated_commit(c: Option<&str>) -> &str {
 /// `subject` and `source_arg` may hold text from a project or the command line: both are scrubbed here, so a caller
 /// cannot forget (pass them raw; do not pre-wrap).
 fn trust_prompt(subject: &str, source_arg: &str) -> String {
+    use fuigo_tty_utils::{scrub_unsafe_display_keep_text, untrusted};
     format!(
         "Installing {} requires confirmation.\n\
          Plugins can run hooks, MCP servers, and skills on your machine, so installation needs explicit trust.\n\
          \n\
          To proceed, re-run with --trust:\n  fuigo plugin install {} --trust",
-        fuigo_tty_utils::untrusted(subject),
-        fuigo_tty_utils::untrusted(source_arg)
+        untrusted(scrub_unsafe_display_keep_text(subject)),
+        untrusted(scrub_unsafe_display_keep_text(source_arg))
     )
 }
 
@@ -442,6 +462,7 @@ fn cmd_install(source: &str, trust: bool) -> Result<()> {
                 tracing::warn!("{w}");
             }
             log_plugin_installed(install_kind(!outcome.is_local), true, None);
+            disable_on_engine_mismatch(&outcome.plugin_names);
             fuigo_tty_utils::cli_println!(
                 "Installed {} plugin(s) from {}: {}",
                 outcome.plugin_names.len(),
@@ -506,6 +527,7 @@ fn cmd_install_marketplace(
                 return Ok(());
             }
             log_plugin_installed(install_kind(outcome.source_is_git), true, None);
+            disable_on_engine_mismatch(&outcome.plugin_names);
             if let Some(note) = &outcome.other_copies_note {
                 fuigo_tty_utils::cli_println!("{}", fuigo_tty_utils::untrusted(note));
             }
@@ -526,6 +548,37 @@ fn cmd_install_marketplace(
             );
             bail!("{e}");
         }
+    }
+}
+
+/// Why the installed plugin `name` does not suit this Fuigo (`engines.fuigo`), or `None`.
+fn plugin_engine_mismatch(registry: &InstallRegistry, name: &str) -> Option<String> {
+    let (_, repo, _) = registry.find_plugin(name)?;
+    let root = match repo.plugins.get(name).and_then(|p| p.subdir.as_deref()) {
+        Some(sub) => repo.path.join(sub),
+        None => repo.path.clone(),
+    };
+    let Ok(ManifestLoadResult::Found(manifest)) = load_manifest(&root) else {
+        return None;
+    };
+    manifest.engine_mismatch(fuigo_version::VERSION)
+}
+
+/// A plugin outside its `engines.fuigo` range stays installed but is left disabled, with the reason printed.
+fn disable_on_engine_mismatch(names: &[String]) {
+    let registry = InstallRegistry::load();
+    for name in names {
+        let Some(reason) = plugin_engine_mismatch(&registry, name) else {
+            continue;
+        };
+        if let Err(e) = fuigo_shell::config::add_disabled_plugin(name) {
+            tracing::warn!("failed to disable {name}: {e}");
+        }
+        fuigo_tty_utils::cli_eprintln!(
+            "Warning: plugin \"{0}\" {1}; installed but left disabled. Run `fuigo plugin enable {0}` to use it anyway.",
+            fuigo_tty_utils::untrusted(name),
+            fuigo_tty_utils::untrusted(&reason)
+        );
     }
 }
 
@@ -572,6 +625,7 @@ fn cmd_update(name: Option<&str>) -> Result<()> {
         return Ok(());
     }
 
+    let mut failed = 0;
     for o in &outcomes {
         match o {
             RepoUpdateOutcome::Updated {
@@ -606,6 +660,7 @@ fn cmd_update(name: Option<&str>) -> Result<()> {
                 );
             }
             RepoUpdateOutcome::Failed { repo_key, error } => {
+                failed += 1;
                 fuigo_tty_utils::cli_eprintln!(
                     "{}: update failed: {}",
                     fuigo_tty_utils::untrusted(repo_key),
@@ -613,6 +668,9 @@ fn cmd_update(name: Option<&str>) -> Result<()> {
                 );
             }
         }
+    }
+    if failed > 0 {
+        bail!("{failed} plugin repo(s) failed to update");
     }
     Ok(())
 }
@@ -634,6 +692,13 @@ fn cmd_enable(name: &str) -> Result<()> {
     }
     fuigo_shell::config::add_enabled_plugin(&target)
         .map_err(|e| anyhow::anyhow!("Failed to enable plugin: {e}"))?;
+    if let Some(reason) = plugin_engine_mismatch(&registry, name) {
+        fuigo_tty_utils::cli_eprintln!(
+            "Warning: plugin \"{}\" {}; enabling it anyway.",
+            fuigo_tty_utils::untrusted(name),
+            fuigo_tty_utils::untrusted(&reason)
+        );
+    }
     fuigo_tty_utils::cli_println!("Enabled plugin: {}", fuigo_tty_utils::untrusted(name));
     Ok(())
 }
@@ -828,17 +893,57 @@ async fn run_marketplace(cmd: MarketplaceCommand) -> Result<()> {
     let config = fuigo_shell::config::load_effective_config()
         .ok()
         .unwrap_or(toml::Value::Table(toml::map::Map::new()));
-    let mut sources = fuigo_plugin_marketplace::load_sources(&config);
+    // The layers of the same read (`load_effective_config` records them), so provenance matches what was merged.
+    let managed: Vec<toml::Value> = fuigo_shell::util::config::last_good_config_layers()
+        .map(|l| vec![l.system_managed.clone(), l.managed.clone()])
+        .unwrap_or_default();
+    let managed: Vec<&toml::Value> = managed.iter().collect();
+    let mut sources = fuigo_plugin_marketplace::load_sources_with_tiers(&config, &managed);
     sources.extend(fuigo_plugin_marketplace::load_extra_sources_from_settings(
         &sources,
     ));
 
     match cmd {
-        MarketplaceCommand::List { json } => marketplace_list(&sources, json),
-        MarketplaceCommand::Add { url, force } => marketplace_add(&sources, &url, force),
+        MarketplaceCommand::List { json, format } => {
+            marketplace_list(&sources, json || format == Some(ListFormat::Json))
+        }
+        MarketplaceCommand::Add {
+            url,
+            force,
+            git_ref,
+        } => marketplace_add(&sources, &url, force, git_ref.as_deref()),
         MarketplaceCommand::Remove { source } => marketplace_remove(&sources, &source),
         MarketplaceCommand::Update { name } => marketplace_update(&sources, name.as_deref()),
     }
+}
+
+fn marketplace_entries(
+    sources: &[fuigo_plugin_marketplace::MarketplaceSource],
+) -> Vec<MarketplaceSourceEntry> {
+    sources
+        .iter()
+        .map(|s| {
+            let detail = match &s.kind {
+                SourceKind::Git { url, branch } => MarketplaceSourceDetail::Git {
+                    url: url.clone(),
+                    branch: branch.clone(),
+                },
+                SourceKind::Local { path } => MarketplaceSourceDetail::Local { path: path.clone() },
+            };
+            let (git_url, git_ref) = match &s.kind {
+                SourceKind::Git { url, branch } => (Some(url.clone()), branch.clone()),
+                SourceKind::Local { .. } => (None, None),
+            };
+            MarketplaceSourceEntry {
+                name: s.name.clone(),
+                kind: detail.kind().to_string(),
+                source: detail,
+                git_url,
+                git_ref,
+                scope: s.tier.as_str(),
+            }
+        })
+        .collect()
 }
 
 fn marketplace_list(
@@ -846,25 +951,7 @@ fn marketplace_list(
     json: bool,
 ) -> Result<()> {
     if json {
-        let entries: Vec<MarketplaceSourceEntry> = sources
-            .iter()
-            .map(|s| {
-                let detail = match &s.kind {
-                    SourceKind::Git { url, branch } => MarketplaceSourceDetail::Git {
-                        url: url.clone(),
-                        branch: branch.clone(),
-                    },
-                    SourceKind::Local { path } => {
-                        MarketplaceSourceDetail::Local { path: path.clone() }
-                    }
-                };
-                MarketplaceSourceEntry {
-                    name: s.name.clone(),
-                    kind: detail.kind().to_string(),
-                    source: detail,
-                }
-            })
-            .collect();
+        let entries = marketplace_entries(sources);
         fuigo_tty_utils::cli_println!("{}", serde_json::to_string_pretty(&entries)?);
     } else if sources.is_empty() {
         fuigo_tty_utils::cli_println!(
@@ -891,6 +978,7 @@ pub(crate) fn marketplace_add(
     sources: &[fuigo_plugin_marketplace::MarketplaceSource],
     url: &str,
     force: bool,
+    git_ref: Option<&str>,
 ) -> Result<()> {
     use fuigo_shell::plugin::MarketplaceAddInput;
 
@@ -1016,6 +1104,10 @@ pub(crate) fn marketplace_add(
         match &input {
             MarketplaceAddInput::GitUrl(git_url) => {
                 entry["git"] = toml_edit::value(git_url);
+                // The existing `branch` field holds any git ref (branch, tag or commit).
+                if let Some(r) = git_ref {
+                    entry["branch"] = toml_edit::value(r);
+                }
             }
             MarketplaceAddInput::LocalPath(path) => {
                 entry["path"] = toml_edit::value(path.display().to_string());
@@ -1033,7 +1125,43 @@ pub(crate) fn marketplace_add(
         fuigo_tty_utils::untrusted(&name),
         fuigo_tty_utils::untrusted(&identity)
     );
+    if git_ref.is_some() && matches!(input, MarketplaceAddInput::LocalPath(_)) {
+        fuigo_tty_utils::cli_eprintln!("Warning: --git-ref only applies to git sources; ignored.");
+    }
+    let _ = warn_if_no_plugins(&fuigo_plugin_marketplace::MarketplaceSource {
+        tier: Default::default(),
+        name,
+        kind: match input {
+            MarketplaceAddInput::GitUrl(url) => SourceKind::Git {
+                url,
+                branch: git_ref.map(str::to_owned),
+            },
+            MarketplaceAddInput::LocalPath(path) => SourceKind::Local { path },
+        },
+    });
     Ok(())
+}
+
+/// A source with no plugins is kept (warn, don't refuse); say so and how to remove it.
+fn warn_if_no_plugins(source: &fuigo_plugin_marketplace::MarketplaceSource) -> bool {
+    let Some((root, lease)) = resolve_marketplace_root(source) else {
+        fuigo_tty_utils::cli_eprintln!(
+            "Warning: could not read plugins from \"{}\" now; the source was kept.",
+            fuigo_tty_utils::untrusted(&source.name)
+        );
+        return false;
+    };
+    let empty = fuigo_plugin_marketplace::scan_marketplace(&root)
+        .entries
+        .is_empty();
+    drop(lease);
+    if empty {
+        fuigo_tty_utils::cli_eprintln!(
+            "Warning: \"{0}\" lists no plugins. The source was kept; to remove it run:\n  fuigo plugin marketplace remove {0}",
+            fuigo_tty_utils::untrusted(&source.name)
+        );
+    }
+    empty
 }
 
 /// Read-modify-write the user's `config.toml` through the shared helper
@@ -1211,10 +1339,22 @@ fn marketplace_update_with_cache_root(
     let mut refreshed = 0;
     let mut errors = Vec::new();
     let mut name_matched = false;
+    // Name, git URL or path: the same resolver `remove` uses.
+    let wanted = match name {
+        Some(filter) => match find_removal_source(
+            sources,
+            filter.trim(),
+            &std::env::current_dir().unwrap_or_default(),
+        ) {
+            Ok(found) => Some(source_identity(found)),
+            Err(e) => bail!("{e}"),
+        },
+        None => None,
+    };
 
     for source in sources {
-        if let Some(filter) = name {
-            if source.name != filter {
+        if let Some(id) = &wanted {
+            if source_identity(source) != *id {
                 continue;
             }
             name_matched = true;
@@ -1236,7 +1376,14 @@ fn marketplace_update_with_cache_root(
                     );
                     refreshed += 1;
                 }
-                Err(e) => errors.push(format!("{}: {e}", source.name)),
+                Err(e) => {
+                    fuigo_tty_utils::cli_eprintln!(
+                        "  {}: update failed: {}",
+                        fuigo_tty_utils::untrusted(&source.name),
+                        fuigo_tty_utils::untrusted(&e)
+                    );
+                    errors.push(source.name.clone());
+                }
             }
         }
     }
@@ -1257,10 +1404,10 @@ fn marketplace_update_with_cache_root(
     } else if errors.is_empty() {
         fuigo_tty_utils::cli_println!("Refreshed {refreshed} source(s).");
     } else {
-        fuigo_tty_utils::cli_eprintln!(
-            "Refreshed {refreshed} source(s) with {} error(s): {}",
+        bail!(
+            "Refreshed {refreshed} source(s); {} failed: {}",
             errors.len(),
-            fuigo_tty_utils::untrusted(errors.join("; ")),
+            errors.join(", ")
         );
     }
     Ok(())
@@ -1274,6 +1421,7 @@ mod tests {
     fn removal_fixture() -> Vec<MarketplaceSource> {
         vec![
             MarketplaceSource {
+                tier: Default::default(),
                 name: "jira".into(),
                 kind: SourceKind::Git {
                     url: "https://nova.example.com:4466/mcp/jira".into(),
@@ -1281,6 +1429,7 @@ mod tests {
                 },
             },
             MarketplaceSource {
+                tier: Default::default(),
                 name: "official".into(),
                 kind: SourceKind::Git {
                     url: "https://github.com/fuigo-org/plugin-marketplace.git".into(),
@@ -1288,6 +1437,7 @@ mod tests {
                 },
             },
             MarketplaceSource {
+                tier: Default::default(),
                 name: "local".into(),
                 kind: SourceKind::Local {
                     path: "/tmp/my-marketplace".into(),
@@ -1334,6 +1484,7 @@ mod tests {
     fn find_removal_source_duplicate_names_require_url() {
         let mut sources = removal_fixture();
         sources.push(MarketplaceSource {
+            tier: Default::default(),
             name: "jira".into(),
             kind: SourceKind::Git {
                 url: "https://other.example.com/jira.git".into(),
@@ -1417,6 +1568,7 @@ mod tests {
         let cache_root = tempfile::tempdir().unwrap();
         let url = remote.path().to_string_lossy().to_string();
         let source = MarketplaceSource {
+            tier: Default::default(),
             name: "test-marketplace".into(),
             kind: SourceKind::Git {
                 url: url.clone(),
@@ -1432,6 +1584,153 @@ mod tests {
 
         marketplace_update_with_cache_root(&[source], None, cache_root.path()).unwrap();
         assert_ne!(current_head(&cache_dir), first_head);
+    }
+
+    // ── CLI/E (W-CLI M7) ────────────────────────────────────────────
+
+    /// A git URL that refuses at once: no DNS, no network wait.
+    const DEAD_GIT_URL: &str = "https://127.0.0.1:1/x.git";
+
+    fn config_in(home: &Path) -> toml::Value {
+        let text = std::fs::read_to_string(home.join(fuigo_config::USER_CONFIG_FILENAME)).unwrap();
+        toml::from_str(&text).unwrap()
+    }
+
+    #[test]
+    #[serial_test::serial(FUIGO_HOME)]
+    fn marketplace_add_git_ref_pins() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _h = crate::test_util::EnvVarGuard::set("FUIGO_HOME", home.path());
+        marketplace_add(&[], DEAD_GIT_URL, true, Some("v1.2.3")).unwrap();
+        let v = config_in(home.path());
+        let src = &v["marketplace"]["sources"][0];
+        assert_eq!(src["git"].as_str(), Some(DEAD_GIT_URL));
+        assert_eq!(src["branch"].as_str(), Some("v1.2.3"));
+    }
+
+    #[test]
+    #[serial_test::serial(FUIGO_HOME)]
+    fn marketplace_add_with_no_plugins_warns_and_keeps() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _h = crate::test_util::EnvVarGuard::set("FUIGO_HOME", home.path());
+        let empty = tempfile::tempdir().unwrap();
+        marketplace_add(&[], &empty.path().display().to_string(), false, None).unwrap();
+        let v = config_in(home.path());
+        assert_eq!(v["marketplace"]["sources"].as_array().unwrap().len(), 1);
+        let source = MarketplaceSource {
+            tier: Default::default(),
+            name: "e".into(),
+            kind: SourceKind::Local {
+                path: empty.path().to_path_buf(),
+            },
+        };
+        assert!(warn_if_no_plugins(&source), "an empty source must warn");
+    }
+
+    #[test]
+    fn marketplace_update_failure_exits_1() {
+        let cache = tempfile::tempdir().unwrap();
+        let source = MarketplaceSource {
+            tier: Default::default(),
+            name: "dead".into(),
+            kind: SourceKind::Git {
+                url: DEAD_GIT_URL.into(),
+                branch: None,
+            },
+        };
+        // Matched by name, by URL, and by none: a failed sync is an Err (exit 1) every time.
+        for pick in [None, Some("dead"), Some(DEAD_GIT_URL)] {
+            let err = marketplace_update_with_cache_root(
+                std::slice::from_ref(&source),
+                pick,
+                cache.path(),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("1 failed"), "{err}");
+        }
+    }
+
+    #[test]
+    #[allow(non_snake_case)] // the name W-CLI §8 fixes
+    fn list_format_json_has_gitUrl_gitRef_scope() {
+        let mut sources = removal_fixture();
+        sources[0] = MarketplaceSource {
+            tier: Default::default(),
+            name: "pinned".into(),
+            kind: SourceKind::Git {
+                url: "https://example.com/p.git".into(),
+                branch: Some("v2".into()),
+            },
+        };
+        let v = serde_json::to_value(marketplace_entries(&sources)).unwrap();
+        assert_eq!(v[0]["gitUrl"], "https://example.com/p.git");
+        assert_eq!(v[0]["gitRef"], "v2");
+        assert_eq!(v[0]["scope"], "user");
+        sources[1].tier = fuigo_plugin_marketplace::SourceTier::Managed;
+        let v = serde_json::to_value(marketplace_entries(&sources)).unwrap();
+        assert_eq!(v[1]["scope"], "managed");
+        assert_eq!(v[2]["gitUrl"], serde_json::Value::Null);
+        assert_eq!(v[0]["kind"], "git");
+    }
+
+    #[test]
+    #[serial_test::serial(FUIGO_HOME)]
+    fn git_missing_error_says_install_git() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _h = crate::test_util::EnvVarGuard::set("FUIGO_HOME", home.path());
+        let _g = crate::test_util::EnvVarGuard::set("GIT_BIN_PATH", "/nonexistent/no-git");
+        let err = plugin::install_plugin(DEAD_GIT_URL, Path::new("/"))
+            .err()
+            .expect("no git binary must fail the install");
+        assert!(
+            err.to_string()
+                .contains("git is not installed. Install git, then restart Fuigo."),
+            "{err}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(FUIGO_HOME)]
+    fn engines_mismatch_installs_disabled_with_reason() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _h = crate::test_util::EnvVarGuard::set("FUIGO_HOME", home.path());
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(
+            src.path().join("plugin.json"),
+            r#"{"name":"engine-gated","engines":{"fuigo":">=999.0.0"}}"#,
+        )
+        .unwrap();
+        cmd_install(&src.path().display().to_string(), true).unwrap();
+        // Installed...
+        assert!(
+            InstallRegistry::load()
+                .find_plugin("engine-gated")
+                .is_some()
+        );
+        // ...and left disabled.
+        let v = config_in(home.path());
+        assert!(
+            v.to_string().contains("engine-gated") && v.to_string().contains("disabled"),
+            "{v}"
+        );
+        let reg = InstallRegistry::load();
+        assert!(
+            plugin_engine_mismatch(&reg, "engine-gated")
+                .unwrap()
+                .contains(">=999.0.0")
+        );
     }
 
     fn init_remote_repo(path: &Path) {

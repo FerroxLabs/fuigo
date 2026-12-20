@@ -183,14 +183,71 @@ pub(super) fn parse_exit(
     }
 }
 
+async fn kill_and_release(
+    gateway: &GatewaySender,
+    session_id: &acp::SessionId,
+    id: &acp::TerminalId,
+) {
+    // Together, so a kill the client never answers does not hold back the release.
+    let kill = gateway.send_request(acp::KillTerminalRequest::new(
+        session_id.clone(),
+        id.clone(),
+    ));
+    let _ = futures::future::join(kill, release_terminal(gateway, session_id, id)).await;
+}
+
 /// How long a live `terminal/output` poll of a task snapshot, and then the read of its log file, may each take.
 const LIVE_OUTPUT_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Code Mode batch terminals by owner session. Never locked across a client request.
+#[derive(Default)]
+struct BatchTerminals {
+    next_create: u64,
+    /// `terminal/create` requests the client has not answered; a batch end removes its own.
+    /// The receiver resolves once the create's task has finished, including any late kill and release.
+    creating: HashMap<u64, (Option<String>, tokio::sync::oneshot::Receiver<()>)>,
+    active: HashMap<acp::TerminalId, Option<String>>,
+    /// Ordinary (non-batch) foreground commands in flight, by owner. Kept apart from `active` so a batch end never
+    /// reaches them; only [`AcpTerminalAdapter::kill_foreground_commands_after_batch`] does.
+    foreground: HashMap<acp::TerminalId, Option<String>>,
+    /// Ordinary `terminal/create` requests the client has not answered. Only the create's own task removes an entry; a
+    /// batch end sets [`Fate::Kill`], a normal Stop sets [`Fate::Forget`].
+    foreground_creating: HashMap<u64, ForegroundCreate>,
+}
+
+/// What the answer to an ordinary command's `terminal/create` is to do.
+#[derive(Clone, Copy, PartialEq)]
+enum Fate {
+    /// Remember the command as a foreground command, as when the answer is in time.
+    Keep,
+    /// A batch ended with this turn's create unanswered: kill and release the command once the client answers.
+    Kill,
+    /// A normal Stop: left to the client, as on main. Sends nothing.
+    Forget,
+}
+
+struct ForegroundCreate {
+    owner: Option<String>,
+    fate: Fate,
+    /// Resolves once the create's task has finished, including any late kill and release.
+    finished: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+/// Whether a background command that has not completed holds `id`.
+fn running_task(tasks: &TaskMap, id: &acp::TerminalId) -> bool {
+    tasks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(id.0.as_ref())
+        .is_some_and(|task| !task.completed)
+}
 
 /// Wraps fuigo-shell's ACP gateway to satisfy fuigo-tools' TerminalBackend.
 pub struct AcpTerminalAdapter {
     gateway: GatewaySender,
     session_id: acp::SessionId,
     tasks: TaskMap,
+    batch_terminals: Arc<Mutex<BatchTerminals>>,
 }
 
 impl AcpTerminalAdapter {
@@ -199,6 +256,7 @@ impl AcpTerminalAdapter {
             gateway,
             session_id,
             tasks: Arc::new(Mutex::new(HashMap::new())),
+            batch_terminals: Default::default(),
         }
     }
 
@@ -207,17 +265,252 @@ impl AcpTerminalAdapter {
         command: String,
         request: &TerminalRunRequest,
     ) -> Result<acp::CreateTerminalResponse, ComputerError> {
-        let env = to_env(request)?;
+        let create = self.create_request(command, request)?;
         self.gateway
-            .send_request(
-                acp::CreateTerminalRequest::new(self.session_id.clone(), command)
-                    .args(vec![])
-                    .env(env)
-                    .cwd(Some(request.working_directory.clone()))
-                    .output_byte_limit(Some(request.output_byte_limit as u64)),
-            )
+            .send_request(create)
             .await
             .map_err(|e| ComputerError::io(e.to_string()))
+    }
+
+    fn create_request(
+        &self,
+        command: String,
+        request: &TerminalRunRequest,
+    ) -> Result<acp::CreateTerminalRequest, ComputerError> {
+        Ok(
+            acp::CreateTerminalRequest::new(self.session_id.clone(), command)
+                .args(vec![])
+                .env(to_env(request)?)
+                .cwd(Some(request.working_directory.clone()))
+                .output_byte_limit(Some(request.output_byte_limit as u64)),
+        )
+    }
+
+    async fn create_batch_terminal(
+        &self,
+        command: String,
+        request: &TerminalRunRequest,
+    ) -> Result<acp::CreateTerminalResponse, ComputerError> {
+        let create = self.create_request(command, request)?;
+        let owner = request.owner_session_id.clone();
+        let (answered, finished) = tokio::sync::oneshot::channel::<()>();
+        let key = {
+            let mut terminals = self
+                .batch_terminals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            terminals.next_create += 1;
+            let key = terminals.next_create;
+            terminals.creating.insert(key, (owner.clone(), finished));
+            key
+        };
+        let terminals = self.batch_terminals.clone();
+        let gateway = self.gateway.clone();
+        let session_id = self.session_id.clone();
+        let tasks = self.tasks.clone();
+        // Keep the terminal ID even if the command's waiter is dropped during terminal/create.
+        // A client that never answers keeps this task waiting; it holds only the request and ends with the connection.
+        tokio::spawn(fuigo_acp_lib::PromptScope::inherit(async move {
+            let _answered = answered;
+            let response = gateway
+                .send_request(create)
+                .await
+                .map_err(|error| ComputerError::io(error.to_string()));
+            let busy = response
+                .as_ref()
+                .is_ok_and(|response| running_task(&tasks, &response.terminal_id));
+            let (ended, reused) = {
+                let mut terminals = terminals
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let ended = terminals.creating.remove(&key).is_none();
+                let mut reused = false;
+                if let Ok(response) = &response {
+                    let id = &response.terminal_id;
+                    if !ended {
+                        terminals.active.insert(id.clone(), owner);
+                    } else {
+                        reused = busy
+                            || terminals.active.contains_key(id)
+                            || terminals.foreground.contains_key(id);
+                    }
+                }
+                (ended, reused)
+            };
+            let response = response?;
+            if ended {
+                // The batch ended while the client was creating it: the command must not outlive the batch.
+                // A client that gave the same id to a newer running command is left alone: killing it would kill that one.
+                if !reused {
+                    let _ = tokio::time::timeout(
+                        fuigo_tools::batch::END_BOUND,
+                        kill_and_release(&gateway, &session_id, &response.terminal_id),
+                    )
+                    .await;
+                }
+                return Err(ComputerError::io("the Code Mode batch ended"));
+            }
+            Ok(response)
+        }))
+        .await
+        .map_err(|error| ComputerError::io(error.to_string()))?
+    }
+
+    /// An ordinary command's `terminal/create`. It runs in its own task so that, when the turn is aborted before the
+    /// client answers, the answer is still taken: a batch end then kills and releases the command (see [`Fate`]).
+    /// Without a batch ending, and with Code Mode off, nothing more is sent and Stop behaves as on main: the command
+    /// is left to the client. A client that never answers keeps the task waiting; it ends with the connection.
+    async fn create_foreground_terminal(
+        &self,
+        command: String,
+        request: &TerminalRunRequest,
+    ) -> Result<acp::CreateTerminalResponse, ComputerError> {
+        let create = self.create_request(command, request)?;
+        let owner = request.owner_session_id.clone();
+        let (answered, finished) = tokio::sync::oneshot::channel::<()>();
+        let key = {
+            let mut terminals = self
+                .batch_terminals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            terminals.next_create += 1;
+            let key = terminals.next_create;
+            terminals.foreground_creating.insert(
+                key,
+                ForegroundCreate {
+                    owner: owner.clone(),
+                    fate: Fate::Keep,
+                    finished: Some(finished),
+                },
+            );
+            key
+        };
+        let terminals = self.batch_terminals.clone();
+        let gateway = self.gateway.clone();
+        let session_id = self.session_id.clone();
+        let tasks = self.tasks.clone();
+        tokio::spawn(fuigo_acp_lib::PromptScope::inherit(async move {
+            let _answered = answered;
+            let response = gateway
+                .send_request(create)
+                .await
+                .map_err(|error| ComputerError::io(error.to_string()));
+            let busy = response
+                .as_ref()
+                .is_ok_and(|response| running_task(&tasks, &response.terminal_id));
+            let (fate, reused) = {
+                let mut terminals = terminals
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let fate = terminals
+                    .foreground_creating
+                    .remove(&key)
+                    .map_or(Fate::Forget, |entry| entry.fate);
+                let mut reused = false;
+                if let Ok(response) = &response {
+                    let id = &response.terminal_id;
+                    match fate {
+                        Fate::Keep => {
+                            terminals.foreground.insert(id.clone(), owner);
+                        }
+                        Fate::Kill => {
+                            reused = busy
+                                || terminals.active.contains_key(id)
+                                || terminals.foreground.contains_key(id);
+                        }
+                        Fate::Forget => {}
+                    }
+                }
+                (fate, reused)
+            };
+            let response = response?;
+            if fate == Fate::Kill {
+                // A client that gave the same id to a newer running command is left alone: killing it would kill that one.
+                if !reused {
+                    let _ = tokio::time::timeout(
+                        fuigo_tools::batch::END_BOUND,
+                        kill_and_release(&gateway, &session_id, &response.terminal_id),
+                    )
+                    .await;
+                }
+                return Err(ComputerError::io("the turn was stopped"));
+            }
+            Ok(response)
+        }))
+        .await
+        .map_err(|error| ComputerError::io(error.to_string()))?
+    }
+
+    async fn release_foreground_terminal(&self, id: &acp::TerminalId, batch: bool) {
+        release_terminal(&self.gateway, &self.session_id, id).await;
+        let mut terminals = self
+            .batch_terminals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if batch {
+            terminals.active.remove(id);
+        } else {
+            terminals.foreground.remove(id);
+        }
+    }
+
+    /// Kills and releases `ids` and waits for the creates still in flight, for at most [`fuigo_tools::batch::END_BOUND`];
+    /// past it the requests go on without a waiter.
+    async fn kill_terminals_bounded(
+        &self,
+        ids: Vec<acp::TerminalId>,
+        creating: Vec<tokio::sync::oneshot::Receiver<()>>,
+    ) {
+        let gateway = self.gateway.clone();
+        let session_id = self.session_id.clone();
+        let settled = tokio::spawn(fuigo_acp_lib::PromptScope::inherit(async move {
+            let kills = ids
+                .iter()
+                .map(|id| kill_and_release(&gateway, &session_id, id));
+            futures::future::join(
+                futures::future::join_all(kills),
+                futures::future::join_all(creating),
+            )
+            .await;
+        }));
+        let _ = tokio::time::timeout(fuigo_tools::batch::END_BOUND, settled).await;
+    }
+
+    /// Kills and releases the batch terminals of `owner` (all with `None`), including any the client is still creating.
+    /// Waits at most [`fuigo_tools::batch::END_BOUND`] for the client; past it the requests go on without a waiter.
+    async fn kill_batch_terminals(&self, owner: Option<&str>) {
+        let owned = |session: &Option<String>| owner.is_none() || session.as_deref() == owner;
+        let (ids, creating) = {
+            let mut terminals = self
+                .batch_terminals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ids: Vec<_> = terminals
+                .active
+                .iter()
+                .filter(|(_, session)| owned(session))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &ids {
+                terminals.active.remove(id);
+            }
+            let keys: Vec<_> = terminals
+                .creating
+                .iter()
+                .filter(|(_, (session, _))| owned(session))
+                .map(|(key, _)| *key)
+                .collect();
+            let creating: Vec<_> = keys
+                .into_iter()
+                .filter_map(|key| terminals.creating.remove(&key))
+                .map(|(_, finished)| finished)
+                .collect();
+            (ids, creating)
+        };
+        if ids.is_empty() && creating.is_empty() {
+            return;
+        }
+        self.kill_terminals_bounded(ids, creating).await;
     }
 
     fn terminal_id(&self, task_id: &str) -> acp::TerminalId {
@@ -227,9 +520,18 @@ impl AcpTerminalAdapter {
 
 #[async_trait::async_trait]
 impl TerminalBackend for AcpTerminalAdapter {
+    fn runs_on_client(&self) -> bool {
+        true
+    }
+
     async fn run(&self, request: TerminalRunRequest) -> Result<TerminalRunResult, ComputerError> {
         let command = wrap_command(&request.command)?;
-        let create_res = self.create_terminal(command, &request).await?;
+        let batch = fuigo_tools::batch::FOREGROUND_ONLY.try_with(|_| ()).is_ok();
+        let create_res = if batch {
+            self.create_batch_terminal(command, &request).await?
+        } else {
+            self.create_foreground_terminal(command, &request).await?
+        };
 
         let timed_out = match tokio::time::timeout(
             request.timeout,
@@ -243,7 +545,8 @@ impl TerminalBackend for AcpTerminalAdapter {
         {
             Ok(Ok(_)) => false,
             Ok(Err(e)) => {
-                release_terminal(&self.gateway, &self.session_id, &create_res.terminal_id).await;
+                self.release_foreground_terminal(&create_res.terminal_id, batch)
+                    .await;
                 return Err(ComputerError::io(e.to_string()));
             }
             Err(_) => {
@@ -268,12 +571,14 @@ impl TerminalBackend for AcpTerminalAdapter {
         {
             Ok(output) => output,
             Err(e) => {
-                release_terminal(&self.gateway, &self.session_id, &create_res.terminal_id).await;
+                self.release_foreground_terminal(&create_res.terminal_id, batch)
+                    .await;
                 return Err(ComputerError::io(e.to_string()));
             }
         };
 
-        release_terminal(&self.gateway, &self.session_id, &create_res.terminal_id).await;
+        self.release_foreground_terminal(&create_res.terminal_id, batch)
+            .await;
 
         let (exit_code, signal) = parse_exit(&output.exit_status);
         let total_bytes = output.output.len();
@@ -289,6 +594,7 @@ impl TerminalBackend for AcpTerminalAdapter {
         }
 
         Ok(TerminalRunResult {
+            cwd_after: None,
             combined_output: output.output,
             exit_code,
             truncated: output.truncated,
@@ -689,8 +995,76 @@ impl TerminalBackend for AcpTerminalAdapter {
     }
 
     async fn kill_foreground_commands(&self) {
+        // Forgotten, not killed: a normal Stop leaves a client terminal's ordinary command to the client, as on main.
+        {
+            let mut terminals = self
+                .batch_terminals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            terminals.foreground.clear();
+            for create in terminals.foreground_creating.values_mut() {
+                if create.fate == Fate::Keep {
+                    create.fate = Fate::Forget;
+                }
+            }
+        }
+        self.kill_batch_terminals(None).await;
         let session_id = self.session_id.0.to_string();
         crate::kill_and_release_all_for_session(&session_id).await;
+    }
+
+    async fn settle_foreground_commands_by_owner(&self, owner_session_id: &str) {
+        self.kill_batch_terminals(Some(owner_session_id)).await;
+    }
+
+    async fn kill_foreground_commands_by_owner(&self, owner_session_id: &str) {
+        // A subagent's normal Stop: forgotten, not killed, as on main; only a batch end's owner kill reaches them.
+        let mut terminals = self
+            .batch_terminals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        terminals
+            .foreground
+            .retain(|_, owner| owner.as_deref() != Some(owner_session_id));
+        for create in terminals.foreground_creating.values_mut() {
+            if create.fate == Fate::Keep && create.owner.as_deref() == Some(owner_session_id) {
+                create.fate = Fate::Forget;
+            }
+        }
+    }
+
+    async fn kill_foreground_commands_after_batch(&self, owner_session_id: &str) {
+        let (ids, creating) = {
+            let mut terminals = self
+                .batch_terminals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ids: Vec<_> = terminals
+                .foreground
+                .iter()
+                .filter(|(_, owner)| owner.as_deref() == Some(owner_session_id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &ids {
+                terminals.foreground.remove(id);
+            }
+            // Creates still unanswered: the create's task kills and releases the command when the answer comes.
+            let creating: Vec<_> = terminals
+                .foreground_creating
+                .values_mut()
+                .filter(|create| {
+                    create.fate == Fate::Keep && create.owner.as_deref() == Some(owner_session_id)
+                })
+                .filter_map(|create| {
+                    create.fate = Fate::Kill;
+                    create.finished.take()
+                })
+                .collect();
+            (ids, creating)
+        };
+        if !ids.is_empty() || !creating.is_empty() {
+            self.kill_terminals_bounded(ids, creating).await;
+        }
     }
 }
 

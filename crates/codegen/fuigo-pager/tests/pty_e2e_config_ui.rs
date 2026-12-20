@@ -7,8 +7,10 @@
 #[path = "pty_e2e/common.rs"]
 mod common;
 
-#[path = "pty_e2e/a_sign_in_beside_a_saved_key_uses_its_list.rs"]
-mod a_sign_in_beside_a_saved_key_uses_its_list;
+#[path = "pty_e2e/a_picked_model_runs_the_next_start.rs"]
+mod a_picked_model_runs_the_next_start;
+#[path = "pty_e2e/a_second_credential_beside_a_saved_key_uses_its_list.rs"]
+mod a_second_credential_beside_a_saved_key_uses_its_list;
 #[path = "pty_e2e/agent_type_mismatch_modal_on_model_switch.rs"]
 mod agent_type_mismatch_modal_on_model_switch;
 #[path = "pty_e2e/agent_type_mismatch_no_keeps_current_session.rs"]

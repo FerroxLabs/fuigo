@@ -100,7 +100,9 @@ async fn create_test_actor_with_memory(
         finalization_gate: Default::default(),
         pending_inputs: VecDeque::new(),
         edit_holds: HashMap::new(),
+        withdrawn_ids: Vec::new(),
         pending_notifications: Vec::new(),
+        scheduled_file_reminders: Default::default(),
         notifications_suppressed: false,
         rewindable: false,
         front_message_committed: false,
@@ -128,6 +130,7 @@ async fn create_test_actor_with_memory(
             reasoning_effort: None,
             stream_tool_calls: None,
             mtls_cert_dir: None,
+            prompt_cache_ttl: None,
             rate_limit_retry_threshold: None,
             reasoning_summary: None,
         },
@@ -155,6 +158,7 @@ async fn create_test_actor_with_memory(
         )),
         transient_episode_start: std::cell::Cell::new(None),
         status_wake: Default::default(),
+        me: std::sync::Weak::new(),
         session_info: SessionInfo {
             id: acp::SessionId::new("test-memory"),
             cwd: cwd.as_str().to_string(),
@@ -179,6 +183,7 @@ async fn create_test_actor_with_memory(
         mcp_strategy: std::cell::Cell::new(McpInitStrategy::Blocking),
         delivery_tools: std::cell::RefCell::new(Vec::new()),
         attach_non_interactive: std::rc::Rc::new(std::cell::Cell::new(false)),
+        commands_on_client: false,
         chat_state_handle,
         unattributed_background_usage: std::sync::atomic::AtomicBool::new(false),
         turn_thought_text_emitted: std::sync::atomic::AtomicBool::new(false),
@@ -199,22 +204,29 @@ async fn create_test_actor_with_memory(
         file_state_tracker: Arc::new(FileStateTracker::new()),
         rewind_pending_prompt: std::sync::Mutex::new(None),
         startup_hints: StartupHints::default(),
+        permission_mode_order: Default::default(),
         forked_tool_override: None,
         compaction: crate::session::compaction_config::CompactionConfig {
             threshold_percent: std::cell::Cell::new(threshold_percent),
+            threshold_source: std::cell::RefCell::new(threshold_percent.into()),
             force_compact: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             context_window_override: None,
             context_window_selection: Default::default(),
             count: std::sync::atomic::AtomicU64::new(0),
             auto_compact_suppressed: std::sync::atomic::AtomicU8::new(0),
             overflow_compactions_since_response: std::cell::Cell::new(0),
+            ineffective: Default::default(),
+            size_refused: Default::default(),
             previous_model: std::cell::Cell::new(None),
             compaction_mode: fuigo_chat_state::CompactionMode::Transcript,
             verbatim_input: true,
             tool_choice: crate::util::config::CompactionToolChoice::Auto,
             prefire: crate::session::compaction_config::PrefireState::default(),
             prefix_released: std::sync::atomic::AtomicBool::new(false),
-            validation_tokens_before: std::sync::atomic::AtomicU64::new(0),
+            density: Default::default(),
+            flux_cap: Default::default(),
+            cut_notice: Default::default(),
+            idle: Default::default(),
             cancel: Default::default(),
         },
         memory: crate::session::memory_state::SessionMemory {
@@ -333,15 +345,18 @@ async fn create_test_actor_with_memory(
         head_holder_owed: std::cell::Cell::new(false),
         trust_reply_wait_armed: std::cell::Cell::new(false),
         start_reserved: std::rc::Rc::new(std::cell::Cell::new(false)),
+        plan_restore_holds: std::cell::Cell::new(0),
         owns_permission_manager: true,
         extension_registry: fuigo_agent_lifecycle::LocalExtensionRegistry::default(),
         last_announced_local_date: std::cell::Cell::new(chrono::Local::now().date_naive()),
         prefix_carries_fallback_date: std::cell::Cell::new(false),
         last_search_prompt_index: std::sync::atomic::AtomicI64::new(-1),
         last_api_request_at: std::sync::atomic::AtomicI64::new(0),
+        hook_watch: Default::default(),
         hook_registry: std::cell::RefCell::new(None),
         hook_registry_live: Default::default(),
         plugin_registry_live: Default::default(),
+        mcp_merge: Default::default(),
         scheduler_handle_live: Default::default(),
         turn_report: Default::default(),
         session_start_context: Default::default(),
@@ -365,9 +380,11 @@ async fn create_test_actor_with_memory(
         title_refresh_task: std::cell::RefCell::new(None),
         title_refresh_generation: std::cell::Cell::new(0),
         next_title_refresh_idx: std::cell::Cell::new(0),
-        turn_summary_enabled: false,
-        title_refresh_enabled: false,
+        turn_summary_enabled: crate::session::post_turn_display::PostTurnGate::Off,
+        title_refresh_enabled: crate::session::post_turn_display::PostTurnGate::Off,
         last_sent_tool_specs: std::cell::RefCell::new(None),
+        code_mode: Default::default(),
+        last_switch_auto: std::cell::Cell::new(false),
         session_turn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         streaming_turn_capture: parking_lot::Mutex::new(StreamingTurnCapture::default()),
         turn_stream_drained: parking_lot::Mutex::new(std::collections::HashMap::new()),
@@ -432,6 +449,7 @@ async fn test_force_compact_triggers_below_threshold() {
                 "force_compact should trigger at any usage"
             );
             let info = result.unwrap();
+            let info = info.trigger;
             assert_eq!(info.tokens_used, 10_000);
             assert!(
                 !actor
@@ -895,7 +913,7 @@ async fn p150_dream_slash_command_reports_when_it_cannot_run() {
                 let actor = std::sync::Arc::new(actor);
 
                 let _ = actor
-                    .execute_builtin_slash_command(BuiltinAction::Dream)
+                    .execute_builtin_slash_command(BuiltinAction::Dream, None)
                     .await;
 
                 let transcript = seen.borrow().join("\n");

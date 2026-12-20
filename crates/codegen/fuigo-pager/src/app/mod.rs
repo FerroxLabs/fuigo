@@ -35,6 +35,8 @@ mod dispatch;
 /// Display-refresh probe + motion cadence + terminal telemetry at startup.
 mod display_refresh_startup;
 mod effects;
+#[cfg(test)]
+pub(crate) use effects::fetch_working_diff;
 pub(crate) mod error_display;
 pub(crate) mod prompt_ack;
 pub mod roster;
@@ -46,6 +48,11 @@ mod status_line_policy;
 pub mod subagent;
 pub mod subscription;
 mod x10_filter;
+pub(crate) use dispatch::submit_voice_turn;
+pub(crate) use dispatch::{
+    answer_front_permission, cancel_session, create_session_from, enqueue_user_prompt,
+    keep_session_a_phone_used, runs_locally, stop_session,
+};
 pub(crate) use effects::sanitize_user_error;
 pub(crate) mod event_loop;
 mod event_loop_stall;
@@ -473,6 +480,9 @@ pub(crate) struct ExitSummary {
 /// Policy here means local `use_leader = false`, or remote `leader_mode` fetched as `false`.
 /// Unknown remote state (`None` / prefetch timeout), the default, `--no-leader`, and ineligibility are `None`.
 /// Never reclaim a leader on an unknown signal.
+///
+/// A config overlay with `permission.deny` counts as `--no-leader`: a leader judges tools by its own environment, so the
+/// client's denies would not hold there.
 pub fn resolve_leader_mode<'p>(
     leader_flag: bool,
     no_leader_flag: bool,
@@ -481,15 +491,30 @@ pub fn resolve_leader_mode<'p>(
     eligible: bool,
     requested_confinement: Option<&'p str>,
 ) -> LeaderMode<'p> {
+    let overlay_denies = overlay_denies_need_no_leader();
+    if let Some(why) = overlay_denies
+        .as_ref()
+        .filter(|_| leader_flag && !no_leader_flag)
+    {
+        fuigo_tty_utils::cli_eprintln!("fuigo: --leader is ignored because {why}");
+    }
     resolve_leader_mode_inner(
         leader_flag,
-        no_leader_flag,
+        no_leader_flag || overlay_denies.is_some(),
         raw_config,
         _remote_settings,
         eligible,
         requested_confinement,
         fuigo_workspace::permission::launch_policy::has_process_policy(),
     )
+}
+
+/// Why the config overlay keeps this process out of a shared leader, if it does.
+pub fn overlay_denies_need_no_leader() -> Option<String> {
+    let source = fuigo_config::overlay_denies().first()?.source;
+    Some(format!(
+        "{source} carries permission.deny rules, which a shared leader would not apply"
+    ))
 }
 
 /// [`resolve_leader_mode`] with the launch-policy state given (1.0.36 item a, R2): a process launch policy means
@@ -736,6 +761,28 @@ async fn bounded_connect(
             })
         }
     }
+}
+/// How long terminal set-up waits for its own output to reach the terminal.
+const SET_UP_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Run `connect` while `init` blocks another thread on the terminal's replies. Returns when both are done, or at once
+/// when the terminal could not start.
+async fn connect_during<C, T>(
+    connect: impl std::future::Future<Output = C>,
+    init: tokio::task::JoinHandle<io::Result<T>>,
+) -> io::Result<(T, C)> {
+    tokio::try_join!(
+        async {
+            match init.await {
+                Ok(ready) => ready,
+                Err(error) => match error.try_into_panic() {
+                    Ok(panic) => std::panic::resume_unwind(panic),
+                    Err(error) => Err(io::Error::other(error)),
+                },
+            }
+        },
+        async { Ok(connect.await) },
+    )
 }
 /// Main entry point: connect to agent, init terminal, run event loop, restore.
 ///
@@ -993,13 +1040,14 @@ pub async fn run(
             &args.allow_rules,
             &args.deny_rules,
         ),
-        cli_tools: crate::headless::parse_comma_list(args.cli_tools.as_deref()),
-        cli_disallowed_tools: crate::headless::parse_comma_list(
-            args.cli_disallowed_tools.as_deref(),
-        ),
+        cli_tools: crate::headless::parse_comma_list(Some(&args.cli_tools.join(","))),
+        cli_disallowed_tools: crate::headless::parse_comma_list(Some(
+            &args.cli_disallowed_tools.join(","),
+        )),
         default_yolo_mode: launch_yolo.yolo,
         default_auto_mode: launch_auto && !launch_yolo.yolo,
         status_line: false,
+        inline_image_previews: false,
     };
     let mut config_watcher = crate::appearance::ConfigWatcher::start().await?;
     let alt_screen_config_mode = config_watcher.current().alt_screen;
@@ -1032,9 +1080,12 @@ pub async fn run(
         Ordering::Release,
     );
     let minimal = screen_mode.is_minimal();
-    connect_flags.status_line = event_loop::load_initial_ui_config()
-        .status_line
-        .reserves_a_row();
+    connect_flags.status_line = status_line_policy::reserves_a_row_with_admin(
+        &event_loop::load_initial_ui_config().status_line,
+    );
+    // R-449: read before the screen-mode globals are installed, so minimal is excluded by the mode itself.
+    connect_flags.inline_image_previews =
+        !minimal && crate::terminal::image::scrollback_inline_overlay_active();
     let relaunched_into_minimal = screen_mode_override == Some(ScreenMode::Minimal);
     let relaunched_into_fullscreen = screen_mode_override == Some(ScreenMode::Fullscreen);
     tracing::info!(
@@ -1061,27 +1112,6 @@ pub async fn run(
     let (frame_tx, writer_sync, writer_event_rx, writer_thread) =
         crate::render::draw::spawn_writer_thread();
     let cursor_blink = event_loop::load_initial_ui_config().cursor_blink;
-    let TerminalInit {
-        mut terminal,
-        screen_mode,
-        startup_typeahead,
-    } = init_terminal(
-        screen_mode,
-        minimal_live_rows,
-        relaunched_into_minimal,
-        frame_tx,
-        writer_sync,
-        cursor_blink,
-    )?;
-    MINIMAL_SHOW_SWITCH_BACK_TO_FULLSCREEN.store(
-        relaunched_into_minimal && screen_mode.is_minimal(),
-        Ordering::Release,
-    );
-    apply_screen_mode_globals(screen_mode);
-    finish_theme_after_probe(minimal, screen_mode);
-    if let Some(ref t) = session_title {
-        set_terminal_title(t);
-    }
     let connect_ui_timeout_env = std::env::var(connect_timeout::CONNECT_UI_TIMEOUT_ENV).ok();
     let connect_ui_timeout = connect_timeout::resolve(connect_ui_timeout_env.as_deref());
     if let Some(raw) = connect_ui_timeout_env {
@@ -1113,46 +1143,105 @@ pub async fn run(
     let pending_startup = fuigo_telemetry::startup::PendingStartup::new();
     let timer = fuigo_telemetry::startup::begin(crate::acp::Owner::Client);
     let primary_started = std::time::Instant::now();
-    let connect_result = bounded_connect(
-        &cancel,
-        connect_ui_timeout,
-        primary_target,
-        startup_failure::ConnectAttempt::First,
-        &timer,
-        async {
-            if use_leader {
-                crate::acp::connect_via_leader(&cancel, connect_flags, &raw_config).await
-            } else {
-                crate::acp::connect(&cancel, connect_flags).await
+    // Boxed, here and below: passed by value these futures overflow the main thread's stack in a debug build
+    let connect = Box::pin(async {
+        let connect_result = bounded_connect(
+            &cancel,
+            connect_ui_timeout,
+            primary_target,
+            startup_failure::ConnectAttempt::First,
+            &timer,
+            Box::pin(async {
+                if use_leader {
+                    crate::acp::connect_via_leader(&cancel, connect_flags, &raw_config).await
+                } else {
+                    crate::acp::connect(&cancel, connect_flags).await
+                }
+            }),
+        )
+        .await;
+        match (connect_result, fallback_flags) {
+            // `fallback_flags` is `Some` exactly when `use_leader` is set.
+            (Err(f), Some(flags)) if !cancel.is_cancelled() => {
+                tracing::warn!(error = %f.error, "leader connect failed; falling back to embedded agent");
+                timer.emit_telemetry(primary_target, f.outcome, f.timeout_secs, false);
+                let timer = fuigo_telemetry::startup::begin(crate::acp::Owner::Client);
+                let target = crate::acp::AgentKind::Embedded;
+                let fallback = bounded_connect(
+                    &cancel,
+                    connect_ui_timeout,
+                    target,
+                    startup_failure::ConnectAttempt::AfterFallback(
+                        startup_failure::EarlierAttempt {
+                            target: primary_target,
+                            wait: primary_started.elapsed(),
+                            outcome: f.outcome,
+                            longest_step: f.longest_step,
+                        },
+                    ),
+                    &timer,
+                    Box::pin(async { crate::acp::connect(&cancel, flags).await }),
+                )
+                .await;
+                (fallback, true, timer, target)
             }
-        },
-    )
-    .await;
-    let (connect_result, embedded_fallback, timer, connect_target) = match connect_result {
-        Err(f) if use_leader && !cancel.is_cancelled() => {
-            tracing::warn!(error = %f.error, "leader connect failed; falling back to embedded agent");
-            timer.emit_telemetry(primary_target, f.outcome, f.timeout_secs, false);
-            let flags = fallback_flags.expect("set on the use_leader path");
-            let timer = fuigo_telemetry::startup::begin(crate::acp::Owner::Client);
-            let target = crate::acp::AgentKind::Embedded;
-            let fallback = bounded_connect(
-                &cancel,
-                connect_ui_timeout,
-                target,
-                startup_failure::ConnectAttempt::AfterFallback(startup_failure::EarlierAttempt {
-                    target: primary_target,
-                    wait: primary_started.elapsed(),
-                    outcome: f.outcome,
-                    longest_step: f.longest_step,
-                }),
-                &timer,
-                async { crate::acp::connect(&cancel, flags).await },
-            )
-            .await;
-            (fallback, true, timer, target)
+            (other, _) => (other, false, timer, primary_target),
         }
-        other => (other, false, timer, primary_target),
+    });
+    // The terminal's probes can take seconds on a slow terminal, so the agent starts meanwhile (W-TUI-49). A failed
+    // connect is still handled below, with the terminal ready to be restored.
+    let set_up_sync = writer_sync.clone();
+    let set_up = tokio::task::spawn_blocking(move || {
+        let init = init_terminal(
+            screen_mode,
+            minimal_live_rows,
+            relaunched_into_minimal,
+            frame_tx,
+            set_up_sync.clone(),
+            cursor_blink,
+        )?;
+        MINIMAL_SHOW_SWITCH_BACK_TO_FULLSCREEN.store(
+            relaunched_into_minimal && init.screen_mode.is_minimal(),
+            Ordering::Release,
+        );
+        apply_screen_mode_globals(init.screen_mode);
+        finish_theme_after_probe(minimal, init.screen_mode);
+        if let Some(ref t) = session_title {
+            set_terminal_title(t);
+        }
+        let drained = set_up_sync.wait_drained(SET_UP_FLUSH_WAIT);
+        Ok((
+            init,
+            matches!(drained, Ok(crate::render::draw::WriterDrain::Drained)),
+        ))
+    });
+    let set_up_task = set_up.abort_handle();
+    let started = connect_during(connect, set_up).await;
+    let (
+        (
+            TerminalInit {
+                mut terminal,
+                screen_mode,
+                startup_typeahead,
+            },
+            set_up_flushed,
+        ),
+        (connect_result, embedded_fallback, timer, connect_target),
+    ) = match started {
+        Ok(started) => started,
+        Err(error) => {
+            pending_startup.abandon();
+            cancel.cancel();
+            return Err(error.into());
+        }
     };
+    if set_up_flushed {
+        // An inline viewport writes while it is set up; from here on only this thread does
+        writer_sync.hand_over_producer(set_up_task.is_finished());
+    } else {
+        // Not worth failing a start: the queue keeps its order. The guard stays on, and is debug only.
+        tracing::warn!("the terminal did not read its set-up output in time");
+    }
     let mut connection = match connect_result {
         Ok(conn) => {
             tracing::info!(
@@ -1313,6 +1402,63 @@ fn end_process_after_restore() {
 
 #[cfg(not(windows))]
 fn end_process_after_restore() {}
+
+#[cfg(test)]
+mod connect_during_tests {
+    use super::connect_during;
+    use std::sync::mpsc::{Receiver, channel};
+    use std::time::Duration;
+    use tokio::task::spawn_blocking;
+
+    /// A terminal that is ready once `rx` fires, and gives up after 5 s.
+    fn slow_terminal(rx: Receiver<()>) -> impl FnOnce() -> std::io::Result<&'static str> {
+        move || {
+            rx.recv_timeout(Duration::from_secs(5))
+                .map(|()| "terminal")
+                .map_err(std::io::Error::other)
+        }
+    }
+
+    /// W-TUI-49: the connect makes progress before the terminal's first probe reply, on a runtime with one thread too.
+    #[tokio::test]
+    async fn w_tui_49_the_connect_runs_while_the_terminal_probes_wait() {
+        let (tx, rx) = channel();
+        let connect = async move {
+            tokio::task::yield_now().await;
+            tx.send(()).unwrap();
+            "agent"
+        };
+        let both = connect_during(connect, spawn_blocking(slow_terminal(rx))).await;
+        assert_eq!(both.unwrap(), ("terminal", "agent"));
+    }
+
+    /// A connect that fails first still waits for the terminal, so its error is printed on a restored one.
+    #[tokio::test]
+    async fn w_tui_49_a_failed_connect_waits_for_the_terminal() {
+        let (tx, rx) = channel();
+        let connect = async {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                tx.send(()).unwrap();
+            });
+            Err::<(), _>("refused")
+        };
+        let both = connect_during(connect, spawn_blocking(slow_terminal(rx))).await;
+        assert_eq!(both.unwrap(), ("terminal", Err("refused")));
+    }
+
+    /// A terminal that cannot start ends the run at once, not when the connect is done.
+    #[tokio::test]
+    async fn w_tui_49_a_failed_terminal_does_not_wait_for_the_connect() {
+        let connect = std::future::pending::<()>();
+        let no_terminal = || std::io::Result::<()>::Err(std::io::Error::other("no terminal"));
+        let both = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_during(connect, spawn_blocking(no_terminal)),
+        );
+        assert!(both.await.expect("ends at once").is_err());
+    }
+}
 
 #[cfg(test)]
 mod exit_code_tests {
@@ -1983,7 +2129,7 @@ mod tests {
 
         assert_eq!(
             terminal_title_string("evil\x07\x1b]52;c;payload\x07title"),
-            "evil]52;c;payloadtitle - fuigo"
+            "eviltitle - fuigo"
         );
         assert_eq!(terminal_title_string("\x07\x1b\x00"), "fuigo");
         assert_eq!(terminal_title_string(""), "fuigo");
@@ -2539,7 +2685,7 @@ mod tests {
             vec![
                 "Fuigo TUI",
                 "",
-                "Usage: fuigo [OPTIONS] [PROMPT] [COMMAND]",
+                "Usage: fuigo [OPTIONS] [PROMPT]... [COMMAND]",
                 "",
                 "Arguments:",
             ]
@@ -2659,10 +2805,7 @@ mod tests {
                 .any(|c| c.is_control() || fuigo_tty_utils::is_unsafe_display_char(c)),
             "no control byte in the note: {text:?}"
         );
-        assert!(
-            body.contains("]52;c;c3RvbGVu") && body.contains("[2J"),
-            "visible, inert: {text:?}"
-        );
+        assert!(body.contains("' note: fake note: forged'"), "{text:?}");
     }
 
     /// P181 (S5, M1, d): the sandbox note's quoted profile cannot contain its own closing quote.
@@ -2707,8 +2850,10 @@ mod tests {
                 .any(|c| c != '\n' && fuigo_tty_utils::is_unsafe_display_char(c)),
             "{out:?}"
         );
-        assert!(out.contains("ti ]0;owned tle\n"), "{out:?}");
-        assert!(out.contains("> pro 31mmpt next\n"), "{out:?}");
+        assert!(
+            out.contains("\ntitle\n> prompt next\n  response\n"),
+            "{out:?}"
+        );
         assert!(out.contains("sess%1B]0;x%07-abc"), "{out:?}");
     }
     #[test]

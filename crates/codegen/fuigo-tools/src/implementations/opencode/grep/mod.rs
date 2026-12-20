@@ -233,7 +233,7 @@ impl fuigo_tool_runtime::Tool for GrepTool {
         // below (one matcher: the policy's). Cost: ripgrep still reads denied files.
         let mut result_filter = crate::util::rg_json::RgJsonStream::new(
             crate::util::rg_json::RgJsonMode::Pipe,
-            crate::util::read_deny::ResultFilter::new(&search_cwd, &deny_read_globs),
+            crate::util::read_deny::ResultFilter::new(&search_cwd, &search_path, &deny_read_globs),
         );
         // The gate, evaluated once: a read rule applies (the deny list is non-empty) and the search path is a directory.
         // An explicit FILE is searched by the text form (a denied one was refused above), so its binary-file notice and
@@ -1227,6 +1227,28 @@ mod tests {
     async fn read_rules_follow_the_policy_matcher() {
         crate::util::read_deny::fixture::check_grep(|cwd, path, deny| async move {
             oc_grep_text(cwd, path, Some(deny)).await
+        })
+        .await;
+    }
+
+    /// W-SEC-20: a search rooted at `/proc`, at a symlink to it, or over a workspace linking into it returns no process
+    /// private file, with no rules.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_proc_root_returns_no_process_private_file() {
+        crate::util::read_deny::fixture::check_process_roots(|cwd, root, pattern| async move {
+            let out = fuigo_tool_runtime::Tool::run(
+                &GrepTool,
+                test_ctx(test_resources(&cwd).into_shared()),
+                GrepInput {
+                    pattern,
+                    path: Some(root),
+                    include: Some("comm".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
         })
         .await;
     }

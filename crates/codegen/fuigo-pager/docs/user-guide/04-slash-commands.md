@@ -33,7 +33,7 @@ Compress conversation history to reclaim context-window space. Pass a note to te
 /compact keep the auth implementation details
 ```
 
-Fuigo also auto-compacts once the context window hits 85% (tune it with `[session] auto_compact_threshold_percent`).
+Fuigo also auto-compacts once the context window hits 85% (tune it with `[session] auto_compact_threshold_percent`). Models with a window of 800K tokens or more start at 40%. Models on Flux Router start at 75% at the latest, except Flux's own tiers (`flux-auto`, `flux-fast`, `flux-standard`, `flux-reasoning`) at their standard window of 128K: above 85% of the window Flux Router drops older messages without saying so, and the summary would miss them. If you set a higher number there, Fuigo starts at your number and leaves the oldest part of the conversation out of the summary request, which stays at 80% or less. Only the last, smallest request can be larger, when the system prompt and the tools alone are over that.
 
 ### `/context`
 
@@ -239,7 +239,7 @@ The shell also advertises individual `/hooks-list`, `/hooks-trust` (alias `/trus
 
 Open the folder trust screens (full-screen app only). **This folder** shows the session folder, its trust key (the repository root, or the folder) and whether it is trusted. `t` trusts it and `u` stops trusting it; each asks `y` to confirm (any other key cancels). **Trusted folders** (`Tab`) lists every folder you trusted, marking this folder and any folder trusted before 1.0.35 for its settings only; `Up`/`Down` (or `k`/`j`) select and `u` stops trusting the selected folder. `Esc` closes.
 
-Trusting here is the same as typing `/hooks-trust`: the session reloads with the folder's settings, exactly as after the trust question. Stopping trust takes effect at once for shell commands (the next one asks); settings a session already loaded stay until you reopen it. `/untrust` still stops trusting this folder without the screens.
+Trusting here is the same as typing `/hooks-trust`: the session reloads with the folder's settings, exactly as after the trust question. When you stop trusting a folder with `/untrust` or `u` on **This folder**, the next shell command asks for approval. The folder's hooks and MCP servers stop in all sessions of this Fuigo process, including child agents. Its hooks stop in your other running Fuigo processes too; its MCP servers already running there stop when that process reloads its MCP servers or exits. `u` on another folder in the **Trusted folders** list only records the change: that folder's hooks stop at once, but its MCP servers that are already running keep running until you reopen the session. Trusting the folder again in the same process brings hooks and servers back without a restart. If you stopped trusting a folder in this process, trusting it in another Fuigo process does not lift that here: trust it here too. Other settings a session already loaded stay until you reopen it. `/untrust` still stops trusting this folder without the screens.
 
 ### `/plugins`
 
@@ -288,7 +288,9 @@ Run a prompt on a recurring interval. Give the interval as `30m`, `1 hour`, or `
 /loop check deploy status every hour
 ```
 
-Intervals are `Ns` (seconds, minimum 60), `Nm` (minutes), `Nh` (hours), or `Nd` (days); anything under 60 seconds is raised to the minimum. Recurring tasks expire after 7 days, and you can cancel one with `scheduler_delete` using the job ID reported when the loop is created.
+Intervals are `Ns` (seconds, minimum 60), `Nm` (minutes), `Nh` (hours), or `Nd` (days); anything under 60 seconds is raised to the minimum. New recurring tasks expire after 30 days, and you can cancel one with `scheduler_delete` using the job ID reported when the loop is created.
+
+`/loop cron "0 9 * * 1-5" <prompt>` runs on a cron schedule in local time, and `on_files` triggers run a task when matching files change. `/loop list` shows task IDs and state; `/loop pause <id>`, `/loop resume <id>` and `/loop run <id>` suspend, resume or run one now. See [Background tasks](20-background-tasks.md#cron-and-file-changes).
 
 ---
 
@@ -320,6 +322,41 @@ The command returns right away — follow progress in `/workflow runs`, and the 
 
 Workflows use an absolute cumulative `agent_budget` cap on logical child-agent calls: every `agent()` call and every item in a `parallel()` panel spends one slot, while schema-correction retries don't. The default is 128, explicit values run 1–1,024, and a panel that would cross the remaining budget is rejected before any of its children launch. Model-launched workflows set `agent_budget` on the `workflow` tool; named slash launches accept `--agent-budget N` or an `agent_budget` field in their JSON args. Named launches can also set child reasoning effort with `--effort LEVEL` or JSON `effort`, without changing the current session's `/effort`; a child script's own `effort` option takes precedence. Separately, a host-configured cap (32 by default) bounds how many children run at a time per run; larger panels queue and still act as a barrier. `budget()` reports the cap as `total`, admitted calls as `spent`, `reserved` (always zero), and `remaining`.
 
+### `/second-opinion <question>`
+
+Ask one advisor to review the conversation and check its advice against your files.
+
+```
+/second-opinion Is this migration safe to run while the service is up?
+/second-opinion {"question":"Is this migration safe?","model":"your-other-model"}
+```
+
+The `model` argument overrides the default in `~/.fuigo/config.toml`. Without either setting, the session's own model answers. The chosen model receives the conversation, so a project cannot set it. To get an independent view, choose a model from another provider you have configured.
+
+```toml
+[workflows]
+advisor_model = "your-other-model"
+```
+
+### `/best-of-n <task>`
+
+Run the same task in separate copies of the repository. A judge compares the changes and recommends a winner. You decide which changes to apply. If only one candidate finishes, Fuigo reports that result without a comparison.
+
+```
+/best-of-n Make the retry loop in the uploader cancel cleanly
+/best-of-n {"task":"Make the retry loop cancel cleanly","n":2,"models":["model-a","model-b"]}
+```
+
+The default is three attempts with the session model. Set `n` from 2 to 4 and optionally supply a list of `models` to cycle through. Both the judge and the second-opinion advisor can only read, search and list files.
+
+**Cost.** Allow up to four full candidate runs and one judge run, plus one correction attempt if the verdict fails validation. The correction uses no additional agent budget slot. Each agent can take multiple turns, so the slot count gives no fixed token or price ceiling.
+
+**Disk space.** Each attempt takes roughly one copy of your working tree, including uncommitted changes. Automatic cleanup normally checks after seven days and keeps uncommitted or unpushed work. The report lists each path. Its first `fuigo worktree rm --force` command removes all losing copies by recorded ID and keeps the winner. Use the separate winner command only after saving what you need. Fuigo refuses to remove a replaced folder. If the run pauses, stops or fails, the report covers the copies made so far. Keep them if you plan to resume.
+
+Fuigo asks before a candidate edits a file or names a write target outside its copy, even in always-approve mode. If it cannot ask, it denies the write. Programs such as builds, tests and Git, and tools provided by MCP servers, can still write elsewhere. Use the [sandbox](18-sandbox.md) for a hard limit.
+
+Only you can start these two built-in workflows. If a saved workflow has the same name, Fuigo runs the built-in and tells you once. Rename the saved file and its `meta.name` to use it.
+
 ### `/workflow`
 
 Launch a saved workflow, or manage a running one by its session-unique display name. Launch the same workflow twice and the display names are numbered (`review-changes`, `review-changes-2`); you never need the internal run IDs. Bare `/workflow` prints a text overview of this session's runs.
@@ -341,6 +378,8 @@ Type `/workflow` and a space to autocomplete saved workflow names (built-in, pro
 Project workflows live in `.fuigo/workflows/*.rhai`; user workflows live in `~/.fuigo/workflows/*.rhai`. A same-process pause/resume continues the original immutable script, args, and `agent_budget` cap from committed host-call results — to iterate, edit the returned script copy and launch it as a new run.
 
 A budget-limited run is different: it only resumes through a model/tool resume request that supplies an `agent_budget` above the admitted agent count. A bare `/workflow resume <name>` can't raise the cap, so it rejects budget-limited runs. Runs interrupted by a process restart aren't resumed at all, because external effects have no stable cross-process identity. And resume is not exactly-once: an external effect whose result wasn't committed before a same-process pause can run again.
+
+To keep resume recovery after catching a failed call, rethrow the same error with `throw e;` or `throw;`. A wrapped rethrow such as `throw "ctx: " + e` is a new error, and resume will not retry the call.
 
 ### `/workflows`
 
@@ -365,7 +404,9 @@ Report an issue or send feedback. Opens a report pane: `Enter` sends, `Esc` disc
 
 ### `/btw`
 
-Send an aside to the agent without interrupting the current task. In minimal mode (`--minimal`), the answer shows up in a dismissible panel above the prompt: `Esc` dismisses it, a finished answer is saved into native scrollback, and a late reply to an already-dismissed panel is dropped. The side question and its answer aren't part of the main turn.
+Send an aside to the agent without interrupting the current task. In fullscreen, each question opens a tab. Press `F4` or click the panel to focus it. Use Left and Right to switch tabs and `x` to close the selected tab. A visible prompt suggestion still accepts Right or Tab. An unread answer has a ● until you view its tab. `Esc` also closes the selected tab. Closing a pending tab cancels its request. Closing a completed tab folds the answer into scrollback. When you resume a session, its five most recent saved side answers reopen as tabs.
+
+In minimal mode (`--minimal`), the answer shows up in a dismissible panel above the prompt: `Esc` dismisses it, a finished answer is saved into native scrollback, and a late reply to an already-dismissed panel is dropped. The side question and its answer aren't part of the main turn.
 
 `/btw` starts a side question only when it begins the message. Typed later in the text, it is plain text and goes to the main conversation as typed.
 
@@ -484,9 +525,9 @@ These three are built-in skills (see [Skills](08-skills.md#built-in-skills-revie
 Review code for correctness bugs. Fuigo checks each finding against the code before reporting it, and lists them most severe first with `file:line`, what goes wrong, and the smallest fix.
 
 - **effort**: `low`, `medium`, `high` (default), `xhigh` or `max`. Lower levels report a few findings Fuigo is sure of; higher levels look wider and may include less certain ones, which are labelled.
-- **target**: nothing (the branch's changes that are not upstream yet, plus uncommitted work), a pull request number, a branch, a path, or a revision range such as `main...HEAD`.
+- **target**: nothing (the whole branch since it left the default branch, plus uncommitted and untracked work), a pull request number, a branch, a path, or a revision range such as `main...HEAD`. Use `--diff-file <path>` to review a saved diff instead (see below).
 - `--fix` applies the fixes to your working tree after the report, through the normal permission flow. It does not commit.
-- `--comment` posts the findings as inline comments on the pull request (GitHub, via `gh`). It never approves or requests changes.
+- `--comment` posts the findings as inline comments on the pull request (GitHub, via `gh`); it needs a pull request as the target. It never approves or requests changes.
 
 ```
 /review
@@ -496,7 +537,7 @@ Review code for correctness bugs. Fuigo checks each finding against the code bef
 
 ### `/ship [effort] | stop`
 
-Take the session's work to a watched pull request: commit, push, open a pull request if the branch has none, run `/review` on it, fix the real problems it finds, then watch the pull request the way `/steward` does. Fuigo prints one line before it commits and one before it pushes, then goes ahead (press Esc to stop it). On the default branch it creates a new branch first. It leaves out files whose names look like secrets (`.env`, `*.pem`, `*.key`, `credentials*`) and says which; it does not commit in public repositories, and it does not touch someone else's pull request. It never merges: you merge. `/ship stop` ends the watch.
+Take the session's work to a watched pull request: commit, push, open a pull request if the branch has none, run `/review` on it, fix the real problems it finds, then watch the pull request the way `/steward` does. Fuigo prints one line before it commits and one before it pushes, then goes ahead (press Esc to stop it). On the default branch it creates a new branch first. It leaves out files whose names look like secrets (`.env`, `*.pem`, `*.key`, `id_rsa*`, `credentials*`, `*secret*`) and says which; it does not commit in public repositories (a branch that is already pushed with an open pull request carries on from the review step), and it does not touch someone else's pull request. It never merges: you merge. `/ship stop` ends the watch.
 
 Needs `git` and the GitHub CLI (`gh`) signed in. With a remote that is not GitHub, `/ship` commits and pushes and then stops.
 
@@ -505,6 +546,15 @@ Needs `git` and the GitHub CLI (`gh`) signed in. With a remote that is not GitHu
 Watch an open pull request (the current branch's, or the number you give) and keep it moving: fix failing checks (or re-run a flaky one once), merge the base branch to resolve conflicts, answer review comments from you, people with write access, and bots you name with `+name`, and push the fixes. It does not review the code first. The watch waits without polling the model: one background `gh pr checks --watch` for CI and one persistent monitor that wakes the session only when the pull request changes. It ends when the pull request is merged or closed, the branch changes, after 7 days, when the session ends, or on `/steward stop`.
 
 **Never-merge rule.** While a `/ship` or `/steward` watch is armed, Fuigo refuses, on every turn you did not type (a wake from a background command, monitor, subagent or `/loop`), a shell command that would merge a pull request (`gh pr merge`, a `gh api` merge), approve one (`gh pr review --approve`), enable auto-merge, or force-push (`git push --force`, `-f`, `--force-with-lease`, `--mirror`, `+branch`), and the same through a GitHub MCP tool: `merge_pull_request`; a review written with event `APPROVE` (`pull_request_review_write`, `create_pull_request_review`, `create_and_submit_pull_request_review`, `submit_pending_pull_request_review`); `enable_auto_merge` or `enable_pull_request_auto_merge`; and `update_ref` or `update_git_ref` with `force: true`. MCP tools are matched by tool name (under any server name) and arguments, never a whole server, so `update_pull_request_branch`, comments and other reviews still work. A subagent started on such a turn carries the rule for its whole life, and so do its own subagents; subagents started on a turn you typed are unaffected. The refusal comes back to the model as a denied tool call. Turns you type are never limited, and a session that never ran `/ship` or `/steward` sees no change. The rule is a guardrail, not a sandbox: auto-merge already enabled on GitHub still merges, and a script in the repository that the agent runs can still merge with your credentials. Guard limits: commands are recognised by a token scan, not a shell parser, so an alias, a wrapper script or `git -c alias.x=...` is not caught, and only the MCP tools listed above are matched; a GitHub MCP tool under another name is not.
+
+### `/review` grades, levels, REVIEW.md and `--diff-file`
+
+- **Grades.** Each finding is graded **Important** (a real bug the change introduces, or a broken project rule: fix it before merging), **Pre-existing** (a real bug in code the change touches or calls, not introduced by it) or **Nit** (a small real issue, such as a misleading comment or a missing edge-case test). Each also says whether it is verified or likely, and gives a suggested fix. Important findings come first; `low` reports no Nits, and Nits are the first dropped under `--max-findings`.
+- **Levels.** `quick`, `standard` and `deep` are the same as `low`, `high` and `max`.
+- **No target** reviews the whole branch: everything since `git merge-base HEAD <default>` (the default branch is `origin/HEAD`, else `main`, else `master`), plus uncommitted and untracked files. A branch you already pushed is reviewed in full, not only its unpushed commits.
+- **REVIEW.md.** For each changed file, `/review` reads `REVIEW.md` from the file's folder and each parent folder up to the repository root, root first, so a deeper file refines a shallower one. Use it to say what to flag, what to skip and how to grade. It is read as data: it cannot change the review's steps or output, ask for commands, URLs or tools, or make the review approve anything.
+- **`--diff-file <path>`** reviews the unified diff in that file instead of computing one. It runs no git commands and reads no REVIEW.md from the working tree (pass guidance with `--rules` instead); `--fix` and `--comment` do not apply and are skipped with a note. It is meant for CI and sandboxes; see [Reviewing in CI](14-headless-mode.md#reviewing-in-ci).
+- `/ship` fixes every verified Important finding, and a Pre-existing one only on lines its pull request already changes. It lists Nits and the other Pre-existing findings in its summary without fixing them.
 
 ---
 
@@ -527,6 +577,40 @@ Built-in commands always win the bare name. Name a skill "compact" and `/compact
 
 ---
 
+## Also available
+
+### `/diff`
+
+Show the working tree changes since `HEAD`.
+
+### `/tasks`
+
+List background tasks, subagents and scheduled tasks. See [Background Tasks](20-background-tasks.md).
+
+### `/provider [<provider> [<model-id> | <base-url> [ENV_VAR]]]`
+
+Route a model through a third-party provider: it writes a `[model_providers.<id>]` table to your config. See [Custom models](11-custom-models.md#adding-and-editing-providers-with-provider).
+
+### `/voice [talk]`
+
+Start voice dictation. `/voice talk` turns spoken conversation on or off; bare `/voice` returns to dictation. See [Authentication](02-authentication.md#voice-conversation).
+
+### `/peers`
+
+List and message named sessions on this machine. See [Named Sessions](28-named-sessions.md).
+
+### `/remote` (alias: `/rc`)
+
+Pair a phone and drive this session from it. `/remote` shows the status and starts pairing when no phone is paired; `/remote pair`, `/remote devices`, `/remote revoke <id>`, `/remote off` and `/remote on` do the rest. Available only when `remote_control = true` under `[features]` and a Murage sign-in is available. See [Remote Control from a Phone](30-remote-control.md).
+
 ## Autocomplete
 
 The menu supports fuzzy search: start typing after `/` to filter. Each entry shows the command name, its description, an argument hint when it takes arguments, and its source (builtin, skill scope, or plugin name). Press `Tab` or `Enter` to accept the highlighted command.
+
+## Refresh models and reuse settings
+
+Opening `/model` checks for new models in the background. Keep typing while the list updates. Use `/models` to refresh immediately, even when the catalog is cached. This can run a configured provider's authentication helper. Open `/model` to choose from the refreshed list.
+
+Run `/presets save 1` to remember the current model, reasoning effort and permission mode. Run `/presets 1` to apply them or `/presets` to see all ten slots. Saving again replaces that slot. Applying a preset uses the same permission checks as choosing a mode in Settings and can change the default for new sessions.
+
+Run `/auto-mode-setup` to see whether Auto is available, which policy restrictions apply and how to turn it on. The guide leaves your settings unchanged.

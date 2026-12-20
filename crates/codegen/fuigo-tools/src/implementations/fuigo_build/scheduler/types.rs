@@ -212,6 +212,12 @@ pub struct ScheduledTask {
     pub durable: bool,
     #[serde(default)]
     pub foreground: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_files: Vec<String>,
+    #[serde(default)]
+    pub paused: bool,
     pub created_at: DateTime<Utc>,
     pub last_fired_at: Option<DateTime<Utc>>,
     pub expires_at: Option<DateTime<Utc>>,
@@ -234,7 +240,7 @@ pub const LOOP_COMPLETION_OUTPUT_CAP: usize = 4_000;
 /// How long a recurring scheduled task lives before auto-expiry. Single source of truth for the
 /// TTL: task construction stamps `expires_at = now + days(this)`, and user-facing copy (pager
 /// notice, tool descriptions) must read the same constant so the number cannot drift.
-pub const RECURRING_TASK_TTL_DAYS: i64 = 7;
+pub use fuigo_tools_api::slash_commands::RECURRING_TASK_TTL_DAYS;
 
 const MAX_SCHEDULER_TRANSITIONS: usize = 50;
 
@@ -269,6 +275,9 @@ impl ScheduledTask {
             recurring,
             durable,
             foreground: false,
+            cron: None,
+            on_files: Vec::new(),
+            paused: false,
             created_at,
             last_fired_at: None,
             expires_at: if recurring {
@@ -282,21 +291,35 @@ impl ScheduledTask {
         }
     }
 
-    /// Next fire time, computed from `last_fired_at` (or `created_at` if never fired).
-    pub fn next_fire_at(&self) -> DateTime<Utc> {
-        let anchor = self.last_fired_at.unwrap_or(self.created_at);
-        anchor + chrono::Duration::seconds(self.interval_secs as i64)
+    pub fn human_schedule(&self) -> String {
+        if let Some(cron) = &self.cron {
+            format!("cron {cron}")
+        } else if !self.on_files.is_empty() {
+            "on file changes".to_owned()
+        } else {
+            super::interval::interval_to_human(self.interval_secs)
+        }
     }
 
-    /// Next moment the actor must wake for this task: the sooner of the next fire and the
-    /// auto-expiry deadline. Sleeping purely on `next_fire_at` would let a task whose interval
-    /// stretches past `expires_at` outlive the TTL (an 8-day interval must still expire at day
-    /// 7, not when its first fire comes due).
-    pub fn next_wake_at(&self) -> DateTime<Utc> {
-        match self.expires_at {
-            Some(expires_at) => self.next_fire_at().min(expires_at),
-            None => self.next_fire_at(),
+    /// Next automatic fire from the cadence anchor; file triggers have no calendar time.
+    pub fn next_fire_at(&self) -> Option<DateTime<Utc>> {
+        if self.paused || !self.on_files.is_empty() {
+            return None;
         }
+        self.fire_after(self.last_fired_at.unwrap_or(self.created_at))
+    }
+
+    pub(super) fn fire_after(&self, anchor: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        if let Some(cron) = &self.cron {
+            super::cron::Cron::parse(cron)?.next_after(anchor, &chrono::Local)
+        } else {
+            Some(anchor + chrono::Duration::seconds(self.interval_secs as i64))
+        }
+    }
+
+    /// Wake for expiry even if the task is paused, file-triggered, or has a later fire.
+    pub fn next_wake_at(&self) -> Option<DateTime<Utc>> {
+        self.next_fire_at().into_iter().chain(self.expires_at).min()
     }
 
     /// Whether this task has expired (recurring tasks only).
@@ -309,7 +332,7 @@ impl ScheduledTask {
         if self.is_expired(now) || (!self.recurring && self.last_fired_at.is_some()) {
             return None;
         }
-        Some(self.next_fire_at())
+        self.next_fire_at()
     }
 }
 
@@ -341,17 +364,64 @@ pub struct SchedulerSnapshot {
 #[derive(Clone)]
 pub struct SchedulerHandle(pub mpsc::UnboundedSender<SchedulerCommand>);
 
+/// Live trust lookup supplied by the session, so reconfiguring trust applies to the next event.
+pub struct SchedulerFolderTrust(pub fn(&std::path::Path) -> bool);
+
+/// The session's Git repository includes local excludes alongside .gitignore.
+pub struct SchedulerGitIgnored(pub fn(&std::path::Path, &[std::path::PathBuf]) -> bool);
+
+pub enum ScheduleTrigger {
+    Interval(u64),
+    Cron(String),
+    Files(Vec<String>),
+}
+
+impl ScheduleTrigger {
+    pub fn apply(self, task: &mut ScheduledTask) {
+        task.cron = None;
+        task.on_files.clear();
+        match self {
+            Self::Interval(secs) => task.interval_secs = secs,
+            Self::Cron(expr) => {
+                task.interval_secs = (RECURRING_TASK_TTL_DAYS as u64 + 1) * 86_400;
+                task.cron = Some(expr);
+            }
+            Self::Files(patterns) => {
+                task.interval_secs = (RECURRING_TASK_TTL_DAYS as u64 + 1) * 86_400;
+                task.on_files = patterns;
+            }
+        }
+    }
+}
+
 pub enum SchedulerCommand {
     Create {
         task: ScheduledTask,
-        reply: oneshot::Sender<Result<ScheduledTask, SchedulerError>>,
+        reply: oneshot::Sender<Result<(ScheduledTask, Vec<String>), SchedulerError>>,
     },
     Update {
         id: String,
         prompt: Option<String>,
-        interval_secs: Option<u64>,
-        reply: oneshot::Sender<Result<ScheduledTask, SchedulerError>>,
+        trigger: Option<ScheduleTrigger>,
+        reply: oneshot::Sender<Result<(ScheduledTask, Vec<String>), SchedulerError>>,
     },
+    SetTaskPaused {
+        id: String,
+        paused: bool,
+        reply: oneshot::Sender<Result<(), SchedulerError>>,
+    },
+    RunNow {
+        id: String,
+        reply: oneshot::Sender<Result<(), SchedulerError>>,
+    },
+    Event {
+        paths: Vec<std::path::PathBuf>,
+        /// When the file watcher saw the change, not when the scheduler gets to it: a busy scheduler must not make
+        /// a run's own last write look later than it was.
+        seen: DateTime<Utc>,
+    },
+    /// The turn that ran a foreground file fire of this task ended: the task sees changes again.
+    FileRunEnded { task_id: String },
     Delete {
         id: String,
         reply: oneshot::Sender<Result<bool, SchedulerError>>,
@@ -419,9 +489,42 @@ pub struct FoldedFire {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SchedulerPaused(pub(crate) Option<u64>);
 
+/// Actor-private file-trigger state, kept in the scheduler's resources and never persisted: the changes that arrived
+/// inside a task's minute since its last fire, fired once when that minute closes, and the file fires still queued
+/// or running, during which the task's changes are its own and ignored.
+#[derive(Debug, Default)]
+pub(crate) struct FileFires {
+    pub(crate) trailing: std::collections::HashMap<String, Vec<String>>,
+    pub(crate) runs: std::collections::HashMap<String, FileRun>,
+    /// Changes made inside a run's end grace: they never fire by themselves, and ride along with the task's next fire.
+    pub(crate) tail: std::collections::HashMap<String, Vec<String>>,
+}
+
+/// One file fire still queued or running.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FileRun {
+    pub(crate) started: DateTime<Utc>,
+    /// A background child, which the coordinator reports on; a foreground run reports its end with
+    /// [`SchedulerCommand::FileRunEnded`].
+    pub(crate) background: bool,
+    pub(crate) ended: Option<DateTime<Utc>>,
+    /// Until when the coordinator's lack of an answer stands: a background run counts as running and is not asked
+    /// again for every change.
+    pub(crate) unknown_until: Option<DateTime<Utc>>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_recurring_tasks_expire_after_thirty_days() {
+        let task = ScheduledTask::new(300, "check deploy".into(), true, false);
+        assert_eq!(
+            task.expires_at.unwrap() - task.created_at,
+            chrono::Duration::days(30)
+        );
+    }
 
     #[test]
     fn new_recurring_task_has_ttl_expiry() {
@@ -439,10 +542,27 @@ mod tests {
     }
 
     #[test]
+    fn cron_uses_calendar_time_instead_of_interval_and_pause_suppresses_it() {
+        let mut task = ScheduledTask::new(300, "check".into(), true, false);
+        task.created_at = "2026-04-04T12:03:15Z".parse().unwrap();
+        task.cron = Some("*/10 * * * *".into());
+        let next = task.next_fire_at().unwrap();
+        assert_eq!(
+            chrono::Timelike::minute(&next.with_timezone(&chrono::Local)) % 10,
+            0
+        );
+        assert!(next > task.created_at);
+        assert_ne!(next, task.created_at + chrono::Duration::minutes(5));
+        task.paused = true;
+        assert_eq!(task.next_fire_at(), None);
+        assert_eq!(task.next_wake_at(), task.expires_at);
+    }
+
+    #[test]
     fn next_fire_at_uses_created_at_when_never_fired() {
         let task = ScheduledTask::new(300, "test".into(), true, false);
         let expected = task.created_at + chrono::Duration::seconds(300);
-        assert_eq!(task.next_fire_at(), expected);
+        assert_eq!(task.next_fire_at(), Some(expected));
     }
 
     #[test]
@@ -451,7 +571,7 @@ mod tests {
         let fired = Utc::now();
         task.last_fired_at = Some(fired);
         let expected = fired + chrono::Duration::seconds(300);
-        assert_eq!(task.next_fire_at(), expected);
+        assert_eq!(task.next_fire_at(), Some(expected));
     }
 
     #[test]

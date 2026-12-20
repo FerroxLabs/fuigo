@@ -12,6 +12,9 @@ use crate::util::{format_duration, parse_schedule_interval_secs};
 
 /// ` (next in 2m5s)`, ` (due now)`, or empty when no fire time can be derived.
 pub(crate) fn next_suffix(info: &ScheduledTaskInfo, now: DateTime<Utc>) -> String {
+    if info.paused {
+        return " (paused)".into();
+    }
     suffix(
         &info.human_schedule,
         info.created_at.elapsed(),

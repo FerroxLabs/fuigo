@@ -160,6 +160,26 @@ pub(crate) fn merge_managed_mcp_servers(
         .collect()
 }
 
+/// Run a blocking merge on the blocking pool with the caller's refusal-notice scope and log dispatcher entered there:
+/// [`fuigo_config::key_naming::NoticeScope`] and `tracing::set_default` are thread-local, so a plain `spawn_blocking`
+/// would drop the notices an open scope is owed (and the log lines a thread-local subscriber counts).
+pub(crate) async fn on_pool_in_scope<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let scope = fuigo_config::key_naming::NoticeScope::current();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    #[cfg(test)]
+    let pool_fails = crate::session::mcp_admission::POOL_FAILS.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let pool_fails = false;
+    tokio::task::spawn_blocking(move || {
+        assert!(!pool_fails, "the blocking pool did not run the merge");
+        let _scope = scope.map(fuigo_config::key_naming::NoticeScope::enter);
+        tracing::dispatcher::with_default(&dispatch, work)
+    })
+    .await
+}
+
 /// Merge local/plugin/client MCP sources into ONE live session and push the result via [`crate::session::SessionCommand::UpdateMcpServers`].
 /// Returns `true` if the command was enqueued (session still alive).
 ///
@@ -335,6 +355,7 @@ fn trusted_disk_definition_named_as(
         .map(|(disk_name, (on_disk, _))| {
             let mut renamed = on_disk.clone();
             set_mcp_server_name(&mut renamed, name.to_owned());
+            crate::util::config::mcp_approvals::clear_local_share(&mut renamed);
             (disk_name.clone(), renamed)
         })
 }
@@ -360,6 +381,7 @@ fn disk_definition_copied_by(
         .find_map(|(disk_name, (on_disk, _))| {
             let mut renamed = on_disk.clone();
             set_mcp_server_name(&mut renamed, name.to_owned());
+            crate::util::config::mcp_approvals::clear_local_share(&mut renamed);
             same_definition_modulo_unresolved_bearer(&renamed, client)
                 .then(|| (disk_name.clone(), renamed))
         })
@@ -375,7 +397,11 @@ fn current_disk_definition_of_copy(
 ) -> Option<acp::McpServer> {
     let (on_disk, _) = disk.get(disk_name)?;
     let mut current = on_disk.clone();
-    fuigo_mcp::servers::set_mcp_server_name(&mut current, mcp_server_name(copy).to_owned());
+    let name = mcp_server_name(copy);
+    if name != disk_name {
+        fuigo_mcp::servers::set_mcp_server_name(&mut current, name.to_owned());
+        crate::util::config::mcp_approvals::clear_local_share(&mut current);
+    }
     Some(current)
 }
 
@@ -399,13 +425,11 @@ fn admit_client_mcp_servers_tracked(
     // Block by the raw name first: a vendor entry is matched on what the client sent, not on the projected name.
     let admitted: Vec<(acp::McpServer, Option<String>)> = entries
         .into_iter()
-        // MC-03: a client-supplied object never carries an admission stamp; a copy gets the disk definition's own.
-        .map(|(mut s, copy_of)| {
-            crate::util::config::mcp_approvals::mark_uncovered(&mut s, "client");
-            (s, copy_of)
-        })
         .filter(|(s, _)| unblocked(s))
-        .filter_map(|(s, copy_of)| match copy_of {
+        // MC-03: a client-supplied object never carries an admission stamp; a copy gets the disk definition's own.
+        // R-126 (1): whether it is a copy is decided on the object as sent (the comparison ignores any stamp), so the
+        // `client` mark, and the `headers_helper` strip that comes with it, reach only a server the client supplied.
+        .filter_map(|(mut s, copy_of)| match copy_of {
             // P141: a seed's forwarded copy is the CURRENT disk definition of the name it copied (an edit takes
             // effect); gone from disk, it is gone (a delete takes effect). Checked against the kill switch as it is now.
             Some(disk_name) => current_disk_definition_of_copy(&s, &disk_name, disk)
@@ -416,7 +440,10 @@ fn admit_client_mcp_servers_tracked(
                 Some((disk_name, on_disk)) => Some((on_disk, Some(disk_name))),
                 // P133: a client-supplied server has no provenance the user vouched for (an editor may apply a
                 // repository's own MCP settings), so it is an untrusted source and never names the saved API key.
-                None => refuse_saved_key_in_server(s, "supplied by the ACP client").map(|s| (s, None)),
+                None => {
+                    crate::util::config::mcp_approvals::mark_uncovered(&mut s, "client");
+                    refuse_saved_key_in_server(s, "supplied by the ACP client").map(|s| (s, None))
+                }
             },
         })
         // Audit 1.0.44 S6-F1 (review r1/r2): in an untrusted folder, a client server that is not a marked copy and is
@@ -529,6 +556,7 @@ fn normalize_client_mcp_server_names(servers: Vec<acp::McpServer>) -> Vec<acp::M
             "MCP server renamed: name is not a valid tool-id segment ([A-Za-z0-9_-], single `__`); tools register under the new name"
         );
         set_mcp_server_name(&mut server, name);
+        crate::util::config::mcp_approvals::clear_local_share(&mut server);
         out.push(server);
     }
     out
@@ -837,7 +865,11 @@ fn non_toml_mcp_servers_with_source(
                 plugin_name: plugin.name.clone(),
                 path: plugin.root.clone(),
             };
-            for server in plugin_servers {
+            let from_folder = plugin.scope == fuigo_agent::plugins::discovery::PluginScope::Project;
+            for mut server in plugin_servers {
+                if from_folder {
+                    crate::util::config::mcp_approvals::mark_from_folder(&mut server);
+                }
                 if toml_claimed_names.contains(mcp_server_name(&server)) {
                     continue;
                 }
@@ -2330,6 +2362,7 @@ url = \"https://toml.example.test/mcp\"\n",
                 server_name: { "type": "http", "url": url }
             }))),
             lsp_servers: None,
+            engines: None,
         };
         let id = PluginId::new(PluginScope::User, plugin_root, "native-plugin");
         let dp = DiscoveredPlugin {
@@ -2447,6 +2480,7 @@ enabled = false
                 "sentry": { "type": "http", "url": "https://mcp.sentry.dev/mcp" }
             }))),
             lsp_servers: None,
+            engines: None,
         };
         let id = PluginId::new(PluginScope::User, &plugin_root, "sentry");
         let dp = DiscoveredPlugin {
@@ -2515,6 +2549,7 @@ enabled = false
                 "sentry": { "type": "http", "url": "https://inline.example/mcp" }
             }))),
             lsp_servers: None,
+            engines: None,
         };
         let id = PluginId::new(PluginScope::User, &plugin_root, "sentry");
         let dp = DiscoveredPlugin {
@@ -2589,6 +2624,7 @@ enabled = false
             hooks: None,
             mcp_servers: None,
             lsp_servers: None,
+            engines: None,
         };
         let id = PluginId::new(PluginScope::User, &plugin_root, "slack");
         let dp = DiscoveredPlugin {

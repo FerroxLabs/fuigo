@@ -43,7 +43,8 @@ fn register_worktree_writes_correct_fields() {
         Some("test-session".to_string()),
         None,
         None,
-    );
+    )
+    .unwrap();
 
     // register_worktree wrote to open_default, which resolves to fx.home.
     // Filter to OUR record by path: concurrent tests may add rows here.
@@ -100,6 +101,31 @@ fn gc_removes_dead_records() {
         })
         .unwrap();
     assert!(all.is_empty());
+}
+
+#[test]
+fn f1g_gc_keeps_a_clean_worktree_replacing_an_expired_candidate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = db_at(&tmp);
+    let (path, source_repo) = deletable_standalone_worktree(tmp.path(), "candidate");
+    let record = crate::db::WorktreeRecord {
+        kind: WorktreeKind::Subagent,
+        source_repo,
+        metadata: Some(serde_json::json!({
+            "workflow_run_id": "run",
+            "folder_identity": crate::db::WorktreeRecord::folder_identity(&path),
+        })),
+        ..crate::test_support::worktree_record("candidate-1", dunce::canonicalize(&path).unwrap())
+    };
+    assert!(record.is_original_copy());
+    db.register(&record).unwrap();
+    std::fs::rename(&path, tmp.path().join("saved")).unwrap();
+    deletable_linked_worktree(tmp.path(), "candidate");
+    assert!(!record.is_original_copy());
+    let report = gc::gc_worktrees(&db, &expire_now()).unwrap();
+    assert!(path.join("tracked.txt").is_file());
+    assert_eq!(report.expired_removed, 0);
+    assert!(db.get_by_id(&record.id).unwrap().is_some());
 }
 
 #[test]
@@ -598,7 +624,8 @@ fn db_record_survives_failed_removal() {
         None,
         None,
         None,
-    );
+    )
+    .unwrap();
     let db = WorktreeDb::open(&fx.home).unwrap();
     assert!(
         record_present(&db, &wt_path),
@@ -647,7 +674,8 @@ fn db_record_removed_after_successful_removal() {
         None,
         None,
         None,
-    );
+    )
+    .unwrap();
     let db = WorktreeDb::open(&fx.home).unwrap();
     assert!(
         record_present(&db, &wt_path),

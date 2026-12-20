@@ -3373,7 +3373,9 @@ fn new_clears_wrong_team_token_loaded_from_disk() {
         "wrong-team token must be cleared from memory, not just hidden"
     );
     assert!(
-        !dir.path().join("auth.json").exists(),
+        read_auth_json(&dir.path().join("auth.json"))
+            .unwrap()
+            .is_empty(),
         "wrong-team auth.json must be cleared so the next launch re-logs in"
     );
 }
@@ -3478,7 +3480,9 @@ fn force_reload_clears_wrong_team_token() {
         "reloaded wrong-team token must be cleared, not just hidden"
     );
     assert!(
-        !dir.path().join("auth.json").exists(),
+        read_auth_json(&dir.path().join("auth.json"))
+            .unwrap()
+            .is_empty(),
         "force_reload must clear auth.json on a pin violation"
     );
 }
@@ -5241,9 +5245,16 @@ async fn r6_1_refresh_cannot_overwrite_a_relogin_or_restore_a_removed_scope() {
             write_auth_json(&manager.path, &store).unwrap();
         }
         let before = std::fs::read(&manager.path).unwrap();
-        let rotated = manager.update(refreshed).await.unwrap();
-        assert_eq!(manager.current_or_expired().unwrap().key, rotated.key);
-        assert_eq!(rotated.key, "rotated-token");
+        let result = manager.update(refreshed).await;
+        if removed {
+            // R-96 (5): a removed scope in a parsed store is a sign-out elsewhere, also for a login without a generation.
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+            assert!(manager.current_or_expired().is_none());
+        } else {
+            let rotated = result.unwrap();
+            assert_eq!(manager.current_or_expired().unwrap().key, rotated.key);
+            assert_eq!(rotated.key, "rotated-token");
+        }
         assert_eq!(std::fs::read(&manager.path).unwrap(), before);
     }
 }
@@ -5531,7 +5542,7 @@ async fn r7_4_own_refresh_removal_still_cancels_open_signin() {
             .await
             .is_err()
     );
-    assert!(!manager.path.exists());
+    assert!(read_auth_json(&manager.path).unwrap().is_empty());
     // A local removal marker alone cannot prove no sibling logout followed it.
     // Retain the conservative refusal until removals have durable provenance.
     let error = manager
@@ -5539,7 +5550,7 @@ async fn r7_4_own_refresh_removal_still_cancels_open_signin() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
-    assert!(!manager.path.exists());
+    assert!(read_auth_json(&manager.path).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -5980,8 +5991,7 @@ impl TokenRefresher for R10Transient {
 async fn r10_2_oidc_exchange_sends_b_refresh_token() {
     let captured = Arc::new(parking_lot::Mutex::new(None::<String>));
     let capture = captured.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let (listener, issuer) = crate::auth::oidc::test_helpers::bind_mock_issuer("127.0.0.1:0").await;
     let discovery_issuer = issuer.clone();
     let app = axum::Router::new()
         .route("/.well-known/openid-configuration", axum::routing::get(move || {
@@ -6166,4 +6176,409 @@ async fn r11_2_disk_adoption_rechecks_detach_after_read() {
 #[tokio::test]
 async fn r11_2_reload_rechecks_detach_after_read() {
     r11_2_parked_reader(true).await;
+}
+
+/// W-SEC-16: a sign-out in another process removes the scope from a still-readable `auth.json`.
+/// The next refresh must drop the held login instead of keeping the rotated token in memory.
+#[tokio::test]
+async fn w_sec_16_refresh_after_sign_out_elsewhere_drops_the_held_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    let mut store = AuthStore::new();
+    // A second scope keeps auth.json on disk (readable) after the sign-out.
+    store.insert("other::scope".into(), FuigoAuth::test_default());
+    write_auth_json(&path, &store).unwrap();
+    let a = Arc::new(AuthManager::new_at_path(
+        path.clone(),
+        FuigoComConfig::default(),
+    ));
+    let b = Arc::new(AuthManager::new_at_path(
+        path.clone(),
+        FuigoComConfig::default(),
+    ));
+    let held = b
+        .save_new_login_without_enrichment(FuigoAuth::test_default(), None)
+        .await
+        .unwrap();
+    assert!(read_auth_json(&path).unwrap().contains_key(&b.scope));
+
+    a.remove_scope(&a.scope).unwrap();
+
+    let mut refreshed = held;
+    refreshed.key = "rotated-after-sign-out".into();
+    refreshed.refresh_token = Some("rotated-refresh".into());
+    let error = b.update(refreshed).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+    assert!(
+        b.current_or_expired().is_none(),
+        "the signed-out login must not survive in memory"
+    );
+    let on_disk = read_auth_json(&path).unwrap();
+    assert!(
+        !on_disk.contains_key(&b.scope),
+        "the login is not revived on disk"
+    );
+    assert!(on_disk.contains_key("other::scope"));
+}
+
+/// W-SEC-16: a login replaced on disk by a newer sign-in still rotates in memory only; disk is left alone.
+#[tokio::test]
+async fn w_sec_16_login_replaced_on_disk_still_rotates_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    let manager = Arc::new(AuthManager::new_at_path(
+        path.clone(),
+        FuigoComConfig::default(),
+    ));
+    let mut store = AuthStore::new();
+    store.insert("other::scope".into(), FuigoAuth::test_default());
+    store.insert(
+        manager.scope.clone(),
+        FuigoAuth {
+            login_generation: Some("newer-sign-in".into()),
+            ..FuigoAuth::test_default()
+        },
+    );
+    write_auth_json(&path, &store).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let held = FuigoAuth {
+        login_snapshot: Some(LoginSnapshot {
+            destination: None,
+            scope: manager.scope.clone(),
+            generation: Some(None),
+        }),
+        ..FuigoAuth::test_default()
+    };
+    manager.with_inner_write(|inner| *inner = Some(held.clone()));
+
+    let mut refreshed = held;
+    refreshed.key = "rotated-memory-only".into();
+    let kept = manager.update(refreshed).await.unwrap();
+
+    assert_eq!(kept.key, "rotated-memory-only");
+    assert_eq!(
+        manager.current_or_expired().unwrap().key,
+        "rotated-memory-only"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+/// R-91 (1): signing out the LAST login elsewhere leaves a readable, empty `auth.json`.
+/// The next refresh must then drop the held login, as it does when other scopes remain.
+#[tokio::test]
+async fn r91_refresh_after_sign_out_of_the_last_login_elsewhere_drops_the_held_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    let a = Arc::new(AuthManager::new_at_path(
+        path.clone(),
+        FuigoComConfig::default(),
+    ));
+    let b = Arc::new(AuthManager::new_at_path(
+        path.clone(),
+        FuigoComConfig::default(),
+    ));
+    let held = b
+        .save_new_login_without_enrichment(FuigoAuth::test_default(), None)
+        .await
+        .unwrap();
+
+    a.remove_scope(&a.scope).unwrap();
+
+    let mut refreshed = held;
+    refreshed.key = "rotated-after-last-sign-out".into();
+    refreshed.refresh_token = Some("rotated-refresh".into());
+    let result = b.update(refreshed).await;
+    assert!(
+        b.current_or_expired().is_none(),
+        "the signed-out login must not survive in memory"
+    );
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    assert!(
+        read_auth_json(&path).unwrap().is_empty(),
+        "the last sign-out leaves a readable, empty store and the login is not revived"
+    );
+}
+
+/// R-96 (3): a 0-byte `auth.json` (a crash or disk-full artifact) is a read failure, not a sign-out: the held login
+/// and its rotated token are kept in memory.
+#[tokio::test]
+async fn r96_blank_auth_json_keeps_the_held_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    let b = Arc::new(AuthManager::new_at_path(
+        path.clone(),
+        FuigoComConfig::default(),
+    ));
+    let held = b
+        .save_new_login_without_enrichment(FuigoAuth::test_default(), None)
+        .await
+        .unwrap();
+    std::fs::write(&path, b"").unwrap();
+
+    let mut refreshed = held;
+    refreshed.key = "rotated-after-blank-file".into();
+    let kept = b.update(refreshed).await.unwrap();
+    assert_eq!(kept.key, "rotated-after-blank-file");
+    assert_eq!(
+        b.current_or_expired().unwrap().key,
+        "rotated-after-blank-file"
+    );
+}
+
+/// R-96 follow-up: a reconnect re-read (`force_reload_from_disk`) of a blank `auth.json` keeps the held login.
+#[tokio::test]
+async fn r96_blank_auth_json_does_not_sign_out_on_reload_from_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = Arc::new(AuthManager::new(dir.path(), FuigoComConfig::default()));
+    mgr.hot_swap(FuigoAuth {
+        key: "live-session".into(),
+        auth_mode: AuthMode::Oidc,
+        refresh_token: Some("live-rt".into()),
+        expires_at: Some(Utc::now() + Duration::hours(1)),
+        ..FuigoAuth::test_default()
+    });
+    std::fs::write(dir.path().join("auth.json"), b"").unwrap();
+    mgr.force_reload_from_disk_with(RELOAD_RETRY_TRIES, StdDuration::ZERO);
+    assert_eq!(
+        mgr.current_or_expired().map(|a| a.key),
+        Some("live-session".to_string()),
+        "a blank auth.json is a disk anomaly, not a sign-out"
+    );
+}
+
+/// R-96 follow-up: clearing the API key over a blank `auth.json` succeeds and writes nothing, never a `{}`.
+#[test]
+#[serial_test::serial]
+fn r96_clearing_the_api_key_of_a_blank_auth_json_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = crate::auth::auth_json_path(dir.path());
+    std::fs::write(&path, b"").unwrap();
+    crate::auth::clear_api_key(dir.path()).unwrap();
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"",
+        "the blank file is left alone"
+    );
+}
+
+/// R-105 (1): removing a scope over a blank `auth.json` never rewrites it as `{}`.
+#[test]
+fn r105_scope_removal_over_a_blank_auth_json_never_writes_empty_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    let manager = AuthManager::new_at_path(path.clone(), FuigoComConfig::default());
+    std::fs::write(&path, b"").unwrap();
+    manager.remove_scope(&manager.scope).unwrap();
+    assert!(
+        std::fs::read(&path).map_or(true, |bytes| bytes.is_empty()),
+        "a blank file is deleted or left blank, never `{{}}`"
+    );
+}
+
+/// R-105 (4): a store reload over a blank `auth.json` errors and keeps the held login.
+#[tokio::test]
+async fn r105_store_reload_over_a_blank_auth_json_keeps_the_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(AuthManager::new(dir.path(), FuigoComConfig::default()));
+    manager.hot_swap(FuigoAuth {
+        key: "live-session".into(),
+        auth_mode: AuthMode::Oidc,
+        refresh_token: Some("live-rt".into()),
+        expires_at: Some(Utc::now() + Duration::hours(1)),
+        ..FuigoAuth::test_default()
+    });
+    std::fs::write(dir.path().join("auth.json"), b"").unwrap();
+    assert!(manager.apply_store_reload().is_err());
+    assert_eq!(
+        manager.current_or_expired().map(|a| a.key),
+        Some("live-session".to_string())
+    );
+}
+
+/// W-SEC-16 guard (R-105 (3)): a never-persisted login (snapshot outer `None`) whose scope vanishes from the
+/// parsed `auth.json` between the two reads is kept in memory, and the disk is left byte-identical.
+/// Fails with the `snapshot.generation.is_some()` guard in `update_holding_lock` removed.
+#[tokio::test]
+async fn w_sec_16_never_persisted_login_still_rotates_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    let manager = Arc::new(AuthManager::new_at_path(
+        path.clone(),
+        FuigoComConfig::default(),
+    ));
+    let mut held = FuigoAuth::test_default();
+    held.login_snapshot = Some(LoginSnapshot {
+        scope: manager.scope.clone(),
+        generation: None,
+        destination: None,
+    });
+    manager.with_inner_write(|inner| *inner = Some(held.clone()));
+    // First read sees the scope present (a snapshot mismatch); the hook then signs it out before the strict read.
+    let mut store = AuthStore::new();
+    let mut entry = FuigoAuth::test_default();
+    entry.login_generation = Some("on-disk".into());
+    store.insert(manager.scope.clone(), entry);
+    write_auth_json(&path, &store).unwrap();
+    let signed_out = path.clone();
+    *manager.test_store_read_hook.lock() = Some(Box::new(move || {
+        write_auth_json(&signed_out, &AuthStore::new()).unwrap();
+    }));
+    let expected_path = dir.path().join("expected.json");
+    write_auth_json(&expected_path, &AuthStore::new()).unwrap();
+    let expected = std::fs::read(&expected_path).unwrap();
+
+    let mut refreshed = held;
+    refreshed.key = "rotated-never-persisted".into();
+    let kept = manager.update(refreshed).await.unwrap();
+
+    assert_eq!(kept.key, "rotated-never-persisted");
+    assert_eq!(
+        manager.current_or_expired().unwrap().key,
+        "rotated-never-persisted"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        expected,
+        "memory-only rotation leaves the disk store byte-identical"
+    );
+}
+
+/// R-96 (4): OAuth sign-out while an API key remains, then clearing the key, still leaves a readable `{}`, so
+/// another process's refresh drops the signed-out OAuth login.
+#[tokio::test]
+#[serial_test::serial]
+async fn r96_clearing_the_last_api_key_keeps_the_sign_out_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = crate::auth::auth_json_path(dir.path());
+    let a = Arc::new(AuthManager::new_at_path(
+        path.clone(),
+        FuigoComConfig::default(),
+    ));
+    let b = Arc::new(AuthManager::new_at_path(
+        path.clone(),
+        FuigoComConfig::default(),
+    ));
+    crate::auth::store_api_key(dir.path(), "api-key").unwrap();
+    let held = b
+        .save_new_login_without_enrichment(FuigoAuth::test_default(), None)
+        .await
+        .unwrap();
+    a.remove_scope(&a.scope).unwrap();
+    crate::auth::clear_api_key(dir.path()).unwrap();
+
+    let mut refreshed = held;
+    refreshed.key = "rotated-after-key-clear".into();
+    let result = b.update(refreshed).await;
+    assert!(
+        b.current_or_expired().is_none(),
+        "the signed-out login must not survive in memory"
+    );
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    assert!(read_auth_json(&path).unwrap().is_empty());
+}
+
+/// R-96 (5): a login saved before 1.0.44 (no generation marker) and loaded from disk is dropped by a refresh after
+/// it was signed out elsewhere, like a login with a generation.
+#[tokio::test]
+async fn r96_legacy_login_signed_out_elsewhere_is_dropped_on_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    let a = Arc::new(AuthManager::new_at_path(
+        path.clone(),
+        FuigoComConfig::default(),
+    ));
+    let b = Arc::new(AuthManager::new_at_path(
+        path.clone(),
+        FuigoComConfig::default(),
+    ));
+    let mut store = AuthStore::new();
+    store.insert("other::scope".into(), FuigoAuth::test_default());
+    store.insert(
+        b.scope.clone(),
+        FuigoAuth {
+            login_generation: None,
+            auth_mode: crate::auth::AuthMode::Oidc,
+            ..FuigoAuth::test_default()
+        },
+    );
+    write_auth_json(&path, &store).unwrap();
+    let held = crate::auth::lookup_auth(&read_auth_json(&path).unwrap(), &b.scope).unwrap();
+    assert!(matches!(
+        held.login_snapshot.as_ref().map(|s| &s.generation),
+        Some(Some(None))
+    ));
+    b.with_inner_write(|inner| *inner = Some(held.clone()));
+
+    a.remove_scope(&a.scope).unwrap();
+
+    let mut refreshed = held;
+    refreshed.key = "rotated-legacy".into();
+    let result = b.update(refreshed).await;
+    assert!(
+        b.current_or_expired().is_none(),
+        "the signed-out legacy login must not survive in memory"
+    );
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    assert!(!read_auth_json(&path).unwrap().contains_key(&b.scope));
+}
+
+#[tokio::test]
+async fn k1_fixed_manager_and_storage_boundary() {
+    let Some(home) = fuigo_test_support::env::fresh_process_home(
+        "auth::manager::tests::k1_fixed_manager_and_storage_boundary",
+    ) else {
+        return;
+    };
+    let config = FuigoComConfig::default();
+    let path = home.join("auth.json");
+    let saved = FuigoAuth {
+        auth_mode: AuthMode::Oidc,
+        key: uuid::Uuid::new_v4().to_string(),
+        ..FuigoAuth::test_default()
+    };
+    let store = AuthStore::from([(config.auth_scope(), saved.clone())]);
+    write_auth_json(&path, &store).unwrap();
+    let key = uuid::Uuid::new_v4().to_string();
+    let token = uuid::Uuid::new_v4().to_string();
+    crate::auth::set_launch_credential(
+        crate::auth::LaunchCredential::from_launch_values(Some(key.clone()), Some(token.clone()))
+            .unwrap(),
+    )
+    .unwrap();
+    let original = std::fs::read(&path).unwrap();
+    for value in [&key, &token] {
+        for refresh in [false, true] {
+            let mut auth = saved.clone();
+            if refresh {
+                auth.refresh_token = Some(value.clone());
+            } else {
+                auth.key = value.clone();
+            }
+            let mut update = store.clone();
+            update.insert("other-scope".into(), auth);
+            assert!(
+                write_auth_json(&path, &update).is_err(),
+                "storage accepted a launch value"
+            );
+            assert!(std::fs::read(&path).unwrap() == original);
+        }
+    }
+
+    let manager = Arc::new(AuthManager::new(&home, config.clone()));
+    assert!(manager.auth().await.is_ok_and(|auth| auth.key == token));
+    manager.hot_swap(saved.clone());
+    manager.clear_in_memory();
+    let mut rotated = saved;
+    rotated.key = uuid::Uuid::new_v4().to_string();
+    write_auth_json(&path, &AuthStore::from([(config.auth_scope(), rotated)])).unwrap();
+    manager.force_reload_from_disk();
+    assert!(manager.auth().await.is_ok_and(|auth| auth.key == token));
+    assert!(manager.read_store().is_err());
+    assert!(!manager.configure_refresher(None, None));
+    assert!(
+        manager
+            .refresh_chain(TokenType::ExternalBinary, RefreshReason::ServerRejected)
+            .await
+            .is_err()
+    );
 }

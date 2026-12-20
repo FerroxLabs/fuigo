@@ -578,7 +578,8 @@ fn render_permission(
     agent: &mut AgentView,
     theme: &Theme,
 ) -> Option<(u16, u16)> {
-    let perm = agent.permission_queue.front()?;
+    let hovered = minimal_api::hovered_permission_item(agent);
+    let perm = agent.permission_queue.front_mut()?;
     // Clone so the immutable borrow of `agent.prompt` ends before the mutable `agent.prompt.draw` below
     let followup = agent.prompt.text().to_string();
     let result = fuigo_pager::views::permission_view::render_permission_view(
@@ -587,7 +588,7 @@ fn render_permission(
         perm,
         &followup,
         agent.permission_pattern_edit.as_ref(),
-        minimal_api::hovered_permission_item(agent),
+        hovered,
         theme,
         true,
     );
@@ -1128,6 +1129,68 @@ mod tests {
         // Floored at 2 (status + prompt) and capped at the screen ceiling.
         assert_eq!(content_target(0, 0, 0, 0, 0, 0, 40), 2);
         assert_eq!(content_target(50, 0, 0, 0, 0, 0, 20), 20);
+    }
+
+    /// W-SEC-17 in minimal mode: the card reports what it painted, scrolls to its cursor, and can be answered; a row or a
+    /// card that was not on the screen can not.
+    #[test]
+    fn a_permission_card_is_answered_once_its_option_is_painted() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let mut agent = minimal_api::test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"));
+        minimal_api::open_test_permission_with_options(&mut agent, 6);
+        let mut at = std::time::Instant::now();
+        let mut press = |agent: &mut AgentView, code| {
+            at += std::time::Duration::from_secs(2);
+            minimal_api::set_test_input_arrival(agent, at);
+            let outcome = agent.handle_input(
+                &Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                &fuigo_pager::actions::ActionRegistry::defaults(),
+            );
+            let text = format!("{outcome:?}");
+            (1..=6).find(|n| text.contains(&format!("opt{n}")))
+        };
+        let paint = |agent: &mut AgentView, height| {
+            let area = Rect::new(0, 0, 60, height);
+            let mut buf = Buffer::empty(area);
+            render_modal(
+                &mut buf,
+                area,
+                Modal::Permission,
+                agent,
+                &Theme::current(),
+                24,
+            );
+            minimal_api::note_painted_card(agent);
+            (0..area.area() as usize)
+                .map(|i| buf.content[i].symbol().to_string())
+                .collect::<String>()
+        };
+        assert_eq!(press(&mut agent, KeyCode::Enter), None, "never painted");
+        let screen = paint(&mut agent, 4);
+        assert!(screen.contains("label 1") && !screen.contains("label 5"));
+        assert_eq!(press(&mut agent, KeyCode::Char('5')), None, "not shown");
+        for _ in 0..4 {
+            press(&mut agent, KeyCode::Down);
+        }
+        let screen = paint(&mut agent, 4);
+        assert!(screen.contains("label 5"), "{screen}");
+        assert_eq!(press(&mut agent, KeyCode::Enter), Some(5));
+        assert_eq!(press(&mut agent, KeyCode::Char('1')), None, "scrolled away");
+        assert!(paint(&mut agent, 1).contains("Ctrl+C"));
+        for height in 0..=4 {
+            for width in 0..=12 {
+                let area = Rect::new(0, 0, width, height);
+                let mut buf = Buffer::empty(area);
+                render_modal(
+                    &mut buf,
+                    area,
+                    Modal::Permission,
+                    &mut agent,
+                    &Theme::current(),
+                    24,
+                );
+            }
+        }
     }
 
     /// A permission request is the card the keyboard reaches first, so it is the one minimal paints even when a cancel-turn

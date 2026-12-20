@@ -77,7 +77,7 @@ pub fn pcm_to_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
 /// rather than a guess or a malformed URL that fails later.
 /// The batch STT attribution header. P43: `x-fuigo-client-identifier` is identity-class, so it
 /// goes only to a FluxRouter-operated `url`; empty (the probe binary and tests) is omitted.
-fn attribution_headers(url: &str, config: &VoiceConfig) -> reqwest::header::HeaderMap {
+pub(crate) fn attribution_headers(url: &str, config: &VoiceConfig) -> reqwest::header::HeaderMap {
     if config.client_identifier.is_empty() {
         return reqwest::header::HeaderMap::new();
     }
@@ -124,6 +124,67 @@ pub fn transcription_url(config: &VoiceConfig) -> Result<String, VoiceError> {
     } else {
         Ok(format!("{base}/v1/audio/transcriptions"))
     }
+}
+
+/// The URL a batch transcription goes to: `[voice].local_stt_url` when set, else the
+/// TLS endpoint derived from `api_base`. A local URL never falls back to the cloud.
+pub fn target_url(config: &VoiceConfig) -> Result<String, VoiceError> {
+    match config.local_stt_url.as_deref() {
+        Some(raw) => local_transcription_url(raw),
+        None => transcription_url(config),
+    }
+}
+
+/// Check `[voice].local_stt_url` (D4): `http(s)` to a literal loopback IP or exactly
+/// `localhost`, with no userinfo (reqwest would send it as a Basic credential).
+///
+/// Not `fuigo_extra_ca::service_trust::is_local_host`: that predicate was written to refuse,
+/// and it admits `0.0.0.0`, `::` and `*.localhost`, which this one must not.
+pub fn local_transcription_url(raw: &str) -> Result<String, VoiceError> {
+    let refuse = |why: &str| {
+        VoiceError::Config(format!(
+            "`[voice].local_stt_url` {raw:?} {why}: it must be an http(s) URL to 127.0.0.1, \
+             [::1] or localhost on this machine."
+        ))
+    };
+    let url = url::Url::parse(raw.trim()).map_err(|e| refuse(&format!("is not a URL ({e})")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(refuse("has an unsupported scheme"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(refuse("carries a user name or password"));
+    }
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    if !loopback {
+        return Err(refuse("is not a loopback address"));
+    }
+    Ok(url.into())
+}
+
+/// The dial check for the local client: every address a name resolved to must be loopback,
+/// so a resolver cannot turn `localhost` into a LAN host. IP literals never reach the
+/// resolver; [`local_transcription_url`] has already judged those.
+fn loopback_only(host: &str, addrs: &[std::net::SocketAddr]) -> Result<(), String> {
+    if !addrs.is_empty() && addrs.iter().all(|a| a.ip().is_loopback()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "`[voice].local_stt_url` host `{host}` resolved off this machine; refusing to send audio there"
+        ))
+    }
+}
+
+/// Timeouts and the no-redirect policy, shared by the cloud and local clients.
+pub(crate) fn configure(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    builder
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 /// The `language` form field, or `None` when the endpoint should auto-detect.
@@ -181,13 +242,25 @@ impl BatchSttClient {
     /// response rather than by their config, after the endpoint check in
     /// [`crate::auth`] had already passed on the original URL.
     pub fn new() -> Result<Self, VoiceError> {
-        let http = fuigo_extra_ca::build_reqwest_client(|builder| {
-            builder
-                .connect_timeout(CONNECT_TIMEOUT)
-                .timeout(REQUEST_TIMEOUT)
-                .redirect(reqwest::redirect::Policy::none())
-        })
-        .map_err(|e| VoiceError::Stt(format!("could not build the transcription client: {e}")))?;
+        let http = fuigo_extra_ca::build_reqwest_client(configure).map_err(|e| {
+            VoiceError::Stt(format!("could not build the transcription client: {e}"))
+        })?;
+        Ok(Self { http })
+    }
+
+    /// The client for `[voice].local_stt_url` (D4): every dialled address must be loopback,
+    /// and `.no_proxy()`, because an environment proxy would carry the audio past that check.
+    pub fn local() -> Result<Self, VoiceError> {
+        let check: fuigo_extra_ca::egress::AddressCheck = std::sync::Arc::new(loopback_only);
+        let http = fuigo_extra_ca::build_reqwest_client_checked(
+            |builder| configure(builder).no_proxy(),
+            check,
+        )
+        .map_err(|e| {
+            VoiceError::Stt(format!(
+                "could not build the local transcription client: {e}"
+            ))
+        })?;
         Ok(Self { http })
     }
 
@@ -198,13 +271,15 @@ impl BatchSttClient {
     /// the endpoint's point of view (it is metered, and may be logged), so a
     /// transparent retry would duplicate a charge and a copy of the user's
     /// audio. A caller who wants a second attempt has to ask for one.
+    ///
+    /// `bearer` is `None` for `[voice].local_stt_url`: no credential is ever sent there.
     pub async fn transcribe(
         &self,
         config: &VoiceConfig,
-        bearer: &str,
+        bearer: Option<&str>,
         wav: Vec<u8>,
     ) -> Result<String, VoiceError> {
-        let url = transcription_url(config)?;
+        let url = target_url(config)?;
 
         let part = reqwest::multipart::Part::bytes(wav)
             .file_name("audio.wav")
@@ -220,14 +295,15 @@ impl BatchSttClient {
             form = form.text("language", language.to_owned());
         }
 
-        let mut request = self
-            .http
-            .post(&url)
-            .header("Authorization", format!("Bearer {bearer}"));
+        let mut request = self.http.post(&url);
+        if let Some(bearer) = bearer {
+            request = request.header("Authorization", format!("Bearer {bearer}"));
+        }
         // Attribution headers, matching the streaming transport. Skipped when
         // empty (the probe binary and tests); their absence is never fatal.
         request = request.headers(attribution_headers(&url, config));
-        if !config.user_agent.is_empty() {
+        // Nothing identifying goes to a local server (D4)
+        if !config.user_agent.is_empty() && config.local_stt_url.is_none() {
             request = request.header("User-Agent", &config.user_agent);
         }
 
@@ -237,7 +313,17 @@ impl BatchSttClient {
                 // `reqwest`'s Display for a timeout is opaque; name it, because
                 // "the endpoint never answered" and "the endpoint refused" need
                 // different things from the user.
-                if e.is_timeout() {
+                if config.local_stt_url.is_some() && (e.is_timeout() || e.is_connect()) {
+                    VoiceError::Stt(format!(
+                        "could not reach the local transcription server at {url} ({}). \
+                         Check `[voice].local_stt_url` and that the server is running.",
+                        if e.is_timeout() {
+                            "timed out".to_owned()
+                        } else {
+                            e.to_string()
+                        }
+                    ))
+                } else if e.is_timeout() {
                     VoiceError::Stt(format!(
                         "transcription timed out after {}s",
                         REQUEST_TIMEOUT.as_secs()
@@ -252,6 +338,17 @@ impl BatchSttClient {
         let status = response.status();
         let body = read_bounded(response).await?;
         if !status.is_success() {
+            // The cloud texts point at `api_base` and `fuigo login`; neither fixes a local server.
+            if config.local_stt_url.is_some() {
+                let suffix = server_message(&body)
+                    .map(|d| format!(": {d}"))
+                    .unwrap_or_default();
+                return Err(VoiceError::Stt(format!(
+                    "the local transcription server at {url} failed ({status}){suffix}. \
+                     Check `[voice].local_stt_url` (whisper.cpp needs `--inference-path` set to \
+                     its path) and that the server is running."
+                )));
+            }
             return Err(status_error(status, &body));
         }
 
@@ -480,5 +577,63 @@ mod tests {
     fn concrete_languages_are_forwarded() {
         assert_eq!(language_field(&cfg("https://h/v1", "en")), Some("en"));
         assert_eq!(language_field(&cfg("https://h/v1", "ja")), Some("ja"));
+    }
+
+    /// D4: only a literal loopback IP or exactly `localhost`, over http(s), with no userinfo.
+    #[test]
+    fn local_url_accepts_only_loopback() {
+        for ok in [
+            "http://127.0.0.1:8080/v1/audio/transcriptions",
+            "http://127.9.9.9/inference",
+            "http://[::1]:8080/inference",
+            "http://localhost:8080/v1/audio/transcriptions",
+            "HTTP://LOCALHOST/x",
+            "https://localhost/x",
+        ] {
+            assert!(local_transcription_url(ok).is_ok(), "{ok} must be accepted");
+        }
+        for bad in [
+            "http://0.0.0.0:8080/x",
+            "http://[::]:8080/x",
+            "http://foo.localhost/x",
+            "http://localhost./x",
+            "http://192.168.1.20:8080/x",
+            "http://10.0.0.5/x",
+            "http://[::ffff:127.0.0.1]/x",
+            "https://stt.example/x",
+            "http://user:pw@127.0.0.1/x",
+            "http://user@localhost/x",
+            "ftp://127.0.0.1/x",
+            "127.0.0.1:8080/x",
+            "",
+        ] {
+            assert!(
+                local_transcription_url(bad).is_err(),
+                "{bad} must be refused"
+            );
+        }
+    }
+
+    /// D4: `localhost` resolving off loopback is refused at dial.
+    #[test]
+    fn local_dial_check_refuses_an_off_loopback_answer() {
+        let lo: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let lo6: std::net::SocketAddr = "[::1]:0".parse().unwrap();
+        let lan: std::net::SocketAddr = "192.168.1.20:0".parse().unwrap();
+        assert!(loopback_only("localhost", &[lo, lo6]).is_ok());
+        assert!(loopback_only("localhost", &[lo, lan]).is_err());
+        assert!(loopback_only("localhost", &[]).is_err());
+    }
+
+    /// D4: `local_stt_url` is not an `api_base` override; a plaintext `api_base` is still
+    /// refused, and the local URL is used only when set.
+    #[test]
+    fn plaintext_api_base_stays_refused_and_local_is_used_only_when_set() {
+        let mut config = cfg("http://127.0.0.1:8080", "en");
+        config.local_stt_url = Some("http://127.0.0.1:9/inference".into());
+        assert!(transcription_url(&config).is_err());
+        assert_eq!(target_url(&config).unwrap(), "http://127.0.0.1:9/inference");
+        config.local_stt_url = None;
+        assert!(target_url(&config).is_err());
     }
 }

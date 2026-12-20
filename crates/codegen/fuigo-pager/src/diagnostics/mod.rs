@@ -33,8 +33,8 @@ pub(crate) use model::probe_requires_live_tui;
 pub(crate) use model::{
     CLIPBOARD_DELIVERY_UNAVAILABLE_ID, CLIPBOARD_DELIVERY_UNVERIFIED_ID,
     FOCUS_TRACKING_UNAVAILABLE_ID, ITERM2_CLIPBOARD_PERMISSION_ID, NEWLINE_FALLBACK_ID,
-    NOTIFICATION_PROTOCOL_FALLBACK_ID, SANDBOX_PROFILE_CONFLICT_ID, VOICE_NO_INPUT_DEVICE_ID,
-    VSCODE_SSH_NON_ASCII_ID,
+    NOTIFICATION_PROTOCOL_FALLBACK_ID, SANDBOX_CONFIG_ID, SANDBOX_PROFILE_CONFLICT_ID,
+    VOICE_NO_INPUT_DEVICE_ID, VSCODE_SSH_NON_ASCII_ID,
 };
 pub use model::{
     ClipboardFacts, ColorFacts, DataControlFact, DiagnosticFacts, DiagnosticFinding, DiagnosticId,
@@ -127,6 +127,8 @@ pub enum WarningCategory {
     /// tmux holds a lone Esc for longer than `ESCAPE_TIME_WARN_ABOVE_MS` waiting to see whether an escape sequence follows, so Esc feels laggy.
     TmuxEscapeTimeSlow,
     SandboxProfileConflict,
+    /// Sandbox settings could not be read or applied at startup (W-SEC-13).
+    SandboxConfig,
     /// The session runs over SSH without `fuigo wrap` on the local end.
     /// Clipboard forwarding and terminal-mode restore on dropped connections are then not guaranteed.
     /// An informational recommendation, not a breakage.
@@ -401,6 +403,48 @@ pub fn sandbox_profile_conflict_warning(workspace: &Path) -> Option<TerminalWarn
     sandbox_profile_conflict_warning_from(fuigo_sandbox::sandbox_profile_conflicts(workspace))
 }
 
+/// The welcome lines for the sandbox warnings startup printed, one each (W-SEC-13).
+pub fn sandbox_config_startup_warnings(
+    messages: Vec<String>,
+) -> Vec<crate::startup::StartupWarning> {
+    messages
+        .into_iter()
+        .map(|message| {
+            crate::startup::ActionableStartupWarning::new(
+                crate::startup::WarningSeverity::Warning,
+                // The banner does not wrap: break at the clause, as the platform warning does
+                sandbox_warning_text(&message).replacen("; ", ";\n", 1),
+                [SANDBOX_CONFIG_ID],
+            )
+            .into_warning()
+        })
+        .collect()
+}
+
+/// The same warnings as one `/doctor` finding; `None` when startup printed none.
+fn sandbox_config_warning_from(messages: &[String]) -> Option<TerminalWarning> {
+    let (first, rest) = messages.split_first()?;
+    let mut message = sandbox_warning_text(first).to_owned();
+    for more in rest {
+        message.push_str(". ");
+        message.push_str(sandbox_warning_text(more));
+    }
+    Some(TerminalWarning {
+        category: WarningCategory::SandboxConfig,
+        message,
+        fix: None,
+        config_path: None,
+        note: Some(format!(
+            "Check `.fuigo/sandbox.toml` and {}, then restart Fuigo.",
+            crate::util::display_user_fuigo_path(fuigo_config::SANDBOX_CONFIG_FILENAME)
+        )),
+    })
+}
+
+fn sandbox_warning_text(message: &str) -> &str {
+    message.strip_prefix("WARNING: ").unwrap_or(message)
+}
+
 fn sandbox_profile_conflict_warning_from(conflicts: Vec<String>) -> Option<TerminalWarning> {
     if conflicts.is_empty() {
         return None;
@@ -642,6 +686,10 @@ pub(crate) fn collect_tui_runtime_findings(
         .into_iter()
         .filter_map(view::finding_from_warning)
         .chain(sandbox_profile_conflict_warning(workspace).and_then(view::finding_from_warning))
+        .chain(
+            sandbox_config_warning_from(&fuigo_sandbox::sandbox_config_warnings())
+                .and_then(view::finding_from_warning),
+        )
         .collect()
 }
 
@@ -2160,6 +2208,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// W-TUI-45: /doctor needs no "confirmed but unused" line for the keyboard protocol, because that cannot happen. Startup
+    /// asks the terminal only when nothing rules the protocol out, and a confirmed protocol is always turned on.
+    #[test]
+    fn w_tui_45_a_confirmed_keyboard_protocol_is_always_in_use() {
+        for da2 in [None, Some(0), Some(u32::MAX)] {
+            assert!(!crate::terminal::negotiated_kitty_flags(None, da2).is_empty());
+        }
+        let init = include_str!("../app/mod.rs")
+            .split("let skip_reason: Option<&str> =")
+            .nth(1)
+            .and_then(|rest| rest.split("set_pushed_kitty_flags(flags)").next())
+            .expect("the startup probe");
+        let skipped = init.find("ctx.kitty_skip_reason()").expect("skip check");
+        let probe = init
+            .find(".or_else(|| match terminal::supports_keyboard_enhancement()")
+            .expect("the probe runs only without a skip reason");
+        assert!(skipped < probe);
+        assert_eq!(init.matches("supports_keyboard_enhancement()").count(), 1);
+    }
+
+    /// W-SEC-13: each sandbox warning startup printed is one welcome line, and /doctor lists them.
+    #[test]
+    fn sandbox_config_warnings_reach_the_welcome_screen_and_doctor() {
+        assert!(sandbox_config_startup_warnings(vec![]).is_empty());
+        assert!(sandbox_config_warning_from(&[]).is_none());
+        let messages = vec![
+            "WARNING: the 'dev' sandbox profile could not be applied (x); commands run unsandboxed"
+                .to_owned(),
+            "sandbox.toml: unknown key `netwrok`".to_owned(),
+        ];
+        let lines = sandbox_config_startup_warnings(messages.clone());
+        assert_eq!(
+            lines.iter().map(|w| w.message.as_str()).collect::<Vec<_>>(),
+            [
+                "the 'dev' sandbox profile could not be applied (x);\ncommands run unsandboxed",
+                "sandbox.toml: unknown key `netwrok`",
+            ]
+        );
+        assert!(lines.iter().all(|w| {
+            w.severity == crate::startup::WarningSeverity::Warning
+                && w.action.as_deref() == Some(crate::startup::DOCTOR_ACTION)
+        }));
+        let finding = sandbox_config_warning_from(&messages)
+            .and_then(view::finding_from_warning)
+            .expect("one finding");
+        assert_eq!(finding.id, SANDBOX_CONFIG_ID);
+        assert!(finding.message.contains("unsandboxed") && finding.message.contains("netwrok"));
     }
 
     #[test]

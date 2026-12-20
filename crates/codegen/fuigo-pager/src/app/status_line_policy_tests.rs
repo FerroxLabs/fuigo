@@ -127,3 +127,91 @@ fn each_disposition_earns_the_log_line_the_guide_promises() {
         "the raw error rides the line into the log context"
     );
 }
+
+/// W-CLI-28 (lane K): a managed line wins; the pin stops only a user command, never a builtin row.
+#[test]
+fn managed_status_line_pins_and_ignores_user_line() {
+    use fuigo_status_line::StatusLineConfig;
+    use fuigo_status_line::StatusLineType;
+    use fuigo_status_line::test_support::StatusLineConfigFixture as F;
+
+    let user_cmd = F::from_kind(StatusLineType::Command)
+        .with_command("echo user")
+        .into_config();
+    let user_builtin = F::from_kind(StatusLineType::Builtin).into_config();
+    let admin = F::from_kind(StatusLineType::Command)
+        .with_command("echo admin")
+        .into_config();
+    let command = |c: &StatusLineConfig| match c.resolve() {
+        Some(ResolvedStatusLine::Command { command }) => Some(command.to_string()),
+        _ => None,
+    };
+
+    let unmanaged = ManagedStatusLine::default();
+    assert_eq!(
+        command(effective_status_line(&user_cmd, &unmanaged)).as_deref(),
+        Some("echo user")
+    );
+
+    let pinned = ManagedStatusLine {
+        line: None,
+        pinned: true,
+    };
+    assert!(
+        effective_status_line(&user_cmd, &pinned)
+            .resolve()
+            .is_none(),
+        "pinned: the user's command must not run"
+    );
+    assert!(
+        matches!(
+            effective_status_line(&user_builtin, &pinned).resolve(),
+            Some(ResolvedStatusLine::Builtin { .. })
+        ),
+        "a builtin row runs nothing, so the pin leaves it"
+    );
+
+    for pinned in [false, true] {
+        let managed = ManagedStatusLine {
+            line: Some(admin.clone()),
+            pinned,
+        };
+        assert_eq!(
+            command(effective_status_line(&user_cmd, &managed)).as_deref(),
+            Some("echo admin")
+        );
+        assert_eq!(
+            command(effective_status_line(&user_builtin, &managed)).as_deref(),
+            Some("echo admin")
+        );
+    }
+}
+
+/// A bad admin value never falls back to the user's line.
+#[test]
+fn a_bad_admin_value_never_falls_back_to_the_user_line() {
+    use fuigo_status_line::StatusLineType;
+    use fuigo_status_line::test_support::StatusLineConfigFixture as F;
+
+    let user_cmd = F::from_kind(StatusLineType::Command)
+        .with_command("echo user")
+        .into_config();
+    let bad = fuigo_config::policy_sources::ManagedStatusLine {
+        line: Some((
+            std::path::PathBuf::from("/etc/fuigo/managed_config.toml"),
+            serde_json::json!("not a table"),
+        )),
+        pin: Default::default(),
+    };
+    let managed = managed_from(bad);
+    assert!(
+        managed.line.is_some(),
+        "the admin's line still owns the row"
+    );
+    assert!(
+        effective_status_line(&user_cmd, &managed)
+            .resolve()
+            .is_none(),
+        "the user's command must not run in place of a bad admin line"
+    );
+}

@@ -132,6 +132,8 @@ pub(crate) struct Osc52Filter {
     wrap_image_handler: Option<WrapImageRequestHandler>,
     /// Session nonce a host-image request must echo; `None` accepts the bare request (tests, library use).
     wrap_nonce: Option<String>,
+    /// Nonce of the wrap this one runs under (W-TUI-72): a valid request is passed on to it, not answered here.
+    outer_nonce: Option<String>,
     wrap_image_gate: WrapImageGate,
     mode_tracker: Option<Arc<ModeTracker>>,
 }
@@ -145,6 +147,7 @@ impl Osc52Filter {
             clipboard_sink: Box::new(set_local_clipboard),
             wrap_image_handler: None,
             wrap_nonce: None,
+            outer_nonce: None,
             wrap_image_gate: WrapImageGate::new(WRAP_IMAGE_MIN_INTERVAL),
             mode_tracker: None,
         }
@@ -159,8 +162,10 @@ impl Osc52Filter {
     }
 
     /// Answer a host-image request only when it echoes `nonce`; any other request is consumed and ignored.
-    pub(crate) fn with_wrap_nonce(mut self, nonce: String) -> Self {
+    /// `outer` is the nonce of the wrap this one runs under, if any (see `outer_nonce`).
+    pub(crate) fn with_wrap_nonce(mut self, nonce: String, outer: Option<String>) -> Self {
         self.wrap_nonce = Some(nonce);
+        self.outer_nonce = outer;
         self
     }
 
@@ -179,6 +184,7 @@ impl Osc52Filter {
             clipboard_sink: Box::new(sink),
             wrap_image_handler: None,
             wrap_nonce: None,
+            outer_nonce: None,
             wrap_image_gate: WrapImageGate::new(WRAP_IMAGE_MIN_INTERVAL),
             mode_tracker: None,
         }
@@ -247,7 +253,7 @@ impl Osc52Filter {
                     match byte {
                         // BEL terminates the OSC sequence.
                         0x07 => {
-                            if !self.try_handle_consumed_osc() {
+                            if !self.try_handle_consumed_osc(&mut output) {
                                 output.extend_from_slice(&self.buf);
                             }
                             self.buf.clear();
@@ -264,7 +270,7 @@ impl Osc52Filter {
                     self.buf.push(byte);
                     if byte == b'\\' {
                         // ST terminator: ESC \.
-                        if !self.try_handle_consumed_osc() {
+                        if !self.try_handle_consumed_osc(&mut output) {
                             output.extend_from_slice(&self.buf);
                         }
                         self.buf.clear();
@@ -317,7 +323,7 @@ impl Osc52Filter {
                     self.buf.push(byte);
                     if byte == b'\\' {
                         // DCS ST: ESC \. The full tmux-wrapped sequence is done.
-                        if !self.try_handle_tmux_osc52() {
+                        if !self.try_handle_tmux_osc(&mut output) {
                             output.extend_from_slice(&self.buf);
                         }
                         self.buf.clear();
@@ -340,16 +346,17 @@ impl Osc52Filter {
     }
 
     /// Handle OSC 52 clipboard or wrap image request; `true` if consumed.
-    fn try_handle_consumed_osc(&mut self) -> bool {
+    fn try_handle_consumed_osc(&mut self, output: &mut Vec<u8>) -> bool {
         let body = self.buf[2..].to_vec();
         let body = strip_osc_terminator(&body);
-        if self.try_handle_wrap_image_request(body) {
-            return true;
-        }
-        self.extract_and_set_clipboard(body)
+        self.try_handle_osc_body(body, output)
     }
 
-    fn try_handle_wrap_image_request(&mut self, body: &[u8]) -> bool {
+    fn try_handle_osc_body(&mut self, body: &[u8], output: &mut Vec<u8>) -> bool {
+        self.try_handle_wrap_image_request(body, output) || self.extract_and_set_clipboard(body)
+    }
+
+    fn try_handle_wrap_image_request(&mut self, body: &[u8], output: &mut Vec<u8>) -> bool {
         let Some(rest) = body.strip_prefix(crate::wrap_clipboard_image::REQUEST_BODY) else {
             return false;
         };
@@ -359,6 +366,13 @@ impl Osc52Filter {
             None if !rest.is_empty() => return false,
             _ => {}
         }
+        if let Some(outer) = &self.outer_nonce {
+            output.extend_from_slice(&crate::wrap_clipboard_image::outgoing_request_bytes(
+                Some(outer),
+                crate::wrap_clipboard_image::in_tmux(),
+            ));
+            return true;
+        }
         if let Some(handler) = self.wrap_image_handler.as_mut()
             && let Some(ticket) = self.wrap_image_gate.admit()
         {
@@ -367,13 +381,13 @@ impl Osc52Filter {
         true
     }
 
-    /// Try to handle the buffered bytes as a tmux-wrapped OSC 52 sequence.
+    /// Try to handle the buffered bytes as a tmux-wrapped OSC 52 sequence or host-image request.
     ///
     /// Expected buffer format:
     ///   `\x1bPtmux;\x1b\x1b]52;<sel>;<base64>\x07\x1b\\`
     ///
-    /// Returns `true` if the sequence was a valid OSC 52 and was consumed.
-    fn try_handle_tmux_osc52(&mut self) -> bool {
+    /// Returns `true` if the sequence was one of the two and was consumed.
+    fn try_handle_tmux_osc(&mut self, output: &mut Vec<u8>) -> bool {
         // Strip the DCS tmux prefix: \x1bPtmux;\x1b\x1b] (total 9 bytes) and the DCS ST terminator: \x1b\ (2 bytes at the end)
         // Copy the body to avoid borrowing self.buf while calling &mut self.
         let prefix_len = 2 + TMUX_DCS_PREFIX.len(); // \x1bP + tmux;\x1b\x1b]
@@ -381,8 +395,22 @@ impl Osc52Filter {
             return false;
         }
         let body = self.buf[prefix_len..self.buf.len() - 2].to_vec(); // strip DCS ST
+        // A host-image request must be a complete OSC. tmux doubles the ESC of an inner ST
+        if let Some(request) = body.strip_prefix(crate::wrap_clipboard_image::REQUEST_BODY) {
+            return match request
+                .strip_suffix(b"\x07")
+                .or_else(|| request.strip_suffix(b"\x1b\x1b\\"))
+            {
+                Some(rest) => {
+                    let body = [crate::wrap_clipboard_image::REQUEST_BODY, rest].concat();
+                    self.try_handle_wrap_image_request(&body, output)
+                }
+                // Swallowed like a wrong nonce: never answered, never shown
+                None => true,
+            };
+        }
         let body = strip_osc_terminator(&body); // strip inner BEL if present
-        self.extract_and_set_clipboard(body)
+        self.try_handle_osc_body(body, output)
     }
 
     /// Parse OSC 52 body (`52;<sel>;<base64>`), decode, and set clipboard.
@@ -764,7 +792,7 @@ mod tests {
             .with_wrap_image_handler(move |_ticket| {
                 *calls_clone.borrow_mut() += 1;
             })
-            .with_wrap_nonce("s3cret".to_owned());
+            .with_wrap_nonce("s3cret".to_owned(), None);
         let missing = crate::wrap_clipboard_image::request_osc_bytes();
         let wrong = crate::wrap_clipboard_image::request_osc_bytes_with_nonce(Some("guess"));
         for seq in [&missing, &wrong] {
@@ -924,5 +952,87 @@ mod tests {
         let (output, clips) = filter_output_chunked(input, 2);
         assert_eq!(output, input.as_slice());
         assert!(clips.is_empty());
+    }
+
+    fn counting_filter(nonce: &str) -> (Osc52Filter, Rc<RefCell<usize>>) {
+        let calls = Rc::new(RefCell::new(0usize));
+        let calls_clone = Rc::clone(&calls);
+        let mut filter = Osc52Filter::with_sink(|_| {})
+            .with_wrap_image_handler(move |_ticket| *calls_clone.borrow_mut() += 1)
+            .with_wrap_nonce(nonce.to_owned(), None);
+        filter.wrap_image_gate.min_interval = std::time::Duration::ZERO;
+        (filter, calls)
+    }
+
+    /// W-TUI-72: the request inside tmux's DCS envelope gets the same nonce check as the bare one.
+    #[test]
+    fn wrap_image_request_inside_tmux_passthrough_is_validated_and_answered() {
+        use crate::wrap_clipboard_image::request_osc_bytes_with_nonce;
+        use fuigo_pager_render::terminal::tmux_passthrough;
+        let (mut filter, calls) = counting_filter("s3cret");
+        for wrong in [None, Some("guess")] {
+            let seq = tmux_passthrough(&request_osc_bytes_with_nonce(wrong));
+            assert!(filter.feed(&seq).is_empty(), "consumed, never shown");
+        }
+        assert_eq!(
+            *calls.borrow(),
+            0,
+            "no nonce or a wrong one is not answered"
+        );
+        let right = tmux_passthrough(&request_osc_bytes_with_nonce(Some("s3cret")));
+        for chunk in right.chunks(3) {
+            assert!(filter.feed(chunk).is_empty());
+        }
+        assert_eq!(*calls.borrow(), 1);
+        // Malformed: another OSC number in the envelope is not ours and passes through
+        let other = tmux_passthrough(b"\x1b]998;FuigoWrapClipboardImage?s3cret\x07");
+        assert_eq!(filter.feed(&other), other);
+        assert_eq!(*calls.borrow(), 1);
+    }
+
+    /// W-TUI-72: inside the envelope the request must still be a complete OSC, ended by BEL or ST.
+    #[test]
+    fn wrap_image_request_inside_tmux_passthrough_needs_its_own_terminator() {
+        use fuigo_pager_render::terminal::tmux_passthrough;
+        for (end, answered) in [
+            (&b""[..], 0),
+            (b"\x1b", 0),
+            (b"\\", 0),
+            (b"\x07", 1),
+            (b"\x1b\\", 1),
+        ] {
+            let (mut filter, calls) = counting_filter("s3cret");
+            let request = [
+                b"\x1b]",
+                crate::wrap_clipboard_image::REQUEST_BODY,
+                b"s3cret",
+                end,
+            ]
+            .concat();
+            let shown = filter.feed(&tmux_passthrough(&request));
+            assert!(shown.is_empty(), "{end:?}: consumed, never shown");
+            assert_eq!(*calls.borrow(), answered, "{end:?}");
+            assert_eq!(filter.feed(b"after"), b"after", "{end:?}");
+        }
+    }
+
+    /// W-TUI-72: a wrap that itself runs under a wrap passes a valid request on with the outer nonce.
+    #[test]
+    fn nested_wrap_forwards_a_valid_image_request_outward() {
+        use crate::wrap_clipboard_image::{
+            in_tmux, outgoing_request_bytes, request_osc_bytes_with_nonce,
+        };
+        let (mut filter, calls) = counting_filter("inner");
+        filter.outer_nonce = Some("outer".to_owned());
+        let wrong = request_osc_bytes_with_nonce(Some("outer"));
+        assert!(
+            filter.feed(&wrong).is_empty(),
+            "only this wrap's own child may ask"
+        );
+        assert_eq!(
+            filter.feed(&request_osc_bytes_with_nonce(Some("inner"))),
+            outgoing_request_bytes(Some("outer"), in_tmux())
+        );
+        assert_eq!(*calls.borrow(), 0, "answered by the outer wrap only");
     }
 }

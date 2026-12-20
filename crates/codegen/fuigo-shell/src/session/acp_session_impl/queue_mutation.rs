@@ -4,33 +4,52 @@ use super::*;
 use fuigo_agent_lifecycle::{InputPolicy, QueuePolicy, ShutdownPolicy};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct InputOrigin(PromptOrigin);
+pub(crate) struct InputOrigin {
+    origin: PromptOrigin,
+    peer_terminal: Option<u64>,
+    pub(super) dispatches: SkillDispatches,
+}
 
 impl InputOrigin {
     /// Test-only: classify a hand-written fixture id the way the display rules do (never the peer origin). Production code
     /// never derives an origin from an id: the sender passes it explicitly and a client id is always `User`.
     #[cfg(test)]
     pub(crate) fn from_prompt_id(prompt_id: &str) -> Self {
-        Self(match PromptOrigin::from_prompt_id(prompt_id) {
+        Self::new(match PromptOrigin::from_prompt_id(prompt_id) {
             PromptOrigin::PeerMessage { .. } => PromptOrigin::User,
             other => other,
         })
     }
 
     pub(crate) const fn new(origin: PromptOrigin) -> Self {
-        Self(origin)
+        Self {
+            origin,
+            peer_terminal: None,
+            dispatches: SkillDispatches::new(),
+        }
+    }
+
+    pub(super) fn with_peer_terminal(mut self, client: Option<u64>) -> Self {
+        if matches!(self.origin, PromptOrigin::User) {
+            self.peer_terminal = client;
+        }
+        self
+    }
+
+    pub(super) fn peer_terminal(&self) -> Option<u64> {
+        self.peer_terminal
     }
 
     pub(crate) fn policy(&self) -> InputPolicy {
-        self.0.policy()
+        self.origin.policy()
     }
 
     pub(crate) const fn as_prompt_origin(&self) -> &PromptOrigin {
-        &self.0
+        &self.origin
     }
 
     pub(crate) fn is_synthetic(&self) -> bool {
-        self.0.is_synthetic()
+        self.origin.is_synthetic()
     }
 
     pub(crate) fn is_preemptible_runtime_wake(&self) -> bool {
@@ -38,7 +57,7 @@ impl InputOrigin {
     }
 
     pub(crate) fn completion_id(&self) -> Option<&str> {
-        self.0.completion_id()
+        self.origin.completion_id()
     }
 }
 

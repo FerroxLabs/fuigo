@@ -116,6 +116,7 @@ fn live_turn(started_at_ms: Option<i64>, prompt_id: Option<&str>) -> Option<Stat
 
 impl SessionActor {
     pub(super) async fn build_status_context(&self) -> StatusLineContext {
+        self.flux_trims().await;
         let config = self.chat_state_handle.get_sampling_config().await;
         let model_id = config.as_ref().map(|c| c.model.clone());
         let context_window_size = config.as_ref().map_or(0, |c| c.context_window.get());
@@ -212,7 +213,7 @@ impl SessionActor {
                 context_window_size,
                 used_tokens,
                 totals,
-                self.compaction.threshold_percent.get(),
+                self.compaction.threshold(),
             ),
             effort,
             worktree,

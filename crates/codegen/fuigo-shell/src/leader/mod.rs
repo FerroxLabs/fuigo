@@ -76,15 +76,18 @@ mod starter_identity_tests;
 pub(crate) mod test_support;
 mod transport;
 use crate::env::FuigoBuildEnvironment;
-pub use client::{ClientError, DisconnectReason, LeaderClient, LeaderRegistration};
+pub use client::{
+    ClientError, DisconnectReason, LeaderClient, LeaderMachinePeer, LeaderRegistration,
+};
 pub use lock::{
     LEADER_SOCKET_ENV, LeaderLock, LockError, compute_ws_url_suffix, lock_path_for_ws_url,
     lock_path_for_ws_url_in, socket_path_for_ws_url, socket_path_for_ws_url_in,
     ws_url_suffix_from_paths,
 };
 pub use protocol::{
-    ClientCapabilities, ClientId, ClientMode, ControlCommand, ControlPayload, LEADER_NOTICE_METHOD,
-    LEADER_PROTOCOL_VERSION, LeaderCapabilities, ShutdownReason, leader_notice_payload,
+    ClientCapabilities, ClientId, ClientMode, ClientXpeer, ControlCommand, ControlPayload,
+    LEADER_NOTICE_METHOD, LEADER_PROTOCOL_VERSION, LeaderCapabilities, PairRef, RemoteDisplay,
+    ServerXpeer, ShutdownReason, leader_notice_payload, parse_remote_target,
 };
 use serde::{Deserialize, Serialize};
 pub use server::{
@@ -399,6 +402,79 @@ fn note_spawned_leader(conn: &LeaderConnection) {
         CLIENT_LEADER_VERSION,
         &FUTILE_EVICTIONS,
     );
+}
+/// R-468 F1: the pid of the first older leader that won a respawn race after this process asked its predecessor to vacate
+/// (an older sibling window respawned its own leader first); the pid is kept for telemetry and tests.
+static LOST_RACE_TO: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+/// R-471(2): the one sentence naming both versions, shown while a reconnecting window loses to an older leader and then
+/// attaches to it. The TUI puts it on its reconnect toast (the tracing and stderr paths never reach its screen).
+pub fn older_leader_attach_text(leader_version: &str, client_version: &str) -> String {
+    format!(
+        "an older Fuigo leader (version {leader_version}) serves the socket; this window (version {client_version}) \
+         attaches to it"
+    )
+}
+/// The text of the latest loss in the current run of reconnect losses; cleared on any other outcome and after the attach.
+static OLDER_LEADER_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// What a reconnecting TUI should tell the user right now (see [`older_leader_attach_text`]), if it is losing to an older leader.
+pub fn older_leader_notice() -> Option<String> {
+    OLDER_LEADER_NOTICE.lock().ok().and_then(|n| n.clone())
+}
+fn set_older_leader_notice(text: Option<String>) {
+    if let Ok(mut n) = OLDER_LEADER_NOTICE.lock() {
+        *n = text;
+    }
+}
+/// Every attach warning emitted, so a test fails when the warning is dropped.
+#[cfg(test)]
+static ATTACH_WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// The one warning for attaching to an older leader. The bridge's stderr reaches its editor's log; a TUI's stderr is
+/// redirected off the screen, so the TUI shows [`older_leader_notice`] on its toast instead.
+fn emit_attach_warning(text: &str, lost: u32, bounded: bool) {
+    warn!(lost, "{text}");
+    if bounded {
+        fuigo_tty_utils::cli_eprintln!("fuigo: {text}");
+    }
+    #[cfg(test)]
+    ATTACH_WARNINGS.lock().unwrap().push(text.to_string());
+}
+/// R-471(1): once this process has lost a race to an older leader it never asks ANY older leader to vacate again (another
+/// window's vacate brings up a different older leader, so a per-leader record would churn).
+fn lost_a_race() -> bool {
+    LOST_RACE_TO.lock().is_ok_and(|lost| lost.is_some())
+}
+/// The error that leaves this client without the leader while an older leader serves the socket (R-468, narrowed by R-470).
+/// A window that gets it at startup runs on its embedded agent for its whole life (as `--no-leader`); there is no live
+/// embedded-to-leader handover. A window that gets it while reconnecting (TUI or bridge) joins the current leader on a later
+/// retry once one serves the socket; after 5 consecutive losses it attaches to the older leader with one warning (R-471(2)).
+/// The next window to start joins the current leader.
+fn stay_leaderless(conn: &LeaderConnection) -> ConnectionError {
+    ConnectionError::OlderLeaderWonRace {
+        leader_version: fuigo_tty_utils::untrusted(
+            conn.registration()
+                .leader_binary_version
+                .as_deref()
+                .unwrap_or("unknown"),
+        )
+        .to_string(),
+        client_version: CLIENT_LEADER_VERSION,
+    }
+}
+/// Record that the older leader on `conn` (pid `leader_pid`) won the respawn race, then [`stay_leaderless`].
+fn lose_race_to(conn: &LeaderConnection, leader_pid: Option<u32>) -> ConnectionError {
+    if let Ok(mut lost) = LOST_RACE_TO.lock() {
+        *lost = leader_pid;
+    }
+    fuigo_telemetry::unified_log::warn(
+        "leader.spawn.race_lost",
+        None,
+        Some(serde_json::json!({
+            "leader_pid": leader_pid,
+            "leader_version": conn.registration().leader_binary_version.as_deref(),
+            "client_version": CLIENT_LEADER_VERSION,
+        })),
+    );
+    stay_leaderless(conn)
 }
 /// Base delay between reconnection attempts.
 const RECONNECT_BASE_DELAY: Duration = Duration::from_secs(1);
@@ -1179,7 +1255,77 @@ pub enum ConnectionError {
          requirement)"
     )]
     SandboxConfinement(&'static str),
+    /// R-468 F1: an older leader won the respawn race, so this client did not attach to it (see `stay_leaderless`).
+    #[error(
+        "an older Fuigo leader (version {leader_version}) is serving other windows, so this one (version \
+         {client_version}) runs without the leader"
+    )]
+    OlderLeaderWonRace {
+        /// The winner's reported version, already passed through `fuigo_tty_utils::untrusted`.
+        leader_version: String,
+        client_version: &'static str,
+    },
 }
+pub fn has_machine_peer_routes() -> bool {
+    !crate::peer_inbox::driver::remote_attached()
+        && crate::peer_inbox::host::global()
+            .inbox()
+            .is_some_and(|inbox| inbox.directory().machine_origin_available())
+}
+
+pub fn machine_peer_display(pair: PairRef, address: &fuigo_peer::Address) -> Option<RemoteDisplay> {
+    crate::peer_inbox::host::global()
+        .inbox()?
+        .directory()
+        .machine_display(pair, address)
+}
+
+pub fn report_direct_machine_owner(session: &str, auto_answer: Option<bool>) {
+    if crate::peer_inbox::driver::direct_pager()
+        && let Some(inbox) = crate::peer_inbox::host::global().inbox()
+    {
+        inbox
+            .directory()
+            .set_direct_machine_owner(session, auto_answer);
+    }
+}
+
+pub async fn serve_machine_request(packet: ServerXpeer) -> Option<ClientXpeer> {
+    use crate::peer_inbox::{driver, host, xpeer};
+    if driver::remote_attached() {
+        return None;
+    }
+    let inbox = host::global().inbox();
+    match packet {
+        ServerXpeer::Check {
+            generation,
+            id,
+            origin,
+        } => Some(ClientXpeer::Checked {
+            generation,
+            id,
+            grant: inbox.and_then(|inbox| inbox.directory().machine_grant(&origin)),
+        }),
+        ServerXpeer::Outbound {
+            generation,
+            id,
+            origin,
+            op,
+        } if xpeer::machine_op(&op) => {
+            let reply = inbox?
+                .directory()
+                .serve_machine_outbound(&origin, *op)
+                .await?;
+            Some(ClientXpeer::Result {
+                generation,
+                id,
+                reply,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Handle for a connection to the leader process.
 ///
 /// Provides send/receive methods for ACP message payloads.
@@ -1244,6 +1390,10 @@ impl LeaderConnection {
     pub fn shutting_down_reason(&self) -> watch::Receiver<Option<protocol::ShutdownReason>> {
         self.client.shutting_down_reason()
     }
+    pub fn machine_peer(&self) -> LeaderMachinePeer {
+        self.client.machine_peer()
+    }
+
     /// Decompose this connection into raw channels.
     ///
     /// Useful for integration with other async code that needs direct channel access.
@@ -1398,29 +1548,88 @@ impl LeaderReconnector {
         ),
         ConnectionError,
     > {
-        self.reconnect_with(policy, cancel, || {
-            connect_or_spawn(
+        self.reconnect_connection(policy, cancel)
+            .await
+            .map(LeaderConnection::into_channels_with_disconnect)
+    }
+
+    pub async fn reconnect_connection(
+        &self,
+        policy: ReconnectPolicy,
+        cancel: &CancellationToken,
+    ) -> Result<LeaderConnection, ConnectionError> {
+        // R-471(2): consecutive losses to an older leader. A reconnecting window cannot fall back to its embedded agent, so
+        // at the 5th it attaches to that leader (the pre-F1 behaviour) with one warning naming both versions.
+        let losses = std::sync::atomic::AtomicU32::new(0);
+        let tries = std::sync::atomic::AtomicU32::new(0);
+        let (losses, tries) = (&losses, &tries);
+        // R-470(4): the bounded bridge never exits for an older leader, so its LAST attempt attaches even when a timeout
+        // broke the run of losses.
+        let last = match policy {
+            ReconnectPolicy::Bounded { max_attempts } => Some(max_attempts),
+            ReconnectPolicy::Unbounded => None,
+        };
+        self.reconnect_with(policy, cancel, || async move {
+            let result = connect_or_spawn(
                 &self.client_type,
                 self.mode,
                 &self.env_urls,
                 self.capabilities.clone(),
             )
+            .await;
+            self.attach_after_losses(result, losses, tries, last).await
         })
         .await
+    }
+    /// One reconnect attempt's `result`: a loss to an older leader is returned as is until the 5th consecutive one (or, for
+    /// the bounded bridge, the `last` attempt), which attaches to that leader with one warning.
+    async fn attach_after_losses(
+        &self,
+        result: Result<LeaderConnection, ConnectionError>,
+        losses: &std::sync::atomic::AtomicU32,
+        tries: &std::sync::atomic::AtomicU32,
+        last: Option<u32>,
+    ) -> Result<LeaderConnection, ConnectionError> {
+        let tried = tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        match result {
+            Err(ConnectionError::OlderLeaderWonRace {
+                leader_version,
+                client_version,
+            }) => {
+                let lost = losses.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let text = older_leader_attach_text(&leader_version, client_version);
+                set_older_leader_notice(Some(text.clone()));
+                if lost < RECONNECT_MAX_ATTEMPTS_BOUNDED && last != Some(tried) {
+                    return Err(ConnectionError::OlderLeaderWonRace {
+                        leader_version,
+                        client_version,
+                    });
+                }
+                emit_attach_warning(&text, lost, last.is_some());
+                let lock = LeaderLock::new(&self.env_urls.fuigo_ws_url);
+                let attached = connect_to_leader(
+                    lock.socket_path(),
+                    &self.client_type,
+                    self.mode,
+                    self.capabilities.clone(),
+                )
+                .await;
+                set_older_leader_notice(None);
+                attached
+            }
+            other => {
+                losses.store(0, std::sync::atomic::Ordering::Relaxed);
+                set_older_leader_notice(None);
+                other
+            }
+        }
     }
     async fn reconnect_with<F, Fut>(
         &self,
         policy: ReconnectPolicy,
         cancel: &CancellationToken,
         mut connect_attempt: F,
-    ) -> Result<
-        (
-            mpsc::UnboundedSender<String>,
-            mpsc::UnboundedReceiver<String>,
-            watch::Receiver<DisconnectReason>,
-        ),
-        ConnectionError,
-    >
+    ) -> Result<LeaderConnection, ConnectionError>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<LeaderConnection, ConnectionError>>,
@@ -1446,7 +1655,7 @@ impl LeaderReconnector {
             match connect_attempt().await {
                 Ok(conn) => {
                     info!(attempt, "Reconnected to leader");
-                    return Ok(conn.into_channels_with_disconnect());
+                    return Ok(conn);
                 }
                 Err(e) if is_terminal_refusal(&e) => {
                     warn!(attempt, error = %e, "Reconnection refused (terminal)");
@@ -1955,16 +2164,19 @@ pub async fn connect_or_spawn(
         env_urls,
         capabilities,
         VACATE_WAIT_TIMEOUT,
+        spawn_leader_subprocess,
     )
     .await
 }
-/// [`connect_or_spawn`] with the vacate budget injected, so a test can reach the bound without waiting out the real one.
+/// [`connect_or_spawn`] with the vacate budget and the leader spawn injected, so a test can reach the bound without waiting
+/// out the real one, and can stand an older sibling's leader up where the spawned one would be (R-468 F1).
 async fn connect_or_spawn_with_vacate_budget(
     client_type: &str,
     mode: ClientMode,
     env_urls: &LeaderEnvUrls,
     capabilities: ClientCapabilities,
     vacate_budget: Duration,
+    mut spawn: impl FnMut(&LeaderEnvUrls) -> Result<u32, ConnectionError>,
 ) -> Result<LeaderConnection, ConnectionError> {
     if let Some(profile) = fuigo_sandbox::requested_confinement_profile() {
         return Err(ConnectionError::SandboxConfinement(profile));
@@ -1997,6 +2209,9 @@ async fn connect_or_spawn_with_vacate_budget(
                         );
                         return Ok(conn);
                     }
+                    if lost_a_race() {
+                        return Err(stay_leaderless(&conn));
+                    }
                     drop(conn);
                     replacing_stale = true;
                 }
@@ -2010,6 +2225,8 @@ async fn connect_or_spawn_with_vacate_budget(
     let mut evict_attempts: Option<(u32, u32)> = None;
     let mut self_spawn_attempts: u32 = 0;
     let mut vacate_since: Option<std::time::Instant> = None;
+    // The leader this call asked to vacate; a DIFFERENT older leader holding the lock next is a sibling's respawn (R-468 F1).
+    let mut vacated_pid: Option<u32> = None;
     loop {
         match lock.try_acquire() {
             Ok(true) => {
@@ -2046,6 +2263,12 @@ async fn connect_or_spawn_with_vacate_budget(
                         );
                         return Ok(conn);
                     }
+                    if lost_a_race() {
+                        if let Err(e) = lock.release() {
+                            warn!(error = %e, "Failed to release lock before running without the leader");
+                        }
+                        return Err(stay_leaderless(&conn));
+                    }
                     evict_leader(conn, &lock).await;
                     replacing_stale = true;
                 }
@@ -2053,7 +2276,7 @@ async fn connect_or_spawn_with_vacate_budget(
                 if let Err(e) = lock.release() {
                     warn!(error = %e, "Failed to release lock before spawning leader");
                 }
-                spawn_leader_subprocess(env_urls)?;
+                let spawned_pid = spawn(env_urls)?;
                 let conn = match wait_for_socket_connectable(
                     &sock_path,
                     client_type,
@@ -2079,6 +2302,16 @@ async fn connect_or_spawn_with_vacate_budget(
                     }
                     Err(e) => return Err(e),
                 };
+                // Below the floor and not the leader this call spawned: an older sibling's leader won the race (R-468 F1).
+                // Only a leader this process spawned itself may be recorded as futile (P124/P129).
+                // shortcut: an unknown leader pid (a Windows leader that does not answer, or on any OS a lock file still empty
+                // mid-write) keeps the old adopt, upgrade if it shows up.
+                if evict_leader_conn(&conn) {
+                    let leader_pid = leader_pid_to_show(&conn, &lock).await;
+                    if leader_pid.is_some_and(|pid| pid != spawned_pid) {
+                        return Err(lose_race_to(&conn, leader_pid));
+                    }
+                }
                 note_spawned_leader(&conn);
                 let elapsed_ms = start.elapsed().as_millis() as u64;
                 info!(elapsed_ms, "Spawned and connected to leader");
@@ -2114,6 +2347,14 @@ async fn connect_or_spawn_with_vacate_budget(
                     );
                     return Ok(conn);
                 }
+                if lost_a_race() {
+                    return Err(stay_leaderless(&conn));
+                }
+                let leader_pid = leader_pid_to_show(&conn, &lock).await;
+                if vacated_pid.is_some() && leader_pid.is_some() && leader_pid != vacated_pid {
+                    return Err(lose_race_to(&conn, leader_pid));
+                }
+                vacated_pid = vacated_pid.or(leader_pid);
                 let since = *vacate_since.get_or_insert_with(std::time::Instant::now);
                 if since.elapsed() >= vacate_budget {
                     // Nothing asked of the old leader made it let go of the lock (it does not advertise `relaunch_v1`
@@ -2265,6 +2506,12 @@ fn spawn_leader_process(mut cmd: Command) -> std::io::Result<std::process::Child
     #[allow(clippy::disallowed_methods)]
     cmd.spawn()
 }
+/// R-100 (2): the sandbox choice the leader inherits from the client that spawns it. An explicitly chosen `off`
+/// (`--sandbox off`, a resumed explicit `off`) is passed as `FUIGO_SANDBOX=off`, a choice the leader keeps, so the
+/// block-outside switch never engages in the leader for other clients; anything else the leader resolves itself.
+fn leader_sandbox_env(stamp: (Option<&str>, bool)) -> Option<(&'static str, &'static str)> {
+    (stamp == (Some("off"), true)).then_some(("FUIGO_SANDBOX", "off"))
+}
 #[allow(
     clippy::disallowed_methods,
     reason = "leader lock/socket/log under FUIGO_HOME; not inside a session folder"
@@ -2275,6 +2522,9 @@ fn spawn_leader_subprocess(env_urls: &LeaderEnvUrls) -> Result<u32, ConnectionEr
     cmd.arg("agent").arg("leader");
     cmd.arg("--no-exit-on-disconnect");
     cmd.arg(RELAY_ON_DEMAND_FLAG);
+    if let Some((key, value)) = leader_sandbox_env(fuigo_sandbox::session_profile_stamp()) {
+        cmd.env(key, value);
+    }
     cmd.arg("--fuigo-ws-url").arg(&env_urls.fuigo_ws_url);
     cmd.arg("--fuigo-ws-origin").arg(&env_urls.fuigo_ws_origin);
     if let Some(socket) = std::env::var_os(crate::leader::LEADER_SOCKET_ENV) {
@@ -2361,6 +2611,18 @@ pub(crate) async fn wait_for_socket_connectable(
 )]
 #[cfg(test)]
 mod tests {
+    /// R-100 (2): a client that chose `off` explicitly hands it to the leader it spawns, so the block-outside switch
+    /// never engages in the shared leader for other clients; a default `off` or another profile is the leader's own.
+    #[test]
+    fn r100_leader_inherits_an_explicit_off() {
+        assert_eq!(
+            Some(("FUIGO_SANDBOX", "off")),
+            super::leader_sandbox_env((Some("off"), true))
+        );
+        assert_eq!(None, super::leader_sandbox_env((Some("off"), false)));
+        assert_eq!(None, super::leader_sandbox_env((Some("workspace"), true)));
+        assert_eq!(None, super::leader_sandbox_env((None, false)));
+    }
     #[test]
     fn g_leader_kill_never_terminates_a_pid_from_a_payload_or_lock_file_on_windows() {
         // Windows: only a leader that answered on the pipe is acted on, through its own connection.
@@ -2392,7 +2654,7 @@ mod tests {
     }
     use super::*;
     use crate::leader::test_support::{
-        FakeLeaderBehavior, FakeVersions, fake_caps, spawn_fake_leader,
+        FakeLeaderBehavior, FakeLeaderHandle, FakeVersions, fake_caps, spawn_fake_leader,
     };
     use std::fs;
     use tempfile::TempDir;
@@ -2871,6 +3133,8 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(FUIGO_LEADER_SOCKET)]
     async fn a_too_old_leader_that_never_vacates_ends_in_an_error_within_the_budget() {
+        // The flag is process-wide: f1/r471 tests leave it set, which would make this call stay leaderless at once.
+        *LOST_RACE_TO.lock().unwrap() = None;
         let env_urls = LeaderEnvUrls {
             fuigo_ws_url: "wss://test.invalid/p2-vacate".into(),
             fuigo_ws_origin: "https://test.invalid".into(),
@@ -2903,6 +3167,7 @@ mod tests {
                 &env_urls,
                 ClientCapabilities::default(),
                 Duration::from_secs(2),
+                spawn_leader_subprocess,
             ),
         )
         .await;
@@ -2923,6 +3188,447 @@ mod tests {
         }
         assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
         drop(holder);
+    }
+    /// Above any `pid_max`, so never a live process: the pid a stand-in "spawn" reports, or a sibling's leader's lock pid.
+    const F1_NOT_A_PID: u32 = 0x3fff_fff0;
+    fn f1_env(tag: &str, temp: &TempDir) -> (LeaderEnvUrls, PathBuf) {
+        *LOST_RACE_TO.lock().unwrap() = None;
+        let sock_path = temp.path().join("leader.sock");
+        // SAFETY: serialised on FUIGO_LEADER_SOCKET; each test removes it.
+        unsafe { std::env::set_var(LEADER_SOCKET_ENV, &sock_path) };
+        let env_urls = LeaderEnvUrls {
+            fuigo_ws_url: format!("wss://test.invalid/{tag}"),
+            fuigo_ws_origin: "https://test.invalid".into(),
+        };
+        (env_urls, sock_path)
+    }
+    /// An older leader (`version`) serving `sock_path` and holding its lock, with this test's pid in the lock file.
+    async fn f1_older_leader(
+        sock_path: &Path,
+        version: &str,
+    ) -> (
+        FakeLeaderHandle,
+        LeaderLock,
+        std::sync::Arc<std::sync::atomic::AtomicU32>,
+    ) {
+        let relaunches = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let fake = spawn_fake_leader(
+            sock_path.to_path_buf(),
+            FakeLeaderBehavior::CountsRelaunch {
+                binary_version: version.to_string(),
+                relaunches: relaunches.clone(),
+            },
+        )
+        .await;
+        let mut holder =
+            LeaderLock::from_paths(sock_path.with_extension("lock"), sock_path.to_path_buf());
+        assert!(
+            holder.try_acquire().unwrap(),
+            "the older leader holds the lock"
+        );
+        holder.write_pid().unwrap();
+        (fake, holder, relaunches)
+    }
+    async fn f1_connect(
+        env_urls: &LeaderEnvUrls,
+        spawn: impl FnMut(&LeaderEnvUrls) -> Result<u32, ConnectionError>,
+    ) -> Result<LeaderConnection, ConnectionError> {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            connect_or_spawn_with_vacate_budget(
+                "test",
+                ClientMode::Stdio,
+                env_urls,
+                ClientCapabilities::default(),
+                Duration::from_secs(2),
+                spawn,
+            ),
+        )
+        .await
+        .expect("connect_or_spawn must end")
+    }
+    fn f1_no_spawn(_: &LeaderEnvUrls) -> Result<u32, ConnectionError> {
+        panic!("the older leader holds the lock; nothing may be spawned")
+    }
+    /// R-468 F1 (box test gate 6): this window spawned its replacement, but an older sibling window's leader won the respawn
+    /// race and answers the socket. The window must not attach to it (it runs leaderless) and must remember the winner.
+    #[tokio::test]
+    #[serial_test::serial(FUIGO_LEADER_SOCKET)]
+    async fn f1_an_older_leader_that_wins_the_respawn_race_is_not_attached() {
+        let temp = TempDir::new().unwrap();
+        let (env_urls, sock_path) = f1_env("f1-race", &temp);
+        let mut winner = None;
+        let outcome = f1_connect(&env_urls, |_| {
+            // The older sibling takes the lock and the socket; our own spawn (`F1_NOT_A_PID`) loses and exits.
+            let sock = sock_path.clone();
+            let mut holder = LeaderLock::from_paths(sock.with_extension("lock"), sock.clone());
+            assert!(holder.try_acquire().unwrap());
+            holder.write_pid().unwrap();
+            let fake = tokio::spawn(spawn_fake_leader(
+                sock,
+                FakeLeaderBehavior::CountsRelaunch {
+                    binary_version: "0.0.1-f1a".to_string(),
+                    relaunches: std::sync::Arc::default(),
+                },
+            ));
+            winner = Some((holder, fake));
+            Ok(F1_NOT_A_PID)
+        })
+        .await;
+        unsafe { std::env::remove_var(LEADER_SOCKET_ENV) };
+        let (holder, fake) = winner.expect("the window spawned");
+        fake.await.unwrap().cancel();
+        drop(holder);
+        match outcome {
+            Ok(conn) => panic!(
+                "attached to the older leader {:?} that won the race",
+                conn.registration().leader_binary_version
+            ),
+            Err(ConnectionError::OlderLeaderWonRace { leader_version, .. }) => {
+                assert!(leader_version.starts_with("0.0.1-f1"), "{leader_version}")
+            }
+            Err(other) => panic!("wrong error: {other}"),
+        }
+        assert_eq!(*LOST_RACE_TO.lock().unwrap(), Some(std::process::id()));
+    }
+    /// R-468 F1 churn bound: after the race is lost, later attempts (the reconnect backoff tick) never ask that winner to
+    /// vacate again; each one returns at once and leaves the window leaderless.
+    #[tokio::test]
+    #[serial_test::serial(FUIGO_LEADER_SOCKET)]
+    async fn f1_the_older_winner_is_never_asked_to_vacate_again() {
+        let temp = TempDir::new().unwrap();
+        let (env_urls, sock_path) = f1_env("f1-churn", &temp);
+        let (fake, holder, relaunches) = f1_older_leader(&sock_path, "0.0.1-f1b").await;
+        *LOST_RACE_TO.lock().unwrap() = Some(std::process::id());
+        let started = std::time::Instant::now();
+        let mut outcomes = Vec::new();
+        for _ in 0..3 {
+            outcomes.push(f1_connect(&env_urls, f1_no_spawn).await.is_err());
+        }
+        let elapsed = started.elapsed();
+        unsafe { std::env::remove_var(LEADER_SOCKET_ENV) };
+        fake.cancel();
+        drop(holder);
+        assert_eq!(outcomes, vec![true; 3], "every attempt stays leaderless");
+        assert_eq!(
+            relaunches.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no vacate request"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "no wait on the vacate budget: {elapsed:?}"
+        );
+    }
+    /// R-468 F1 churn bound inside one attempt: the window asks the old leader to vacate once; when a DIFFERENT older leader
+    /// (a sibling's respawn) holds the lock next, it is not asked again: the attempt ends leaderless at once.
+    #[tokio::test]
+    #[serial_test::serial(FUIGO_LEADER_SOCKET)]
+    async fn f1_a_second_older_leader_after_the_vacate_is_not_vacated() {
+        let temp = TempDir::new().unwrap();
+        let (env_urls, sock_path) = f1_env("f1-next", &temp);
+        let (fake, holder, relaunches) = f1_older_leader(&sock_path, "0.0.1-f1c").await;
+        let lock_path = sock_path.with_extension("lock");
+        let watcher_count = relaunches.clone();
+        // The sibling's respawned leader takes over the lock once the first vacate was asked for.
+        let watcher = tokio::spawn(async move {
+            while watcher_count.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            fs::write(&lock_path, F1_NOT_A_PID.to_string()).unwrap();
+        });
+        let outcome = f1_connect(&env_urls, f1_no_spawn).await;
+        unsafe { std::env::remove_var(LEADER_SOCKET_ENV) };
+        watcher.abort();
+        fake.cancel();
+        drop(holder);
+        match outcome {
+            Ok(_) => panic!("attached to an older leader"),
+            Err(ConnectionError::OlderLeaderWonRace { leader_version, .. }) => {
+                assert!(leader_version.starts_with("0.0.1-f1"), "{leader_version}")
+            }
+            Err(other) => panic!("wrong error: {other}"),
+        }
+        assert_eq!(
+            relaunches.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "exactly one vacate"
+        );
+        assert_eq!(*LOST_RACE_TO.lock().unwrap(), Some(F1_NOT_A_PID));
+    }
+    /// R-468 F1: a window left leaderless joins a current leader on its next attempt once one serves the socket.
+    #[tokio::test]
+    #[serial_test::serial(FUIGO_LEADER_SOCKET)]
+    async fn f1_a_leaderless_window_joins_a_current_leader_once_one_is_up() {
+        let temp = TempDir::new().unwrap();
+        let (env_urls, sock_path) = f1_env("f1-join", &temp);
+        let (fake, holder, relaunches) = f1_older_leader(&sock_path, "0.0.1-f1d").await;
+        *LOST_RACE_TO.lock().unwrap() = Some(std::process::id());
+        let first = f1_connect(&env_urls, f1_no_spawn).await;
+        fake.cancel();
+        for _ in 0..200 {
+            if !sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let current = spawn_fake_leader(
+            sock_path.clone(),
+            FakeLeaderBehavior::NormalPerClient {
+                versions: FakeVersions::current(),
+                caps: fake_caps(true, true),
+            },
+        )
+        .await;
+        let second = f1_connect(&env_urls, f1_no_spawn).await;
+        unsafe { std::env::remove_var(LEADER_SOCKET_ENV) };
+        current.cancel();
+        drop(holder);
+        assert!(
+            first.is_err(),
+            "leaderless while only the older leader runs"
+        );
+        assert_eq!(
+            relaunches.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no vacate request"
+        );
+        let conn = second.expect("joins the current leader");
+        assert_eq!(
+            conn.registration().leader_binary_version.as_deref(),
+            Some(CLIENT_LEADER_VERSION)
+        );
+    }
+    /// Reconnect under `policy` while only the older winner (`version`) serves the socket and this process has already lost a
+    /// race. Returns the attached leader's version (or the error) and the vacate requests that leader saw.
+    async fn r471_reconnect(
+        tag: &str,
+        version: &str,
+        policy: ReconnectPolicy,
+    ) -> (Result<Option<String>, String>, u32) {
+        let temp = TempDir::new().unwrap();
+        let (env_urls, sock_path) = f1_env(tag, &temp);
+        let (fake, holder, relaunches) = f1_older_leader(&sock_path, version).await;
+        *LOST_RACE_TO.lock().unwrap() = Some(std::process::id());
+        ATTACH_WARNINGS.lock().unwrap().clear();
+        let (status_tx, status_rx) = LeaderReconnector::status_channel();
+        let reconnector = LeaderReconnector::new(
+            "test",
+            ClientMode::Stdio,
+            env_urls,
+            ClientCapabilities::default(),
+            status_tx,
+        );
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(40),
+            reconnector.reconnect_connection(policy, &CancellationToken::new()),
+        )
+        .await;
+        unsafe { std::env::remove_var(LEADER_SOCKET_ENV) };
+        let version = match outcome {
+            Ok(Ok(conn)) => Ok(conn.registration().leader_binary_version.clone()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("still reconnecting after 40 s".to_string()),
+        };
+        fake.cancel();
+        drop(holder);
+        if let Ok(Some(leader)) = &version {
+            // The 5th consecutive loss attaches: not the 1st, not after exhausting retries.
+            assert_eq!(
+                *status_rx.borrow(),
+                ConnectionStatus::Reconnecting {
+                    attempt: RECONNECT_MAX_ATTEMPTS_BOUNDED
+                }
+            );
+            let warnings = ATTACH_WARNINGS.lock().unwrap().clone();
+            assert_eq!(warnings.len(), 1, "one warning: {warnings:?}");
+            assert!(
+                warnings[0].contains(leader.as_str())
+                    && warnings[0].contains(CLIENT_LEADER_VERSION),
+                "the warning names both versions: {warnings:?}"
+            );
+            assert_eq!(older_leader_notice(), None, "cleared after the attach");
+        }
+        (
+            version,
+            relaunches.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+    /// R-471(2), folding in R-470(2): the stdio/headless bridge (bounded reconnect) that loses to the older leader on every
+    /// retry attaches to it on the 5th loss rather than exit, and never asks it to vacate.
+    #[tokio::test]
+    #[serial_test::serial(FUIGO_LEADER_SOCKET)]
+    async fn f1_a_bounded_reconnect_attaches_to_the_older_leader_after_5_losses() {
+        let (version, relaunches) =
+            r471_reconnect("f1-bridge", "0.0.1-f1e", ReconnectPolicy::bounded()).await;
+        assert_eq!(version, Ok(Some("0.0.1-f1e".to_string())));
+        assert_eq!(relaunches, 0, "no vacate request");
+    }
+    /// R-470(4): a timeout in the middle of the bounded bridge's losses must not make it exit. Attempts 1, 2, 4 and 5 lose to
+    /// the older leader and attempt 3 times out: only 2 losses are consecutive at the end, yet the last attempt attaches.
+    #[tokio::test]
+    #[serial_test::serial(FUIGO_LEADER_SOCKET)]
+    async fn f1_a_bounded_reconnect_with_a_timeout_among_the_losses_attaches_on_the_last_attempt() {
+        let temp = TempDir::new().unwrap();
+        let (env_urls, sock_path) = f1_env("f1-timeout-mix", &temp);
+        let (fake, holder, relaunches) = f1_older_leader(&sock_path, "0.0.1-f1t").await;
+        *LOST_RACE_TO.lock().unwrap() = Some(std::process::id());
+        ATTACH_WARNINGS.lock().unwrap().clear();
+        let (status_tx, status_rx) = LeaderReconnector::status_channel();
+        let reconnector = LeaderReconnector::new(
+            "test",
+            ClientMode::Stdio,
+            env_urls,
+            ClientCapabilities::default(),
+            status_tx,
+        );
+        let (losses, tries) = (
+            std::sync::atomic::AtomicU32::new(0),
+            std::sync::atomic::AtomicU32::new(0),
+        );
+        let (losses, tries, reconnector_ref) = (&losses, &tries, &reconnector);
+        let script = std::sync::atomic::AtomicU32::new(0);
+        let script = &script;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(40),
+            reconnector.reconnect_with(
+                ReconnectPolicy::bounded(),
+                &CancellationToken::new(),
+                || async move {
+                    let n = script.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let result = if n == 3 {
+                        Err(ConnectionError::Timeout)
+                    } else {
+                        Err(ConnectionError::OlderLeaderWonRace {
+                            leader_version: "0.0.1-f1t".into(),
+                            client_version: "test",
+                        })
+                    };
+                    reconnector_ref
+                        .attach_after_losses(
+                            result,
+                            losses,
+                            tries,
+                            Some(RECONNECT_MAX_ATTEMPTS_BOUNDED),
+                        )
+                        .await
+                },
+            ),
+        )
+        .await;
+        unsafe { std::env::remove_var(LEADER_SOCKET_ENV) };
+        let version = match outcome {
+            Ok(Ok(conn)) => Ok(conn.registration().leader_binary_version.clone()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("still reconnecting after 40 s".to_string()),
+        };
+        fake.cancel();
+        drop(holder);
+        assert_eq!(version, Ok(Some("0.0.1-f1t".to_string())));
+        assert_eq!(relaunches.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            *status_rx.borrow(),
+            ConnectionStatus::Reconnecting {
+                attempt: RECONNECT_MAX_ATTEMPTS_BOUNDED
+            },
+            "it attached on the last attempt, not before"
+        );
+        assert_eq!(ATTACH_WARNINGS.lock().unwrap().len(), 1, "one warning");
+    }
+    /// Grok NOTE 1: while a reconnecting TUI loses to an older leader it publishes one sentence naming both versions (its toast
+    /// shows it); any other outcome clears it.
+    #[tokio::test]
+    #[serial_test::serial(FUIGO_LEADER_SOCKET)]
+    async fn a_recorded_loss_publishes_a_notice_naming_both_versions() {
+        let (status_tx, _status_rx) = LeaderReconnector::status_channel();
+        let reconnector = LeaderReconnector::new(
+            "test",
+            ClientMode::Stdio,
+            LeaderEnvUrls {
+                fuigo_ws_url: "wss://test.invalid/notice".into(),
+                fuigo_ws_origin: "https://test.invalid".into(),
+            },
+            ClientCapabilities::default(),
+            status_tx,
+        );
+        let (losses, tries) = (
+            std::sync::atomic::AtomicU32::new(0),
+            std::sync::atomic::AtomicU32::new(0),
+        );
+        let lost = reconnector
+            .attach_after_losses(
+                Err(ConnectionError::OlderLeaderWonRace {
+                    leader_version: "0.0.1-notice".into(),
+                    client_version: "9.9.9-notice",
+                }),
+                &losses,
+                &tries,
+                None,
+            )
+            .await;
+        assert!(matches!(
+            lost,
+            Err(ConnectionError::OlderLeaderWonRace { .. })
+        ));
+        let notice = older_leader_notice().expect("a loss publishes the notice");
+        assert!(
+            notice.contains("0.0.1-notice") && notice.contains("9.9.9-notice"),
+            "{notice}"
+        );
+        let other = reconnector
+            .attach_after_losses(Err(ConnectionError::Timeout), &losses, &tries, None)
+            .await;
+        assert!(matches!(other, Err(ConnectionError::Timeout)));
+        assert_eq!(older_leader_notice(), None);
+    }
+    /// R-471(2): a TUI (unbounded reconnect) whose leader died and whose respawn a 1.0.50 window won attaches to that older
+    /// leader with one warning after 5 consecutive losses, instead of showing "Reconnecting" forever.
+    #[tokio::test]
+    #[serial_test::serial(FUIGO_LEADER_SOCKET)]
+    async fn r471_a_reconnecting_tui_attaches_to_the_older_leader_after_5_losses() {
+        let (version, relaunches) =
+            r471_reconnect("r471-tui", "0.0.1-r471b", ReconnectPolicy::unbounded()).await;
+        assert_eq!(version, Ok(Some("0.0.1-r471b".to_string())));
+        assert_eq!(relaunches, 0, "no vacate request");
+    }
+    /// R-471(1): two reconnecting 1.0.53 windows cause no repeated vacate. This process lost a race to one older leader
+    /// (`F1_NOT_A_PID`); the other window's vacate then let a different older leader take the socket. No attempt asks
+    /// that one to vacate either: each stays leaderless at once.
+    #[tokio::test]
+    #[serial_test::serial(FUIGO_LEADER_SOCKET)]
+    async fn r471_two_reconnecting_windows_never_vacate_the_next_older_leader() {
+        let temp = TempDir::new().unwrap();
+        let (env_urls, sock_path) = f1_env("r471-two", &temp);
+        let (fake, holder, relaunches) = f1_older_leader(&sock_path, "0.0.1-r471a").await;
+        *LOST_RACE_TO.lock().unwrap() = Some(F1_NOT_A_PID);
+        let mut outcomes = Vec::new();
+        for _ in 0..2 {
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(20),
+                connect_or_spawn_with_vacate_budget(
+                    "test",
+                    ClientMode::Stdio,
+                    &env_urls,
+                    ClientCapabilities::default(),
+                    Duration::from_secs(2),
+                    f1_no_spawn,
+                ),
+            )
+            .await;
+            outcomes.push(matches!(
+                outcome,
+                Ok(Err(ConnectionError::OlderLeaderWonRace { .. }))
+            ));
+        }
+        unsafe { std::env::remove_var(LEADER_SOCKET_ENV) };
+        fake.cancel();
+        drop(holder);
+        assert_eq!(
+            relaunches.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no vacate request"
+        );
+        assert_eq!(outcomes, vec![true; 2], "every attempt stays leaderless");
     }
     /// P124 r1 #2: only an explicit request that installed something strictly older than the running binary is a downgrade.
     #[test]

@@ -35,6 +35,7 @@ const BASES: &str = "FUIGO_CACHE_BYPASS_BASES";
 const CHILD_DONE: &str = "cache-bypass-child-drove-every-base";
 /// Six `SamplingClient` dispatches plus one actor turn per wire format.
 const REQUESTS_PER_BASE: usize = 9;
+const CONV_ID: &str = "01a263fd-fac2-7da0-a55f-6b8546b7a6aa";
 const WIRE_PATHS: [&str; 3] = ["/chat/completions", "/responses", "/messages"];
 
 #[derive(Clone, Debug)]
@@ -52,6 +53,7 @@ fn request() -> ConversationRequest {
             }],
             ..Default::default()
         })],
+        x_fuigo_conv_id: Some(CONV_ID.into()),
         ..Default::default()
     }
 }
@@ -123,6 +125,7 @@ async fn drive(base: &str) {
 
 async fn child() {
     let bases = std::env::var(BASES).expect("bases");
+    fuigo_sampler::client::set_chat_prompt_cache_key(std::env::args().any(|a| a == OPT_IN_TEST));
     for base in bases.split(',') {
         drive(base).await;
     }
@@ -239,6 +242,19 @@ fn requests_for<'a>(captured: &'a [Captured], base: &str) -> Vec<&'a Captured> {
     hits
 }
 
+/// `prompt_cache_key` is the conversation id on Responses everywhere, on Chat Completions only where `on_chat`, and
+/// never on Messages.
+fn assert_cache_key(sent: &Captured, on_chat: bool) {
+    let expected =
+        sent.url.ends_with("/responses") || on_chat && sent.url.ends_with("/chat/completions");
+    assert_eq!(
+        sent.body.get("prompt_cache_key"),
+        expected.then(|| json!(CONV_ID)).as_ref(),
+        "{}",
+        sent.url
+    );
+}
+
 fn keys(body: &Value) -> Vec<&str> {
     body.as_object()
         .map(|o| o.keys().map(String::as_str).collect())
@@ -265,6 +281,7 @@ async fn fluxrouter_bound_requests_carry_the_cache_bypass() {
                 sent.url,
                 keys(&sent.body)
             );
+            assert_cache_key(sent, true);
         }
     }
 }
@@ -290,7 +307,22 @@ async fn other_endpoints_never_receive_the_cache_bypass() {
                 sent.url,
                 keys(&sent.body)
             );
+            assert_cache_key(sent, false);
         }
+    }
+}
+
+const OPT_IN_TEST: &str = "an_opted_in_endpoint_receives_the_prompt_cache_key";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_opted_in_endpoint_receives_the_prompt_cache_key() {
+    if std::env::var_os(CHILD).is_some() {
+        return child().await;
+    }
+    let base = "http://gateway.example.com/v1";
+    let captured = run_child(OPT_IN_TEST, &[base]).await;
+    for sent in requests_for(&captured, base) {
+        assert_cache_key(sent, true);
     }
 }
 

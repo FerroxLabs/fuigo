@@ -277,7 +277,8 @@ fn server_sandbox_profile(cwd: &std::path::Path) -> fuigo_sandbox::ProfileName {
                 .expect("ProfileName::from_str is infallible");
             // A custom profile resolves as it does in the main binary (user-global, then project); it is
             // never swapped for `workspace`, which would drop its deny list and read-only launch folder.
-            if parsed == ProfileName::Minimal {
+            // `selected` also maps the `disabled`/`enabled` aliases, as the main binary does (W-SEC-02/03).
+            if matches!(parsed, ProfileName::Minimal | ProfileName::Custom(_)) {
                 parsed
                     .selected(&fuigo_sandbox::load_sandbox_config(cwd))
                     .into_owned()
@@ -322,15 +323,14 @@ fn sandbox_apply_failure(
 /// Prepare the subtractive boundary before daemonization and the async runtime.
 #[cfg(all(target_os = "linux", feature = "sandbox-enforce"))]
 fn prepare_workspace_boundary(cwd: &std::path::Path) -> anyhow::Result<()> {
-    use std::os::unix::process::CommandExt;
     let profile = server_sandbox_profile(cwd);
     if !profile_requires_boundary(&profile, cwd) {
         return Ok(());
     }
     if !fuigo_sandbox::is_inside_bwrap() {
-        let mut command = fuigo_sandbox::bwrap_reexec_for_profile(&profile, cwd)
+        let command = fuigo_sandbox::bwrap_reexec_for_profile(&profile, cwd)
             .ok_or_else(|| anyhow::anyhow!("required bwrap plan could not be prepared; refusing to start with sandbox protections missing"))?;
-        let error = command.exec();
+        let error = fuigo_sandbox::exec_bwrap(command);
         anyhow::bail!(
             "bwrap exec failed: {error}; refusing to start with sandbox protections missing"
         );
@@ -347,6 +347,8 @@ fn main() -> anyhow::Result<()> {
     fuigo_workspace::folder_trust::install_process_judges();
     // P149 (S14/K16): every storage upload this server makes sends its text through the upload scrub.
     fuigo_file_utils::payload_filter::install(fuigo_workspace::workspace_upload_scrub);
+    // R-309: the config overlay's deny rules, as they are now
+    fuigo_config::overlay_denies();
     let mut args = match parse_args_from(std::env::args_os()) {
         Ok(args) => args,
         Err((text, to_stderr, code)) => {
@@ -777,7 +779,7 @@ mod tests {
         ] {
             std::fs::write(home.join("sandbox.toml"), global).unwrap();
             std::fs::write(workspace.join(".fuigo/sandbox.toml"), project).unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = fuigo_test_support::env::child_command()
                 .args([
                     "--exact",
                     "tests::custom_server_profile_child",

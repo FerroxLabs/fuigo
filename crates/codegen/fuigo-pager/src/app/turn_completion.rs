@@ -77,6 +77,30 @@ pub(crate) struct TerminalMarkerInput<'a> {
     pub verdicts: Option<&'a fuigo_shell::sampling::error_verdicts::ErrorVerdicts>,
 }
 
+/// The turn's tokens, input plus output over every model call (W-TUI-78); `None` when unreported or zero.
+pub(crate) fn usage_tokens(
+    usage: &fuigo_shell::extensions::notification::PromptUsage,
+) -> Option<u64> {
+    Some(
+        usage
+            .totals
+            .input_tokens
+            .saturating_add(usage.totals.output_tokens),
+    )
+    .filter(|&t| t > 0)
+}
+
+/// Stamp the turn's token count onto a `TurnCompleted` marker; every other marker is returned unchanged.
+pub(crate) fn with_turn_tokens(
+    mut event: Option<SessionEvent>,
+    tokens: Option<u64>,
+) -> Option<SessionEvent> {
+    if let Some(SessionEvent::TurnCompleted { tokens: slot, .. }) = &mut event {
+        *slot = tokens;
+    }
+    event
+}
+
 /// Saturating `Duration` to ms conversion; missing stays `None`.
 /// Shared by every `terminal_marker` caller so the copies cannot drift.
 pub(crate) fn duration_to_elapsed_ms(elapsed: Option<std::time::Duration>) -> Option<u64> {
@@ -96,7 +120,10 @@ pub(crate) fn terminal_marker(input: TerminalMarkerInput<'_>) -> Option<SessionE
         | TurnStopReason::Refusal
         | TurnStopReason::MaxTokens
         | TurnStopReason::MaxTurnRequests
-        | TurnStopReason::Unknown => Some(SessionEvent::TurnCompleted { elapsed }),
+        | TurnStopReason::Unknown => Some(SessionEvent::TurnCompleted {
+            elapsed,
+            tokens: None,
+        }),
         TurnStopReason::Cancelled if input.send_now_cancel => None,
         TurnStopReason::Cancelled => Some(cancelled_turn_event(
             input.cancel_trigger,
@@ -188,7 +215,7 @@ pub(super) fn note_hook_blocked_turn(
     let mut was_combined = false;
     if !foreign && let Some(stashed) = agent.session.in_flight_prompt.take() {
         was_combined = !stashed.combined_scrollback_entries.is_empty();
-        let text = stashed.text.clone();
+        let text = stashed.text.text.clone();
         let id = agent.session.enqueue_in_flight_prompt_front(stashed);
         requeued = Some((id, text));
     }
@@ -237,7 +264,7 @@ pub(in crate::app) fn reopen_blocked_card_if_held(agent: &mut AgentView) -> bool
         .pending_prompts
         .iter()
         .find(|p| p.id == blocked.row_id)
-        .map(|p| p.text.clone())
+        .map(|p| p.text.text.clone())
     else {
         return false;
     };
@@ -367,6 +394,8 @@ pub(super) struct TerminalSignal<'a> {
     pub error_kind: Option<WireErrorType>,
     /// The shell's typed verdicts for a failed stop (`TurnCompleted.verdicts`); absent from an older shell and the legacy `prompt_complete` payload.
     pub verdicts: Option<&'a fuigo_shell::sampling::error_verdicts::ErrorVerdicts>,
+    /// The turn's tokens from `TurnCompleted.usage` (W-TUI-78); `None` from an older shell and the legacy `prompt_complete` payload.
+    pub tokens: Option<u64>,
 }
 
 /// What applying a terminal turn signal did to one agent.
@@ -403,6 +432,7 @@ fn arm_driver_turn_end_reconcile(
         cancellation_context,
         error_kind,
         verdicts,
+        tokens,
     } = signal;
     if agent.session.loading_replay {
         return false;
@@ -446,6 +476,7 @@ fn arm_driver_turn_end_reconcile(
             cancellation_context: cancellation_context.cloned(),
             error_kind,
             verdicts: verdicts.cloned(),
+            tokens,
             received_at,
         });
         crate::unified_log::info(
@@ -481,6 +512,7 @@ fn arm_driver_turn_end_reconcile(
         cancellation_context: cancellation_context.cloned(),
         error_kind,
         verdicts: verdicts.cloned(),
+        tokens,
         received_at: std::time::Instant::now(),
     });
     true
@@ -535,6 +567,7 @@ pub(super) fn finalize_turn_from_terminal(
         cancellation_context,
         error_kind,
         verdicts,
+        tokens,
     } = signal;
     if !agent.attached_as_viewer {
         if arm_driver_turn_end_reconcile(agent, session_id, signal) {
@@ -572,19 +605,22 @@ pub(super) fn finalize_turn_from_terminal(
     };
 
     // A viewer never receives the driver's `PromptResponse` RPC, the source of the driver's "Worked for X" marker. Surface the equivalent here.
-    let event = terminal_marker(TerminalMarkerInput {
-        stop: TurnStopReason::from(stop_reason),
-        elapsed_ms,
-        agent_result,
-        send_now_cancel,
-        cancel_trigger,
-        cancellation_category,
-        error_kind,
-        error_banner_present: super::dispatch::scrollback_has_recent_error_banner(
-            &agent.scrollback,
-        ),
-        verdicts,
-    });
+    let event = with_turn_tokens(
+        terminal_marker(TerminalMarkerInput {
+            stop: TurnStopReason::from(stop_reason),
+            elapsed_ms,
+            agent_result,
+            send_now_cancel,
+            cancel_trigger,
+            cancellation_category,
+            error_kind,
+            error_banner_present: super::dispatch::scrollback_has_recent_error_banner(
+                &agent.scrollback,
+            ),
+            verdicts,
+        }),
+        tokens,
+    );
     push_turn_terminal_marker(agent, event);
 
     agent.mark_turn_finished(TurnEnd::Completed);

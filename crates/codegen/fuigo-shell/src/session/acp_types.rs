@@ -310,6 +310,30 @@ pub struct RewindResponse {
     /// Set on a successful conversation rewind (All or ConversationOnly).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
+    /// Files shell commands changed in the undone turns that this rewind leaves as they are, and why (F3 §3.6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_restored: Vec<NotRestoredFile>,
+    /// A command in the undone turns moved HEAD; files were restored, HEAD and the index were not (F3 §3.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_moved: Option<HeadMoved>,
+    /// File-tool targets restored as 1.0.50 did, with no identity check: a record from before R-42, or a write whose
+    /// identity the backend could not report (an ACP client's file system, Windows) (R-55).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<String>,
+}
+
+/// A file a rewind does not restore, and why.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NotRestoredFile {
+    pub path: String,
+    pub reason: String,
+}
+
+/// HEAD before and after the undone turns' commands (short ids).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeadMoved {
+    pub from: String,
+    pub to: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -338,6 +362,15 @@ pub struct RewindPointInfo {
     /// Preview of the user prompt text (truncated)
     #[serde(default)]
     pub prompt_preview: Option<String>,
+    /// How many files shell commands changed in this prompt and a rewind restores (F3 §3.6).
+    #[serde(default)]
+    pub shell_files: usize,
+    /// A shell, MCP or subagent tool ran in this prompt and its changes were not saved: they stay as they are (P-29).
+    #[serde(default)]
+    pub shell_unknown: bool,
+    /// Why, when `shell_unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_note: Option<String>,
 }
 
 // ── Session info ────────────────────────────────────────────────────────
@@ -553,9 +586,28 @@ pub struct StartupHints {
     /// Stamped by the agent from the session's own kind, never accepted from client metadata.
     #[serde(skip)]
     pub(crate) headless_session: bool,
+    /// `features.idle_compaction` as resolved when the session was built (config, pin, env, remote). Stamped by the agent, never from client metadata.
+    #[serde(skip)]
+    pub(crate) idle_compaction: bool,
+    /// The tiers behind [`Self::idle_compaction`], so the session reads the feature again with the remote switch and
+    /// the config key as the process last saw them. `None`: the stamped value holds (sessions built without the agent).
+    #[serde(skip)]
+    pub(crate) idle_compaction_sources: Option<fuigo_config_types::FeatureSources>,
+    /// The folder-trust verdict the session's plugin set was built on. Stamped by the agent at spawn.
+    #[serde(skip)]
+    pub(crate) plugins_trusted: Option<bool>,
     /// S1 (1.0.47): the host declared `fuigo/permissionPrompts` at initialize. Stamped by the agent, never from session meta.
     #[serde(skip)]
     pub(crate) client_prompts: bool,
+    /// F3-SNAP-14 (R-106): a foreign connection's load spawned the session. It runs its default but never writes the
+    /// stored mode at start. Stamped by the agent from the leader's verdict, never from client metadata.
+    #[serde(skip)]
+    pub(crate) foreign_start: bool,
+    /// F3-SNAP-14 (R-106): the mode came from an explicit command-line flag, so it is stored even when it is `ask` over
+    /// an unmarked session (a later resume never falls to a looser default). Stamped by the agent from the request's
+    /// `fuigo/permissionModeFromCli` or the headless overrides; a client setting it can only make the marker stricter.
+    #[serde(skip)]
+    pub(crate) explicit_permission_mode: bool,
     #[serde(default)]
     pub skip_git_status: bool,
     /// Parent project cwd for a child/worktree seat's overlay kill switch. Not on the wire.
@@ -566,12 +618,28 @@ pub struct StartupHints {
     #[serde(default)]
     pub inherited_prefix_len: Option<usize>,
     /// When true, this session is a subagent child and its prompts should not be appended to the per-CWD prompt_history.jsonl file.
-    #[serde(default)]
+    /// R-112 (3): set only by the agent's subagent spawn, never from client metadata (a subagent never stores its approval
+    /// mode, so a client claiming it could keep an older, looser marker in place).
+    #[serde(skip)]
     pub is_subagent: bool,
+    /// Set only by the hook owner. A user agent can have the same type name.
+    #[serde(skip)]
+    pub(crate) hook_agent: bool,
+    /// Hook attribution comes from the child spawn, never from client startup metadata.
+    #[serde(skip)]
+    pub(crate) run: Option<fuigo_tools::implementations::fuigo_build::task::types::RunRef>,
+    #[serde(skip)]
+    pub(crate) background: bool,
+    #[serde(skip)]
+    pub(crate) worktree: Option<String>,
     /// Parent session id when this session is a subagent child.
     /// Emitted as `parent_agent_id` on the turn span for trace attribution.
     #[serde(default)]
     pub parent_session_id: Option<String>,
+    /// R-92(A): the instruction cutoffs the in-process creator of a child decided and recorded on its summary. Never read
+    /// from the wire.
+    #[serde(skip)]
+    pub(crate) rule_cutoffs: Option<crate::session::agent_rebuild::SessionCutoffs>,
     /// The task's `subagent_type` when this session is a subagent child, put on hook payloads for attribution.
     /// It matches the `SubagentStart`/`SubagentStop` events the parent emits, which also key off the task type, not the resolved agent name.
     #[serde(default)]
@@ -765,6 +833,9 @@ mod tests {
             prompt_text: Some("fix the bug".into()),
             error: None,
             context_tokens: None,
+            not_restored: vec![],
+            head_moved: None,
+            unchecked: vec![],
         };
         let v = serde_json::to_value(&resp).unwrap();
         assert_eq!(v["mode"], json!("conversation_only"));
@@ -784,6 +855,9 @@ mod tests {
             prompt_text: None,
             error: None,
             context_tokens: None,
+            not_restored: vec![],
+            head_moved: None,
+            unchecked: vec![],
         };
         let v = serde_json::to_value(&resp).unwrap();
         assert!(v["prompt_text"].is_null());
@@ -819,6 +893,9 @@ mod tests {
             num_file_snapshots: 3,
             has_file_changes: true,
             prompt_preview: Some("refactor auth".into()),
+            shell_files: 0,
+            shell_unknown: false,
+            shell_note: None,
         };
         let v = serde_json::to_value(&point).unwrap();
         assert_eq!(v["has_file_changes"], json!(true));
@@ -833,6 +910,9 @@ mod tests {
             num_file_snapshots: 0,
             has_file_changes: false,
             prompt_preview: None,
+            shell_files: 0,
+            shell_unknown: false,
+            shell_note: None,
         };
         let v = serde_json::to_value(&point).unwrap();
         assert_eq!(v["has_file_changes"], json!(false));

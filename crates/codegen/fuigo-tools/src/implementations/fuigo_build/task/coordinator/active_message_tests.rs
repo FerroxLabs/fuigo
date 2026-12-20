@@ -81,6 +81,7 @@ impl ChildRunner for PanickingRunner {
             assert!(
                 run.reporter
                     .started(StartedChild {
+                        child_guard: None,
                         child_session_id: request.id.clone(),
                         persona: None,
                         resumed_from: None,
@@ -89,6 +90,7 @@ impl ChildRunner for PanickingRunner {
                         effective_model_id: "test-model".to_owned(),
                         definition_background: false,
                         control: TestControl { admissions },
+                        capability_mode: None,
                     })
                     .await
             );
@@ -164,6 +166,7 @@ impl ChildRunner for WakeRunner {
             assert!(
                 run.reporter
                     .started(StartedChild {
+                        child_guard: None,
                         child_session_id: request.id.clone(),
                         persona: None,
                         resumed_from: request.resume_from.clone(),
@@ -172,6 +175,7 @@ impl ChildRunner for WakeRunner {
                         effective_model_id: "test-model".to_owned(),
                         definition_background: false,
                         control: TestControl { admissions },
+                        capability_mode: None,
                     })
                     .await
             );
@@ -771,6 +775,7 @@ fn insert_child_surfacing<R: TestChildRunner>(
             generation: ActiveChildGeneration::new(),
             active_messages: ActiveMessageLifecycle::default(),
             control: TestControl { admissions },
+            capability_mode: None,
         },
     );
 }
@@ -808,6 +813,7 @@ fn promote_pending<R: TestChildRunner>(
     coordinator.handle_internal(InternalEvent::Started {
         subagent_id: id.to_owned(),
         child: StartedChild {
+            child_guard: None,
             child_session_id: id.to_owned(),
             persona: None,
             resumed_from: None,
@@ -816,6 +822,7 @@ fn promote_pending<R: TestChildRunner>(
             effective_model_id: "test-model".to_owned(),
             definition_background: false,
             control: TestControl { admissions },
+            capability_mode: None,
         },
         respond_to,
     });

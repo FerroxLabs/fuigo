@@ -38,6 +38,7 @@ use fuigo_test_support::sse::{
 };
 use fuigo_test_support::{InferenceEndpoint, InferenceRequestMatcher, ScriptedResponse};
 use serde_json::{Value, json};
+use serial_test::serial;
 
 const CHILD_PROMPT: &str = "Read one file, then stop (plugin-hook child).";
 const CHILD_FILE: &str = "p07-probe-child.txt";
@@ -97,6 +98,7 @@ fn session_of(envelope: &Value) -> String {
     reason = "test code: fixtures create, corrupt and remove files in test-owned temp dirs or a test FUIGO_HOME; no product session writer runs there"
 )]
 #[test]
+#[serial]
 fn an_enabled_plugins_hook_fires_on_the_first_turn_and_in_its_subagents() {
     run_agent_test(|cwd, mock| async move {
         let fuigo_home = std::path::PathBuf::from(std::env::var("FUIGO_HOME").expect("FUIGO_HOME"));
@@ -310,6 +312,80 @@ fn an_enabled_plugins_hook_fires_on_the_first_turn_and_in_its_subagents() {
         assert!(
             !runs.iter().any(|e| e.to_string().contains(REMOVED_FILE)),
             "a removed plugin's hook must not fire after the reload found no plugins; envelopes logged: {runs:#?}"
+        );
+    });
+}
+
+/// R-29 (1): a primary session whose agent carries inline hooks is built by the spawn override, which loads the disk and
+/// plugin hooks itself. Its load notes (here a plugin hook on an event Fuigo does not have) must reach the session's
+/// `hook_load_errors`, and so `/hooks`, as they do on the plain spawn-time load. Red before: the override only logged them.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures create, corrupt and remove files in test-owned temp dirs or a test FUIGO_HOME; no product session writer runs there"
+)]
+#[test]
+#[serial]
+fn an_inline_hooks_agents_session_keeps_its_disk_hook_notes() {
+    run_agent_test(|cwd, _mock| async move {
+        let fuigo_home = std::path::PathBuf::from(std::env::var("FUIGO_HOME").expect("FUIGO_HOME"));
+        let plugin = fuigo_home.join("plugins").join("noteprobe");
+        std::fs::create_dir_all(plugin.join("hooks")).expect("plugin dir");
+        std::fs::write(plugin.join("plugin.json"), r#"{"name":"noteprobe"}"#).expect("manifest");
+        std::fs::write(
+            plugin.join("hooks").join("hooks.json"),
+            json!({"hooks": {
+                "PreToolUse": [{"hooks": [{"type": "command", "command": "true"}]}],
+                "TeammateIdle": [{"hooks": [{"type": "command", "command": "true"}]}]
+            }})
+            .to_string(),
+        )
+        .expect("hooks.json");
+        std::fs::write(
+            fuigo_home.join("config.toml"),
+            "[plugins]\nenabled = [\"noteprobe\"]\n",
+        )
+        .expect("config.toml");
+
+        let mut config = fuigo_shell::agent::config::Config::default();
+        config.session.title_policy = Some(fuigo_shell::agent::config::TitlePolicy::Local);
+        let (conn, _) = connect_client(
+            AutoApproveClient,
+            "inline-hooks-disk-notes",
+            spawn_agent_local_with_config(config),
+        )
+        .await;
+        let meta = json!({
+            "modelId": "test-model",
+            "agentProfile": {
+                "name": "hooked-agent",
+                "description": "an agent with inline hooks",
+                "hooks": {"SessionEnd": [{"hooks": [{"type": "command", "command": "true"}]}]}
+            }
+        });
+        let hooked = tokio::time::timeout(
+            RPC_TIMEOUT,
+            conn.new_session(
+                acp::NewSessionRequest::new(cwd.clone()).meta(meta.as_object().cloned()),
+            ),
+        )
+        .await
+        .expect("session/new timed out")
+        .expect("session/new failed")
+        .session_id;
+        let list = ext_method(
+            &conn,
+            "fuigo/hooks/list",
+            json!({"sessionId": hooked.0.to_string()}),
+        )
+        .await;
+        let notes = list
+            .pointer("/result/loadErrors")
+            .or_else(|| list.get("loadErrors"))
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            notes.to_string().contains("TeammateIdle"),
+            "the plugin's skipped-event note must reach /hooks for an inline-hooks agent's session; list: {list:#}"
         );
     });
 }

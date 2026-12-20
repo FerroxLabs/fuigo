@@ -2,6 +2,39 @@
     use super::*;
 
     #[test]
+    fn r352_permission_interrupts_workflow_preview_and_owns_escape() {
+        use crate::views::extensions_modal::{ExtensionsModalState, ExtensionsTab};
+        use crate::views::file_search::line_viewer::{LineViewerKind, LineViewerState};
+        use crate::views::permission_view::PermissionFocus;
+        use crossterm::event::{Event, KeyCode};
+        use ratatui::{buffer::Buffer, layout::Rect};
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "workflow preview").unwrap();
+        let mut app = make_app_with_agent("sess-1");
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        let mut viewer = LineViewerState::open(file.path(), None).unwrap();
+        viewer.kind = LineViewerKind::WorkflowPreview;
+        agent.line_viewer = Some(viewer);
+        agent.extensions_modal = Some(ExtensionsModalState::new(ExtensionsTab::Workflows));
+        let area = Rect::new(0, 0, 100, 24);
+        let mut buf = Buffer::empty(area);
+        let theme = crate::theme::Theme::current();
+        assert!(crate::minimal_api::draw_workflow_preview(&mut buf, area, agent, &theme));
+
+        let (msg, mut reply) = make_permission_message("sess-1");
+        assert!(handle(msg, &mut app));
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        agent.permission_queue.front_mut().unwrap().focus = PermissionFocus::FollowupInput;
+        agent.handle_minimal_input(&Event::Key(KeyCode::Esc.into()), &crate::actions::ActionRegistry::defaults());
+        let permission = agent.permission_queue.front().expect("Esc leaves the card waiting");
+        assert_eq!(permission.focus, PermissionFocus::Options, "Esc must reach the permission card");
+        assert!(reply.try_recv().is_err());
+        assert!(!crate::minimal_api::draw_workflow_preview(&mut buf, area, agent, &theme));
+        assert!(crate::minimal_api::extensions_modal(agent).is_none());
+    }
+
+    #[test]
     fn interaction_resolved_dismisses_matching_permission() {
         // A peer answered a shared permission, so this pane retracts its copy
         let mut app = make_app_with_agent("sess-1");
@@ -1028,7 +1061,7 @@
             outcome,
             crate::app::app_view::InputOutcome::Action(
                 crate::app::actions::Action::Interject { ref text, .. }
-            ) if text.contains("revision freeform notes")
+            ) if text.text.contains("revision freeform notes")
         ));
 
         let agent = app.agents.get(&AgentId(0)).unwrap();
@@ -1155,6 +1188,7 @@
             let agent = app.agents.get_mut(&AgentId(0)).unwrap();
             agent.permission_stashed_prompt =
                 Some(crate::views::prompt_widget::StashedPrompt {
+                    dictated: Default::default(),
                     text: "real session draft".into(),
                     cursor: 0,
                     images: Vec::new(),
@@ -1260,3 +1294,285 @@
         );
     }
 
+
+    // W-TUI-06: every card kind that waits on the user rings the same notification a permission card does.
+    /// An app whose notification service writes to a channel we can count.
+    fn app_with_counted_notifications() -> (AppView, std::sync::mpsc::Receiver<crate::render::draw::WriterPayload>) {
+        use crate::notifications::config::{NotificationCondition, NotificationConfig, NotificationMethod};
+        let mut app = make_app_with_agent("sess-1");
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.notification_service = crate::notifications::NotificationService::new(
+            NotificationConfig {
+                method: NotificationMethod::Osc9,
+                condition: NotificationCondition::Always,
+                ..Default::default()
+            },
+            crate::render::draw::EscapeWriter::new(tx, crate::render::draw::WriterSync::new()),
+        );
+        (app, rx)
+    }
+
+    fn ext_request(method: &str, params: serde_json::Value) -> (
+        fuigo_acp_lib::AcpArgs<acp::ExtRequest>,
+        tokio::sync::oneshot::Receiver<fuigo_acp_lib::AcpResult<acp::ExtResponse>>,
+    ) {
+        let raw = serde_json::value::to_raw_value(&params).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (
+            fuigo_acp_lib::AcpArgs { request: acp::ExtRequest::new(method.to_owned(), raw.into()), response_tx: tx },
+            rx,
+        )
+    }
+
+    #[test]
+    fn question_card_emits_one_notification() {
+        let (mut app, rx) = app_with_counted_notifications();
+        let (ext, _rx) = ext_request("fuigo/ask_user_question", serde_json::json!({
+            "sessionId": "sess-1", "toolCallId": "tc-q", "questions": [], "mode": "default",
+        }));
+        handle_ask_user_question(ext, &mut app);
+        assert_eq!(rx.try_iter().count(), 1, "a question card must notify once");
+    }
+
+    #[test]
+    fn plan_approval_card_emits_one_notification() {
+        let (mut app, rx) = app_with_counted_notifications();
+        let (ext, _rx) = make_exit_plan_ext_with_tool_call_id("call-plan", Some("# Plan"));
+        handle_exit_plan_mode(ext, &mut app);
+        assert_eq!(rx.try_iter().count(), 1, "a plan approval card must notify once");
+    }
+
+    #[test]
+    fn mcp_input_card_emits_one_notification() {
+        let (mut app, rx) = app_with_counted_notifications();
+        let (ext, _rx) = ext_request("fuigo/mcp/elicit", serde_json::json!({
+            "sessionId": "sess-1", "toolCallId": "tc-e", "serverName": "srv",
+            "message": "need input", "mode": "form",
+        }));
+        handle_mcp_elicit(ext, &mut app);
+        assert_eq!(rx.try_iter().count(), 1, "an MCP input card must notify once");
+    }
+
+    /// The `SendPrompt` effects for the row the tests below queue.
+    fn sends_of_row(effects: &[Effect]) -> usize {
+        effects
+            .iter()
+            .filter(|e| matches!(e, Effect::SendPrompt { text, .. } if text.text == "after the plan"))
+            .count()
+    }
+
+    /// The row's sends a notification handler pushed for the event loop.
+    fn pushed_sends(app: &mut AppView) -> usize {
+        let effects: Vec<Effect> = app.pending_effects.drain(..).collect();
+        sends_of_row(&effects)
+    }
+
+    /// NOTE 1: approving a restored review starts the shell's `plan-resume-*` turn, which this pane does not adopt (it
+    /// stays idle). A row queued behind the review is not sent while that turn runs, by any drain, and is sent once when
+    /// its `TurnCompleted` arrives. Also for a decision made elsewhere (`InteractionResolved` of the review's id), and a
+    /// replayed terminal (a load) lifts the hold too, so it cannot outlive the turn.
+    #[test]
+    fn a_decided_restored_review_holds_the_row_until_the_plan_turn_ends() {
+        use crate::app::actions::Action;
+        use crate::app::dispatch::dispatch;
+        for case in ["approve here", "decided elsewhere", "terminal replayed"] {
+            let mut app = make_app_with_agent("sess-1");
+            let (ext, _rx) = make_exit_plan_ext_with_tool_call_id("exit-plan-mode-resume-sess-1", Some("# Plan"));
+            handle_exit_plan_mode(ext, &mut app);
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            agent.session.enqueue_prompt("after the plan".into());
+            if case == "approve here" {
+                let outcome = agent.approve_plan();
+                assert!(
+                    !matches!(
+                        outcome,
+                        crate::app::app_view::InputOutcome::Action(Action::DrainQueue)
+                            | crate::app::app_view::InputOutcome::ActionPair(_, Action::DrainQueue)
+                    ),
+                    "{case}"
+                );
+                assert!(app.agents[&AgentId(0)].plan_resume_pending, "{case}: held from the key press");
+            }
+            handle_session_notification(&interaction_resolved_ext("sess-1", "exit-plan-mode-resume-sess-1"), &mut app);
+            assert_eq!(pushed_sends(&mut app), 0, "{case}");
+            assert!(app.agents[&AgentId(0)].session.state.is_idle(), "{case}: the plan turn is not adopted");
+            assert_eq!(sends_of_row(&dispatch(Action::DrainQueue, &mut app)), 0, "{case}: sent during the plan turn");
+            // Another turn's end is not the plan turn's.
+            handle_ext_notification(&fuigo_turn_completed_notif("sess-1", "task-completed-x", "end_turn", false), &mut app);
+            assert_eq!(pushed_sends(&mut app), 0, "{case}: another turn ended");
+            assert_eq!(app.agents[&AgentId(0)].session.queue_len(), 1, "{case}");
+            if case == "terminal replayed" {
+                let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+                agent.session.loading_replay = true;
+                handle_ext_notification(&fuigo_turn_completed_notif("sess-1", "plan-resume-1", "end_turn", true), &mut app);
+                assert!(!app.agents[&AgentId(0)].plan_resume_pending, "{case}: a replayed terminal must lift the hold");
+                assert_eq!(pushed_sends(&mut app), 0, "{case}: the load is still replaying");
+                app.agents.get_mut(&AgentId(0)).unwrap().session.loading_replay = false;
+                assert_eq!(sends_of_row(&dispatch(Action::DrainQueue, &mut app)), 1, "{case}");
+                continue;
+            }
+            handle_ext_notification(&fuigo_turn_completed_notif("sess-1", "plan-resume-1", "end_turn", false), &mut app);
+            assert_eq!(pushed_sends(&mut app), 1, "{case}: the plan turn ended");
+            assert_eq!(app.agents[&AgentId(0)].session.queue_len(), 0, "{case}");
+            assert_eq!(sends_of_row(&dispatch(Action::DrainQueue, &mut app)), 0, "{case}: sent twice");
+            handle_ext_notification(&fuigo_turn_completed_notif("sess-1", "plan-resume-1", "end_turn", false), &mut app);
+            assert_eq!(pushed_sends(&mut app), 0, "{case}: sent twice");
+        }
+    }
+
+    /// NOTE 2: during a load hold, another card resolving (a permission, a question, a review a running turn asked for)
+    /// does not lift it. The restored review's own id does; the row then goes at the decision's end (the plan turn's
+    /// end, or `PlanReviewEnded` for an abandon), never ahead of that turn.
+    #[test]
+    fn only_the_restored_review_resolving_lifts_the_load_hold() {
+        use crate::app::actions::Action;
+        use crate::app::dispatch::dispatch;
+        for end in ["abandon", "plan turn"] {
+            let mut app = make_app_with_agent("sess-1");
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            agent.begin_load_attempt();
+            agent.hold_for_restoring_plan_review(true);
+            agent.session.enqueue_prompt("after the plan".into());
+            for other in ["perm-1", "call-plan", "exit-plan-mode-resume-sess-2"] {
+                handle_session_notification(&interaction_resolved_ext("sess-1", other), &mut app);
+                assert!(app.agents[&AgentId(0)].plan_review_restoring, "{other} lifted the hold");
+                assert_eq!(pushed_sends(&mut app), 0, "{other}");
+                assert_eq!(sends_of_row(&dispatch(Action::DrainQueue, &mut app)), 0, "{other}: drained");
+            }
+            handle_session_notification(&interaction_resolved_ext("sess-1", "exit-plan-mode-resume-sess-1"), &mut app);
+            assert!(!app.agents[&AgentId(0)].plan_review_restoring, "{end}: the review's own id");
+            assert_eq!(sends_of_row(&dispatch(Action::DrainQueue, &mut app)), 0, "{end}: ahead of the decision's end");
+            if end == "abandon" {
+                handle_session_notification(&plan_review_ended_ext("sess-1"), &mut app);
+            } else {
+                handle_ext_notification(&fuigo_turn_completed_notif("sess-1", "plan-resume-1", "end_turn", false), &mut app);
+            }
+            assert_eq!(pushed_sends(&mut app), 1, "{end}");
+            assert_eq!(app.agents[&AgentId(0)].session.queue_len(), 0, "{end}");
+        }
+    }
+
+    /// Another client resolves a restored plan review. `InteractionResolved` alone closes it here and keeps the queued
+    /// row: approve and revise start a shell turn whose end drains, so the row must not go ahead of it. The shell's
+    /// `PlanReviewEnded` (an abandon: no turn follows) sends the row, once.
+    #[test]
+    fn a_plan_review_abandoned_elsewhere_sends_the_row_queued_behind_it_once() {
+        let mut app = make_app_with_agent("sess-1");
+        let (ext, _rx) = make_exit_plan_ext_with_tool_call_id("exit-plan-mode-resume-sess-1", Some("# Plan"));
+        handle_exit_plan_mode(ext, &mut app);
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        assert!(agent.plan_approval_view.is_some());
+        agent.session.enqueue_prompt("after the plan".into());
+
+        handle_session_notification(&interaction_resolved_ext("sess-1", "exit-plan-mode-resume-sess-1"), &mut app);
+        assert!(app.agents[&AgentId(0)].plan_approval_view.is_none(), "closed by the other client");
+        assert_eq!(pushed_sends(&mut app), 0, "a turn may follow: the row waits for its end");
+        assert_eq!(app.agents[&AgentId(0)].session.queue_len(), 1);
+
+        handle_session_notification(&plan_review_ended_ext("sess-1"), &mut app);
+        assert_eq!(pushed_sends(&mut app), 1, "abandoned elsewhere: no drain");
+        assert_eq!(app.agents[&AgentId(0)].session.queue_len(), 0);
+        handle_session_notification(&plan_review_ended_ext("sess-1"), &mut app);
+        assert_eq!(pushed_sends(&mut app), 0, "sent twice");
+    }
+
+    /// A load whose response says the shell re-parks a plan review (`fuigo/planReviewRestoring`) sends nothing queued
+    /// at load time, and no other drain does, until the review arrives (it then holds the row) and is abandoned, or the
+    /// shell says no review will come. Each sends the row once. Without the flag the load drains as before. The order of
+    /// the load result and the review's events can invert: a review, a resolve elsewhere or the end cue handled first
+    /// leaves no hold behind (a review handled first holds the row itself).
+    #[test]
+    fn a_load_that_restores_a_plan_review_holds_the_queue_until_the_review_is_resolved() {
+        use crate::app::actions::{Action, TaskResult};
+        use crate::app::app_view::InputOutcome;
+        use crate::app::dispatch::dispatch;
+        let review = |app: &mut AppView| {
+            let (ext, rx) = make_exit_plan_ext_with_tool_call_id("exit-plan-mode-resume-sess-1", Some("# Plan"));
+            handle_exit_plan_mode(ext, app);
+            rx
+        };
+        let abandon = |app: &mut AppView| {
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            assert!(matches!(
+                agent.abandon_plan(),
+                InputOutcome::Action(Action::DrainQueue) | InputOutcome::ActionPair(_, Action::DrainQueue)
+            ));
+            dispatch(Action::DrainQueue, app)
+        };
+        for case in ["no review", "abandon", "never reopened", "cue first", "resolved first", "review first"] {
+            let mut app = make_app_with_agent("sess-1");
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            agent.begin_load_attempt();
+            agent.session.loading_replay = true;
+            agent.session.enqueue_prompt("after the plan".into());
+            let mut _early_review = None;
+            match case {
+                "cue first" => {
+                    handle_session_notification(&plan_review_ended_ext("sess-1"), &mut app);
+                    assert_eq!(pushed_sends(&mut app), 0, "{case}: the load is still replaying");
+                }
+                "resolved first" => {
+                    handle_session_notification(
+                        &interaction_resolved_ext("sess-1", "exit-plan-mode-resume-sess-1"),
+                        &mut app,
+                    );
+                }
+                "review first" => _early_review = Some(review(&mut app)),
+                _ => {}
+            }
+            let attempt = app.agents[&AgentId(0)].load_attempt;
+            let effects = dispatch(
+                Action::TaskComplete(TaskResult::SessionLoaded {
+                    restored_permission_mode: None,
+                    plan_review_restoring: case != "no review",
+                    attempt,
+                    agent_id: AgentId(0),
+                    session_id: acp::SessionId::new("sess-1"),
+                    models: None,
+                    code_restored: false,
+                    restore_summary: None,
+                    restore_degree: None,
+                    running_prompt_id: None,
+                    scheduler_background_loops: None,
+                }),
+                &mut app,
+            );
+            if matches!(case, "no review" | "cue first") {
+                assert_eq!(sends_of_row(&effects), 1, "{case}: {effects:?}");
+                assert!(!app.agents[&AgentId(0)].plan_review_restoring, "{case}: a hold nothing would clear");
+                continue;
+            }
+            if case == "resolved first" {
+                // Decided elsewhere: the row waits for the plan turn that decision may start, not for a review.
+                assert_eq!(sends_of_row(&effects), 0, "{case}: ahead of the plan turn");
+                assert!(!app.agents[&AgentId(0)].plan_review_restoring, "{case}: a hold nothing would clear");
+                handle_ext_notification(&fuigo_turn_completed_notif("sess-1", "plan-resume-1", "end_turn", false), &mut app);
+                assert_eq!(pushed_sends(&mut app), 1, "{case}: the plan turn ended");
+                continue;
+            }
+            assert_eq!(sends_of_row(&effects), 0, "{case}: drained before the restored review arrived");
+            assert_eq!(sends_of_row(&dispatch(Action::DrainQueue, &mut app)), 0, "{case}: another drain site");
+            assert_eq!(app.agents[&AgentId(0)].session.queue_len(), 1, "{case}");
+            let drained = match case {
+                "abandon" => {
+                    let _rx = review(&mut app);
+                    let agent = &app.agents[&AgentId(0)];
+                    assert!(agent.plan_approval_view.is_some(), "{case}");
+                    assert!(!agent.plan_review_restoring, "{case}: the review has arrived");
+                    assert_eq!(sends_of_row(&dispatch(Action::DrainQueue, &mut app)), 0, "{case}: the review holds");
+                    abandon(&mut app)
+                }
+                "review first" => {
+                    assert!(app.agents[&AgentId(0)].plan_approval_view.is_some(), "{case}: the load kept the review");
+                    abandon(&mut app)
+                }
+                _ => {
+                    handle_session_notification(&plan_review_ended_ext("sess-1"), &mut app);
+                    app.pending_effects.drain(..).collect()
+                }
+            };
+            assert_eq!(sends_of_row(&drained), 1, "{case}: {drained:?}");
+            assert_eq!(app.agents[&AgentId(0)].session.queue_len(), 0, "{case}");
+            assert_eq!(sends_of_row(&dispatch(Action::DrainQueue, &mut app)), 0, "{case}: sent twice");
+        }
+    }

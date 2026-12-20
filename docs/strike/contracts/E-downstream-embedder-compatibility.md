@@ -145,6 +145,11 @@ key degrades the embedder's model reporting without any error.
 `tests/fixtures/murage_model_state_golden.json` as JSON values, so key order is irrelevant and any
 added, removed or renamed key fails.
 
+The session-less `fuigo/models/update` notification keeps `availableModels[].modelId` and `currentModelId`.
+Its `currentModelId` is the process default for new sessions, never a session's model; a session's model is
+`currentModelId` in its `session/new` and `session/load` results and `_meta.model` in the `session/set_model`
+answer. Test: `the_list_loads_without_a_prompt` (`cold_home_flux_key_acp.rs`).
+
 ### E.7a Goldens come off the wire
 
 A golden fixture is captured from the raw output of the real binary, never written by hand, and it

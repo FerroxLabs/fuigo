@@ -31,7 +31,7 @@ use super::coordinator_state::{
     workflow_outstanding,
 };
 use super::types::{
-    ActiveAgentMessageOutcome, HandedOffForegroundSubagent, SpawnedSubagentRef,
+    ActiveAgentMessageOutcome, HandedOffForegroundSubagent, LoopUnitState, SpawnedSubagentRef,
     SubagentCancelOutcome, SubagentCancelTarget, SubagentDescribeOutcome, SubagentEvent,
     SubagentOutstandingReply, SubagentRegistryCounts, SubagentRequest, SubagentResult,
     SubagentResumeLookup, SubagentResumeSource, SubagentValidateTypeOutcome,
@@ -71,6 +71,9 @@ pub struct SubagentCoordinator<R: ChildRunner> {
     active: HashMap<String, ActiveChild<R::Control>>,
     completed: HashMap<String, CompletedChild>,
     completed_order: VecDeque<String>,
+    /// When each loop task's last child ended, so a file task's scheduler can tell its child's late writes from a
+    /// later change; bounded by [`LOOP_ENDS_KEPT`].
+    loop_ends: HashMap<String, chrono::DateTime<chrono::Utc>>,
     /// Completions displaced by a wake: the same id is pending again with
     /// `resume_from` set to itself, and its runner resolves the resume source
     /// from here until the new incarnation finishes.
@@ -248,6 +251,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             active: HashMap::new(),
             completed: HashMap::new(),
             completed_order: VecDeque::new(),
+            loop_ends: HashMap::new(),
             woken: HashMap::new(),
             waiters: HashMap::new(),
             drain_waiters: HashMap::new(),
@@ -411,7 +415,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     .values()
                     .filter(|child| {
                         child.request.parent_session_id == request.parent_session_id
-                            && !child.request.owner.is_workflow()
+                            && !child.request.owner.is_internal()
                     })
                     .map(active_summary)
                     .collect();
@@ -584,7 +588,13 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     queued.request.runtime_overrides.loop_task_id.as_deref()
                         == Some(&request.task_id)
                 });
-                let _ = request.respond_to.send(is_active);
+                let _ = request.respond_to.send(if is_active {
+                    LoopUnitState::Active
+                } else {
+                    LoopUnitState::Idle {
+                        last_ended: self.loop_ends.get(&request.task_id).copied(),
+                    }
+                });
             }
         }
     }
@@ -596,7 +606,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 child,
                 respond_to,
             } => {
-                let Some(pending) = self.pending.remove(&subagent_id) else {
+                let Some(mut pending) = self.pending.remove(&subagent_id) else {
                     let _ = respond_to.send(false);
                     return;
                 };
@@ -609,6 +619,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     );
                     return;
                 }
+                pending.request.runtime_overrides.child_guard = child.child_guard;
                 let promoted_id = subagent_id.clone();
                 self.active.insert(
                     subagent_id,
@@ -627,6 +638,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                         child_cwd: child.child_cwd,
                         worktree_path: child.worktree_path,
                         effective_model_id: child.effective_model_id,
+                        capability_mode: child.capability_mode,
                         generation: ActiveChildGeneration::new(),
                         active_messages: ActiveMessageLifecycle::default(),
                         control: child.control,
@@ -671,7 +683,9 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     .or_else(|| self.woken.get(&source_id))
                     && child.request.parent_session_id == parent_session_id
                 {
-                    SubagentResumeLookup::Completed(SubagentResumeSource {
+                    SubagentResumeLookup::Completed(Box::new(SubagentResumeSource {
+                        owner: Some(child.request.owner.clone()),
+                        child_guard: child.request.runtime_overrides.child_guard,
                         subagent_id: child.request.id.clone(),
                         child_session_id: child.child_session_id.clone(),
                         child_cwd: child.child_cwd.clone(),
@@ -680,7 +694,8 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                         subagent_type: child.request.subagent_type.clone(),
                         persona: child.persona.clone(),
                         model_id: Some(child.effective_model_id.clone()),
-                    })
+                        capability_mode: child.capability_mode,
+                    }))
                 } else {
                     SubagentResumeLookup::Missing
                 };
@@ -752,14 +767,14 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         });
     }
 
-    /// Workflow agents draw from their run's own pool, not session slots.
+    /// Workflow agents draw from their run's own pool, and a hook's agent from none, not session slots.
     fn session_running_count(&self, parent_session_id: &str) -> usize {
         self.pending
             .values()
             .map(|child| &child.request)
             .chain(self.active.values().map(|child| &child.request))
             .filter(|request| {
-                request.parent_session_id == parent_session_id && !request.owner.is_workflow()
+                request.parent_session_id == parent_session_id && !request.owner.is_internal()
             })
             .count()
     }
@@ -927,6 +942,9 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         };
 
         let request = record.request().clone();
+        if let Some(task_id) = &request.runtime_overrides.loop_task_id {
+            remember_loop_end(&mut self.loop_ends, task_id, chrono::Utc::now());
+        }
         let launched = match &record {
             ChildRecord::Active(_) => true,
             ChildRecord::Pending(child) => child.launched,
@@ -954,6 +972,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             child_cwd,
             worktree_path,
             effective_model_id,
+            capability_mode,
             mut spawn_reply,
             mut handle_only,
         ) = match record {
@@ -965,6 +984,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 child.request.cwd.clone().unwrap_or_default(),
                 output.result.worktree_path.clone(),
                 String::new(),
+                child.request.runtime_overrides.capability_mode,
                 child.spawn_reply,
                 child.handle_only,
             ),
@@ -976,6 +996,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 child.child_cwd,
                 child.worktree_path,
                 child.effective_model_id,
+                child.capability_mode,
                 child.spawn_reply,
                 child.handle_only,
             ),
@@ -993,6 +1014,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             snapshot_ref: output.snapshot_ref,
             persisted_output_ref,
             effective_model_id,
+            capability_mode,
             result: output.result.clone(),
         };
         let snapshot = completed_snapshot(&completed, None);
@@ -1545,6 +1567,25 @@ fn poll_caller_abandoned<C: ChildControl>(
     std::task::Poll::Pending
 }
 
+/// How many loop tasks' last child ends the coordinator keeps; past it the oldest end is forgotten.
+const LOOP_ENDS_KEPT: usize = 256;
+
+fn remember_loop_end(
+    ends: &mut HashMap<String, chrono::DateTime<chrono::Utc>>,
+    task_id: &str,
+    at: chrono::DateTime<chrono::Utc>,
+) {
+    ends.insert(task_id.to_owned(), at);
+    if ends.len() > LOOP_ENDS_KEPT
+        && let Some(oldest) = ends
+            .iter()
+            .min_by_key(|(_, at)| **at)
+            .map(|(id, _)| id.clone())
+    {
+        ends.remove(&oldest);
+    }
+}
+
 impl<R: ChildRunner> Drop for SubagentCoordinator<R> {
     fn drop(&mut self) {
         // Not `remove_queued`: that routes through `finish_child`, which runs
@@ -1563,4 +1604,4 @@ impl<R: ChildRunner> Drop for SubagentCoordinator<R> {
 )]
 #[cfg(test)]
 #[path = "coordinator_tests.rs"]
-mod tests;
+pub(crate) mod tests;

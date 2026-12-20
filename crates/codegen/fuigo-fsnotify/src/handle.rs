@@ -29,6 +29,7 @@ pub(crate) const DEBOUNCE_MS: u64 = 100;
 pub(crate) struct FsNotifyConfig {
     pub debounce_ms: u64,
     pub ignore_patterns: Vec<String>,
+    pub git_only: bool,
 }
 
 impl Default for FsNotifyConfig {
@@ -36,6 +37,7 @@ impl Default for FsNotifyConfig {
         Self {
             debounce_ms: DEBOUNCE_MS,
             ignore_patterns: vec![],
+            git_only: false,
         }
     }
 }
@@ -197,6 +199,7 @@ pub(crate) fn start_with_timeout(
         custom_ignore: Arc::new(custom_ignore),
         custom_include: Arc::new(custom_include),
         budget: max_watch_budget(),
+        git_only: config.git_only,
         events: events_tx,
         commands: cmd_tx.clone(),
         watch_count: Arc::clone(&watch_count),

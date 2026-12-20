@@ -23,6 +23,7 @@ pub async fn handle(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
             super::btw::handle_btw(agent, args).await
         }
         "fuigo/btw/cancel" => super::btw::handle_btw_cancel(args).await,
+        "fuigo/btw/history" => super::btw::handle_btw_history(agent, args).await,
         "fuigo/feedback" | "fuigo/feedback/dismiss" => {
             tracing::info!("handling user feedback");
             handle_feedback(agent, args).await

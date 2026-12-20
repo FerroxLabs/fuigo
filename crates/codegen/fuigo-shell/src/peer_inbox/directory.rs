@@ -11,12 +11,17 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use fuigo_peer::limits::{LIST_PAGE_ROWS, MAX_ID_BYTES, MAX_LIST_ROWS};
+use fuigo_peer::wire::{
+    MAX_LIST_PAGES, ROSTER_CWD_BYTES, ROSTER_MODEL_BYTES, ROSTER_PENDING_BYTES,
+    ROSTER_REPO_KEY_LEN, ROSTER_REPO_NAME_BYTES, ROSTER_SUMMARY_BYTES, ROSTER_TITLE_BYTES,
+};
 use fuigo_peer::{
-    Address, BoundedId, DeliveryOutcome, Envelope, HostId, NoticeKind, RejectReason, SessionRow,
-    is_valid_display_name,
+    Address, BoundedId, DeliveryOutcome, Envelope, HostId, NoticeKind, ROSTER_PAGE_ROWS,
+    RejectReason, RosterRow, SessionRow, is_valid_display_name, roster_text,
 };
 
 use super::conn::InboxHost;
+use super::host::{RegistryEntry, RegistryPort};
 use super::watch::{SentWatch, WatchTable};
 use crate::session::message_delivery::{MessageDeliveryHandle, PeerGate};
 use crate::session::peer_admission::PeerSubmit;
@@ -50,6 +55,7 @@ struct Entry {
 
 #[derive(Default)]
 struct Inner {
+    machine_sends: HashMap<String, std::collections::VecDeque<MachineSent>>,
     /// Highest incarnation ever issued per session id. Survives `unregister`, so an old address is never revived.
     counters: HashMap<String, u64>,
     live: BTreeMap<String, Entry>,
@@ -60,6 +66,17 @@ struct Inner {
     watches: WatchTable,
     /// Where the sessions' watch books put the notices they produce (set by the inbox; the pump sends them).
     notice_out: Option<NoticeOut>,
+    /// F1 lane A: the agent that answers `roster` and `stop` (set by the host when an agent serves the registry).
+    registry: Option<RegistryPort>,
+}
+
+struct MachineSent {
+    route: Arc<super::xpeer::Route>,
+    wire_id: fuigo_peer::BoundedId,
+    target: Address,
+    deadline: u64,
+    held: bool,
+    notice: Option<NoticeKind>,
 }
 
 /// One outstanding record of a message a session sent (S9.3): the id, the target it went to and whether it is watched.
@@ -93,6 +110,8 @@ const SENT_IDS_PER_SESSION: usize = 64;
 /// the host id is minted per process, so an address from an earlier process names another host anyway.
 pub(crate) struct PeerDirectory {
     host_id: HostId,
+    pub(super) machine_routes: super::xpeer::Routes,
+    machine_lists: tokio::sync::Semaphore,
     inner: Mutex<Inner>,
     /// Armed watches over all sessions of this host (receiver side, S9.1): the host cap.
     watch_total: Arc<AtomicUsize>,
@@ -102,6 +121,8 @@ impl PeerDirectory {
     pub(crate) fn new(host_id: HostId) -> Arc<Self> {
         Arc::new(Self {
             host_id,
+            machine_routes: Default::default(),
+            machine_lists: tokio::sync::Semaphore::new(8),
             inner: Mutex::new(Inner::default()),
             watch_total: Arc::default(),
         })
@@ -119,6 +140,94 @@ impl PeerDirectory {
 
     pub(crate) fn set_notice_sink(&self, sink: NoticeSink) {
         self.lock().notice_sink = Some(sink);
+    }
+
+    pub(crate) fn set_registry(&self, port: RegistryPort) {
+        self.lock().registry = Some(port);
+    }
+
+    /// F1 lane A: rows `[page * 16, page * 16 + 16)` of the resident main sessions the agent reports, in session-id order,
+    /// and whether more follow. Unlike `list`, opt-in plays no part: the registry lists every main session of this host.
+    /// `None` when `features.dashboard_registry` is off here.
+    pub(crate) async fn roster_page(&self, page: u32) -> Option<(Vec<RosterRow>, bool)> {
+        if !super::host::dashboard_registry_enabled() {
+            return None;
+        }
+        let port = self.lock().registry.clone();
+        let mut entries = match port {
+            Some(port) => port.rows().await,
+            None => Vec::new(),
+        };
+        entries.sort_by(|a, b| a.entry.session_id.cmp(&b.entry.session_id));
+        entries.truncate(ROSTER_PAGE_ROWS * MAX_LIST_PAGES as usize);
+        let start = (page as usize).saturating_mul(ROSTER_PAGE_ROWS);
+        let more = entries.len() > start.saturating_add(ROSTER_PAGE_ROWS);
+        let page_entries: Vec<RegistryEntry> = entries
+            .into_iter()
+            .skip(start)
+            .take(ROSTER_PAGE_ROWS)
+            .collect();
+        let addresses: Vec<Option<Address>> = {
+            let g = self.lock();
+            page_entries
+                .iter()
+                .map(|e| {
+                    let id = &e.entry.session_id;
+                    let incarnation = g.live.get(id).map_or(0, |l| l.incarnation);
+                    Address::new(self.host_id.as_str(), id, incarnation).ok()
+                })
+                .collect()
+        };
+        // Looked up when the session became resident (`note_session_cwd`); a folder not seen yet (the session changed
+        // directory, or the cache started over) is looked up in the background and grouped from the next request. A
+        // request never waits on git.
+        let repos: Vec<(Option<String>, Option<String>)> = page_entries
+            .iter()
+            .map(|e| {
+                note_session_cwd(&e.entry.cwd);
+                cached_repo(&e.entry.cwd)
+            })
+            .collect();
+        let pid = std::process::id();
+        let rows = page_entries
+            .into_iter()
+            .zip(addresses)
+            .enumerate()
+            .filter_map(|(i, (e, address))| {
+                let (repo_key, repo_name) = repos.get(i).cloned().unwrap_or((None, None));
+                let RegistryEntry { entry, pending } = e;
+                Some(RosterRow {
+                    address: address?,
+                    session_ref: roster_text(&entry.session_id, MAX_ID_BYTES),
+                    title: roster_text(entry.title.as_deref().unwrap_or(""), ROSTER_TITLE_BYTES),
+                    cwd: roster_text(&entry.cwd, ROSTER_CWD_BYTES),
+                    repo_key,
+                    repo_name: repo_name.map(|n| roster_text(&n, ROSTER_REPO_NAME_BYTES)),
+                    is_worktree: entry.is_worktree,
+                    model_id: entry.model_id.map(|m| roster_text(&m, ROSTER_MODEL_BYTES)),
+                    activity: entry.activity,
+                    pending: pending.map(|p| roster_text(&p, ROSTER_PENDING_BYTES)),
+                    last_turn_summary: entry
+                        .last_turn_summary
+                        .map(|t| roster_text(&t, ROSTER_SUMMARY_BYTES)),
+                    last_change_unix_ms: entry.last_change_unix_ms,
+                    pid,
+                })
+            })
+            .collect();
+        Some((rows, more))
+    }
+
+    /// F1 lane A: ask the agent to stop the named session's turn. `None` when `features.dashboard_registry` is off here.
+    pub(crate) async fn stop_session(&self, session_ref: &BoundedId) -> Option<bool> {
+        if !super::host::dashboard_registry_enabled() {
+            return None;
+        }
+        let port = self.lock().registry.clone();
+        Some(match port {
+            Some(port) => port.stop(session_ref.as_str()).await,
+            None => false,
+        })
     }
 
     /// Offer a session. Raises the incarnation (a re-registered id gets a NEW one) and returns the address.
@@ -148,6 +257,7 @@ impl PeerDirectory {
         g.counters.insert(session_id.to_owned(), next);
         // A new incarnation starts with no sent ids: the previous session's ids are not its own.
         g.sent.remove(session_id);
+        g.machine_sends.remove(session_id);
         g.live.insert(
             session_id.to_owned(),
             Entry {
@@ -360,6 +470,7 @@ impl PeerDirectory {
         let gone = {
             let mut g = self.lock();
             g.sent.remove(session_id);
+            g.machine_sends.remove(session_id);
             g.watches_of_session_removed(session_id);
             g.live.remove(session_id)
         };
@@ -371,13 +482,17 @@ impl PeerDirectory {
 
     /// Rows `[page * 64, page * 64 + 64)` in session-id order, and whether more follow.
     pub(crate) fn list_page(&self, page: u32) -> (Vec<SessionRow>, bool) {
+        self.list_offered(page, false)
+    }
+
+    fn list_offered(&self, page: u32, machine: bool) -> (Vec<SessionRow>, bool) {
         let g = self.lock();
         let start = (page as usize).saturating_mul(LIST_PAGE_ROWS);
         // Only opted-in sessions are rows; the page boundaries count those.
         let offered: Vec<SessionRow> = g
             .live
             .iter()
-            .filter(|(_, e)| e.gate.is_opted_in())
+            .filter(|(_, e)| e.gate.is_opted_in() && (!machine || e.gate.machine_available()))
             .filter_map(|(id, e)| {
                 let address = Address::new(self.host_id.as_str(), id, e.incarnation).ok()?;
                 Some(SessionRow {
@@ -407,6 +522,298 @@ impl PeerDirectory {
         let e = g.live.get(to.session_id())?;
         // Not opted in answers exactly like an unknown session: nothing reveals that it exists.
         (e.incarnation == to.incarnation() && e.gate.is_opted_in()).then(|| e.handle.clone())
+    }
+
+    pub(crate) fn machine_origin_available(&self) -> bool {
+        !self.machine_routes.routes().is_empty()
+    }
+
+    pub(crate) fn set_direct_machine_owner(&self, session: &str, auto_answer: Option<bool>) {
+        if let Some(entry) = self.lock().live.get(session) {
+            entry.gate.set_owner(auto_answer.map(|auto_answer| {
+                crate::session::message_delivery::PeerOwner::new(0, 1, auto_answer)
+            }));
+        }
+    }
+
+    pub(crate) fn machine_display(
+        &self,
+        pair: fuigo_peer::host::PairRef,
+        address: &Address,
+    ) -> Option<fuigo_peer::host::RemoteDisplay> {
+        let route = self.machine_routes.exact(pair, &HostId::of(address))?;
+        Some(route.current(&route.origin)?.display)
+    }
+
+    pub(crate) fn machine_grant(
+        &self,
+        origin: &super::xpeer::VerifiedOrigin,
+    ) -> Option<super::xpeer::MachineGrant> {
+        self.machine_routes
+            .exact(origin.pair, &origin.host)?
+            .current(origin)
+    }
+
+    pub(crate) async fn serve_machine_outbound(
+        &self,
+        origin: &super::xpeer::VerifiedOrigin,
+        op: fuigo_peer::Op,
+    ) -> Option<fuigo_peer::Reply> {
+        let route = self.machine_routes.exact(origin.pair, &origin.host)?;
+        route.current(origin)?;
+        route.direct_exchange(op).await
+    }
+
+    pub(crate) fn set_machine_owner(
+        &self,
+        session: &str,
+        owner: Option<crate::session::message_delivery::PeerOwner>,
+        board: crate::leader::drivers::OwnerBoard,
+    ) {
+        if let Some(entry) = self.lock().live.get(session) {
+            if owner.is_some() {
+                entry
+                    .gate
+                    .bind_owner(owner, Some((board, session.to_owned())));
+            } else {
+                entry.gate.set_machine_off();
+            }
+        }
+    }
+
+    pub(crate) fn detach_machine_owner(&self, client: u64) {
+        for entry in self.lock().live.values() {
+            entry.gate.detach_owner(client);
+        }
+    }
+
+    pub(crate) fn invalidate_machine_routes(&self) {
+        for route in self.machine_routes.routes() {
+            route.invalidate();
+        }
+    }
+
+    pub(crate) fn invalidate_machine_origin(&self, origin: &super::xpeer::VerifiedOrigin) {
+        for route in self.machine_routes.routes() {
+            if route.origin == *origin {
+                route.invalidate();
+            }
+        }
+    }
+
+    pub(crate) fn bind_machine_exchange(
+        &self,
+        origin: &super::xpeer::VerifiedOrigin,
+        exchange: Arc<dyn super::xpeer::Exchange>,
+    ) {
+        if let Some(route) = self.machine_routes.exact(origin.pair, &origin.host)
+            && route.current(origin).is_some()
+        {
+            route.use_serving_connection(exchange);
+        }
+    }
+
+    pub(crate) async fn machine_checked_inbound(
+        &self,
+        origin: &super::xpeer::VerifiedOrigin,
+        grant: &super::xpeer::MachineGrant,
+        op: fuigo_peer::Op,
+    ) -> Option<fuigo_peer::Reply> {
+        let route = self.machine_routes.exact(origin.pair, &origin.host)?;
+        (route.current(origin)?.eq(grant)).then_some(())?;
+        self.machine_inbound(origin, op).await
+    }
+
+    pub(crate) async fn machine_inbound(
+        &self,
+        origin: &super::xpeer::VerifiedOrigin,
+        op: fuigo_peer::Op,
+    ) -> Option<fuigo_peer::Reply> {
+        let route = self.machine_routes.exact(origin.pair, &origin.host)?;
+        route.current(origin)?;
+        if let Some(reply) = super::xpeer::forward_inbound(self, origin, &op).await {
+            return reply;
+        }
+        self.receive_machine(route, op).await
+    }
+
+    pub(super) fn machine_handle(&self, to: &Address) -> Option<MessageDeliveryHandle> {
+        self.handle_for(to)
+            .filter(|handle| handle.peer_gate().remote_eligible())
+    }
+
+    pub(super) async fn receive_machine(
+        &self,
+        route: Arc<super::xpeer::Route>,
+        op: fuigo_peer::Op,
+    ) -> Option<fuigo_peer::Reply> {
+        use fuigo_peer::{Op, Reply};
+        if super::driver::remote_attached()
+            || !self
+                .machine_routes
+                .exact(route.origin.pair, &route.origin.host)
+                .is_some_and(|current| Arc::ptr_eq(&route, &current))
+            || !super::xpeer::machine_op(&op)
+        {
+            return None;
+        }
+        match op {
+            Op::List { page } => {
+                let _permit = self.machine_lists.try_acquire().ok()?;
+                let _route_permit = route.listing.try_acquire().ok()?;
+                let (rows, more) = self.list_offered(page, true);
+                Some(Reply::List { rows, more })
+            }
+            Op::Send {
+                to,
+                mut envelope,
+                watch: false,
+            } => {
+                let unavailable = rejected(RejectReason::Unavailable);
+                if envelope.body.is_empty() {
+                    return Some(Reply::Send {
+                        outcome: unavailable,
+                    });
+                }
+                let Some(handle) = self.machine_handle(&to) else {
+                    return Some(Reply::Send {
+                        outcome: unavailable,
+                    });
+                };
+                let origin = super::xpeer::RemoteMessage::bind(route, &mut envelope)?;
+                let outcome = match handle.deliver_machine_peer(envelope, origin).await {
+                    PeerSubmit::Outcome(outcome) => outcome,
+                    _ => unavailable,
+                };
+                Some(Reply::Send { outcome })
+            }
+            Op::Notice {
+                message_id,
+                kind: kind @ (NoticeKind::Released | NoticeKind::Refused | NoticeKind::Expired),
+            } => {
+                self.machine_notice(&route, &message_id, kind);
+                Some(Reply::Notice {})
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn note_machine_sent(
+        &self,
+        session: &str,
+        route: Arc<super::xpeer::Route>,
+        wire_id: fuigo_peer::BoundedId,
+        target: Address,
+    ) -> bool {
+        let now = crate::session::peer_admission::now_mono();
+        let mut g = self.lock();
+        if !g
+            .live
+            .get(session)
+            .is_some_and(|entry| entry.gate.remote_eligible())
+        {
+            return false;
+        }
+        if g.machine_sends.values().flatten().any(|entry| {
+            entry.deadline > now && entry.wire_id == wire_id && Arc::ptr_eq(&entry.route, &route)
+        }) {
+            return false;
+        }
+        let rows = g.machine_sends.entry(session.to_owned()).or_default();
+        rows.retain(|entry| {
+            entry.deadline > now && entry.route.current(&entry.route.origin).is_some()
+        });
+        if rows.len() >= SENT_IDS_PER_SESSION {
+            return false;
+        }
+        rows.push_back(MachineSent {
+            route,
+            wire_id,
+            target,
+            deadline: now + fuigo_peer::limits::HOLD_EXPIRY_SECS + 10,
+            held: false,
+            notice: None,
+        });
+        true
+    }
+
+    pub(super) fn finish_machine_send(
+        &self,
+        session: &str,
+        route: &Arc<super::xpeer::Route>,
+        id: &fuigo_peer::BoundedId,
+        outcome: &DeliveryOutcome,
+    ) {
+        let next = {
+            let mut g = self.lock();
+            let Some(rows) = g.machine_sends.get_mut(session) else {
+                return;
+            };
+            let Some(index) = rows
+                .iter()
+                .position(|row| row.wire_id == *id && Arc::ptr_eq(&row.route, route))
+            else {
+                return;
+            };
+            let Some(grant) = route
+                .current(&route.origin)
+                .filter(|_| matches!(outcome, DeliveryOutcome::Held { .. }))
+            else {
+                rows.remove(index);
+                return;
+            };
+            let entry = &mut rows[index];
+            if let Some(notice) = entry.notice {
+                rows.remove(index);
+                g.live
+                    .get(session)
+                    .map(|entry| (entry.handle.clone(), notice, grant.display))
+            } else {
+                entry.held = true;
+                None
+            }
+        };
+        if let Some((handle, notice, display)) = next {
+            handle.record_sent_notice_from(id.as_str(), notice, Some(display));
+        }
+    }
+
+    fn machine_notice(
+        &self,
+        route: &Arc<super::xpeer::Route>,
+        id: &fuigo_peer::BoundedId,
+        notice: NoticeKind,
+    ) {
+        let now = crate::session::peer_admission::now_mono();
+        let handle = {
+            let mut g = self.lock();
+            let mut session = None;
+            for (id_owner, rows) in &mut g.machine_sends {
+                rows.retain(|row| {
+                    row.deadline > now && row.route.current(&row.route.origin).is_some()
+                });
+                if let Some(index) = rows.iter().position(|row| {
+                    row.wire_id == *id
+                        && Arc::ptr_eq(&row.route, route)
+                        && HostId::of(&row.target) == route.origin.host
+                }) {
+                    let row = &mut rows[index];
+                    if row.held {
+                        rows.remove(index);
+                        session = Some(id_owner.clone());
+                    } else if row.notice.is_none() {
+                        row.notice = Some(notice);
+                    }
+                    break;
+                }
+            }
+            session.and_then(|session| g.live.get(&session).map(|entry| entry.handle.clone()))
+        };
+        if let Some(handle) = handle
+            && let Some(grant) = route.current(&route.origin)
+        {
+            handle.record_sent_notice_from(id.as_str(), notice, Some(grant.display));
+        }
     }
 }
 
@@ -462,7 +869,19 @@ impl InboxHost for ConnHost {
         self.dir.list_page(page)
     }
 
+    async fn roster(&self, page: u32) -> Option<(Vec<RosterRow>, bool)> {
+        self.dir.roster_page(page).await
+    }
+
+    async fn stop(&self, session_ref: BoundedId) -> Option<bool> {
+        self.dir.stop_session(&session_ref).await
+    }
+
     async fn send(&self, to: Address, envelope: Envelope) -> DeliveryOutcome {
+        // F1 lane A: the host may run for the registry alone; nothing is delivered with peer messaging off.
+        if !crate::session::peer_message::peer_messaging_enabled() {
+            return rejected(RejectReason::Unavailable);
+        }
         // Consistency check, NOT a security claim: any same-user process can announce any host id.
         if self.peer().as_ref() != Some(&HostId::of(&envelope.from)) {
             return rejected(RejectReason::Unavailable);
@@ -482,6 +901,9 @@ impl InboxHost for ConnHost {
     }
 
     async fn send_watched(&self, to: Address, envelope: Envelope, watch: bool) -> DeliveryOutcome {
+        if !crate::session::peer_message::peer_messaging_enabled() {
+            return rejected(RejectReason::Unavailable);
+        }
         // The same consistency check and addressing as `send`; nothing is registered for a message that cannot be addressed.
         if self.peer().as_ref() != Some(&HostId::of(&envelope.from)) {
             return rejected(RejectReason::Unavailable);
@@ -563,6 +985,10 @@ impl InboxHost for ConnHost {
     }
 
     async fn notice(&self, message_id: BoundedId, kind: NoticeKind) {
+        // Acknowledged and dropped with peer messaging off (the host may run for the registry alone).
+        if !crate::session::peer_message::peer_messaging_enabled() {
+            return;
+        }
         self.dir
             .route_notice(&message_id, kind, self.peer().as_ref());
         let (sink, peer) = (self.dir.lock().notice_sink.clone(), self.peer());
@@ -577,4 +1003,71 @@ impl InboxHost for ConnHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host.clone());
     }
+}
+
+/// `cwd` -> [`repo_of`], filled when a session becomes resident. Bounded: a process with more distinct folders than this
+/// starts over, and a miss only means the row is not grouped until the background lookup lands.
+/// A repository's grouping key and display label.
+type Repo = (Option<String>, Option<String>);
+
+static REPOS: std::sync::LazyLock<Mutex<HashMap<String, Repo>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+const MAX_REPOS: usize = 256;
+
+fn repos() -> std::sync::MutexGuard<'static, HashMap<String, Repo>> {
+    REPOS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A main session became resident in `cwd` (`MvpAgent::insert_resident`): look its repository up once, off the caller's
+/// thread, for the registry rows. Nothing happens with the registry off, outside a runtime, or for a folder already
+/// known or being looked up (an ungrouped placeholder holds its place, so a wedged folder costs one lookup).
+pub(crate) fn note_session_cwd(cwd: &str) {
+    if !super::host::dashboard_registry_enabled() {
+        return;
+    }
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    {
+        let mut map = repos();
+        if map.contains_key(cwd) {
+            return;
+        }
+        if map.len() >= MAX_REPOS {
+            map.clear();
+        }
+        map.insert(cwd.to_owned(), (None, None));
+    }
+    let cwd = cwd.to_owned();
+    drop(rt.spawn_blocking(move || {
+        let repo = repo_of(&cwd);
+        repos().insert(cwd, repo);
+    }));
+}
+
+fn cached_repo(cwd: &str) -> (Option<String>, Option<String>) {
+    repos().get(cwd).cloned().unwrap_or((None, None))
+}
+
+/// The grouping key and label of the repository holding `cwd`: a 16-hex hash of its common git directory (worktrees of one
+/// repository share it) and the main working tree's folder name. `(None, None)` outside a repository.
+pub fn repo_of(cwd: &str) -> (Option<String>, Option<String>) {
+    use sha2::Digest as _;
+    let path = std::path::Path::new(cwd);
+    let Ok(repo) = git2::Repository::discover(path) else {
+        return (None, None);
+    };
+    let common = repo.commondir();
+    let common = dunce::canonicalize(common).unwrap_or_else(|_| common.to_path_buf());
+    let digest = sha2::Sha256::digest(common.to_string_lossy().as_bytes());
+    let key: String = digest
+        .iter()
+        .take(ROSTER_REPO_KEY_LEN / 2)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let name = fuigo_workspace::session::git::main_worktree_root(&repo, path)
+        .and_then(|root| root.file_name().map(|n| n.to_string_lossy().into_owned()));
+    (Some(key), name)
 }

@@ -1358,6 +1358,7 @@ fn work_tree_root(dir: &Path) -> &Path {
 /// holds it, or is the filesystem root is the user's own tree, not a checkout: no absolute path counts as inside it
 /// (so Fuigo started in `~` or `/` does not treat `~/.cargo/bin` or `/usr/bin` as the repository's).
 fn absolute_path_is_inside(candidate: &Path, dir: &Path) -> bool {
+    use fuigo_tools::util::path_match::system_names;
     let root = dunce::canonicalize(work_tree_root(dir))
         .unwrap_or_else(|_| work_tree_root(dir).to_path_buf());
     let holds_home = inherited_env("HOME").is_some_and(|home| {
@@ -1374,7 +1375,14 @@ fn absolute_path_is_inside(candidate: &Path, dir: &Path) -> bool {
         |file: &Path, dir: &Path| file.starts_with(dir) || file.starts_with(work_tree_root(dir));
     let resolved_dir = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let resolved_file = dunce::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-    inside(candidate, dir) || inside(&resolved_file, &resolved_dir)
+    inside(candidate, dir) || inside(&resolved_file, &resolved_dir) || {
+        let (files, dirs) = (system_names(candidate), system_names(dir));
+        let in_a_dir = |file: &Path| dirs.iter().any(|dir| inside(file, dir));
+        in_a_dir(candidate)
+            || in_a_dir(&resolved_file)
+            || (files.iter())
+                .any(|file| in_a_dir(file) || inside(file, dir) || inside(file, &resolved_dir))
+    }
 }
 
 /// The rustup proxies: each reads `RUSTUP_TOOLCHAIN` / `RUSTUP_HOME` to pick the toolchain it runs.
@@ -1522,19 +1530,24 @@ pub(crate) const FUIGO_GREP_TOOL: &str = "fuigo:grep";
 /// u35 g8: whether the environment selects the program Fuigo's grep tool runs ([`FUIGO_GREP_TOOL`]): only its own
 /// rows, as the tool is spawned by Fuigo, not by the shell.
 pub(crate) fn grep_tool_env_steers(dir: &Path) -> Option<&'static str> {
-    user_value_rows_steer(|programs| programs.contains(&FUIGO_GREP_TOOL), dir)
+    user_value_rows_steer(|programs| programs.contains(&FUIGO_GREP_TOOL), dir, &[])
 }
 
 /// The first [`USER_PATH_ENV`] variable, of the rows `affects` selects, with a value that is not the user's own.
-fn user_value_rows_steer(affects: impl Fn(&[&str]) -> bool, dir: &Path) -> Option<&'static str> {
+fn user_value_rows_steer(
+    affects: impl Fn(&[&str]) -> bool,
+    dir: &Path,
+    except: &[&str],
+) -> Option<&'static str> {
     USER_PATH_ENV
         .iter()
         .filter(|(programs, ..)| affects(programs))
         .find_map(|(_, vars, kind)| {
             vars.iter().copied().find(|var| {
-                inherited_env_values(var)
-                    .iter()
-                    .any(|value| !value.is_empty() && !user_value_is_own(*kind, value, dir))
+                !except.contains(var)
+                    && inherited_env_values(var)
+                        .iter()
+                        .any(|value| !value.is_empty() && !user_value_is_own(*kind, value, dir))
             })
         })
 }
@@ -1609,6 +1622,15 @@ fn user_value_is_own(kind: UserValue, value: &str, dir: &Path) -> bool {
 /// - [`USER_PATH_ENV`]: the value must be plain ([`plain_value`]) and an absolute path outside the work tree, or for
 ///   a program a bare name.
 pub(crate) fn inherited_env_steers(program: Option<&str>, dir: &Path) -> Option<&'static str> {
+    inherited_env_steers_except(program, dir, &[])
+}
+
+/// [`inherited_env_steers`], with `except` not counted ([`git_cannot_page`]: `GIT_PAGER`, `LESSOPEN`, `LESSCLOSE` for a git that cannot page: no pager, so no `less`).
+fn inherited_env_steers_except(
+    program: Option<&str>,
+    dir: &Path,
+    except: &[&str],
+) -> Option<&'static str> {
     let affects = |programs: &[&str]| programs.iter().any(|p| *p == "*" || Some(*p) == program);
     let set = |var: &str| {
         inherited_env_values(var)
@@ -1630,11 +1652,11 @@ pub(crate) fn inherited_env_steers(program: Option<&str>, dir: &Path) -> Option<
         .iter()
         .filter(|(programs, _)| affects(programs))
         .flat_map(|(_, vars)| vars.iter().copied())
-        .find(|var| set(var))
+        .find(|var| !except.contains(var) && set(var))
     {
         return Some(var);
     }
-    user_value_rows_steer(affects, dir)
+    user_value_rows_steer(affects, dir, except)
 }
 
 /// u35 g8: the inherited variables the ambient scan's `git config --list` runs without: the loader's (a preload or
@@ -1678,9 +1700,74 @@ pub(crate) fn inherited_env_steers_script(
             }
             continue;
         }
-        found = found.or_else(|| inherited_env_steers(Some(name.as_str()), &cwd));
+        // R-85(2): git reads `GIT_PAGER` only to start its pager, so a git that cannot page is not steered by it.
+        let except: &[&str] = if name == "git" && git_cannot_page(words) {
+            &["GIT_PAGER", "LESSOPEN", "LESSCLOSE"]
+        } else {
+            &[]
+        };
+        found = found.or_else(|| inherited_env_steers_except(Some(name.as_str()), &cwd, except));
     }
     found
+}
+
+/// R-85(2): a git invocation that provably starts no pager: `--no-pager` or `-P` among its global options, not
+/// overridden by a later `-p`/`--paginate`, and a builtin subcommand that is neither `grep` (`grep -O` starts the
+/// pager itself) nor `help` or asked for its manual (`--help`, `--html`, ...: git runs `man`, which runs `less`).
+/// Nothing else counts: a subcommand that does not page by default still pages when the configuration's
+/// `pager.<cmd>` says so, and `--no-pager` overrides that too. A global option this does not know fails closed.
+fn git_cannot_page(words: &[String]) -> bool {
+    let NormalizedArgv::Ready(inner) = normalize_for_exec_risk(words) else {
+        return false;
+    };
+    let mut no_pager = false;
+    let mut rest = inner.iter().skip(1);
+    while let Some(tok) = rest.next() {
+        let tok = tok.as_str();
+        match tok {
+            "--no-pager" | "-P" => no_pager = true,
+            "-p" | "--paginate" => no_pager = false,
+            "--bare"
+            | "--no-replace-objects"
+            | "--literal-pathspecs"
+            | "--glob-pathspecs"
+            | "--noglob-pathspecs"
+            | "--icase-pathspecs"
+            | "--no-optional-locks"
+            | "--no-lazy-fetch"
+            | "--no-advice" => {}
+            // git takes the next word as the value, whatever it looks like (`git -C -P log` pages).
+            "--shallow-file" => {
+                rest.next();
+            }
+            "-" | "--" => return false,
+            tok if !tok.starts_with('-') => {
+                return no_pager
+                    && GIT_LONGSTANDING_COMMANDS.contains(&tok)
+                    && !matches!(tok, "grep" | "help")
+                    && !rest
+                        .take_while(|word| *word != "--")
+                        .any(|word| git_word_asks_for_manual(word));
+            }
+            tok if is_attached_git_config_c(tok) || attached_git_c_path(tok).is_some() => {}
+            tok => match tok.split_once('=') {
+                None if git_global_option_takes_value(tok) => {
+                    rest.next();
+                }
+                Some((flag, _))
+                    if flag == "--shallow-file" || git_global_option_takes_value(flag) => {}
+                _ => return false,
+            },
+        }
+    }
+    false
+}
+
+/// `--help`, `--html`, `--man`, `--web`, `--info` (or a unique abbreviation): git runs `man` or a viewer.
+fn git_word_asks_for_manual(word: &str) -> bool {
+    ["--help", "--html", "--man", "--web", "--info"]
+        .iter()
+        .any(|full| long_option_abbreviates(word, full))
 }
 
 /// u35 g7 (Astra/Grok r6): the git the ambient scan may run: `GIT_BIN_PATH` when it is set, absolute and outside the
@@ -2970,5 +3057,70 @@ mod tests {
         )
         .unwrap();
         assert!(local_repo_config_has_exec_risk(&wt_dir));
+    }
+
+    /// FIX/GITPAGER: `git_cannot_page` is true only for `--no-pager` and a builtin that really does not page.
+    #[test]
+    fn git_cannot_page_help_unknown_verbs_and_value_globals() {
+        for cmd in [
+            "git --no-pager log -1",
+            "git -P diff --stat",
+            "git -C dir --no-pager log",
+            "git -c core.pager=x --no-pager log",
+            "git --git-dir=.git --no-pager log",
+            "git --git-dir .git --work-tree . --no-pager log",
+            "git --shallow-file f --no-pager log",
+            "git --no-pager --bare status",
+        ] {
+            assert!(git_cannot_page(&words(cmd)), "{cmd}");
+        }
+        for cmd in [
+            // help and viewer forms run man, which runs less
+            "git --no-pager log --help",
+            "git --no-pager help log",
+            "git --no-pager --help log",
+            "git -P -h log",
+            "git --no-pager log --html",
+            "git --no-pager log --man",
+            "git --no-pager log --web",
+            // not a builtin git is sure about (an alias or a git-<name> program)
+            "git --no-pager pg",
+            "git --no-pager frobnicate",
+            // a value option swallows the word after it
+            "git --shallow-file --no-pager log",
+            "git -C -P log",
+            "git --git-dir --no-pager log",
+            "git --no-pager --some-new-global log",
+            "git --no-pager -p log",
+            "git --no-pager grep -O x",
+        ] {
+            assert!(!git_cannot_page(&words(cmd)), "{cmd}");
+        }
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    clippy::print_stdout,
+    reason = "test code: fixtures in a test-owned temp dir; a skipped volume is reported"
+)]
+#[cfg(all(test, target_os = "macos"))]
+mod macos_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_program_is_inside_the_tree_when_either_side_is_spelled_otherwise() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap().join("ws");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("tool"), "x").unwrap();
+        let data = PathBuf::from(format!("/System/Volumes/Data{}", root.display()));
+        if !data.exists() {
+            println!("skipped, this volume does not accept it: {data:?}");
+            return;
+        }
+        assert!(absolute_path_is_inside(&data.join("tool"), &root));
+        assert!(absolute_path_is_inside(&root.join("tool"), &data));
+        assert!(!absolute_path_is_inside(Path::new("/usr/bin/true"), &data));
     }
 }

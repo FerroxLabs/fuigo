@@ -514,3 +514,179 @@ fn a_submodule_folder_sees_the_sessions_of_the_same_submodule_in_the_superprojec
     let plain = candidate_worktree_cwds_for_same_repo(&app).unwrap();
     assert!(!plain.iter().any(|c| c.contains("libs")), "{plain:?}");
 }
+
+/// F1/G (R-250 A): the printed clean-up command names copies by record id. Whatever stands in a copy's place, no other
+/// folder is removed; a copy with a `.git` folder of its own can be removed; a missing one fails alone.
+#[cfg(unix)]
+#[test]
+fn removal_by_id_takes_only_the_recorded_folder() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    fuigo_test_utils::require_git!();
+    let (_root, home, repo, winner) = fixture();
+    let (home, repo, winner) = (canon(&home), canon(&repo), canon(&winner));
+    let _env = crate::LockedTestEnv::lock().set("FUIGO_HOME", &home);
+    let db = open_db().unwrap();
+    let at = |name: &str| winner.with_file_name(name);
+    let id_for = |name: &str| {
+        format!(
+            "candidate-{:08x}-0000-0000-0000-000000000000",
+            name.bytes().map(u32::from).sum::<u32>()
+        )
+    };
+    let record = |id: &str, path: &Path| {
+        db.register(&fuigo_fast_worktree::WorktreeRecord {
+            id: id_for(id),
+            path: path.to_path_buf(),
+            source_repo: repo.clone(),
+            repo_name: "repo".into(),
+            kind: fuigo_fast_worktree::WorktreeKind::Subagent,
+            creation_mode: "linked".into(),
+            git_ref: None,
+            head_commit: None,
+            session_id: None,
+            creator_pid: None,
+            created_at: 0,
+            last_accessed_at: None,
+            status: fuigo_fast_worktree::WorktreeStatus::Alive,
+            metadata: Some(serde_json::json!({"workflow_run_id": "test", "folder_identity": WorktreeRecord::folder_identity(path)})),
+        })
+        .unwrap();
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let rm = |id: &str| {
+        runtime.block_on(remove_worktree(
+            &RemoveWorktreeRequest {
+                worktree_path: None,
+                id_or_path: Some(id_for(id)),
+                force: true,
+                dry_run: false,
+            },
+            &BackgroundCopyContext::new(),
+        ))
+    };
+    std::fs::write(winner.join("work.txt"), "uncommitted").unwrap();
+    record("winner", &winner);
+
+    // A loser that became a link to the winner, to the user's repository, or to a plain folder of the user's.
+    let plain = repo.with_file_name("plain");
+    std::fs::create_dir(&plain).unwrap();
+    for (id, target) in [
+        ("to-winner", &winner),
+        ("to-repo", &repo),
+        ("to-plain", &plain),
+    ] {
+        std::fs::create_dir(at(id)).unwrap();
+        record(id, &at(id));
+        std::fs::remove_dir(at(id)).unwrap();
+        std::os::unix::fs::symlink(target, at(id)).unwrap();
+        let refused = rm(id).expect_err(id).to_string();
+        assert!(refused.contains("not the one Fuigo made"), "{refused}");
+    }
+    // The same, through a link in a folder above it.
+    std::fs::create_dir(plain.join("copy")).unwrap();
+    record("under-link", &at("to-plain").join("copy"));
+    rm("under-link").expect_err("a link above the copy");
+    // The winner's own folder, moved to where a loser was.
+    std::fs::create_dir(at("moved")).unwrap();
+    record("moved", &at("moved"));
+    std::fs::rename(at("moved"), at("original")).unwrap();
+    std::fs::create_dir(at("moved")).unwrap();
+    rm("moved").expect_err("a replacement directory at the same path");
+    std::fs::remove_dir(at("moved")).unwrap();
+    std::fs::rename(&winner, at("moved")).unwrap();
+    rm("moved").expect_err("another copy's folder");
+    std::fs::rename(at("moved"), &winner).unwrap();
+    // Gone, record and all.
+    let missing = rm("never-made").expect_err("missing").to_string();
+    assert!(missing.contains("not found"), "{missing}");
+
+    // A standalone copy has a `.git` folder; the same folder without its record stays refused.
+    git(
+        &repo,
+        &["clone", "-q", ".", at("standalone").to_str().unwrap()],
+    );
+    let path = at("standalone");
+    assert!(removal_refusal(&path, true, None, &home).is_some());
+    record("standalone", &path);
+    assert!(rm("standalone").expect("a standalone copy").removed);
+    assert!(!path.exists());
+
+    for kept in [
+        winner.join("work.txt"),
+        repo.join("a.txt"),
+        plain.join("copy"),
+    ] {
+        assert!(kept.exists(), "{} was removed", kept.display());
+    }
+    assert!(rm("winner").expect("the recorded folder itself").removed);
+}
+
+#[test]
+fn hook_path_row_refused_before_force_even_for_a_sibling_checkout() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let (root, home, repo, _) = fixture();
+    let _env = crate::LockedTestEnv::lock().set("FUIGO_HOME", &home);
+    let sibling = root.path().join("checkout");
+    git2::Repository::init(&sibling).unwrap();
+    open_db()
+        .unwrap()
+        .register_hook_path(&sibling, &repo, None)
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let request = RemoveWorktreeRequest {
+        worktree_path: Some(sibling.display().to_string()),
+        id_or_path: None,
+        force: true,
+        dry_run: false,
+    };
+    let err = runtime
+        .block_on(remove_worktree(&request, &BackgroundCopyContext::new()))
+        .unwrap_err();
+    assert_eq!(err.to_string(), hook_removal_notice(&sibling));
+    assert!(sibling.join(".git").exists());
+}
+
+#[test]
+fn recordless_path_outside_managed_roots_refused_when_db_unreadable() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let _env = crate::LockedTestEnv::lock().set("FUIGO_HOME", &home);
+    let path = root.path().join("keep");
+    std::fs::create_dir(&path).unwrap();
+    open_db()
+        .unwrap()
+        .register_hook_path(&path, root.path(), None)
+        .unwrap();
+    let db_path = WorktreeDb::resolve_db_path(&home);
+    std::fs::remove_file(&db_path).unwrap();
+    std::fs::create_dir(&db_path).unwrap();
+    assert!(open_db().is_err());
+    let req = RemoveWorktreeRequest {
+        worktree_path: Some(path.display().to_string()),
+        id_or_path: None,
+        force: true,
+        dry_run: false,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let err = runtime
+        .block_on(remove_worktree(&req, &BackgroundCopyContext::new()))
+        .unwrap_err();
+    assert!(err.to_string().contains("not a worktree Fuigo created"));
+    assert!(path.exists());
+}

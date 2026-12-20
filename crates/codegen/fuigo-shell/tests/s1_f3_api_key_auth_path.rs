@@ -34,5 +34,5 @@ fn api_key_helpers_use_the_auth_path_override() {
 
     clear_api_key(&home).unwrap();
     assert!(read_api_key(&home).is_none());
-    assert!(!override_path.exists());
+    assert!(read_auth_json(&override_path).unwrap().is_empty());
 }

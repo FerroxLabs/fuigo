@@ -34,6 +34,7 @@ fn test_config_with_window(context_window: u64) -> SamplingConfig {
         reasoning_effort: None,
         stream_tool_calls: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
         rate_limit_retry_threshold: None,
         reasoning_summary: None,
         max_request_bytes: None,
@@ -1003,6 +1004,24 @@ async fn compaction_commit_rejects_stale_and_cancelled_candidates() {
 }
 
 #[tokio::test]
+async fn compaction_commit_rejects_candidate_after_credential_update() {
+    let h = TestHarness::new();
+    let (epoch, _, _) = h.handle.compaction_snapshot().await.unwrap();
+    h.handle.update_credentials(crate::types::Credentials {
+        client_version: Some("fixture".into()),
+        ..Default::default()
+    });
+    assert!(
+        h.handle
+            .commit_compaction(epoch, vec![], CancellationToken::new(), async {
+                panic!("a candidate sampled before a credential update must not reach persistence")
+            })
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn compaction_commit_failure_retains_old_and_success_serializes_later_events() {
     let h = TestHarness::new();
     let (epoch, _, before) = h.handle.compaction_snapshot().await.unwrap();
@@ -1124,9 +1143,9 @@ async fn compaction_reseed_excludes_post_response_deltas_from_overhead() {
 async fn compaction_overhead_unaffected_by_pruning_after_last_response() {
     let h = TestHarness::new();
 
-    // 12 turns of large tool results so default pruning (10-turn age) fires.
+    // 14 turns of large tool results so default pruning (10-turn age, moving every fifth turn) fires on the next one.
     let mut conv = Vec::new();
-    for i in 0..12 {
+    for i in 0..14 {
         conv.push(ConversationItem::user(format!("q{i}")));
         conv.push(ConversationItem::tool_result(
             format!("call-{i}"),
@@ -1134,7 +1153,7 @@ async fn compaction_overhead_unaffected_by_pruning_after_last_response() {
         ));
     }
     h.handle.replace_conversation(conv.clone());
-    for _ in 0..12 {
+    for _ in 0..14 {
         h.handle.increment_prompt_index();
     }
 
@@ -1491,6 +1510,7 @@ async fn update_sampling_config_is_queryable() {
         reasoning_effort: None,
         stream_tool_calls: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
         rate_limit_retry_threshold: None,
         reasoning_summary: None,
     };
@@ -1912,6 +1932,7 @@ async fn build_request_uses_sampling_config() {
         reasoning_effort: None,
         stream_tool_calls: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
         rate_limit_retry_threshold: None,
         reasoning_summary: None,
     };
@@ -4376,11 +4397,11 @@ async fn prune_retained_hard_clears_old_tool_results() {
         token,
     );
 
-    // Push 8 turns — turns 0..2 will be older than hard_clear_age_turns=5.
-    push_turns(&handle, 8, 5_000).await;
+    // Push 10 turns: the edge moves at the tenth, and turns 0..=3 are past hard_clear_age_turns=5.
+    push_turns(&handle, 10, 5_000).await;
 
     let conv = handle.get_conversation().await;
-    // Turns are laid out as [User, Assistant, ToolResult] * 8.
+    // Turns are laid out as [User, Assistant, ToolResult] * 10.
     // ToolResult for turn 0 is at index 2.
     let oldest_tr = match &conv[2] {
         ConversationItem::ToolResult(tr) => tr.content.clone(),
@@ -4579,11 +4600,10 @@ async fn prune_retained_rewind_still_correct() {
 /// warnings) must NOT cause old tool results to be cleared earlier than
 /// `hard_clear_age_turns` real turns.
 ///
-/// Scenario: 3 real turns with tool results, then 2 synthetic User items
-/// injected without incrementing `prompt_index`, then a 4th real turn.
-/// With `hard_clear_age_turns = 5`, none of the 4 tool results should be
-/// cleared yet (the oldest is only 4 real turns old after the 4th real turn
-/// starts, since prompt_index is 4 at prune time).
+/// Scenario: 3 real turns with tool results, then 10 synthetic User items
+/// injected mid-turn, then a 4th real turn. With `hard_clear_age_turns = 5`,
+/// none of the 3 tool results may be cleared yet. `prompt_index` is far ahead
+/// of the history, as after a compaction: the ages come from the history alone.
 #[tokio::test]
 async fn prune_retained_synthetic_user_does_not_advance_age() {
     use crate::actor::ChatStateActor;
@@ -4607,10 +4627,13 @@ async fn prune_retained_synthetic_user_does_not_advance_age() {
         token,
     );
 
+    for _ in 0..50 {
+        handle.increment_prompt_index();
+    }
     // Three real turns, each with a large tool result.
     for i in 0..3usize {
         handle.push_user_message(ConversationItem::user(format!("real q{i}")));
-        handle.increment_prompt_index(); // prompt_index = i+1
+        handle.increment_prompt_index();
         handle.push_assistant_response(ConversationItem::assistant(format!("a{i}")));
         handle.push_tool_result(ConversationItem::tool_result(
             format!("call_{i}"),
@@ -4618,22 +4641,22 @@ async fn prune_retained_synthetic_user_does_not_advance_age() {
         ));
     }
 
-    // Two synthetic User items injected mid-turn (e.g. doom-loop warnings).
-    // These do NOT call increment_prompt_index — prompt_index stays at 3.
-    handle.push_user_message(ConversationItem::user("⚠️ doom-loop warning 1"));
-    handle.push_user_message(ConversationItem::user("⚠️ doom-loop warning 2"));
+    // Synthetic User items injected mid-turn (reminders, recoveries).
+    for n in 0..5 {
+        handle.push_user_message(ConversationItem::system_reminder(format!("warning {n}")));
+        handle.push_user_message(ConversationItem::auto_recovery(format!("recovery {n}")));
+    }
 
-    // Fourth real turn starts: prompt_index → 4, pruning fires inside push_user_message.
+    // Fourth real turn starts; pruning fires inside push_user_message.
     handle.push_user_message(ConversationItem::user("real q3"));
-    handle.increment_prompt_index(); // prompt_index = 4
+    handle.increment_prompt_index();
 
     // Sync
     let conv = handle.get_conversation().await;
 
     // None of the 3 original tool results should be cleared:
     // oldest real age = 3 turns (turn 0 is 3 real turns ago), threshold = 5.
-    // Without the synthetic-count compensation, the 2 synthetic User items
-    // would make turn 0's TR appear age 5, causing premature clearing.
+    // Counted as turns, the 10 synthetic items would make all three look old.
     for item in &conv {
         if let ConversationItem::ToolResult(tr) = item {
             assert_ne!(
@@ -4700,6 +4723,7 @@ async fn sampling_config_survives_compaction_replacement() {
         reasoning_effort: None,
         stream_tool_calls: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
         rate_limit_retry_threshold: None,
         reasoning_summary: None,
     };
@@ -4791,6 +4815,7 @@ async fn model_metadata_lost_after_compaction_then_recovered_on_next_turn() {
         reasoning_effort: None,
         stream_tool_calls: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
         rate_limit_retry_threshold: None,
         reasoning_summary: None,
     };
@@ -4888,6 +4913,7 @@ async fn context_window_downgrade_triggers_auto_compact() {
         reasoning_effort: None,
         stream_tool_calls: None,
         mtls_cert_dir: None,
+        prompt_cache_ttl: None,
         rate_limit_retry_threshold: None,
         reasoning_summary: None,
     };
@@ -5933,7 +5959,7 @@ async fn prune_retained_rewrites_history_only_in_batches() {
             .count()
     };
 
-    // 40 turns of 10 KB results: 36 results age out (one per turn from turn 4), 360 KB freed, under the batch size.
+    // 40 turns of 10 KB results: 36 results age out (five at every fifth turn), 360 KB freed, under the batch size.
     // Before F6 this was 36 whole-history rewrites.
     push_turns(&handle, 40, 10_000).await;
     assert_eq!(rewrites(rx.drain()), 0, "small prunes stay in memory");
@@ -5988,7 +6014,7 @@ async fn resumed_conversation_matches_live_before_first_prompt() {
     };
     // The turn order of `turn.rs`: the prompt index moves before the user message lands.
     let drive = async |handle: &crate::handle::ChatStateHandle| {
-        for i in 0..12 {
+        for i in 0..16 {
             handle.increment_prompt_index();
             handle.push_user_message(ConversationItem::user(format!("q{i}")));
             handle.push_assistant_response(ConversationItem::assistant(format!("a{i}")));
@@ -6021,4 +6047,393 @@ async fn resumed_conversation_matches_live_before_first_prompt() {
         json(&resumed.get_conversation().await),
         json(&live_snap.conversation)
     );
+}
+
+/// R-231: what the next request carries, as its serialized items.
+async fn request_items(handle: &crate::handle::ChatStateHandle) -> Vec<String> {
+    let request = handle
+        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .await
+        .unwrap();
+    request
+        .items
+        .iter()
+        .map(|item| serde_json::to_string(item).unwrap())
+        .collect()
+}
+
+fn is_trimmed(item: &str) -> bool {
+    item.contains("[…trimmed…]") || item.contains("too old]")
+}
+
+/// Trimming old tool results keeps the prefix of the request before it in all but one turn of five: it holds once the
+/// untrimmed history fills half the window, although the reply to a trimmed request reports less than half, and its
+/// edge moves in steps. The newest `keep_last_n_turns` results are always whole. A session resumed in a new process
+/// sends the same bytes.
+#[tokio::test]
+async fn trimming_holds_over_half_and_moves_in_steps() {
+    let h = TestHarness::with_context_window(50_000);
+    let mut previous: Vec<String> = Vec::new();
+    let mut breaks = Vec::new();
+    for turn in 0..40usize {
+        h.handle.increment_prompt_index();
+        h.handle
+            .push_user_message(ConversationItem::user(format!("q{turn}")));
+        h.handle
+            .push_assistant_response(ConversationItem::assistant(format!("a{turn}")));
+        h.handle.push_tool_result(ConversationItem::tool_result(
+            format!("call_{turn}"),
+            "x".repeat(12_000),
+        ));
+        let items = request_items(&h.handle).await;
+        let bytes: usize = items.iter().map(String::len).sum();
+        h.handle.record_token_usage(bytes as u64 / 4);
+        if !items.starts_with(&previous) {
+            breaks.push(turn);
+        }
+        // Three items a turn: the newest three turns are the last nine.
+        assert!(
+            !items.iter().rev().take(9).any(|i| is_trimmed(i)),
+            "turn {turn}"
+        );
+        // Nine turns of 3,000 tokens pass half of the window.
+        assert_eq!(
+            items.iter().any(|i| is_trimmed(i)),
+            turn >= 8,
+            "turn {turn}"
+        );
+
+        let resumed = TestHarness::with_context_window(50_000);
+        resumed
+            .handle
+            .replace_conversation(h.handle.get_conversation().await);
+        assert_eq!(request_items(&resumed.handle).await, items, "turn {turn}");
+        previous = items;
+    }
+    // Once when trimming starts, then whenever the edge moves.
+    assert_eq!(breaks, [8, 9, 14, 19, 24, 29, 34, 39]);
+}
+
+/// Trimming ends with whatever made the history too large: compaction, a rewind, a cleared history, a larger window.
+#[tokio::test]
+async fn trimming_ends_when_the_history_shrinks_or_the_window_grows() {
+    for change in ["compaction", "rewind", "clear", "window"] {
+        let h = TestHarness::with_context_window(50_000);
+        push_turns(&h.handle, 9, 12_000).await;
+        assert!(request_items(&h.handle).await.iter().any(|i| is_trimmed(i)));
+        match change {
+            "compaction" => h
+                .handle
+                .replace_conversation_for_compaction(vec![ConversationItem::user("summary")]),
+            "rewind" => h.handle.truncate_to_prompt_index(5).await,
+            "clear" => h.handle.replace_conversation(vec![]),
+            _ => h
+                .handle
+                .update_sampling_config(test_config_with_window(200_000)),
+        }
+        push_turns(&h.handle, 2, 12_000).await;
+        assert!(
+            !request_items(&h.handle).await.iter().any(|i| is_trimmed(i)),
+            "{change}"
+        );
+    }
+}
+
+/// Under half of the window nothing is trimmed, and a user's own `keep_last_n_turns` stays the minimum kept whole.
+#[tokio::test]
+async fn trimming_waits_for_half_and_respects_the_users_minimum() {
+    use crate::actor::ChatStateActor;
+    use crate::persistence::MockChatPersistence;
+
+    for (window, keep, whole) in [(1_000_000, 3, 9), (50_000, 3, 3), (50_000, 7, 7)] {
+        let (event_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let handle = ChatStateActor::spawn_with_pruning(
+            vec![],
+            test_config_with_window(window),
+            crate::types::PruningConfig {
+                keep_last_n_turns: keep,
+                ..Default::default()
+            },
+            Box::new(MockChatPersistence::new().0),
+            event_tx,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        // The tenth turn begins: a step has just been taken, so exactly the minimum is whole.
+        push_turns(&handle, 9, 12_000).await;
+        handle.push_user_message(ConversationItem::user("q9"));
+        let items = request_items(&handle).await;
+        let kept = items.iter().filter(|i| i.len() > 12_000).count();
+        assert_eq!(kept, whole, "{window} {keep}");
+    }
+}
+
+/// What the request carries of each tool result, oldest first: `true` while it is whole.
+async fn whole_results(
+    handle: &crate::handle::ChatStateHandle,
+    tools: Vec<fuigo_sampling_types::ToolSpec>,
+) -> Vec<bool> {
+    let request = handle
+        .build_request(tools, None, false, None, "c".into(), "r".into())
+        .await
+        .unwrap();
+    request
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(!is_trimmed(&result.content)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// R-268: everything the runtime pushes in the middle of a turn leaves the trimming edge, and with it the prefix of the
+/// request before, where it is. `prompt_index` is ahead of the history, as it is after a compaction.
+#[tokio::test]
+async fn requests_within_one_turn_keep_one_prefix() {
+    let h = TestHarness::with_context_window(50_000);
+    for _ in 0..50 {
+        h.handle.increment_prompt_index();
+    }
+    push_turns(&h.handle, 12, 12_000).await;
+    h.handle.push_user_message(ConversationItem::user("go on"));
+    let mut previous = request_items(&h.handle).await;
+    assert!(previous.iter().any(|i| is_trimmed(i)), "over half");
+    for step in 0..3 {
+        for injected in [
+            ConversationItem::system_reminder(
+                "<system-reminder>\na task ended\n</system-reminder>",
+            ),
+            ConversationItem::length_continue_reminder("go on"),
+            ConversationItem::auto_recovery("try again"),
+            ConversationItem::stop_hook_feedback("not yet"),
+            ConversationItem::interjection("also this"),
+            ConversationItem::goal_summary("the goal"),
+            ConversationItem::agent_message("from the parent"),
+            ConversationItem::peer_message("from a peer"),
+            ConversationItem::task_completed("a held wake-up"),
+        ] {
+            h.handle.push_user_message(injected);
+            h.handle
+                .push_assistant_response(ConversationItem::assistant(format!("step {step}")));
+            h.handle.push_tool_result(ConversationItem::tool_result(
+                format!("late_{}", previous.len()),
+                "y".repeat(50),
+            ));
+            let items = request_items(&h.handle).await;
+            assert!(items.starts_with(&previous), "step {step}");
+            previous = items;
+        }
+    }
+}
+
+/// R-279: messages that arrive while a turn runs do not age its results, however many there are. The one result stays
+/// whole in the request, in memory and after a restore; the marked message that opens a turn does count.
+#[tokio::test]
+async fn messages_within_a_turn_never_clear_its_result() {
+    let h = TestHarness::with_context_window(10_000_000);
+    h.handle.increment_prompt_index();
+    h.handle.push_user_message(ConversationItem::user("q"));
+    h.handle
+        .push_assistant_response(ConversationItem::assistant("reading"));
+    h.handle
+        .push_tool_result(ConversationItem::tool_result("call", "x".repeat(9_000)));
+    for n in 0..14 {
+        h.handle
+            .push_user_message(ConversationItem::agent_message(format!("parent {n}")));
+        h.handle
+            .push_user_message(ConversationItem::peer_message(format!("peer {n}")));
+    }
+    assert_eq!(whole_results(&h.handle, vec![]).await, [true]);
+    let snapshot = h.handle.snapshot().await.unwrap();
+    h.handle.restore_snapshot(snapshot);
+    assert_eq!(whole_results(&h.handle, vec![]).await, [true], "restored");
+
+    for n in 1..15 {
+        let mut opens = ConversationItem::agent_message(format!("turn {n}"));
+        opens.set_prompt_index(n);
+        h.handle.push_user_message(opens);
+    }
+    assert_eq!(whole_results(&h.handle, vec![]).await, [false], "turns");
+}
+
+/// R-268: a turn the runtime starts by itself (a finished task, a scheduled prompt) ages results like one of the user's,
+/// also when its text is a reminder block.
+#[tokio::test]
+async fn a_wake_up_turn_counts_as_a_turn() {
+    let h = TestHarness::with_context_window(50_000);
+    for i in 0..10 {
+        let mut wake =
+            ConversationItem::task_completed("<system-reminder>\ntask done\n</system-reminder>");
+        wake.set_prompt_index(i);
+        h.handle.push_user_message(wake);
+        h.handle
+            .push_assistant_response(ConversationItem::assistant(format!("a{i}")));
+        h.handle.push_tool_result(ConversationItem::tool_result(
+            format!("call_{i}"),
+            "x".repeat(12_000),
+        ));
+    }
+    let whole = whole_results(&h.handle, vec![]).await;
+    assert_eq!(whole.iter().filter(|w| !**w).count(), 6, "{whole:?}");
+}
+
+/// R-268: the edge on pinned turns, with the history far below half of the window. Each request is compared with what was
+/// pushed: only results past the edge differ, and 1.0.51, whose edge moved every turn, had cleared those as well, at most four
+/// turns earlier.
+#[tokio::test]
+async fn below_half_only_the_stepped_edge_changes_a_request() {
+    let h = TestHarness::with_context_window(10_000_000);
+    let mut pushed: Vec<ConversationItem> = Vec::new();
+    for turn in 0..32usize {
+        h.handle.increment_prompt_index();
+        let items = [
+            ConversationItem::user(format!("q{turn}")),
+            ConversationItem::system_reminder("<system-reminder>\nnote\n</system-reminder>"),
+            ConversationItem::assistant(format!("a{turn}")),
+            ConversationItem::tool_result(format!("call_{turn}"), "x".repeat(9_000)),
+        ];
+        pushed.extend(items.clone());
+        let [user, reminder, assistant, result] = items;
+        h.handle.push_user_message(user);
+        h.handle.push_user_message(reminder);
+        h.handle.push_assistant_response(assistant);
+        h.handle.push_tool_result(result);
+
+        // Turns whose results are gone: 10 older ones stay, plus the previous turn, plus those since the edge moved.
+        let turns = turn + 1;
+        let cleared = (turns - turns % 5).saturating_sub(11);
+        let cleared_1051 = turns.saturating_sub(11);
+        assert!((0..=4).contains(&(cleared_1051 - cleared)), "turn {turn}");
+        let expected: Vec<String> = pushed
+            .iter()
+            .enumerate()
+            .map(|(i, item)| match item {
+                ConversationItem::ToolResult(result) if i / 4 < cleared => {
+                    serde_json::to_string(&ConversationItem::tool_result(
+                        result.tool_call_id.clone(),
+                        super::request_builder::HARD_CLEAR_PLACEHOLDER,
+                    ))
+                }
+                item => serde_json::to_string(item),
+            })
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(request_items(&h.handle).await, expected, "turn {turn}");
+    }
+}
+
+/// R-268: tool schemas and the images inside tool results fill the window too.
+#[tokio::test]
+async fn tool_schemas_and_result_images_count_towards_half_of_the_window() {
+    let images = |n: usize| {
+        let image = fuigo_sampling_types::ContentPart::Image {
+            url: "data:image/png;base64,AAAA".into(),
+        };
+        vec![image; n]
+    };
+    let tool = fuigo_sampling_types::ToolSpec {
+        name: "big".into(),
+        description: Some("d".repeat(24_000)),
+        parameters: serde_json::json!({"type": "object"}),
+        freeform: None,
+    };
+    // Seven turns of 3,000 tokens are 21,000 of 50,000; 6,000 more pass half.
+    for (tools, result_images, trimmed) in
+        [(vec![], 0, false), (vec![tool], 0, true), (vec![], 8, true)]
+    {
+        let h = TestHarness::with_context_window(50_000);
+        for i in 0..7 {
+            h.handle
+                .push_user_message(ConversationItem::user(format!("q{i}")));
+            h.handle
+                .push_assistant_response(ConversationItem::assistant(format!("a{i}")));
+            let mut result = ConversationItem::tool_result(format!("call_{i}"), "x".repeat(12_000));
+            if let ConversationItem::ToolResult(result) = &mut result
+                && i == 0
+            {
+                result.images = images(result_images);
+            }
+            h.handle.push_tool_result(result);
+        }
+        let name = format!("{} tools, {result_images} images", tools.len());
+        let whole = whole_results(&h.handle, tools).await;
+        assert_eq!(whole.contains(&false), trimmed, "{name}: {whole:?}");
+    }
+}
+
+/// REVIEW-2 (9a): a rewind's write planned from a snapshot is refused when the history changed after it (here a
+/// compaction commit), and leaves everything as it was; planned again from a new snapshot it lands with its prompt index,
+/// prompt texts and compaction marker in one step.
+#[tokio::test]
+async fn a_rewind_write_is_refused_when_the_history_moved_on_since_its_snapshot() {
+    use crate::commands::{HistoryMovedOn, RewoundConversation};
+    let h = TestHarness::with_conversation(vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user("P0"),
+        ConversationItem::assistant("R0"),
+        ConversationItem::user("P1"),
+        ConversationItem::assistant("R1"),
+    ]);
+    let mut snap = h.handle.snapshot().await.unwrap();
+    snap.prompt_index = 2;
+    snap.prompt_texts = vec!["P0".into(), "P1".into()];
+    h.handle.restore_snapshot(snap);
+    let (epoch, planned) = h.handle.snapshot_with_epoch().await.unwrap();
+    let rewound = RewoundConversation {
+        items: planned.conversation[..3].to_vec(),
+        prompt_index: 1,
+        compaction_marker: None,
+    };
+    // A compaction commits between the snapshot and the write.
+    let (compaction_epoch, _, _) = h.handle.compaction_snapshot().await.unwrap();
+    h.handle
+        .commit_compaction(
+            compaction_epoch,
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("SUMMARY"),
+            ],
+            tokio_util::sync::CancellationToken::new(),
+            async { Ok(()) },
+        )
+        .await
+        .unwrap();
+    let error = h
+        .handle
+        .replace_conversation_for_rewind(epoch, rewound.clone())
+        .await
+        .expect_err("planned before the commit");
+    assert!(HistoryMovedOn::is(&error));
+    let now = h.handle.snapshot().await.unwrap();
+    assert_eq!(
+        now.conversation.len(),
+        2,
+        "the summary stays, nothing written"
+    );
+    assert_eq!(now.prompt_index, 2);
+    assert_eq!(now.last_compaction_prompt_index, Some(2));
+
+    let (epoch, _) = h.handle.snapshot_with_epoch().await.unwrap();
+    h.handle
+        .replace_conversation_for_rewind(
+            epoch,
+            RewoundConversation {
+                compaction_marker: Some(None),
+                ..rewound
+            },
+        )
+        .await
+        .unwrap();
+    let after = h.handle.snapshot().await.unwrap();
+    assert_eq!(
+        after
+            .conversation
+            .iter()
+            .map(ConversationItem::text_content)
+            .collect::<Vec<_>>(),
+        ["sys", "P0", "R0"]
+    );
+    assert_eq!(after.prompt_index, 1);
+    assert_eq!(after.prompt_texts, ["P0"]);
+    assert_eq!(after.last_compaction_prompt_index, None);
 }

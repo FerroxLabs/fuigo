@@ -23,6 +23,10 @@ use command_fds::FdMapping;
 use nix::libc;
 use tokio::io::AsyncReadExt;
 
+use super::hook_env::{
+    EnvEntry, HookExports, export_words, is_denied_env_name, is_env_name, shell_commands,
+};
+
 // ============================================================================
 // Marker constants
 // ============================================================================
@@ -710,6 +714,40 @@ impl ShellState {
         )
     }
 
+    /// Modify only the current producer's env block. Report dropped names without exposing the values.
+    pub fn apply_hook_exports(&mut self, script: &str) -> bool {
+        let mut exports = HookExports::default();
+        let issues = exports.parse(script);
+        self.apply_exports(&exports);
+        issues.denied
+    }
+
+    pub(super) fn apply_exports(&mut self, exports: &HookExports) {
+        let mut env = env_entries(&env_block(&self.snapshot));
+        for (name, value) in &exports.0 {
+            if !is_denied_env_name(name) {
+                env.retain(|(n, _)| n != name);
+                if value.is_some() {
+                    env.push((name.clone(), value.clone()));
+                }
+            }
+        }
+        let mut block = Vec::new();
+        for (name, value) in env {
+            write_export(&mut block, &name, value.as_deref());
+        }
+        let mut snapshot = String::new();
+        for (name, bytes) in std::iter::once(("ENV_VARS_B64", block)).chain(
+            snapshot_blocks(&self.snapshot)
+                .into_iter()
+                .filter(|(name, _)| *name != "ENV_VARS_B64"),
+        ) {
+            let payload = base64::engine::general_purpose::STANDARD.encode(bytes);
+            snapshot.push_str(&format!("fuigo_snap_{name}=$(command base64 -d <<'FUIGO_SNAP_EOF_{name}'\n{payload}\nFUIGO_SNAP_EOF_{name}\n)\n"));
+        }
+        self.snapshot = snapshot;
+    }
+
     /// The state an unconfined spawn last wrote: the current snapshot while its producer is unconfined, else the one
     /// kept aside when a confined spawn first replaced it (empty if none was kept).
     fn trusted_snapshot(&self) -> &str {
@@ -998,29 +1036,6 @@ fn snapshot_blocks(snapshot: &str) -> Vec<(&str, Vec<u8>)> {
     blocks
 }
 
-/// True for a variable name the dump never carries into a snapshot (the dump's own `grep -v` list plus the credential
-/// denylist). Compared case-insensitively, as the dump's filter is.
-fn is_denied_env_name(name: &[u8]) -> bool {
-    let name = String::from_utf8_lossy(name).to_ascii_uppercase();
-    const DENIED: &[&str] = &[
-        "SUDO_ASKPASS",
-        "FUIGO_ASKPASS",
-        "ELECTRON_RUN_AS_NODE",
-        "SSH_AUTH_SOCK",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "XDG_RUNTIME_DIR",
-        "WAYLAND_DISPLAY",
-        "GPG_TTY",
-        "FUIGO_AGENT",
-    ];
-    name.ends_with("_PROXY")
-        || name.contains("FUIGO_SANDBOX")
-        || DENIED.contains(&name.as_str())
-        || crate::util::shell_env_policy::credential_env_names()
-            .iter()
-            .any(|denied| denied.eq_ignore_ascii_case(&name))
-}
-
 /// r1h3, u46 r2: the env block of a snapshot with every command that is not a plain export of an allowed variable
 /// removed ([`env_command_entries`]). The shell's own dump only ever writes such commands, but a frame is only as
 /// trustworthy as whoever wrote it (a running command can write a complete frame of its own into the channel), so
@@ -1083,9 +1098,6 @@ fn env_block_commands(script: &[u8]) -> Vec<&[u8]> {
     commands
 }
 
-/// One variable an env block exports: its name and value (`None`: exported without one).
-type EnvEntry = (Vec<u8>, Option<Vec<u8>>);
-
 /// u46 r2: one command of an env block read as data, or `None` when it is anything but what `export -p` /
 /// `typeset -xp` print: `declare`/`typeset`/`export`, attribute flags only (no nameref `-n`, array `-a`/`-A`,
 /// function `-f`), then `NAME` or `NAME=value` words with a valid, allowed name (so `NAME+=value`, `eval …` and
@@ -1102,28 +1114,7 @@ fn env_command_entries(command: &[u8]) -> Option<Vec<EnvEntry>> {
     if !matches!(verb.as_slice(), b"declare" | b"typeset" | b"export") {
         return None;
     }
-    let mut entries = Vec::new();
-    for arg in args {
-        if let Some(flags) = arg.strip_prefix(b"-") {
-            let attributes = !flags.is_empty()
-                && flags
-                    .iter()
-                    .all(|b| matches!(b, b'x' | b'r' | b'i' | b'l' | b'u' | b't' | b'g'));
-            if !attributes {
-                return None;
-            }
-            continue;
-        }
-        let (name, value) = match arg.iter().position(|&b| b == b'=') {
-            Some(eq) => (&arg[..eq], Some(arg[eq + 1..].to_vec())),
-            None => (arg.as_slice(), None),
-        };
-        if !is_env_name(name) || is_denied_env_name(name) {
-            return None;
-        }
-        entries.push((name.to_vec(), value));
-    }
-    Some(entries)
+    export_words(args).filter(|entries| entries.iter().all(|(name, _)| !is_denied_env_name(name)))
 }
 
 /// zsh's `export -T NAME name=( word … )` (an exported tied parameter such as `PATH`, also with other attribute
@@ -1153,14 +1144,6 @@ fn zsh_tied_export(command: &[u8]) -> Option<EnvEntry> {
         _ => return None,
     };
     Some((name.to_vec(), Some(words.join(&b':'))))
-}
-
-/// `[A-Za-z_][A-Za-z0-9_]*`.
-fn is_env_name(name: &[u8]) -> bool {
-    name.split_first().is_some_and(|(first, rest)| {
-        (first.is_ascii_alphabetic() || *first == b'_')
-            && rest.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-    })
 }
 
 /// u46 r2: every variable an env block exports, read as data ([`env_command_entries`]).
@@ -1234,15 +1217,19 @@ fn replayed_env_entries(block: &[u8], trusted_block: &[u8], same_trust: bool) ->
 fn env_replay(block: &[u8], trusted_block: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     for (name, value) in replayed_env_entries(block, trusted_block, true) {
-        out.extend_from_slice(b"export ");
-        out.extend_from_slice(&name);
-        if let Some(value) = value {
-            out.push(b'=');
-            push_single_quoted(&mut out, &value);
-        }
-        out.push(b'\n');
+        write_export(&mut out, &name, value.as_deref());
     }
     out
+}
+
+fn write_export(out: &mut Vec<u8>, name: &[u8], value: Option<&[u8]>) {
+    out.extend_from_slice(b"export ");
+    out.extend_from_slice(name);
+    if let Some(value) = value {
+        out.push(b'=');
+        push_single_quoted(out, value);
+    }
+    out.push(b'\n');
 }
 
 /// u46 r3: an option name exactly as the dump spells it: lower case, `[a-z][a-z0-9_-]*` for bash (`set -o` and
@@ -1444,25 +1431,20 @@ fn replay_script_with(
         ShellKind::Zsh => b"builtin unsetopt aliases",
     };
     let mut script = Vec::new();
-    let mut push = |text: &[u8]| {
-        script.extend_from_slice(text);
-        script.push(b'\n');
-    };
     if less_confined && !Replayed::of(shell, latest, &trusted_env, true).same_settings(&replayed) {
         // First, before any definition: nothing replayed can stand in for it yet.
         let mut warn = b"builtin printf '%s\\n' ".to_vec();
         push_single_quoted(&mut warn, SETTINGS_WITHHELD_WARNING.as_bytes());
-        push(&warn);
+        script.extend_from_slice(&warn);
+        script.push(b'\n');
     }
     for (name, value) in &replayed.env {
-        let mut line = b"export ".to_vec();
-        line.extend_from_slice(name);
-        if let Some(value) = value {
-            line.push(b'=');
-            push_single_quoted(&mut line, value);
-        }
-        push(&line);
+        write_export(&mut script, name, value.as_deref());
     }
+    let mut push = |text: &[u8]| {
+        script.extend_from_slice(text);
+        script.push(b'\n');
+    };
     for line in &replayed.options {
         push(line);
     }
@@ -1800,155 +1782,6 @@ impl ShellState {
             exports_of(replayed_env_entries(&trusted_env, &trusted_env, false))
         } else {
             self.restored_exports()
-        }
-    }
-}
-
-/// `script` as shell commands (split at unquoted newlines and `;`), each a list of words with
-/// their quoting removed: `'…'`, `"…"`, `$'…'` and a backslash outside quotes. `None` for a
-/// command that needs more than quote removal (an expansion, a subshell, a redirection); an
-/// unterminated quote ends the read.
-fn shell_commands(script: &[u8]) -> Vec<Option<Vec<Vec<u8>>>> {
-    let mut rest = script;
-    let mut commands = Vec::new();
-    let mut words = Some(Vec::new());
-    let mut word: Option<Vec<u8>> = None;
-    while let Some((&byte, tail)) = rest.split_first() {
-        rest = tail;
-        match byte {
-            b' ' | b'\t' => end_word(&mut word, &mut words),
-            b'\n' | b';' => {
-                end_word(&mut word, &mut words);
-                if words.as_ref().is_none_or(|words| !words.is_empty()) {
-                    commands.push(words.replace(Vec::new()));
-                }
-            }
-            b'\\' => {
-                if let Some((&escaped, tail)) = rest.split_first() {
-                    rest = tail;
-                    if escaped != b'\n' {
-                        word.get_or_insert_with(Vec::new).push(escaped);
-                    }
-                }
-            }
-            b'\'' => {
-                let Some(end) = rest.iter().position(|&b| b == b'\'') else {
-                    return commands;
-                };
-                let (quoted, tail) = rest.split_at(end);
-                word.get_or_insert_with(Vec::new).extend_from_slice(quoted);
-                rest = tail.get(1..).unwrap_or_default();
-            }
-            b'"' | b'$' if byte == b'"' || rest.first() == Some(&b'\'') => {
-                let quoted = word.get_or_insert_with(Vec::new);
-                let read = if byte == b'"' {
-                    double_quoted(rest, quoted)
-                } else {
-                    ansi_c_quoted(rest.get(1..).unwrap_or_default(), quoted)
-                };
-                let Some((tail, readable)) = read else {
-                    return commands;
-                };
-                rest = tail;
-                if !readable {
-                    words = None;
-                }
-            }
-            b'$' | b'`' | b'(' | b')' | b'|' | b'&' | b'<' | b'>' => words = None,
-            other => word.get_or_insert_with(Vec::new).push(other),
-        }
-    }
-    end_word(&mut word, &mut words);
-    if words.as_ref().is_none_or(|words| !words.is_empty()) {
-        commands.push(words);
-    }
-    commands
-}
-
-fn end_word(word: &mut Option<Vec<u8>>, words: &mut Option<Vec<Vec<u8>>>) {
-    if let (Some(word), Some(words)) = (word.take(), words.as_mut()) {
-        words.push(word);
-    }
-}
-
-/// The rest of a `"…"` word into `word`: what follows the closing quote (`None` when there is
-/// none) and whether the word is its text alone. A backslash escapes only `$`, `` ` ``, `"`, `\`
-/// and a newline, as in the shell; an unescaped `$` or `` ` `` is an expansion, not text.
-fn double_quoted<'a>(mut rest: &'a [u8], word: &mut Vec<u8>) -> Option<(&'a [u8], bool)> {
-    let mut readable = true;
-    loop {
-        let (&byte, tail) = rest.split_first()?;
-        rest = tail;
-        match byte {
-            b'"' => return Some((rest, readable)),
-            b'\\' => {
-                let (&escaped, tail) = rest.split_first()?;
-                rest = tail;
-                match escaped {
-                    b'$' | b'`' | b'"' | b'\\' => word.push(escaped),
-                    b'\n' => {}
-                    other => word.extend_from_slice(&[b'\\', other]),
-                }
-            }
-            b'$' | b'`' => readable = false,
-            other => word.push(other),
-        }
-    }
-}
-
-/// The rest of a `$'…'` word into `word` with its escapes decoded: what follows the closing quote
-/// (`None` when there is none) and whether every escape was one this decodes. `\u`, `\c` and the
-/// like are not, and leave the command unread rather than wrong.
-fn ansi_c_quoted<'a>(mut rest: &'a [u8], word: &mut Vec<u8>) -> Option<(&'a [u8], bool)> {
-    let mut readable = true;
-    loop {
-        let (&byte, tail) = rest.split_first()?;
-        rest = tail;
-        if byte == b'\'' {
-            return Some((rest, readable));
-        }
-        if byte != b'\\' {
-            word.push(byte);
-            continue;
-        }
-        let (&escaped, tail) = rest.split_first()?;
-        rest = tail;
-        let decoded = match escaped {
-            b'n' => Some(b'\n'),
-            b't' => Some(b'\t'),
-            b'r' => Some(b'\r'),
-            b'a' => Some(0x07),
-            b'b' => Some(0x08),
-            b'e' | b'E' => Some(0x1b),
-            b'f' => Some(0x0c),
-            b'v' => Some(0x0b),
-            b'\\' | b'\'' | b'"' | b'?' => Some(escaped),
-            b'0'..=b'7' | b'x' => {
-                let (radix, lead) = if escaped == b'x' {
-                    (16, String::new())
-                } else {
-                    (8, char::from(escaped).to_string())
-                };
-                let digits = rest
-                    .iter()
-                    .take_while(|b| char::from(**b).is_digit(radix))
-                    .take(2)
-                    .count();
-                let (more, tail) = rest.split_at(digits);
-                rest = tail;
-                let text: String = lead
-                    .chars()
-                    .chain(more.iter().map(|b| char::from(*b)))
-                    .collect();
-                u32::from_str_radix(&text, radix)
-                    .ok()
-                    .and_then(|value| u8::try_from(value).ok())
-            }
-            _ => None,
-        };
-        match decoded {
-            Some(decoded) => word.push(decoded),
-            None => readable = false,
         }
     }
 }
@@ -3546,6 +3379,77 @@ export -T PATH path=( /a '/b c' )\nexport Q='it'\\''s'\n";
     // u46 r3: one trust rule for all replayed state (env, options, aliases, functions), startup selectors only from
     // an unconfined spawn's state, tracing never replayed in any spelling, multiline aliases read whole.
     // -----------------------------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn hook_exports_are_parsed_not_sourced() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let mut state = state_with(ShellKind::Bash, &[], Default::default());
+        let script = format!(
+            "export BAD=$(touch {0})\neval 'touch {0}'\nexport HTTPS_PROXY=x\nexport LD_PRELOAD='$(id)'\nexport FOO=1\nexport FOO+=2\n",
+            marker.display()
+        );
+        assert!(state.apply_hook_exports(&script));
+        let exports = utf8_exports(&state.snapshot);
+        assert!(exports.contains(&("LD_PRELOAD".into(), "$(id)".into())));
+        assert!(exports.contains(&("FOO".into(), "1".into())));
+        assert_eq!(exports.len(), 2);
+        let (code, _) =
+            run_command(&mut state, r#"[[ $FOO == 1 && $LD_PRELOAD == '$(id)' ]]"#).await;
+        assert_eq!(code, 0);
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn hook_exports_reach_the_next_command_with_sandbox_off() {
+        let mut state = state_with(
+            ShellKind::Bash,
+            &[("ENV_VARS_B64", "export KEEP=1")],
+            Default::default(),
+        );
+        assert!(!state.apply_hook_exports("declare -x H3='two words'\ntypeset -x H4=3"));
+        assert_eq!(
+            run_command(
+                &mut state,
+                r#"[[ $KEEP == 1 && $H3 == 'two words' && $H4 == 3 ]]"#
+            )
+            .await
+            .0,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_exports_under_sandbox_are_not_promoted_to_an_unconfined_spawn() {
+        let mut state = state_with(ShellKind::Bash, &[], sandboxed(&[]));
+        state.apply_hook_exports("export H3=confined");
+        assert!(
+            state
+                .restored_exports_for(&sandboxed(&[]))
+                .iter()
+                .any(|(name, _)| name == "H3")
+        );
+        let (code, stdout) =
+            run_command_under(&mut state, r#"[[ -z ${H3+x} ]]"#, &Default::default()).await;
+        assert_eq!(code, 0);
+        assert!(stdout.contains(SETTINGS_WITHHELD_WARNING));
+    }
+
+    #[tokio::test]
+    async fn hook_unset_removes_an_allowed_name() {
+        let mut state = state_with(
+            ShellKind::Bash,
+            &[("ENV_VARS_B64", "export H3=1")],
+            Default::default(),
+        );
+        state.apply_hook_exports("export H4=2; unset H3 H4");
+        assert_eq!(
+            run_command(&mut state, r#"[[ -z ${H3+x}${H4+x} ]]"#)
+                .await
+                .0,
+            0
+        );
+    }
 
     fn state_with(
         shell: ShellKind,

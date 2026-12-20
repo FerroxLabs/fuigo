@@ -1,4 +1,4 @@
-//! TLS policy for the fuigo CLI: OS roots, Mozilla roots, and opt-in extra roots from `FUIGO_EXTRA_CA_BUNDLE` (fallback: `SSL_CERT_FILE`).
+//! TLS policy for the fuigo CLI: OS roots, Mozilla roots, and opt-in extra roots from `FUIGO_EXTRA_CA_BUNDLE` (fallbacks: `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`).
 //! A bad bundle is logged and skipped, never failing client construction.
 //!
 //! Every client pins rustls: feature unification can otherwise select native-tls, whose untyped errors break the certificate classifier.
@@ -18,12 +18,17 @@ pub mod ip;
 pub mod public_download;
 mod redirect;
 pub mod service_trust;
+pub mod system_proxy;
+#[cfg(feature = "test-net-guard")]
+pub mod test_net_guard;
 
 pub const MAX_EXTRA_CA_BUNDLE_BYTES: u64 = 1024 * 1024;
 
 pub const ENV_FUIGO_EXTRA_CA_BUNDLE: &str = "FUIGO_EXTRA_CA_BUNDLE";
 
 pub const ENV_SSL_CERT_FILE: &str = "SSL_CERT_FILE";
+
+pub const ENV_NODE_EXTRA_CA_CERTS: &str = "NODE_EXTRA_CA_CERTS";
 
 /// ring on Windows ARM64: aws-lc-sys's jitterentropy is miscompiled for that target and overflows the stack on the first TLS handshake (upstream 1.0.32, xai-org/plugin-marketplace#426).
 /// The single `cfg!` that selects the provider; `provider_for` takes it as a value so the choice is unit-tested on every host.
@@ -90,11 +95,12 @@ fn build_with_resolver<R: reqwest::dns::Resolve + 'static>(
     ensure_default_crypto_provider();
     // The egress guard is installed AFTER `configure` so a caller cannot
     // replace it with its own resolver by accident.
-    let mut builder = configure(reqwest::Client::builder().redirect(redirect::credential_policy()))
-        .use_rustls_tls()
-        .tls_built_in_native_certs(false)
-        .tls_built_in_webpki_certs(true)
-        .dns_resolver(resolver);
+    let mut builder =
+        configure(proxy_gate!(reqwest::Client::builder()).redirect(redirect::credential_policy()))
+            .use_rustls_tls()
+            .tls_built_in_native_certs(false)
+            .tls_built_in_webpki_certs(true)
+            .dns_resolver(resolver);
     for cert in shared_reqwest_roots() {
         builder = builder.add_root_certificate(cert);
     }
@@ -107,12 +113,13 @@ pub fn build_blocking_reqwest_client(
     configure: impl Fn(reqwest::blocking::ClientBuilder) -> reqwest::blocking::ClientBuilder,
 ) -> reqwest::Result<reqwest::blocking::Client> {
     ensure_default_crypto_provider();
-    let mut builder =
-        configure(reqwest::blocking::Client::builder().redirect(redirect::credential_policy()))
-            .use_rustls_tls()
-            .tls_built_in_native_certs(false)
-            .tls_built_in_webpki_certs(true)
-            .dns_resolver(egress::resolver());
+    let mut builder = configure(
+        proxy_gate!(reqwest::blocking::Client::builder()).redirect(redirect::credential_policy()),
+    )
+    .use_rustls_tls()
+    .tls_built_in_native_certs(false)
+    .tls_built_in_webpki_certs(true)
+    .dns_resolver(egress::resolver());
     for cert in shared_reqwest_roots() {
         builder = builder.add_root_certificate(cert);
     }
@@ -225,27 +232,30 @@ fn bundle_snapshot() -> &'static BundleSnapshot {
     })
 }
 
-/// `FUIGO_EXTRA_CA_BUNDLE` wins over `SSL_CERT_FILE`; an empty value disables both, since `SSL_CERT_FILE` is often set process-wide (Nix, conda).
+/// `FUIGO_EXTRA_CA_BUNDLE`, then `SSL_CERT_FILE`, then `NODE_EXTRA_CA_CERTS`: one file is loaded.
+/// An empty `FUIGO_EXTRA_CA_BUNDLE` disables all three, since `SSL_CERT_FILE` is often set process-wide (Nix, conda).
 fn configured_ca_bundle() -> Option<(&'static str, std::path::PathBuf)> {
     select_bundle(
         std::env::var_os(ENV_FUIGO_EXTRA_CA_BUNDLE),
         std::env::var_os(ENV_SSL_CERT_FILE),
+        std::env::var_os(ENV_NODE_EXTRA_CA_CERTS),
     )
 }
 
-/// `FUIGO_EXTRA_CA_BUNDLE` wins over `SSL_CERT_FILE`; an empty value disables both, since `SSL_CERT_FILE` is often set process-wide (Nix, conda).
+/// `FUIGO_EXTRA_CA_BUNDLE`, then `SSL_CERT_FILE`, then `NODE_EXTRA_CA_CERTS`: one file is loaded.
+/// An empty `FUIGO_EXTRA_CA_BUNDLE` disables all three, since `SSL_CERT_FILE` is often set process-wide (Nix, conda).
 /// Pure so precedence is unit-tested without touching the process environment.
 fn select_bundle(
     bundle: Option<std::ffi::OsString>,
     ssl: Option<std::ffi::OsString>,
+    node: Option<std::ffi::OsString>,
 ) -> Option<(&'static str, std::path::PathBuf)> {
     match bundle {
         Some(p) if !p.is_empty() => Some((ENV_FUIGO_EXTRA_CA_BUNDLE, p.into())),
         Some(_) => None,
-        None => match ssl {
-            Some(p) if !p.is_empty() => Some((ENV_SSL_CERT_FILE, p.into())),
-            _ => None,
-        },
+        None => [(ENV_SSL_CERT_FILE, ssl), (ENV_NODE_EXTRA_CA_CERTS, node)]
+            .into_iter()
+            .find_map(|(source, path)| path.filter(|p| !p.is_empty()).map(|p| (source, p.into()))),
     }
 }
 

@@ -10,12 +10,12 @@ fn dispatch_confirm_reset_setting_reset_dispatches_set_permission_mode_for_permi
     use crate::views::modal::ResetSettingsResult;
     let mut app = test_app_with_agent();
     // Flip yolo on first (the default is OFF, "ask")
-    let _ = dispatch(Action::SetYoloMode(true), &mut app);
+    let _ = dispatch_confirmed(Action::SetYoloMode(true), &mut app);
     assert!(app.agents[&AgentId(0)].session.is_yolo());
 
     setup_reset_confirm_open(&mut app, "permission_mode");
 
-    let effects = dispatch(
+    let effects = dispatch_confirmed(
         Action::ConfirmResetSetting {
             choice: ResetSettingsResult::Reset,
         },
@@ -88,12 +88,14 @@ fn set_yolo_mode_on_drains_permission_queue_with_allow_once() {
         args_expanded: false,
         desc_scroll: 0,
         subagent_label: None,
-        options_area_height: 0,
+        auto_review: None,
+        painted_rows: vec![],
+        pattern: String::new(),
         options_scroll_offset: 0,
     });
     assert_eq!(agent.permission_queue.len(), 1);
 
-    let _ = dispatch(Action::SetYoloMode(true), &mut app);
+    let _ = dispatch_confirmed(Action::SetYoloMode(true), &mut app);
 
     // Queue is drained.
     assert!(
@@ -221,7 +223,7 @@ fn set_permission_mode_always_approve_blocked_by_policy_pin() {
 fn set_permission_mode_auto_persists_without_yolo() {
     use crate::app::actions::PermissionModeKind;
     let mut app = test_app_with_agent();
-    let effects = dispatch(
+    let effects = dispatch_confirmed(
         Action::SetPermissionMode(PermissionModeKind::Auto),
         &mut app,
     );
@@ -267,48 +269,19 @@ fn set_permission_mode_auto_degrades_to_ask_when_gated_off() {
     );
 }
 
-/// Rollback with an unknown canonical defaults to "ask": more prompts is the safe failure for a corrupt rollback value.
-///
-/// `apply_setting_rollback`'s arm also fires a `tracing::warn!`, but the test does not capture it; only the observable state is pinned.
-#[test]
-fn rollback_permission_mode_unknown_canonical_defaults_to_ask() {
-    use crate::settings::SettingValue;
-    let mut app = test_app_with_agent();
-    // Pre-set to true.
-    let _ = dispatch(Action::SetYoloMode(true), &mut app);
-
-    // Garbage canonical rolls back to "ask" (the safe default).
-    let _ = dispatch(
-        Action::TaskComplete(TaskResult::SettingPersistFailed {
-            key: "permission_mode",
-            rollback_value: SettingValue::Enum("garbage-value"),
-            error: "test-error".into(),
-        }),
-        &mut app,
-    );
-
-    assert!(
-        !app.agents[&AgentId(0)].session.is_yolo(),
-        "unknown canonical → safe default (ask = no auto-approve)",
-    );
-    assert_eq!(app.current_ui.permission_mode.as_deref(), Some("ask"));
-    // The failure toast is the standard `✗ Could not save permission_mode: …` format
-    // Schema corruption and real disk failure currently share that wording; pinned here so a future divergence is intentional
-}
-
 /// Rollback path refreshes open modal snapshots in the same way the success path does.
 /// Mirror of `set_yolo_mode_refreshes_open_modal_snapshots` for the `apply_setting_rollback` entry into `set_yolo_mode_inner`.
 /// Without this, a modal open when a disk write fails shows a stale "always-approve" indicator after the state has rolled back to "ask".
 #[test]
 fn rollback_permission_mode_refreshes_open_modal_snapshots() {
-    use crate::settings::SettingValue;
     use crate::views::modal::ActiveModal;
 
     let mut app = test_app_with_agent();
+    app.current_ui.permission_mode = Some("ask".into());
     // Pre-set yolo=true via the typed setter so the rollback captures real prior state
-    let _ = dispatch(Action::SetYoloMode(true), &mut app);
+    let set = dispatch_confirmed(Action::SetYoloMode(true), &mut app);
     // Open the modal AFTER the optimistic toggle so the open-time snapshot reflects yolo=true
-    let _ = dispatch(Action::OpenSettings, &mut app);
+    let _ = dispatch_confirmed(Action::OpenSettings, &mut app);
     let agent = app.agents.get(&AgentId(0)).unwrap();
     let Some(ActiveModal::Settings { state }) = &agent.active_modal else {
         panic!("expected Settings modal");
@@ -319,12 +292,8 @@ fn rollback_permission_mode_refreshes_open_modal_snapshots() {
     );
 
     // Simulate disk-write failure: rollback to "ask"
-    let _ = dispatch(
-        Action::TaskComplete(TaskResult::SettingPersistFailed {
-            key: "permission_mode",
-            rollback_value: SettingValue::Enum("ask"),
-            error: "test-error".into(),
-        }),
+    let _ = dispatch_confirmed(
+        Action::TaskComplete(mode_save_failed(&set, "test-error")),
         &mut app,
     );
 
@@ -349,11 +318,11 @@ fn set_permission_mode_ask_emits_brand_consistent_toast() {
     use crate::app::actions::PermissionModeKind;
     let mut app = test_app_with_agent();
     // Pre-set to AlwaysApprove so the Ask dispatch is a real transition (avoids the idempotent fast-path)
-    let _ = dispatch(Action::SetYoloMode(true), &mut app);
+    let _ = dispatch_confirmed(Action::SetYoloMode(true), &mut app);
     // Clear toast so we observe the Ask dispatch's fresh toast.
     app.agents.get_mut(&AgentId(0)).unwrap().toast = None;
 
-    let effects = dispatch(Action::SetPermissionMode(PermissionModeKind::Ask), &mut app);
+    let effects = dispatch_confirmed(Action::SetPermissionMode(PermissionModeKind::Ask), &mut app);
 
     assert!(!app.agents[&AgentId(0)].session.is_yolo());
     assert_eq!(app.current_ui.permission_mode.as_deref(), Some("ask"));
@@ -426,27 +395,23 @@ fn set_permission_mode_with_live_yolo_and_no_ui_mirror_rolls_back_to_always_appr
     }
 }
 
-/// `apply_setting_rollback("permission_mode", Enum("default"))`: the rollback arm that preserves the "default" canonical through a failed persist.
+/// A failed save rolls the window back to a "default" canonical it held before (R-112: from the change's snapshot).
 /// Rolling back to "default" must NOT collapse onto "ask" via the inner's bool projection.
 #[test]
 fn rollback_permission_mode_default_canonical_preserves_default() {
-    use crate::settings::SettingValue;
     let mut app = test_app_with_agent();
+    app.current_ui.permission_mode = Some("default".into());
     // Pre-flip to YOLO so the rollback has somewhere to roll back FROM
-    let _ = dispatch(Action::SetYoloMode(true), &mut app);
+    let set = dispatch_confirmed(Action::SetYoloMode(true), &mut app);
     assert!(app.agents[&AgentId(0)].session.is_yolo());
     assert_eq!(
         app.current_ui.permission_mode.as_deref(),
         Some("always-approve"),
     );
 
-    // Simulate disk-write failure with `rollback_value = Enum("default")`
-    let effects = dispatch(
-        Action::TaskComplete(TaskResult::SettingPersistFailed {
-            key: "permission_mode",
-            rollback_value: SettingValue::Enum("default"),
-            error: "simulated".into(),
-        }),
+    // Simulate disk-write failure of the change made from "default"
+    let effects = dispatch_confirmed(
+        Action::TaskComplete(mode_save_failed(&set, "simulated")),
         &mut app,
     );
 
@@ -566,7 +531,9 @@ fn push_bash_allow_always(
         args_expanded: false,
         desc_scroll: 0,
         subagent_label: None,
-        options_area_height: 0,
+        auto_review: None,
+        painted_rows: vec![],
+        pattern: String::new(),
         options_scroll_offset: 0,
     });
     rx

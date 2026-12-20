@@ -344,6 +344,7 @@ pub enum SessionCommand {
         /// verified cron fire); the ACP boundary sends `User` for every client prompt. Mandatory: there is no silent
         /// fallback to a typed prompt. The prompt id is never consulted for authority.
         origin: super::PromptOrigin,
+        peer_terminal: Option<u64>,
         tool_overrides_update: Option<fuigo_sampling_types::ToolOverridesUpdate>,
         respond_to: oneshot::Sender<PromptTurnResult>,
         /// Optional initial-child readiness signal.
@@ -374,6 +375,8 @@ pub enum SessionCommand {
     /// (`submit_peer_message`), the same as `PeerAdmission::Submit`: opt-in, policy, mode and operator are all checked.
     PeerMessage {
         envelope: Box<fuigo_peer::Envelope>,
+        #[allow(private_interfaces)]
+        origin: Option<crate::peer_inbox::xpeer::RemoteMessage>,
         respond_to: oneshot::Sender<crate::session::peer_admission::PeerSubmit>,
         /// Counts this command against the session's in-flight cap until the actor is done with it.
         slot: crate::session::message_delivery::PeerSlot,
@@ -391,6 +394,8 @@ pub enum SessionCommand {
     },
     SetReasoningEffort {
         effort: fuigo_sampling_types::ReasoningEffort,
+        /// The session runs a model that stands in for the saved one, which is kept.
+        stands_in: bool,
         responds_to: oneshot::Sender<Result<acp::ModelId, acp::Error>>,
     },
     SetSessionModel {
@@ -409,12 +414,26 @@ pub enum SessionCommand {
         /// Computed by `MvpAgent` against the new model id.
         /// Per-model remote settings and per-model user TOML overrides then target the right model after a `/model` switch.
         /// The session actor stores this on `compaction.threshold_percent` (which is `Cell<u8>` so it can update without `&mut self`).
-        auto_compact_threshold_percent: u8,
+        auto_compact_threshold: AutoCompactThreshold,
         /// How the switch resolves the session's `/context-window` selection.
         context_window_selection: SwitchContextWindow,
         /// The new model's default window and menu, from the entry the handler resolved.
         supported_context_windows: Vec<std::num::NonZeroU64>,
+        /// An automatic switch (R-109): the debug window override may only lower its window, never raise it.
+        auto: bool,
+        /// R-132: see [`ContextWindowSwitch::origin_auto`].
+        origin_auto: Option<bool>,
         responds_to: oneshot::Sender<Result<acp::ModelId, acp::Error>>,
+    },
+    /// F4 B4: run the `PreModelSwitch` hooks for a switch `apply` is about to make, before it touches the session (the
+    /// zero-turn harness rebuild included). `Err` refuses the switch.
+    PreModelSwitch {
+        switch: ModelSwitchHookInput,
+        responds_to: oneshot::Sender<Result<(), acp::Error>>,
+    },
+    /// F4 B4: the `PostModelSwitch` observers for a switch that was applied.
+    PostModelSwitch {
+        switch: ModelSwitchHookInput,
     },
     /// Zero-turn harness rebuild: build a brand-new `Agent` from the session's `AgentRebuildSpec` and the new `AgentDefinition`.
     /// Re-register MCP tools, swap the live `Agent`, and rewrite the system message in the conversation.
@@ -424,7 +443,7 @@ pub enum SessionCommand {
     /// It only fires while no user message has been sent (`turn_count == 0`).
     RebuildAgentForDefinition {
         definition: fuigo_agent::AgentDefinition,
-        responds_to: oneshot::Sender<Result<(), acp::Error>>,
+        responds_to: oneshot::Sender<Result<Vec<String>, acp::Error>>,
     },
     /// Override the model name and optionally inject extra HTTP headers into the session's sampling config.
     ///
@@ -476,6 +495,10 @@ pub enum SessionCommand {
     FlushMemory {
         respond_to: oneshot::Sender<acp::Result<bool>>,
     },
+    /// R-138 (1): load the saved `last_switch_auto` before a resume's restore switch, which may fail.
+    SetSwitchAuto {
+        auto: bool,
+    },
     /// Auto-approve all permission prompts when `enabled`.
     SetYoloMode {
         enabled: bool,
@@ -483,6 +506,18 @@ pub enum SessionCommand {
     /// Set auto permission mode (LLM classifier for non-fast-path tools).
     SetAutoMode {
         enabled: bool,
+    },
+    /// F3-SNAP-14 (R-93): the effective approval mode, answered after every mode change queued before it was stored.
+    GetPermissionMode {
+        respond_to: oneshot::Sender<&'static str>,
+    },
+    /// F3-SNAP-14 (R-106): the owner's load of a session a foreign load started: run the stored mode.
+    ApplyStoredPermissionMode,
+    /// F3-SNAP-14 (R-106 (2), R-124 (3)): the owner's load of a running session with a command-line mode: run that mode
+    /// (lowering included) and store it.
+    StorePermissionModeFromCli {
+        yolo: bool,
+        auto: bool,
     },
     ResetPermissionState,
     Rewind {
@@ -603,6 +638,13 @@ pub enum SessionCommand {
         elapsed_ms: Option<u64>,
         processed: oneshot::Sender<()>,
     },
+    /// The trust of some folder changed in this process: every resident session but the one that changed it follows the
+    /// verdict of its own folder, with its own seed and plugin set.
+    FolderTrustChanged,
+    /// Re-merge every MCP source (disk, plugins, this actor's own seed, the agent's servers) on the current trust
+    /// verdict, in the actor's own order: a config reload sends this instead of a merge made on the agent thread, so
+    /// it cannot undo a newer seed, removal or untrust.
+    ReloadMcpServers,
     /// Update MCP servers for an existing session (used during reconnect or mid-session via the `fuigo/session/update_mcp_servers` extension method).
     /// This replaces the current MCP server configuration and triggers re-initialization.
     ///
@@ -688,6 +730,7 @@ pub enum SessionCommand {
     },
     McpAuthTrigger {
         server_name: String,
+        request_id: uuid::Uuid,
         respond_to: oneshot::Sender<Result<(), String>>,
     },
     RetryAuthRequiredServers {
@@ -709,6 +752,10 @@ pub enum SessionCommand {
         #[allow(private_interfaces)]
         park: Option<crate::session::quiesce::ParkOp>,
         respond_to: oneshot::Sender<Result<fuigo_tools::types::KillOutcome, String>>,
+    },
+    ControlScheduler {
+        action: crate::extensions::task::SchedulerControl,
+        respond_to: oneshot::Sender<Result<String, String>>,
     },
     DeleteScheduledTask {
         task_id: String,
@@ -781,6 +828,11 @@ pub enum SessionCommand {
         priority: NotificationPriority,
         source: NotificationSource,
     },
+    /// A foreground file fire of `task_id`: its changed paths go to the next turn, whose end ends the task's run.
+    QueueChangedFiles {
+        task_id: String,
+        paths: Vec<String>,
+    },
     /// Drop queued or mid-turn-buffered `MonitorEvent` notifications for a task.
     /// Used when a natural monitor exit already auto-woke via `TaskCompleted`.
     /// Stdout and terminal pipeline events then do not start a second `NotificationDrain` turn for the same completion.
@@ -828,7 +880,7 @@ pub enum SessionCommand {
     /// A missing id, or an id that names the currently-running turn, is a benign no-op.
     EditQueuedPrompt {
         id: String,
-        new_text: String,
+        new_text: crate::extensions::prompt_meta::PromptText,
         editor: Option<String>,
     },
     /// Hold a queued prompt while a client edits it in the composer: skip it as a combine follower **and** block promote while it is the queue front.
@@ -855,7 +907,7 @@ pub enum SessionCommand {
         /// Optional replacement text (client-edited row).
         /// When `Some`, it is interjected INSTEAD of the stored queue text, under the same single version check.
         /// Edit and interject are one atomic op: a stale version no-ops the whole thing, edited text included.
-        new_text: Option<String>,
+        new_text: Option<crate::extensions::prompt_meta::PromptText>,
     },
     Cancel(CancelOptions),
     Shutdown(ShutdownKind),
@@ -954,7 +1006,7 @@ pub enum SessionCommand {
     /// The text is queued in `pending_interjections` and drained at the next safe point in `process_conversation_turn`.
     /// Fire-and-forget: no response channel needed since the command just pushes to a Mutex.
     Interject {
-        text: String,
+        text: crate::extensions::prompt_meta::PromptText,
         /// Client-minted id echoed back on the broadcast `fuigo/session/interjection` so the originating pager can dedup its optimistic local block.
         /// `None` from older clients.
         id: Option<String>,
@@ -973,6 +1025,8 @@ pub enum SessionCommand {
     WorkflowCompletionTurn {
         run_id: String,
         revision: u64,
+        /// The client prompt whose turn launched the run; the completion turn names it as its origin.
+        origin_prompt_id: Option<String>,
     },
     /// Take turn messages from the chat state actor (proxied from mvp_agent).
     TakeTurnMessages {
@@ -1132,6 +1186,16 @@ mod cancel_trigger_tests {
     }
 }
 
+/// The actor resolves the cap against its final window, with the catalog window for uncapped non-interactive sessions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoCompactThreshold {
+    pub(crate) catalog_key: Option<acp::ModelId>,
+    pub(crate) user_percent: bool,
+    pub(crate) auto_compact_threshold_percent: Option<u8>,
+    pub(crate) auto_compact_max_tokens: crate::util::config::AutoCompactCap,
+    pub(crate) model_window: u64,
+}
+
 /// How a model switch resolves the session's context window selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchContextWindow {
@@ -1147,6 +1211,10 @@ pub struct ContextWindowSwitch {
     pub selection: SwitchContextWindow,
     /// The new model's default window and menu.
     pub supported: Vec<std::num::NonZeroU64>,
+    /// An automatic switch: the debug `context_window_override` is capped by the final window (R-109).
+    pub auto: bool,
+    /// R-132: the session's `last_switch_auto` after this switch (the window cap follows it); `None` keeps it.
+    pub origin_auto: Option<bool>,
 }
 impl Default for ContextWindowSwitch {
     /// Keep the session's selection; the new model offers nothing to choose from.
@@ -1154,6 +1222,61 @@ impl Default for ContextWindowSwitch {
         Self {
             selection: SwitchContextWindow::Preserve,
             supported: Vec::new(),
+            auto: false,
+            origin_auto: None,
         }
     }
+}
+
+/// Who asked for a model switch, which decides the hooks it fires (F4 B4; CROSS-PLAN conflict 10).
+/// No `Debug`: the confirm token must never reach a log.
+#[derive(Clone)]
+pub enum ModelSwitchOrigin {
+    /// A user or client request (`session/set_model`): Pre and Post fire. `ask` can be confirmed by resending the
+    /// shell-minted token. `source` is a label only: `"command"`, `"picker"` or `"sdk"`.
+    Client {
+        source: &'static str,
+        confirm_token: Option<uuid::Uuid>,
+    },
+    /// An automatic switch (F1/D failover, W-CLI-07 live fallback): Pre and Post fire, and `ask` is a refusal.
+    Auto,
+    /// Restoring a model the session had (resume, a recovered model): PostModelSwitch only, with `source: "auto"`.
+    /// R-132: `auto` is the saved `last_switch_auto` a resume loads; `None` (a recovered model) keeps the session's.
+    Restore { auto: Option<bool> },
+}
+
+impl ModelSwitchOrigin {
+    /// A client request's origin, from its `_meta`. Only `"command"` and `"picker"` are accepted labels.
+    pub fn from_client_meta(meta: Option<&acp::Meta>) -> Self {
+        let field = |key| meta.and_then(|m| m.get(key)).and_then(|v| v.as_str());
+        let source = match field(crate::acp_error::MODEL_SWITCH_SOURCE_META_KEY) {
+            Some("command") => "command",
+            Some("picker") => "picker",
+            _ => "sdk",
+        };
+        let confirm_token = field(crate::acp_error::MODEL_SWITCH_CONFIRM_META_KEY)
+            .and_then(|token| uuid::Uuid::parse_str(token).ok());
+        Self::Client {
+            source,
+            confirm_token,
+        }
+    }
+
+    /// The hook input's `source`.
+    pub fn source(&self) -> &'static str {
+        match self {
+            Self::Client { source, .. } => source,
+            Self::Auto | Self::Restore { .. } => "auto",
+        }
+    }
+}
+
+/// One model switch, as the switch hooks see it.
+pub struct ModelSwitchHookInput {
+    pub from_model: String,
+    /// The resolved model id the session will run.
+    pub to_model: String,
+    /// The id the request named.
+    pub requested_model: String,
+    pub origin: ModelSwitchOrigin,
 }

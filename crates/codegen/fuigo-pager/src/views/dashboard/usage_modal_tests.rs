@@ -206,3 +206,63 @@ fn usage_modal_renders_billing_error() {
         "{content}"
     );
 }
+
+#[test]
+fn usage_warnings_follow_session_state_and_single_result_boundary() {
+    use crate::scrollback::block::RenderBlock;
+    use crate::views::usage_modal::session_warnings;
+    let mut agent = crate::app::agent_view::test_fixtures::make_agent();
+    for tokens in [10_000, 10_000] {
+        let text = "a".repeat(fuigo_token_estimation::estimate_chars(tokens) as usize);
+        agent
+            .scrollback
+            .push_block(RenderBlock::tool_call_with_details(
+                "tool", "summary", true, text,
+            ));
+    }
+    assert!(session_warnings(&agent).is_empty());
+    agent.session.models.reasoning_effort =
+        Some(fuigo_shell::sampling::types::ReasoningEffort::Max);
+    assert_eq!(session_warnings(&agent).len(), 1);
+    agent
+        .workflow_runs
+        .push(crate::views::workflows::WorkflowRunSnapshot {
+            run_id: "wf-gate".to_owned(),
+            name: "gate".to_owned(),
+            objective: "objective".to_owned(),
+            status: "complete".into(),
+            management_available: true,
+            builtin: false,
+            phases: Vec::new(),
+            current_phase: None,
+            agents: Vec::new(),
+            agent_budget: None,
+            agents_used: 0,
+            agents_reserved: 0,
+            agents_remaining: None,
+            agent_usage_incomplete: false,
+            active_agents: 0,
+            elapsed_ms: 0,
+            received_at: std::time::Instant::now(),
+            pause_message: None,
+            result_summary: None,
+        });
+    assert_eq!(session_warnings(&agent).len(), 2);
+    let text = "a".repeat(fuigo_token_estimation::estimate_chars(10_001) as usize);
+    agent
+        .scrollback
+        .push_block(RenderBlock::tool_call_with_details(
+            "tool", "summary", true, text,
+        ));
+    let mut state = session_less_modal(UsageInfoTab::UsageLimit);
+    assert!(state.warnings.is_empty());
+    state.ctx.session_id = Some("s".into());
+    state.warnings = session_warnings(&agent);
+    assert_eq!(state.warnings.len(), 3);
+    let mut dashboard = DashboardState::new();
+    dashboard.usage_modal = Some(state);
+    let content = render_with_modal(&mut dashboard, Rect::new(0, 0, 100, 30), None);
+    for phrase in ["maximum", "Workflows ran", "10,000"] {
+        assert!(content.contains(phrase));
+    }
+}

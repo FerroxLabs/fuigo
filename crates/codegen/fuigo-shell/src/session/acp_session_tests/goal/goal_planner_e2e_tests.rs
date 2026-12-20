@@ -474,6 +474,7 @@ async fn planner_fork_inherits_parent_model() {
                 ),
                 transient_episode_start: std::cell::Cell::new(None),
                 status_wake: Default::default(),
+                me: std::sync::Weak::new(),
                 goal_role_models: crate::session::GoalRoleModelConfig {
                     planner: crate::agent::config::GoalRoleModelChoice::Explicit(
                         crate::util::config::GoalRoleModel {

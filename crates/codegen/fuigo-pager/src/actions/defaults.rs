@@ -441,7 +441,7 @@ pub(super) fn default_actions(
             hint_key_display: None,
             requires_confirmation: false,
             long_help: Some(
-                "Rewinds the conversation to an earlier turn, discarding later turns, and restores the files Fuigo's file tools changed after that turn (shell-command and outside edits are not tracked).\nPick a turn from the list; a running turn is offered for cancel first. When Confirm before rewind is on (default), each pick asks Yes (conversation and files) / Yes, conversation only / Yes, files only / Yes, and don't ask again / No. Files you changed since Fuigo's edit are listed and never overwritten unless you choose to. Picking \"Yes, and don't ask again\" turns the setting off in /settings.\nDestructive: later turns are dropped.\nAlso reachable idle with an empty prompt via Esc Esc (within 800ms), same as `/rewind`.",
+                "Rewinds the conversation to an earlier turn, discarding later turns, and restores the files changed after that turn: those Fuigo's file tools changed, and, in a git repository with shell snapshots on, those its commands changed (a file whose earlier state Fuigo could not read is listed and left as it is; edits made outside Fuigo are not tracked).\nPick a turn from the list; a running turn is offered for cancel first. When Confirm before rewind is on (default), each pick asks Yes (conversation and files) / Yes, conversation only / Yes, files only / Yes, and don't ask again / No. Files you changed since Fuigo's edit are listed and never overwritten unless you choose to. Picking \"Yes, and don't ask again\" turns the setting off in /settings.\nDestructive: later turns are dropped.\nAlso reachable idle with an empty prompt via Esc Esc (within 800ms), same as `/rewind`.",
             ),
         },
         ActionDef {
@@ -1025,27 +1025,31 @@ pub(super) fn default_actions(
             id: ActionId::DashboardReorderUp,
             label: "reorder up",
             description: "Reorder agent up",
-            default_key: key!(Up, SHIFT),
+            default_key: key!(Up, ALT | SHIFT),
             alt_keys: vec![],
             category: Category::Dashboard,
             context: When::DashboardFocused,
             hint_priority: None,
-            hint_key_display: Some("Shift+\u{2191}"),
+            hint_key_display: Some("Alt+Shift+\u{2191}"),
             requires_confirmation: false,
-            long_help: None,
+            long_help: Some(
+                "Moves the selected agent up inside its group.\nShift+\u{2191} and Shift+\u{2193} jump from group to group instead.",
+            ),
         },
         ActionDef {
             id: ActionId::DashboardReorderDown,
             label: "reorder down",
             description: "Reorder agent down",
-            default_key: key!(Down, SHIFT),
+            default_key: key!(Down, ALT | SHIFT),
             alt_keys: vec![],
             category: Category::Dashboard,
             context: When::DashboardFocused,
             hint_priority: None,
-            hint_key_display: None,
+            hint_key_display: Some("Alt+Shift+\u{2193}"),
             requires_confirmation: false,
-            long_help: None,
+            long_help: Some(
+                "Moves the selected agent down inside its group.\nShift+\u{2191} and Shift+\u{2193} jump from group to group instead.",
+            ),
         },
         ActionDef {
             id: ActionId::DashboardShortcutsHelp,
@@ -1135,14 +1139,14 @@ pub(super) fn default_actions(
             label: "worktree",
             description: "Toggle worktree mode for new agents",
             default_key: key!('w', CONTROL),
-            alt_keys: vec![],
+            alt_keys: vec![key!('w', ALT)],
             category: Category::Dashboard,
             context: When::DashboardFocused,
             hint_priority: None,
             hint_key_display: Some("Ctrl+w"),
             requires_confirmation: false,
             long_help: Some(
-                "Arms the next dashboard-dispatched agent to spawn in a fresh git worktree, isolating its work on a separate checkout.\nOnly applies when the working directory is a git repo.\nAffects newly dispatched agents, not ones already running.",
+                "With text in the input box, Ctrl+w deletes a word and Alt+w still toggles.\nArms the next dashboard-dispatched agent to spawn in a fresh git worktree, isolating its work on a separate checkout.\nOnly applies when the working directory is a git repo.\nAffects newly dispatched agents, not ones already running.",
             ),
         },
         // Session overlay (attaching to an agent from the dashboard) bindings
@@ -1190,7 +1194,8 @@ pub(super) fn default_actions(
             label: "next session",
             description: "Next session",
             default_key: key!(']', CONTROL),
-            alt_keys: vec![],
+            // Ctrl+] is byte 0x1d, which the decoder reads as Ctrl+5
+            alt_keys: vec![key!('5', CONTROL)],
             category: Category::Dashboard,
             context: When::DashboardOverlay,
             hint_priority: None,
@@ -1230,4 +1235,22 @@ pub(super) fn default_actions(
     }
 
     actions
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::actions::{ActionId, ActionRegistry};
+    use crate::key;
+
+    /// W-TUI-98: Ctrl+] is byte 0x1d, which the decoder reads as Ctrl+5 (the CSI-u form `53;5u` is the same key).
+    #[test]
+    fn next_session_answers_ctrl_5_as_well_as_ctrl_bracket() {
+        let registry = ActionRegistry::defaults();
+        for key in [key!(']', CONTROL), key!('5', CONTROL)] {
+            assert!(
+                registry.matches_id(ActionId::DashboardOverlayNext, &key.to_key_event()),
+                "{key:?} must switch to the next session"
+            );
+        }
+    }
 }

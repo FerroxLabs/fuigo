@@ -14,6 +14,8 @@ use std::process::Command;
 const SCENARIO_ENV: &str = "P158_BUS_E2E";
 const WORKSPACE_ENV: &str = "P158_BUS_E2E_WORKSPACE";
 const REQUIRE_ENV: &str = "SANDBOX_E2E_REQUIRE_ENFORCEMENT";
+/// W-SEC-19: the socket a symlinked bus endpoint names, which must be unreachable too.
+const TARGET_ENV: &str = "P158_BUS_E2E_TARGET";
 
 fn bus_sockets() -> Vec<PathBuf> {
     // SAFETY: getuid is always safe.
@@ -29,6 +31,7 @@ fn bus_sockets() -> Vec<PathBuf> {
         PathBuf::from(format!("/run/user/{uid}/systemd/private")),
     ];
     sockets.extend(named);
+    sockets.extend(std::env::var_os(TARGET_ENV).map(PathBuf::from));
     sockets
 }
 
@@ -127,7 +130,21 @@ fn subprocess_entry() {
 }
 
 fn run_child(ws: &Path, home: &Path, fuigo: &Path, bus: &Path) -> (bool, String) {
-    let output = Command::new(std::env::current_exe().unwrap())
+    run_child_with_target(ws, home, fuigo, bus, None)
+}
+
+fn run_child_with_target(
+    ws: &Path,
+    home: &Path,
+    fuigo: &Path,
+    bus: &Path,
+    target: Option<&Path>,
+) -> (bool, String) {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    if let Some(target) = target {
+        command.env(TARGET_ENV, target);
+    }
+    let output = command
         .env(
             "DBUS_SESSION_BUS_ADDRESS",
             format!("unix:path={}", bus.display()),
@@ -174,5 +191,37 @@ fn p158_workspace_profile_cannot_reach_dbus_or_systemd_sockets() {
     assert!(
         stderr.contains("OK: p158 bus scenario passed"),
         "missing pass marker\nstderr: {stderr}"
+    );
+}
+
+/// W-SEC-19 (OrbStack, Docker Desktop): a runtime socket endpoint that is a symlink no longer refuses the sandbox;
+/// the link and the socket it names are both masked, so connecting to the target from inside fails.
+#[test]
+fn w_sec_19_symlinked_bus_endpoint_masks_link_and_target() {
+    if skip_if_enforcement_unavailable() {
+        return;
+    }
+    let home = unique_temp_dir("home");
+    let fuigo = unique_temp_dir("fuigo");
+    let ws = unique_temp_dir("ws");
+    let bus_dir = unique_temp_dir("bus");
+    fs::write(fuigo.join(fuigo_config::SANDBOX_CONFIG_FILENAME), "").unwrap();
+    let target = bus_dir.join("real-bus");
+    let listener = std::os::unix::net::UnixListener::bind(&target).expect("bind target socket");
+    let link = bus_dir.join("session-bus");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(
+        UnixStream::connect(&link).is_ok(),
+        "the linked bus must be reachable outside"
+    );
+    let (ok, stderr) = run_child_with_target(&ws, &home, &fuigo, &link, Some(&target));
+    drop(listener);
+    for dir in [&home, &fuigo, &ws, &bus_dir] {
+        let _ = fs::remove_dir_all(dir);
+    }
+    assert!(ok, "linked bus scenario failed\nstderr: {stderr}");
+    assert!(
+        stderr.contains(&format!("OK: {} unreachable", target.display())),
+        "the target socket was not checked\nstderr: {stderr}"
     );
 }

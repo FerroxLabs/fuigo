@@ -157,7 +157,7 @@ async fn rewind_killed_at(
     });
     let undo = rig
         .adapter
-        .rewrite_rewind_points_holding(&rig.info, rewrite, conversation)
+        .rewrite_rewind_points_holding(&rig.info, rewrite, vec![], conversation)
         .await
         .expect("the swap");
     assert!(
@@ -331,7 +331,12 @@ async fn killed_after_the_swap_the_saved_file_history_is_put_back() {
         .unwrap();
     let undo = rig
         .adapter
-        .rewrite_rewind_points_holding(&rig.info, RewindPointsRewrite::TruncateFrom(1), None)
+        .rewrite_rewind_points_holding(
+            &rig.info,
+            RewindPointsRewrite::TruncateFrom(1),
+            vec![],
+            None,
+        )
         .await;
     let undo = undo.expect("the rewind runs again");
     rig.adapter
@@ -836,6 +841,7 @@ fn the_conversation_saved_without_the_swap_is_ambiguous() {
         chat_after: Some(ContentFingerprint::of(&saved)),
         marker_created_at: Some(MARKER_AT.into()),
         updates_len: Some(0),
+        rewound: vec![],
     };
     let quiet = Some(Transcript::default());
     let marked = Some(Transcript {
@@ -1354,6 +1360,7 @@ async fn a_rewind_does_not_read_its_journal_through_a_link() {
         .rewrite_rewind_points_holding(
             &rig.info,
             RewindPointsRewrite::TruncateFrom(1),
+            vec![],
             conversation,
         )
         .await;
@@ -1445,7 +1452,12 @@ async fn c8_the_rewind_journal_goes_through_the_writer() {
     other.try_lock().unwrap();
     let refused = rig
         .adapter
-        .rewrite_rewind_points_holding(&rig.info, RewindPointsRewrite::TruncateFrom(1), None)
+        .rewrite_rewind_points_holding(
+            &rig.info,
+            RewindPointsRewrite::TruncateFrom(1),
+            vec![],
+            None,
+        )
         .await;
     other.unlock().unwrap();
     drop(other);
@@ -1460,4 +1472,121 @@ async fn c8_the_rewind_journal_goes_through_the_writer() {
         "the journal or the copy was written outside the writer"
     );
     assert_eq!(std::fs::read(&rig.points).unwrap(), points_before);
+}
+
+/// R-65 (1): a journal written before the rewind's identities were recorded (no `rewound` key) reads as it did, and
+/// one with them keeps them; the version is unchanged, so both kinds are read.
+#[test]
+fn a_journal_without_the_rewound_identities_reads_as_before() {
+    use fuigo_workspace::session::file_state::RewoundIdentity;
+    let mut journal = RewindJournal {
+        version: 1,
+        rewrite: RewindPointsRewrite::TruncateFrom(1),
+        points_before: ContentFingerprint::of(b"a\nb\n"),
+        points_written: ContentFingerprint::of(b"a\n"),
+        chat_before: None,
+        chat_after: None,
+        marker_created_at: None,
+        updates_len: Some(0),
+        rewound: vec![],
+    };
+    let old = journal.to_bytes().unwrap();
+    assert!(
+        !String::from_utf8_lossy(&old).contains("rewound"),
+        "{old:?}"
+    );
+    assert_eq!(RewindJournal::parse(&old), Some(journal.clone()));
+    journal.rewound = vec![
+        serde_json::from_str::<RewoundIdentity>(
+            r#"{"path":"a.txt","identity":{"object":{"dev":1,"ino":2,"link":false}}}"#,
+        )
+        .unwrap(),
+    ];
+    assert_eq!(
+        RewindJournal::parse(&journal.to_bytes().unwrap()),
+        Some(journal)
+    );
+}
+
+/// R-65 (1): a rewind whose conversation could not be saved puts `rewind_points.jsonl` back with what it wrote recorded
+/// on the rows, and Fuigo stops before removing the copy and the journal. The load sees that put-back as done: no row
+/// comes back twice, the recorded identities stay, and the leftovers go.
+#[tokio::test]
+async fn killed_after_a_put_back_that_kept_the_rewound_identities() {
+    use fuigo_workspace::session::file_state::RewoundIdentity;
+    let rig = rig("r65-put-back").await;
+    let row = |i: usize, ino: u64| {
+        format!(
+            r#"{{"prompt_index":{i},"created_at":"2026-12-09T00:00:00Z","file_snapshots":{{"a.txt":{{"path":"a.txt","content":"v{i}","captured_at":"2026-12-09T00:00:00Z","identity":{{"object":{{"dev":1,"ino":{ino},"link":false}}}}}}}}}}"#
+        )
+    };
+    let rows: String = (0..4).map(|i| row(i, 1) + "\n").collect();
+    std::fs::write(&rig.points, &rows).unwrap();
+    let rewound: Vec<RewoundIdentity> = vec![
+        serde_json::from_str(
+            r#"{"path":"a.txt","identity":{"object":{"dev":1,"ino":2,"link":false}}}"#,
+        )
+        .unwrap(),
+    ];
+    let lock = rig
+        .adapter
+        .lock_rewind_points_rewrite(&rig.info)
+        .await
+        .unwrap();
+    let saved: Vec<ConversationItem> = rig.before.iter().take(3).cloned().collect();
+    let undo = rig
+        .adapter
+        .rewrite_rewind_points_holding(
+            &rig.info,
+            RewindPointsRewrite::TruncateFrom(1),
+            rewound,
+            Some(RewindConversation {
+                after: ContentFingerprint::of_jsonl(&saved).unwrap(),
+                marker_created_at: MARKER_AT.into(),
+            }),
+        )
+        .await
+        .unwrap();
+    let (copy, journal) = (
+        std::fs::read(&rig.copy).unwrap(),
+        std::fs::read(&rig.journal).unwrap(),
+    );
+    rig.adapter
+        .end_rewind_points_rewrite(&rig.info, undo, true)
+        .await
+        .unwrap();
+    std::fs::write(&rig.copy, copy).unwrap();
+    std::fs::write(&rig.journal, journal).unwrap();
+    drop(lock);
+    let put_back = std::fs::read_to_string(&rig.points).unwrap();
+    let inos = |text: &str| -> Vec<u64> {
+        text.lines()
+            .map(|line| {
+                match serde_json::from_str::<RewindPoint>(line)
+                    .unwrap()
+                    .file_snapshots[&fuigo_workspace::session::file_state::FlexiblePath::Relative(
+                    "a.txt".to_owned().try_into().unwrap(),
+                )]
+                    .identity
+                {
+                    Some(fuigo_workspace::session::file_state::FileIdentity::Object {
+                        ino,
+                        ..
+                    }) => ino,
+                    other => panic!("{other:?}"),
+                }
+            })
+            .collect()
+    };
+    assert_eq!(
+        inos(&put_back),
+        vec![2; 4],
+        "fixture: the put-back records what the rewind wrote"
+    );
+
+    let notice = rig.adapter.reconcile_interrupted_rewind(&rig.info).await;
+    assert!(notice.is_some());
+    assert_eq!(point_indexes(&rig.points), vec![0, 1, 2, 3]);
+    assert_eq!(std::fs::read_to_string(&rig.points).unwrap(), put_back);
+    assert_eq!(leftovers(&rig), (false, false));
 }

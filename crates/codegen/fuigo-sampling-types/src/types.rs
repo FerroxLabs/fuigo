@@ -98,6 +98,9 @@ pub struct ChatCompletionRequest {
     pub response_format: Option<crate::rs::ResponseFormat>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Set by the sampler, which knows the destination: strict providers refuse the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
 
     /// custom headers
     #[serde(skip)]
@@ -139,6 +142,7 @@ impl ChatCompletionRequest {
             search_parameters: None,
             response_format: None,
             reasoning_effort: None,
+            prompt_cache_key: None,
             x_fuigo_conv_id: None,
             x_fuigo_req_id: None,
             x_fuigo_session_id: None,
@@ -166,6 +170,7 @@ impl ChatCompletionRequest {
             search_parameters: None,
             response_format: None,
             reasoning_effort: None,
+            prompt_cache_key: None,
             x_fuigo_conv_id: None,
             x_fuigo_req_id: None,
             x_fuigo_session_id: None,
@@ -1208,7 +1213,8 @@ impl ApiBackend {
         matches!(self, Self::ChatCompletions | Self::Responses)
     }
 
-    /// Whether [`ConversationRequest::prompt_cache_key`] reaches the wire. Only the Responses mapping sends it, so a key set elsewhere is inert.
+    /// Whether [`ConversationRequest::prompt_cache_key`] reaches the wire at every host. Only the Responses mapping sends it.
+    /// On Chat Completions the sampler sends the conversation id under that name to the hosts that take it.
     ///
     /// [`ConversationRequest::prompt_cache_key`]: crate::conversation::ConversationRequest::prompt_cache_key
     pub fn forwards_prompt_cache_key(&self) -> bool {
@@ -1225,6 +1231,55 @@ impl ApiBackend {
     }
 }
 
+/// How long a provider keeps a cached prompt prefix (`[model.<id>] prompt_cache_ttl`). Unset sends no field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PromptCacheTtl {
+    #[serde(rename = "5m")]
+    M5,
+    #[serde(rename = "1h")]
+    H1,
+    #[serde(rename = "in_memory")]
+    InMemory,
+    #[serde(rename = "24h")]
+    H24,
+}
+
+impl PromptCacheTtl {
+    /// `cache_control.ttl` on the Messages API; `None` for a value that API does not take.
+    pub fn to_messages_api(self) -> Option<&'static str> {
+        match self {
+            Self::M5 => Some("5m"),
+            Self::H1 => Some("1h"),
+            Self::InMemory | Self::H24 => None,
+        }
+    }
+
+    /// `prompt_cache_retention` on the Responses API; `None` for a value that API does not take.
+    pub fn to_responses_api(self) -> Option<crate::rs::PromptCacheRetention> {
+        match self {
+            Self::InMemory => Some(crate::rs::PromptCacheRetention::InMemory),
+            Self::H24 => Some(crate::rs::PromptCacheRetention::Hours24),
+            Self::M5 | Self::H1 => None,
+        }
+    }
+
+    /// Why this value has no effect on `backend`, naming what it does take; `None` when it is sent.
+    pub fn unsupported_reason(self, backend: &ApiBackend) -> Option<&'static str> {
+        match backend {
+            ApiBackend::Messages if self.to_messages_api().is_none() => {
+                Some("the messages backend accepts \"5m\" or \"1h\"; no cache lifetime is sent")
+            }
+            ApiBackend::Responses if self.to_responses_api().is_none() => Some(
+                "the responses backend accepts \"in_memory\" or \"24h\"; no cache lifetime is sent",
+            ),
+            ApiBackend::ChatCompletions => {
+                Some("the chat_completions backend has no cache lifetime; nothing is sent")
+            }
+            ApiBackend::Messages | ApiBackend::Responses => None,
+        }
+    }
+}
+
 /// Sampling client configuration (API key excluded; that stays in the client).
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SamplingConfig {
@@ -1232,6 +1287,9 @@ pub struct SamplingConfig {
     /// Local directory containing the mTLS client identity for this model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtls_cert_dir: Option<std::path::PathBuf>,
+    /// Prompt-cache lifetime of this model entry; a model switch replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_ttl: Option<PromptCacheTtl>,
     pub model: String,
     pub max_completion_tokens: Option<u32>,
     pub temperature: Option<f32>,
@@ -1277,6 +1335,7 @@ impl std::fmt::Debug for SamplingConfig {
         let Self {
             base_url,
             mtls_cert_dir,
+            prompt_cache_ttl,
             model,
             max_completion_tokens,
             temperature,
@@ -1296,6 +1355,7 @@ impl std::fmt::Debug for SamplingConfig {
         f.debug_struct("SamplingConfig")
             .field("base_url", &fuigo_auth::redact_url(base_url))
             .field("mtls_cert_dir", mtls_cert_dir)
+            .field("prompt_cache_ttl", prompt_cache_ttl)
             .field("model", model)
             .field("max_completion_tokens", max_completion_tokens)
             .field("temperature", temperature)
@@ -1334,6 +1394,7 @@ impl Default for SamplingConfig {
         Self {
             base_url: String::new(),
             mtls_cert_dir: None,
+            prompt_cache_ttl: None,
             model: String::new(),
             max_completion_tokens: None,
             temperature: None,
@@ -1359,6 +1420,8 @@ impl Default for SamplingConfig {
 /// It mirrors the header fields on `ChatCompletionRequest`.
 #[derive(Debug, Clone, Default)]
 pub struct CreateResponseWrapper {
+    /// Carried from the caller's estimate, never serialized.
+    pub input_estimate_and_window: Option<(u64, u64)>,
     /// The inner Responses API request.
     pub inner: crate::rs::CreateResponse,
 
@@ -1391,6 +1454,7 @@ impl CreateResponseWrapper {
     pub fn new(inner: crate::rs::CreateResponse) -> Self {
         Self {
             inner,
+            input_estimate_and_window: None,
             x_fuigo_conv_id: None,
             x_fuigo_req_id: None,
             x_fuigo_session_id: None,

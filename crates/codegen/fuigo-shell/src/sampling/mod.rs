@@ -10,7 +10,9 @@ pub use self::error::{ResponseModelMetadata, Result, SamplingError};
 pub use self::types::*;
 pub use fuigo_sampler::ApiBackend;
 pub use fuigo_sampler::SamplingClient as Client;
+pub use fuigo_sampler::client::install_openrouter_attribution;
 pub use fuigo_sampler::execution_budget;
+pub use fuigo_sampling_types::limit::{LimitHit, LimitKind};
 
 // Re-export async-openai Responses API types under `rs` namespace
 pub use async_openai::types::responses as rs;

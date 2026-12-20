@@ -336,7 +336,10 @@ async fn normalize_one_in(
         Err(e) => return fail(index, format!("base64 decode: {e}")),
     };
     use fuigo_tools::util::image_validate as iv;
-    let (img, raw_bytes) = if iv::needs_endpoint_transcode(&raw_bytes) {
+    // `decoded_once`: the transcode below already ran a full pixel decode (W-TUI-92)
+    let (img, raw_bytes, decoded_once) = if iv::needs_endpoint_transcode(&raw_bytes) {
+        #[cfg(test)]
+        tests::note_full_decode(&raw_bytes);
         let png = match run_blocking(move || match iv::transcode_to_endpoint_png(&raw_bytes) {
             Some(r) => r.map_err(|e| NormalizeError(format!("non-native image transcode: {e}"))),
             None => Err(NormalizeError(
@@ -355,14 +358,14 @@ async fn normalize_one_in(
         .uri(img.uri.clone())
         .annotations(img.annotations.clone())
         .meta(img.meta.clone());
-        (converted, png)
+        (converted, png, true)
     } else {
-        (img, raw_bytes)
+        (img, raw_bytes, false)
     };
     let harness = HarnessVariant::from_is_cursor(is_cursor);
     let entry_res = cache
         .get_or_try_insert_with(raw_bytes, harness, move |bytes| {
-            compute_normalized(bytes, harness, index)
+            compute_normalized(bytes, harness, index, decoded_once)
         })
         .await;
     match entry_res {
@@ -392,9 +395,10 @@ async fn compute_normalized(
     raw_bytes: Vec<u8>,
     harness: HarnessVariant,
     index: usize,
+    decoded_once: bool,
 ) -> Result<NormalizedEntry, NormalizeError> {
     let params = params_for(harness);
-    run_blocking(move || compute_normalized_blocking(raw_bytes, params, index)).await
+    run_blocking(move || compute_normalized_blocking(raw_bytes, params, index, decoded_once)).await
 }
 /// `params` widens to `&'static ReEncodeParams` (instead of `HarnessVariant`).
 /// Tests can then inject `max_bytes = 0` to drive the `ReEncodingOversized` branch.
@@ -402,6 +406,7 @@ fn compute_normalized_blocking(
     raw_bytes: Vec<u8>,
     params: &'static ReEncodeParams,
     index: usize,
+    decoded_once: bool,
 ) -> Result<NormalizedEntry, NormalizeError> {
     let original_bytes = raw_bytes.len();
     let (orig_w, orig_h, orig_mime) =
@@ -430,8 +435,14 @@ fn compute_normalized_blocking(
     let needs_orientation = fuigo_tools::util::image_compress::exif_orientation(&raw_bytes)
         != image::metadata::Orientation::NoTransforms;
     if !exceeded_size && !exceeded_dimensions && !needs_orientation {
-        if let Err(e) = fuigo_tools::util::image_validate::validate_image_bytes(&raw_bytes) {
-            return Err(NormalizeError(format!("integrity check failed: {e}")));
+        // A transcoded image was fully decoded to make these PNG bytes; the header probe and the structural
+        // completeness check above still ran, so the pixel-decode integrity check is reused, not skipped
+        if !decoded_once {
+            #[cfg(test)]
+            tests::note_full_decode(&raw_bytes);
+            if let Err(e) = fuigo_tools::util::image_validate::validate_image_bytes(&raw_bytes) {
+                return Err(NormalizeError(format!("integrity check failed: {e}")));
+            }
         }
         return Ok(NormalizedEntry::Unchanged {
             bytes: Bytes::from(raw_bytes),
@@ -443,6 +454,8 @@ fn compute_normalized_blocking(
             "image {orig_w}x{orig_h} exceeds {MAX_DECODE_PIXELS} px decode limit",
         )));
     }
+    #[cfg(test)]
+    tests::note_full_decode(&raw_bytes);
     let decoded = fuigo_tools::util::image_compress::decode_oriented(&raw_bytes)
         .map_err(|e| NormalizeError(format!("decode: {e}")))?;
     let (buf, new_w, new_h, mime) = match re_encode_under_limit(&decoded, params) {

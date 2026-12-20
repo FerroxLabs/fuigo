@@ -632,7 +632,8 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
                         ensure_parent_dirs(path)
                             .await
                             .map_err(|e| (idx, e.to_string()))?;
-                        fs.write_file(path, content.as_bytes())
+                        let identity = fs
+                            .write_file_identity(path, content.as_bytes())
                             .await
                             .map_err(|e| (idx, e.to_string()))?;
 
@@ -642,6 +643,7 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
                             content: content.clone(),
                             previous_content: prior.previous_content(),
                             is_new_file: prior.is_new_file(),
+                            identity,
                         });
 
                         file_results.push(ApplyPatchFileResult {
@@ -666,6 +668,8 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
                             content: String::new(),
                             previous_content: original_content.clone(),
                             is_new_file: false,
+                            // The delete itself left nothing (R-45 (c)): never a later look that a command could race.
+                            identity: Some(crate::notification::types::FileIdentity::deleted()),
                         });
 
                         file_results.push(ApplyPatchFileResult {
@@ -681,7 +685,8 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
                         original_content,
                         new_content,
                     } => {
-                        fs.write_file(path, new_content.as_bytes())
+                        let identity = fs
+                            .write_file_identity(path, new_content.as_bytes())
                             .await
                             .map_err(|e| (idx, e.to_string()))?;
 
@@ -691,6 +696,7 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
                             content: new_content.clone(),
                             previous_content: Some(original_content.clone()),
                             is_new_file: false,
+                            identity,
                         });
 
                         file_results.push(ApplyPatchFileResult {
@@ -712,7 +718,8 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
                         ensure_parent_dirs(dest_path)
                             .await
                             .map_err(|e| (idx, e.to_string()))?;
-                        fs.write_file(dest_path, new_content.as_bytes())
+                        let identity = fs
+                            .write_file_identity(dest_path, new_content.as_bytes())
                             .await
                             .map_err(|e| (idx, e.to_string()))?;
                         fs.delete_file(source_path)
@@ -726,6 +733,7 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
                             content: new_content.clone(),
                             previous_content: dest_prior.previous_content(),
                             is_new_file: dest_prior.is_new_file(),
+                            identity,
                         });
                         // Notify source (deleted).
                         notification_handle.send_file_written(FileWritten {
@@ -734,6 +742,7 @@ impl fuigo_tool_runtime::Tool for ApplyPatchTool {
                             content: String::new(),
                             previous_content: Some(original_content.clone()),
                             is_new_file: false,
+                            identity: Some(crate::notification::types::FileIdentity::deleted()),
                         });
 
                         file_results.push(ApplyPatchFileResult {
@@ -1174,6 +1183,48 @@ mod tests {
             }
         }
         out
+    }
+
+    /// R-65 (3), Fable R4 M5: every path apply_patch writes reports what the write left there (an update, an add, a
+    /// move's destination), and a delete and a move's source report it absent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_written_path_reports_what_it_left_there() {
+        let tmp = TempDir::new().unwrap();
+        for (name, body) in [("u.txt", "old\n"), ("d.txt", "gone\n"), ("m.txt", "move\n")] {
+            std::fs::write(tmp.path().join(name), body).unwrap();
+        }
+        let (shared, mut rx) = resources_with_channel(tmp.path());
+        let patch = wrap_patch(
+            "*** Update File: u.txt\n@@\n-old\n+new\n*** Add File: a.txt\n+added\n*** Delete File: d.txt\n\
+             *** Update File: m.txt\n*** Move to: moved.txt\n@@\n-move\n+moved",
+        );
+        let result =
+            fuigo_tool_runtime::Tool::run(&ApplyPatchTool, test_ctx(shared), make_input(&patch))
+                .await
+                .unwrap();
+        assert!(
+            matches!(result, ApplyPatchOutput::Success { .. }),
+            "{result:?}"
+        );
+        let w = written(&mut rx);
+        let mut names: Vec<String> = w
+            .iter()
+            .map(|w| {
+                w.absolute_path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a.txt", "d.txt", "m.txt", "moved.txt", "u.txt"]);
+        for w in &w {
+            let now = crate::notification::types::FileIdentity::of(&w.absolute_path);
+            assert!(w.identity.is_some(), "{w:?}");
+            assert_eq!(w.identity, now, "{}", w.absolute_path.display());
+        }
     }
 
     #[tokio::test]

@@ -296,7 +296,7 @@ async fn materialization_consumes_pinned_id_after_concurrent_rename() {
 }
 
 /// A local-only ctx with the pin already recorded: in production `resume_target_pinned` maps to `PinnedPreSandbox`.
-fn pinned_local_ctx() -> crate::app::session_startup::MaterializeCtx {
+fn pinned_local_ctx() -> crate::app::session_startup::MaterializeCtx<'static> {
     crate::app::session_startup::MaterializeCtx {
         has_worktree: false,
         allow_remote_restore: false,
@@ -674,4 +674,125 @@ async fn resume_title_miss_is_reported_locally_without_remote_restore() {
             "a local miss must not mention {remote_word:?}: {msg}"
         );
     }
+}
+
+#[serial_test::serial(FUIGO_HOME)]
+#[tokio::test]
+async fn resume_minus_one_equals_continue_selection() {
+    use crate::app::cli::PagerArgs;
+    use crate::app::session_startup::{
+        MaterializeCtx, MaterializedStartup, materialize_startup_for_cwd,
+    };
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let mut fx = FuigoHomeFixture::new();
+    let cwd = fx.cwd_str();
+    fx.write_summary(&cwd, "interactive", serde_json::json!({}));
+    fx.write_summary(
+        &cwd,
+        "batch",
+        serde_json::json!({
+            "session_kind": "headless", "updated_at": "2026-07-02T00:00:00Z"
+        }),
+    );
+    fx.write_summary(
+        &cwd,
+        "hidden",
+        serde_json::json!({
+            "hidden": true, "updated_at": "2026-07-03T00:00:00Z"
+        }),
+    );
+    fx.write_summary(
+        &cwd,
+        "husk",
+        serde_json::json!({
+            "num_messages": 0, "session_summary": "", "updated_at": "2026-07-04T00:00:00Z"
+        }),
+    );
+    for (argv, expected) in [
+        (vec!["fuigo"], "interactive"),
+        (vec!["fuigo", "-p", "next"], "batch"),
+    ] {
+        let args = PagerArgs::try_parse_from(argv.iter().copied().chain(["--continue"])).unwrap();
+        let MaterializedStartup::Resume { session_id, .. } = materialize_startup_for_cwd(
+            MaterializeCtx::from_pager_args(&args),
+            args.session_startup_intent().unwrap(),
+            &cwd,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected resume")
+        };
+        assert_eq!(session_id, expected);
+        let mut ranked =
+            PagerArgs::try_parse_from(argv.into_iter().chain(["--resume=-1"])).unwrap();
+        ranked.pin_local_resume_target_for_cwd(Some(&cwd)).unwrap();
+        assert_eq!(ranked.session_to_resume(), Some(session_id.as_str()));
+    }
+}
+
+#[serial_test::serial(FUIGO_HOME)]
+#[test]
+fn resume_minus_n_out_of_range_errors() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let mut fx = FuigoHomeFixture::new();
+    let cwd = fx.cwd_str();
+    fx.write_summary(&cwd, "one", serde_json::json!({"generated_title": "2"}));
+    for arg in ["-2", "-0", "-18446744073709551616"] {
+        let error = presandbox_resume_target(arg, Some(&cwd), RecentSessionSelection::Interactive)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("only 1 sessions in this folder"),
+            "{error}"
+        );
+    }
+}
+
+#[serial_test::serial(FUIGO_HOME)]
+#[tokio::test]
+async fn resume_minus_n_pins_before_sandbox() {
+    use crate::app::session_startup::{
+        MaterializeCtx, MaterializedStartup, materialize_startup_for_cwd,
+    };
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let mut fx = FuigoHomeFixture::new();
+    let cwd = fx.cwd_str();
+    fx.write_summary(
+        &cwd,
+        "older",
+        serde_json::json!({"sandbox_profile": "strict"}),
+    );
+    fx.write_summary(
+        &cwd,
+        "newer",
+        serde_json::json!({"updated_at": "2026-07-02T00:00:00Z"}),
+    );
+    let mut args = crate::app::cli::PagerArgs::try_parse_from(["fuigo", "--resume=-2"]).unwrap();
+    args.pin_local_resume_target_for_cwd(Some(&cwd)).unwrap();
+    assert!(args.resume_target_pinned);
+    assert_eq!(args.session_to_resume(), Some("older"));
+    fx.write_summary(
+        &cwd,
+        "newest",
+        serde_json::json!({"updated_at": "2026-07-03T00:00:00Z"}),
+    );
+    assert_eq!(
+        args.saved_resume_profile_for_cwd(Some(&cwd)).as_deref(),
+        Some("strict")
+    );
+    let result = materialize_startup_for_cwd(
+        MaterializeCtx::from_pager_args(&args),
+        args.session_startup_intent().unwrap(),
+        &cwd,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, MaterializedStartup::Resume {session_id, ..} if session_id == "older")
+    );
 }

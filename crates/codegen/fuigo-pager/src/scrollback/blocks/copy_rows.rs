@@ -5,7 +5,9 @@
 //! a dim label plus clickable buttons into it and registers the same mouse hit-rects the Mermaid buttons use.
 //!
 //! * A code block gets `⧉ <language or file name>  [Copy]`. The button copies the fence body verbatim, tabs included.
-//! * A table gets `⧉ table  [Copy as Markdown]  [Copy as TSV]`. TSV pastes into a spreadsheet as cells.
+//! * A table gets `⧉ table  [Copy as Markdown]  [Copy as TSV]`. `[Copy as TSV]` is the table's block copy: it sets the TSV
+//!   as the text and an HTML table (escaped cell text in bare table tags) beside it, so a paste into a spreadsheet, mail
+//!   or a document keeps the cells (W-TUI-97).
 //!
 //! This module holds the pure parts (labels, table export, row specs) so they are unit-testable without a terminal.
 
@@ -157,6 +159,9 @@ pub(crate) fn copy_row_count(code_blocks: &[CodeBlockSpan], tables: &[TableCopyM
             .count()
 }
 
+/// Label of the table's block copy: its click sets the TSV text and an HTML table together (W-TUI-97).
+pub(crate) const COPY_AS_TSV: &str = "[Copy as TSV]";
+
 /// The copy rows for a finished reply: `(pre-wrap line range the row follows, row)` in document order.
 /// `bodies` holds each code block's text as written (parallel to `code_blocks`), so a copy keeps its tabs.
 pub(crate) fn copy_row_specs(
@@ -195,8 +200,9 @@ pub(crate) fn copy_row_specs(
                         label: "[Copy as Markdown]".to_string(),
                         text: markdown,
                     },
+                    // W-TUI-97: the TSV is the plain flavour; the click builds the HTML table from it
                     CopyButton {
-                        label: "[Copy as TSV]".to_string(),
+                        label: COPY_AS_TSV.to_string(),
                         text: tsv,
                     },
                 ],

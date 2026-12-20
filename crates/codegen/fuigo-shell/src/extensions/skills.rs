@@ -415,7 +415,7 @@ pub async fn handle(
             };
             let (launches_enabled, _management_available) = handle.workflow_catalog_state().await;
             let workflows = if launches_enabled {
-                crate::session::workflow::registry::list_workflows(Some(
+                crate::session::workflow::registry::list_workflows_for_display(Some(
                     handle.tool_context.cwd.as_path(),
                 ))
             } else {

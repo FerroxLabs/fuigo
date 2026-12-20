@@ -70,7 +70,11 @@ impl HttpClient {
         let Some(host) = url.host_str() else {
             return self.get_or_rebuild();
         };
-        let proxies = proxy_hosts(self.params.proxy_endpoint.as_deref(), &env);
+        let proxies = proxy_hosts(
+            self.params.proxy_endpoint.as_deref(),
+            &env,
+            fuigo_extra_ca::system_proxy::active_hosts(),
+        );
         if !proxies.iter().any(|proxy| proxy.eq_ignore_ascii_case(host)) {
             return self.get_or_rebuild();
         }
@@ -98,31 +102,23 @@ impl HttpClient {
         env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
         destination: Option<&str>,
     ) -> Result<reqwest::Client, WebFetchError> {
-        // Route all traffic through the egress proxy when configured.
+        // An explicit proxy replaces the shared policy, so keep its forwarder exclusion.
         let proxy = params
             .proxy_endpoint
             .as_ref()
-            .map(reqwest::Proxy::all)
+            .map(|endpoint| -> reqwest::Result<_> {
+                let proxy = reqwest::Proxy::all(endpoint)?;
+                let Some(origin) = fuigo_extra_ca::fluxrouter::forwarder_origin() else {
+                    return Ok(proxy);
+                };
+                let endpoint = endpoint.clone();
+                Ok(reqwest::Proxy::custom(move |url| {
+                    (url.origin() != origin).then(|| endpoint.clone())
+                }))
+            })
             .transpose()
             .map_err(|e| WebFetchError::ProxyConfigError(e.to_string()))?;
-        let configure = |builder: reqwest::ClientBuilder| {
-            let mut builder = builder
-                .timeout(params.timeout_secs())
-                .connect_timeout(std::time::Duration::from_secs(10))
-                // We manage redirects for SSRF.
-                .redirect(reqwest::redirect::Policy::none())
-                .pool_max_idle_per_host(2)
-                .pool_idle_timeout(std::time::Duration::from_secs(30))
-                .tcp_nodelay(true)
-                // Reduce size of incoming payloads.
-                .gzip(true)
-                .brotli(true)
-                .deflate(true);
-            if let Some(proxy) = proxy.clone() {
-                builder = builder.proxy(proxy);
-            }
-            builder
-        };
+        let configure = |builder| configure(builder, params, proxy.clone());
         // The client's own resolver judges the addresses it connects to, so a name that answers
         // differently the second time cannot reach a private address (audit S5-F8). That holds for
         // every direct connection, including requests a configured proxy does not carry
@@ -130,26 +126,58 @@ impl HttpClient {
         // proxies are exempt: dialling a proxy resolves its name, and that name may be private. Not the
         // `destination` host itself: a client built for a request to a proxy's own name judges it (delta review D4).
         let check = super::ssrf::address_check(params.allow_local());
-        let mut proxy_hosts = proxy_hosts(params.proxy_endpoint.as_deref(), env);
+        let mut proxy_hosts = proxy_hosts(
+            params.proxy_endpoint.as_deref(),
+            env,
+            fuigo_extra_ca::system_proxy::active_hosts(),
+        );
         proxy_hosts
             .retain(|proxy| destination.is_none_or(|host| !proxy.eq_ignore_ascii_case(host)));
-        let check: fuigo_extra_ca::egress::AddressCheck = if proxy_hosts.is_empty() {
-            check
-        } else {
-            Arc::new(move |host, addrs| {
-                if proxy_hosts
-                    .iter()
-                    .any(|proxy| proxy.eq_ignore_ascii_case(host))
-                {
-                    Ok(())
-                } else {
-                    check(host, addrs)
-                }
-            })
-        };
+        let check = exempting(check, proxy_hosts);
         fuigo_extra_ca::build_reqwest_client_checked(configure, check)
             .map_err(WebFetchError::ClientBuildError)
     }
+}
+
+/// `check`, skipped for exactly the names in `proxy_hosts`.
+fn exempting(
+    check: fuigo_extra_ca::egress::AddressCheck,
+    proxy_hosts: Vec<String>,
+) -> fuigo_extra_ca::egress::AddressCheck {
+    Arc::new(move |host, addrs| {
+        if proxy_hosts
+            .iter()
+            .any(|proxy| proxy.eq_ignore_ascii_case(host))
+        {
+            Ok(())
+        } else {
+            check(host, addrs)
+        }
+    })
+}
+
+fn configure(
+    builder: reqwest::ClientBuilder,
+    params: &WebFetchParams,
+    proxy: Option<reqwest::Proxy>,
+) -> reqwest::ClientBuilder {
+    let mut builder = builder
+        .timeout(params.timeout_secs())
+        .connect_timeout(std::time::Duration::from_secs(10))
+        // We manage redirects for SSRF.
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(std::time::Duration::from_secs(30))
+        .tcp_nodelay(true)
+        // Reduce size of incoming payloads.
+        .gzip(true)
+        .brotli(true)
+        .deflate(true);
+    if let Some(proxy) = proxy {
+        // `no_proxy` first: reqwest uses the first proxy that matches, and the OS proxy may already be there.
+        builder = builder.no_proxy().proxy(proxy);
+    }
+    builder
 }
 
 /// The environment variables naming a proxy reqwest would use on its own.
@@ -171,11 +199,17 @@ fn system_proxy_in_environment(env: &dyn Fn(&str) -> Option<std::ffi::OsString>)
 }
 
 /// Host names of the proxies this client may dial: the configured endpoint and any named in the
-/// environment. A value without a scheme is read as `http://`, as reqwest reads it.
+/// environment, or the OS proxy when it applies (`system`; an explicit endpoint replaces it). A value without a scheme is read as `http://`, as reqwest reads it.
 fn proxy_hosts(
     endpoint: Option<&str>,
     env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    system: Vec<String>,
 ) -> Vec<String> {
+    let system = if endpoint.is_some() {
+        Vec::new()
+    } else {
+        system
+    };
     let from_env = PROXY_VARIABLES
         .iter()
         .filter_map(|name| env(name)?.into_string().ok());
@@ -192,6 +226,7 @@ fn proxy_hosts(
             };
             Some(url.ok()?.host_str()?.to_owned())
         })
+        .chain(system)
         .collect()
 }
 
@@ -257,6 +292,31 @@ mod tests {
             err.contains("proxy"),
             "Expected proxy-related error, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn flux_forwarder_skips_even_an_explicit_proxy() {
+        if !run_in_clean_child("flux_forwarder_skips_even_an_explicit_proxy") {
+            return;
+        }
+        let forwarder = wiremock::MockServer::start().await;
+        let proxy = wiremock::MockServer::start().await;
+        assert!(fuigo_extra_ca::fluxrouter::set_flux_forwarder(
+            &forwarder.uri()
+        ));
+        let client = HttpClient::new(&WebFetchParams {
+            allow_local: Some(true),
+            proxy_endpoint: Some(proxy.uri()),
+            ..Default::default()
+        })
+        .unwrap()
+        .get_or_rebuild()
+        .unwrap();
+        client.get(forwarder.uri()).send().await.unwrap();
+        assert_eq!(forwarder.received_requests().await.unwrap().len(), 1);
+        assert!(proxy.received_requests().await.unwrap().is_empty());
+        client.get("http://127.0.0.1:1/").send().await.unwrap();
+        assert_eq!(proxy.received_requests().await.unwrap().len(), 1);
     }
 
     /// Fable delta-3 Low 7: the tests below build clients that read the process environment, so a runner with a proxy
@@ -365,6 +425,56 @@ mod tests {
         );
     }
 
+    /// R-174: the OS proxy's name is exempt like an environment proxy's, and only while it is the proxy in use.
+    #[test]
+    fn the_os_proxy_name_is_exempt_only_when_it_applies() {
+        let system = || vec!["proxy.corp".to_owned()];
+        assert_eq!(proxy_hosts(None, &|_| None, system()), ["proxy.corp"]);
+        assert_eq!(
+            proxy_hosts(Some("http://egress.local:3128"), &|_| None, system()),
+            ["egress.local"]
+        );
+        // This process never opted in, so production passes nothing here.
+        assert!(fuigo_extra_ca::system_proxy::active_hosts().is_empty());
+
+        let private = ["10.0.0.9:0".parse().unwrap()];
+        let check = exempting(super::super::ssrf::address_check(false), system());
+        assert!(check("PROXY.corp", &private).is_ok());
+        assert!(check("intranet.corp", &private).is_err());
+    }
+
+    /// The endpoint the user configured for web_fetch wins over a proxy that is already on the builder.
+    #[tokio::test]
+    async fn an_explicit_endpoint_beats_the_os_proxy() {
+        async fn answering(name: &'static str) -> reqwest::Proxy {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let _ = stream.read(&mut [0; 4096]).await;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{name}",
+                        name.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                }
+            });
+            reqwest::Proxy::all(format!("http://{address}")).unwrap()
+        }
+        fuigo_extra_ca::ensure_default_crypto_provider();
+        let with_os_proxy = reqwest::Client::builder().proxy(answering("os").await);
+        let client = configure(
+            with_os_proxy,
+            &WebFetchParams::default(),
+            Some(answering("own").await),
+        )
+        .build()
+        .unwrap();
+        let response = client.get("http://name.invalid/").send().await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "own");
+    }
+
     /// Audit R03: only the configured proxies' names skip the address check, read from the
     /// endpoint and the environment, with or without a scheme.
     #[test]
@@ -374,12 +484,12 @@ mod tests {
             "ALL_PROXY" => Some(std::ffi::OsString::from("")),
             _ => None,
         };
-        let hosts = proxy_hosts(Some("http://egress.local:3128"), &env);
+        let hosts = proxy_hosts(Some("http://egress.local:3128"), &env, vec![]);
         assert_eq!(
             hosts,
             vec!["egress.local".to_owned(), "corp-proxy.internal".to_owned()]
         );
-        assert!(proxy_hosts(None, &|_| None).is_empty());
+        assert!(proxy_hosts(None, &|_| None, vec![]).is_empty());
     }
 
     /// The child half of [`direct_requests_beside_a_real_environment_proxy_still_check_the_address`].

@@ -4,8 +4,10 @@
 //! that host registers ([`session_started`]): there is no production opt-in yet (`configure_peer_admission` has no
 //! production caller), so the first registration with `features.peer_messaging` on is the trigger. A failed start is
 //! stored as a typed [`Disabled`] reason. Only a full locator ([`Disabled::LocatorFull`]) or a busy lock may be retried,
-//! by a later session registration and at most once per [`RETRY_GAP`]; every other reason is final. With the flag off nothing here creates a
-//! directory, file, socket, task or thread: every entry point returns first.
+//! by a later session registration and at most once per [`RETRY_GAP`]; every other reason is final. With both
+//! `features.peer_messaging` and `features.dashboard_registry` off nothing here creates a directory, file, socket, task or
+//! thread: every entry point returns first. The registry alone runs the host for same-user dashboards (`roster`, `stop`);
+//! sending, notices, the model tools and admission stay behind `features.peer_messaging`.
 //! Non-unix: `PeerInbox::start` reports `UnsupportedPlatform`, so the status is `Unavailable` and nothing else happens.
 
 use std::collections::HashMap;
@@ -60,6 +62,8 @@ enum Phase {
 struct State {
     home: Option<PathBuf>,
     phase: Phase,
+    /// The agent's registry pump (F1 lane A), handed to the inbox's directory when it runs.
+    registry: Option<RegistryPort>,
     /// Main sessions that want to be offered; registered as soon as the inbox runs.
     desired: HashMap<String, Desired>,
 }
@@ -99,6 +103,7 @@ impl PeerHost {
             state: Mutex::new(State {
                 home: None,
                 phase: Phase::NotStarted,
+                registry: None,
                 desired: HashMap::new(),
             }),
             start_done: tokio::sync::Notify::new(),
@@ -125,12 +130,30 @@ impl PeerHost {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn enabled(&self) -> bool {
+    /// `/peers` and `list_agents` describe messaging: with only the registry on they say the feature is off.
+    fn messaging_enabled(&self) -> bool {
         #[cfg(all(test, any(unix, windows)))]
         if let Some(o) = &self.force {
             return o.enabled;
         }
         peer_messaging_enabled()
+    }
+
+    fn enabled(&self) -> bool {
+        #[cfg(all(test, any(unix, windows)))]
+        if let Some(o) = &self.force {
+            return o.enabled;
+        }
+        host_runs()
+    }
+
+    /// The agent's registry pump; the running directory (now or later) serves `roster` and `stop` through it.
+    pub(crate) fn set_registry(&self, port: RegistryPort) {
+        let mut g = self.lock();
+        if let Phase::Running(inbox) = &g.phase {
+            inbox.directory().set_registry(port.clone());
+        }
+        g.registry = Some(port);
     }
 
     /// A host entry point calls this once at start. Records the home only; with the flag off it does nothing at all.
@@ -213,6 +236,9 @@ impl PeerHost {
                 Ok(inbox) if matches!(g.phase, Phase::Closed) => Some(inbox),
                 Ok(inbox) => {
                     let inbox = Arc::new(inbox);
+                    if let Some(port) = &g.registry {
+                        inbox.directory().set_registry(port.clone());
+                    }
                     for (id, d) in &g.desired {
                         let _ = inbox.directory().register(id, d.handle.clone(), d.name, id);
                     }
@@ -270,7 +296,7 @@ impl PeerHost {
     }
 
     pub(crate) fn status(&self) -> PeerInboxStatus {
-        if !self.enabled() {
+        if !self.messaging_enabled() {
             return PeerInboxStatus::Unavailable {
                 reason: Disabled::FeatureOff,
             };
@@ -313,25 +339,138 @@ pub(crate) fn global() -> &'static Arc<PeerHost> {
     GLOBAL.get_or_init(|| Arc::new(PeerHost::new()))
 }
 
-/// Used by `MvpAgent::insert_resident` / `take_session`. With the flag off (or an unarmed host, such as headless)
-/// the call returns before touching anything, and `global()` is not even created when the flag is off.
+/// Used by `MvpAgent::insert_resident` / `take_session`. With both flags off (or an unarmed host)
+/// the call returns before touching anything, and `global()` is not even created when both flags are off.
 pub(crate) fn session_started(session_id: &str, handle: MessageDeliveryHandle) {
-    if peer_messaging_enabled() {
+    if host_runs() {
         global().session_started(session_id, handle);
     }
 }
 
+/// A main session became resident in `cwd`: its registry row's repository is looked up now, never per request.
+pub(crate) fn note_session_cwd(cwd: &str) {
+    super::directory::note_session_cwd(cwd);
+}
+
 pub(crate) fn session_ended(session_id: &str) {
-    if peer_messaging_enabled() {
+    if host_runs() {
         global().session_ended(session_id);
     }
 }
 
-/// Host entry points: `run_leader`, `run_stdio_agent`, the pager's leader-off thread. NOT `run_headless` (packet 13).
+/// Host entry points with no interactive driver: `run_stdio_agent`, headless runs (F1 lane A arms every process that
+/// starts an agent, so the dashboard lists it; inbound admission stays with the pager and the leader drivers).
 pub fn arm_peer_host() {
-    if peer_messaging_enabled() {
+    if host_runs() {
         global().arm(crate::util::fuigo_home::fuigo_home());
     }
+}
+
+// ---- F1 lane A: the session registry ------------------------------------------------------------------------------------
+
+#[cfg(test)]
+thread_local! {
+    static REGISTRY_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test hook: force `features.dashboard_registry` on this thread; the guard restores it.
+#[cfg(test)]
+pub(crate) struct RegistryGuard(Option<bool>);
+
+#[cfg(test)]
+pub(crate) fn force_dashboard_registry_for_test(value: bool) -> RegistryGuard {
+    RegistryGuard(REGISTRY_OVERRIDE.with(|c| c.replace(Some(value))))
+}
+
+#[cfg(test)]
+impl Drop for RegistryGuard {
+    fn drop(&mut self) {
+        REGISTRY_OVERRIDE.with(|c| c.set(self.0));
+    }
+}
+
+/// `features.dashboard_registry`: a requirements pin, then the environment, then the merged user and managed config (no
+/// project tier), then the default (on). Resolved once per process, as the pager resolves its peer flag.
+pub(crate) fn dashboard_registry_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = REGISTRY_OVERRIDE.with(std::cell::Cell::get) {
+        return forced;
+    }
+    static RESOLVED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RESOLVED.get_or_init(|| {
+        use fuigo_config_types::{Feature, FeatureSources};
+        let feature = Feature::DashboardRegistry;
+        let layer_value =
+            |layer: Option<toml::Value>| layer?.get("features")?.get(feature.key())?.as_bool();
+        let mut sources = FeatureSources::from_process_env(feature);
+        sources.pin = layer_value(fuigo_config::load_merged_requirements());
+        sources.config = layer_value(crate::config::load_effective_config().ok());
+        feature.resolve(sources).value
+    })
+}
+
+/// The peer host runs (socket, locator row, session directory) when either flag is on.
+pub(crate) fn host_runs() -> bool {
+    dashboard_registry_enabled() || peer_messaging_enabled()
+}
+
+/// What a dashboard connection asks the agent that owns this process's sessions.
+pub(crate) enum RegistryRequest {
+    /// Every resident main session, as rows (any order).
+    Rows(tokio::sync::oneshot::Sender<Vec<RegistryEntry>>),
+    /// Cancel the session's current turn and its foreground children (the Esc path); answers whether it is resident here.
+    Stop(String, tokio::sync::oneshot::Sender<bool>),
+}
+
+/// One resident main session as the agent sees it. `pending` is the open request's question or permission title (else
+/// its kind), capped and escaped.
+#[derive(Debug, Clone)]
+pub(crate) struct RegistryEntry {
+    pub(crate) entry: crate::agent::roster::RosterEntry,
+    pub(crate) pending: Option<String>,
+}
+
+/// The `Send` end of the agent's registry pump (the agent itself lives on one thread).
+#[derive(Clone)]
+pub(crate) struct RegistryPort(pub(crate) tokio::sync::mpsc::UnboundedSender<RegistryRequest>);
+
+impl RegistryPort {
+    pub(crate) async fn rows(&self) -> Vec<RegistryEntry> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.0.send(RegistryRequest::Rows(tx)).is_err() {
+            return Vec::new();
+        }
+        rx.await.unwrap_or_default()
+    }
+
+    pub(crate) async fn stop(&self, session_id: &str) -> bool {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .0
+            .send(RegistryRequest::Stop(session_id.to_owned(), tx))
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+}
+
+/// Called by the agent that hosts this process's sessions. `None` when the host never runs (both flags off): nothing is
+/// created. A later agent of the same process replaces the earlier one's port.
+pub(crate) fn registry_port() -> Option<tokio::sync::mpsc::UnboundedReceiver<RegistryRequest>> {
+    if !host_runs() {
+        return None;
+    }
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    global().set_registry(RegistryPort(tx));
+    Some(rx)
+}
+
+/// Test hook: the registry pump the last `serve_session_registry` installed.
+#[cfg(test)]
+pub(crate) fn registry_port_for_test() -> Option<RegistryPort> {
+    global().lock().registry.clone()
 }
 
 /// Packet 13: an ACP or headless client opted this session in. Arms the host if no entry point did (headless), and registers
@@ -349,7 +488,7 @@ pub(crate) fn ensure_session_registered(session_id: &str, handle: MessageDeliver
 
 /// Bounded shutdown at host exit.
 pub async fn shutdown_peer_host() {
-    if peer_messaging_enabled() {
+    if host_runs() {
         global().shutdown().await;
     }
 }

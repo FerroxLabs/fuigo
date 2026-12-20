@@ -89,8 +89,12 @@ for p in $PLATFORMS ""; do
   node -e '
     const fs = require("fs"), path = require("path"), crypto = require("crypto");
     const [packJson, dir, file, integrity, name, version] = process.argv.slice(1);
-    const [packed] = JSON.parse(fs.readFileSync(packJson, "utf8"));
     const fail = m => { console.error(`error: ${m}`); process.exit(1); };
+    // npm 10/11 print [record]; npm 12 prints {"<name>": record} (same rule as packedRecord in pinned-npm.js).
+    const json = JSON.parse(fs.readFileSync(packJson, "utf8"));
+    const records = Array.isArray(json) ? json : Object.values(json ?? {});
+    if (records.length !== 1) fail(`unexpected npm pack --json output: ${JSON.stringify(json).slice(0, 300)}`);
+    const [packed] = records;
     if (packed.name !== name || packed.version !== version) fail(`npm pack returned ${packed.name}@${packed.version}`);
     if (packed.filename !== file) fail(`npm pack wrote ${packed.filename}, expected ${file}`);
     const bytes = fs.readFileSync(path.join(dir, file));

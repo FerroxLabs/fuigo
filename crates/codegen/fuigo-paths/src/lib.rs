@@ -79,6 +79,51 @@ pub fn normalize_lexically(path: &Path) -> PathBuf {
     }
 }
 
+/// The one ordinary path of the existing file `path` names, links followed, as the system itself gives it (`fsgetpath`,
+/// by device and inode): macOS accepts several spellings of a path that `realpath` returns unchanged. Nothing is opened,
+/// so a FIFO, a device and a file without read permission are safe to ask about. `None` when the system has no name to
+/// give (no such file, or a volume without this lookup, such as `/dev`): the caller keeps the name it has.
+/// A hard-linked file named by its inode is out of scope: the system picks one of its names.
+#[cfg(target_os = "macos")]
+pub fn system_name(path: &Path) -> Option<PathBuf> {
+    use std::os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _};
+    unsafe extern "C" {
+        // `<sys/fsgetpath.h>`, macOS 10.13. `fsid_t` is two 32-bit integers; the first is the `st_dev` of its files.
+        fn fsgetpath(buf: *mut u8, len: usize, fsid: *const [i32; 2], inode: u64) -> isize;
+    }
+    let mut meta = std::fs::metadata(path).ok()?;
+    let mut leaf = None;
+    // The system may answer with another name of a hard-linked file, so such a file is named through its folder.
+    if !meta.is_dir()
+        && meta.nlink() > 1
+        && !path.is_symlink()
+        && let (Some(folder), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(folder) = std::fs::metadata(folder)
+    {
+        meta = folder;
+        leaf = Some(name);
+    }
+    let fsid = [meta.dev() as i32, 0];
+    let mut buf = [0u8; 4096];
+    // SAFETY: `fsgetpath` writes at most `buf.len()` bytes into `buf` and only reads `fsid`; both outlive the call.
+    let written = unsafe { fsgetpath(buf.as_mut_ptr(), buf.len(), &fsid, meta.ino()) };
+    if written <= 0 {
+        return None;
+    }
+    let name = std::ffi::CStr::from_bytes_until_nul(&buf).ok()?;
+    let name = PathBuf::from(OsStr::from_bytes(name.to_bytes()));
+    Some(match leaf {
+        Some(leaf) => name.join(leaf),
+        None => name,
+    })
+}
+
+/// Only macOS has spellings that `canonicalize` returns unchanged.
+#[cfg(not(target_os = "macos"))]
+pub fn system_name(_path: &Path) -> Option<PathBuf> {
+    None
+}
+
 /// An absolute UTF-8 path.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
@@ -548,5 +593,91 @@ mod tests {
         let path: &str = "/other/path";
         let abs = path.to_abs_path(root);
         assert_eq!(abs.as_ref(), Path::new("/other/path"));
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    clippy::print_stdout,
+    reason = "test code: fixtures in a test-owned temp dir; mkfifo is waited on; a skipped spelling is reported"
+)]
+#[cfg(all(test, target_os = "macos"))]
+mod system_name_tests {
+    use super::system_name;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    /// A fresh folder under the temp dir, by its ordinary name, removed at the end.
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("SystemName-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(std::fs::canonicalize(dir).unwrap())
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Every spelling of `path` this volume accepts (a case-sensitive or external one lacks some).
+    fn spellings(path: &Path) -> Vec<String> {
+        let (text, meta) = (path.to_str().unwrap(), std::fs::metadata(path).unwrap());
+        let mut all = vec![
+            text.to_owned(),
+            text.to_uppercase(),
+            format!("/System/Volumes/Data{text}"),
+            format!("/.nofollow{text}"),
+            format!("/.nofollow/System/Volumes/Data{text}"),
+            format!("/.vol/{}/{}", meta.dev(), meta.ino()),
+        ];
+        all.retain(|s| {
+            let same =
+                std::fs::metadata(s).is_ok_and(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()));
+            if !same {
+                println!("skipped, this volume does not accept it: {s}");
+            }
+            same
+        });
+        all
+    }
+
+    #[test]
+    fn every_spelling_of_every_kind_of_file_has_one_name() {
+        let dir = Dir::new("kinds");
+        let at = |name: &str| dir.0.join(name);
+        for name in ["Plain.txt", "Unreadable.txt", "Linked.txt"] {
+            std::fs::write(at(name), "x").unwrap();
+        }
+        std::fs::create_dir(at("Folder")).unwrap();
+        std::fs::hard_link(at("Linked.txt"), at("Folder/Other.txt")).unwrap();
+        std::fs::set_permissions(at("Unreadable.txt"), PermissionsExt::from_mode(0o000)).unwrap();
+        let fifo = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(at("Fifo"))
+            .status();
+        assert!(fifo.unwrap().success());
+        // A FIFO with no writer would hang an open; the test ending at all is the proof that nothing opens it.
+        for name in ["Plain.txt", "Unreadable.txt", "Fifo", "Folder"] {
+            for spelling in spellings(&at(name)) {
+                assert_eq!(
+                    system_name(Path::new(&spelling)),
+                    Some(at(name)),
+                    "{spelling}"
+                );
+            }
+        }
+        // A hard-linked file keeps the name it was asked by, not its other one.
+        for name in ["Linked.txt", "Folder/Other.txt"] {
+            assert_eq!(system_name(&at(name)), Some(at(name)));
+        }
+    }
+
+    #[test]
+    fn no_name_for_a_missing_file_or_a_device() {
+        assert_eq!(system_name(Path::new("/no/such/file")), None);
+        assert_eq!(system_name(Path::new("/dev/null")), None);
     }
 }

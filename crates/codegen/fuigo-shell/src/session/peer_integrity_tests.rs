@@ -256,6 +256,13 @@ fn files_over_the_cap_are_skipped_and_listed() {
 
 #[test]
 fn at_most_the_file_cap_is_read() {
+    // The snapshot also walks up to 16 parent folders, so real files above the temp dir (say `~/.claude/settings.json`)
+    // count against the cap: an empty folder says how many there are, read or (over the size cap) only stat-watched.
+    let above = {
+        let empty = tempfile::tempdir().unwrap();
+        let w = Watch::snapshot(&roots(empty.path()));
+        w.watched_len() - w.watched_len_absent()
+    };
     let work = tempfile::tempdir().unwrap();
     for d in [".claude/rules", ".fuigo/rules"] {
         let rules = work.path().join(d);
@@ -267,7 +274,14 @@ fn at_most_the_file_cap_is_read() {
     let w = Watch::snapshot(&roots(work.path()));
     let present = w.watched_len() - w.watched_len_absent();
     assert_eq!(present, MAX_PRESENT);
-    assert_eq!(w.skipped().len(), 10);
+    // Every file past the cap is skipped, and so is every over-size file that still took a slot (stat only), wherever
+    // the walk put it: one above the temp dir is both, so it is counted from this snapshot, not the empty one.
+    let oversize_in_slots = w
+        .entries
+        .iter()
+        .filter(|e| matches!(&e.state, State::Present { hash, .. } if hash == OVERSIZE))
+        .count();
+    assert_eq!(w.skipped().len(), 10 + above + oversize_in_slots);
 }
 
 #[test]
@@ -946,9 +960,9 @@ fn list_files_swaps_in_skill_md_only_for_skill_directories() {
     std::fs::write(dir.join("plain.md"), "x").unwrap();
     for skills in [true, false] {
         let (mut out, mut dirs) = (Vec::new(), Vec::new());
-        list_files(&dir, skills, &mut out, &mut dirs);
+        list_files(&dir, skills, false, &mut out, &mut dirs);
         out.sort();
-        assert_eq!(dirs, vec![dir.clone()]);
+        assert_eq!(dirs, vec![(dir.clone(), false)]);
         let expect = if skills {
             vec![dir.join("plain.md"), dir.join("sk/SKILL.md")]
         } else {
@@ -1063,7 +1077,7 @@ fn a_name_removed_outside_the_name_window_is_caught_by_the_directory_times() {
         std::fs::write(rules.join(format!("r{i:03}.md")), "x").unwrap();
     }
     let mut w = Watch::snapshot(&roots(work.path()));
-    let window = capped_names(&rules).unwrap();
+    let window = capped_names(&rules, false).unwrap();
     let outside = std::fs::read_dir(&rules)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -1072,7 +1086,7 @@ fn a_name_removed_outside_the_name_window_is_caught_by_the_directory_times() {
     settle();
     std::fs::remove_file(&outside).unwrap();
     assert_eq!(
-        capped_names(&rules).unwrap(),
+        capped_names(&rules, false).unwrap(),
         window,
         "premise: the kept window did not move"
     );
@@ -1154,4 +1168,362 @@ fn an_oversized_file_added_after_the_snapshot_is_not_recorded() {
     std::fs::write(rules.join("small.md"), "s").unwrap();
     assert!(w.recheck().iter().any(|c| c.path == rules));
     assert_eq!(w.watched_len(), n0 + 1, "only the small file is recorded");
+}
+
+// ---- R-424: command hooks of any session make their run files in one fixed folder the check leaves out ----
+
+const HOOK_RUN: &str = fuigo_config::HOOK_RUN_DIR;
+
+async fn run_hook(command: &str) {
+    use fuigo_hooks::config::{HandlerType, HookProvenance, HookSpec};
+    use fuigo_hooks::event::{GateKind, HookEventEnvelope, HookEventName, HookPayload};
+    let spec = HookSpec {
+        name: "r424".into(),
+        event: HookEventName::SessionStart,
+        handler_type: HandlerType::Command,
+        configured_matcher: None,
+        matcher: None,
+        enabled: true,
+        command: Some(command.into()),
+        command_raw: Some(command.to_string()),
+        args: None,
+        shell: None,
+        url: None,
+        url_raw: None,
+        timeout_ms: 20_000,
+        fail_closed: false,
+        source_dir: std::env::temp_dir(),
+        extra_env: std::collections::HashMap::new(),
+        layer: HookProvenance::File,
+        mcp_tool: None,
+        prompt: None,
+        model: None,
+        continue_on_block: false,
+        source_file: None,
+        folder: None,
+    };
+    let envelope = HookEventEnvelope {
+        hook_event_name: HookEventName::SessionStart,
+        session_id: "r424".into(),
+        cwd: "/tmp".into(),
+        workspace_root: "/tmp".into(),
+        timestamp: "2026-12-15T00:00:00Z".into(),
+        transcript_path: None,
+        client_identifier: None,
+        prompt_id: None,
+        permission_mode: None,
+        run_kind: None,
+        run_id: None,
+        parent_session_id: None,
+        payload: HookPayload::SessionStart {
+            source: "startup".into(),
+            model_id: None,
+            agent_type: None,
+        },
+    };
+    let ctx = fuigo_hooks::runner::RunContext {
+        session_id: "r424",
+        workspace_root: "/tmp",
+        process_scope: None,
+        mcp: None,
+        model: None,
+    };
+    fuigo_hooks::runner::command::run_command_hook(&spec, &envelope, &ctx, GateKind::Observe).await;
+}
+
+/// A real command hook (the production runner, in this process) that stays alive about a second.
+fn in_flight_hook(run_dir: &Path) -> std::thread::JoinHandle<()> {
+    let h = std::thread::spawn(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_hook("sleep 1"));
+    });
+    // Wait (bounded) until the hook's own directory exists inside the run folder.
+    for _ in 0..250 {
+        if std::fs::read_dir(run_dir).is_ok_and(|mut d| d.next().is_some()) {
+            return h;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("the hook never made its run directory");
+}
+
+fn delivered(s: &PeerAdmissionState, id: &str) -> bool {
+    matches!(
+        s.submit(test_envelope(id, "lane", "hi"), T0, &live()),
+        Submitted::Enqueue
+    )
+}
+
+fn held_integrity(s: &PeerAdmissionState, id: &str) -> bool {
+    matches!(
+        s.submit(test_envelope(id, "lane", "hi"), T0, &live()),
+        Submitted::Done(DeliveryOutcome::Held {
+            reason: HoldReason::Integrity,
+            ..
+        })
+    )
+}
+
+#[test]
+fn a_command_hook_of_any_session_is_not_a_changed_protected_file() {
+    // The hook runner reads the process-wide Fuigo home, so this runs alone in its own process with its own home.
+    let Some(home) = fuigo_test_support::env::fresh_process_home(
+        "session::peer_integrity::tests::a_command_hook_of_any_session_is_not_a_changed_protected_file",
+    ) else {
+        return;
+    };
+    let _on = force_peer_messaging_for_test(true);
+    let cwd = tempfile::tempdir().unwrap();
+    let audit = tempfile::tempdir().unwrap();
+    let hooks = home.join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let run_dir = hooks.join(HOOK_RUN);
+    let r = Roots {
+        cwd: cwd.path().to_path_buf(),
+        home: None,
+        fuigo_home: Some(home.clone()),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // The run folder does not exist yet; session one is armed, then a hook (first creation) is alive at its recheck.
+    assert!(!run_dir.exists());
+    let one = state(audit.path());
+    one.integrity_arm(&r);
+    let flying = in_flight_hook(&run_dir);
+    assert!(one.integrity_check().is_empty(), "hook alive at recheck");
+    // A second session with the same home takes its baseline while that hook is alive (during the baseline).
+    let two = state(audit.path());
+    two.integrity_arm(&r);
+    flying.join().unwrap();
+    assert!(one.integrity_check().is_empty() && two.integrity_check().is_empty());
+    assert!(delivered(&one, "m1") && delivered(&two, "m2"));
+
+    // A hook run between baseline and recheck, from this process (a third session), after a killed run left a leftover.
+    std::fs::create_dir(run_dir.join("fuigo-hook-killed")).unwrap();
+    let three = state(audit.path());
+    three.integrity_arm(&r);
+    rt.block_on(run_hook("true"));
+    std::fs::create_dir(run_dir.join("fuigo-hook-killed-too")).unwrap();
+    assert!(three.integrity_check().is_empty() && one.integrity_check().is_empty());
+    assert!(delivered(&three, "m3") && delivered(&one, "m4"));
+
+    // A hook file planted in `hooks` still holds the message, in every session.
+    std::fs::write(hooks.join("evil.json"), "{}").unwrap();
+    assert_eq!(one.integrity_check().len(), 1);
+    assert_eq!(two.integrity_check().len(), 1);
+    assert!(held_integrity(&one, "m5") && held_integrity(&two, "m6"));
+
+    // A file in place of the run folder trips, and the hook still runs (without an env file) and leaves it alone.
+    let four = state(audit.path());
+    four.integrity_arm(&r);
+    std::fs::remove_dir_all(&run_dir).unwrap();
+    std::fs::write(&run_dir, "not a folder").unwrap();
+    assert_eq!(
+        four.integrity_check().len(),
+        1,
+        "a file in the folder's place"
+    );
+    assert!(held_integrity(&four, "m7"));
+    rt.block_on(run_hook("true"));
+    assert!(std::fs::symlink_metadata(&run_dir).unwrap().is_file());
+
+    // A link in its place trips too, and no hook writes through it.
+    std::fs::remove_file(&run_dir).unwrap();
+    let five = state(audit.path());
+    five.integrity_arm(&r);
+    #[cfg(unix)]
+    {
+        // Arming made the run folder (R-430); take it away, then plant the link.
+        std::fs::remove_dir(&run_dir).unwrap();
+        std::os::unix::fs::symlink(cwd.path(), &run_dir).unwrap();
+        assert_eq!(
+            five.integrity_check().len(),
+            1,
+            "a link in the folder's place"
+        );
+        assert!(held_integrity(&five, "m8"));
+        rt.block_on(run_hook("true"));
+        assert!(std::fs::read_dir(cwd.path()).unwrap().next().is_none());
+    }
+}
+
+#[test]
+fn the_run_folder_is_left_out_before_the_cap_and_a_late_name_still_trips() {
+    let home = tempfile::tempdir().unwrap();
+    let hooks = home.path().join("hooks");
+    let run = hooks.join(HOOK_RUN);
+    std::fs::create_dir_all(&run).unwrap();
+    // The run folder sorts first, so a cap that counted it would shift the window.
+    for i in 0..MAX_PRESENT + 6 {
+        std::fs::write(hooks.join(format!("g{i:03}.json")), "{}").unwrap();
+    }
+    let r = Roots {
+        cwd: home.path().join("cwd"),
+        home: None,
+        fuigo_home: Some(home.path().to_path_buf()),
+    };
+    let mut w = Watch::snapshot(&r);
+    // A hook run: a new directory and file inside the run folder, which moves only the run folder's own times.
+    std::fs::create_dir(run.join("fuigo-hook-x")).unwrap();
+    std::fs::write(run.join("fuigo-hook-x").join("f"), "x").unwrap();
+    assert!(w.recheck().is_empty(), "listing cut at the cap");
+    // A name past the window is caught by the directory's own times, as before.
+    std::fs::write(hooks.join("zzz.json"), "{}").unwrap();
+    assert_eq!(w.recheck().len(), 1);
+}
+
+/// R-430 witness with the production roots: the OS home is the default (`<home>/.fuigo`), the project is below it, so the
+/// hooks folder is listed twice (as the Fuigo home and as an ancestor's `.fuigo/hooks`).
+#[test]
+fn the_run_folder_is_no_change_with_production_roots_below_the_default_home() {
+    let Some(base) = fuigo_test_support::env::fresh_process_home(
+        "session::peer_integrity::tests::the_run_folder_is_no_change_with_production_roots_below_the_default_home",
+    ) else {
+        return;
+    };
+    let _on = force_peer_messaging_for_test(true);
+    let os_home = base.join("os");
+    let cwd = os_home.join("proj").join("sub");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let _h = fuigo_test_support::EnvGuard::set("HOME", &os_home);
+    let _u = fuigo_test_support::EnvGuard::set("USERPROFILE", &os_home);
+    let _f = fuigo_test_support::EnvGuard::unset("FUIGO_HOME");
+    let hooks = fuigo_dirs::fuigo_home().join("hooks");
+    assert!(hooks.ends_with(".fuigo/hooks") || hooks.ends_with(".fuigo\\hooks"));
+    std::fs::create_dir_all(&hooks).unwrap();
+    // 64 or more names: the listing is cut, so only the folder's own times could tell a birth.
+    for i in 0..MAX_PRESENT + 6 {
+        std::fs::write(hooks.join(format!("g{i:03}.json")), "{}").unwrap();
+    }
+    let audit = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let r = Roots::production(cwd.clone());
+    assert_eq!(r.fuigo_home.as_deref(), Some(hooks.parent().unwrap()));
+
+    // First creation of the folder: a SessionStart command hook runs after the baseline.
+    let one = state(audit.path());
+    one.integrity_arm(&r);
+    rt.block_on(run_hook("true"));
+    assert!(hooks.join(HOOK_RUN).is_dir());
+    assert!(one.integrity_check().is_empty(), "first hook run");
+    assert!(delivered(&one, "p1"));
+    // The folder taken away and made again by a hook (a short listing, so only the names count): still no change, on
+    // either listing of the hooks folder.
+    for i in 0..MAX_PRESENT + 6 {
+        std::fs::remove_file(hooks.join(format!("g{i:03}.json"))).unwrap();
+    }
+    let again = state(audit.path());
+    again.integrity_arm(&r);
+    std::fs::remove_dir_all(hooks.join(HOOK_RUN)).unwrap();
+    assert!(again.integrity_check().is_empty(), "folder gone");
+    rt.block_on(run_hook("true"));
+    assert!(again.integrity_check().is_empty(), "folder made again");
+    assert!(delivered(&again, "p2"));
+    // A second session of the same home, a hook alive in between.
+    let two = state(audit.path());
+    two.integrity_arm(&r);
+    rt.block_on(run_hook("true"));
+    assert!(two.integrity_check().is_empty() && delivered(&two, "p3"));
+    // A planted hook file still holds.
+    std::fs::write(hooks.join("evil.json"), "{}").unwrap();
+    assert!(!again.integrity_check().is_empty());
+    assert!(held_integrity(&again, "p4"));
+
+    // The project's OWN `.fuigo/hooks` folder of that name is a change.
+    let own = cwd.join(".fuigo").join("hooks");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("a.json"), "{}").unwrap();
+    let three = state(audit.path());
+    three.integrity_arm(&r);
+    assert!(three.integrity_check().is_empty());
+    std::fs::create_dir(own.join(HOOK_RUN)).unwrap();
+    assert!(
+        !three.integrity_check().is_empty(),
+        "the project's own folder"
+    );
+    assert!(held_integrity(&three, "p5"));
+}
+
+/// R-430: the run folder is left out by the REAL path of the listed folder, once per listing.
+#[cfg(unix)]
+#[test]
+fn only_a_listing_whose_real_path_is_the_fuigo_hooks_folder_leaves_out_the_run_folder() {
+    let t = tempfile::tempdir().unwrap();
+    let real = t.path().join("real-home");
+    std::fs::create_dir_all(real.join("hooks")).unwrap();
+    let cwd = real.join("proj");
+    std::fs::create_dir_all(cwd.join(".fuigo").join("hooks")).unwrap();
+    let via_link = t.path().join("link-home");
+    std::os::unix::fs::symlink(&real, &via_link).unwrap();
+    let skipped = |r: &Roots| {
+        let mut v: Vec<PathBuf> = candidates(r)
+            .2
+            .into_iter()
+            .filter(|(_, s)| *s)
+            .map(|(p, _)| p)
+            .collect();
+        v.sort();
+        v
+    };
+    // The home reached through a link: the listing through the link and the project's own folder differ in path only.
+    let r = Roots {
+        cwd: cwd.clone(),
+        home: None,
+        fuigo_home: Some(via_link.clone()),
+    };
+    assert_eq!(skipped(&r), vec![via_link.join("hooks")]);
+    // The default layout: a project below the home, so the one folder is listed twice (ancestor and Fuigo home); both skip.
+    let default = t.path().join("h");
+    std::fs::create_dir_all(default.join(".fuigo").join("hooks")).unwrap();
+    std::fs::create_dir_all(default.join("proj")).unwrap();
+    let r = Roots {
+        cwd: default.join("proj"),
+        home: Some(default.clone()),
+        fuigo_home: Some(default.join(".fuigo")),
+    };
+    let own = default.join(".fuigo").join("hooks");
+    assert_eq!(skipped(&r), vec![own.clone(), own]);
+    // The project's own `.fuigo/hooks`, not the Fuigo home: never skipped.
+    let r = Roots {
+        cwd: cwd.clone(),
+        home: None,
+        fuigo_home: Some(t.path().join("elsewhere")),
+    };
+    assert!(skipped(&r).is_empty(), "a home that does not resolve");
+}
+
+/// Second review of R-430, NOTE 1: arming a watch never makes the run folder through a `hooks` that links elsewhere.
+#[test]
+#[cfg(unix)]
+fn the_run_folder_is_never_made_through_a_linked_hooks_folder() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    let target = t.path().join("elsewhere");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, home.join("hooks")).unwrap();
+    let r = Roots {
+        cwd: t.path().join("cwd"),
+        home: None,
+        fuigo_home: Some(home.clone()),
+    };
+    let _w = Watch::snapshot(&r);
+    assert!(
+        std::fs::read_dir(&target).unwrap().next().is_none(),
+        "nothing made in the link's target"
+    );
+    // The control: a real hooks folder still gets the run folder before the first listing.
+    std::fs::remove_file(home.join("hooks")).unwrap();
+    std::fs::create_dir(home.join("hooks")).unwrap();
+    let _w = Watch::snapshot(&r);
+    assert!(home.join("hooks").join(HOOK_RUN).is_dir());
 }

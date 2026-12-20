@@ -92,7 +92,7 @@ The interval format supports:
 
 - The prompt fires immediately on creation, then repeats at the specified interval
 - Each firing creates a new agent turn
-- Recurring tasks auto-expire after 7 days
+- Recurring tasks auto-expire after 30 days
 - Maximum 50 scheduled tasks can be active at once
 
 ---
@@ -155,6 +155,16 @@ If a monitor produces too many events, Fuigo stops it automatically. When this h
 
 The scheduler provides a lower-level API for creating recurring tasks. `/loop` is a convenience wrapper around the scheduler.
 
+### Cron and file changes
+
+Use `/loop cron "0 9 * * 1-5" <prompt>` for 9 a.m. on weekdays in local time. The five fields are minute, hour, day of month, month, and day of week. Cron accepts wildcards, lists, ranges, steps, and month and weekday names. It skips times missing during a daylight-saving jump and fires once when a local time repeats.
+
+Use `/loop list` for task IDs and state. Use `/loop pause <id>` to suspend automatic fires, `/loop resume <id>` to resume, and `/loop run <id>` to request one immediate run. When the word after `pause`, `resume` or `run` is not a task ID of the session, `/loop` schedules the text as a prompt, so `/loop run lint` schedules "run lint". A word shaped like a task ID always stays a command and reports that no such task exists, so a mistyped ID never becomes a recurring prompt. On the dashboard these three commands ask you to open a session first.
+
+An `on_files` pattern only matches changes in watched paths. Git-ignored folders are not watched. Creating a trigger whose pattern lies under an ignored folder shows one warning and still saves the trigger. File triggers are inactive until the folder is trusted. Matching changes can fire a task at most once per minute; changes that arrive inside that minute fire the task once when the minute ends. While a task's own run is queued or running, changes to its patterns never fire it, so a task that edits the files it watches does not trigger itself; a change made while its background child still runs is passed on with the task's next fire. Changes in the 5 seconds after the run really ended do not fire the task either, because they may be the run's own last writes; they are passed on with the task's next fire. The 5 seconds count from the moment the file watcher saw the change. A change after those 5 seconds fires as usual. A fire that is skipped because the task's previous background run is still going counts as that run: changes stay ignored until it ends. If the end of a run is never reported, changes are ignored for at most 30 minutes from its start. Changed filenames are supplied as untrusted context.
+
+Automations fire only while their session is resident. A resident session can catch up once on a missed timer when it reloads. New recurring tasks expire after 30 days. Existing tasks keep their original expiry.
+
 ### scheduler_create
 
 Create a scheduled task:
@@ -162,14 +172,17 @@ Create a scheduled task:
 | Parameter        | Description                                              |
 | ---------------- | -------------------------------------------------------- |
 | `interval`       | How often to run: `"5m"`, `"2h"`, `"1d"`, `"60s"`       |
+| `cron`           | A five-field cron expression in local time              |
+| `on_files`       | Workspace-relative globs, such as `["src/**/*.rs"]`       |
 | `prompt`         | The prompt text to execute on each fire                  |
 | `fire_immediately`| Fire on creation in addition to the interval (default: `false`) |
-| `recurring`      | Repeat (default: `true`) or fire once (`false`)          |
 | `durable`        | Persist across sessions (default: `false`)               |
+
+Choose one trigger per task. By default, each fire runs in a background subagent. Set `foreground: true` to run a turn in the main conversation.
 
 ### scheduler_list
 
-List all active scheduled tasks with their IDs, prompts, intervals, and next fire times.
+List all active scheduled tasks with their IDs, prompts, schedules, pause state, and next fire times.
 
 ### scheduler_delete
 
@@ -185,6 +198,8 @@ In the interactive TUI, press `Ctrl+G` to toggle the tasks pane. This pane lists
 - Active background tasks and their status
 - Monitor and `/loop` tasks, each with a live line-count badge
 - The task ID for each entry
+
+On a scheduled row, press `p` to pause or resume, `r` to run now, or `x` to delete it.
 
 To toggle the prompt queue instead, press `Ctrl+;`.
 
@@ -254,7 +269,7 @@ Each error or warning appears as a notification in the conversation.
 - **Use `background` for one-shot long commands** (builds, test suites, server starts)
 - **Use `/loop` for periodic checks** (CI status, test runs, health checks)
 - **Use `monitor` for real-time event streams** (log tailing, file watching)
-- **Use `scheduler_create` with `recurring: false`** for delayed one-shot tasks
+- **Use a background command with `sleep`** for delayed one-shot tasks
 - **Keep monitor filters tight** — prefer `grep --line-buffered` over raw log streams
 - **Do not use sleep loops** in normal commands to poll — use `get_command_or_subagent_output` with `timeout_ms` instead
 - **Set reasonable poll intervals** — 30s+ for remote APIs to avoid rate limits, shorter for local checks

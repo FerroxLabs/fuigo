@@ -164,6 +164,9 @@ impl WebFetchToolConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellToolsetConfig {
+    /// Built-in tools no session of this process offers the model, sub-agents included. Each config layer adds to it.
+    #[serde(default)]
+    pub disabled: Vec<String>,
     pub bash: BashToolConfig,
     pub web_search: SamplerConfig,
     #[serde(default)]
@@ -198,6 +201,35 @@ pub(crate) fn web_search_sampling_config(base: SamplerConfig) -> SamplerConfig {
         force_http1: false,
         max_retries: None,
         ..base
+    }
+}
+
+/// The web search tool sends its own request, past the sampler, so a Flux-routed search gets its spend tags here
+/// (R-160), after any value the user configured. Of a name configured in several casings only the last goes on the wire.
+pub(crate) fn tag_web_search(cfg: &mut SamplerConfig, is_subagent: bool) {
+    use fuigo_sampling_types::{RequestPurpose, refusal::is_flux_routed};
+    if !reqwest::Url::parse(&cfg.base_url)
+        .is_ok_and(|url| is_flux_routed(&url, cfg.flux_base_url.as_deref()))
+    {
+        return;
+    }
+    let tags = RequestPurpose::WebSearch.spend_tags(is_subagent);
+    let header = RequestPurpose::SPEND_TAGS_HEADER;
+    let own = cfg
+        .extra_headers
+        .iter()
+        .rposition(|(name, _)| name.eq_ignore_ascii_case(header));
+    match own {
+        Some(at) => {
+            let value = &mut cfg.extra_headers[at];
+            if !value.is_empty() {
+                value.push(',');
+            }
+            value.push_str(&tags);
+        }
+        None => {
+            cfg.extra_headers.insert(header.to_owned(), tags);
+        }
     }
 }
 
@@ -248,10 +280,12 @@ impl ShellToolsetConfig {
             header_injector: None,
             dispatch_gate: None,
             mtls_cert_dir: None,
+            prompt_cache_ttl: None,
             rate_limit_retry_threshold: None,
             reasoning_summary: None,
         };
         let mut toolset = base.unwrap_or_else(|| Self {
+            disabled: Vec::new(),
             bash: BashToolConfig::default(),
             web_search: web_search_sampling_config(default_base),
             web_fetch: WebFetchToolConfig::default(),
@@ -421,6 +455,45 @@ mod tests {
     /// by name. This one applied to everybody. It is never dialled (no api_key, and every
     /// production `SamplerConfig` comes from `agent/config.rs`), so nothing about request routing
     /// changes; what changes is that a default no longer names a host the user never chose.
+    #[test]
+    fn a_flux_routed_web_search_says_what_it_is_for() {
+        let tagged = |base_url: &str, own: &[(&str, &str)]| {
+            let mut cfg = SamplerConfig {
+                base_url: base_url.to_owned(),
+                extra_headers: own
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                ..Default::default()
+            };
+            super::tag_web_search(&mut cfg, true);
+            cfg.extra_headers.into_iter().collect::<Vec<_>>()
+        };
+        let pair = |k: &str, v: &str| vec![(k.to_owned(), v.to_owned())];
+        let ours = "fuigo-purpose:web_search,fuigo-agent:subagent";
+        let flux = "https://api.fluxrouter.ai/v1";
+        assert_eq!(tagged(flux, &[]), pair("x-litellm-tags", ours));
+        assert_eq!(
+            tagged(flux, &[("X-LiteLLM-Tags", "team:blue")]),
+            pair("X-LiteLLM-Tags", &format!("team:blue,{ours}")),
+            "the user's own tags stay first"
+        );
+        // Configured twice in different casing: the search client's `HeaderMap::insert` sends only the last one.
+        for (last, want) in [
+            ("team:blue", format!("team:blue,{ours}")),
+            ("", ours.to_owned()),
+        ] {
+            let mut wire = reqwest::header::HeaderMap::new();
+            let own = [("X-LiteLLM-Tags", "team:red"), ("x-litellm-tags", last)];
+            for (name, value) in tagged(flux, &own) {
+                let name = reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap();
+                wire.insert(name, value.parse().unwrap());
+            }
+            assert_eq!(wire["x-litellm-tags"], want.as_str());
+        }
+        assert_eq!(tagged("https://api.x.ai/v1", &[]), []);
+    }
+
     #[test]
     fn placeholder_web_search_sampler_base_is_fuigos_own_default() {
         let placeholder = ShellToolsetConfig::new(None, None);

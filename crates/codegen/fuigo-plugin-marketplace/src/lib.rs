@@ -14,7 +14,7 @@ pub mod types;
 
 pub use config::{
     env_require_sha, load_extra_sources_from_settings, load_extra_sources_from_settings_in,
-    load_require_sha, load_sources,
+    load_require_sha, load_sources, load_sources_with_tiers,
 };
 pub use error::MarketplaceError;
 pub use scanner::scan_marketplace;

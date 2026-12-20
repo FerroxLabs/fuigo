@@ -2,9 +2,23 @@
 
 use super::*;
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use fuigo_workspace::session::file_state::{
+    FileIdentity, FlexiblePath, RewindPoint, RewindPointMeta, SkipReason,
+};
+use fuigo_workspace::session::shell_snapshot::{
+    self as snapshots, DisabledReason, PathState, ShellSnapshotStore, SnapshotOutcome,
+};
+
+use crate::session::acp_types::{HeadMoved, NotRestoredFile};
+
 /// How long a rewind waits for the persistence actor to start one of its rewind_points requests (P146). Once started,
 /// a request is bounded by the storage's own lock wait.
 const REWIND_POINTS_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often a rewind's write, refused because the history moved on since its plan, is planned again before it gives up.
+const REWIND_REPLANS: usize = 3;
 
 impl SessionActor {
     pub(super) async fn close_rewind_window(&self) {
@@ -56,6 +70,10 @@ impl SessionActor {
         .and_then(Result::ok)
         .unwrap_or_default();
 
+        // Shell-made changes per prompt (F3 §3.6): the files a rewind restores, or "unknown" with why.
+        let shell_counts = self.shell_change_counts(&file_metas).await;
+        let unknown_reason = self.shell_unknown_reason().await;
+
         // Generate a rewind point for every user-typed prompt 0..current_prompt_index.
         let rewind_points = (0..current_prompt_index)
             .filter(|idx| !automatic.contains(idx))
@@ -83,12 +101,26 @@ impl SessionActor {
                     .map(|m| m.created_at.to_rfc3339())
                     .unwrap_or_default();
 
+                let num_shell_windows = file_meta.map_or(0, |m| m.num_shell_windows);
+                // No window, or one that only partly knows the prompt (R-42 (6), (7)).
+                let shell_unknown = file_meta
+                    .is_some_and(|m| m.shell_ran && (num_shell_windows == 0 || m.shell_partial));
                 RewindPointInfo {
                     prompt_index: idx,
                     created_at,
                     num_file_snapshots,
-                    has_file_changes: num_file_snapshots > 0,
+                    // A shell-only prompt restores files too, so it is not "conversation only".
+                    has_file_changes: num_file_snapshots > 0 || num_shell_windows > 0,
                     prompt_preview,
+                    shell_files: shell_counts.get(&idx).copied().unwrap_or(0),
+                    shell_unknown,
+                    shell_note: shell_unknown.then(|| {
+                        if num_shell_windows == 0 {
+                            unknown_reason.clone()
+                        } else {
+                            PARTLY_SAVED.to_owned()
+                        }
+                    }),
                 }
             })
             .collect();
@@ -135,12 +167,8 @@ impl SessionActor {
     /// Compaction collapses N+1 user messages into ~3, so the conversation in memory no longer has the User count `prompt_index` implies.
     /// `truncate_to_prompt_index` counts User items to find the cut point, so it is wrong for ALL post-compaction targets, not just at the boundary.
     /// `replay_to_prompt` reads `updates.jsonl` from scratch and handles compaction checkpoints correctly, whatever the target position.
-    async fn needs_compaction_replay(&self) -> bool {
-        let last = self
-            .chat_state_handle
-            .snapshot()
-            .await
-            .and_then(|s| s.last_compaction_prompt_index);
+    fn needs_compaction_replay(snapshot: Option<&fuigo_chat_state::ChatStateSnapshot>) -> bool {
+        let last = snapshot.and_then(|s| s.last_compaction_prompt_index);
         match last {
             Some(compaction_at) => {
                 tracing::info!(
@@ -192,8 +220,14 @@ impl SessionActor {
                 prompt_text: None,
                 error: Some(error),
                 context_tokens: None,
+                not_restored: vec![],
+                head_moved: None,
+                unchecked: vec![],
             });
         }
+        // A running idle compaction is cancelled and waited for (bounded) before anything is read, and none runs until
+        // the rewind ends (the hold drops on every way out): its commit cannot land under the rewind.
+        let _idle_hold = self.hold_idle_work().await;
         self.signals_handle().mark_reverted();
 
         let _strip_guard = if request.force && wants_conversation_rewind {
@@ -223,6 +257,9 @@ impl SessionActor {
                     current_prompt_index.saturating_sub(1)
                 )),
                 context_tokens: None,
+                not_restored: vec![],
+                head_moved: None,
+                unchecked: vec![],
             });
         }
 
@@ -235,6 +272,16 @@ impl SessionActor {
             fuigo_workspace::session::file_state::FlexiblePath,
             Option<String>,
         > = std::collections::HashMap::new();
+        // Shell-made changes (F3 §3.4): restored from the workspace tree snapshots, planned here, read-only.
+        let mut shell = ShellRewindPlan::default();
+        // What each file-tool target's newest write left there (R-42).
+        let mut identities: HashMap<FlexiblePath, Option<FileIdentity>> = HashMap::new();
+        // R-55: file-tool targets restored as 1.0.50, with no identity check (a legacy record, or one the backend
+        // could not report).
+        let mut unchecked: Vec<String> = Vec::new();
+        // R-71 (1): per file-tool target with a before-image (and not marked unknown by an undone window), the bytes
+        // the tool's newest write left there.
+        let mut tool_after: HashMap<FlexiblePath, String> = HashMap::new();
 
         if wants_file_revert {
             // The saved file contents of a resumed session load lazily. A read that fails must stop the rewind here:
@@ -265,6 +312,9 @@ impl SessionActor {
                             true,
                         )),
                         context_tokens: None,
+                        not_restored: vec![],
+                        head_moved: None,
+                        unchecked: vec![],
                     });
                 }
             };
@@ -278,8 +328,76 @@ impl SessionActor {
                 }
             }
 
+            identities = file_tool_identities(&all_points);
+            // Fable R4 M3: a device number can change across a remount or a reboot. The same inode on another device is
+            // checked as a legacy record: restored as 1.0.50 and listed as not checked.
+            for (path, id) in identities.iter_mut() {
+                if let Some(FileIdentity::Object { dev, ino, link }) = *id
+                    && let Some(FileIdentity::Object {
+                        dev: now_dev,
+                        ino: now_ino,
+                        link: now_link,
+                    }) = FileIdentity::of(&path.to_absolute(self.tool_context.cwd.as_path()))
+                    && now_dev != dev
+                    && (now_ino, now_link) == (ino, link)
+                {
+                    *id = None;
+                }
+            }
+            shell = match self
+                .plan_shell_rewind(&all_points, target_index, &mut files_to_revert, &identities)
+                .await
+            {
+                Ok(plan) => plan,
+                Err(why) => {
+                    tracing::warn!(%why, "rewind refused: a shell window it undoes cannot be read");
+                    return Ok(RewindResponse {
+                        success: false,
+                        target_prompt_index: target_index,
+                        mode,
+                        reverted_files: vec![],
+                        clean_files: vec![],
+                        conflicts: vec![],
+                        prompt_text: None,
+                        error: Some(format!(
+                            "Rewind to prompt #{target_index} was not started: {why}, so Fuigo cannot tell what \
+                             those turns changed. Nothing was changed."
+                        )),
+                        context_tokens: None,
+                        not_restored: vec![],
+                        head_moved: None,
+                        unchecked: vec![],
+                    });
+                }
+            };
+            let cwd = self.tool_context.cwd.as_path();
+            for (path, before) in &files_to_revert {
+                let after = all_points
+                    .iter()
+                    .rev()
+                    .find_map(|p| p.after_snapshots.get(path))
+                    .and_then(|s| s.content.clone());
+                if let (Some(_), Some(after), Some(key)) = (before, after, session_key(path, cwd))
+                    && !shell.unknown_seen.contains(&key)
+                {
+                    tool_after.insert(path.clone(), after);
+                }
+            }
+            let held = self.tool_bytes_held(&tool_after).await;
+            shell.guard_identities(&mut files_to_revert, &identities, &held, cwd);
+            unchecked = files_to_revert
+                .keys()
+                .filter(|k| identities.get(*k).copied().flatten().is_none())
+                .map(|k| session_key(k, cwd).unwrap_or_else(|| k.to_string()))
+                .collect();
+            unchecked.sort();
+
             // Build conflict/clean lists for the preview
             for path in files_to_revert.keys() {
+                // The newest after-state is a shell window's: compared by raw blob below (F3 §3.4 step 2).
+                if session_key(path, cwd).is_some_and(|k| shell.window_baselines.contains_key(&k)) {
+                    continue;
+                }
                 let current_content = self
                     .tool_context
                     .fs
@@ -312,6 +430,60 @@ impl SessionActor {
                     });
                 }
             }
+            // Paths the shell domain restores whose newest after-state is a file tool's: today's content check.
+            for path in &shell.file_tool_baselines {
+                let abs = FlexiblePath::Absolute(cwd.join(path));
+                let current = self
+                    .tool_context
+                    .fs
+                    .try_read_to_string(&abs)
+                    .await
+                    .unwrap_or(None);
+                let after = all_points
+                    .iter()
+                    .rev()
+                    .find_map(|p| {
+                        p.after_snapshots
+                            .iter()
+                            .find(|(k, _)| session_key(k, cwd).as_deref() == Some(path))
+                    })
+                    .and_then(|(_, s)| s.content.clone());
+                match conflict_kind(current.is_some(), after.is_some(), current == after) {
+                    None => clean_files.push(path.clone()),
+                    Some(kind) => conflicts.push(RewindConflictInfo {
+                        path: path.clone(),
+                        conflict_type: kind.to_string(),
+                    }),
+                }
+            }
+            // Paths whose newest after-state is a window's: the raw bytes now against that window's end blob, so an
+            // EOL-only edit is a conflict.
+            match shell.window_conflicts().await {
+                Ok((clean, found)) => {
+                    clean_files.extend(clean);
+                    conflicts.extend(found);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "rewind: shell-changed files could not be checked; the rewind is refused");
+                    return Ok(RewindResponse {
+                        success: false,
+                        target_prompt_index: target_index,
+                        mode,
+                        reverted_files: vec![],
+                        clean_files: vec![],
+                        conflicts: vec![],
+                        prompt_text: None,
+                        error: Some(format!(
+                            "Rewind to prompt #{target_index} was not started: the files shell commands changed \
+                             could not be checked ({error:#}). Nothing was changed."
+                        )),
+                        context_tokens: None,
+                        not_restored: vec![],
+                        head_moved: None,
+                        unchecked: vec![],
+                    });
+                }
+            }
         }
 
         // ── Preview mode (force=false): pure dry run, no mutations ────
@@ -332,6 +504,9 @@ impl SessionActor {
                 prompt_text: None,
                 error,
                 context_tokens: None,
+                not_restored: shell.not_restored,
+                head_moved: shell.head_moved,
+                unchecked,
             });
         }
 
@@ -354,6 +529,9 @@ impl SessionActor {
                         prompt_text: None,
                         error: Some(error),
                         context_tokens: None,
+                        not_restored: vec![],
+                        head_moved: None,
+                        unchecked: vec![],
                     });
                 }
             }
@@ -384,6 +562,9 @@ impl SessionActor {
                          may be writing it. Nothing was changed; run the same rewind again."
                     )),
                     context_tokens: None,
+                    not_restored: vec![],
+                    head_moved: None,
+                    unchecked: vec![],
                 });
             }
         };
@@ -413,6 +594,9 @@ impl SessionActor {
                     pre_rewind.display()
                 )),
                 context_tokens: None,
+                not_restored: vec![],
+                head_moved: None,
+                unchecked: vec![],
             });
         }
 
@@ -446,25 +630,97 @@ impl SessionActor {
                              written ({error}). Nothing was changed."
                             )),
                             context_tokens: None,
+                            not_restored: vec![],
+                            head_moved: None,
+                            unchecked: vec![],
                         });
                     }
                 }
             }
         };
 
+        // The bytes the journal names: a plan made again before the write may only write these.
+        let planned_fingerprint = conversation_commit
+            .as_ref()
+            .map(|commit| commit.after.clone());
+
         // Execute file revert. A file that cannot be restored or deleted is reported, never counted as reverted (DI-02).
         let mut reverted_files = Vec::new();
         let mut failed_files: Vec<(String, String)> = Vec::new();
+        // R-65 (1): what the writes below left at the file-tool targets, for the saved points.
+        let mut rewound = Vec::new();
         if wants_file_revert {
+            // Shell-made changes from the start trees, in two phases around the file-tool reverts: deletes first (a
+            // link a command made goes before any write below it), writes last. Both through held folder handles.
+            let cwd = self.tool_context.cwd.as_path().to_path_buf();
+            let mut shell_done = shell.restore(false).await;
+            // Grok R4 M: a shell delete the restore kept (R-23) leaves what is below it as it is: a file-tool target
+            // there is a not-restored line, as the preview's unknown conflict said, never a failure.
+            let kept: HashSet<String> = shell
+                .not_restored
+                .iter()
+                .map(|n| n.path.clone())
+                .filter(|p| shell.deletes.values().flatten().any(|d| d == p))
+                .collect();
+            // R-71 (1), checked again now the shell deletes ran.
+            let held = self.tool_bytes_held(&tool_after).await;
+            // R-71 (2), (3): a target with a known identity is staged (its temp written, not yet renamed); what each
+            // staged file will leave at its path is saved before any of them replaces its path.
+            let mut staged = Vec::new();
+            // What each restore write or delete left at its path, from the write itself (R-71 (2)).
+            let mut left: Vec<(std::path::PathBuf, FileIdentity)> = Vec::new();
             for (rel_path, content) in files_to_revert {
-                let outcome = match &content {
-                    Some(data) => self
+                let expected = identities.get(&rel_path).copied().flatten();
+                let known = shell.saw_known(&rel_path, &cwd);
+                let saw = known || held.contains(&rel_path);
+                // Legacy records (R-42 (4)); an identity decides the rest, checked again now the shell deletes ran.
+                let refused = if expected.is_none() && shell.through_link(&rel_path, &cwd) {
+                    Some(LINK_NOW)
+                } else if !identity_holds(expected, &rel_path, &cwd, &HashSet::new(), saw) {
+                    Some(REPLACED)
+                } else {
+                    None
+                };
+                if let (Some(reason), Some(key)) = (refused, session_key(&rel_path, &cwd))
+                    && key
+                        .match_indices('/')
+                        .any(|(i, _)| kept.contains(&key[..i]))
+                {
+                    shell.not_restored.push(NotRestoredFile {
+                        path: key,
+                        reason: reason.to_owned(),
+                    });
+                    continue;
+                }
+                let abs = rel_path.to_absolute(&cwd);
+                let outcome = match (&content, expected) {
+                    _ if refused == Some(LINK_NOW) => Err(
+                        "could not restore it: it or a folder in its path is now a link".to_owned(),
+                    ),
+                    _ if refused.is_some() => Err(format!("could not restore it: {REPLACED}")),
+                    (Some(data), Some(expected)) => {
+                        match stage_restore(abs.clone(), data.clone().into_bytes()).await {
+                            Ok((replacement, identity)) => {
+                                staged.push((
+                                    rel_path,
+                                    abs,
+                                    expected,
+                                    known,
+                                    replacement,
+                                    identity,
+                                ));
+                                continue;
+                            }
+                            Err(e) => Err(format!("could not restore it: {e}")),
+                        }
+                    }
+                    (Some(data), None) => self
                         .tool_context
                         .fs
                         .write_file(&rel_path, data.as_bytes())
                         .await
                         .map_err(|e| format!("could not restore it: {e}")),
-                    None => match self.tool_context.fs.exists(&rel_path).await {
+                    (None, _) => match self.tool_context.fs.exists(&rel_path).await {
                         Ok(false) => Ok(()),
                         Ok(true) => self
                             .tool_context
@@ -473,7 +729,8 @@ impl SessionActor {
                             .await
                             .map_err(|e| format!("could not delete it: {e}")),
                         Err(e) => Err(format!("could not check whether it exists: {e}")),
-                    },
+                    }
+                    .map(|()| left.push((abs, FileIdentity::deleted()))),
                 };
                 match outcome {
                     Ok(()) => reverted_files.push(rel_path.to_string()),
@@ -483,6 +740,140 @@ impl SessionActor {
                     }
                 }
             }
+            // R-84 (1): the shell writes are staged too, and what they will leave is saved with the file-tool ones.
+            let shell_staged = shell.stage(true).await;
+            let shell_planned: Vec<_> = shell_staged
+                .iter()
+                .filter_map(|(_, s)| s.as_ref().ok())
+                .flat_map(|s| s.identities())
+                .map(|(path, identity)| (cwd.join(path), identity))
+                .collect();
+            // Astra R5 H2: saved first, so a Fuigo killed after a rename below still finds that file after a resume.
+            // Killed before its rename, the path still holds the tool's bytes, which R-71 (1) accepts. Paths no record
+            // names need no save.
+            let planned: Vec<_> = staged
+                .iter()
+                .map(|(_, abs, _, _, _, identity)| (abs.clone(), *identity))
+                .chain(shell_planned.iter().cloned())
+                .collect();
+            let planned = self
+                .file_state_tracker
+                .note_rewind_writes(&cwd, &planned)
+                .await;
+            let mut saved = Ok(());
+            if !planned.is_empty() {
+                saved = match self
+                    .rewrite_rewind_points_for_rewind(
+                        crate::session::storage::RewindPointsRewrite::Identities(target_index),
+                        planned,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(undo) => {
+                        self.end_kept_rewind_points(undo, target_index).await;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                };
+            }
+            for (rel_path, abs, expected, known, replacement, identity) in staged {
+                // R-84 (2): a same-bytes approval holds only while the path still holds those bytes, read again
+                // right before its rename.
+                let saw = known
+                    || match tool_after.get(&rel_path) {
+                        Some(after) => {
+                            self.tool_context
+                                .fs
+                                .try_read_to_string(&rel_path)
+                                .await
+                                .ok()
+                                .flatten()
+                                .as_ref()
+                                == Some(after)
+                        }
+                        None => false,
+                    };
+                let outcome = match &saved {
+                    Err(e) => Err(format!(
+                        "could not restore it: what it leaves there could not be saved first ({e})"
+                    )),
+                    Ok(())
+                        if !identity_holds(
+                            Some(expected),
+                            &rel_path,
+                            &cwd,
+                            &HashSet::new(),
+                            saw,
+                        ) =>
+                    {
+                        Err(format!("could not restore it: {REPLACED}"))
+                    }
+                    Ok(()) => tokio::task::spawn_blocking(move || replacement.commit())
+                        .await
+                        .map_err(std::io::Error::other)
+                        .flatten()
+                        .map_err(|e| format!("could not restore it: {e}")),
+                };
+                match outcome {
+                    Ok(()) => {
+                        #[cfg(test)]
+                        after_restore_write(&self.session_info.id.0, &abs);
+                        left.push((abs, identity));
+                        reverted_files.push(rel_path.to_string());
+                    }
+                    Err(reason) => {
+                        tracing::warn!(path = %rel_path, %reason, "rewind: file not reverted");
+                        // The path still holds what it held: its records get that back.
+                        left.push((abs, expected));
+                        failed_files.push((rel_path.to_string(), reason));
+                    }
+                }
+            }
+            let refused = saved
+                .as_ref()
+                .err()
+                .map(|e| format!("what it leaves there could not be saved first ({e})"));
+            shell_done.extend(shell.commit(shell_staged, refused).await);
+            let mut placed = HashSet::new();
+            for (path, outcome) in shell_done {
+                match outcome {
+                    Ok(identity) => {
+                        placed.insert(cwd.join(&path));
+                        left.extend(identity.map(|id| (cwd.join(&path), id)));
+                        reverted_files.push(path);
+                    }
+                    Err(reason) => {
+                        tracing::warn!(%path, %reason, "rewind: shell-changed file not reverted");
+                        failed_files.push((path, reason));
+                    }
+                }
+            }
+            // R-84 (1): a shell write saved first and not renamed (failed or kept): its records get back what the path
+            // still holds.
+            for (abs, _) in shell_planned
+                .iter()
+                .filter(|(abs, _)| !placed.contains(abs))
+            {
+                left.extend(
+                    identities
+                        .iter()
+                        .find(|(p, _)| p.to_absolute(&cwd) == *abs)
+                        .and_then(|(_, id)| *id)
+                        .map(|id| (abs.clone(), id)),
+                );
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(killed) = self
+                .killed_by_seam(crate::session::storage::rewind_crash_seam::Stage::AfterFileWrites)
+            {
+                return Ok(killed);
+            }
+            // R-55 (a): what this rewind wrote or deleted is what a later rewind (or a retry) finds there.
+            rewound = self
+                .file_state_tracker
+                .note_rewind_writes(&cwd, &left)
+                .await;
         }
 
         // A partial file revert stops here, before the conversation is rewound and before any rewind snapshot is dropped.
@@ -492,6 +883,23 @@ impl SessionActor {
         // point in time that some files do not match, and dropping the snapshots would lose the only saved contents of
         // the files that were not restored.
         if !failed_files.is_empty() {
+            // R-65 (1): the files it did write are saved with what it left there, so the same rewind run again finds
+            // them, also after a resume. No row is dropped.
+            if !rewound.is_empty() {
+                match self
+                    .rewrite_rewind_points_for_rewind(
+                        crate::session::storage::RewindPointsRewrite::Identities(target_index),
+                        rewound,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(undo) => self.end_kept_rewind_points(undo, target_index).await,
+                    Err(error) => {
+                        tracing::warn!(%error, target_index, "rewind: what the partial rewind wrote was not saved")
+                    }
+                }
+            }
             failed_files.sort();
             reverted_files.sort();
             let failures = failed_files
@@ -524,6 +932,9 @@ impl SessionActor {
                     failed_files.len(),
                 )),
                 context_tokens: None,
+                not_restored: vec![],
+                head_moved: None,
+                unchecked: vec![],
             });
         }
 
@@ -560,7 +971,7 @@ impl SessionActor {
         let mut points_kept = None;
         if let Some(rewrite) = rewrite {
             match self
-                .rewrite_rewind_points_for_rewind(rewrite, conversation_commit)
+                .rewrite_rewind_points_for_rewind(rewrite, rewound, conversation_commit)
                 .await
             {
                 Ok(kept) => points_kept = Some(kept),
@@ -581,6 +992,9 @@ impl SessionActor {
                              saved file contents are kept; fix the cause and run the same rewind again."
                         )),
                         context_tokens: None,
+                        not_restored: vec![],
+                        head_moved: None,
+                        unchecked: vec![],
                     });
                 }
             }
@@ -596,9 +1010,10 @@ impl SessionActor {
         let mut prompt_text: Option<String> = None;
         if let Some(plan) = planned_conversation {
             let PlannedConversationRewind {
-                conversation,
-                replay_compaction_marker,
+                mut conversation,
+                mut replay_compaction_marker,
                 prompt_text: planned_prompt_text,
+                mut epoch,
             } = plan;
             prompt_text = planned_prompt_text;
 
@@ -607,14 +1022,67 @@ impl SessionActor {
             let head_withheld = conversation
                 .iter()
                 .any(ConversationItem::project_files_withheld);
-            // The rewound history must be stored before the rewind can succeed (P111, Astra r4): it is persisted
-            // first, with the disk acknowledged, and only then applied in memory. A failure leaves the conversation
-            // as it was and keeps every snapshot, like a partial file revert above, so the same rewind can be retried.
-            if let Err(error) = self
-                .chat_state_handle
-                .replace_conversation_persisted(conversation)
-                .await
+            #[cfg(test)]
             {
+                let hold = self.compaction.idle.hold_rewind_before_write.take();
+                if let Some((reached, release)) = hold {
+                    let _ = reached.send(());
+                    let _ = release.await;
+                }
+            }
+            // The rewound history must be stored before the rewind can succeed (P111, Astra r4): it is persisted
+            // first, with the disk acknowledged, and only then applied in memory, with the prompt index and the
+            // compaction marker, in one step. A failure leaves the conversation as it was and keeps every snapshot,
+            // like a partial file revert above, so the same rewind can be retried.
+            // The write is refused when the history changed since the snapshot the plan was made from (an idle
+            // compaction committed in between, say): it would cut a summary with the rule for an uncompacted history.
+            // The rewind is then planned again from a new snapshot, and goes on only when that gives the conversation
+            // the journal already names.
+            let mut replans = 0;
+            let saved = loop {
+                let rewound = fuigo_chat_state::commands::RewoundConversation {
+                    items: conversation,
+                    prompt_index: target_index,
+                    compaction_marker: replay_compaction_marker,
+                };
+                match self
+                    .chat_state_handle
+                    .replace_conversation_for_rewind(epoch, rewound)
+                    .await
+                {
+                    Err(error)
+                        if fuigo_chat_state::commands::HistoryMovedOn::is(&error)
+                            && replans < REWIND_REPLANS =>
+                    {
+                        replans += 1;
+                        tracing::info!(
+                            target_index,
+                            replans,
+                            "rewind: the history moved on since the plan; planning again"
+                        );
+                        let again = match self.plan_conversation_rewind(target_index).await {
+                            Ok(Ok(again)) => again,
+                            Ok(Err(message)) => break Err(std::io::Error::other(message)),
+                            Err(error) => break Err(std::io::Error::other(error.to_string())),
+                        };
+                        let same = crate::session::storage::ContentFingerprint::of_jsonl(
+                            &again.conversation,
+                        )
+                        .ok()
+                        .is_some_and(|fingerprint| Some(fingerprint) == planned_fingerprint);
+                        if !same {
+                            break Err(std::io::Error::other(
+                                "the conversation changed while the rewind ran",
+                            ));
+                        }
+                        conversation = again.conversation;
+                        replay_compaction_marker = again.replay_compaction_marker;
+                        epoch = again.epoch;
+                    }
+                    other => break other,
+                }
+            };
+            if let Err(error) = saved {
                 tracing::warn!(%error, target_index, "rewind: the rewound conversation could not be saved");
                 // The rewind did not go through: rewind_points.jsonl gets back what it held (P146).
                 let points_note = match points_kept.take() {
@@ -646,6 +1114,9 @@ impl SessionActor {
                          fix the cause and run the same rewind again.{points_note}"
                     )),
                     context_tokens: None,
+                    not_restored: vec![],
+                    head_moved: None,
+                    unchecked: vec![],
                 });
             }
             self.withheld_pending
@@ -662,19 +1133,9 @@ impl SessionActor {
             if let Ok(mut pending) = self.rewind_pending_prompt.lock() {
                 *pending = prompt_text.clone();
             }
-            // Use a snapshot to set the correct prompt_index and truncated prompt_texts.
-            // The actor's TruncateToPromptIndex doesn't apply here because the conversation was already truncated locally
-            // Instead, snapshot and restore with the corrected fields
-            if let Some(mut snap) = self.chat_state_handle.snapshot().await {
-                snap.prompt_index = target_index;
-                snap.prompt_texts.truncate(target_index);
-                // Cross-compaction rewind recomputes the marker (the rebuilt conversation may have dropped the summary)
-                // Standard truncation keeps the existing marker
-                let new_marker =
-                    replay_compaction_marker.unwrap_or(snap.last_compaction_prompt_index);
-                snap.last_compaction_prompt_index = new_marker;
-                self.chat_state_handle.restore_snapshot(snap);
-            }
+            // The prompt index, the prompt texts and the marker (recomputed by a cross-compaction replay, kept by a
+            // standard truncation) were set with the write above, so nothing can land between them.
+            self.compaction.density.take();
             self.finish_conversation_rewind(target_index, marker_created_at)
                 .await;
         }
@@ -695,30 +1156,9 @@ impl SessionActor {
         {
             return Ok(killed);
         }
-        // Done: the durable copy kept during the rewind goes, and the rewind points locks are released. A failure here
-        // changes nothing the rewind did (the copy is only left behind).
-        // If the End never ran (the persistence queue was stuck behind another process's lock and the request was
-        // abandoned), the copy is removed here: the rewrite lock is still held, so nobody else can be using it, and a
-        // copy left behind would refuse every later rewind over a rewind that did finish (P153).
-        if let Some(undo) = points_kept.take()
-            && let Err(error) = self.end_rewind_points_for_rewind(undo, false).await
-        {
-            tracing::warn!(%error, target_index, "rewind: rewind_points.jsonl.pre-rewind was not removed by the queue");
-            let points = crate::session::persistence::session_dir(&self.session_info)
-                .join("rewind_points.jsonl");
-            // No-follow: a link at that path is removed as a link, a missing path is already done. The journal goes
-            // after the copy (P164).
-            let removed = match self.rebuild_spec.session_writer.as_ref() {
-                Some(writer) => {
-                    crate::session::storage::jsonl::rewind_reconcile::remove_copy_then_journal(
-                        writer, &points,
-                    )
-                }
-                None => Err(crate::session::storage::jsonl::no_writer_error(&points)),
-            };
-            if let Err(error) = removed {
-                tracing::warn!(%error, target_index, path = %points.display(), "rewind: rewind_points.jsonl.pre-rewind could not be removed");
-            }
+        // Done: the durable copy kept during the rewind goes, and the rewind points locks are released.
+        if let Some(undo) = points_kept.take() {
+            self.end_kept_rewind_points(undo, target_index).await;
         }
         drop(rewind_points_lock);
 
@@ -741,6 +1181,9 @@ impl SessionActor {
             prompt_text,
             error: None,
             context_tokens,
+            not_restored: shell.not_restored,
+            head_moved: shell.head_moved,
+            unchecked,
         })
     }
 
@@ -755,15 +1198,18 @@ impl SessionActor {
         let session_dir = crate::session::persistence::session_dir(&self.session_info);
         let updates_path = session_dir.join("updates.jsonl");
 
-        let prompt_text = self
-            .chat_state_handle
-            .snapshot()
-            .await
+        // The compaction marker, the prompt text and the conversation come from ONE actor read: a compaction committed
+        // between two reads would have the summary cut with the rule for an uncompacted history.
+        // Its epoch goes with the plan: the write is refused when the history changed after it.
+        let (epoch, snapshot) = match self.chat_state_handle.snapshot_with_epoch().await {
+            Some((epoch, snapshot)) => (epoch, Some(snapshot)),
+            None => (0, None),
+        };
+        let prompt_text = snapshot
+            .as_ref()
             .and_then(|snap| snap.prompt_texts.get(target_index).cloned());
-
-        let needs_replay = self.needs_compaction_replay().await;
-
-        let mut conversation = self.chat_state_handle.get_conversation().await;
+        let needs_replay = Self::needs_compaction_replay(snapshot.as_ref());
+        let mut conversation = snapshot.map(|snap| snap.conversation).unwrap_or_default();
 
         // Cross-compaction replay recomputes whether a compaction summary survives; `None` keeps the existing marker (standard truncation)
         let mut replay_compaction_marker: Option<Option<usize>> = None;
@@ -858,6 +1304,7 @@ impl SessionActor {
             conversation,
             replay_compaction_marker,
             prompt_text,
+            epoch,
         }))
     }
 
@@ -1020,15 +1467,17 @@ impl SessionActor {
     }
 
     /// The rewind's rewrite of `rewind_points.jsonl`, while it holds the rewrite lock; on success, what the file held
-    /// and what was written.
+    /// and what was written. `rewound`: what the rewind left at the files it wrote, for the rows that stay (R-65 (1)).
     async fn rewrite_rewind_points_for_rewind(
         &self,
         rewrite: crate::session::storage::RewindPointsRewrite,
+        rewound: Vec<fuigo_workspace::session::file_state::RewoundIdentity>,
         conversation: Option<crate::session::storage::RewindConversation>,
     ) -> std::io::Result<crate::session::storage::RewindPointsUndo> {
         self.rewind_points_request("rewrite rewind_points.jsonl", |gate, respond_to| {
             PersistenceMsg::RewriteRewindPointsAndAck {
                 rewrite,
+                rewound,
                 conversation,
                 gate,
                 respond_to,
@@ -1055,6 +1504,9 @@ impl SessionActor {
                 prompt_text: None,
                 error: Some(format!("killed by the test seam at {stage:?}")),
                 context_tokens: None,
+                not_restored: vec![],
+                head_moved: None,
+                unchecked: vec![],
             },
         )
     }
@@ -1076,6 +1528,36 @@ impl SessionActor {
             },
         )
         .await?
+    }
+
+    /// A rewind whose rewrite of `rewind_points.jsonl` stands is done: its durable copy goes. If the End never ran (the
+    /// persistence queue was stuck behind another process's lock and the request was abandoned), the copy is removed
+    /// here: the rewrite lock is still held, so nobody else can be using it, and a copy left behind would refuse every
+    /// later rewind over a rewind that did finish (P153). A failure here changes nothing the rewind did.
+    async fn end_kept_rewind_points(
+        &self,
+        undo: crate::session::storage::RewindPointsUndo,
+        target_index: usize,
+    ) {
+        let Err(error) = self.end_rewind_points_for_rewind(undo, false).await else {
+            return;
+        };
+        tracing::warn!(%error, target_index, "rewind: rewind_points.jsonl.pre-rewind was not removed by the queue");
+        let points = crate::session::persistence::session_dir(&self.session_info)
+            .join("rewind_points.jsonl");
+        // No-follow: a link at that path is removed as a link, a missing path is already done. The journal goes after
+        // the copy (P164).
+        let removed = match self.rebuild_spec.session_writer.as_ref() {
+            Some(writer) => {
+                crate::session::storage::jsonl::rewind_reconcile::remove_copy_then_journal(
+                    writer, &points,
+                )
+            }
+            None => Err(crate::session::storage::jsonl::no_writer_error(&points)),
+        };
+        if let Err(error) = removed {
+            tracing::warn!(%error, target_index, path = %points.display(), "rewind: rewind_points.jsonl.pre-rewind could not be removed");
+        }
     }
 
     pub(super) async fn merge_rewind_tracker_from(&self, target_index: usize) {
@@ -1147,4 +1629,1120 @@ struct PlannedConversationRewind {
     replay_compaction_marker: Option<Option<usize>>,
     /// The text of the prompt at the target, to pre-fill the input.
     prompt_text: Option<String>,
+    /// The chat-state mutation epoch of the snapshot the plan was made from.
+    epoch: u64,
 }
+
+// ── F3 §3.3-§3.6: workspace tree snapshots of shell-made changes ───────────
+
+/// How long the first tool waits for the start pass. Past it the prompt has no window ("unknown") and the pass
+/// finishes in the background, filling the stat cache for the next one (F3 §8a).
+const START_JOIN_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
+/// Tests wait longer (R-45 (d)): under a full suite's load a start pass can take over 3 s, and then no window is stored.
+#[cfg(test)]
+const TEST_START_JOIN_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+/// Test hook: the sessions whose first tool waits only the production [`START_JOIN_BOUND`] (the forced-expiry test).
+#[cfg(test)]
+pub(crate) static PRODUCTION_START_JOIN: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+/// How long a prompt's start and end wait to learn whether a background task is running (a local count, no client
+/// round-trip). Past it the count is unknown: the start sets the flag and the end stores no window.
+const TASK_LIST_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+/// The "Not restored" list in a response is capped; the result block caps its own display.
+const NOT_RESTORED_CAP: usize = 200;
+
+/// Test hook: delays before a session's start pass (R8), one per session id so parallel tests do not share one.
+#[cfg(test)]
+pub(crate) static START_DELAY: std::sync::Mutex<Vec<(String, std::time::Duration)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The words a user sees for why a session takes no snapshots.
+pub(crate) fn shell_off_text(reason: DisabledReason) -> &'static str {
+    match reason {
+        DisabledReason::NotGit => "not a git repository",
+        DisabledReason::NotLocal => "the files are on another machine",
+        DisabledReason::Untrusted => "folder not trusted",
+        DisabledReason::Slow => "snapshots took too long here",
+        DisabledReason::StoreFull => "the snapshot store is full",
+        DisabledReason::FeatureOff => "shell snapshots are off",
+        DisabledReason::Headless => "shell snapshots are off in headless mode",
+    }
+}
+
+fn skip_text(reason: SkipReason) -> &'static str {
+    match reason {
+        SkipReason::TooLarge => "too large",
+        SkipReason::SecretName => "a secret or excluded name",
+        SkipReason::Filtered => "a filtered file (LFS or encrypted)",
+        SkipReason::Submodule => "a submodule",
+        SkipReason::NestedRepo => "a nested repository",
+        SkipReason::OverPathCap | SkipReason::OverByteCap => "too many changes in one turn",
+        SkipReason::StoreFull => "the snapshot store is full",
+        SkipReason::Unknown => "Fuigo could not tell what it held",
+    }
+}
+
+/// A file-tool path in session coordinates (`a/b.rs`); `None` for a path outside the cwd.
+fn session_key(path: &FlexiblePath, cwd: &std::path::Path) -> Option<String> {
+    match path.try_to_relative(cwd) {
+        FlexiblePath::Relative(rel) => Some(
+            AsRef::<std::path::Path>::as_ref(&rel)
+                .to_string_lossy()
+                .replace('\\', "/"),
+        ),
+        FlexiblePath::Absolute(_) => None,
+    }
+}
+
+/// The conflict type of a path whose state Fuigo could not read (R-23).
+const STATE_UNKNOWN: &str = "state_unknown";
+
+/// Why a file-tool revert left a path: a command made it, or a folder above it, a link.
+const LINK_NOW: &str =
+    "it or a folder in its path is now a link, so Fuigo does not write through it";
+
+/// Why a file-tool revert left a path (R-42): it no longer holds what the tool's newest write left there.
+const REPLACED: &str = "it is no longer the file Fuigo's tool left there (replaced, or now a link), so Fuigo does not \
+                        write it";
+
+/// The picker's note for a prompt whose window only partly knows it (R-42 (6), (7)).
+const PARTLY_SAVED: &str = "some of that turn's changes were not saved";
+
+/// R-71 (2): a file-tool restore staged as the file tools write (`LocalFs`): the temp beside the target is written and
+/// synced, not yet renamed. The identity is the temp's, which the rename puts at the path, never a later look at it.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "rewind restore of a file-tool target (user content), as the file tool wrote it; not a session-folder write"
+)]
+async fn stage_restore(
+    path: std::path::PathBuf,
+    data: Vec<u8>,
+) -> std::io::Result<(fuigo_config::fs_atomic::StagedReplacement, FileIdentity)> {
+    tokio::task::spawn_blocking(move || {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let link = path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink());
+        let staged = fuigo_config::write_through::stage_file_atomically_with(
+            &path,
+            &data,
+            fuigo_config::write_through::NewFileMode::Default,
+        )?;
+        // A FIFO or device is written in place (no temp): unavailable, as for the tool's own write (R-65 (3)).
+        let identity = match staged.temp_path().and_then(FileIdentity::of) {
+            Some(FileIdentity::Object { dev, ino, .. }) => FileIdentity::Object { dev, ino, link },
+            _ => FileIdentity::Unavailable,
+        };
+        Ok((staged, identity))
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// Test hook (Astra R5 H1): run right after a session's file-tool restore renamed its file into place.
+#[cfg(test)]
+pub(crate) static AFTER_RESTORE_WRITE: std::sync::Mutex<Vec<AfterRestoreWrite>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// A session id and the hook run after each of its file-tool restores.
+#[cfg(test)]
+type AfterRestoreWrite = (String, fn(&std::path::Path));
+
+#[cfg(test)]
+fn after_restore_write(session: &str, path: &std::path::Path) {
+    let hook = AFTER_RESTORE_WRITE
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(id, _)| id == session)
+        .map(|(_, f)| *f);
+    if let Some(f) = hook {
+        f(path);
+    }
+}
+
+/// Per file-tool target, what the newest file-tool write in `points` left there (R-42); `None` = a legacy record, or
+/// an identity the backend could not report (R-55): both restore as 1.0.50.
+fn file_tool_identities(points: &[RewindPoint]) -> HashMap<FlexiblePath, Option<FileIdentity>> {
+    let mut newest: HashMap<FlexiblePath, (usize, Option<FileIdentity>)> = HashMap::new();
+    for point in points {
+        for (path, snap) in &point.file_snapshots {
+            match newest.get(path) {
+                Some((at, _)) if *at > point.prompt_index => {}
+                _ => {
+                    let known = snap.identity.filter(|i| *i != FileIdentity::Unavailable);
+                    newest.insert(path.clone(), (point.prompt_index, known));
+                }
+            }
+        }
+    }
+    newest.into_iter().map(|(p, (_, id))| (p, id)).collect()
+}
+
+/// Whether a file-tool revert may write or delete `path` (R-42): it still resolves to what the tool's newest write left
+/// (`expected`), or it is absent (or a shell delete in `removed` runs first and removes it or a folder above it) and
+/// no link is on its way down from `cwd`, so a recreated file lands inside the workspace. `None` = a legacy record,
+/// restored as 1.0.50. `window_saw`: an undone window saw, and knew, a command change it after that write (R-55 (b),
+/// R-65 (2)), or it holds exactly the bytes that write left and the record has a before-image (R-71 (1)).
+fn identity_holds(
+    expected: Option<FileIdentity>,
+    path: &FlexiblePath,
+    cwd: &std::path::Path,
+    removed: &HashSet<&str>,
+    window_saw: bool,
+) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    let Some(key) = session_key(path, cwd) else {
+        return false;
+    };
+    let on_the_way = || {
+        key.match_indices('/')
+            .map(|(i, _)| &key[..i])
+            .chain(std::iter::once(key.as_str()))
+    };
+    let absent_and_no_link = || {
+        for p in on_the_way() {
+            if removed.contains(p) {
+                return true;
+            }
+            match cwd.join(p).symlink_metadata() {
+                Ok(m) if m.file_type().is_symlink() => return false,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+                Err(_) => return false,
+            }
+        }
+        false
+    };
+    if on_the_way().any(|p| removed.contains(p)) {
+        return absent_and_no_link();
+    }
+    match FileIdentity::of(&cwd.join(&key)) {
+        Some(FileIdentity::Absent) => absent_and_no_link(),
+        // R-55 (b): a command replaced it and a window saw that (`git checkout`, `sed -i`): a regular file with no link
+        // on its way down from `cwd` is restored, as in 1.0.50. Inode equality applies only where no window saw it.
+        Some(FileIdentity::Object { link: false, .. }) if window_saw => {
+            key.match_indices('/').all(|(i, _)| {
+                cwd.join(&key[..i])
+                    .symlink_metadata()
+                    .is_ok_and(|m| !m.file_type().is_symlink())
+            }) && cwd.join(&key).symlink_metadata().is_ok_and(|m| m.is_file())
+        }
+        now => expected != FileIdentity::Absent && now == Some(expected),
+    }
+}
+
+/// Today's three conflict types; `None` = clean.
+fn conflict_kind(now: bool, after: bool, same: bool) -> Option<&'static str> {
+    if same {
+        None
+    } else if !now && after {
+        Some("deleted_externally")
+    } else if now && !after {
+        Some("created_externally")
+    } else {
+        Some("modified_externally")
+    }
+}
+
+fn short(id: &str) -> String {
+    id.chars().take(7).collect()
+}
+
+/// The shell domain's part of one rewind (F3 §3.4), planned read-only before anything changes.
+#[derive(Default)]
+struct ShellRewindPlan {
+    store: Option<Arc<ShellSnapshotStore>>,
+    /// (Start tree, window start) -> session paths the tree holds, written back from it (that window holds the path's
+    /// earliest capture).
+    writes: BTreeMap<(String, chrono::DateTime<chrono::Utc>), Vec<String>>,
+    /// The same for paths the tree proves absent: deleted, before any file-tool revert runs.
+    deletes: BTreeMap<(String, chrono::DateTime<chrono::Utc>), Vec<String>>,
+    /// Paths an undone window changed or skipped (`""` = its whole scope): a file-tool revert below one that is now a
+    /// link fails.
+    touched: HashSet<String>,
+    /// Restore targets (either domain) whose newest after-state is a window's: its end blob, `None` = absent.
+    window_baselines: HashMap<String, Option<String>>,
+    /// Shell restore targets whose newest after-state is a file tool's: today's content check.
+    file_tool_baselines: Vec<String>,
+    /// Paths an undone window changed without vouching for them (R-65 (2)): its start was Unknown, or it skipped the
+    /// path, a folder above it or its whole scope at either end.
+    unknown_seen: HashSet<String>,
+    not_restored: Vec<NotRestoredFile>,
+    head_moved: Option<HeadMoved>,
+}
+
+impl ShellRewindPlan {
+    /// R-55 (b), R-65 (2): an undone window saw a command change `path` after the file tool's write, and knew the
+    /// change.
+    fn saw_known(&self, path: &FlexiblePath, cwd: &std::path::Path) -> bool {
+        session_key(path, cwd).is_some_and(|k| {
+            self.window_baselines.contains_key(&k) && !self.unknown_seen.contains(&k)
+        })
+    }
+
+    /// Current raw bytes against each window baseline: `(clean, conflicts)`. A path whose state now or before the
+    /// turn is Unknown (R-23) is a conflict.
+    async fn window_conflicts(&self) -> anyhow::Result<(Vec<String>, Vec<RewindConflictInfo>)> {
+        let unknown = self.not_restored.iter().map(|n| RewindConflictInfo {
+            path: n.path.clone(),
+            conflict_type: STATE_UNKNOWN.to_string(),
+        });
+        let Some(store) = &self.store else {
+            return Ok((vec![], unknown.collect()));
+        };
+        let mut paths: Vec<String> = self.window_baselines.keys().cloned().collect();
+        paths.sort();
+        let now = store.hash_current(&paths).await?;
+        let (mut clean, mut conflicts) = (Vec::new(), Vec::new());
+        for (path, current) in paths.into_iter().zip(now) {
+            let after = self.window_baselines[&path].as_deref();
+            let kind = match &current {
+                PathState::Unknown => Some(STATE_UNKNOWN),
+                PathState::Absent => conflict_kind(false, after.is_some(), after.is_none()),
+                PathState::Present(id) => {
+                    conflict_kind(true, after.is_some(), after == Some(id.as_str()))
+                }
+            };
+            match kind {
+                None => clean.push(path),
+                Some(kind) => conflicts.push(RewindConflictInfo {
+                    path,
+                    conflict_type: kind.to_string(),
+                }),
+            }
+        }
+        conflicts.extend(unknown);
+        Ok((clean, conflicts))
+    }
+
+    /// R-42 (2): a file-tool target whose path no longer holds what the tool's newest write left is not written or
+    /// deleted: a not-restored line, and a conflict in the preview. The shell deletes run first, so a path they remove
+    /// counts as absent.
+    fn guard_identities(
+        &mut self,
+        files_to_revert: &mut HashMap<FlexiblePath, Option<String>>,
+        identities: &HashMap<FlexiblePath, Option<FileIdentity>>,
+        held: &HashSet<FlexiblePath>,
+        cwd: &std::path::Path,
+    ) {
+        let removed: HashSet<&str> = self
+            .deletes
+            .values()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        let mut replaced = Vec::new();
+        files_to_revert.retain(|path, _| {
+            let expected = identities.get(path).copied().flatten();
+            let saw = self.saw_known(path, cwd) || held.contains(path);
+            let holds = identity_holds(expected, path, cwd, &removed, saw);
+            if !holds {
+                replaced.push(session_key(path, cwd).unwrap_or_else(|| path.to_string()));
+            }
+            holds
+        });
+        if replaced.is_empty() {
+            return;
+        }
+        for path in replaced {
+            self.window_baselines.remove(&path);
+            self.not_restored.push(NotRestoredFile {
+                path,
+                reason: REPLACED.to_owned(),
+            });
+        }
+        self.not_restored.sort_by(|a, b| a.path.cmp(&b.path));
+        self.not_restored.truncate(NOT_RESTORED_CAP);
+    }
+
+    /// Whether a file-tool revert of `path` would go through a link a shell window made or could not see (Fable): the
+    /// path itself or a folder above it is a link now, and an undone window touched it.
+    fn through_link(&self, path: &FlexiblePath, cwd: &std::path::Path) -> bool {
+        if self.store.is_none() {
+            return false;
+        }
+        let Some(key) = session_key(path, cwd) else {
+            return false;
+        };
+        self.touched_links(&key, cwd).next().is_some()
+    }
+
+    /// The session path `key` and the folders above it that an undone window touched and that are links now.
+    fn touched_links<'a>(
+        &'a self,
+        key: &'a str,
+        cwd: &'a std::path::Path,
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        key.match_indices('/')
+            .map(|(i, _)| &key[..i])
+            .chain(std::iter::once(key))
+            .filter(move |p| {
+                (self.touched.contains("") || self.touched.contains(*p))
+                    && cwd
+                        .join(p)
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.file_type().is_symlink())
+            })
+    }
+
+    /// Put the planned paths back: the deletes (`writes == false`), or the writes. A failure is reported per path,
+    /// never counted as reverted (DI-02).
+    /// A delete the ctime guard refused, or a file that cannot go back over the folder that now holds files there, is
+    /// Unknown (R-23): a not-restored line, not a failure.
+    async fn restore(
+        &mut self,
+        writes: bool,
+    ) -> Vec<(String, Result<Option<FileIdentity>, String>)> {
+        let staged = self.stage(writes).await;
+        self.commit(staged, None).await
+    }
+
+    /// [`Self::restore`] up to the renames (R-84 (1)): the deletes run, every write is staged.
+    async fn stage(&self, writes: bool) -> Vec<StagedShell> {
+        let Some(store) = &self.store else {
+            return vec![];
+        };
+        let mut staged = Vec::new();
+        for ((tree, started_at), paths) in if writes { &self.writes } else { &self.deletes } {
+            staged.push((
+                paths.clone(),
+                store.stage_restore(tree, paths, *started_at).await,
+            ));
+        }
+        staged
+    }
+
+    /// Rename what [`Self::stage`] staged into place, or with `refused` none of it, failing those paths with that.
+    async fn commit(
+        &mut self,
+        staged: Vec<StagedShell>,
+        refused: Option<String>,
+    ) -> Vec<(String, Result<Option<FileIdentity>, String>)> {
+        let (mut out, mut kept) = (Vec::new(), Vec::new());
+        for (paths, staged) in staged {
+            let committed = match staged {
+                Ok(s) => s.commit(refused.clone()).await,
+                Err(e) => Err(e),
+            };
+            match committed {
+                Ok(results) => {
+                    for (path, r) in results {
+                        let cause = r.as_ref().err().map(|e| e.root_cause().to_string());
+                        match r {
+                            Err(_)
+                                if cause.as_deref().is_some_and(|c| {
+                                    c == snapshots::BEFORE_WINDOW || c == snapshots::NOW_A_FOLDER
+                                }) =>
+                            {
+                                kept.push(NotRestoredFile {
+                                    path,
+                                    reason: cause.unwrap_or_default(),
+                                })
+                            }
+                            r => out.push((
+                                path,
+                                r.map_err(|e| format!("could not restore it: {e:#}")),
+                            )),
+                        }
+                    }
+                }
+                Err(e) => out.extend(
+                    paths
+                        .iter()
+                        .map(|p| (p.clone(), Err(format!("could not restore it: {e:#}")))),
+                ),
+            }
+        }
+        self.not_restored.extend(kept);
+        out
+    }
+}
+
+/// One window's planned paths and their staged restore.
+type StagedShell = (Vec<String>, anyhow::Result<snapshots::StagedRestore>);
+
+/// Where a path's earliest capture in the undone prompts lives.
+enum Earliest {
+    FileTool,
+    /// A window's start tree and start time.
+    Tree(String, chrono::DateTime<chrono::Utc>),
+}
+
+impl SessionActor {
+    /// R-71 (1), Fable R5: the targets in `tool_after` that now hold exactly those bytes. Replacing what such a path
+    /// holds loses nothing, so a command that rewrote it with the same bytes (`git stash && git stash pop`, `sed -i`
+    /// with no match) does not stop its restore; the regular-file and no-link checks still apply.
+    async fn tool_bytes_held(
+        &self,
+        tool_after: &HashMap<FlexiblePath, String>,
+    ) -> HashSet<FlexiblePath> {
+        let mut held = HashSet::new();
+        for (path, after) in tool_after {
+            let now = self.tool_context.fs.try_read_to_string(path).await;
+            if now.ok().flatten().as_ref() == Some(after) {
+                held.insert(path.clone());
+            }
+        }
+        held
+    }
+
+    /// Why this session takes no snapshots, before any git runs. Decision A22: on for the TUI and ACP, off for
+    /// headless `-p` unless the key or env is set explicitly.
+    fn shell_snapshots_off(&self) -> Option<DisabledReason> {
+        let cfg = crate::config::load_effective_config()
+            .ok()
+            .and_then(|raw| crate::agent::config::Config::new_from_toml_cfg(&raw).ok())
+            .unwrap_or_default();
+        let feature = crate::agent::config::Feature::RewindShellSnapshots;
+        let sources = cfg.feature_sources(feature);
+        let explicit = sources.pin.is_some() || sources.env.is_some() || sources.config.is_some();
+        if !feature.resolve(sources).value {
+            Some(DisabledReason::FeatureOff)
+        } else if self.attach_non_interactive.get() && !explicit {
+            Some(DisabledReason::Headless)
+        } else if self.workspace_ops.is_proxy() || self.commands_on_client {
+            Some(DisabledReason::NotLocal)
+        } else {
+            None
+        }
+    }
+
+    /// The session's store, opened on first use; `Err` = why there is none.
+    async fn shell_store(&self) -> Result<Arc<ShellSnapshotStore>, DisabledReason> {
+        let mut s = self.file_state_tracker.shell_snapshots().lock().await;
+        if let Some(opened) = &s.store {
+            return opened.clone();
+        }
+        let opened = match self.shell_snapshots_off() {
+            Some(reason) => Err(reason),
+            None => ShellSnapshotStore::open(
+                &crate::session::persistence::session_dir(&self.session_info),
+                self.tool_context.cwd.as_path(),
+            )
+            .await
+            .map(Arc::new),
+        };
+        if let Err(reason) = &opened {
+            tracing::info!(?reason, "shell snapshots are off for this session");
+        }
+        s.store = Some(opened.clone());
+        opened
+    }
+
+    /// Prompt start (F3 §3.3): clear the flag and spawn the start pass, concurrent with prompt assembly and the first
+    /// model call.
+    pub(super) async fn shell_snapshot_begin(&self) {
+        // A background task already running may change files during this prompt (Grok H2).
+        let tasks_running = self.live_tasks().await != Some(0);
+        {
+            let mut s = self.file_state_tracker.shell_snapshots().lock().await;
+            s.shell_ran = tasks_running;
+            s.start = None;
+        }
+        let Ok(store) = self.shell_store().await else {
+            return;
+        };
+        if store.disabled().await.is_some() {
+            return;
+        }
+        #[cfg(test)]
+        let delay = START_DELAY
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| id.as_str() == &*self.session_info.id.0)
+            .map(|(_, d)| *d);
+        let mut s = self.file_state_tracker.shell_snapshots().lock().await;
+        // A pass is never aborted; any still running is awaited first (the store also serialises its passes).
+        let prior: Vec<_> = s
+            .pending_start
+            .take()
+            .map(|(_, h)| h)
+            .into_iter()
+            .chain(s.pending_end.take())
+            .collect();
+        let started_at = chrono::Utc::now();
+        let handle = tokio::spawn(async move {
+            for h in prior {
+                let _ = h.await;
+            }
+            #[cfg(test)]
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            store.snapshot().await
+        });
+        s.pending_start = Some((started_at, handle));
+    }
+
+    /// Before any tool of the prompt runs (F3 §3.3), so the start tree predates every change. A no-op after the first
+    /// batch, and in the normal case (the pass finished during the model call).
+    pub(super) async fn shell_snapshot_join(&self) {
+        let pending = self
+            .file_state_tracker
+            .shell_snapshots()
+            .lock()
+            .await
+            .pending_start
+            .take();
+        let Some((started_at, mut handle)) = pending else {
+            return;
+        };
+        #[cfg(not(test))]
+        let bound = START_JOIN_BOUND;
+        #[cfg(test)]
+        let bound = if PRODUCTION_START_JOIN
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id.as_str() == &*self.session_info.id.0)
+        {
+            START_JOIN_BOUND
+        } else {
+            TEST_START_JOIN_BOUND
+        };
+        let joined = tokio::time::timeout(bound, &mut handle).await;
+        let mut s = self.file_state_tracker.shell_snapshots().lock().await;
+        match joined {
+            Ok(Ok(Ok(outcome))) => s.start = Some((started_at, outcome)),
+            Ok(Ok(Err(error))) => {
+                tracing::info!(%error, "shell snapshot: start pass failed; this prompt has no window")
+            }
+            Ok(Err(error)) => tracing::warn!(%error, "shell snapshot: start pass did not finish"),
+            Err(_) => {
+                tracing::info!(
+                    "shell snapshot: start pass past its bound; it finishes in the background"
+                );
+                s.pending_end = Some(handle);
+            }
+        }
+    }
+
+    /// Background tasks not yet completed, from local state (no client round-trip); `None` = cannot tell.
+    async fn live_tasks(&self) -> Option<usize> {
+        tokio::time::timeout(TASK_LIST_BOUND, self.tool_bridge_handle().live_task_count())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Whether a resolved call makes the prompt's shell window count (F3 §3.3, R-23): a command, an MCP tool, a
+    /// subagent or a background-task start. A command hook counts once it has run ([`Self::ran_command_hook`],
+    /// [`Self::command_hook_matches`]).
+    pub(super) fn is_shell_class_call(&self, resolved_tool_name: &str) -> bool {
+        use fuigo_tools::types::tool::ToolKind;
+        let kind = self
+            .agent
+            .borrow()
+            .tool_bridge()
+            .tool_kind(resolved_tool_name);
+        matches!(
+            kind,
+            Some(
+                ToolKind::Execute
+                    | ToolKind::Task
+                    | ToolKind::Workflow
+                    | ToolKind::Monitor
+                    | ToolKind::UseTool
+            )
+        ) || fuigo_tools::is_task_tool_id(resolved_tool_name)
+            || crate::session::mcp_servers::parse_mcp_tool_name(resolved_tool_name).is_some()
+    }
+
+    /// Whether an enabled command-type hook for `event` passes `f` (R-23: only a command hook runs a command here).
+    fn any_command_hook(
+        &self,
+        event: fuigo_hooks::event::HookEventName,
+        f: impl Fn(&fuigo_hooks::config::HookSpec) -> bool,
+    ) -> bool {
+        let Some(registry) = self.hook_registry.borrow().clone() else {
+            return false;
+        };
+        let disabled = fuigo_hooks::trust::DisabledHooks::load();
+        registry
+            .hooks_for_canonical(event.canonical())
+            .into_iter()
+            .any(|s| {
+                s.handler_type == fuigo_hooks::config::HandlerType::Command
+                    && !disabled.blocks(s)
+                    && f(s)
+            })
+    }
+
+    /// Whether a dispatch of `event` ran a command hook: a result other than a skip, from a command-type hook.
+    pub(super) fn ran_command_hook<'r>(
+        &self,
+        event: fuigo_hooks::event::HookEventName,
+        results: impl IntoIterator<Item = &'r fuigo_hooks::result::HookRunResult>,
+    ) -> bool {
+        use fuigo_hooks::result::HookRunResult as R;
+        let ran: Vec<&String> = results
+            .into_iter()
+            .filter_map(|r| match r {
+                R::Skipped { .. } => None,
+                R::Success { hook_name, .. }
+                | R::Blocked { hook_name, .. }
+                | R::Failed { hook_name, .. } => Some(hook_name),
+            })
+            .collect();
+        !ran.is_empty() && self.any_command_hook(event, |s| ran.contains(&&s.name))
+    }
+
+    /// Whether a command hook for `event` matches `tool`; asked right after that event's hooks were dispatched.
+    pub(super) fn command_hook_matches(
+        &self,
+        event: fuigo_hooks::event::HookEventName,
+        tool: &str,
+    ) -> bool {
+        self.any_command_hook(event, |s| {
+            fuigo_hooks::matcher::matcher_allows(s.matcher.as_ref(), Some(tool))
+        })
+    }
+
+    /// Set the P-29 flag for the running prompt (even when snapshots are off).
+    pub(super) async fn note_shell_ran(&self) {
+        self.file_state_tracker
+            .shell_snapshots()
+            .lock()
+            .await
+            .shell_ran = true;
+    }
+
+    /// Prompt end (F3 §3.3), before the prompt's row is persisted: with a shell-class tool in the prompt the end pass
+    /// is awaited, so the row carries the whole window. Without one the start tree is dropped: file-tool before-images
+    /// already cover the prompt. A window is stored only when its end pass returns a tree; with a background task still
+    /// running (or unknown) none is, and the prompt is marked unknown (R-23).
+    pub(super) async fn shell_snapshot_end(&self, prompt_index: usize) {
+        // Fable R4 M2: only a command hook ran, so no tool joined the start pass: it is joined now, and the prompt keeps
+        // a window of what changed inside it.
+        let only_hooks = {
+            let s = self.file_state_tracker.shell_snapshots().lock().await;
+            s.start.is_none() && s.pending_start.is_some() && !s.shell_ran && s.hook_ran_in_turn
+        };
+        if only_hooks {
+            self.shell_snapshot_join().await;
+        }
+        let (start, shell_ran, hooks_ran) = {
+            let mut s = self.file_state_tracker.shell_snapshots().lock().await;
+            if let Some((_, h)) = s.pending_start.take() {
+                // No tool ran, so nothing joined it: it finishes in the background.
+                s.pending_end = Some(h);
+            }
+            // R-42 (6), R-45 (b): a command hook that ran in this prompt or since the last end, on any event, ran a
+            // command outside the tools, so the prompt is only partly known. R-55 (c): the prompt is over.
+            let between = std::mem::take(&mut s.hook_ran);
+            let in_turn = std::mem::take(&mut s.hook_ran_in_turn);
+            s.turn_open = false;
+            (
+                s.start.take(),
+                std::mem::take(&mut s.shell_ran) || in_turn,
+                between || in_turn,
+            )
+        };
+        if !shell_ran {
+            // Fable R5 M2: a hook between prompts ran before this prompt's start pass, so no window here holds what it
+            // changed: the prompt is marked, with no window.
+            if hooks_ran {
+                self.file_state_tracker
+                    .set_shell_window(prompt_index, None, true, true)
+                    .await;
+            }
+            return;
+        }
+        let tasks_running = self.live_tasks().await != Some(0);
+        let window = match (self.shell_store().await, start) {
+            (Ok(store), Some((started_at, start))) if !tasks_running => {
+                let scope = store.scope().to_owned();
+                // Spawned and awaited: dropping this future (a cancelled turn) never cuts a pass short.
+                let end = tokio::spawn(async move { store.snapshot().await }).await;
+                let end: Option<SnapshotOutcome> = match end {
+                    Ok(Ok(outcome)) => Some(outcome),
+                    Ok(Err(error)) => {
+                        tracing::info!(%error, "shell snapshot: end pass failed; this prompt's shell changes are unknown");
+                        None
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "shell snapshot: end pass did not finish");
+                        None
+                    }
+                };
+                end.map(|e| {
+                    snapshots::shell_window(
+                        &start,
+                        started_at,
+                        Some((&e, chrono::Utc::now())),
+                        &scope,
+                    )
+                })
+            }
+            _ => None,
+        };
+        // R-42 (7): a window that skipped a path only partly knows the prompt.
+        let partial = hooks_ran || window.as_ref().is_some_and(|w| !w.skipped.is_empty());
+        self.file_state_tracker
+            .set_shell_window(prompt_index, window, true, partial)
+            .await;
+    }
+
+    /// Why a prompt that ran a command has no window, for the picker and the confirm text.
+    async fn shell_unknown_reason(&self) -> String {
+        let opened = self
+            .file_state_tracker
+            .shell_snapshots()
+            .lock()
+            .await
+            .store
+            .clone();
+        let reason = match opened {
+            Some(Err(reason)) => Some(reason),
+            Some(Ok(store)) => store.disabled().await,
+            None => self.shell_snapshots_off(),
+        };
+        match reason {
+            Some(reason) => shell_off_text(reason).to_owned(),
+            None => "the snapshot of that turn did not finish".to_owned(),
+        }
+    }
+
+    /// Files each prompt's windows changed, for the picker. Points loaded in memory only: the picker never loads saved
+    /// file contents (shortcut: a resumed session shows no count until a rewind loads its points).
+    async fn shell_change_counts(&self, metas: &[RewindPointMeta]) -> HashMap<usize, usize> {
+        let mut counts = HashMap::new();
+        if metas.iter().all(|m| m.num_shell_windows == 0) {
+            return counts;
+        }
+        let Ok(store) = self.shell_store().await else {
+            return counts;
+        };
+        for meta in metas.iter().filter(|m| m.num_shell_windows > 0) {
+            let Some(point) = self
+                .file_state_tracker
+                .get_rewind_point(meta.prompt_index)
+                .await
+            else {
+                continue;
+            };
+            let mut paths = HashSet::new();
+            for w in point
+                .shell_windows
+                .iter()
+                .filter(|w| w.scope == store.scope())
+            {
+                if let Ok(changes) = store.changed(w).await {
+                    paths.extend(changes.into_iter().map(|c| c.path));
+                }
+            }
+            counts.insert(meta.prompt_index, paths.len());
+        }
+        counts
+    }
+
+    /// Plan the shell domain of a rewind to `target_index` (F3 §3.4 steps 1-2). Per path the earliest capture wins: a
+    /// window's start against a file-tool before-image; a window wins a tie, because it starts before any tool of its
+    /// prompt. A path the window wins leaves `files_to_revert`. Nothing changes on disk. `Err` = a window it undoes
+    /// cannot be read, so the rewind is refused before anything changes (R-23).
+    /// Known limit (F3 §3.5): a command that moves an unsaved file onto a saved name gets the saved name's earlier
+    /// content back; the moved file does not come back under its old name.
+    async fn plan_shell_rewind(
+        &self,
+        all_points: &[RewindPoint],
+        target_index: usize,
+        files_to_revert: &mut HashMap<FlexiblePath, Option<String>>,
+        identities: &HashMap<FlexiblePath, Option<FileIdentity>>,
+    ) -> Result<ShellRewindPlan, String> {
+        let mut plan = ShellRewindPlan::default();
+        let undone: Vec<&RewindPoint> = all_points
+            .iter()
+            .filter(|p| p.prompt_index >= target_index)
+            .collect();
+        let mut windows: Vec<_> = undone.iter().flat_map(|p| &p.shell_windows).collect();
+        if windows.is_empty() {
+            return Ok(plan);
+        }
+        windows.sort_by_key(|w| w.started_at);
+        let store = self.shell_store().await.map_err(|reason| {
+            format!(
+                "its shell snapshots cannot be read here ({})",
+                shell_off_text(reason)
+            )
+        })?;
+        let cwd = self.tool_context.cwd.as_path();
+
+        let mut earliest: HashMap<String, (chrono::DateTime<chrono::Utc>, Earliest)> =
+            HashMap::new();
+        // Path -> (when, window end blob or `None` for a file tool's after-state).
+        let mut newest: HashMap<String, (chrono::DateTime<chrono::Utc>, Option<Option<String>>)> =
+            HashMap::new();
+        // Path -> its earliest skip or Unknown start in an undone window (`""` = a whole scope).
+        let mut skipped: HashMap<String, (chrono::DateTime<chrono::Utc>, SkipReason)> =
+            HashMap::new();
+        // Paths only an end pass skipped: that window read their start, but what they held after it is unknown, so
+        // they block only a later window's capture.
+        let mut end_skips: HashMap<String, (chrono::DateTime<chrono::Utc>, SkipReason)> =
+            HashMap::new();
+        for w in &windows {
+            for s in &w.skipped {
+                plan.touched.insert(s.path.clone());
+                if s.end_only {
+                    end_skips
+                        .entry(s.path.clone())
+                        .or_insert((w.started_at, s.reason));
+                } else {
+                    skipped
+                        .entry(s.path.clone())
+                        .or_insert((w.started_at, s.reason));
+                }
+            }
+            let (Some(ended_at), Some(_)) = (w.ended_at, &w.end_tree) else {
+                return Err("a turn's shell snapshot did not finish".to_owned());
+            };
+            if w.scope != store.scope() {
+                return Err(format!(
+                    "its shell snapshots were taken in another folder ({})",
+                    if w.scope.is_empty() {
+                        "the repository root"
+                    } else {
+                        &w.scope
+                    }
+                ));
+            }
+            let changes = store
+                .changed(w)
+                .await
+                .map_err(|e| format!("a turn's shell changes cannot be read ({e:#})"))?;
+            for c in changes {
+                plan.touched.insert(c.path.clone());
+                let skipped_here = w.skipped.iter().any(|s| {
+                    s.path.is_empty()
+                        || c.path == s.path
+                        || c.path
+                            .strip_prefix(s.path.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                });
+                if c.unknown.is_some() || skipped_here {
+                    plan.unknown_seen.insert(c.path.clone());
+                }
+                if let Some(reason) = c.unknown {
+                    skipped
+                        .entry(c.path.clone())
+                        .or_insert((w.started_at, reason));
+                }
+                earliest.entry(c.path.clone()).or_insert((
+                    w.started_at,
+                    Earliest::Tree(w.start_tree.clone(), w.started_at),
+                ));
+                let after = c.after.map(|(_, id)| id);
+                match newest.get(&c.path) {
+                    Some((at, _)) if *at > ended_at => {}
+                    _ => {
+                        newest.insert(c.path, (ended_at, Some(after)));
+                    }
+                }
+            }
+        }
+        plan.touched.extend(skipped.keys().cloned());
+        for point in &undone {
+            for (path, snap) in &point.file_snapshots {
+                let Some(key) = session_key(path, cwd) else {
+                    continue;
+                };
+                match earliest.get(&key) {
+                    // A window wins a tie: it starts before any tool of its prompt.
+                    Some((at, _)) if *at <= snap.captured_at => {}
+                    _ => {
+                        earliest.insert(key, (snap.captured_at, Earliest::FileTool));
+                    }
+                }
+            }
+        }
+        // Astra H2: a skip at the path, at any folder above it or of the whole scope: a start-side one in an earlier or
+        // the same window, an end-only one in an earlier window.
+        let skip_of = |path: &str, at: chrono::DateTime<chrono::Utc>| -> Option<SkipReason> {
+            std::iter::once("")
+                .chain(path.match_indices('/').map(|(i, _)| &path[..i]))
+                .chain(std::iter::once(path))
+                .find_map(|p| {
+                    let start = skipped.get(p).filter(|(skip_at, _)| *skip_at <= at);
+                    let end = end_skips.get(p).filter(|(skip_at, _)| *skip_at < at);
+                    start.or(end).map(|(_, reason)| *reason)
+                })
+        };
+        // Astra H1: a file-tool capture inside a window is not the state before the turn when a command changed the
+        // file first; the window's start tree is, even when the window's net diff omits the path. A path the tree holds
+        // is restored from it (a path it does not hold keeps its file-tool image: absent, ignored and secret look alike
+        // there, and the image is written only while the path holds what the tool left, R-42 (3)).
+        let mut inside: HashMap<usize, Vec<String>> = HashMap::new();
+        for (path, (at, source)) in &earliest {
+            if matches!(source, Earliest::FileTool)
+                && let Some(i) = windows
+                    .iter()
+                    .position(|w| w.started_at <= *at && w.ended_at.is_some_and(|end| *at <= end))
+            {
+                inside.entry(i).or_default().push(path.clone());
+            }
+        }
+        for (i, paths) in inside {
+            let w = windows[i];
+            let held = store
+                .tree_entries(&w.start_tree, &paths)
+                .await
+                .map_err(|e| format!("a turn's shell snapshot cannot be read ({e:#})"))?;
+            for (path, entry) in paths.into_iter().zip(held) {
+                if entry.is_some() && skip_of(&path, w.started_at).is_none() {
+                    earliest.insert(
+                        path,
+                        (
+                            w.started_at,
+                            Earliest::Tree(w.start_tree.clone(), w.started_at),
+                        ),
+                    );
+                }
+            }
+        }
+        for point in all_points {
+            for (path, snap) in &point.after_snapshots {
+                let Some(key) = session_key(path, cwd) else {
+                    continue;
+                };
+                match newest.get(&key) {
+                    Some((at, _)) if *at >= snap.captured_at => {}
+                    _ => {
+                        newest.insert(key, (snap.captured_at, None));
+                    }
+                }
+            }
+        }
+
+        let mut file_tool_keys: HashSet<String> = HashSet::new();
+        let mut restores: BTreeMap<(String, chrono::DateTime<chrono::Utc>), Vec<String>> =
+            BTreeMap::new();
+        for (path, (at, source)) in earliest {
+            match source {
+                Earliest::FileTool => {
+                    file_tool_keys.insert(path);
+                }
+                Earliest::Tree(tree, started_at) => {
+                    files_to_revert.retain(|k, _| session_key(k, cwd).as_deref() != Some(&path));
+                    // Unknown before the turn (R-23): never a target (a later file-tool image is not the state before
+                    // the turn either), never a silent success.
+                    if let Some(reason) = skip_of(&path, at) {
+                        plan.not_restored.push(NotRestoredFile {
+                            path,
+                            reason: skip_text(reason).to_owned(),
+                        });
+                        continue;
+                    }
+                    restores.entry((tree, started_at)).or_default().push(path);
+                }
+            }
+        }
+        // Writes and deletes run in separate phases around the file-tool reverts.
+        for (key, mut paths) in restores {
+            paths.sort();
+            let held = store
+                .tree_entries(&key.0, &paths)
+                .await
+                .map_err(|e| format!("a turn's shell snapshot cannot be read ({e:#})"))?;
+            for (path, entry) in paths.into_iter().zip(held) {
+                let phase = if entry.is_some() {
+                    &mut plan.writes
+                } else {
+                    &mut plan.deletes
+                };
+                phase.entry(key.clone()).or_default().push(path);
+            }
+        }
+        let shell_keys: HashSet<&String> = plan
+            .writes
+            .values()
+            .chain(plan.deletes.values())
+            .flatten()
+            .collect();
+        for (path, (_, baseline)) in &newest {
+            let target = shell_keys.contains(path) || file_tool_keys.contains(path);
+            match baseline {
+                Some(blob) if target => {
+                    plan.window_baselines.insert(path.clone(), blob.clone());
+                }
+                None if shell_keys.contains(path) => plan.file_tool_baselines.push(path.clone()),
+                _ => {}
+            }
+        }
+        plan.file_tool_baselines.sort();
+        // Skipped paths no file-tool image covers stay as they are.
+        for (path, (_, reason)) in skipped.into_iter().chain(end_skips) {
+            if !file_tool_keys.contains(&path)
+                && !shell_keys.contains(&path)
+                && !plan.not_restored.iter().any(|n| n.path == path)
+            {
+                plan.not_restored.push(NotRestoredFile {
+                    path,
+                    reason: skip_text(reason).to_owned(),
+                });
+            }
+        }
+        // A file-tool revert never writes through a link an undone window touched (Fable, Astra R3 H1): a legacy target
+        // that is such a link, or is below one no shell delete removes first, is Unknown, a not-restored line. An
+        // identity decides the rest (R-42), so the user's own links keep working.
+        let removed: HashSet<&str> = plan
+            .deletes
+            .values()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        let mut linked = Vec::new();
+        files_to_revert.retain(|k, _| {
+            let Some(key) = session_key(k, cwd) else {
+                return true;
+            };
+            if identities.get(k).copied().flatten().is_none()
+                && plan.touched_links(&key, cwd).any(|l| !removed.contains(l))
+            {
+                linked.push(key);
+                return false;
+            }
+            true
+        });
+        // Its window baseline goes too: the preview lists it once, as a conflict.
+        for path in &linked {
+            plan.window_baselines.remove(path);
+        }
+        plan.not_restored
+            .extend(linked.into_iter().map(|path| NotRestoredFile {
+                path,
+                reason: LINK_NOW.to_owned(),
+            }));
+        plan.not_restored.sort_by(|a, b| a.path.cmp(&b.path));
+        plan.not_restored.truncate(NOT_RESTORED_CAP);
+
+        // HEAD is never restored; the result says when a command moved it.
+        let first = windows.first().and_then(|w| w.head_before.clone());
+        let last = windows
+            .iter()
+            .rev()
+            .find(|w| w.end_tree.is_some())
+            .and_then(|w| w.head_after.clone());
+        if windows
+            .iter()
+            .any(|w| w.end_tree.is_some() && w.head_before != w.head_after)
+            && let (Some(from), Some(to)) = (first, last)
+            && from != to
+        {
+            plan.head_moved = Some(HeadMoved {
+                from: short(&from),
+                to: short(&to),
+            });
+        }
+        plan.store = Some(store);
+        Ok(plan)
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/rewind_shell_tests.rs"]
+mod rewind_shell_tests;

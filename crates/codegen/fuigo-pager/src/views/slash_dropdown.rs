@@ -61,7 +61,7 @@ fn compute_label_column_w(items: &[SuggestionRow], content_w: usize) -> usize {
     let budget = (content_w * 3 / 5).min(LABEL_CAP);
     items
         .iter()
-        .map(|r| (r.display.width() + tag_suffix_width(r)).min(LABEL_CAP))
+        .map(|r| (r.display.width() + r.argument_hint.width() + tag_suffix_width(r)).min(LABEL_CAP))
         .max()
         .unwrap_or(0)
         .min(budget)
@@ -343,7 +343,9 @@ fn build_item_lines(
 
     let label = truncate_str(&item.display, label_col_w.saturating_sub(tag_w));
     let label_w = label.width();
-    let padding = label_col_w.saturating_sub(label_w + tag_w);
+    let remaining = label_col_w.saturating_sub(label_w + tag_w);
+    let hint = fuigo_pager_render::util::truncate_to_width(&item.argument_hint, remaining);
+    let padding = remaining.saturating_sub(hint.width());
 
     let label_spans = build_highlighted_spans(&label, &item.indices, normal_style, match_style);
 
@@ -361,6 +363,12 @@ fn build_item_lines(
     {
         let mut spans = vec![prefix_span];
         spans.extend(label_spans);
+        if !hint.is_empty() {
+            spans.push(Span::styled(
+                hint.into_owned(),
+                desc_style.add_modifier(Modifier::DIM),
+            ));
+        }
         if padding > 0 {
             spans.push(Span::styled(" ".repeat(padding), bg_style));
         }
@@ -507,9 +515,28 @@ mod tests {
     use crate::slash::CommandProvenance;
 
     #[test]
+    fn command_hints_are_dim_and_never_inserted() {
+        let mut ctrl = crate::slash::SlashController::with_builtins(".".into());
+        let state = crate::slash::SlashState::default();
+        for (name, hint) in [("/effort", "<level>"), ("/usage", "[show|manage]")] {
+            ctrl.refresh(&state, name, name.len(), &Default::default());
+            let snapshot = state.snapshot();
+            let item = snapshot.matches.iter().find(|r| r.display == name).unwrap();
+            assert_eq!(item.insert_text, format!("{name} "));
+            let mut lines = Vec::new();
+            let theme = Theme::default();
+            build_item_lines(&mut lines, item, false, 40, 90, theme.bg_dark, &theme);
+            assert!(lines[0].to_string().contains(&format!("{name} {hint}")));
+            assert!(lines[0].spans.iter().any(|span| span.content.trim() == hint
+                && span.style.add_modifier.contains(Modifier::DIM)));
+        }
+    }
+
+    #[test]
     fn desired_item_rows_caps_many_short_items() {
         let matches: Vec<SuggestionRow> = (0..20)
             .map(|i| SuggestionRow {
+                argument_hint: String::new(),
                 display: format!("/cmd{i}"),
                 description: String::new(),
                 insert_text: format!("/cmd{i}"),
@@ -533,6 +560,7 @@ mod tests {
         let theme = Theme::current();
         let matches: Vec<SuggestionRow> = (0..12)
             .map(|i| SuggestionRow {
+                argument_hint: String::new(),
                 display: format!("/cmd{i}"),
                 description: format!("description for command {i}"),
                 insert_text: format!("/cmd{i}"),
@@ -575,6 +603,7 @@ mod tests {
         let theme = Theme::current();
         let matches = vec![
             SuggestionRow {
+                argument_hint: String::new(),
                 display: "/login".into(),
                 description: "Log in or re-authenticate with your account".into(),
                 insert_text: "/login".into(),
@@ -583,6 +612,7 @@ mod tests {
                 provenance: Some(CommandProvenance::Builtin),
             },
             SuggestionRow {
+                argument_hint: String::new(),
                 display: "/acme:login".into(),
                 description: "Acme account login".into(),
                 insert_text: "/acme:login ".into(),
@@ -618,6 +648,7 @@ mod tests {
 
     fn row(display: &str, description: &str) -> SuggestionRow {
         SuggestionRow {
+            argument_hint: String::new(),
             display: display.into(),
             description: description.into(),
             insert_text: display.into(),

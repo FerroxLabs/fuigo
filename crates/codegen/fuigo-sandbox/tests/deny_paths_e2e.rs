@@ -238,6 +238,8 @@ fn subprocess_entry() {
         "block_deny" => subprocess_block_deny(workspace),
         "hook_write_deny" => subprocess_hook_write_deny(workspace, false),
         "hook_write_deny_first_run" => subprocess_hook_write_deny(workspace, true),
+        #[cfg(target_os = "linux")]
+        "remote_store" => subprocess_remote_store(workspace, &fuigo_home),
         "hook_write_deny_marker_spoof" => subprocess_hook_write_deny_marker_spoof(&fuigo_home),
         "read_deny_marker_spoof" => subprocess_read_deny_marker_spoof(workspace),
         "read_deny_forged_mounts" => subprocess_read_deny_forged_mounts(workspace),
@@ -679,6 +681,20 @@ fn subprocess_hook_write_deny(workspace: &Path, first_run: bool) {
         .map(|name| (name, home.join(name)))
         .collect();
     if first_run {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let remote = home.join("remote");
+            assert_eq!(
+                fs::metadata(&remote).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(fs::read_dir(&remote).unwrap().count(), 0);
+            assert_write_denied(
+                "remote pairing slot (first-run)",
+                &remote.join("devices.json"),
+            );
+        }
         if !hooks_dir.is_dir() {
             eprintln!("FAIL: first-run expected real hooks dir to be ensured");
             std::process::exit(1);
@@ -1431,5 +1447,87 @@ struct TempDirGuard(std::path::PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn subprocess_remote_store(workspace: &Path, home: &Path) {
+    let profile = std::env::var(PROFILE_ENV).unwrap();
+    let profile = match profile.as_str() {
+        "workspace" => fuigo_sandbox::ProfileName::Workspace,
+        "devbox" => fuigo_sandbox::ProfileName::Devbox,
+        "off" => fuigo_sandbox::ProfileName::Off,
+        _ => panic!("unknown test profile"),
+    };
+    if profile != fuigo_sandbox::ProfileName::Off {
+        // Devbox re-execs under bwrap only to bind an existing `/data` read-only
+        if profile != fuigo_sandbox::ProfileName::Devbox || Path::new("/data").exists() {
+            subprocess_profile_and_bwrap_reexec(&profile, workspace);
+        }
+        fuigo_sandbox::SandboxManager::new(profile.clone(), workspace)
+            .apply(workspace)
+            .unwrap();
+    }
+    let mut shell = Command::new("/bin/sh");
+    shell.current_dir(home).arg("-c");
+    match profile {
+        fuigo_sandbox::ProfileName::Workspace => shell.arg(
+            r#"
+            test -r remote/devices.json && test -r auth-remote/credentials.json &&
+            ! (printf tamper > remote/devices.json) &&
+            ! (touch remote/planted) &&
+            ! (mv remote remote-old) &&
+            printf rotated > auth-remote/credentials.json
+        "#,
+        ),
+        _ => shell.arg(
+            r#"
+            printf allowed > remote/devices.json &&
+            touch remote/created &&
+            mv remote remote-old
+        "#,
+        ),
+    };
+    assert!(shell.status().unwrap().success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn remote_pairings_are_read_only_in_the_workspace_sandbox() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if skip_if_enforcement_unavailable() {
+        return;
+    }
+    for profile in ["workspace", "devbox", "off"] {
+        let (home, fuigo, workspace, _ch, _cg, _cw) = fixture_homes("remote-store");
+        let remote = fuigo.join("remote");
+        fuigo_secrets::owner_only::create_owner_only_dir(&remote).unwrap();
+        fs::write(remote.join("devices.json"), b"synthetic pairing").unwrap();
+        let auth = fuigo.join("auth-remote");
+        fs::create_dir(&auth).unwrap();
+        fs::write(auth.join("credentials.json"), b"synthetic record").unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        apply_fixture_env(&mut command, &home, &fuigo, &workspace);
+        let output = command
+            .env(SCENARIO_ENV, "remote_store")
+            .env(PROFILE_ENV, profile)
+            .args(["--ignored", "--exact", "--nocapture", "subprocess_entry"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Remote store sandbox profile {profile}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if profile == "workspace" {
+            assert_eq!(
+                fs::metadata(&remote).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert!(fs::read(remote.join("devices.json")).unwrap() == b"synthetic pairing");
+            assert!(fs::read(auth.join("credentials.json")).unwrap() == b"rotated");
+        } else {
+            assert!(fuigo.join("remote-old/created").exists());
+        }
     }
 }

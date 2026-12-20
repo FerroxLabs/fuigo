@@ -39,6 +39,18 @@ impl HookMatcher {
         Ok(Self { kind })
     }
 
+    pub fn for_event(
+        event: crate::event::HookEventName,
+        pattern: &str,
+    ) -> Result<Self, regex::Error> {
+        if event == crate::event::HookEventName::FileChanged && !matches!(pattern, "" | "*") {
+            return Ok(Self {
+                kind: MatcherKind::Exact(pattern.split('|').map(str::to_owned).collect()),
+            });
+        }
+        Self::new(pattern)
+    }
+
     /// Matcher that never matches.
     /// Prefer this over `None` on a [`HookSpec`] when a pattern was configured but could not be compiled (fail-closed).
     pub(crate) fn never() -> Self {
@@ -98,6 +110,14 @@ fn exact_names(pattern: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_changed_matches_literal_basenames() {
+        let matcher =
+            HookMatcher::for_event(crate::event::HookEventName::FileChanged, ".env|a[").unwrap();
+        assert!(matcher.is_match(".env") && matcher.is_match("a["));
+        assert!(!matcher.is_match("a.env") && !matcher.is_match("xenv"));
+    }
 
     #[test]
     fn exact_match() {
