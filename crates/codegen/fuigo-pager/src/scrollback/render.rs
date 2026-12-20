@@ -711,7 +711,7 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
         } else {
             entry.block.inline_media_placements(&ctx)
         };
-        for placement in media_placements {
+        for (media_idx, placement) in media_placements.into_iter().enumerate() {
             let image_offset = placement.row_offset as usize;
             let full_image_h = placement.rows as usize;
             let image_virtual_start = content_y_start + image_offset;
@@ -719,7 +719,12 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
             let viewport_bottom = viewport_start + viewport.height as usize;
             // Keep the image clear of the right-aligned timestamp overlay (message blocks reserve trailing columns for it)
             // Tool blocks reserve 0, so this is a no-op there
-            let media_width = entry_content_area.width.saturating_sub(ts_reserved);
+            // Several images share a row: each gets its own slot of the content width
+            let media_width = entry_content_area
+                .width
+                .saturating_sub(ts_reserved)
+                .saturating_sub(placement.col)
+                .min(placement.cols);
 
             // Check if any part of the image area is visible (height 1 = hint-only banner).
             if image_virtual_start < viewport_bottom
@@ -737,8 +742,12 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
 
                 if visible_h >= 1 {
                     // Tool media exposes its second output line as the click-to-copy filepath and reserves a button row
+                    // A prompt thumbnail has no path line: its second line is prompt text
+                    // The line names the first image only, so only that one takes the click
                     let filepath_virtual_y = content_y_start + 1;
-                    let filepath_screen_rect = if filepath_virtual_y >= viewport_start
+                    let filepath_screen_rect = if !matches!(entry.block, RenderBlock::UserPrompt(_))
+                        && media_idx == 0
+                        && filepath_virtual_y >= viewport_start
                         && filepath_virtual_y < viewport_bottom
                     {
                         Some(ratatui::layout::Rect {
@@ -754,7 +763,7 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
                     result.inline_media.push(InlineMediaPlacement {
                         info: placement.info,
                         screen_rect: ratatui::layout::Rect {
-                            x: entry_content_area.x,
+                            x: entry_content_area.x + placement.col,
                             y: screen_y,
                             width: media_width,
                             height: visible_h,

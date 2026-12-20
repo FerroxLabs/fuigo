@@ -2,8 +2,8 @@
 //! One real agent over ACP with the turn summary explicitly enabled, so only the non-interactive gate can suppress them.
 //! The non-interactive session completes three turns without a turn-summary, title-refresh or model first-prompt title request.
 //! An interactive session on the same agent still issues all three.
-//! Without that explicit setting, the turn summary and title refresh also need a client that declared
-//! `fuigo/postTurnDisplay` at `initialize` (R-158).
+//! Without that explicit setting, the turn summary and title refresh also need a client that did not set
+//! `fuigo/postTurnDisplay` to `false` at `initialize`.
 #[allow(dead_code)]
 mod acp_harness;
 
@@ -71,17 +71,16 @@ fn is_model_title(request: &LogEntry) -> bool {
         })
 }
 
-/// Three turns of an interactive session (a new one, or `load`ed) on a fresh agent whose client did or did not declare
-/// the display capability.
+/// Three turns of an interactive session (a new one, or `load`ed) on a fresh agent whose client declared the display
+/// capability as `declares`, or did not mention it.
 async fn three_turns(
     cwd: &std::path::Path,
-    declares: bool,
+    declares: Option<bool>,
     load: Option<&acp::SessionId>,
 ) -> acp::SessionId {
-    let meta = if declares {
-        json!({ "fuigo/postTurnDisplay": true })
-    } else {
-        json!({})
+    let meta = match declares {
+        Some(value) => json!({ "fuigo/postTurnDisplay": value }),
+        None => json!({}),
     };
     let (conn, _) = connect_client_with_meta(
         AutoApproveClient,
@@ -209,12 +208,13 @@ fn dashboard_side_calls_need_an_interactive_client_that_displays_them() {
         // `interactive` above declared nothing: an explicit "on" runs the calls anyway.
         // SAFETY: as above; every agent of this test resolves config on this thread, after the change.
         unsafe { std::env::remove_var("FUIGO_TURN_SUMMARY") };
-        let undeclared = three_turns(&cwd, false, None).await;
-        let undeclared_calls = post_turn_calls(&mock.requests(), &undeclared);
-        let declared = three_turns(&cwd, true, None).await;
-        three_turns(&cwd, true, Some(&undeclared)).await;
+        let undeclared = three_turns(&cwd, None, None).await;
+        let declined = three_turns(&cwd, Some(false), None).await;
+        let declined_calls = post_turn_calls(&mock.requests(), &declined);
+        let declared = three_turns(&cwd, Some(true), None).await;
+        three_turns(&cwd, Some(true), Some(&declined)).await;
         unsafe { std::env::set_var("FUIGO_TURN_SUMMARY", "false") };
-        let switched_off = three_turns(&cwd, true, None).await;
+        let switched_off = three_turns(&cwd, Some(true), None).await;
         let requests = mock.requests();
         assert_eq!(
             post_turn_calls(&requests, &declared),
@@ -233,12 +233,17 @@ fn dashboard_side_calls_need_an_interactive_client_that_displays_them() {
             assert_eq!(request.header("x-litellm-tags"), Some(want.as_str()));
         }
         assert_eq!(
-            undeclared_calls,
-            (false, false),
-            "a client that declared nothing pays for neither"
+            post_turn_calls(&requests, &undeclared),
+            (true, true),
+            "a client that declared nothing gets both, as clients did before the capability existed"
         );
         assert_eq!(
-            post_turn_calls(&requests, &undeclared),
+            declined_calls,
+            (false, false),
+            "a client that says it does not display them pays for neither"
+        );
+        assert_eq!(
+            post_turn_calls(&requests, &declined),
             (true, true),
             "the same session gets both once a client that displays them loads it"
         );

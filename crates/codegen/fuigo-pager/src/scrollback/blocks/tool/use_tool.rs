@@ -32,7 +32,9 @@ pub struct UseToolCallBlock {
     pub elapsed_ms: Option<i64>,
     /// Thumbnail of the result's first image (an MCP screenshot), shown inline like a generated image.
     pub image_ref: Option<crate::prompt_images::ScrollbackImageRef>,
-    /// Images in the result beyond the thumbnail, shown as a `+N more` line.
+    /// Thumbnails of the result's further images, shown beside the first.
+    pub extra_image_refs: Vec<crate::prompt_images::ScrollbackImageRef>,
+    /// Images in the result with no saved thumbnail, shown as a `+N more` line.
     pub more_images: usize,
 }
 
@@ -46,6 +48,7 @@ impl UseToolCallBlock {
             started_at: None,
             elapsed_ms: None,
             image_ref: None,
+            extra_image_refs: Vec::new(),
             more_images: 0,
         }
     }
@@ -336,15 +339,21 @@ impl BlockContent for UseToolCallBlock {
         if !crate::terminal::image::scrollback_inline_overlay_active() {
             return None;
         }
-        let img = self.image_ref.as_ref()?;
-        let (width, height) = img.dimensions?;
-        Some(crate::prompt_images::InlineMediaInfo {
-            path: img.path.clone(),
-            width,
-            height,
-            is_video: false,
-            alt_text: img.alt_text.clone(),
-        })
+        self.image_ref.as_ref()?.inline_media_info()
+    }
+
+    /// The first image and every further one, side by side.
+    fn inline_media_all(&self) -> Vec<crate::prompt_images::InlineMediaInfo> {
+        let Some(first) = self.inline_media() else {
+            return Vec::new();
+        };
+        std::iter::once(first)
+            .chain(
+                self.extra_image_refs
+                    .iter()
+                    .filter_map(crate::prompt_images::ScrollbackImageRef::inline_media_info),
+            )
+            .collect()
     }
 
     /// The `+N more images` row is invisible to the source-text height estimate.

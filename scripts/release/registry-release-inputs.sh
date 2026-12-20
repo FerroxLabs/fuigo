@@ -100,6 +100,17 @@ for p in $PLATFORMS ""; do
     const bytes = fs.readFileSync(path.join(dir, file));
     const got = "sha512-" + crypto.createHash("sha512").update(bytes).digest("base64");
     if (got !== integrity) fail(`${file} is ${got}, the registry says ${integrity}`);
+    if (name === "fuigo") {
+      // The meta package decides which binary each user installs: it must pin exactly the six
+      // platform packages, each at this version, or a platform silently gets another release.
+      const m = JSON.parse(require("child_process").execFileSync("tar", ["-xOzf", path.join(dir, file), "package/package.json"]));
+      const deps = m.optionalDependencies || {};
+      const want = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64"].map(p => `@fuigo/${p}`);
+      if (m.name !== name || m.version !== version || JSON.stringify(Object.keys(deps).sort()) !== JSON.stringify(want)
+          || want.some(k => deps[k] !== version)) {
+        fail(`${file} is ${m.name}@${m.version} with optionalDependencies ${JSON.stringify(deps)}; expected the six @fuigo/* platform packages pinned to exactly ${version}`);
+      }
+    }
   ' "$NPM_OUT/.pack.json" "$NPM_OUT" "$file" "$integrity" "${spec%@*}" "$VERSION"
   rm "$NPM_OUT/.pack.json"
   echo "$file  <- registry $spec ($integrity)"

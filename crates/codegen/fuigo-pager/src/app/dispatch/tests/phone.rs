@@ -1965,7 +1965,11 @@ mod wiring {
                     x25519_pub: public,
                     pairing_counter: 1,
                     paired_unix: 1,
-                    last_seen_unix: 1,
+                    // Seen just now: the link unpairs a phone not seen for `remote.device_ttl_days`.
+                    last_seen_unix: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs(),
                     push: None,
                     confirmation: String::new(),
                 },
@@ -2404,6 +2408,77 @@ mod wiring {
         (home, fake, app, phone, host_public)
     }
 
+    /// Set every paired phone's last-seen time (not covered by the pairing confirmation).
+    fn set_last_seen(home: &Path, at: u64) {
+        let path = home
+            .join(fuigo_config::REMOTE_PAIRING_DIR)
+            .join("devices.json");
+        let mut rows: Vec<Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for row in &mut rows {
+            row["last_seen_unix"] = json!(at);
+        }
+        std::fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+    }
+
+    fn now_unix() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    /// `remote.device_ttl_days` (30 by default): a phone not seen for longer is unpaired when the link starts, so its
+    /// next handshake is told to pair again.
+    #[tokio::test]
+    async fn a_phone_not_seen_past_the_ttl_is_unpaired_when_the_link_starts() {
+        let (home, _) = paired_home();
+        set_last_seen(home.path(), now_unix() - 31 * 86_400);
+        let fake = install(home.path(), true, true);
+        let mut app = test_app_with_agent();
+        crate::phone::remote::at_start(&mut app);
+        fake.event(Event::Ready(ME)).await;
+        settle(&mut app).await;
+        let host_public = StaticKey::read(home.path()).unwrap().public();
+        let (_handshake, payload) = Phone::kk1(&phone_key(), &host_public);
+        fake.event(Event::Peer {
+            kind: 13,
+            from: PHONE,
+            payload,
+        })
+        .await;
+        settle(&mut app).await;
+        let sent: Vec<_> = fake.sent().into_iter().map(|f| (f.kind, f.to)).collect();
+        assert_eq!(
+            sent,
+            vec![(16, PHONE)],
+            "the phone must be told to pair again"
+        );
+        assert!(DeviceStore::new(home.path()).devices().is_empty());
+    }
+
+    /// A completed handshake records the phone as seen, so the TTL counts from its last use.
+    #[tokio::test]
+    async fn a_handshake_records_the_phone_as_seen() {
+        let (home, _) = paired_home();
+        let before = now_unix() - 10 * 86_400;
+        set_last_seen(home.path(), before);
+        let fake = install(home.path(), true, true);
+        let mut app = test_app_with_agent();
+        crate::phone::remote::at_start(&mut app);
+        fake.event(Event::Ready(ME)).await;
+        settle(&mut app).await;
+        let host_public = StaticKey::read(home.path()).unwrap().public();
+        let _phone = Phone::connect(&fake, &mut app, &host_public).await;
+        let seen = || DeviceStore::new(home.path()).devices()[0].last_seen_unix;
+        for _ in 0..100 {
+            if seen() > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(seen() > before, "last seen must move to the handshake");
+    }
+
     /// Item 4: every `Ready` is a `Down` first: open tunnels end and the old tunnel's messages reach nothing.
     #[tokio::test]
     async fn every_ready_ends_the_open_tunnels() {
@@ -2416,6 +2491,44 @@ mod wiring {
                 .ask(&fake, &mut app, br#"{"op":"list"}"#)
                 .await
                 .is_empty()
+        );
+    }
+
+    /// A phone session the relay removed is refused on its open tunnel and the tunnel ends, even when the link no longer
+    /// remembers which tunnel belonged to that session.
+    #[tokio::test]
+    async fn a_removed_phone_session_ends_its_open_tunnel() {
+        let (_home, fake, mut app, mut phone, _) = connected().await;
+        fake.end
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .blocked
+            .send_replace(vec![[3; 32]]);
+        let replies = phone.ask(&fake, &mut app, br#"{"op":"list"}"#).await;
+        assert!(replies.iter().all(|m| m["op"] == "err"), "{replies:?}");
+        assert!(
+            !app.phone.badge(),
+            "the removed session's tunnel is still open"
+        );
+    }
+
+    /// The same at the next tick, with no message from the phone.
+    #[tokio::test]
+    async fn a_removed_phone_session_ends_its_open_tunnel_at_the_next_tick() {
+        let (_home, fake, mut app, _phone, _) = connected().await;
+        fake.end
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .blocked
+            .send_replace(vec![[3; 32]]);
+        tick(&mut app).await;
+        assert!(
+            !app.phone.badge(),
+            "the next tick ends the removed session's tunnel"
         );
     }
 

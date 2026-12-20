@@ -317,6 +317,20 @@ impl DeviceStore {
             Ok(())
         })
     }
+
+    /// Record a phone's authenticated contact, so [`DeviceStore::prune`] counts from its last use. The confirmation
+    /// does not cover `last_seen_unix`.
+    pub fn touch(&self, device: &[u8; 16], now: u64) -> io::Result<()> {
+        self.edit(|devices| {
+            for row in devices
+                .iter_mut()
+                .filter(|row| super::keys::key_id(&row.x25519_pub) == *device)
+            {
+                row.last_seen_unix = row.last_seen_unix.max(now);
+            }
+            Ok(())
+        })
+    }
 }
 
 impl DeviceStore {

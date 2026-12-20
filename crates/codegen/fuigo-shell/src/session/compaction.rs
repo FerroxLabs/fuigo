@@ -222,6 +222,14 @@ impl SessionActor {
         )
         .await
         {
+            // An idle summary cut off at the output limit is incomplete: it never replaces the conversation.
+            Ok(out) if idle && out.truncated => {
+                tracing::warn!(
+                    stop_reason = out.stop_reason.as_deref().unwrap_or("unknown"),
+                    "two_pass: idle summary truncated; not used"
+                );
+                None
+            }
             Ok(out) => Some(out),
             Err(e) => {
                 tracing::warn!(error = ?e, "two_pass: summarization sample failed");

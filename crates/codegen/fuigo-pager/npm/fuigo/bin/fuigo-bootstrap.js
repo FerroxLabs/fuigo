@@ -24,7 +24,7 @@ const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { installStamp, STAMP_NAME, globalInstallKind, compareVersions, canonicalVersion } = require('./fuigo-replace.js');
+const { installStamp, STAMP_NAME, globalInstallKind, compareVersions, canonicalVersion, missingGlibcLoader } = require('./fuigo-replace.js');
 
 const pkgName = 'fuigo';
 const IS_WINDOWS = process.platform === 'win32';
@@ -63,15 +63,35 @@ function readLocalVersion() {
 // The DIRECTORY is still fuigo-<platform>-<arch>; only the npm name is scoped.
 const platformPackageName = (k) => `@fuigo/${k}`;
 
-// Returns null when npm skipped the matching optional dependency
-// (unsupported platform, or --no-optional).
-function resolvePlatformPackageDir() {
+// { dir } of this package's platform package, or { dir: null } when npm skipped the matching optional
+// dependency (unsupported platform, or --omit=optional). A package that resolves but is another version
+// (e.g. one installed directly higher up node_modules) is not ours: { dir: null, mismatch }.
+function resolvePlatformPackageDir(version) {
     const platformPkg = platformPackageName(`${process.platform}-${process.arch}`);
+    let dir;
     try {
-        return path.dirname(require.resolve(`${platformPkg}/package.json`));
+        dir = path.dirname(require.resolve(`${platformPkg}/package.json`));
     } catch {
-        return null;
+        return { dir: null };
     }
+    let manifest = {};
+    try { manifest = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); } catch {}
+    if (manifest.name !== platformPkg || (version && manifest.version !== version)) {
+        return { dir: null, mismatch: `${dir} holds ${manifest.name}@${manifest.version}, not ${platformPkg}@${version}` };
+    }
+    return { dir };
+}
+
+function exitUnsupportedLibc(loader) {
+    console.error(`${pkgName}: this Linux system has no glibc loader (${loader}); it looks like a musl system such as Alpine.`);
+    console.error(`  Fuigo's Linux binaries need glibc. Use a glibc-based distribution or image (Debian, Ubuntu, Fedora, ...).`);
+    process.exit(1);
+}
+
+// The canonical binary may stand in only when it is known to be this package's version.
+function canonicalIfSameVersion(version) {
+    if (!version || !fs.existsSync(CANONICAL_PATH)) return null;
+    return compareVersions(canonicalVersion(CANONICAL_PATH) ?? '', version) === 0 ? CANONICAL_PATH : null;
 }
 
 // The cheap check made on every node launch: the canonical binary exists and
@@ -93,21 +113,33 @@ function failSetup(why) {
 }
 
 function resolveBinary() {
-    const platformDir = resolvePlatformPackageDir();
+    const glibcLoader = missingGlibcLoader();
+    if (glibcLoader) {
+        if (INSTALL_ONLY) failSetup(`this Linux system has no glibc loader (${glibcLoader}); Fuigo's Linux binaries need glibc`);
+        exitUnsupportedLibc(glibcLoader);
+    }
+    const version = readLocalVersion();
+    const { dir: platformDir, mismatch } = resolvePlatformPackageDir(version);
     if (!platformDir) {
-        // No payload to install from: an existing binary is still better than nothing.
-        if (INSTALL_ONLY) failSetup(`no platform package for ${process.platform}-${process.arch}`);
-        if (fs.existsSync(CANONICAL_PATH)) return CANONICAL_PATH;
-        console.error(`${pkgName}: no platform binary installed for ${process.platform}-${process.arch}.`);
-        console.error(`  Expected sibling package ${platformPackageName(`${process.platform}-${process.arch}`)}.`);
-        console.error(`  This usually means npm skipped optionalDependencies (e.g. --no-optional)`);
-        console.error(`  or the platform is not supported.`);
+        const wanted = platformPackageName(`${process.platform}-${process.arch}`);
+        if (INSTALL_ONLY) failSetup(mismatch ?? `no platform package for ${process.platform}-${process.arch}`);
+        // No payload to install from: the installed binary may stand in only if it is this same version.
+        const same = canonicalIfSameVersion(version);
+        if (same) return same;
+        if (mismatch) {
+            console.error(`${pkgName}: the platform package does not match this fuigo version: ${mismatch}.`);
+        } else {
+            console.error(`${pkgName}: no platform binary installed for ${process.platform}-${process.arch}.`);
+            console.error(`  Expected sibling package ${wanted}.`);
+            console.error(`  This usually means npm skipped optionalDependencies (e.g. --omit=optional)`);
+            console.error(`  or the platform is not supported.`);
+        }
+        console.error(`  Reinstall fuigo${version ? `@${version}` : ''} with optional dependencies so npm installs ${wanted}${version ? `@${version}` : ''}.`);
         process.exit(1);
     }
 
     const binaryPath = path.join(platformDir, 'bin', BIN_NAME);
     const brotliPath = binaryPath + '.br';
-    const version = readLocalVersion();
 
     const managed = INSTALL_ONLY || GLOBAL_KIND !== null;
     if (INSTALL_ONLY && !version) failSetup('the package has no readable version');
@@ -140,7 +172,8 @@ function resolveBinary() {
 
     if (!fs.existsSync(binaryPath)
         && !require('./fuigo-install.js').writeVendorBinary(brotliPath, binaryPath, binaryPath)) {
-        if (fs.existsSync(CANONICAL_PATH)) return CANONICAL_PATH;
+        const same = canonicalIfSameVersion(version);
+        if (same) return same;
         console.error(`${pkgName}: missing binary at ${binaryPath}`);
         process.exit(1);
     }
@@ -168,6 +201,10 @@ if (GLOBAL_KIND !== null) {
     childEnv.FUIGO_NPM_LOCAL = '1';
 }
 const child = spawn(execPath, process.argv.slice(2), { stdio: 'inherit', env: childEnv });
+child.on('error', (e) => {
+    console.error(`${pkgName}: cannot run ${execPath}: ${e.message}`);
+    process.exit(1);
+});
 child.on('exit', (code, signal) => {
     if (signal) {
         process.kill(process.pid, signal);

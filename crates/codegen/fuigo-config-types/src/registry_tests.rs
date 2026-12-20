@@ -86,7 +86,7 @@ fn registered_settings() {
             ("dashboard_registry", ("FUIGO_DASHBOARD_REGISTRY", true)),
             (
                 "rewind_shell_snapshots",
-                ("FUIGO_REWIND_SHELL_SNAPSHOTS", true),
+                ("FUIGO_REWIND_SHELL_SNAPSHOTS", false),
             ),
             ("remote_control", ("FUIGO_REMOTE", false)),
         ]),

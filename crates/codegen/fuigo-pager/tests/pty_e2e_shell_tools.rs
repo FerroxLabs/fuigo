@@ -40,6 +40,8 @@ mod folder_trust_home_git_repo_subdir_keys_on_subdir;
 mod folder_trust_question_renders_and_accept_persists_grant;
 #[path = "pty_e2e/headless_denial_exits_three_under_a_real_tty.rs"]
 mod headless_denial_exits_three_under_a_real_tty;
+#[path = "pty_e2e/inline_thumbnails_pty.rs"]
+mod inline_thumbnails_pty;
 #[path = "pty_e2e/managed_policy_gate_refusal_reaches_real_terminal.rs"]
 mod managed_policy_gate_refusal_reaches_real_terminal;
 #[path = "pty_e2e/mcp_elicitation_decline_leaves_a_notice.rs"]

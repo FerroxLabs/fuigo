@@ -278,6 +278,37 @@ pub(super) fn plan_mode_edit_gate(
         _ => PlanEditGate::Allow,
     }
 }
+/// Whether every file a read-only agent's edit writes is in its notes folder `notes.0` (no `..`, and no link between it and
+/// `notes.1`). `path` is the edit's access path; a patch is judged by every file its hunks name instead, since the path it
+/// is classified under is a placeholder.
+fn edits_only_notes(
+    input: &ToolInput,
+    path: &str,
+    cwd: &Path,
+    display_cwd: Option<&Path>,
+    notes: Option<&(std::path::PathBuf, std::path::PathBuf)>,
+) -> bool {
+    let targets = match fuigo_workspace::permission::edit_targets_for(input) {
+        Some(fuigo_workspace::permission::EditTargets::Paths(paths)) => paths,
+        Some(_) => return false,
+        None => vec![path.to_owned()],
+    };
+    notes.is_some_and(|(dir, root)| {
+        !targets.is_empty()
+            && targets.iter().all(|target| {
+                let path =
+                    fuigo_tools::types::resources::resolve_model_path(cwd, display_cwd, target);
+                path.starts_with(dir)
+                    && !path
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir)
+                    && path
+                        .ancestors()
+                        .take_while(|p| p != root)
+                        .all(|p| !p.is_symlink())
+            })
+    })
+}
 /// Typed view of an `exit_plan_mode` approval decision.
 /// The wire type (`ExitPlanModeExtResponse`) carries `outcome` as a string.
 /// Both the mid-turn intercept and the resume re-park match on this enum instead.
@@ -2581,6 +2612,8 @@ impl SessionActor {
                                 .filter(|_| self.startup_hints.is_subagent),
                             prompt_hook: permission_hook.as_ref().map(|(hook, _)| hook.clone()),
                             prompt_wait: code_mode::permission_wait(),
+                            read_only_mcp: self.is_read_only_subagent()
+                                && matches!(access_kind, AccessKind::MCPTool { .. }),
                             ..PermissionRequest::new(access_kind.clone(), tool_call_update.clone())
                         })
                         .await
@@ -4144,11 +4177,6 @@ impl SessionActor {
         let (agent, spec) = (self.agent.borrow(), &self.rebuild_spec);
         let definition = agent.definition();
         let cwd = self.tool_context.cwd.as_path();
-        let path = fuigo_tools::types::resources::resolve_model_path(
-            cwd,
-            self.display_cwd.get().map(Path::new),
-            path,
-        );
         let notes = definition.memory.map(|scope| {
             let dir = scope.resolve_dir(&definition.name, cwd);
             if !dir.is_project_scoped {
@@ -4163,16 +4191,13 @@ impl SessionActor {
             let project = notes.ancestors().nth(3).unwrap_or(&notes).to_path_buf();
             (notes, project)
         });
-        let allowed = notes.as_ref().is_some_and(|(dir, root)| {
-            path.starts_with(dir)
-                && !path
-                    .components()
-                    .any(|c| c == std::path::Component::ParentDir)
-                && path
-                    .ancestors()
-                    .take_while(|p| p != root)
-                    .all(|p| !p.is_symlink())
-        });
+        let allowed = edits_only_notes(
+            input,
+            path,
+            cwd,
+            self.display_cwd.get().map(Path::new),
+            notes.as_ref(),
+        );
         let only = notes.map_or_else(String::new, |(dir, _)| {
             format!(" except its notes in {}", dir.display())
         });
@@ -4430,6 +4455,53 @@ mod exit_plan_intercept_tests {
                 "denied",
             ))),
             PlanFileRead::Unreadable
+        );
+    }
+}
+#[cfg(test)]
+mod read_only_notes_tests {
+    use super::edits_only_notes;
+    use fuigo_tools::implementations::codex::apply_patch::ApplyPatchInput;
+    use fuigo_tools::types::ToolInput;
+    use fuigo_workspace::permission::AccessKind;
+    /// A read-only agent whose working folder is its own notes folder: a patch is judged by every file it writes, not
+    /// by the placeholder path an `apply_patch` call is classified under.
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the notes folder fixture lives in a temporary project, outside any session folder"
+    )]
+    fn a_patch_from_inside_the_notes_folder_is_judged_by_every_file_it_writes() {
+        let project = tempfile::tempdir().unwrap();
+        let project = dunce::canonicalize(project.path()).unwrap();
+        let notes = project.join(".fuigo/agent-memory/scout");
+        std::fs::create_dir_all(&notes).unwrap();
+        let notes_and_root = (notes.clone(), project.clone());
+        let patch = |body: &str| {
+            ToolInput::ApplyPatch(ApplyPatchInput {
+                patch: format!("*** Begin Patch\n{body}*** End Patch"),
+            })
+        };
+        let allowed = |input: &ToolInput| {
+            let AccessKind::Edit(path) = AccessKind::from(input) else {
+                panic!("an edit")
+            };
+            edits_only_notes(input, &path, &notes, None, Some(&notes_and_root))
+        };
+        let own = "*** Update File: MEMORY.md\n@@\n-a\n+b\n";
+        let outside = format!(
+            "*** Add File: {}\n+x\n",
+            project.join("src/lib.rs").display()
+        );
+        assert!(allowed(&patch(own)), "the agent's own notes");
+        assert!(
+            !allowed(&patch(&format!("{own}{outside}"))),
+            "a second file outside the notes"
+        );
+        assert!(!allowed(&patch(&outside)), "a file outside the notes");
+        assert!(
+            !allowed(&patch("not a patch")),
+            "a patch that does not parse"
         );
     }
 }

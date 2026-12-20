@@ -1317,3 +1317,52 @@ fn r329_tab_and_esc_clear_typing_only_with_a_card_open() {
         assert_eq!(agent.typed_at, None);
     }
 }
+
+/// Keys that edit a message (Tab, Left, Home, Ctrl+W, Alt+B) typed inside a burst are more of it: the Enter after them
+/// is held. Up, Down and Ctrl+J/K move the cursor and end the burst, as the held notice says.
+#[test]
+fn editing_keys_inside_a_typing_burst_do_not_end_it() {
+    const NO_REJECT: [(&str, acp::PermissionOptionKind); 2] =
+        [("one", AllowOnce), ("two", AllowOnce)];
+    let typed = || {
+        let mut agent = make_agent();
+        agent.permission_queue.push_back(card(1, &NO_REJECT));
+        draw(&mut agent, 70, 20);
+        settle(&mut agent);
+        type_text(&mut agent, "ab");
+        agent
+    };
+    for (code, modifiers) in [
+        (KeyCode::Tab, KeyModifiers::NONE),
+        (KeyCode::Left, KeyModifiers::NONE),
+        (KeyCode::Home, KeyModifiers::NONE),
+        (KeyCode::Char('w'), KeyModifiers::CONTROL),
+        (KeyCode::Char('b'), KeyModifiers::ALT),
+    ] {
+        let mut agent = typed();
+        key(&mut agent, code, modifiers);
+        assert_eq!(
+            selected(&press(&mut agent, KeyCode::Enter)),
+            None,
+            "{code:?} {modifiers:?}"
+        );
+        pause(&mut agent);
+        assert!(
+            selected(&press(&mut agent, KeyCode::Enter)).is_some(),
+            "{code:?} {modifiers:?}: a deliberate Enter after a pause answers"
+        );
+    }
+    for (code, modifiers, answer) in [
+        (KeyCode::Down, KeyModifiers::NONE, "two"),
+        (KeyCode::Char('j'), KeyModifiers::CONTROL, "two"),
+        (KeyCode::Up, KeyModifiers::NONE, "one"),
+    ] {
+        let mut agent = typed();
+        key(&mut agent, code, modifiers);
+        assert_eq!(
+            selected(&press(&mut agent, KeyCode::Enter)),
+            Some(answer),
+            "{code:?} {modifiers:?} ends the burst"
+        );
+    }
+}

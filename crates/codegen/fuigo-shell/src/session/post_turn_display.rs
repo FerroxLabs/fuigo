@@ -1,7 +1,7 @@
 //! Which sessions have an attached client that displays the post-turn side calls (turn summary, title refresh).
 //!
-//! Both calls send the whole conversation to the model, so by default they run only when an attached client declared
-//! [`super::POST_TURN_DISPLAY_CAPABILITY`] at `initialize` (R-158).
+//! Both calls send the whole conversation to the model, so by default they run only while an attached client displays
+//! them: one that did not set [`super::POST_TURN_DISPLAY_CAPABILITY`] to `false` at `initialize`.
 //! The result is process-wide and keyed by session id (UUIDs), as in [`super::quiesce`]: the agent writes it and the
 //! session actor reads it when a turn ends.
 

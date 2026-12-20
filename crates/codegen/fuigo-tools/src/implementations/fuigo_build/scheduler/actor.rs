@@ -27,7 +27,7 @@ use crate::types::tool::ToolKind;
 use super::types::{
     FileFires, FileRun, FoldReply, FoldTxn, FoldedFire, LOOP_COMPLETION_OUTPUT_CAP,
     LOOP_FRESH_CHAIN_EVERY, ScheduledTask, SchedulerClock, SchedulerCommand, SchedulerError,
-    SchedulerPaused, SchedulerSnapshot, SchedulerState, SchedulerVersion,
+    SchedulerPaused, SchedulerSnapshot, SchedulerState, SchedulerVersion, UntrustedSkips,
 };
 
 const MAX_SCHEDULED_TASKS: usize = 50;
@@ -41,6 +41,13 @@ const FILE_RUN_END_GRACE: chrono::TimeDelta = chrono::TimeDelta::seconds(5);
 const FILE_RUN_QUERY_WAIT: Duration = Duration::from_secs(2);
 /// How long a coordinator that gave no answer is not asked again; the run's bound still ends the wait.
 const FILE_RUN_UNKNOWN_HOLD: chrono::TimeDelta = chrono::TimeDelta::seconds(5);
+/// How often a one-off skipped in an untrusted folder checks whether the folder is trusted now.
+const UNTRUSTED_RECHECK: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
+
+/// A one-off whose timed fire was skipped in an untrusted folder: not selected again until the folder is trusted.
+fn held_one_off(skips: &HashSet<String>, task: &ScheduledTask) -> bool {
+    !task.recurring && skips.contains(&task.id)
+}
 
 enum OwnRun {
     /// No run of the task is queued or running: the change counts.
@@ -483,6 +490,7 @@ impl SchedulerActor {
         }
         let scheduler_state = res.get::<State<SchedulerState>>();
         let trailing = res.get::<FileFires>().map(|fires| &fires.trailing);
+        let skips = res.get::<UntrustedSkips>();
         scheduler_state
             .map(|s| {
                 s.tasks
@@ -493,7 +501,13 @@ impl SchedulerActor {
                         let trailing_at = trailing
                             .is_some_and(|trailing| trailing.contains_key(&task.id))
                             .then(|| file_window_closes(task));
-                        task.next_wake_at().into_iter().chain(trailing_at)
+                        // A one-off held by an untrusted folder rechecks the trust now and then.
+                        let wake = if skips.is_some_and(|s| held_one_off(&s.0, task)) {
+                            Some(Utc::now() + UNTRUSTED_RECHECK)
+                        } else {
+                            task.next_wake_at()
+                        };
+                        wake.into_iter().chain(trailing_at)
                     })
                     .min()
                     .map(|next| {
@@ -601,11 +615,19 @@ impl SchedulerActor {
         if !changed_paths.is_empty() && !super::files::trusted(&res) {
             return;
         }
+        let timers_untrusted = super::files::untrusted_for_timers(&res);
+        if !timers_untrusted {
+            res.get_or_default::<UntrustedSkips>().0.clear();
+        }
+        let skips = res.get_or_default::<UntrustedSkips>().0.clone();
         let state = res.get_or_default::<State<SchedulerState>>();
         let idx = state.tasks.iter().position(|task| {
             !self.blocked_expiries.contains(&task.id)
                 && requested_id.map_or_else(
-                    || task.next_wake_at().is_some_and(|next| next <= now),
+                    || {
+                        !held_one_off(&skips, task)
+                            && task.next_wake_at().is_some_and(|next| next <= now)
+                    },
                     |id| task.id == id,
                 )
         });
@@ -726,6 +748,33 @@ impl SchedulerActor {
             }
             let commit = reservation.commit_next(&mut self.clock);
             log_rollover(transition, Some(&task_id), commit.rollover);
+            return;
+        }
+
+        // A timed fire in a folder that is not trusted does not run (an explicit run still does). A recurring task's
+        // cadence moves on so it is not selected again at once; it stays, and runs again at its next time once the folder
+        // is trusted. A one-off stays pending, held by its skip, and runs once when the folder is trusted.
+        if requested_id.is_none() && !is_expired && timers_untrusted {
+            if state.tasks[idx].recurring {
+                state.tasks[idx].last_fired_at = Some(now);
+            }
+            let mut payload = task_created_payload(&state.tasks[idx], self.clock.snapshot());
+            let announce = res
+                .get_or_default::<UntrustedSkips>()
+                .0
+                .insert(task_id.clone());
+            self.resources_persistence.save(&res);
+            drop(res);
+            tracing::info!(task_id = %task_id, "Scheduled task skipped: the folder is not trusted");
+            if announce {
+                payload.warnings = vec![format!(
+                    "Scheduled task \"{}\" ({human_schedule}) was skipped: this folder is not trusted. It runs{} once the folder is trusted.",
+                    truncate_chars(prompt.lines().next().unwrap_or(&prompt), 60),
+                    if should_remove { "" } else { " again" }
+                )];
+                self.notification_handle
+                    .send_scheduled_task_created(payload);
+            }
             return;
         }
 
@@ -860,6 +909,8 @@ impl SchedulerActor {
                 .collect();
             let fires = res.get_or_default::<FileFires>();
             fires.tail.retain(|id, _| live.contains(id));
+            fires.known.retain(|id| live.contains(id));
+            fires.known.insert(task_id.clone());
             let runs = &mut fires.runs;
             runs.retain(|id, _| live.contains(id));
             runs.insert(
@@ -1303,6 +1354,10 @@ impl SchedulerActor {
     async fn due_while_paused(&self) -> Vec<FoldedFire> {
         let now = Utc::now();
         let mut res = self.resources.lock().await;
+        // A timed run that would be skipped in an untrusted folder is not handed to the next turn either.
+        if super::files::untrusted_for_timers(&res) {
+            return Vec::new();
+        }
         let state = res.get_or_default::<State<SchedulerState>>();
         state
             .tasks
@@ -1516,6 +1571,7 @@ impl SchedulerActor {
                 let mut reservation = self.clock.prepare_transition(1);
                 let task = &mut state.tasks[index];
                 let trigger_changed = trigger.is_some();
+                let old_files = task.on_files.clone();
                 if let Some(prompt) = prompt {
                     // A new prompt is a new job: the next fire starts a fresh
                     // transcript. The anchor is kept (not cleared) so the
@@ -1536,6 +1592,20 @@ impl SchedulerActor {
                     }
                 }
                 let updated = task.clone();
+                if updated.on_files != old_files {
+                    // Changes held under the old patterns fire the new trigger only if they match it.
+                    let fires = res.get_or_default::<FileFires>();
+                    for held in [&mut fires.trailing, &mut fires.tail] {
+                        let Some(paths) = held.remove(&id) else {
+                            continue;
+                        };
+                        let paths = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
+                        let kept = super::files::changed_paths(&updated.on_files, &paths);
+                        if !kept.is_empty() {
+                            held.insert(id.clone(), kept);
+                        }
+                    }
+                }
                 let warnings = if trigger_changed {
                     super::files::warnings(&res, &updated.on_files)
                 } else {
@@ -1583,6 +1653,11 @@ impl SchedulerActor {
                 let now = Utc::now();
                 let (mut matched, ask) = {
                     let mut res = self.resources.lock().await;
+                    let coordinator = res.get::<SubagentEventSender>().is_some()
+                        && res
+                            .get::<crate::types::resources::SchedulerBackgroundLoops>()
+                            .is_none_or(|v| v.0);
+                    let mut fired_before = HashSet::new();
                     let matched = res
                         .get::<State<SchedulerState>>()
                         .into_iter()
@@ -1592,6 +1667,13 @@ impl SchedulerActor {
                         })
                         .filter_map(|task| {
                             let matched = super::files::changed_paths(&task.on_files, &paths);
+                            if !matched.is_empty()
+                                && coordinator
+                                && !task.foreground
+                                && task.last_fired_at.is_some()
+                            {
+                                fired_before.insert(task.id.clone());
+                            }
                             (!matched.is_empty())
                                 .then(|| (task.id.clone(), file_window_closes(task), matched))
                         })
@@ -1600,6 +1682,16 @@ impl SchedulerActor {
                     let mut free = Vec::new();
                     let mut ask = Vec::new();
                     for entry in matched {
+                        // A child started by the scheduler this one replaced may still run, or have just ended: ask the
+                        // coordinator once, as for a run this scheduler recorded itself.
+                        if fired_before.contains(&entry.0) && fires.known.insert(entry.0.clone()) {
+                            fires.runs.entry(entry.0.clone()).or_insert(FileRun {
+                                started: seen,
+                                background: true,
+                                ended: None,
+                                unknown_until: None,
+                            });
+                        }
                         match own_run(&mut fires.runs, &entry.0, seen) {
                             OwnRun::None => free.push(entry),
                             OwnRun::Running => {}
@@ -1994,6 +2086,146 @@ mod tests {
         );
     }
 
+    /// A timed task does not run in a folder that is not trusted: the fire is skipped with one notice, the task stays,
+    /// an explicit run still runs, and it runs again once the folder is trusted.
+    #[tokio::test]
+    async fn timed_fires_are_skipped_in_an_untrusted_folder_and_say_so_once() {
+        use super::super::types::SchedulerFolderTrust;
+        use crate::types::resources::Cwd;
+        let mut task = ScheduledTask::new(3600, "check".into(), true, false);
+        task.foreground = true;
+        task.created_at = Utc::now() - chrono::Duration::hours(2);
+        let id = task.id.clone();
+        let (mut actor, mut notifications) = make_boundary_actor(vec![task], 0);
+        {
+            let mut resources = actor.resources.lock().await;
+            resources.insert(Cwd("/repo".into()));
+            resources.insert(SchedulerFolderTrust(|_| false));
+        }
+        actor.fire_next_task().await;
+        let skipped = notification!(notifications.try_recv().unwrap(), ScheduledTaskCreated);
+        assert_eq!(skipped.task_id, id);
+        assert_eq!(skipped.warnings.len(), 1, "{:?}", skipped.warnings);
+        assert!(skipped.warnings[0].contains("not trusted"));
+        assert!(
+            notifications.try_recv().is_err(),
+            "the skipped fire did not run"
+        );
+        backdate_last_fire(&actor.resources, &id, chrono::Duration::hours(2)).await;
+        actor.fire_next_task().await;
+        assert!(
+            notifications.try_recv().is_err(),
+            "a second skip neither runs nor repeats the notice"
+        );
+        assert!(
+            last_fire(&actor.resources, &id).await.is_some(),
+            "the task stays"
+        );
+        let (reply, result) = tokio::sync::oneshot::channel();
+        actor
+            .handle_command(SchedulerCommand::RunNow {
+                id: id.clone(),
+                reply,
+            })
+            .await;
+        result.await.unwrap().unwrap();
+        notification!(notifications.try_recv().unwrap(), ScheduledTaskFired);
+        actor
+            .resources
+            .lock()
+            .await
+            .insert(SchedulerFolderTrust(|_| true));
+        backdate_last_fire(&actor.resources, &id, chrono::Duration::hours(2)).await;
+        actor.fire_next_task().await;
+        let fire = notification!(notifications.try_recv().unwrap(), ScheduledTaskFired);
+        assert_eq!(fire.task_id, id);
+    }
+
+    /// A one-off skipped in an untrusted folder stays pending, is not skipped again and again, and runs once when the
+    /// folder is trusted.
+    #[tokio::test]
+    async fn a_one_off_skipped_in_an_untrusted_folder_stays_pending_and_runs_once_trusted() {
+        use super::super::types::SchedulerFolderTrust;
+        use crate::types::resources::Cwd;
+        let mut task = ScheduledTask::new(1200, "check".into(), false, false);
+        task.foreground = true;
+        task.created_at = Utc::now() - chrono::Duration::hours(1);
+        let id = task.id.clone();
+        let (mut actor, mut notifications) = make_boundary_actor(vec![task], 0);
+        {
+            let mut resources = actor.resources.lock().await;
+            resources.insert(Cwd("/repo".into()));
+            resources.insert(SchedulerFolderTrust(|_| false));
+        }
+        actor.fire_next_task().await;
+        let skipped = notification!(notifications.try_recv().unwrap(), ScheduledTaskCreated);
+        assert_eq!(skipped.task_id, id);
+        assert!(skipped.warnings[0].contains("not trusted"));
+        let pending = {
+            let resources = actor.resources.lock().await;
+            let state = resources.get::<State<SchedulerState>>().unwrap();
+            let task = state.tasks.iter().find(|t| t.id == id).unwrap();
+            (
+                task.last_fired_at,
+                task.pending_fire_at(Utc::now()).is_some(),
+            )
+        };
+        assert_eq!(pending, (None, true), "not marked as run; still pending");
+        assert!(
+            actor.compute_next_fire_delay().await >= Duration::from_secs(30),
+            "a held one-off is not reselected at once"
+        );
+        actor.fire_next_task().await;
+        assert!(notifications.try_recv().is_err(), "no second skip");
+        actor
+            .resources
+            .lock()
+            .await
+            .insert(SchedulerFolderTrust(|_| true));
+        actor.fire_next_task().await;
+        let fire = notification!(notifications.try_recv().unwrap(), ScheduledTaskFired);
+        assert_eq!(fire.task_id, id);
+        let resources = actor.resources.lock().await;
+        let state = resources.get::<State<SchedulerState>>().unwrap();
+        assert!(state.tasks.iter().all(|t| t.id != id), "it ran once");
+    }
+
+    /// A resume that folds the tasks that came due while parked hands none of them to the next turn in an untrusted
+    /// folder: they stay, and are skipped like any timed run there.
+    #[tokio::test]
+    async fn a_folding_resume_in_an_untrusted_folder_hands_no_timed_task_to_the_next_turn() {
+        use super::super::types::SchedulerFolderTrust;
+        use crate::types::resources::Cwd;
+        let mut task = ScheduledTask::new(3600, "check".into(), true, false);
+        task.foreground = true;
+        task.created_at = Utc::now() - chrono::Duration::hours(2);
+        let id = task.id.clone();
+        let (mut actor, _notifications) = make_boundary_actor(vec![task], 0);
+        {
+            let mut resources = actor.resources.lock().await;
+            resources.insert(Cwd("/repo".into()));
+            resources.insert(SchedulerFolderTrust(|_| false));
+        }
+        for paused in [true, false] {
+            let (reply, result) = tokio::sync::oneshot::channel();
+            actor
+                .handle_command(SchedulerCommand::SetPaused {
+                    op: 7,
+                    paused,
+                    fold_overdue: !paused,
+                    reply,
+                    fold: None,
+                })
+                .await;
+            assert!(result.await.unwrap().fires.is_empty());
+        }
+        assert_eq!(
+            last_fire(&actor.resources, &id).await,
+            None,
+            "nothing was folded"
+        );
+    }
+
     async fn trusted_file_task(resources: &SharedResources, foreground: bool) -> ScheduledTask {
         use super::super::types::SchedulerFolderTrust;
         use crate::types::resources::Cwd;
@@ -2123,6 +2355,52 @@ mod tests {
             spawn_within(&mut subagents, Duration::from_millis(500))
                 .await
                 .is_none()
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn changing_the_file_patterns_drops_held_changes_the_new_patterns_do_not_match() {
+        let (handle, cancel, mut notifications, mut subagents, resources) =
+            make_test_actor_with_subagents_at(0);
+        let task = trusted_file_task(&resources, false).await;
+        let id = task.id.clone();
+        create_file_task(&handle, &mut notifications, task).await;
+        handle.0.send(file_event("src/a.rs")).unwrap();
+        let _ = next_subagent_spawn(&mut subagents).await;
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskFired);
+        resources
+            .lock()
+            .await
+            .get_or_default::<FileFires>()
+            .runs
+            .get_mut(&id)
+            .expect("a file run")
+            .ended = Some(chrono::Utc::now() - FILE_RUN_END_GRACE);
+        // Held inside the minute under `src/**`.
+        handle.0.send(file_event("src/b.rs")).unwrap();
+        scheduler_settled(&handle).await;
+        let (reply, updated) = tokio::sync::oneshot::channel();
+        handle
+            .0
+            .send(SchedulerCommand::Update {
+                id: id.clone(),
+                prompt: Some("check the docs".into()),
+                trigger: Some(super::super::types::ScheduleTrigger::Files(vec![
+                    "docs/**".into(),
+                ])),
+                reply,
+            })
+            .unwrap();
+        updated.await.unwrap().unwrap();
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskCreated);
+        backdate_last_fire(&resources, &id, chrono::Duration::seconds(61)).await;
+        scheduler_settled(&handle).await;
+        assert!(
+            spawn_within(&mut subagents, Duration::from_millis(500))
+                .await
+                .is_none(),
+            "a change under the old patterns must not fire the new prompt"
         );
         cancel.cancel();
     }
@@ -2284,6 +2562,58 @@ mod tests {
             spawned.runtime_overrides.run.unwrap().changed_paths,
             ["src/a.rs", "src/b.rs"],
             "a change inside the grace rides along with the next fire"
+        );
+        cancel.cancel();
+    }
+
+    /// A scheduler that replaced the one whose child ran (the toolset was rebuilt meanwhile) has no record of that run:
+    /// the child's last write, seen just after it ended, must not start the task again.
+    #[tokio::test]
+    async fn a_replacement_scheduler_ignores_the_last_write_of_a_child_it_did_not_start() {
+        let (handle, cancel, mut notifications, mut subagents, resources) =
+            make_test_actor_with_subagents_at(0);
+        let task = trusted_file_task(&resources, false).await;
+        let id = task.id.clone();
+        create_file_task(&handle, &mut notifications, task).await;
+        handle.0.send(file_event("src/a.rs")).unwrap();
+        let _ = next_subagent_spawn(&mut subagents).await;
+        let _ = notification!(next_event(&mut notifications).await, ScheduledTaskFired);
+        backdate_last_fire(&resources, &id, chrono::Duration::minutes(2)).await;
+        // What a replacement scheduler starts from: the persisted task, none of the replaced one's file-run records.
+        *resources.lock().await.get_or_default::<FileFires>() = FileFires::default();
+        handle.0.send(file_event("src/a.rs")).unwrap();
+        // The coordinator says the child ended a second ago, for any question it is asked.
+        let spawned = tokio::time::timeout(Duration::from_millis(1500), async {
+            loop {
+                match subagents.recv().await? {
+                    SubagentEvent::LoopUnitActive(req) => {
+                        let _ = req.respond_to.send(LoopUnitState::Idle {
+                            last_ended: Some(chrono::Utc::now() - chrono::Duration::seconds(1)),
+                        });
+                    }
+                    SubagentEvent::Query(query) => {
+                        let id = query.subagent_id.clone();
+                        let completed = SubagentSnapshotStatus::Completed {
+                            output: "done".into(),
+                            tool_calls: 1,
+                            turns: 1,
+                            worktree_path: None,
+                        };
+                        let _ = query
+                            .respond_to
+                            .send(Some(subagent_snapshot(&id, completed)));
+                    }
+                    SubagentEvent::Spawn(spawn) => return Some(spawn.request),
+                    _ => panic!("unexpected subagent event"),
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+        assert!(
+            spawned.is_none(),
+            "the child's own last write must not start its task again"
         );
         cancel.cancel();
     }

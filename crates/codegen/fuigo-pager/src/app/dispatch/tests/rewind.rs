@@ -1035,10 +1035,11 @@ fn rewind_all_previews_then_executes_when_clean() {
                 mode: RewindScope::All,
                 force: true,
                 target_prompt_index: 1,
+                approved,
                 ..
-            }
+            } if approved.is_empty()
         ),
-        "clean preview must proceed, got {effects:?}"
+        "clean preview must proceed and approve no conflict, got {effects:?}"
     );
     assert!(matches!(
         phase_of(&app, id),
@@ -1139,10 +1140,11 @@ fn rewind_conflict_overwrite_forces_the_same_scope_and_cancel_sends_nothing() {
                     Effect::RewindExecute {
                         mode: RewindScope::FilesOnly,
                         force: true,
+                        approved,
                         ..
-                    }
+                    } if approved == &["b.txt".to_owned()]
                 ),
-                "got {effects:?}"
+                "Overwrite approves exactly the listed conflicts, got {effects:?}"
             );
         } else {
             assert!(effects.is_empty());

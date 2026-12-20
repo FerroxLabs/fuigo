@@ -425,6 +425,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_timed_task_created_in_an_untrusted_folder_warns() {
+        use super::super::types::SchedulerFolderTrust;
+        use crate::types::resources::Cwd;
+        let (resources, cancel) = scheduler_resources();
+        {
+            let mut resources = resources.lock().await;
+            resources.insert(Cwd("/repo".into()));
+            resources.insert(SchedulerFolderTrust(|_| false));
+        }
+        for args in [
+            serde_json::json!({"interval": "5m", "prompt": "check"}),
+            serde_json::json!({"cron": "* * * * *", "prompt": "check"}),
+        ] {
+            let created = SchedulerCreateTool
+                .run(test_ctx(resources.clone()), input(args))
+                .await
+                .unwrap();
+            assert_eq!(
+                created.warnings,
+                ["Timed runs are skipped until this folder is trusted."]
+            );
+        }
+        assert_eq!(
+            task_count(&resources).await,
+            2,
+            "the tasks are still created"
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
     async fn tool_lists_cron_and_file_trigger_with_pause_and_next() {
         use crate::implementations::fuigo_build::scheduler::list::{
             SchedulerListInput, SchedulerListTool,

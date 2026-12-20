@@ -2007,12 +2007,14 @@ impl SessionActor {
             .parent_cwd
             .clone()
             .unwrap_or_else(|| std::path::PathBuf::from(&self.session_info.cwd));
+        let own = std::path::PathBuf::from(&self.session_info.cwd);
         let definition = self.agent.borrow().definition().clone();
         let turn = self.mcp_merge.turn.lock().await;
         let mut current = self.mcp_state.lock().await.configs.clone();
         let desired = tokio::task::spawn_blocking(move || {
             if crate::agent::folder_trust::project_scope_allowed(&cwd) {
-                return current;
+                // The parent's folder is trusted; a nested repository the child works in may not be.
+                return crate::agent::folder_trust::filter_untrusted_project_mcp(&own, current);
             }
             let allowed = crate::session::agent_mcp::materialize_agent_mcp_servers(
                 &definition,
@@ -3312,9 +3314,15 @@ impl SessionActor {
                 }
                 // F2-SHARE: a reserved server settles like the others; one whose sharing fails starts privately here.
                 let shared_count = shared_reserved.len();
+                // A shared server's watch starts once the settle below installed its listing: a change the watch
+                // relists before that would be replaced by this older listing.
+                let pending_watches: std::rc::Rc<
+                    std::cell::RefCell<Vec<(String, super::mcp_share::ShareWatch)>>,
+                > = Default::default();
                 for (server_name, reservation) in shared_reserved {
                     let mcp_state = std::sync::Arc::clone(&mcp_state_bg);
                     let me = me_bg.clone();
+                    let pending_watches = pending_watches.clone();
                     futs.push(async move {
                         let server_start = std::time::Instant::now();
                         let shared = super::mcp_share::publish_reserved(
@@ -3327,11 +3335,11 @@ impl SessionActor {
                         .await;
                         let actor = me.upgrade();
                         let result = match (shared, actor.as_ref()) {
-                            (Ok(listing), Some(actor)) => {
-                                actor.watch_shared(server_name.clone()).await;
+                            (Ok((listing, watch)), Some(_)) => {
+                                pending_watches.borrow_mut().push((server_name.clone(), watch));
                                 Ok(listing)
                             }
-                            (Ok(listing), None) => Ok(listing),
+                            (Ok((listing, _)), None) => Ok(listing),
                             (Err(reason), Some(actor)) => {
                                 tracing::info!(server = %server_name, %reason, "MCP server runs privately");
                                 actor.start_shared_privately(&server_name, generation).await
@@ -3366,6 +3374,24 @@ impl SessionActor {
                                 crate::extensions::mcp::mcp_methods::TOOLS_CHANGED,
                                 params.into(),
                             ));
+                        }
+                    }
+                };
+                let start_watches = |settled: &std::collections::HashSet<String>| {
+                    let ready: Vec<_> = {
+                        let mut pending = pending_watches.borrow_mut();
+                        let (ready, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *pending)
+                            .into_iter()
+                            .partition(|(name, _)| settled.contains(name));
+                        *pending = rest;
+                        ready
+                    };
+                    let me = me_bg.clone();
+                    async move {
+                        if let Some(actor) = me.upgrade() {
+                            for (name, watch) in ready {
+                                actor.watch_shared(name, watch).await;
+                            }
                         }
                     }
                 };
@@ -3752,6 +3778,7 @@ impl SessionActor {
                             )
                             .await;
                             emit_tools_changed(std::mem::take(&mut ui_tools_by_server));
+                            start_watches(&batch_names).await;
                             continue;
                         }
                         let inserted_names: Vec<String> = mcp_clients
@@ -3792,6 +3819,7 @@ impl SessionActor {
                             failed_servers: failed_server_names,
                         });
                     }
+                    start_watches(&batch_names).await;
                     break;
                 }
                 drop(futs);
@@ -8614,5 +8642,74 @@ done"#;
                 fuigo_mcp::tool_cache::remove(&rig.key);
             })
             .await;
+    }
+
+    /// A subagent working in a nested repository that has its own folder trust drops that repository's servers when the
+    /// repository is untrusted, though the parent's folder stays trusted.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the nested repository and its config.toml live in a temporary repo root outside sessions"
+    )]
+    fn a_child_in_a_nested_repository_follows_its_own_untrust() {
+        if fuigo_test_support::env::rerun_in_own_process() {
+            return;
+        }
+        use crate::agent::folder_trust::project_scope_allowed;
+        use fuigo_workspace::folder_trust::{grant_folder_trust, revoke_folder_trust_store};
+        let at = TrustHome::new();
+        let repo = dunce::canonicalize(at.repo.path()).unwrap();
+        git2::Repository::init(&repo).expect("repo");
+        let nested = repo.join("vendor/sub");
+        std::fs::create_dir_all(nested.join(".fuigo")).expect("dir");
+        git2::Repository::init(&nested).expect("nested repo");
+        std::fs::write(
+            nested.join(".fuigo/config.toml"),
+            "[mcp_servers.nest]\ncommand = \"/bin/true\"\n",
+        )
+        .expect("config");
+        assert!(grant_folder_trust(&repo).dismisses_gate());
+        assert!(grant_folder_trust(&nested).dismisses_gate());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let (mut actor, _rx) = actor_with(vec![]).await;
+            actor.session_info.cwd = nested.to_string_lossy().into_owned();
+            actor.startup_hints.is_subagent = true;
+            actor.startup_hints.parent_cwd = Some(repo.clone());
+            let names = async |actor: &super::SessionActor| -> Vec<String> {
+                let configs = actor.mcp_state.lock().await.configs.clone();
+                configs
+                    .iter()
+                    .map(|s| crate::session::managed_mcp::mcp_server_name(s).to_owned())
+                    .collect()
+            };
+            let servers = crate::session::managed_mcp::merge_managed_mcp_servers(
+                crate::session::managed_mcp::ClientMcpSeed::default(),
+                &nested,
+                None,
+                &fuigo_tools::types::compat::CompatConfig::default(),
+            );
+            assert!(
+                actor.swap_mcp_servers(servers, vec![]).await,
+                "premise: merged"
+            );
+            assert_eq!(names(&actor).await, ["nest"], "premise");
+            let _ = revoke_folder_trust_store(&nested);
+            assert!(
+                project_scope_allowed(&repo) && !project_scope_allowed(&nested),
+                "premise"
+            );
+            let actor = Arc::new(actor);
+            actor.follow_folder_trust().await;
+            assert!(
+                names(&*actor).await.is_empty(),
+                "the untrusted repository's server is gone"
+            );
+        });
     }
 }

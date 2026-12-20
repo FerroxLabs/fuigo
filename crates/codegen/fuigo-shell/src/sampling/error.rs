@@ -183,15 +183,54 @@ pub fn consumer_upsell_replacement_copy(is_api_key_auth: bool) -> &'static str {
 /// See [`SamplingError::is_overloaded`].
 pub const OVERLOADED_USER_MESSAGE: &str = "Model is temporarily overloaded. Try again in a moment.";
 
+/// The `clientCapabilities._meta` key with which a client asks, on `initialize`, for the over-cap facts in error
+/// `data` (`response_headers` and `body`). A client that does not set it to `true` never sees them.
+pub const OVER_CAP_DATA_CAPABILITY: &str = "fuigo/overCapData";
+
+/// Whether a client's `clientCapabilities._meta` asks for the over-cap facts: only an explicit `true` does.
+pub(crate) fn over_cap_data_wanted(
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> bool {
+    meta.and_then(|m| m.get(OVER_CAP_DATA_CAPABILITY))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+/// Take the over-cap facts out of an ACP error's `data`, for a client that did not ask for them: it sees the data
+/// errors carried before the facts existed. Returns whether anything was removed.
+pub(crate) fn strip_over_cap_data(data: Option<&mut serde_json::Value>) -> bool {
+    let Some(map) = data.and_then(serde_json::Value::as_object_mut) else {
+        return false;
+    };
+    let headers = map.remove("response_headers").is_some();
+    map.remove("body").is_some() || headers
+}
+
 /// Map a `SamplingError` to an ACP `Error` for client-facing responses.
 /// This stays in fuigo-shell because it depends on `agent_client_protocol::Error`.
+/// The over-cap facts are added for every client; each transport strips them for a client that did not ask (see
+/// [`OVER_CAP_DATA_CAPABILITY`]).
 pub(crate) fn map_sampling_err_to_acp(err: SamplingError) -> acp::Error {
     let upstream = fuigo_sampler::SamplingErrorInfo::from(&err).upstream();
     let mut result = map_sampling_err_to_acp_inner(err);
     if let Some(data) = result.data.as_mut() {
-        data["upstream"] = serde_json::json!(upstream);
+        add_upstream_data(data, &upstream);
     }
     result
+}
+
+/// `data.upstream`, plus the over-cap facts when the router sent any. Shared by session setup and the prompt turn.
+fn add_upstream_data(
+    data: &mut serde_json::Value,
+    upstream: &fuigo_sampling_types::error::UpstreamError,
+) {
+    data["upstream"] = serde_json::json!(upstream);
+    if let Some(h) = upstream.client_hold.response_headers() {
+        data["response_headers"] = h;
+    }
+    if let Some(b) = upstream.client_hold.body() {
+        data["body"] = b;
+    }
 }
 
 fn map_sampling_err_to_acp_inner(err: SamplingError) -> acp::Error {
@@ -408,14 +447,14 @@ pub(crate) fn upstream_from_acp(err: &acp::Error) -> fuigo_sampling_types::error
         .unwrap_or_default()
 }
 
-/// Same legacy data fields, plus all upstream facts captured before message truncation.
+/// Same legacy data fields, plus all upstream facts captured before message truncation and the over-cap facts.
 pub(crate) fn sampling_error_data(
     message: String,
     http_status: Option<u16>,
     info: &fuigo_sampler::SamplingErrorInfo,
 ) -> serde_json::Value {
     let mut data = terminal_error_data(message, http_status, info.kind);
-    data["upstream"] = serde_json::json!(info.upstream());
+    add_upstream_data(&mut data, &info.upstream());
     data
 }
 
@@ -1819,6 +1858,145 @@ mod upstream_contract_tests {
             "error_type":"rate_limited", "upstream": upstream
         })).unwrap();
         assert_eq!(serde_json::to_value(state).unwrap()["upstream"], upstream);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod over_cap_data_tests {
+    use super::*;
+    use fuigo_sampling_types::error::ClientHold;
+
+    /// The ACP error an over-cap 402 becomes, with both facts present, as the agent builds it for every client.
+    pub(crate) fn over_cap_acp_error() -> acp::Error {
+        let body = br#"{"error":{"message":"router text","provider_specific_fields":{"code":"monthly_cap","resets_at":"2027-01-01T00:00:00Z"}}}"#;
+        let hold = ClientHold {
+            hold_reason: Some("monthly_cap_reached".into()),
+            ..Default::default()
+        };
+        map_sampling_err_to_acp(api_402(hold, body))
+    }
+
+    fn api_402(hold: ClientHold, body: &[u8]) -> SamplingError {
+        SamplingError::Api {
+            status: reqwest::StatusCode::PAYMENT_REQUIRED,
+            message: "short detail".into(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+            error_code: None,
+            upstream_state: None,
+            upstream_type: None,
+            upstream_details: fuigo_sampling_types::error::UpstreamError {
+                client_hold: hold,
+                ..Default::default()
+            }
+            .with_body(402, body),
+        }
+    }
+
+    #[test]
+    fn over_cap_facts_reach_the_acp_error_and_no_router_text() {
+        let body = br#"{"error":{"message":"router text","provider_specific_fields":{"code":"monthly_cap","resets_at":"2027-01-01T00:00:00Z"}}}"#;
+        let hold = ClientHold {
+            hold_reason: Some("monthly_cap_reached".into()),
+            ..Default::default()
+        };
+        let data = map_sampling_err_to_acp(api_402(hold, body)).data.unwrap();
+        assert_eq!(
+            data["response_headers"],
+            serde_json::json!({"x-flux-hold-reason": "monthly_cap_reached"})
+        );
+        assert_eq!(
+            data["body"],
+            serde_json::json!({"provider_specific_fields": {"code": "monthly_cap", "resets_at": "2027-01-01T00:00:00Z"}})
+        );
+        assert!(!data.to_string().contains("router text"));
+    }
+
+    #[test]
+    fn plain_402_adds_neither_key() {
+        let data = map_sampling_err_to_acp(api_402(
+            ClientHold::default(),
+            br#"{"error":{"message":"router text"}}"#,
+        ))
+        .data
+        .unwrap();
+        assert!(data.get("response_headers").is_none() && data.get("body").is_none());
+    }
+
+    #[test]
+    fn prompt_turn_error_data_carries_the_same_over_cap_facts() {
+        let body = br#"{"error":{"message":"router text","provider_specific_fields":{"code":"monthly_cap","resets_at":"2027-01-01T00:00:00Z"}}}"#;
+        let hold = ClientHold {
+            hold_reason: Some("monthly_cap".into()),
+            ..Default::default()
+        };
+        let setup = map_sampling_err_to_acp(api_402(hold.clone(), body))
+            .data
+            .unwrap();
+        let info = fuigo_sampler::SamplingErrorInfo::from(&api_402(hold, body));
+        let prompt = sampling_error_data("msg".into(), Some(402), &info);
+        for key in ["response_headers", "body", "upstream"] {
+            assert_eq!(prompt[key], setup[key], "{key}");
+        }
+        assert!(prompt["response_headers"].is_object() && prompt["body"].is_object());
+    }
+
+    #[test]
+    fn strip_over_cap_data_leaves_exactly_the_data_errors_had_before() {
+        let full = over_cap_acp_error().data.unwrap();
+        let mut stripped = full.clone();
+        assert!(strip_over_cap_data(Some(&mut stripped)));
+        let mut expected = full.as_object().unwrap().clone();
+        expected
+            .remove("response_headers")
+            .expect("premise: headers present");
+        expected.remove("body").expect("premise: body present");
+        assert_eq!(stripped, serde_json::Value::Object(expected));
+        assert!(
+            !strip_over_cap_data(Some(&mut stripped)),
+            "a second strip changes nothing"
+        );
+        assert!(
+            stripped.get("message").is_some(),
+            "agentResult reads data.message, never the whole data"
+        );
+    }
+
+    #[test]
+    fn only_an_explicit_true_asks_for_over_cap_data() {
+        let meta = |v: serde_json::Value| v.as_object().unwrap().clone();
+        assert!(over_cap_data_wanted(Some(&meta(
+            serde_json::json!({"fuigo/overCapData": true})
+        ))));
+        assert!(!over_cap_data_wanted(Some(&meta(
+            serde_json::json!({"fuigo/overCapData": false})
+        ))));
+        assert!(!over_cap_data_wanted(Some(&meta(
+            serde_json::json!({"fuigo/overCapData": "true"})
+        ))));
+        assert!(!over_cap_data_wanted(Some(&meta(serde_json::json!({})))));
+        assert!(!over_cap_data_wanted(None));
+    }
+
+    #[test]
+    fn hold_facts_are_bounded() {
+        let long = "x".repeat(129);
+        let body = format!(
+            r#"{{"error":{{"provider_specific_fields":{{"code":"{long}","resets_at":1798761600}}}}}}"#
+        );
+        let hold = ClientHold {
+            hold_reason: ClientHold::bounded("a\u{7}b"),
+            ..Default::default()
+        };
+        let data = map_sampling_err_to_acp(api_402(hold, body.as_bytes()))
+            .data
+            .unwrap();
+        assert_eq!(data["response_headers"]["x-flux-hold-reason"], "ab");
+        assert_eq!(
+            data["body"],
+            serde_json::json!({"provider_specific_fields": {"resets_at": 1798761600}})
+        );
     }
 }
 

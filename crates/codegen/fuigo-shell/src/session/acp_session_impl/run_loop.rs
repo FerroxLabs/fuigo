@@ -1169,6 +1169,9 @@ pub(super) async fn run_session(
                         SessionCommand::ControlScheduler { action, respond_to } => {
                             let result = if session.startup_hints.is_subagent {
                                 Err("scheduler controls require the owning session".into())
+                            } else if let crate::extensions::task::SchedulerControl::ReleaseFileFire { id } = &action {
+                                session.release_file_fire(id).await;
+                                Ok(String::new())
                             } else {
                                 action.execute(session.scheduler_handle_live.clone()).await
                             };
@@ -1263,10 +1266,10 @@ pub(super) async fn run_session(
                                 }
                             }
                         }
-                        SessionCommand::QueueChangedFiles { task_id, paths } => {
-                            // A "run now" fire has no paths and no reminder, but its run still ends with the next turn.
+                        SessionCommand::QueueChangedFiles { task_id, prompt, paths } => {
+                            // A "run now" fire has no paths and no reminder, but its run still ends with its turn.
                             let reminder = super::reminders::changed_files_reminder(&paths);
-                            session.queue_changed_files_reminder(reminder, Some(task_id)).await;
+                            session.queue_changed_files_reminder(reminder, Some((task_id, prompt))).await;
                         }
                         SessionCommand::InjectNotification { prompt_id, prompt_blocks, priority, source } => {
                             let is_turn_active = session

@@ -33,6 +33,9 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 struct Cache {
     fetched_at: u64,
     ids: Vec<String>,
+    /// Input limits the provider reported beside its ids; ids without one are absent.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    context_windows: std::collections::BTreeMap<String, u64>,
 }
 
 fn now() -> u64 {
@@ -75,14 +78,24 @@ pub fn cached_model_ids(home: &Path, provider_id: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "auth state under FUIGO_HOME (~/.fuigo/auth*); not inside a session folder"
-)]
 pub fn write_cached_model_ids(
     home: &Path,
     provider_id: &str,
     ids: &[String],
+) -> std::io::Result<()> {
+    write_cached_models(home, provider_id, ids, &Default::default())
+}
+
+/// [`write_cached_model_ids`] plus the input limits the provider reported for those ids.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "auth state under FUIGO_HOME (~/.fuigo/auth*); not inside a session folder"
+)]
+pub(crate) fn write_cached_models(
+    home: &Path,
+    provider_id: &str,
+    ids: &[String],
+    windows: &std::collections::BTreeMap<String, u64>,
 ) -> std::io::Result<()> {
     let path = cache_path(home, provider_id);
     if let Some(dir) = path.parent() {
@@ -91,9 +104,31 @@ pub fn write_cached_model_ids(
     let body = serde_json::to_string(&Cache {
         fetched_at: now(),
         ids: crate::auth::subscription::catalog::sanitize_ids(ids.iter().cloned()),
+        context_windows: windows.clone(),
     })
     .map_err(std::io::Error::other)?;
     fuigo_config::fs_atomic::write_atomically(&path, &body, Some(0o600))
+}
+
+/// The input limits a provider reported for its cached ids (positive values only).
+pub fn cached_context_windows(
+    home: &Path,
+    provider_id: &str,
+) -> std::collections::BTreeMap<String, u64> {
+    let Ok(bytes) = std::fs::read(cache_path(home, provider_id)).or_else(|e| {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e);
+        }
+        std::fs::read(cache_path(home, &provider_id.to_ascii_lowercase()))
+    }) else {
+        return Default::default();
+    };
+    if bytes.len() > 1024 * 1024 {
+        return Default::default();
+    }
+    serde_json::from_slice::<Cache>(&bytes)
+        .map(|c| c.context_windows)
+        .unwrap_or_default()
 }
 
 pub fn cache_is_stale(home: &Path, provider_id: &str) -> bool {
@@ -155,6 +190,27 @@ pub fn parse_model_ids(body: &serde_json::Value) -> Vec<String> {
     crate::auth::subscription::catalog::sanitize_ids(rows.into_iter().map(|(id, _)| id))
 }
 
+/// The positive input limit each listed model reports (`max_input_tokens`, as gateways and Flux Router
+/// spell it), keyed like [`parse_model_ids`].
+fn parse_input_limits(body: &serde_json::Value) -> std::collections::BTreeMap<String, u64> {
+    let Some(list) = body.get("data").and_then(|v| v.as_array()) else {
+        return Default::default();
+    };
+    list.iter()
+        .filter_map(|item| {
+            let id = item.get("id")?.as_str()?;
+            let limit = ["max_input_tokens", "maxInputTokens"]
+                .iter()
+                .find_map(|k| item.get(*k).and_then(serde_json::Value::as_u64))
+                .filter(|w| *w > 0)?;
+            Some((id.strip_prefix("models/").unwrap_or(id).to_owned(), limit))
+        })
+        .collect()
+}
+
+/// A provider's listed model ids and the input limits it reported for them.
+type Listed = (Vec<String>, std::collections::BTreeMap<String, u64>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchError {
     /// The egress guard does not allow this destination.
@@ -170,7 +226,7 @@ pub async fn fetch_model_ids(
     provider: &Provider,
     base_url: &str,
     key: &str,
-) -> Result<Vec<String>, FetchError> {
+) -> Result<Listed, FetchError> {
     get_model_ids(
         base_url,
         key,
@@ -188,7 +244,7 @@ async fn get_model_ids<'a>(
     x_api_key: bool,
     headers: impl Iterator<Item = (&'a str, &'a str)>,
     limit_1000: bool,
-) -> Result<Vec<String>, FetchError> {
+) -> Result<Listed, FetchError> {
     use fuigo_extra_ca::dispatch::{AsyncRequestBuilderExt as _, DispatchError};
     let url = format!("{}/models", base_url.trim().trim_end_matches('/'));
     let mut request = crate::http::shared_client().get(&url).timeout(TIMEOUT);
@@ -221,7 +277,9 @@ async fn get_model_ids<'a>(
     if ids.is_empty() {
         return Err(FetchError::BadBody);
     }
-    Ok(ids)
+    let mut windows = parse_input_limits(&body);
+    windows.retain(|id, _| ids.contains(id));
+    Ok((ids, windows))
 }
 
 /// Bind a discovered standard key to an address. An entry with its own credential must explicitly
@@ -291,7 +349,7 @@ pub async fn refresh(
             continue;
         };
         let result = match fetch_model_ids(p, &base, found.key()).await {
-            Ok(ids) => write_cached_model_ids(home, p.id, &ids)
+            Ok((ids, windows)) => write_cached_models(home, p.id, &ids, &windows)
                 .map(|()| ids.len())
                 .map_err(|_| FetchError::BadBody),
             Err(e) => Err(e),
@@ -444,7 +502,7 @@ pub async fn refresh_config_providers(
             .chain(preset_headers.iter().copied());
         let anthropic = built_in.is_some_and(|b| b.id == "anthropic");
         let result = match get_model_ids(base, &key, x_api_key, headers, anthropic).await {
-            Ok(ids) => write_cached_model_ids(home, id, &ids)
+            Ok((ids, windows)) => write_cached_models(home, id, &ids, &windows)
                 .map(|()| ids.len())
                 .map_err(|_| FetchError::BadBody),
             Err(e) => Err(e),
@@ -483,8 +541,9 @@ pub async fn refresh_stale(
     .await
 }
 
-/// `/models` (R-104 (2)): list the user's own provider entries now, whatever the cache's age. An explicit user action,
-/// so a command `auth` helper runs if it must; the startup refresh never runs one. Returns whether any list changed.
+/// `/models`: list every found provider key's models and the user's own provider entries now, whatever
+/// the cache's age. An explicit user action, so a command `auth` helper runs if it must; the startup refresh never
+/// runs one. Returns whether any list changed.
 pub async fn refresh_config_providers_forced(
     providers: &IndexMap<String, ModelProviderConfig>,
     auth_providers: &IndexMap<String, AuthProviderConfig>,
@@ -495,17 +554,16 @@ pub async fn refresh_config_providers_forced(
     if model_refresh_disabled(std::env::var_os("FUIGO_DISABLE_MODEL_REFRESH").as_deref()) {
         return false;
     }
-    refresh_config_providers(
+    refresh_all_in(
         Path::new(&home),
+        |name| std::env::var(name).ok(),
+        true,
         providers,
         auth_providers,
-        |name| std::env::var(name).ok(),
-        None,
-        true,
     )
     .await
     .iter()
-    .any(|(_, r)| r.is_ok())
+    .any(|(_, ok)| *ok)
 }
 
 /// `refresh_stale` with its home, environment and switch passed in.
@@ -519,12 +577,24 @@ async fn refresh_stale_in(
     if disabled {
         return Vec::new();
     }
-    let keyed = refresh(home, &lookup, None, false, |p, var| {
+    refresh_all_in(home, lookup, false, providers, auth_providers).await
+}
+
+/// Found provider keys first, then the listable `[model_providers.*]` entries (a built-in id is listed by only one
+/// of the two); `force` ignores the cache's age.
+async fn refresh_all_in(
+    home: &Path,
+    lookup: impl Fn(&str) -> Option<String>,
+    force: bool,
+    providers: &IndexMap<String, ModelProviderConfig>,
+    auth_providers: &IndexMap<String, AuthProviderConfig>,
+) -> Vec<(String, bool)> {
+    let keyed = refresh(home, &lookup, None, force, |p, var| {
         base_url_for(p, var, providers)
     })
     .await;
     let configured =
-        refresh_config_providers(home, providers, auth_providers, &lookup, None, false).await;
+        refresh_config_providers(home, providers, auth_providers, &lookup, None, force).await;
     keyed
         .into_iter()
         .map(|r| (r.provider_id.to_owned(), r.result.is_ok()))
@@ -534,6 +604,32 @@ async fn refresh_stale_in(
 
 fn parse_serde<T: serde::de::DeserializeOwned>(spelling: &str) -> Option<T> {
     serde_json::from_value(serde_json::Value::String(spelling.to_owned())).ok()
+}
+
+/// OpenAI's own endpoint rejects function tools for its reasoning models on `/chat/completions`, so
+/// those rows use Responses, as the ChatGPT subscription does. Proxies and older or search models keep
+/// the provider's protocol.
+fn openai_reasoning_backend(
+    provider: &Provider,
+    base: &str,
+    id: &str,
+) -> Option<fuigo_sampler::ApiBackend> {
+    let id = id.to_ascii_lowercase();
+    (provider.id == "openai"
+        && base.trim_end_matches('/') == provider.base_url
+        && crate::agent::config::is_openai_model_slug(&id)
+        && !id.contains("search")
+        && !["gpt-3", "gpt-4", "chatgpt-4"]
+            .iter()
+            .any(|old| id.starts_with(old)))
+    .then_some(fuigo_sampler::ApiBackend::Responses)
+}
+
+/// OpenAI refuses reasoning summaries to an API-key organization that is not verified, which would fail every
+/// turn, so API-key rows moved to Responses ask for none. A user's own `[model.<key>]` table, which
+/// replaces the listed row, can still ask for one with `reasoning_summary`.
+fn no_summary_on_api_key(on_responses: bool) -> Option<fuigo_sampling_types::ReasoningSummary> {
+    on_responses.then_some(fuigo_sampling_types::ReasoningSummary::None)
 }
 
 /// `[model.<key>]` overrides for the models each found key reaches: keys `<provider>-key/<id>`.
@@ -549,6 +645,20 @@ pub fn model_overrides(
     providers: &IndexMap<String, ModelProviderConfig>,
     user_models: &indexmap::IndexMap<String, ConfigModelOverride>,
 ) -> Vec<(String, ConfigModelOverride)> {
+    model_overrides_with_windows(home, lookup, providers, user_models)
+        .into_iter()
+        .map(|(key, row, _)| (key, row))
+        .collect()
+}
+
+/// [`model_overrides`] with the input limit the provider reported for each row's model, if any. The limit is
+/// a report for the row's endpoint, not a user setting, so it never rides on the override itself.
+pub fn model_overrides_with_windows(
+    home: &Path,
+    lookup: impl Fn(&str) -> Option<String>,
+    providers: &IndexMap<String, ModelProviderConfig>,
+    user_models: &indexmap::IndexMap<String, ConfigModelOverride>,
+) -> Vec<(String, ConfigModelOverride, Option<u64>)> {
     let mut out = Vec::new();
     // As for a found key: an `env_key` whose variable is unset offers nothing.
     let configured: Vec<_> = listable_config_providers(providers)
@@ -578,6 +688,7 @@ pub fn model_overrides(
         let Some(base) = base_url_for(p, found.env_var, providers) else {
             continue;
         };
+        let windows = cached_context_windows(home, p.id);
         for id in cached_model_ids(home, p.id) {
             let by_hand = user_models.values().any(|m| {
                 m.model.as_deref() == Some(id.as_str())
@@ -587,6 +698,7 @@ pub fn model_overrides(
             if by_hand {
                 continue;
             }
+            let responses = openai_reasoning_backend(p, &base, &id);
             out.push((
                 format!("{}-key/{id}", p.id),
                 ConfigModelOverride {
@@ -594,7 +706,8 @@ pub fn model_overrides(
                     base_url: Some(base.clone()),
                     name: Some(format!("{id} ({} key)", p.label)),
                     env_key: Some(EnvKeys::single(found.env_var)),
-                    api_backend: parse_serde(p.api_backend),
+                    reasoning_summary: no_summary_on_api_key(responses.is_some()),
+                    api_backend: responses.or_else(|| parse_serde(p.api_backend)),
                     auth_scheme: parse_serde(p.auth_scheme),
                     extra_headers: p
                         .extra_headers
@@ -604,12 +717,14 @@ pub fn model_overrides(
                     max_completion_tokens: p.max_completion_tokens,
                     ..Default::default()
                 },
+                windows.get(&id).copied(),
             ));
         }
     }
     for (pid, provider, base, built_in) in configured {
         // A built-in id keeps its wire defaults even at a custom address; explicit entry fields win.
         let preset = built_in;
+        let windows = cached_context_windows(home, pid);
         for id in cached_model_ids(home, pid) {
             let by_hand = user_models.values().any(|m| {
                 m.model.as_deref() == Some(id.as_str()) && m.model_provider.as_deref() == Some(pid)
@@ -617,6 +732,9 @@ pub fn model_overrides(
             if by_hand {
                 continue;
             }
+            let responses = preset
+                .filter(|_| provider.api_backend.is_none())
+                .and_then(|b| openai_reasoning_backend(b, base, &id));
             out.push((
                 format!("{pid}/{id}"),
                 ConfigModelOverride {
@@ -624,9 +742,12 @@ pub fn model_overrides(
                     model_provider: Some(pid.to_owned()),
                     name: Some(format!("{id} ({pid})")),
                     base_url: preset.map(|_| base.to_owned()),
-                    api_backend: preset
-                        .filter(|_| provider.api_backend.is_none())
-                        .and_then(|b| parse_serde(b.api_backend)),
+                    reasoning_summary: no_summary_on_api_key(responses.is_some()),
+                    api_backend: responses.or_else(|| {
+                        preset
+                            .filter(|_| provider.api_backend.is_none())
+                            .and_then(|b| parse_serde(b.api_backend))
+                    }),
                     auth_scheme: preset
                         .filter(|_| provider.auth_scheme.is_none())
                         .and_then(|b| parse_serde(b.auth_scheme)),
@@ -641,6 +762,7 @@ pub fn model_overrides(
                         .unwrap_or_default(),
                     ..Default::default()
                 },
+                windows.get(&id).copied(),
             ));
         }
     }
@@ -947,6 +1069,183 @@ mod tests {
             model_overrides(home.path(), env(&[]), &IndexMap::new(), &Default::default())
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn a_gateway_listing_keeps_each_reported_input_limit_beside_its_id() {
+        let home = tempfile::tempdir().unwrap();
+        let (base, _) = mock(serde_json::json!({ "data": [
+            { "id": "corp-small", "max_input_tokens": 32768 },
+            { "id": "corp-zero", "max_input_tokens": 0 },
+            { "id": "corp-big" }
+        ]}))
+        .await;
+        let providers = IndexMap::from([("gw".to_owned(), gateway(&base, Some("GW_KEY"), None))]);
+        let pairs = [("GW_KEY", "gw-key-0123456789")];
+        let got = refresh_config_providers(
+            home.path(),
+            &providers,
+            &IndexMap::new(),
+            env(&pairs),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(got, [("gw".to_owned(), Ok(3))]);
+        let rows =
+            model_overrides_with_windows(home.path(), env(&pairs), &providers, &Default::default());
+        let window = |key: &str| rows.iter().find(|(k, _, _)| k == key).unwrap().2;
+        assert_eq!(window("gw/corp-small"), Some(32_768));
+        assert_eq!(window("gw/corp-zero"), None, "a zero limit is no report");
+        assert_eq!(window("gw/corp-big"), None);
+        assert!(
+            rows.iter().all(|(_, row, _)| row.context_window.is_none()),
+            "a reported limit is not a user window"
+        );
+    }
+
+    #[test]
+    fn openai_key_reasoning_models_use_responses_and_proxies_keep_chat_completions() {
+        use fuigo_sampler::ApiBackend;
+        let home = tempfile::tempdir().unwrap();
+        let ids = ["gpt-6.2-astra", "o3", "gpt-4o", "gpt-5-search-api"];
+        let ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+        write_cached_model_ids(home.path(), "openai", &ids).unwrap();
+        write_cached_model_ids(home.path(), "corp", &ids).unwrap();
+        let pairs = [("OPENAI_API_KEY", OPENAI_KEY), ("CORP_KEY", "corp-secret")];
+        let backend = |rows: &[(String, ConfigModelOverride)], key: &str| {
+            rows.iter()
+                .find(|(k, _)| k == key)
+                .unwrap_or_else(|| panic!("{key} missing"))
+                .1
+                .api_backend
+                .clone()
+        };
+        let corp = (
+            "corp".to_owned(),
+            ModelProviderConfig {
+                base_url: Some("http://corp.test/v1".to_owned()),
+                env_key: Some(EnvKeys::single("CORP_KEY")),
+                ..Default::default()
+            },
+        );
+        let rows = model_overrides(
+            home.path(),
+            env(&pairs),
+            &IndexMap::from([corp.clone()]),
+            &Default::default(),
+        );
+        let chat = Some(ApiBackend::ChatCompletions);
+        assert_eq!(
+            backend(&rows, "openai-key/gpt-6.2-astra"),
+            Some(ApiBackend::Responses)
+        );
+        assert_eq!(backend(&rows, "openai-key/o3"), Some(ApiBackend::Responses));
+        assert_eq!(backend(&rows, "openai-key/gpt-4o"), chat);
+        assert_eq!(backend(&rows, "openai-key/gpt-5-search-api"), chat);
+        // Rows moved to Responses ask for no reasoning summary (an unverified organization is refused one).
+        let summary = |key: &str| {
+            rows.iter()
+                .find(|(k, _)| k == key)
+                .unwrap()
+                .1
+                .reasoning_summary
+        };
+        let none = Some(fuigo_sampling_types::ReasoningSummary::None);
+        assert_eq!(summary("openai-key/o3"), none);
+        assert_eq!(summary("openai-key/gpt-6.2-astra"), none);
+        assert_eq!(summary("openai-key/gpt-4o"), None);
+        assert_eq!(summary("corp/gpt-6.2-astra"), None);
+        // An OpenAI-compatible provider keeps its own protocol for the same ids.
+        assert_eq!(backend(&rows, "corp/gpt-6.2-astra"), None);
+        // OpenAI's key at a proxy address keeps chat completions.
+        let proxy = (
+            "openai".to_owned(),
+            ModelProviderConfig {
+                base_url: Some("http://proxy.test/v1".to_owned()),
+                ..Default::default()
+            },
+        );
+        let proxied = model_overrides(
+            home.path(),
+            env(&pairs),
+            &IndexMap::from([proxy]),
+            &Default::default(),
+        );
+        assert_eq!(backend(&proxied, "openai-key/gpt-6.2-astra"), chat);
+    }
+
+    /// The backend survives resolution: an OpenAI key row of a reasoning model resolves to Responses and an
+    /// OpenAI-compatible provider's row of the same id stays on chat completions.
+    #[test]
+    fn openai_key_reasoning_rows_resolve_to_responses_and_compatible_rows_do_not() {
+        use crate::agent::config::{Config, resolve_model_list};
+        use fuigo_sampler::ApiBackend;
+        let home = tempfile::tempdir().unwrap();
+        let ids = ["gpt-6.9-probe".to_owned()];
+        write_cached_model_ids(home.path(), "openai", &ids).unwrap();
+        write_cached_model_ids(home.path(), "corp", &ids).unwrap();
+        let pairs = [("OPENAI_API_KEY", OPENAI_KEY), ("CORP_KEY", "corp-secret")];
+        let mut cfg = Config::default();
+        cfg.model_providers.insert(
+            "corp".to_owned(),
+            ModelProviderConfig {
+                base_url: Some("http://corp.test/v1".to_owned()),
+                env_key: Some(EnvKeys::single("CORP_KEY")),
+                ..Default::default()
+            },
+        );
+        let rows = model_overrides(
+            home.path(),
+            env(&pairs),
+            &cfg.model_providers,
+            &Default::default(),
+        );
+        cfg.config_models.extend(rows);
+        let resolved = resolve_model_list(&cfg, None);
+        assert_eq!(
+            resolved["openai-key/gpt-6.9-probe"].info.api_backend,
+            ApiBackend::Responses
+        );
+        assert_eq!(
+            resolved["corp/gpt-6.9-probe"].info.api_backend,
+            ApiBackend::ChatCompletions
+        );
+        assert_eq!(
+            resolved["openai-key/gpt-6.9-probe"].info.reasoning_summary,
+            Some(fuigo_sampling_types::ReasoningSummary::None)
+        );
+        assert_eq!(resolved["corp/gpt-6.9-probe"].info.reasoning_summary, None);
+    }
+
+    /// `/models` lists a provider found only by its standard key, even while its cache is fresh.
+    #[tokio::test]
+    async fn a_forced_refresh_lists_a_found_key_provider_with_a_fresh_cache() {
+        let home = tempfile::tempdir().unwrap();
+        write_cached_model_ids(home.path(), "openai", &["gpt-old".to_owned()]).unwrap();
+        assert!(!cache_is_stale(home.path(), "openai"));
+        let (base, seen) = mock(serde_json::json!({ "data": [{ "id": "gpt-new" }] })).await;
+        let pairs = [("OPENAI_API_KEY", OPENAI_KEY)];
+        let providers = IndexMap::from([(
+            "openai".to_owned(),
+            ModelProviderConfig {
+                base_url: Some(base),
+                ..Default::default()
+            },
+        )]);
+        let lazy = refresh_all_in(
+            home.path(),
+            env(&pairs),
+            false,
+            &providers,
+            &IndexMap::new(),
+        )
+        .await;
+        assert!(lazy.is_empty() && seen.0.lock().unwrap().is_empty());
+        let forced =
+            refresh_all_in(home.path(), env(&pairs), true, &providers, &IndexMap::new()).await;
+        assert_eq!(forced, [("openai".to_owned(), true)]);
+        assert_eq!(cached_model_ids(home.path(), "openai"), ["gpt-new"]);
     }
 
     #[tokio::test]

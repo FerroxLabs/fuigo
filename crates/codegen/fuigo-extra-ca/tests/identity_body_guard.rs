@@ -189,6 +189,10 @@ const EXPECTED: &[(&str, usize)] = &[
     ), // R-guard54: +1 `"email"` in an MCP elicitation-form test (4784cfc4); fixture JSON, no request body. Keep.
     // +1 PersistPromptImage takes the local tab ID from self.session.id.
     ("crates/codegen/fuigo-pager/src/app/agent_view/paste.rs", 4),
+    // +1 `agent_id: self.session.id` on `Effect::ControlScheduler` when a removed queued file fire releases its task's
+    // run: the in-process pager tab key that routes the result back. The ACP request serializes only
+    // `SchedulerControlRequest` (sessionId and control), never the AgentId. Keep.
+    ("crates/codegen/fuigo-pager/src/app/agent_view/queue.rs", 1),
     (
         "crates/codegen/fuigo-pager/src/app/agent_view/shell_completion.rs",
         1,

@@ -170,10 +170,10 @@ console.error('fake registry: unsupported ' + args.join(' ')); process.exit(1);
 const gitOut = ref => execFileSync('git', ['-C', REPO_ROOT, 'rev-parse', ref], {encoding: 'utf8'}).trim();
 const TREE12 = gitOut('HEAD^{tree}').slice(0, 12);
 const COMMIT12 = gitOut('HEAD').slice(0, 12);
-function makeFixtureTarball(platform, {repository, shell, stamp = TREE12} = {}) {
+function makeFixtureTarball(platform, {repository, shell, stamp = TREE12, cpu} = {}) {
     const dir = tmp('pkg');
     const [os_, arch] = platform.split('-');
-    const m = {name: `@fuigo/${platform}`, version, os: [os_], cpu: [arch]};
+    const m = {name: `@fuigo/${platform}`, version, os: [os_], cpu: [cpu || arch]};
     if (repository !== null) m.repository = repository || meta.repositoryFor(`fuigo-${platform}`);
     write(path.join(dir, 'package/package.json'), JSON.stringify(m));
     const exe = shell || `#!/bin/sh\necho "fuigo ${version} (${stamp})"\n`;
@@ -379,6 +379,40 @@ test('fails when the published repository is not the publishing repository', () 
     assert.match(r.stderr, /not the publishing repository/);
 }, {skip: !posixOnly});
 
+// --no-exec: the publish job checks a platform package an earlier run published before the meta package pins it.
+// The fixture executable exits 7 if run, so a pass proves the binary was searched, not executed.
+const notRunnable = stamp => `#!/bin/sh\nexit 7\n# fuigo ${version} (${stamp})\n`;
+test('--no-exec accepts a published package carrying this source stamp without running it or installing anything', () => {
+    const {r, shim} = runVerifier('win32-arm64', makeFixtureTarball('win32-arm64', {shell: notRunnable(TREE12)}), ['--no-exec']);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /stamp found, not executed/);
+    assert(!shim.calls().some(c => c.argv.includes('install')), 'no meta-package install in --no-exec');
+    const {r: linux, shim: linuxShim} = runVerifier('linux-x64', makeFixtureTarball('linux-x64', {shell: notRunnable(TREE12)}), ['--no-exec']);
+    assert.equal(linux.status, 0, linux.stdout + linux.stderr);
+    assert(!linuxShim.calls().some(c => c.argv.includes('install')), 'no meta-package install in --no-exec');
+}, {skip: !posixOnly});
+test('--no-exec rejects another source stamp, another version, a wrong cpu and a wrong architecture', () => {
+    const wrongStamp = runVerifier('linux-arm64', makeFixtureTarball('linux-arm64', {shell: notRunnable('aaaaaaaaaaaa')}), ['--no-exec']).r;
+    assert.notEqual(wrongStamp.status, 0);
+    assert.match(wrongStamp.stderr, /Wrong source stamp/);
+    const wrongVersion = runVerifier('linux-arm64', makeFixtureTarball('linux-arm64',
+        {shell: `#!/bin/sh\nexit 7\n# fuigo 0.0.1 (${TREE12})\n`}), ['--no-exec']).r;
+    assert.notEqual(wrongVersion.status, 0);
+    assert.match(wrongVersion.stderr, /Wrong source stamp/);
+    const wrongCpu = runVerifier('linux-arm64', makeFixtureTarball('linux-arm64', {shell: notRunnable(TREE12), cpu: 'x64'}), ['--no-exec']).r;
+    assert.notEqual(wrongCpu.status, 0);
+    assert.match(wrongCpu.stderr, /x64/);
+    const spec = `@fuigo/linux-arm64@${version}`;
+    const shim = makeShim({[spec]: makeFixtureTarball('linux-arm64', {shell: notRunnable(TREE12)})});
+    makeFileShim(shim.bin, 'ELF 64-bit LSB pie executable, x86-64');
+    const wrongArch = run(process.execPath, [path.join(SCRIPTS, 'verify-published-platform.js'), 'linux-arm64', '--no-exec'],
+        {env: {PATH: `${shim.bin}${path.delimiter}${process.env.PATH}`}});
+    assert.notEqual(wrongArch.status, 0);
+    assert.match(wrongArch.stderr, /x86-64/);
+    assert.notEqual(runVerifier('linux-x64', makeFixtureTarball('linux-x64'), ['--no-exec', '--digest-out', path.join(tmp('d'), 'v.json')]).r.status, 0,
+        '--no-exec must not write digests that claim native execution');
+}, {skip: !posixOnly});
+
 console.log('verify-release-digests.js');
 function makeRelease(opts = {}) {
     const release = tmp('release'), verified = tmp('verified');
@@ -540,6 +574,15 @@ test('release jobs and publication steps follow the event and dependency results
             }
         }
     }
+});
+test('a full-build recovery checks every already-published platform package before the meta package can publish', () => {
+    const step = stepNamed('publish', 'Publish platform packages');
+    const skip = step.slice(step.indexOf('already published'), step.indexOf('continue', step.indexOf('already published')));
+    assert.match(skip, /node fuigo\/scripts\/verify-published-platform\.js "\$p" --no-exec \|\| \{[^}]*exit 1/,
+        'the skip branch must verify the existing package and fail the step');
+    assert.match(step, /working-directory: crates\/codegen\/fuigo-pager\/npm\n/);
+    const steps = stepsOf('publish');
+    assert(steps.indexOf(step) < steps.indexOf(stepNamed('publish', 'Publish meta package')));
 });
 test('Remote Page build and deployment require the dedicated credential', () => {
     const guard = stepNamed('remote-page', 'Check page deploy credential');

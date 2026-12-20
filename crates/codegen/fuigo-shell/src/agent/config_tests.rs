@@ -11563,3 +11563,99 @@ fn limit_failover_only_reads_owner_and_managed_settings() {
     .unwrap();
     assert_eq!(read().as_deref(), Some("owner"));
 }
+
+/// A configured gateway's listed input limit sizes that gateway's row, as a catalog report would; a row the
+/// gateway gave no limit for keeps the unknown-window default.
+#[test]
+#[serial]
+fn a_gateway_listing_input_limit_sizes_its_rows_window() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = fuigo_test_support::FuigoHome::new();
+    let _key = EnvGuard::set("FUIGO_TEST_GW_LIMIT_KEY", "gw-key-0123456789");
+    crate::auth::key_models::write_cached_models(
+        home.path(),
+        "gw",
+        &["corp-small".to_owned(), "corp-big".to_owned()],
+        &std::collections::BTreeMap::from([("corp-small".to_owned(), 32_768)]),
+    )
+    .unwrap();
+    let mut cfg = Config::default();
+    cfg.model_providers.insert(
+        "gw".to_owned(),
+        crate::agent::model_providers::ModelProviderConfig {
+            base_url: Some("https://gw.example/v1".to_owned()),
+            env_key: Some(EnvKeys::single("FUIGO_TEST_GW_LIMIT_KEY")),
+            ..Default::default()
+        },
+    );
+    let models = resolve_model_list(&cfg, None);
+    let small = &models["gw/corp-small"].info;
+    assert_eq!(small.context_window.get(), 32_768);
+    assert!(!small.window_unknown && !small.window_user);
+    let big = &models["gw/corp-big"].info;
+    assert_eq!(big.context_window.get(), 200_000);
+    assert!(big.window_unknown);
+}
+
+/// `context_window = 0` is no window: the routed lane keeps its floor instead of the catalog's million.
+#[test]
+#[serial]
+fn a_zero_user_window_keeps_the_routed_lane_floor() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let prefetched =
+        remote_catalog(serde_json::json!({"id": "flux-auto", "max_input_tokens": 1_000_000}));
+    let mut cfg = Config::default();
+    cfg.config_models.insert(
+        "flux-auto".to_owned(),
+        ConfigModelOverride {
+            context_window: Some(0),
+            ..Default::default()
+        },
+    );
+    let resolved = resolve_model_list(&cfg, Some(prefetched));
+    let info = &resolved["flux-auto"].info;
+    assert_eq!(info.context_window.get(), 129_024);
+    assert!(!info.window_user);
+}
+
+/// A live `flux-auto` row without a threshold keeps the bundled 75%, so compaction stays at 96,768 of 129,024.
+#[test]
+#[serial]
+fn a_live_flux_auto_row_without_a_threshold_keeps_the_bundled_75() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _home = fuigo_test_support::FuigoHome::new();
+    let _env = EnvGuard::unset("FUIGO_AUTO_COMPACT_THRESHOLD_PERCENT");
+    let prefetched = remote_catalog(serde_json::json!({
+        "id": "flux-auto",
+        "max_input_tokens": 1_000_000,
+        "variants": [
+            { "effort": "medium", "model_id": "flux-standard" },
+            { "effort": "high", "model_id": "flux-reasoning" }
+        ]
+    }));
+    let cfg = Config::default();
+    let resolved = resolve_model_list(&cfg, Some(prefetched));
+    let info = &resolved["flux-auto"].info;
+    assert_eq!(info.context_window.get(), 129_024);
+    assert_eq!(info.auto_compact_threshold_percent, Some(75));
+    // The reasoning tier keeps its bundled window; the standard tier has none of its own.
+    let tier = |id: &str| {
+        info.variants
+            .iter()
+            .find(|v| v.model_id == id)
+            .and_then(|v| v.context_window)
+            .map(std::num::NonZeroU64::get)
+    };
+    assert_eq!(tier("flux-reasoning"), Some(500_000));
+    assert_eq!(tier("flux-standard"), None);
+    let pct = crate::util::config::resolve_auto_compact_threshold(&cfg, "flux-auto", Some(info))
+        .effective(info.context_window.get(), false);
+    assert_eq!(pct, 75);
+}

@@ -345,7 +345,10 @@ fn pair_phone(pager: &Pager) {
                 x25519_pub: public,
                 pairing_counter: 1,
                 paired_unix: 1,
-                last_seen_unix: 1,
+                last_seen_unix: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
                 push: None,
                 confirmation: String::new(),
             },

@@ -4399,6 +4399,73 @@ fn pasted_image_paths_attach_while_the_session_write_is_held() {
     let _ = std::fs::remove_dir_all(images_dir.parent().unwrap());
 }
 
+/// An image whose copy is not in the folder of the session the prompt goes to (saved under another session, as a
+/// paste made before a worktree session replaced the one it was pasted in) is copied there when the prompt is sent,
+/// so the sent block names this session's copy (the prompt's thumbnail is drawn from it).
+#[test]
+fn a_sent_image_saved_under_another_session_is_copied_into_this_one() {
+    use crossterm::event::Event;
+    if crate::test_util::rerun_without_ambient_ssh() {
+        return;
+    }
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let registry = crate::actions::ActionRegistry::defaults();
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent.session.cwd = dir.path().to_path_buf();
+    agent.set_active_pane(ActivePane::Prompt, true);
+    let images_dir = crate::prompt_images::session_images_dir(
+        agent.session.session_id.as_ref(),
+        &agent.session.cwd,
+    )
+    .expect("the session is bound");
+    let path = dir.path().join("img.png");
+    image::RgbaImage::from_pixel(32, 32, image::Rgba([9, 0, 0, 255]))
+        .save(&path)
+        .unwrap();
+    agent.handle_input(&Event::Paste(path.display().to_string()), &registry);
+    let (agent_id, mut image) = std::mem::take(&mut agent.pending_effects)
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::PersistPromptImage {
+                agent_id, image, ..
+            } => Some((agent_id, image)),
+            _ => None,
+        })
+        .expect("the image waits for its write");
+    crate::prompt_images::persist_to_session(&mut image, elsewhere.path()).unwrap();
+    dispatch(
+        Action::TaskComplete(TaskResult::PromptImagePersisted { agent_id, image }),
+        &mut app,
+    );
+    let text = app.agents[&id].prompt.text().to_owned();
+    let sent = dispatch(Action::SendPrompt(text), &mut app);
+    let blocks = sent
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::SendPromptBlocks { blocks, .. } => Some(blocks),
+            _ => None,
+        })
+        .expect("the prompt goes out");
+    let uri = blocks
+        .iter()
+        .find_map(|block| match block {
+            acp::ContentBlock::Image(image) => image.uri.clone(),
+            _ => None,
+        })
+        .expect("an image uri");
+    let copy = uri.strip_prefix("file://").expect("a file uri");
+    assert_eq!(
+        std::path::Path::new(copy).parent(),
+        Some(images_dir.as_path()),
+        "the message must name this session's copy, got {uri}"
+    );
+    assert!(std::path::Path::new(copy).is_file());
+    let _ = std::fs::remove_dir_all(images_dir.parent().unwrap());
+}
+
 /// Paste-then-immediate-send race (agent prompt): Enter fires before the deferred probe completes and the Cmd+V'd image must not be dropped.
 /// The send is stashed while the probe is in flight and re-issued on completion, so the sent content carries the image.
 #[test]

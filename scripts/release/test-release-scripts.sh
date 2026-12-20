@@ -30,16 +30,21 @@ refuses() { # <name> <stderr-pattern> <command...>: passes when it fails and say
 # ---- fixtures: seven tarballs like the registry serves, and a fake npm over them ----
 FX=$WORK/registry
 mkdir -p "$FX"
+make_fixtures() { # <registry-dir> <version> [<meta optionalDependencies JSON>]: with pins, only the meta tarball
 # shellcheck disable=SC2016 # JavaScript, not shell: the ${...} are template literals
 node -e '
   const fs = require("fs"), path = require("path"), zlib = require("zlib"), crypto = require("crypto");
   const {execFileSync} = require("child_process");
-  const [fx, version] = process.argv.slice(1);
-  for (const p of ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64", ""]) {
+  const [fx, version, pinsJson] = process.argv.slice(1);
+  const platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64"];
+  // The meta package pins the six exactly, like the real one; a test can pass other pins.
+  const pins = pinsJson ? JSON.parse(pinsJson) : Object.fromEntries(platforms.map(p => [`@fuigo/${p}`, version]));
+  for (const p of pinsJson ? [""] : [...platforms, ""]) {
     const base = p ? `fuigo-${p}-${version}` : `fuigo-${version}`;
     const stage = path.join(fx, "stage-" + base, "package");
     fs.mkdirSync(path.join(stage, "bin"), {recursive: true});
-    fs.writeFileSync(path.join(stage, "package.json"), JSON.stringify({name: p ? `@fuigo/${p}` : "fuigo", version}));
+    fs.writeFileSync(path.join(stage, "package.json"), JSON.stringify(p ? {name: `@fuigo/${p}`, version}
+      : {name: "fuigo", version, optionalDependencies: pins}));
     if (p) fs.writeFileSync(path.join(stage, "bin", p.startsWith("win32") ? "fuigo.exe.br" : "fuigo.br"),
       zlib.brotliCompressSync(Buffer.from(`executable for ${p}`)));
     execFileSync("tar", ["-czf", path.join(fx, base + ".tgz"), "-C", path.dirname(stage), "package"]);
@@ -47,7 +52,9 @@ node -e '
       "sha512-" + crypto.createHash("sha512").update(fs.readFileSync(path.join(fx, base + ".tgz"))).digest("base64"));
     fs.rmSync(path.dirname(stage), {recursive: true});
   }
-' "$FX" "$VERSION"
+' "$@"
+}
+make_fixtures "$FX" "$VERSION"
 
 make_shim() { # <dir> <registry-dir>
   mkdir -p "$1"
@@ -116,6 +123,22 @@ echo "sha512-AAAA" > "$WORK/registry-lie/fuigo-linux-x64-$VERSION.integrity"
 make_shim "$WORK/shim-lie" "$WORK/registry-lie"
 refuses "refuses a tarball that does not match dist.integrity" "the registry says sha512-AAAA" \
   env PATH="$WORK/shim-lie:$PATH" "$HERE/registry-release-inputs.sh" "$VERSION" "$WORK/lie/bin" "$WORK/lie/npm"
+
+# A meta package already on the registry is only accepted when it pins exactly the six platform packages
+# at this version: an older pin, a missing pin or an extra pin would ship another release to some users.
+six_pins() { # <win32-arm64 version>: the six pins as JSON
+  printf '{"@fuigo/darwin-arm64":"%s","@fuigo/darwin-x64":"%s","@fuigo/linux-arm64":"%s","@fuigo/linux-x64":"%s","@fuigo/win32-arm64":"%s","@fuigo/win32-x64":"%s"}' \
+    "$VERSION" "$VERSION" "$VERSION" "$VERSION" "$1" "$VERSION"
+}
+for pin_case in old:"$(six_pins 1.2.2)" missing:'{"@fuigo/darwin-arm64":"1.2.3"}' \
+    extra:"$(six_pins "$VERSION" | sed 's/}$/,"@fuigo\/linux-riscv64":"1.2.3"}/')" none:'{}'; do
+  label=${pin_case%%:*}
+  cp -R "$FX" "$WORK/registry-meta-$label"
+  make_fixtures "$WORK/registry-meta-$label" "$VERSION" "${pin_case#*:}"
+  make_shim "$WORK/shim-meta-$label" "$WORK/registry-meta-$label"
+  refuses "refuses an existing meta package with $label platform pins" "expected the six @fuigo/\\* platform packages pinned to exactly $VERSION" \
+    env PATH="$WORK/shim-meta-$label:$PATH" "$HERE/registry-release-inputs.sh" "$VERSION" "$WORK/meta-$label/bin" "$WORK/meta-$label/npm"
+done
 
 # audit S8-F7: registry bytes are checked for the release signature identity, and the manifest's
 # sourceCommit is the stamp read from the binaries, not this run's commit.

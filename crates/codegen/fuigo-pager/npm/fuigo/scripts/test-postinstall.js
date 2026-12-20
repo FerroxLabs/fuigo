@@ -89,6 +89,41 @@ function ageFiles(dir) {
 }
 const notInUse = { isInUse: () => false };
 
+// A stand-in for @iarna/toml (the release job does not `npm install`) covering the TOML these tests write:
+// [a.b] tables, `key = <JSON value>` lines and comments. A repeated key or table, or any other line, fails
+// to parse as real TOML would. stringify throws: the installer must never re-serialize the user's file.
+function miniTomlModule() {
+    return {
+        parse(text) {
+            const root = {};
+            const tables = new Set();
+            let cur = root;
+            for (const raw of text.split(/\r?\n/)) {
+                const line = raw.trim();
+                if (line === '' || line.startsWith('#')) continue;
+                let m = /^\[\s*([A-Za-z0-9_.-]+)\s*\]\s*(#.*)?$/.exec(line);
+                if (m) {
+                    if (tables.has(m[1])) throw new Error(`table [${m[1]}] defined twice`);
+                    tables.add(m[1]);
+                    cur = root;
+                    for (const k of m[1].split('.')) {
+                        if (cur[k] === undefined) cur[k] = {};
+                        if (typeof cur[k] !== 'object') throw new Error(`${k} is not a table`);
+                        cur = cur[k];
+                    }
+                    continue;
+                }
+                m = /^([A-Za-z0-9_-]+)\s*=\s*(.+)$/.exec(line);
+                if (!m || m[1] in cur) throw new Error(`invalid line: ${raw}`);
+                cur[m[1]] = JSON.parse(m[2].replace(/\s+#[^"]*$/, '')); // drop a trailing comment
+            }
+            return root;
+        },
+        stringify() { throw new Error('config.toml must not be re-serialized'); },
+    };
+}
+const MINI_TOML = `module.exports = (${miniTomlModule})();`;
+
 /** Cleanup old versioned binaries through the shipped function. */
 function cleanupOldVersions(canonicalDir, currentVersionedName) {
     ageFiles(canonicalDir);
@@ -742,6 +777,26 @@ test('non-fuigo files in bin dir are not touched by cleanup', () => {
     }
 });
 
+test('cleanup deletes only exact versioned binaries, never a user file or folder that shares the prefix', () => {
+    const dir = makeTmpDir();
+    try {
+        const binDir = path.join(dir, 'bin');
+        fs.mkdirSync(binDir, { recursive: true });
+        for (const f of ['fuigo-1.0.52', 'fuigo-1.0.51', 'fuigo-1.0.50', 'fuigo-1.0.49-alpha.2',
+            'fuigo-1.0.48.patch', 'fuigo-1.0.47-backup', 'fuigo-1.0.46.txt', 'fuigo-1.0.44+local']) {
+            fs.writeFileSync(path.join(binDir, f), f);
+        }
+        fs.mkdirSync(path.join(binDir, 'fuigo-1.0.45'));
+        ageFiles(binDir);
+        shippedInstall.cleanupOldVersions(binDir, 'fuigo', '1.0.52', notInUse);
+        assert.deepStrictEqual(fs.readdirSync(binDir).sort(), ['fuigo-1.0.44+local', 'fuigo-1.0.45', 'fuigo-1.0.46.txt',
+            'fuigo-1.0.47-backup', 'fuigo-1.0.48.patch', 'fuigo-1.0.51', 'fuigo-1.0.52'],
+            'only the old release binaries go; the previous one stays');
+    } finally {
+        cleanup(dir);
+    }
+});
+
 // ═══════════════════════════════════════════════════════════════════════
 // fuigo vs fuigo-pager Isolation Tests
 // ═══════════════════════════════════════════════════════════════════════
@@ -1219,6 +1274,87 @@ if (process.platform !== 'win32') {
         }
     });
 
+    /** A copy of the installer with the stub TOML beside it, loaded as if on `platform`. */
+    function loadInstallerCopy(dir, platform) {
+        const lib = path.join(dir, 'lib');
+        fs.mkdirSync(path.join(lib, 'bin'), { recursive: true });
+        for (const f of ['fuigo-install.js', 'fuigo-replace.js']) {
+            fs.copyFileSync(path.join(__dirname, '..', 'bin', f), path.join(lib, 'bin', f));
+        }
+        const toml = path.join(lib, 'node_modules', '@iarna', 'toml');
+        fs.mkdirSync(toml, { recursive: true });
+        fs.writeFileSync(path.join(toml, 'package.json'), '{"name":"@iarna/toml","main":"index.js"}');
+        fs.writeFileSync(path.join(toml, 'index.js'), MINI_TOML);
+        const realPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+        Object.defineProperty(process, 'platform', { value: platform });
+        try { return require(path.join(lib, 'bin', 'fuigo-install.js')); } finally { Object.defineProperty(process, 'platform', realPlatform); }
+    }
+
+    test('installer: on Windows a still-running fuigo.exe.old does not block the swap (simulated Windows locking)', () => {
+        const dir = makeTmpDir();
+        const real = { unlinkSync: fs.unlinkSync, copyFileSync: fs.copyFileSync, renameSync: fs.renameSync };
+        try {
+            const copy = loadInstallerCopy(dir, 'win32');
+            const bin = path.join(dir, 'bin');
+            fs.mkdirSync(bin);
+            const exe = path.join(bin, 'fuigo.exe');
+            const files = { [exe]: 'v1', [`${exe}.old`]: 'v0', [`${exe}.old.77-1.old`]: 'v-1', [`${exe}.old.88-2.old`]: 'gone',
+                [path.join(bin, 'fuigo-1.0.2.exe')]: 'v2' };
+            for (const [f, c] of Object.entries(files)) fs.writeFileSync(f, c);
+            // Running images (the current exe, and two leftovers of earlier swaps) cannot be deleted, written
+            // or replaced by a rename; renaming one moves it.
+            const running = new Set([exe, `${exe}.old`, `${exe}.old.77-1.old`]);
+            const busy = (p) => Object.assign(new Error(`EBUSY: ${p}`), { code: 'EBUSY' });
+            fs.unlinkSync = (p) => { if (running.has(p)) throw busy(p); return real.unlinkSync(p); };
+            fs.copyFileSync = (a, b) => { if (running.has(b)) throw busy(b); return real.copyFileSync(a, b); };
+            fs.renameSync = (a, b) => { if (running.has(b)) throw busy(b); real.renameSync(a, b); if (running.delete(a)) running.add(b); };
+            copy.swapCanonical(exe, 'fuigo-1.0.2.exe', path.join(bin, 'fuigo-1.0.2.exe'));
+            Object.assign(fs, real);
+            assert.strictEqual(fs.readFileSync(exe, 'utf8'), 'v2', 'the new version is in place');
+            assert.strictEqual(fs.readFileSync(`${exe}.old`, 'utf8'), 'v0');
+            assert.strictEqual(fs.readFileSync(`${exe}.old.77-1.old`, 'utf8'), 'v-1');
+            assert.ok(!fs.existsSync(`${exe}.old.88-2.old`), 'a leftover that is no longer running is swept');
+            const aside = fs.readdirSync(bin).filter((f) => f.startsWith(`fuigo.exe.old.${process.pid}-`) && f.endsWith('.old'));
+            assert.strictEqual(aside.length, 1, `one fresh aside name: ${fs.readdirSync(bin)}`);
+            assert.strictEqual(fs.readFileSync(path.join(bin, aside[0]), 'utf8'), 'v1', 'the running exe moved aside');
+        } finally {
+            Object.assign(fs, real);
+            cleanup(dir);
+        }
+    });
+
+    test('installer: config.toml is edited as text: comments, layout and line endings stay; odd files are left alone', () => {
+        const dir = makeTmpDir();
+        const realRegistry = process.env.FUIGO_NPM_REGISTRY;
+        try {
+            const copy = loadInstallerCopy(dir, process.platform);
+            process.env.FUIGO_NPM_REGISTRY = 'https://r.example/';
+            const home = path.join(dir, 'home');
+            fs.mkdirSync(home);
+            const cfg = path.join(home, 'config.toml');
+            const after = (text) => { fs.writeFileSync(cfg, text); copy.writeInstallerConfig(home); return fs.readFileSync(cfg, 'utf8'); };
+            const ours = ['installer = "npm"', 'npm_registry = "https://r.example/"'];
+            // CRLF and no final newline; the keys go right under [cli].
+            assert.strictEqual(after('a = 1\r\n[cli] # mine\r\nchannel = "x"'),
+                ['a = 1', '[cli] # mine', ...ours, 'channel = "x"'].join('\r\n'));
+            // An existing value is replaced on its own line; the commented-out line is kept.
+            assert.strictEqual(after('[cli]\n# installer = "npm"\ninstaller = "gh-release"\n[ui]\ntheme = "dark"\n'),
+                `[cli]\n${ours[1]}\n# installer = "npm"\n${ours[0]}\n[ui]\ntheme = "dark"\n`);
+            // No [cli] table yet: one is appended.
+            assert.strictEqual(after('# hi\na = 1\n'), `# hi\na = 1\n\n[cli]\n${ours.join('\n')}\n`);
+            // `cli` that is not a [cli] table: the edit would not parse, so the file stays as it was.
+            assert.strictEqual(after('cli = 1\n'), 'cli = 1\n');
+            // Already recorded: the file is not rewritten at all.
+            fs.writeFileSync(cfg, `[cli]\n${ours.join('\n')}\n`);
+            const ino = fs.statSync(cfg).ino;
+            copy.writeInstallerConfig(home);
+            assert.strictEqual(fs.statSync(cfg).ino, ino, 'no rewrite when nothing changes');
+        } finally {
+            if (realRegistry === undefined) delete process.env.FUIGO_NPM_REGISTRY; else process.env.FUIGO_NPM_REGISTRY = realRegistry;
+            cleanup(dir);
+        }
+    });
+
     test('installer: on Windows the registry lookup is one command string under a shell, never an args array (DEP0190)', () => {
         const dir = makeTmpDir();
         const realPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
@@ -1236,7 +1372,7 @@ if (process.platform !== 'win32') {
             fs.mkdirSync(toml, { recursive: true });
             fs.writeFileSync(path.join(toml, 'package.json'), '{"name":"@iarna/toml","main":"index.js"}');
             fs.writeFileSync(path.join(toml, 'index.js'),
-                'module.exports = { parse: (t) => JSON.parse(t.replace(/^#.*$/m, "") || "{}"), stringify: (o) => "# stub\\n" + JSON.stringify(o) };');
+                MINI_TOML);
             const calls = [];
             childProcess.spawnSync = (...args) => { calls.push(args); return { status: 0, stdout: 'https://registry.example/\n' }; };
             Object.defineProperty(process, 'platform', { value: 'win32' });
@@ -1313,7 +1449,7 @@ if (process.platform !== 'win32') {
         fs.mkdirSync(toml, { recursive: true });
         fs.writeFileSync(path.join(toml, 'package.json'), '{"name":"@iarna/toml","main":"index.js"}');
         fs.writeFileSync(path.join(toml, 'index.js'),
-            'module.exports = { parse: (t) => JSON.parse(t.replace(/^#.*$/m, "") || "{}"), stringify: (o) => "# stub\\n" + JSON.stringify(o) };');
+            MINI_TOML);
         const platform = path.join(nm, '@fuigo', platformKey);
         fs.mkdirSync(path.join(platform, 'bin'), { recursive: true });
         fs.writeFileSync(path.join(platform, 'package.json'), `{"name":"@fuigo/${platformKey}","version":"${version}"}`);
@@ -1360,7 +1496,7 @@ if (process.platform !== 'win32') {
             assert.strictEqual(fs.readlinkSync(path.join(bin, 'fuigo')), 'fuigo-1.2.3');
             assert.strictEqual(fs.readlinkSync(path.join(sb.pkg, 'bin', 'fuigo')), './fuigo-native');
             const cfg = fs.readFileSync(path.join(home, '.fuigo', 'config.toml'), 'utf8');
-            assert.ok(cfg.includes('"installer":"npm"'), `installer not recorded: ${cfg}`);
+            assert.ok(cfg.includes('installer = "npm"'), `installer not recorded: ${cfg}`);
             assert.ok(cfg.includes('registry.invalid'), `registry not recorded: ${cfg}`);
             // Second run goes through the symlinked native binary.
             const res2 = run(sb, home, ['again']);
@@ -1603,13 +1739,38 @@ if (process.platform !== 'win32') {
             assert.deepStrictEqual(files.filter((f) => f.includes('.tmp.')), []);
             const cfg = path.join(home, '.fuigo', 'config.toml');
             assert.strictEqual(fs.statSync(cfg).mode & 0o777, 0o600);
-            // Keep the existing keys when adding ours.
-            fs.writeFileSync(cfg, '# keep\n{"cli":{"channel":"alpha"},"x":1}'.replace('# keep\n', '# keep\n'));
+            // Keep the existing keys and comments when adding ours.
+            fs.writeFileSync(cfg, '# keep\nx = 1\n\n[cli]\n# my channel\nchannel = "alpha"\n');
             cleanup(path.join(dir, 'lib')); cleanup(path.join(dir, 'bin'));
             const sb2 = sandboxPackage(dir, { version: '1.2.4', payload: 'v2' });
             assert.strictEqual(run(sb2, home).stdout, 'v2 arg\n');
-            const after = fs.readFileSync(cfg, 'utf8');
-            assert.ok(after.includes('"channel":"alpha"') && after.includes('"installer":"npm"') && after.includes('"x":1'), after);
+            assert.strictEqual(fs.readFileSync(cfg, 'utf8'),
+                '# keep\nx = 1\n\n[cli]\ninstaller = "npm"\nnpm_registry = "https://registry.invalid/"\n# my channel\nchannel = "alpha"\n');
+        } finally { cleanup(dir); }
+    });
+
+    test('F6: replacing an existing installer/npm_registry line keeps its trailing comment', () => {
+        if (!supported) return;
+        const dir = makeTmpDir();
+        try {
+            const home = mkHome(dir);
+            fs.mkdirSync(path.join(home, '.fuigo'));
+            const cfg = path.join(home, '.fuigo', 'config.toml');
+            fs.writeFileSync(cfg, '[cli]\ninstaller = "brew"  # set by my dotfiles\nnpm_registry = "https://x.example/#a" # mirror\n');
+            const sb = sandboxPackage(dir);
+            const res = run(sb, home);
+            assert.strictEqual(res.status, 0, res.stderr);
+            assert.strictEqual(fs.readFileSync(cfg, 'utf8'),
+                '[cli]\ninstaller = "npm"  # set by my dotfiles\nnpm_registry = "https://registry.invalid/" # mirror\n', res.stderr);
+            // A `#` inside the old value with no comment after it is not a comment.
+            const home2 = mkHome(dir, 'home2');
+            fs.mkdirSync(path.join(home2, '.fuigo'));
+            const cfg2 = path.join(home2, '.fuigo', 'config.toml');
+            fs.writeFileSync(cfg2, '[cli]\ninstaller = "brew"\nnpm_registry = "https://x.example/#a"\n');
+            // A fresh package: after its first launch the bin link no longer runs the installer.
+            assert.strictEqual(run(sandboxPackage(path.join(dir, 'b')), home2).status, 0);
+            assert.strictEqual(fs.readFileSync(cfg2, 'utf8'),
+                '[cli]\ninstaller = "npm"\nnpm_registry = "https://registry.invalid/"\n');
         } finally { cleanup(dir); }
     });
 
@@ -1743,6 +1904,89 @@ if (process.platform !== 'win32') {
         } finally { cleanup(dir); }
     });
 
+    test('config.toml: a setting another session saves during the registry lookup is kept, and so are comments', () => {
+        if (!supported) return;
+        const dir = makeTmpDir();
+        try {
+            const home = mkHome(dir);
+            fs.mkdirSync(path.join(home, '.fuigo'));
+            const cfgPath = path.join(home, '.fuigo', 'config.toml');
+            fs.writeFileSync(cfgPath, '# my notes\n[cli]\n# channel = "alpha"\nauto_update = true\n', { mode: 0o600 });
+            // A stand-in `npm` during whose lookup another Fuigo session saves a setting.
+            const stub = path.join(dir, 'stub-bin');
+            fs.mkdirSync(stub);
+            fs.writeFileSync(path.join(stub, 'npm'),
+                `#!/bin/sh\nprintf '\\n[ui]\\ntheme = "dark"\\n' >> '${cfgPath}'\necho https://user.example/\n`, { mode: 0o755 });
+            const sb = sandboxPackage(dir);
+            const env = { ...process.env, PATH: `${stub}${path.delimiter}${process.env.PATH}`, HOME: home,
+                FUIGO_HOME: path.join(home, '.fuigo'), FUIGO_NPM_PREFIX: sb.prefix };
+            for (const k of ['FUIGO_NPM_REGISTRY', 'npm_config_user_agent', 'npm_config_prefix', 'FUIGO_INSTALL_ONLY']) delete env[k];
+            const res = spawnSync(sb.pathEntry, ['x'], { encoding: 'utf8', env });
+            assert.strictEqual(res.status, 0, res.stderr);
+            assert.strictEqual(fs.readFileSync(cfgPath, 'utf8'),
+                '# my notes\n[cli]\ninstaller = "npm"\nnpm_registry = "https://user.example/"\n# channel = "alpha"\n'
+                + 'auto_update = true\n\n[ui]\ntheme = "dark"\n');
+        } finally { cleanup(dir); }
+    });
+
+    test('a local install without its platform package does not run the global binary of another version', () => {
+        if (!supported) return;
+        const dir = makeTmpDir();
+        try {
+            const home = mkHome(dir);
+            const global = sandboxPackage(path.join(dir, 'g'), { version: '1.2.3', payload: 'global' });
+            assert.strictEqual(run(global, home).stdout, 'global arg\n');
+            // npm i --omit=optional of another version in a project
+            const local = sandboxPackage(path.join(dir, 'p'), { version: '1.2.4', payload: 'local', local: true });
+            cleanup(path.join(dir, 'p', 'node_modules', '@fuigo'));
+            const res = run(local, home);
+            assert.strictEqual(res.status, 1, res.stderr);
+            assert.strictEqual(res.stdout, '', 'nothing may run');
+            assert.ok(/no platform binary installed/.test(res.stderr) && /fuigo@1\.2\.4/.test(res.stderr), res.stderr);
+            // The same version installed globally may stand in.
+            const same = sandboxPackage(path.join(dir, 'q'), { version: '1.2.3', payload: 'unused', local: true });
+            cleanup(path.join(dir, 'q', 'node_modules', '@fuigo'));
+            assert.strictEqual(run(same, home).stdout, 'global arg\n');
+        } finally { cleanup(dir); }
+    });
+
+    test('a platform package of another version is refused, not run', () => {
+        if (!supported) return;
+        const dir = makeTmpDir();
+        try {
+            const home = mkHome(dir);
+            const sb = sandboxPackage(dir, { version: '1.2.4', payload: 'stale', local: true });
+            const manifest = (nm) => path.join(nm, '@fuigo', platformKey, 'package.json');
+            fs.writeFileSync(manifest(path.join(dir, 'node_modules')), `{"name":"@fuigo/${platformKey}","version":"1.2.3"}`);
+            const res = run(sb, home);
+            assert.strictEqual(res.status, 1, res.stderr);
+            assert.strictEqual(res.stdout, '');
+            assert.ok(/does not match/.test(res.stderr) && /1\.2\.3/.test(res.stderr), res.stderr);
+            const g = sandboxPackage(path.join(dir, 'g'), { version: '1.2.4', payload: 'stale' });
+            fs.writeFileSync(manifest(path.join(dir, 'g', 'lib', 'node_modules')), `{"name":"@fuigo/${platformKey}","version":"1.2.3"}`);
+            const setup = setupStep(g, home);
+            assert.notStrictEqual(setup.status, 0);
+            assert.ok(/setup failed/.test(setup.stderr) && /does not match|1\.2\.3/.test(setup.stderr), setup.stderr);
+            assert.ok(!fs.existsSync(path.join(home, '.fuigo', 'bin', 'fuigo')), 'nothing installed from the wrong package');
+        } finally { cleanup(dir); }
+    });
+
+    test('a binary that cannot start gets a clear error, not a crash', () => {
+        if (!supported) return;
+        const dir = makeTmpDir();
+        try {
+            const home = mkHome(dir);
+            const sb = sandboxPackage(dir, { local: true });
+            // An interpreter that does not exist: exec fails as a glibc binary does on a system without its loader.
+            fs.writeFileSync(path.join(dir, 'node_modules', '@fuigo', platformKey, 'bin', 'fuigo.br'),
+                zlib.brotliCompressSync(Buffer.from('#!/nonexistent/ld-linux.so.2\n')));
+            const res = run(sb, home);
+            assert.strictEqual(res.status, 1, res.stderr);
+            assert.ok(/fuigo: cannot run .*ENOENT/.test(res.stderr), res.stderr);
+            assert.ok(!/node:internal|Unhandled/.test(res.stderr), `no stack trace: ${res.stderr}`);
+        } finally { cleanup(dir); }
+    });
+
 }
 
 // ─── Global-install detection and the Windows downgrade guard (P30) ─────
@@ -1750,6 +1994,16 @@ if (process.platform !== 'win32') {
 console.log('\nglobal install detection\n');
 {
     const { classifyGlobal, globalPrefixes, npmrcPrefix, canonicalVersion } = require('../bin/fuigo-replace.js');
+
+    test('a Linux system without the glibc loader is detected; systems with it, and other OSes, are not', () => {
+        const { missingGlibcLoader } = require('../bin/fuigo-replace.js');
+        const none = () => false;
+        assert.strictEqual(missingGlibcLoader({ platform: 'linux', arch: 'x64', exists: none }), '/lib64/ld-linux-x86-64.so.2');
+        assert.strictEqual(missingGlibcLoader({ platform: 'linux', arch: 'arm64', exists: none }), '/lib/ld-linux-aarch64.so.1');
+        assert.strictEqual(missingGlibcLoader({ platform: 'linux', arch: 'x64', exists: () => true }), null);
+        assert.strictEqual(missingGlibcLoader({ platform: 'darwin', arch: 'arm64', exists: none }), null);
+        assert.strictEqual(missingGlibcLoader({ platform: 'win32', arch: 'x64', exists: none }), null);
+    });
     const detect = (platform, pkgBin, env = {}, extra = {}) => {
         const ctx = { platform, env, home: platform === 'win32' ? 'C:\\Users\\sean' : '/home/sean', ...extra };
         // extra.pkgJson lists directories that contain a package.json (a project root).

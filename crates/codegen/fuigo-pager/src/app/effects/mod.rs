@@ -4508,7 +4508,14 @@ pub(crate) fn execute(
                     }
                 });
         }
-        Effect::RewindExecute { agent_id, session_id, target_prompt_index, mode, force } => {
+        Effect::RewindExecute {
+            agent_id,
+            session_id,
+            target_prompt_index,
+            mode,
+            force,
+            approved,
+        } => {
             let tx = acp_tx.clone();
             tasks
                 .spawn(async move {
@@ -4520,6 +4527,7 @@ pub(crate) fn execute(
                                     target_prompt_index,
                                     mode,
                                     force,
+                                    &approved,
                                 ),
                             )
                             .expect("serialize rewind/execute params")
@@ -5338,13 +5346,18 @@ pub(crate) fn rewind_execute_params(
     target_prompt_index: usize,
     mode: crate::views::rewind::RewindScope,
     force: bool,
+    approved: &[String],
 ) -> serde_json::Value {
-    serde_json::json!({
+    let mut params = serde_json::json!({
         "sessionId": session_id,
         "targetPromptIndex": target_prompt_index,
         "force": force,
         "mode": mode.wire(),
-    })
+    });
+    if force {
+        params["approvedConflicts"] = serde_json::json!(approved);
+    }
+    params
 }
 /// Build the `fuigo/btw` params.
 /// `content` is omitted when `None` so a text-only side question stays byte-identical on the wire.

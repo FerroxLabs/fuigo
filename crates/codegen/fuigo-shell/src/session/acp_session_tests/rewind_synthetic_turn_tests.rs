@@ -67,6 +67,7 @@ async fn run_rewind_over_synthetic_turn(mark_turn_starts: bool) {
     // Rewind to prompt #2: "restore state before P2 ran"
     let resp = actor
         .handle_rewind(RewindRequest {
+            approved_conflicts: None,
             target_prompt_index: 2,
             force: true,
             mode: RewindMode::ConversationOnly,
@@ -132,6 +133,7 @@ async fn rewind_with_no_prompts_lists_no_points_and_rejects_execute() {
 
             let resp = actor
                 .handle_rewind(RewindRequest {
+                    approved_conflicts: None,
                     target_prompt_index: 0,
                     force: true,
                     mode: RewindMode::ConversationOnly,
@@ -180,6 +182,7 @@ async fn rewind_to_start_keeps_only_preamble() {
 
             let resp = actor
                 .handle_rewind(RewindRequest {
+                    approved_conflicts: None,
                     target_prompt_index: 0,
                     force: true,
                     mode: RewindMode::ConversationOnly,
@@ -202,6 +205,7 @@ async fn rewind_to_start_keeps_only_preamble() {
             assert!(actor.get_rewind_points().await.rewind_points.is_empty());
             let again = actor
                 .handle_rewind(RewindRequest {
+                    approved_conflicts: None,
                     target_prompt_index: 0,
                     force: true,
                     mode: RewindMode::ConversationOnly,
@@ -267,6 +271,7 @@ async fn rewind_twice_narrows_history_each_time() {
             // First rewind: to turn 3 (drops W3, A3, P4, A4).
             let first = actor
                 .handle_rewind(RewindRequest {
+                    approved_conflicts: None,
                     target_prompt_index: 3,
                     force: true,
                     mode: RewindMode::ConversationOnly,
@@ -296,6 +301,7 @@ async fn rewind_twice_narrows_history_each_time() {
             // Second rewind: to turn 1 (drops W1, A1, P2, A2).
             let second = actor
                 .handle_rewind(RewindRequest {
+                    approved_conflicts: None,
                     target_prompt_index: 1,
                     force: true,
                     mode: RewindMode::ConversationOnly,
@@ -381,6 +387,7 @@ async fn rewind_to_midpoint_with_synthetic_turns_on_both_sides() {
 
                 let resp = actor
                     .handle_rewind(RewindRequest {
+                        approved_conflicts: None,
                         target_prompt_index: 2,
                         force: true,
                         mode: RewindMode::ConversationOnly,
@@ -436,6 +443,7 @@ async fn rewind_to_synthetic_auto_wake_turn_cuts_at_the_wake() {
 
             let resp = actor
                 .handle_rewind(RewindRequest {
+                    approved_conflicts: None,
                     target_prompt_index: 1,
                     force: true,
                     mode: RewindMode::ConversationOnly,

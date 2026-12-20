@@ -439,14 +439,15 @@ Optional fields on `session/new`:
 ## Initialize `_meta`: `fuigo/postTurnDisplay`
 
 After a turn Fuigo can make two extra model calls for display only: a one-line summary of the turn, and, early in a
-session, a better session title. Each sends the whole conversation to the model. Since 1.0.53 they run only while a
-client that displays them is attached. If your host shows them, declare it:
+session, a better session title. Each sends the whole conversation to the model. They run only while a client that
+displays them is attached. A client that does not mention the capability is taken to display them, as before 1.0.53.
+If your host does not show them, say so, and neither call is made or billed:
 
 ```json
-{ "method": "initialize", "params": { "protocolVersion": 1, "_meta": { "fuigo/postTurnDisplay": true } } }
+{ "method": "initialize", "params": { "protocolVersion": 1, "_meta": { "fuigo/postTurnDisplay": false } } }
 ```
 
-Without it neither call is made, and you are not billed for them. `FUIGO_TURN_SUMMARY`, `FUIGO_TITLE_REFRESH`, the
+`true` declares that the host shows them. `FUIGO_TURN_SUMMARY`, `FUIGO_TITLE_REFRESH`, the
 matching `[features]` keys and a requirements pin still decide on their own, on or off, whatever the client declares. A
 session with `startupHints.nonInteractive` never makes these calls. When several clients share a session, one that
 declares it is enough.
@@ -603,7 +604,7 @@ try {
 | --- | --- | --- |
 | `clientIdentifier` | `initialize` `_meta` | Names your client |
 | `fuigo/permissionPrompts` | `initialize` `_meta` | Your host answers `session/request_permission` |
-| `fuigo/postTurnDisplay` | `initialize` `_meta` | Your host displays the turn summary and refreshed title |
+| `fuigo/postTurnDisplay` | `initialize` `_meta` | Whether your host displays the turn summary and refreshed title (`false` turns both calls off) |
 | `fuigo/apiKey` | `authenticate` `_meta` | A key supplied at runtime |
 | `yoloMode` | `session/new` `_meta` | Always-approve for this session |
 | `fuigo/session/fork` | extension method | Fork a session |
@@ -759,4 +760,4 @@ for await (const update of client.streamPrompt("List the files in this project")
 - [ACP Specification](https://agentclientprotocol.com/protocol/prompt-turn)
 - [Protocol Introduction](https://agentclientprotocol.com/overview/introduction)
 
-Phone remote control applies to the interactive pager. See [Remote Control from a Phone](30-remote-control.md) and the [Remote settings](26-config-reference.md#phone-remote-control).
+Phone remote control is not available in this release; when it arrives it applies to the interactive pager. See [Remote Control from a Phone](30-remote-control.md) and the [Remote settings](26-config-reference.md#phone-remote-control).

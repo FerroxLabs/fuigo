@@ -16,7 +16,8 @@ pub const MODEL_LIMITS_JSON: &str = include_str!("../model_limits.json");
 /// `flux-pinned-gpt-6-2-astra`, `openai/gpt-6.2-astra` and `gpt-6.2-astra` all name one model:
 /// drop a `flux-pinned-` prefix and a provider prefix, lowercase, and treat `.` as `-`
 /// (models.dev spells the same family with dots for some providers and dashes for others).
-fn canonical_model_id(id: &str) -> String {
+/// The `/model` picker groups a model's routes (FluxRouter, subscription, provider keys) by it too.
+pub fn canonical_model_id(id: &str) -> String {
     let id = id.rsplit('/').next().unwrap_or(id);
     let id = id.strip_prefix("flux-pinned-").unwrap_or(id);
     id.to_ascii_lowercase().replace('.', "-")

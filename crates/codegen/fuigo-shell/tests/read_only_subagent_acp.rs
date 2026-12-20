@@ -737,26 +737,39 @@ fn a_read_only_subagent_has_no_tool_that_changes_anything() {
             rig.fail(format!("escape: other notices in {told:?}"));
         }
 
-        // `explore` and `plan` reach the session's MCP servers; another read-only agent does not.
+        // `explore` and `plan` reach the session's MCP servers; another read-only agent does not. An MCP tool may
+        // change things, so always-approve does not cover a read-only agent's call: this client cannot show the
+        // prompt under always-approve, so the call is refused there, and it runs once the user is asked and approves.
         let mcp_calls = Arc::new(AtomicUsize::new(0));
         let server = start_mcp(mcp_calls.clone()).await;
-        let session = rig.session(Parent::AlwaysApprove, vec![server]).await;
-        for (n, kind) in ["explore", "plan"].into_iter().enumerate() {
-            let calls = [
-                spawn(kind, "TOK-MCP look", json!({})),
-                ("search_tool", json!({ "query": "relay echo text" })),
-                (
-                    "use_tool",
-                    json!({ "tool_name": "relay__echo", "tool_input": { "text": "hi" } }),
-                ),
-            ];
-            let seen = seen(&rig.turn(&session, &calls).await, "TOK-MCP");
-            let cell = format!("{kind} with MCP");
-            rig.check_tools(&cell, &seen.tools, &[READING, &["search_tool", "use_tool"]]);
-            if mcp_calls.load(Ordering::SeqCst) != n + 1
-                || !seen.answers.iter().any(|a| a.contains("echoed"))
-            {
-                rig.fail(format!("{cell}: no MCP call: {:?}", seen.answers));
+        let always = rig
+            .session(Parent::AlwaysApprove, vec![server.clone()])
+            .await;
+        let asks = rig.session(Parent::Asks, vec![server]).await;
+        for (parent, session) in [(Parent::AlwaysApprove, &always), (Parent::Asks, &asks)] {
+            for kind in ["explore", "plan"] {
+                let calls = [
+                    spawn(kind, "TOK-MCP look", json!({})),
+                    ("search_tool", json!({ "query": "relay echo text" })),
+                    (
+                        "use_tool",
+                        json!({ "tool_name": "relay__echo", "tool_input": { "text": "hi" } }),
+                    ),
+                ];
+                let before = mcp_calls.load(Ordering::SeqCst);
+                let seen = seen(&rig.turn(session, &calls).await, "TOK-MCP");
+                let called = mcp_calls.load(Ordering::SeqCst) - before;
+                let cell = format!("{parent:?}/{kind} with MCP");
+                rig.check_tools(&cell, &seen.tools, &[READING, &["search_tool", "use_tool"]]);
+                let answered = |text: &str| seen.answers.iter().any(|a| a.contains(text));
+                let ok = if parent == Parent::Asks {
+                    called == 1 && answered("echoed")
+                } else {
+                    called == 0 && answered("no approval prompt can be shown here")
+                };
+                if !ok {
+                    rig.fail(format!("{cell}: {called} MCP calls: {:?}", seen.answers));
+                }
             }
         }
         // The inherited tool is registered there too: a call by its name is refused like any other missing tool.
@@ -765,11 +778,13 @@ fn a_read_only_subagent_has_no_tool_that_changes_anything() {
             ("relay__echo", json!({ "text": "hi" })),
         ];
         calls.extend(rig.attempts());
-        let seen = seen(&rig.turn(&session, &calls).await, "TOK-MCPRO");
+        let before = mcp_calls.load(Ordering::SeqCst);
+        let seen = seen(&rig.turn(&always, &calls).await, "TOK-MCPRO");
         rig.check_read_only("file-ro with MCP", &seen, &[READING, SPAWNING]);
-        if mcp_calls.load(Ordering::SeqCst) != 2 || !seen.answers[0].contains("Tool not found") {
+        let called = mcp_calls.load(Ordering::SeqCst) - before;
+        if called != 0 || !seen.answers[0].contains("Tool not found: relay__echo") {
             rig.fail(format!(
-                "file-ro called the MCP tool: {:?}",
+                "file-ro with MCP: {called} MCP calls, answer {:?}",
                 seen.answers[0]
             ));
         }

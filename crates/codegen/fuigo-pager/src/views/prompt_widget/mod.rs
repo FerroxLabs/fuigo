@@ -1477,7 +1477,7 @@ impl PromptWidget {
     }
 
     /// Right-arrow or Tab on a `/model` row that has other routes: replace the typed model with
-    /// `<model> via `, so the dropdown lists that model's routes (each with its reason) and Enter on
+    /// `<model> via `, so the dropdown lists that model's routes (each saying what it means) and Enter on
     /// one uses it. `false` (nothing changed) on any other command or a model with a single route.
     pub fn slash_open_model_routes(
         &mut self,
@@ -1499,9 +1499,9 @@ impl PromptWidget {
             return false;
         };
         let name = row.insert_text.trim().to_owned();
-        if crate::slash::commands::model::route_items_for(models, &name).is_none() {
+        let Some((query, _)) = crate::slash::commands::model::route_items_for(models, &name) else {
             return false;
-        }
+        };
         let Some(range) = snap.args_range.clone() else {
             return false;
         };
@@ -1514,7 +1514,7 @@ impl PromptWidget {
         }
         self.slash_commit_preview();
         self.textarea.clear_selection();
-        self.textarea.replace_range(range, &format!("{name} via "));
+        self.textarea.replace_range(range, &query);
         self.refresh_slash(models);
         true
     }

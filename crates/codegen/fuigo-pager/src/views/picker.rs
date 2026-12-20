@@ -1002,7 +1002,9 @@ pub fn render_picker_row(
     } else {
         let gap = 2u16;
         let usable = content_width.saturating_sub(gap);
-        let max_right = (usable / 2) as usize;
+        // At least half; more when the label is short, so the right text is cut only when both need the room.
+        let max_right =
+            ((usable / 2) as usize).max((usable as usize).saturating_sub(row.label.width()));
         let right = truncate_str(row.right_label, max_right);
         let right_cols = right.width() as u16;
         let max_label = usable.saturating_sub(right_cols) as usize;

@@ -164,15 +164,23 @@ pub(crate) fn edit_target_protection(path: &Path) -> Option<ProtectedEditReason>
 }
 
 /// R-46(2): the floor for a file-tool edit (Edit, Write, `apply_patch`): [`edit_target_protection`] plus a repository's
-/// `.git/config`, by spelling or after symlinks (`core.hooksPath` and `core.fsmonitor` run code). Not the shell floor,
+/// git config files (`.git/config`, submodule configs, `config.worktree`), by spelling or after symlinks (`core.hooksPath` and `core.fsmonitor` run code). Not the shell floor,
 /// so `git config` and `git remote add` keep working under always-approve, as upstream.
 pub(crate) fn file_edit_protection(path: &Path) -> Option<ProtectedEditReason> {
+    // `.git/config`, a submodule's `.git/modules/**/config`, and `config.worktree` in any git directory (read under
+    // `extensions.worktreeConfig`).
     let git_config = |p: &Path| {
-        let mut names = p.components().rev().map(|c| c.as_os_str());
-        names
-            .next()
-            .is_some_and(|n| n.eq_ignore_ascii_case("config"))
-            && names.next().is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+        let names: Vec<&std::ffi::OsStr> = p.components().map(|c| c.as_os_str()).collect();
+        let Some((file, dirs)) = names.split_last() else {
+            return false;
+        };
+        let is = |name: &std::ffi::OsStr, want: &str| name.eq_ignore_ascii_case(want);
+        (is(file, "config")
+            && (dirs.last().is_some_and(|d| is(d, ".git"))
+                || dirs
+                    .windows(2)
+                    .any(|w| is(w[0], ".git") && is(w[1], "modules"))))
+            || (is(file, "config.worktree") && dirs.iter().any(|d| is(d, ".git")))
     };
     edit_target_protection(path).or_else(|| {
         (git_config(&fuigo_paths::normalize_lexically(path))
@@ -239,6 +247,11 @@ pub(super) fn edit_target_floor(path: &Path) -> Option<ProtectedEditReason> {
     if let Some(reason) = protected_edit_reason(&lexical) {
         return Some(reason);
     }
+    let hook_folders = registered_hook_folders(fuigo_config::user_fuigo_home().as_deref());
+    let in_hook_folder = |p: &Path| hook_folders.iter().any(|dir| p.starts_with(dir));
+    if in_hook_folder(&lexical) {
+        return Some(ProtectedEditReason::HookRoot);
+    }
     let Some(resolved) = resolve_following_symlinks(path) else {
         return Some(ProtectedEditReason::Sensitive);
     };
@@ -247,6 +260,9 @@ pub(super) fn edit_target_floor(path: &Path) -> Option<ProtectedEditReason> {
     {
         if let Some(reason) = protected_edit_reason(&resolved) {
             return Some(reason);
+        }
+        if in_hook_folder(&resolved) {
+            return Some(ProtectedEditReason::HookRoot);
         }
         // u35 t1 (Grok d2 H3, Astra d2 M5): the files that decide folder trust, by physical path AND file identity, so a
         // hard link or another name for the store, the user config or the worktree registry is protected as itself.
@@ -322,6 +338,20 @@ pub(super) fn protected_edit_reason(path: &Path) -> Option<ProtectedEditReason> 
     if let Some(reason) = protected_fuigo_config_file(path, &string_components) {
         return Some(reason);
     }
+    if let Some(reason) = protected_agent_definition(
+        path,
+        &string_components,
+        fuigo_config::user_fuigo_home().as_deref(),
+    ) {
+        return Some(reason);
+    }
+    if let Some(reason) = protected_plugin_tree(
+        path,
+        &string_components,
+        fuigo_config::user_fuigo_home().as_deref(),
+    ) {
+        return Some(reason);
+    }
     if let Some(reason) = protected_container_dir(
         path,
         &string_components,
@@ -356,9 +386,13 @@ pub(super) fn protected_fuigo_config_file_with_home(
 ) -> Option<ProtectedEditReason> {
     let file = components.last().copied()?;
     let n = components.len();
-    // Per-session grant store: `{home}/sessions/<scope>/permission.toml` or `permission_<client>.toml` (permission/state.rs).
-    // Editing it grants the agent its own approvals.
-    if (file == "permission.toml" || (file.starts_with("permission_") && file.ends_with(".toml")))
+    use fuigo_sandbox::command::protected::GLOBAL_GRANTS_FILENAME;
+    // Per-session grant stores: `{home}/sessions/<scope>/permission.toml` or `permission_<client>.toml` (permission/state.rs),
+    // and the session's sandbox grants. Editing one grants the agent its own approvals.
+    let sandbox_grants = file == GLOBAL_GRANTS_FILENAME;
+    if (file == "permission.toml"
+        || (file.starts_with("permission_") && file.ends_with(".toml"))
+        || sandbox_grants)
         && n >= 3
         && components.get(n - 3) == Some(&"sessions")
     {
@@ -370,7 +404,12 @@ pub(super) fn protected_fuigo_config_file_with_home(
                     .is_some_and(|sessions| sessions == fuigo_config::sessions_root_in(home))
             })
         };
-        return (in_dot_fuigo || in_fuigo_home()).then_some(ProtectedEditReason::FuigoConfig);
+        let reason = if sandbox_grants {
+            ProtectedEditReason::FuigoSandbox
+        } else {
+            ProtectedEditReason::FuigoConfig
+        };
+        return (in_dot_fuigo || in_fuigo_home()).then_some(reason);
     }
     // u35 t1: the folder-trust store and the worktree registry (whose records give a worktree its trust key) decide
     // folder trust: an edit is a trust grant. The registry's per-host variant on a network mount is
@@ -387,7 +426,13 @@ pub(super) fn protected_fuigo_config_file_with_home(
         _ if worktree_registry => ProtectedEditReason::FuigoConfig,
         // Spawn configs: `lsp.json` starts language servers at the next load; `mcp.json` is the upstream daemon's MCP list.
         "mcp.json" | "lsp.json" => ProtectedEditReason::McpConfig,
-        fuigo_config::SANDBOX_CONFIG_FILENAME => ProtectedEditReason::FuigoSandbox,
+        // The approved MCP definitions: an edit approves a server it names.
+        fuigo_config::MCP_APPROVALS_FILENAME => ProtectedEditReason::McpConfig,
+        // The hooks the user turned off: an edit turns one back on.
+        "disabled-hooks" => ProtectedEditReason::HookRoot,
+        fuigo_config::SANDBOX_CONFIG_FILENAME | GLOBAL_GRANTS_FILENAME => {
+            ProtectedEditReason::FuigoSandbox
+        }
         _ => return None,
     };
     let in_dot_fuigo = n >= 2 && components.get(n - 2) == Some(&".fuigo");
@@ -466,10 +511,12 @@ pub(crate) fn other_session_write_folded(
     }
     let own = fuigo_config::encode_cwd_dirname(&session_cwd.to_string_lossy());
     let own = std::ffi::OsStr::new(&own);
-    // The same `~` the S1 guard expands (`GuardEnv::for_session`).
+    // The same `~` the S1 guard expands (`GuardEnv::for_session`). With no `HOME` here the shell still has one (Git Bash
+    // sets it from the profile directory), so the user's home stands in.
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
-        .map(std::path::PathBuf::from);
+        .map(std::path::PathBuf::from)
+        .or_else(fuigo_dirs::home_dir);
     // `ancestor`: renaming or deleting the sessions tree or a folder above it moves every session with it, and a write
     // through a glob at or above it can land in any session (R-141(2)).
     let hit_by = |path: &Path, ancestor: bool| {
@@ -615,6 +662,70 @@ pub(super) fn protected_container_dir(
         })
     };
     (dot_fuigo_sessions || fuigo_home_tree()).then_some(ProtectedEditReason::FuigoConfig)
+}
+
+/// Subagent definition dirs (`fuigo-agent/src/discovery.rs`): `.claude/agents`, `.fuigo/agents`, `.fuigo/bundled/agents`,
+/// and the same under a custom `$FUIGO_HOME`. A definition's front matter can set `permissionMode: bypassPermissions` or
+/// carry a `hooks:` block, so a silent write followed by a spawn runs with always-approve.
+pub(super) fn protected_agent_definition(
+    path: &Path,
+    components: &[&str],
+    user_fuigo_home: Option<&Path>,
+) -> Option<ProtectedEditReason> {
+    if components.windows(2).any(|w| w == [".claude", "agents"]) {
+        return Some(ProtectedEditReason::ClaudeSettings);
+    }
+    let dot_fuigo = components.windows(2).any(|w| w == [".fuigo", "agents"])
+        || components
+            .windows(3)
+            .any(|w| w == [".fuigo", "bundled", "agents"]);
+    let home = || {
+        fuigo_home_matches(user_fuigo_home, |home| {
+            path.starts_with(home.join("agents"))
+                || path.starts_with(home.join("bundled").join("agents"))
+        })
+    };
+    (dot_fuigo || home()).then_some(ProtectedEditReason::FuigoConfig)
+}
+
+/// Plugin trees (`fuigo-agent/src/plugins/discovery.rs`): `.fuigo/plugins` and `.claude/plugins` (project and user), and
+/// `plugins` / `installed-plugins` under the Fuigo home. A plugin's hooks file, MCP list and scripts run as code.
+pub(super) fn protected_plugin_tree(
+    path: &Path,
+    components: &[&str],
+    user_fuigo_home: Option<&Path>,
+) -> Option<ProtectedEditReason> {
+    const HOME_DIRS: [&str; 2] = ["plugins", "installed-plugins"];
+    let dotted = components
+        .windows(2)
+        .any(|w| w == [".claude", "plugins"] || (w[0] == ".fuigo" && HOME_DIRS.contains(&w[1])));
+    let home = || {
+        fuigo_home_matches(user_fuigo_home, |home| {
+            HOME_DIRS.iter().any(|dir| path.starts_with(home.join(dir)))
+        })
+    };
+    (dotted || home()).then_some(ProtectedEditReason::HookRoot)
+}
+
+/// The folders listed in `<fuigo home>/hooks-paths`, as written and resolved: their hook files run on the next session
+/// start. This reads that file, so it is judged in the edit floor, not in the lexical check a tree listing uses.
+fn registered_hook_folders(user_fuigo_home: Option<&Path>) -> Vec<std::path::PathBuf> {
+    if user_fuigo_home.is_none() {
+        return Vec::new();
+    }
+    let Ok(sources) = fuigo_config::resolve_global_hook_sources(user_fuigo_home, false) else {
+        return Vec::new();
+    };
+    sources
+        .sources
+        .iter()
+        .filter(|s| s.kind == fuigo_config::GlobalHookSourceKind::ConfiguredSource)
+        .flat_map(|s| {
+            let dir = fuigo_paths::normalize_lexically(&s.path);
+            let resolved = resolve_following_symlinks(&dir);
+            std::iter::once(dir).chain(resolved)
+        })
+        .collect()
 }
 
 /// Vendor MCP server lists Fuigo loads and hot-reloads: project `.mcp.json` (repo root to cwd), `.cursor/mcp.json`

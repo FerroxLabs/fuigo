@@ -858,13 +858,13 @@ impl FsWatchPlan {
         }
     }
 
-    fn notify_scheduler(&self, paths: &[PathBuf]) {
+    /// `seen` is when the watcher took the change: the scheduler's grace after a run counts from it, even for a change
+    /// held through a git operation and replayed later.
+    fn notify_scheduler(&self, paths: &[PathBuf], seen: chrono::DateTime<chrono::Utc>) {
         use fuigo_tools::implementations::fuigo_build::scheduler::types::SchedulerCommand;
         if let Some((scheduler, root)) = &self.scheduler
             && let Some(handle) = scheduler.get()
         {
-            // Stamped here, as the watcher hands the change over: the scheduler's grace after a run counts from this time.
-            let seen = chrono::Utc::now();
             let paths = paths
                 .iter()
                 .filter_map(|path| path.strip_prefix(root).ok())
@@ -878,8 +878,13 @@ impl FsWatchPlan {
 
     // Phase subsets differ on purpose: replay excludes the hunk consumer, whose baselines the refresh pass reconciles instead
 
-    async fn on_files_changed(&self, paths: &[PathBuf], kind: FsEventKind) {
-        self.notify_scheduler(paths);
+    async fn on_files_changed(
+        &self,
+        paths: &[PathBuf],
+        kind: FsEventKind,
+        seen: chrono::DateTime<chrono::Utc>,
+    ) {
+        self.notify_scheduler(paths, seen);
         if let Some(h) = &self.hunk {
             h.on_change(paths, kind);
         }
@@ -891,8 +896,13 @@ impl FsWatchPlan {
         }
     }
 
-    async fn on_replayed_change(&self, paths: &[PathBuf], kind: FsEventKind) {
-        self.notify_scheduler(paths);
+    async fn on_replayed_change(
+        &self,
+        paths: &[PathBuf],
+        kind: FsEventKind,
+        seen: chrono::DateTime<chrono::Utc>,
+    ) {
+        self.notify_scheduler(paths, seen);
         if let Some(i) = &self.index {
             i.on_change(paths, kind);
         }
@@ -925,7 +935,8 @@ impl FsWatchPlan {
 
 // ── op buffer / debounce ──────────────────────────────────────────────────
 
-type FsBatch = (Vec<PathBuf>, FsEventKind);
+/// The paths, their kind, and when the watcher took them.
+type FsBatch = (Vec<PathBuf>, FsEventKind, chrono::DateTime<chrono::Utc>);
 
 /// Resolve a completed git op: report the batches to replay and whether a codebase-graph rebuild is needed.
 /// Whether the buffer held batches is sampled *before* it is drained.
@@ -977,11 +988,13 @@ fn on_event(ev: FsEvent, in_op: &mut bool, op_buffer: &mut Vec<FsBatch>) -> Outc
                 *in_op = false;
                 Outcome::Refresh { rebuild: true }
             } else {
-                op_buffer.push((paths, kind));
+                op_buffer.push((paths, kind, chrono::Utc::now()));
                 Outcome::Buffered
             }
         }
-        FsEvent::FilesChanged { paths, kind } => Outcome::Forward((paths, kind)),
+        FsEvent::FilesChanged { paths, kind } => {
+            Outcome::Forward((paths, kind, chrono::Utc::now()))
+        }
         FsEvent::GitMetaChanged { .. } => Outcome::Refresh { rebuild: true },
         _ => Outcome::Buffered,
     }
@@ -1221,12 +1234,12 @@ pub(crate) fn spawn(plan: FsWatchPlan) -> FsWatchHandle {
                     };
                     match outcome {
                         Outcome::Buffered => {}
-                        Outcome::Forward((paths, kind)) => {
-                            plan.on_files_changed(&paths, kind).await;
+                        Outcome::Forward((paths, kind, seen)) => {
+                            plan.on_files_changed(&paths, kind, seen).await;
                         }
                         Outcome::Completed { replay, rebuild } => {
-                            for (paths, kind) in replay {
-                                plan.on_replayed_change(&paths, kind).await;
+                            for (paths, kind, seen) in replay {
+                                plan.on_replayed_change(&paths, kind, seen).await;
                             }
                             // Always refresh on completion: a same-branch commit moves HEAD with no rebuild, but branch/commit still need the pass
                             note_refresh_request(rebuild, &mut debounce, &mut rebuild_codebase_graph);
@@ -1479,15 +1492,44 @@ mod tests {
         assert!(!plan.fs_config.git_only);
         scheduler.set(Some(SchedulerHandle(tx)));
         let before = chrono::Utc::now();
-        plan.notify_scheduler(&[
-            PathBuf::from("/repo/src/lib.rs"),
-            PathBuf::from("/elsewhere/lib.rs"),
-        ]);
+        plan.notify_scheduler(
+            &[
+                PathBuf::from("/repo/src/lib.rs"),
+                PathBuf::from("/elsewhere/lib.rs"),
+            ],
+            before,
+        );
         assert!(
             matches!(rx.try_recv().unwrap(), SchedulerCommand::Event { paths, seen }
-            if paths == [PathBuf::from("src/lib.rs")]
-                && seen >= before && seen <= chrono::Utc::now())
+            if paths == [PathBuf::from("src/lib.rs")] && seen == before)
         );
+    }
+
+    /// A change held through a git operation reaches the scheduler with the time the watcher took it, not the time the
+    /// operation completed: a task's own write must stay inside its run's grace however long the operation lasts.
+    #[test]
+    fn a_change_replayed_after_a_git_operation_keeps_the_time_it_was_seen() {
+        let mut in_op = false;
+        let mut buf = Vec::new();
+        let _ = on_event(FsEvent::GitOperationStarted, &mut in_op, &mut buf);
+        let before = chrono::Utc::now();
+        let _ = on_event(files_changed("/repo/src/lib.rs"), &mut in_op, &mut buf);
+        let after = chrono::Utc::now();
+        std::thread::sleep(Duration::from_millis(20));
+        let completed = chrono::Utc::now();
+        let Outcome::Completed { replay, .. } = on_event(
+            FsEvent::GitOperationCompleted {
+                head_changed: false,
+            },
+            &mut in_op,
+            &mut buf,
+        ) else {
+            panic!("expected Completed");
+        };
+        let [(_, _, seen)] = replay.as_slice() else {
+            panic!("one replayed batch");
+        };
+        assert!(*seen >= before && *seen <= after && *seen < completed);
     }
 
     #[test]
@@ -1521,6 +1563,7 @@ mod tests {
         (
             vec![PathBuf::from("/repo/src/lib.rs")],
             FsEventKind::Modified,
+            chrono::Utc::now(),
         )
     }
 

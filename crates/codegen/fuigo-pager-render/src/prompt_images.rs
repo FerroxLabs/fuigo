@@ -1275,6 +1275,32 @@ pub fn persist_to_session(
     Ok(())
 }
 
+/// Give `img` its copy in `session_images_dir`, the folder of the session it is sent to, unless it has one there: a
+/// paste made before that session existed has no copy, one made in another session has its copy in that session's
+/// folder. The bytes come from memory or that other copy; without either, or when the write fails, nothing changes.
+pub fn ensure_in_session_images(img: &mut PastedImage, session_images_dir: &std::path::Path) {
+    if img
+        .session_image_path
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        == Some(session_images_dir)
+    {
+        return;
+    }
+    if img.encoded_bytes.is_none() {
+        img.encoded_bytes = img
+            .session_image_path
+            .as_deref()
+            .and_then(|path| std::fs::read(path).ok())
+            .map(Arc::from);
+    }
+    if img.encoded_bytes.is_some()
+        && let Err(e) = persist_to_session(img, session_images_dir)
+    {
+        tracing::debug!(error = %e, "image {}: not saved to the session", img.display_number);
+    }
+}
+
 /// Derive the `images/` directory for a session.
 ///
 /// Returns `None` if session identity is not yet known.
@@ -1741,6 +1767,18 @@ pub struct ScrollbackImageRef {
 }
 
 impl ScrollbackImageRef {
+    /// This image as a still inline-media thumbnail; `None` while its dimensions are unknown.
+    pub fn inline_media_info(&self) -> Option<InlineMediaInfo> {
+        let (width, height) = self.dimensions?;
+        Some(InlineMediaInfo {
+            path: self.path.clone(),
+            width,
+            height,
+            is_video: false,
+            alt_text: self.alt_text.clone(),
+        })
+    }
+
     /// Construct from a file path.
     /// Returns `None` if the path doesn't exist, isn't a file, lacks a recognized image extension, or can't be decoded as an image.
     pub fn from_path(path: impl Into<PathBuf>) -> Option<Self> {
@@ -2014,6 +2052,34 @@ mod tests {
     #[test]
     fn extension_for_unknown_mime() {
         assert_eq!(extension_for_mime("application/octet-stream"), "bin");
+    }
+
+    /// A send gives the image its copy in the session it goes to: saved from memory when it has none, copied when it
+    /// has one under another session, untouched when it already has one there.
+    #[test]
+    fn ensure_in_session_images_copies_only_what_is_elsewhere() {
+        let here = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let bytes = vec![7u8; 64];
+
+        let mut fresh = make_persistable_image(bytes.clone());
+        ensure_in_session_images(&mut fresh, here.path());
+        let saved = fresh.session_image_path.clone().expect("saved from memory");
+        assert_eq!(saved.parent(), Some(here.path()));
+
+        ensure_in_session_images(&mut fresh, here.path());
+        assert_eq!(
+            fresh.session_image_path,
+            Some(saved),
+            "already here: untouched"
+        );
+
+        let mut moved = make_persistable_image(bytes.clone());
+        persist_to_session(&mut moved, other.path()).unwrap();
+        ensure_in_session_images(&mut moved, here.path());
+        let copy = moved.session_image_path.clone().unwrap();
+        assert_eq!(copy.parent(), Some(here.path()));
+        assert_eq!(std::fs::read(copy).unwrap(), bytes);
     }
 
     fn make_persistable_image(bytes: Vec<u8>) -> PastedImage {

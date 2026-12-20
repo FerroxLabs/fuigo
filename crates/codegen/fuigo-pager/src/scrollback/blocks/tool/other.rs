@@ -26,6 +26,8 @@ pub struct OtherToolCallBlock {
     /// A direct MCP call's saved screenshot (R-449), shown as a thumbnail under the tool's own text row; the row
     /// stays out of folded runs. Set only while the inline overlay is active.
     pub mcp_preview: Option<crate::prompt_images::ScrollbackImageRef>,
+    /// The direct MCP call's further saved images, shown beside the first.
+    pub mcp_extra_previews: Vec<crate::prompt_images::ScrollbackImageRef>,
 }
 
 impl OtherToolCallBlock {
@@ -42,6 +44,7 @@ impl OtherToolCallBlock {
             image_refs: Vec::new(),
             video_refs: Vec::new(),
             mcp_preview: None,
+            mcp_extra_previews: Vec::new(),
         }
     }
 
@@ -395,6 +398,22 @@ impl BlockContent for OtherToolCallBlock {
             });
         }
         None
+    }
+
+    /// A direct MCP call's saved images side by side; any other media stays the single [`Self::inline_media`].
+    fn inline_media_all(&self) -> Vec<crate::prompt_images::InlineMediaInfo> {
+        let first = self.inline_media();
+        if self.mcp_preview.is_none() {
+            return first.into_iter().collect();
+        }
+        first
+            .into_iter()
+            .chain(
+                self.mcp_extra_previews
+                    .iter()
+                    .filter_map(crate::prompt_images::ScrollbackImageRef::inline_media_info),
+            )
+            .collect()
     }
 
     fn inline_open_button(&self) -> Option<(std::path::PathBuf, bool)> {

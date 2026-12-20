@@ -956,6 +956,61 @@ fn brand_vscode_from_term_program() {
     assert_eq!(detect_terminal_brand_from_env(&env), TerminalName::VsCode);
 }
 
+/// Ghostty draws Kitty graphics with or without TERM_PROGRAM; a multiplexer pane keeps graphics off.
+#[test]
+fn ghostty_markers_select_kitty_graphics_outside_tmux_only() {
+    use crate::terminal::image::{GraphicsProtocol, protocol_for_brand};
+    let kitty_graphics = |pairs: &[(&str, &str)]| {
+        let ctx = build_terminal_context_from_env(&env_from(pairs));
+        ctx.graphics_protocol_skip_reason().is_none()
+            && protocol_for_brand(ctx.brand, false) == GraphicsProtocol::Kitty
+    };
+    let resources = (
+        "GHOSTTY_RESOURCES_DIR",
+        "/Applications/Ghostty.app/Contents/Resources/ghostty",
+    );
+    assert!(kitty_graphics(&[
+        ("TERM", "xterm-ghostty"),
+        ("TERM_PROGRAM", "ghostty")
+    ]));
+    assert!(kitty_graphics(&[("TERM", "xterm-ghostty")]));
+    assert!(kitty_graphics(&[("TERM", "xterm-256color"), resources]));
+    assert!(!kitty_graphics(&[("TERM", "xterm-256color")]));
+    let tmux = ("TMUX", "/tmp/tmux-501/default,1,0");
+    assert!(!kitty_graphics(&[
+        ("TERM", "tmux-256color"),
+        ("TERM_PROGRAM", "tmux"),
+        resources,
+        tmux
+    ]));
+    assert_eq!(
+        build_terminal_context_from_env(&env_from(&[("TERM_PROGRAM", "tmux"), resources, tmux]))
+            .brand,
+        TerminalName::Unknown,
+        "a tmux pane keeps the Unknown brand"
+    );
+}
+
+/// Ghostty -> SSH -> Zellij (or tmux/screen) keeps TERM=xterm-ghostty without TERM_PROGRAM: the pane is not
+/// Ghostty, so no image escapes go into the multiplexer.
+#[test]
+fn ghostty_term_inside_a_multiplexer_is_not_ghostty() {
+    for mux in [
+        ("ZELLIJ", "0"),
+        ("TMUX", "/tmp/tmux-501/default,1,0"),
+        ("STY", "1234.pts-0.host"),
+    ] {
+        let ctx = build_terminal_context_from_env(&env_from(&[("TERM", "xterm-ghostty"), mux]));
+        assert_eq!(ctx.brand, TerminalName::Unknown, "{}", mux.0);
+        assert_ne!(
+            crate::terminal::image::protocol_for_brand(ctx.brand, false),
+            crate::terminal::image::GraphicsProtocol::Kitty,
+            "{}",
+            mux.0
+        );
+    }
+}
+
 #[test]
 fn brand_kitty_from_window_id() {
     let env = env_from(&[("KITTY_WINDOW_ID", "1")]);

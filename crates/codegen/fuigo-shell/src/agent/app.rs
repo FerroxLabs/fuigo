@@ -1219,7 +1219,7 @@ pub async fn run_leader(
                 // F1 lane A: same-user dashboards list the leader's sessions (one host, many rows).
                 agent.serve_session_registry();
                 let park_hold = agent.park_hold.clone();
-                let (conn, handle_io) = crate::agent::credential_scrub::agent_side_connection(
+                let (conn, handle_io) = crate::agent::credential_scrub::leader_agent_side_connection(
                     agent, outgoing, incoming,
                 );
                 tokio::task::spawn_local(
@@ -1290,11 +1290,14 @@ pub async fn run_leader(
                                 let maybe_tx = agent_to_ws_tx_clone.lock();
                                 // P1 (1.0.40): the reopen notice is for one opted-in local connection, never the relay.
                                 // F5-N: nor is `folder_trust_reload`, and the relay opts in to no F5-N field.
+                                // The relay sees every client's responses, so it is never sent the over-cap facts.
                                 if let Some(ref tx) = *maybe_tx
                                     && !crate::leader::server::is_folder_trust_reopen_notice_line(&msg)
                                     && !crate::leader::server::is_folder_trust_reload_line(&msg)
                                 {
-                                    let _ = tx.send(crate::leader::server::fit_folder_trust_line_for_relay(msg.clone()));
+                                    let _ = tx.send(crate::leader::server::strip_over_cap_line_for_relay(
+                                        crate::leader::server::fit_folder_trust_line_for_relay(msg.clone()),
+                                    ));
                                 }
                                 drop(maybe_tx);
                                 let _ = agent_to_ipc_tx_clone.send(msg);

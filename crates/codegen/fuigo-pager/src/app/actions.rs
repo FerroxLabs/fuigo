@@ -2863,6 +2863,9 @@ pub enum Effect {
         mode: crate::views::rewind::RewindScope,
         /// `false` is a dry run: the engine reports files and conflicts and changes nothing.
         force: bool,
+        /// With `force`: the conflicts the user chose to overwrite. The engine overwrites no other, so a file that
+        /// changed after a clean preview stops the rewind instead.
+        approved: Vec<String>,
     },
     /// Fetch billing/credit usage from the agent's `fuigo/billing` extension.
     /// When `silent` is true the result updates `credit_balance` without pushing a system message into scrollback.

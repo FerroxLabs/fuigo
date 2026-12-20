@@ -196,6 +196,9 @@ struct ClientState {
     folder_trust_reload: bool,
     /// F5-N: this client advertised `fuigo/folderTrust.v2`: with `reload`, the only clients that see close's `timeout`.
     folder_trust_v2: bool,
+    /// This client set `fuigo/overCapData` on its own `initialize`: only then do its error responses keep the over-cap
+    /// facts the agent adds for every client.
+    over_cap_data: bool,
 }
 #[derive(Debug, Clone)]
 pub struct LeaderServerMetadata {
@@ -1069,6 +1072,38 @@ fn initialize_folder_trust_flag(json: &serde_json::Value, flag: &str) -> Option<
             .unwrap_or(false),
     )
 }
+/// Whether an `initialize` asks for the over-cap facts in error data
+/// (`clientCapabilities._meta["fuigo/overCapData"] == true`); `None` for any other message.
+fn initialize_over_cap_data(json: &serde_json::Value) -> Option<bool> {
+    if json.get("method").and_then(|m| m.as_str()) != Some(AGENT_METHOD_NAMES.initialize) {
+        return None;
+    }
+    Some(crate::sampling::error::over_cap_data_wanted(
+        json.pointer("/params/clientCapabilities/_meta")
+            .and_then(|m| m.as_object()),
+    ))
+}
+/// Take the over-cap facts out of an agent error response, for a client that did not ask for them.
+fn strip_over_cap_response(json: &mut serde_json::Value) -> bool {
+    crate::sampling::error::strip_over_cap_data(
+        json.get_mut("error").and_then(|e| e.get_mut("data")),
+    )
+}
+/// [`strip_over_cap_response`] for a raw agent line bound for the relay, which is never sent the over-cap facts. A
+/// line without them is passed on as the same bytes.
+pub(crate) fn strip_over_cap_line_for_relay(line: String) -> String {
+    if !(line.contains("\"response_headers\"") || line.contains("\"provider_specific_fields\"")) {
+        return line;
+    }
+    let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&line) else {
+        return line;
+    };
+    if strip_over_cap_response(&mut json) {
+        json.to_string()
+    } else {
+        line
+    }
+}
 /// F5-N: whether a payload is the `folder_trust_reload` ext notification (wrapped or direct). It is for one session owner
 /// that advertised `reload`, so it is never fanned out to subscribers or the relay.
 pub(crate) fn is_folder_trust_reload(json: &serde_json::Value) -> bool {
@@ -1457,13 +1492,16 @@ const OWNER_ONLY_EXT: [&str; 2] = [
 const OWNER_VERDICT_TYPED: [&str; 1] = ["session/prompt"];
 /// Admin methods the owner may call, and anybody may call when the session has no owner (`session/close` is typed).
 const OWNER_OR_UNOWNED_TYPED: [&str; 1] = ["session/close"];
-const OWNER_OR_UNOWNED_EXT: [&str; 6] = [
+const OWNER_OR_UNOWNED_EXT: [&str; 9] = [
     "fuigo/session/rename",
     "fuigo/session/delete",
     "fuigo/session/update_mcp_servers",
     "fuigo/session/close",
     "fuigo/session/park",
     "fuigo/session/unpark",
+    "fuigo/peer/configure",
+    "fuigo/peer/list_held",
+    "fuigo/peer/release",
 ];
 /// Remove every ownership key a client may have written, from `params` and `params._meta`, whatever the method.
 /// Only the leader writes them.
@@ -2979,6 +3017,7 @@ pub async fn run_leader_server(
                             folder_trust_reopen_notice: false,
                             folder_trust_reload: false,
                             folder_trust_v2: false,
+                            over_cap_data: false,
                         },
                     );
                     spawn_client_handler(
@@ -3439,6 +3478,9 @@ pub async fn run_leader_server(
                         }
                         if let Some(opted_in) = initialize_folder_trust_flag(json, "v2") {
                             client.folder_trust_v2 = opted_in;
+                        }
+                        if let Some(opted_in) = initialize_over_cap_data(json) {
+                            client.over_cap_data = opted_in;
                         }
                         payload_mutated |=
                             stamp_inbound_client_identity(json, &client.client_type, id);
@@ -3908,6 +3950,9 @@ pub async fn run_leader_server(
                         client.folder_trust_reload,
                         client.folder_trust_v2,
                     );
+                    if !client.over_cap_data {
+                        strip_over_cap_response(json);
+                    }
                     if take_initialize_patch_if_matches(
                         &mut client.patch_initialize_request_id,
                         json,

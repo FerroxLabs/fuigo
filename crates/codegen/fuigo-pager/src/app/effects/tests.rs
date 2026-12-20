@@ -2955,16 +2955,20 @@ fn session_picker_entry_maps_to_dormant_roster_row() {
 #[test]
 fn rewind_execute_params_carry_the_scope_and_force() {
     use crate::views::rewind::RewindScope;
-    let params = rewind_execute_params("sess-1", 3, RewindScope::All, false);
+    let params = rewind_execute_params("sess-1", 3, RewindScope::All, false, &[]);
     assert_eq!(params["sessionId"], "sess-1");
     assert_eq!(params["targetPromptIndex"], 3);
     assert_eq!(params["force"], false);
     assert_eq!(params["mode"], "all");
-    let params = rewind_execute_params("sess-1", 3, RewindScope::ConversationOnly, true);
+    assert!(params.get("approvedConflicts").is_none());
+    let params = rewind_execute_params("sess-1", 3, RewindScope::ConversationOnly, true, &[]);
     assert_eq!(params["force"], true);
     assert_eq!(params["mode"], "conversation_only");
-    let params = rewind_execute_params("sess-1", 3, RewindScope::FilesOnly, true);
+    assert_eq!(params["approvedConflicts"], serde_json::json!([]));
+    let approved = ["b.txt".to_owned()];
+    let params = rewind_execute_params("sess-1", 3, RewindScope::FilesOnly, true, &approved);
     assert_eq!(params["mode"], "files_only");
+    assert_eq!(params["approvedConflicts"], serde_json::json!(["b.txt"]));
 }
 
 #[tokio::test]

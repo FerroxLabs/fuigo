@@ -6,7 +6,8 @@ or eof. Remove it to advance. page-2 enables a second page; progress enables a p
 notice. exit-after-effect terminates before the reply. die-through holding N makes each
 of the first N launches exit after its first tools/list reply. exit-in-list makes the
 next tools/list exit unanswered, once (the fixture removes the file). A call labelled
-change-tools renames the tool to echo2 and announces the change. record-pid records the process id.
+change-tools renames the tool to echo2 and announces the change. change-in-list does the same while
+answering the next tools/list with the old name, once. record-pid records the process id.
 resources advertises one resource and server instructions.
 The harness owns the directory.
 """
@@ -109,6 +110,10 @@ for line in sys.stdin.buffer:
             sys.exit(0)
         name = "second" if params.get("cursor") else "echo2" if (root / "renamed").exists() else "echo"
         result = {"tools": [{"name": name, "inputSchema": {"type": "object"}}]}
+        if (root / "change-in-list").exists():
+            (root / "change-in-list").unlink()
+            (root / "renamed").write_text("")
+            send({"method": "notifications/tools/list_changed"})
         if name == "echo" and (root / "page-2").exists():
             result["nextCursor"] = "page-2"
     elif method == "resources/list":

@@ -681,6 +681,7 @@ impl ActiveModal {
                 args_query,
                 ..
             } => match command.as_str() {
+                "model" | "m" if args_query.contains(" via") => "Pick a route",
                 "model" | "m" if !args_query.is_empty() => "Pick reasoning effort",
                 "model" | "m" => "Pick model",
                 "theme" | "t" => "Pick theme",

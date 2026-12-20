@@ -709,7 +709,19 @@ async fn run_pump(
 
 /// Called by the agent only with `features.peer_messaging` on (flag off: the method is unknown, see `acp_agent.rs`).
 pub async fn handle(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
+    let method = args.method.as_ref().trim_start_matches('_');
+    // Admission admin is session admin: the session's owner, or anyone when it has no live owner (leader mode).
+    if matches!(
+        method,
+        "fuigo/peer/configure" | "fuigo/peer/list_held" | "fuigo/peer/release"
+    ) {
+        agent.ensure_owner_ext(args.params.get(), true, method)?;
+    }
     let mut params: Value = parse_params(args)?;
+    // The leader's ownership verdict, checked above; the request structs refuse unknown fields.
+    if let Some(params) = params.as_object_mut() {
+        params.remove(crate::leader::protocol::LEADER_OWNER_STATE_KEY);
+    }
     let sid = params
         .get("sessionId")
         .and_then(Value::as_str)
@@ -736,7 +748,6 @@ pub async fn handle(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
         handle,
     });
     let unavailable = inbox_unavailable();
-    let method = args.method.as_ref().trim_start_matches('_');
     let reply = match method {
         "fuigo/peer/configure" => {
             let (v, opted_in) = configure_impl(session.as_ref(), params, unavailable).await?;

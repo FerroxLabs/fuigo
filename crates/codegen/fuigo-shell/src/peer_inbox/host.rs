@@ -397,16 +397,23 @@ pub(crate) fn dashboard_registry_enabled() -> bool {
         return forced;
     }
     static RESOLVED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *RESOLVED.get_or_init(|| {
-        use fuigo_config_types::{Feature, FeatureSources};
-        let feature = Feature::DashboardRegistry;
-        let layer_value =
-            |layer: Option<toml::Value>| layer?.get("features")?.get(feature.key())?.as_bool();
-        let mut sources = FeatureSources::from_process_env(feature);
-        sources.pin = layer_value(fuigo_config::load_merged_requirements());
-        sources.config = layer_value(crate::config::load_effective_config().ok());
-        feature.resolve(sources).value
-    })
+    *RESOLVED.get_or_init(|| resolve_dashboard_registry(crate::config::load_effective_config()))
+}
+
+/// [`dashboard_registry_enabled`] over one config read. A config that cannot be read or parsed resolves the registry off,
+/// so a broken or half-written file never turns it back on for this process.
+pub(crate) fn resolve_dashboard_registry(config: std::io::Result<toml::Value>) -> bool {
+    use fuigo_config_types::{Feature, FeatureSources};
+    let feature = Feature::DashboardRegistry;
+    let layer_value =
+        |layer: Option<toml::Value>| layer?.get("features")?.get(feature.key())?.as_bool();
+    let mut sources = FeatureSources::from_process_env(feature);
+    sources.pin = layer_value(fuigo_config::load_merged_requirements());
+    sources.config = match config {
+        Ok(config) => layer_value(Some(config)),
+        Err(_) => Some(false),
+    };
+    feature.resolve(sources).value
 }
 
 /// The peer host runs (socket, locator row, session directory) when either flag is on.

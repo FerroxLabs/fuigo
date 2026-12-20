@@ -203,6 +203,66 @@ pub fn inline_media_reserved_rows(info: &InlineMediaInfo, content_width: u16) ->
     (rows, rows + 3)
 }
 
+/// Narrowest column a thumbnail gets when several share a row (room for a useful image and its `[Open]   [Copy]`).
+const MIN_THUMBNAIL_COLS: u16 = 24;
+
+/// Where one image of [`inline_media_grid`] sits, relative to the block's content area below its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InlineMediaCell {
+    /// Column offset of the image's slot.
+    pub col: u16,
+    /// Slot width; `u16::MAX` for an image that has the whole width to itself.
+    pub cols: u16,
+    /// Rows above this image's padding row: the reserved rows of the grid rows before it.
+    pub row: u16,
+    /// Image rows.
+    pub rows: u16,
+}
+
+/// Lay a block's images out as many to a row as fit at [`MIN_THUMBNAIL_COLS`] each, wrapping onto further rows; one
+/// image alone (or one per row on a narrow window) keeps today's full-width geometry. Every grid row reserves its
+/// tallest image plus the padding and button rows, so its images share one button row. Returns the cells and the
+/// total rows to reserve. Shared by the height reservation and the placement, so the two cannot drift.
+pub fn inline_media_grid(
+    infos: &[InlineMediaInfo],
+    content_width: u16,
+) -> (Vec<InlineMediaCell>, u16) {
+    let per_row = usize::from((content_width / MIN_THUMBNAIL_COLS).max(1)).min(infos.len().max(1));
+    let mut cells = Vec::with_capacity(infos.len());
+    let mut top = 0u16;
+    if per_row == 1 {
+        for info in infos {
+            let (rows, total) = inline_media_reserved_rows(info, content_width);
+            cells.push(InlineMediaCell {
+                col: 0,
+                cols: u16::MAX,
+                row: top,
+                rows,
+            });
+            top = top.saturating_add(total);
+        }
+        return (cells, top);
+    }
+    let slot = content_width / per_row as u16;
+    for row_infos in infos.chunks(per_row) {
+        let rows = row_infos
+            .iter()
+            .map(|info| inline_media_reserved_rows(info, slot).0)
+            .max()
+            .unwrap_or(0);
+        for k in 0..row_infos.len() {
+            cells.push(InlineMediaCell {
+                col: k as u16 * slot,
+                cols: slot,
+                row: top,
+                rows,
+            });
+        }
+        top = top.saturating_add(rows + 3);
+    }
+    (cells, top)
+}
+
 #[cfg(test)]
 mod probe_cache_tests {
     use super::*;
@@ -293,6 +353,51 @@ mod tests {
             is_video,
             alt_text: String::new(),
         }
+    }
+
+    /// One image keeps the full-width geometry; several share a row, each in its own slot; a narrow window stacks
+    /// them, each reserving what it would alone.
+    #[test]
+    fn grid_rows_side_by_side_and_stacks_when_narrow() {
+        let one = [media(false)];
+        let (cells, total) = inline_media_grid(&one, 100);
+        let (rows, alone) = inline_media_reserved_rows(&one[0], 100);
+        assert_eq!(
+            cells,
+            vec![InlineMediaCell {
+                col: 0,
+                cols: u16::MAX,
+                row: 0,
+                rows
+            }]
+        );
+        assert_eq!(total, alone);
+
+        let three = [media(false), media(false), media(false)];
+        let (cells, total) = inline_media_grid(&three, 100);
+        assert_eq!(cells.len(), 3);
+        assert!(cells.iter().all(|c| c.row == 0 && c.cols == 33));
+        assert_eq!(
+            cells.iter().map(|c| c.col).collect::<Vec<_>>(),
+            vec![0, 33, 66]
+        );
+        assert_eq!(total, cells[0].rows + 3);
+
+        // Five at 100 columns: four to a row, the fifth wraps below the first row's buttons
+        let five = vec![media(false); 5];
+        let (cells, total) = inline_media_grid(&five, 100);
+        assert_eq!(cells[4].col, 0);
+        assert_eq!(cells[4].row, cells[0].rows + 3);
+        assert_eq!(total, cells[0].rows + 3 + cells[4].rows + 3);
+
+        let (cells, total) = inline_media_grid(&three, 30);
+        assert!(cells.iter().all(|c| c.col == 0 && c.cols == u16::MAX));
+        assert_eq!(cells[1].row, alone_at(30));
+        assert_eq!(total, 3 * alone_at(30));
+    }
+
+    fn alone_at(width: u16) -> u16 {
+        inline_media_reserved_rows(&media(false), width).1
     }
 
     #[test]

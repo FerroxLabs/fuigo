@@ -75,7 +75,12 @@ fn stamp_error_verdicts(err: &mut acp::Error) {
 }
 
 /// An [`acp::Agent`] whose errors go through [`scrub_acp_error`]. Results pass through unchanged.
-pub struct ScrubSentCredentials<A>(A, std::cell::Cell<bool>);
+///
+/// It also fits each error to its client: the over-cap facts
+/// ([`OVER_CAP_DATA_CAPABILITY`](crate::sampling::error::OVER_CAP_DATA_CAPABILITY)) leave only for a client whose
+/// `initialize` asked for them. Behind a leader ([`Self::behind_leader`]) they always pass: the leader fits them per
+/// client.
+pub struct ScrubSentCredentials<A>(A, std::cell::Cell<bool>, std::cell::Cell<bool>, bool);
 
 const LAUNCH_CONFLICT: &str = "launchCredentialConflict";
 
@@ -85,7 +90,30 @@ pub(crate) fn launch_key_conflict() -> acp::Error {
 
 impl<A> ScrubSentCredentials<A> {
     pub fn new(agent: A) -> Self {
-        Self(agent, std::cell::Cell::new(false))
+        Self(
+            agent,
+            std::cell::Cell::new(false),
+            std::cell::Cell::new(false),
+            false,
+        )
+    }
+
+    /// The agent behind a leader, which fits every error to its own client before sending it on.
+    pub fn behind_leader(agent: A) -> Self {
+        Self(
+            agent,
+            std::cell::Cell::new(false),
+            std::cell::Cell::new(true),
+            true,
+        )
+    }
+
+    fn fit(&self, err: acp::Error) -> acp::Error {
+        let mut err = scrub_acp_error(err);
+        if !self.2.get() {
+            crate::sampling::error::strip_over_cap_data(err.data.as_mut());
+        }
+        err
     }
 
     fn require_matching_launch_auth(&self) -> acp::Result<()> {
@@ -102,7 +130,12 @@ impl<A: acp::Agent> acp::Agent for ScrubSentCredentials<A> {
         &self,
         args: acp::InitializeRequest,
     ) -> acp::Result<acp::InitializeResponse> {
-        self.0.initialize(args).await.map_err(scrub_acp_error)
+        if !self.3 {
+            self.2.set(crate::sampling::error::over_cap_data_wanted(
+                args.client_capabilities.meta.as_ref(),
+            ));
+        }
+        self.0.initialize(args).await.map_err(|e| self.fit(e))
     }
     async fn authenticate(
         &self,
@@ -123,39 +156,39 @@ impl<A: acp::Agent> acp::Agent for ScrubSentCredentials<A> {
                 Err(_) => {}
             }
         }
-        result.map_err(scrub_acp_error)
+        result.map_err(|e| self.fit(e))
     }
     async fn logout(&self, args: acp::LogoutRequest) -> acp::Result<acp::LogoutResponse> {
         self.require_matching_launch_auth()?;
-        self.0.logout(args).await.map_err(scrub_acp_error)
+        self.0.logout(args).await.map_err(|e| self.fit(e))
     }
     async fn new_session(
         &self,
         args: acp::NewSessionRequest,
     ) -> acp::Result<acp::NewSessionResponse> {
         self.require_matching_launch_auth()?;
-        self.0.new_session(args).await.map_err(scrub_acp_error)
+        self.0.new_session(args).await.map_err(|e| self.fit(e))
     }
     async fn prompt(&self, args: acp::PromptRequest) -> acp::Result<acp::PromptResponse> {
         self.require_matching_launch_auth()?;
-        self.0.prompt(args).await.map_err(scrub_acp_error)
+        self.0.prompt(args).await.map_err(|e| self.fit(e))
     }
     async fn cancel(&self, args: acp::CancelNotification) -> acp::Result<()> {
-        self.0.cancel(args).await.map_err(scrub_acp_error)
+        self.0.cancel(args).await.map_err(|e| self.fit(e))
     }
     async fn load_session(
         &self,
         args: acp::LoadSessionRequest,
     ) -> acp::Result<acp::LoadSessionResponse> {
         self.require_matching_launch_auth()?;
-        self.0.load_session(args).await.map_err(scrub_acp_error)
+        self.0.load_session(args).await.map_err(|e| self.fit(e))
     }
     async fn set_session_mode(
         &self,
         args: acp::SetSessionModeRequest,
     ) -> acp::Result<acp::SetSessionModeResponse> {
         self.require_matching_launch_auth()?;
-        self.0.set_session_mode(args).await.map_err(scrub_acp_error)
+        self.0.set_session_mode(args).await.map_err(|e| self.fit(e))
     }
     async fn set_session_model(
         &self,
@@ -165,7 +198,7 @@ impl<A: acp::Agent> acp::Agent for ScrubSentCredentials<A> {
         self.0
             .set_session_model(args)
             .await
-            .map_err(scrub_acp_error)
+            .map_err(|e| self.fit(e))
     }
     async fn set_session_config_option(
         &self,
@@ -175,34 +208,34 @@ impl<A: acp::Agent> acp::Agent for ScrubSentCredentials<A> {
         self.0
             .set_session_config_option(args)
             .await
-            .map_err(scrub_acp_error)
+            .map_err(|e| self.fit(e))
     }
     async fn list_sessions(
         &self,
         args: acp::ListSessionsRequest,
     ) -> acp::Result<acp::ListSessionsResponse> {
         self.require_matching_launch_auth()?;
-        self.0.list_sessions(args).await.map_err(scrub_acp_error)
+        self.0.list_sessions(args).await.map_err(|e| self.fit(e))
     }
     async fn fork_session(
         &self,
         args: acp::ForkSessionRequest,
     ) -> acp::Result<acp::ForkSessionResponse> {
         self.require_matching_launch_auth()?;
-        self.0.fork_session(args).await.map_err(scrub_acp_error)
+        self.0.fork_session(args).await.map_err(|e| self.fit(e))
     }
     async fn resume_session(
         &self,
         args: acp::ResumeSessionRequest,
     ) -> acp::Result<acp::ResumeSessionResponse> {
         self.require_matching_launch_auth()?;
-        self.0.resume_session(args).await.map_err(scrub_acp_error)
+        self.0.resume_session(args).await.map_err(|e| self.fit(e))
     }
     async fn close_session(
         &self,
         args: acp::CloseSessionRequest,
     ) -> acp::Result<acp::CloseSessionResponse> {
-        self.0.close_session(args).await.map_err(scrub_acp_error)
+        self.0.close_session(args).await.map_err(|e| self.fit(e))
     }
     async fn ext_method(&self, args: acp::ExtRequest) -> acp::Result<acp::ExtResponse> {
         if !matches!(
@@ -211,11 +244,11 @@ impl<A: acp::Agent> acp::Agent for ScrubSentCredentials<A> {
         ) {
             self.require_matching_launch_auth()?;
         }
-        self.0.ext_method(args).await.map_err(scrub_acp_error)
+        self.0.ext_method(args).await.map_err(|e| self.fit(e))
     }
     async fn ext_notification(&self, args: acp::ExtNotification) -> acp::Result<()> {
         self.require_matching_launch_auth()?;
-        self.0.ext_notification(args).await.map_err(scrub_acp_error)
+        self.0.ext_notification(args).await.map_err(|e| self.fit(e))
     }
 }
 
@@ -233,15 +266,40 @@ pub fn agent_side_connection<A>(
 where
     A: acp::Agent + 'static,
 {
-    let incoming = LineBufferedRead::spawn_local(incoming);
-    acp::AgentSideConnection::new(
-        ScrubSentCredentials::new(agent),
+    connect(ScrubSentCredentials::new(agent), outgoing, incoming)
+}
+
+/// [`agent_side_connection`] for the agent behind a leader ([`ScrubSentCredentials::behind_leader`]).
+pub fn leader_agent_side_connection<A>(
+    agent: A,
+    outgoing: impl futures::AsyncWrite + Unpin + 'static,
+    incoming: impl futures::AsyncRead + Unpin + 'static,
+) -> (
+    acp::AgentSideConnection,
+    impl std::future::Future<Output = acp::Result<()>>,
+)
+where
+    A: acp::Agent + 'static,
+{
+    connect(
+        ScrubSentCredentials::behind_leader(agent),
         outgoing,
         incoming,
-        |fut| {
-            tokio::task::spawn_local(fut);
-        },
     )
+}
+
+fn connect<A: acp::Agent + 'static>(
+    agent: ScrubSentCredentials<A>,
+    outgoing: impl futures::AsyncWrite + Unpin + 'static,
+    incoming: impl futures::AsyncRead + Unpin + 'static,
+) -> (
+    acp::AgentSideConnection,
+    impl std::future::Future<Output = acp::Result<()>>,
+) {
+    let incoming = LineBufferedRead::spawn_local(incoming);
+    acp::AgentSideConnection::new(agent, outgoing, incoming, |fut| {
+        tokio::task::spawn_local(fut);
+    })
 }
 
 /// Writes one client ACP message onto the agent's `\n`-framed input (leader IPC and relay forwards, the in-process
@@ -359,5 +417,148 @@ mod tests {
         assert!(verdicts.is_some());
         before["data"].as_object_mut().unwrap();
         assert_eq!(after, before);
+    }
+
+    /// A stub inner agent whose every prompt fails with the over-cap 402 as the real agent builds it.
+    struct OverCapAgent;
+
+    #[async_trait::async_trait(?Send)]
+    impl acp::Agent for OverCapAgent {
+        async fn initialize(
+            &self,
+            _: acp::InitializeRequest,
+        ) -> acp::Result<acp::InitializeResponse> {
+            Ok(acp::InitializeResponse::new(acp::ProtocolVersion::V1))
+        }
+        async fn authenticate(
+            &self,
+            _: acp::AuthenticateRequest,
+        ) -> acp::Result<acp::AuthenticateResponse> {
+            Err(acp::Error::method_not_found())
+        }
+        async fn new_session(
+            &self,
+            _: acp::NewSessionRequest,
+        ) -> acp::Result<acp::NewSessionResponse> {
+            Err(acp::Error::method_not_found())
+        }
+        async fn prompt(&self, _: acp::PromptRequest) -> acp::Result<acp::PromptResponse> {
+            Err(crate::sampling::error::over_cap_data_tests::over_cap_acp_error())
+        }
+        async fn cancel(&self, _: acp::CancelNotification) -> acp::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Over the production wiring, send a real JSON-RPC `initialize` with `client_capabilities`, then a prompt; return
+    /// the prompt error's `data` as the client reads it (`verdicts` removed: another test may record a credential).
+    async fn prompt_error_data_after_initialize(
+        client_capabilities: Option<serde_json::Value>,
+        behind_leader: bool,
+    ) -> serde_json::Value {
+        use tokio::io::AsyncBufReadExt as _;
+        use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let (client_end, agent_end) = tokio::io::duplex(1 << 16);
+                let (agent_read, agent_write) = tokio::io::split(agent_end);
+                let _conn = if behind_leader {
+                    let (conn, io) = leader_agent_side_connection(
+                        OverCapAgent,
+                        agent_write.compat_write(),
+                        agent_read.compat(),
+                    );
+                    tokio::task::spawn_local(io);
+                    conn
+                } else {
+                    let (conn, io) = agent_side_connection(
+                        OverCapAgent,
+                        agent_write.compat_write(),
+                        agent_read.compat(),
+                    );
+                    tokio::task::spawn_local(io);
+                    conn
+                };
+                let (client_read, mut client_write) = tokio::io::split(client_end);
+                let mut params = serde_json::json!({"protocolVersion": 1});
+                if let Some(caps) = client_capabilities {
+                    params["clientCapabilities"] = caps;
+                }
+                let initialize =
+                    serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params});
+                let prompt = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+                    "params": {"sessionId": "s", "prompt": []}});
+                let mut lines = tokio::io::BufReader::new(client_read).lines();
+                write_client_line(&mut client_write, &initialize.to_string()).await.unwrap();
+                write_client_line(&mut client_write, &prompt.to_string()).await.unwrap();
+                loop {
+                    let line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                        .await
+                        .expect("the agent answers")
+                        .unwrap()
+                        .expect("the agent's output stays open");
+                    let mut json: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    if json["id"] == 2 {
+                        let mut data = json["error"]["data"].take();
+                        data.as_object_mut().expect("typed error data").remove("verdicts");
+                        return data;
+                    }
+                }
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn client_that_opts_in_to_over_cap_data_on_initialize_sees_both_keys() {
+        let data = prompt_error_data_after_initialize(
+            Some(serde_json::json!({"_meta": {"fuigo/overCapData": true}})),
+            false,
+        )
+        .await;
+        assert_eq!(
+            data["response_headers"]["x-flux-hold-reason"],
+            "monthly_cap_reached"
+        );
+        assert_eq!(
+            data["body"]["provider_specific_fields"]["code"],
+            "monthly_cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_without_over_cap_opt_in_never_sees_new_keys() {
+        let opted = prompt_error_data_after_initialize(
+            Some(serde_json::json!({"_meta": {"fuigo/overCapData": true}})),
+            false,
+        )
+        .await;
+        let mut expected = opted.as_object().unwrap().clone();
+        expected.remove("response_headers");
+        expected.remove("body");
+        let expected = serde_json::Value::Object(expected);
+        assert!(
+            expected["upstream"].is_object(),
+            "premise: data.upstream kept: {expected}"
+        );
+        for caps in [
+            None,
+            Some(serde_json::json!({})),
+            Some(serde_json::json!({"_meta": {}})),
+            Some(serde_json::json!({"_meta": {"fuigo/overCapData": false}})),
+        ] {
+            let data = prompt_error_data_after_initialize(caps.clone(), false).await;
+            assert_eq!(data, expected, "clientCapabilities {caps:?}");
+        }
+    }
+
+    /// Behind a leader the agent passes the facts on whatever an `initialize` says: the leader fits them per client.
+    #[tokio::test]
+    async fn agent_behind_a_leader_keeps_over_cap_data_for_the_leader_to_fit() {
+        let data = prompt_error_data_after_initialize(Some(serde_json::json!({})), true).await;
+        assert_eq!(
+            data["response_headers"]["x-flux-hold-reason"],
+            "monthly_cap_reached"
+        );
+        assert!(data["body"].is_object());
     }
 }

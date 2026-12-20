@@ -545,6 +545,38 @@ async fn failed_idle_pass2_makes_no_single_pass_request() {
     .await;
 }
 
+/// A pass-2 summary the model cut off at its output limit is incomplete: idle compaction never commits it.
+#[tokio::test(flavor = "current_thread")]
+async fn truncated_idle_pass2_summary_is_not_committed() {
+    with_compaction_test(async {
+        let (actor, server, _observed) = idle_actor(OVER_MIN_CHARS).await;
+        seed_note1(&actor).await;
+        let cut_off = fuigo_test_support::sse::chat_completion_script_exact(
+            &"Summary of prior work. ".repeat(40),
+            "test-model",
+        )
+        .into_iter()
+        .map(|mut event| {
+            event.data = event
+                .data
+                .replace("\"finish_reason\":\"stop\"", "\"finish_reason\":\"length\"");
+            event
+        })
+        .collect();
+        let truncated = server.expect_response(
+            "pass-2 cut off at the length limit",
+            InferenceRequestMatcher::auxiliary(InferenceEndpoint::ChatCompletions),
+            ScriptedResponse::sse(cut_off),
+        );
+        assert_eq!(actor.idle_compact().await, IdleCompactOutcome::Failed);
+        truncated.assert_satisfied();
+        assert!(!is_compacted(
+            &actor.chat_state_handle.get_conversation().await
+        ));
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn turn_during_pass1_skips_apply_and_keeps_note1() {
     with_compaction_test(async {
@@ -1348,6 +1380,7 @@ fn spawn_rewind(
         async move {
             actor
                 .handle_rewind(crate::session::RewindRequest {
+                    approved_conflicts: None,
                     target_prompt_index,
                     force: true,
                     mode,
@@ -1369,6 +1402,31 @@ async fn land_commit(chat: &fuigo_chat_state::ChatStateHandle) {
         is_compacted(&chat.get_conversation().await),
         "premise: the commit landed"
     );
+}
+
+/// A rewind replaces the conversation: a NOTE1 summarizing the discarded branch is dropped, so a replayed branch whose
+/// prefix reads the same can never be compacted with it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_conversation_rewind_drops_the_cached_note1() {
+    with_compaction_test(async {
+        let flow = rewind_flow(false).await;
+        let actor = &flow.actor;
+        assert!(
+            actor.compaction.prefire.has_cache(),
+            "premise: NOTE1 cached"
+        );
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            spawn_rewind(actor, 1, crate::session::RewindMode::All),
+        )
+        .await
+        .expect("the rewind ends")
+        .unwrap()
+        .unwrap();
+        assert!(response.success, "{response:?}");
+        assert!(!actor.compaction.prefire.has_cache());
+    })
+    .await;
 }
 
 /// REVIEW-2 (9): a compaction commit that lands between the snapshot a rewind planned from and the rewind's write (held
@@ -1519,6 +1577,7 @@ async fn a_rewind_holds_idle_work_off_until_it_ends_however_it_ends() {
         // Refused: a target the history does not have.
         let refused = actor
             .handle_rewind(crate::session::RewindRequest {
+                approved_conflicts: None,
                 target_prompt_index: 99,
                 force: true,
                 mode: crate::session::RewindMode::All,

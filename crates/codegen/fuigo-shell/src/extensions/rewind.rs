@@ -31,6 +31,8 @@ struct RewindSessionRequest {
     target_response_id: Option<String>,
     #[serde(default)]
     force: bool,
+    #[serde(default, alias = "approvedConflicts")]
+    approved_conflicts: Option<Vec<String>>,
     #[serde(default)]
     mode: Option<RewindMode>,
 }
@@ -71,6 +73,7 @@ async fn handle_execute(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
             request: RewindRequest {
                 target_prompt_index,
                 force: request.force,
+                approved_conflicts: request.approved_conflicts,
                 mode: request.mode.unwrap_or(RewindMode::All),
             },
             respond_to: tx,

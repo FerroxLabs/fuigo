@@ -355,6 +355,8 @@ mod tests {
         .await;
         assert_eq!(w, [("big".to_owned(), 872_000)].into_iter().collect());
         assert!(o.iter().all(|(_, t)| t.context_window.is_none()));
+        // Subscription rows keep the built reasoning summary (only API-key rows turn it off).
+        assert!(o.iter().all(|(_, t)| t.reasoning_summary.is_none()));
     }
 
     /// The writer keeps a reported size next to its id and drops a zero size.

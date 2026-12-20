@@ -85,6 +85,7 @@
 "crates/codegen/fuigo-shell/src/session/acp_session_impl/rewind.rs get_rewind_points session_dir 1" = "read-only"
 "crates/codegen/fuigo-shell/src/session/acp_session_impl/rewind.rs handle_rewind session_dir 1" = "read-only"
 "crates/codegen/fuigo-shell/src/session/acp_session_impl/rewind.rs plan_conversation_rewind session_dir 1" = "read-only"
+"crates/codegen/fuigo-shell/src/session/acp_session_impl/rewind.rs shell_read_store session_dir 1" = "read-only"
 "crates/codegen/fuigo-shell/src/session/acp_session_impl/rewind.rs shell_store session_dir 1" = "read-only"
 "crates/codegen/fuigo-shell/src/session/acp_session_impl/slash_exec.rs execute_builtin_slash_command session_dir 1" = "read-only"
 "crates/codegen/fuigo-shell/src/session/acp_session_impl/spawn.rs spawn_session_actor session_dir 1" = "read-only"

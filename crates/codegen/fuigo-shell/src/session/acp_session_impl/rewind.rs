@@ -431,14 +431,16 @@ impl SessionActor {
                 }
             }
             // Paths the shell domain restores whose newest after-state is a file tool's: today's content check.
+            // Raw bytes: a file that cannot be read (or is not UTF-8) is Unknown, never absent.
             for path in &shell.file_tool_baselines {
                 let abs = FlexiblePath::Absolute(cwd.join(path));
-                let current = self
-                    .tool_context
-                    .fs
-                    .try_read_to_string(&abs)
-                    .await
-                    .unwrap_or(None);
+                let Ok(current) = self.tool_context.fs.try_read_file(&abs).await else {
+                    conflicts.push(RewindConflictInfo {
+                        path: path.clone(),
+                        conflict_type: STATE_UNKNOWN.to_string(),
+                    });
+                    continue;
+                };
                 let after = all_points
                     .iter()
                     .rev()
@@ -447,9 +449,13 @@ impl SessionActor {
                             .iter()
                             .find(|(k, _)| session_key(k, cwd).as_deref() == Some(path))
                     })
-                    .and_then(|(_, s)| s.content.clone());
+                    .and_then(|(_, s)| s.content.clone())
+                    .map(String::into_bytes);
                 match conflict_kind(current.is_some(), after.is_some(), current == after) {
-                    None => clean_files.push(path.clone()),
+                    None => {
+                        shell.tool_expect.insert(path.clone(), after);
+                        clean_files.push(path.clone());
+                    }
                     Some(kind) => conflicts.push(RewindConflictInfo {
                         path: path.clone(),
                         conflict_type: kind.to_string(),
@@ -483,6 +489,54 @@ impl SessionActor {
                         unchecked: vec![],
                     });
                 }
+            }
+        }
+
+        // A path something else changed between two undone turns: the next turn started from bytes the earlier one did
+        // not leave, so restoring the earliest state would drop that change. A conflict even when it is clean now.
+        for path in &shell.discontinuous {
+            if let Some(i) = clean_files.iter().position(|c| c == path) {
+                clean_files.remove(i);
+                conflicts.push(RewindConflictInfo {
+                    path: path.clone(),
+                    conflict_type: "modified_externally".to_string(),
+                });
+            }
+        }
+        shell.clean = clean_files.iter().cloned().collect();
+
+        // An execute that names the conflicts it may overwrite (an empty list after a clean preview) overwrites no
+        // other: a file that changed since the preview stops the rewind here, before anything changes.
+        if request.force
+            && let Some(approved) = &request.approved_conflicts
+        {
+            let mut new: Vec<&str> = conflicts
+                .iter()
+                .map(|c| c.path.as_str())
+                .filter(|p| !approved.iter().any(|a| a == p))
+                .collect();
+            if !new.is_empty() {
+                new.sort();
+                new.dedup();
+                let error = format!(
+                    "Rewind to prompt #{target_index} was not started: {} changed after the rewind was previewed. \
+                     Nothing was changed; run the rewind again to review them.",
+                    new.join(", ")
+                );
+                return Ok(RewindResponse {
+                    success: false,
+                    target_prompt_index: target_index,
+                    mode,
+                    reverted_files: vec![],
+                    clean_files,
+                    conflicts,
+                    prompt_text: None,
+                    error: Some(error),
+                    context_tokens: None,
+                    not_restored: shell.not_restored,
+                    head_moved: shell.head_moved,
+                    unchecked,
+                });
             }
         }
 
@@ -653,6 +707,12 @@ impl SessionActor {
             // Shell-made changes from the start trees, in two phases around the file-tool reverts: deletes first (a
             // link a command made goes before any write below it), writes last. Both through held folder handles.
             let cwd = self.tool_context.cwd.as_path().to_path_buf();
+            // A delete target that was clean at the check above and changed since is left as it is.
+            let delete_paths: Vec<String> = shell.deletes.values().flatten().cloned().collect();
+            let moved = shell
+                .changed_since_check(&delete_paths, &self.tool_context.fs, &cwd)
+                .await;
+            shell.keep_changed(&moved);
             let mut shell_done = shell.restore(false).await;
             // Grok R4 M: a shell delete the restore kept (R-23) leaves what is below it as it is: a file-tool target
             // there is a not-restored line, as the preview's unknown conflict said, never a failure.
@@ -741,7 +801,7 @@ impl SessionActor {
                 }
             }
             // R-84 (1): the shell writes are staged too, and what they will leave is saved with the file-tool ones.
-            let shell_staged = shell.stage(true).await;
+            let mut shell_staged = shell.stage(true).await;
             let shell_planned: Vec<_> = shell_staged
                 .iter()
                 .filter_map(|(_, s)| s.as_ref().ok())
@@ -834,6 +894,21 @@ impl SessionActor {
                 .as_ref()
                 .err()
                 .map(|e| format!("what it leaves there could not be saved first ({e})"));
+            // A write target that was clean at the check above and changed since is not renamed over.
+            let write_paths: Vec<String> = shell_staged
+                .iter()
+                .flat_map(|(paths, _)| paths.iter().cloned())
+                .collect();
+            let moved = shell
+                .changed_since_check(&write_paths, &self.tool_context.fs, &cwd)
+                .await;
+            for (paths, staged) in &mut shell_staged {
+                if let Ok(staged) = staged {
+                    for path in paths.iter().filter(|p| moved.contains(*p)) {
+                        staged.refuse(path, snapshots::CHANGED_DURING_REWIND);
+                    }
+                }
+            }
             shell_done.extend(shell.commit(shell_staged, refused).await);
             let mut placed = HashSet::new();
             for (path, outcome) in shell_done {
@@ -1372,6 +1447,10 @@ impl SessionActor {
         // See rearm_failed_server_announcements for why connected fingerprints stay latched
         self.rearm_failed_server_announcements().await;
 
+        // A cached first-pass summary describes the conversation before the rewind, which a replayed branch can match
+        // by text alone.
+        self.abort_and_clear_prefire().await;
+
         // Append a RewindMarker to updates.jsonl so replay can handle a branched timeline (updates.jsonl is append-only)
         self.persist_fuigo_update_only(FuigoSessionUpdate::RewindMarker {
             target_prompt_index: target_index,
@@ -1651,6 +1730,11 @@ const TASK_LIST_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 /// The "Not restored" list in a response is capped; the result block caps its own display.
 const NOT_RESTORED_CAP: usize = 200;
 
+/// Test hook: the sessions that take shell snapshots as if the feature's default were on, one entry per session id so
+/// parallel tests do not share one. The config file and the environment still decide for every other session.
+#[cfg(test)]
+pub(crate) static SNAPSHOTS_ON: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Test hook: delays before a session's start pass (R8), one per session id so parallel tests do not share one.
 #[cfg(test)]
 pub(crate) static START_DELAY: std::sync::Mutex<Vec<(String, std::time::Duration)>> =
@@ -1865,8 +1949,16 @@ struct ShellRewindPlan {
     /// Paths an undone window changed or skipped (`""` = its whole scope): a file-tool revert below one that is now a
     /// link fails.
     touched: HashSet<String>,
-    /// Restore targets (either domain) whose newest after-state is a window's: its end blob, `None` = absent.
-    window_baselines: HashMap<String, Option<String>>,
+    /// Restore targets (either domain) whose newest after-state is a window's: its end mode and blob, `None` = absent.
+    window_baselines: HashMap<String, TreeEntry>,
+    /// Paths whose state at the start of an undone window differs from what the previous undone window that changed
+    /// them left, with no file-tool write in between: changed outside Fuigo between those turns.
+    discontinuous: HashSet<String>,
+    /// Shell targets in `file_tool_baselines` that were clean at the check: the bytes the file tool left (`None` =
+    /// absent).
+    tool_expect: HashMap<String, Option<Vec<u8>>>,
+    /// Paths found clean at the check, the only ones checked again right before they are deleted or written.
+    clean: HashSet<String>,
     /// Shell restore targets whose newest after-state is a file tool's: today's content check.
     file_tool_baselines: Vec<String>,
     /// Paths an undone window changed without vouching for them (R-65 (2)): its start was Unknown, or it skipped the
@@ -1900,13 +1992,16 @@ impl ShellRewindPlan {
         let now = store.hash_current(&paths).await?;
         let (mut clean, mut conflicts) = (Vec::new(), Vec::new());
         for (path, current) in paths.into_iter().zip(now) {
-            let after = self.window_baselines[&path].as_deref();
+            let after = self.window_baselines[&path].as_ref();
             let kind = match &current {
                 PathState::Unknown => Some(STATE_UNKNOWN),
                 PathState::Absent => conflict_kind(false, after.is_some(), after.is_none()),
-                PathState::Present(id) => {
-                    conflict_kind(true, after.is_some(), after == Some(id.as_str()))
-                }
+                // The mode too: an executable bit set outside Fuigo is a change.
+                PathState::Present(mode, id) => conflict_kind(
+                    true,
+                    after.is_some(),
+                    after.is_some_and(|(m, b)| m == mode && b == id),
+                ),
             };
             match kind {
                 None => clean.push(path),
@@ -1918,6 +2013,67 @@ impl ShellRewindPlan {
         }
         conflicts.extend(unknown);
         Ok((clean, conflicts))
+    }
+
+    /// Among `paths`, the ones found clean at the check that no longer hold what they held then (any error counts as
+    /// changed).
+    async fn changed_since_check(
+        &self,
+        paths: &[String],
+        fs: &fuigo_workspace::file_system::AsyncFsWrapper,
+        cwd: &std::path::Path,
+    ) -> HashSet<String> {
+        let mut changed = HashSet::new();
+        let Some(store) = &self.store else {
+            return changed;
+        };
+        let blobs: Vec<String> = paths
+            .iter()
+            .filter(|p| self.clean.contains(*p) && self.window_baselines.contains_key(*p))
+            .cloned()
+            .collect();
+        match store.hash_current(&blobs).await {
+            Ok(now) => {
+                for (path, now) in blobs.into_iter().zip(now) {
+                    let same = match (&now, &self.window_baselines[&path]) {
+                        (PathState::Absent, None) => true,
+                        (PathState::Present(mode, id), Some((m, b))) => mode == m && id == b,
+                        _ => false,
+                    };
+                    if !same {
+                        changed.insert(path);
+                    }
+                }
+            }
+            Err(_) => changed.extend(blobs),
+        }
+        for path in paths.iter().filter(|p| self.clean.contains(*p)) {
+            let Some(expect) = self.tool_expect.get(path) else {
+                continue;
+            };
+            let abs = FlexiblePath::Absolute(cwd.join(path));
+            if fs.try_read_file(&abs).await.ok().as_ref() != Some(expect) {
+                changed.insert(path.clone());
+            }
+        }
+        changed
+    }
+
+    /// Take the delete targets in `changed` out of the plan: each is a not-restored line.
+    fn keep_changed(&mut self, changed: &HashSet<String>) {
+        if changed.is_empty() {
+            return;
+        }
+        for paths in self.deletes.values_mut() {
+            paths.retain(|p| !changed.contains(p));
+        }
+        let mut changed: Vec<&String> = changed.iter().collect();
+        changed.sort();
+        self.not_restored
+            .extend(changed.into_iter().map(|path| NotRestoredFile {
+                path: path.clone(),
+                reason: snapshots::CHANGED_DURING_REWIND.to_owned(),
+            }));
     }
 
     /// R-42 (2): a file-tool target whose path no longer holds what the tool's newest write left is not written or
@@ -2036,7 +2192,9 @@ impl ShellRewindPlan {
                         match r {
                             Err(_)
                                 if cause.as_deref().is_some_and(|c| {
-                                    c == snapshots::BEFORE_WINDOW || c == snapshots::NOW_A_FOLDER
+                                    c == snapshots::BEFORE_WINDOW
+                                        || c == snapshots::NOW_A_FOLDER
+                                        || c == snapshots::CHANGED_DURING_REWIND
                                 }) =>
                             {
                                 kept.push(NotRestoredFile {
@@ -2062,6 +2220,9 @@ impl ShellRewindPlan {
         out
     }
 }
+
+/// A path's git mode and blob in a snapshot tree; `None` = absent.
+type TreeEntry = Option<(u32, String)>;
 
 /// One window's planned paths and their staged restore.
 type StagedShell = (Vec<String>, anyhow::Result<snapshots::StagedRestore>);
@@ -2101,7 +2262,15 @@ impl SessionActor {
         let feature = crate::agent::config::Feature::RewindShellSnapshots;
         let sources = cfg.feature_sources(feature);
         let explicit = sources.pin.is_some() || sources.env.is_some() || sources.config.is_some();
-        if !feature.resolve(sources).value {
+        let on = feature.resolve(sources).value;
+        #[cfg(test)]
+        let on = on
+            || SNAPSHOTS_ON
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|id| id.as_str() == &*self.session_info.id.0);
+        if !on {
             Some(DisabledReason::FeatureOff)
         } else if self.attach_non_interactive.get() && !explicit {
             Some(DisabledReason::Headless)
@@ -2132,6 +2301,21 @@ impl SessionActor {
         }
         s.store = Some(opened.clone());
         opened
+    }
+
+    /// The store to read windows a prompt already recorded. The feature switch (and its headless default) only stops
+    /// new snapshots: a session that took some while it was on still reads them to rewind. Opened per call and never
+    /// cached, so no new snapshot is taken.
+    async fn shell_read_store(&self) -> Result<Arc<ShellSnapshotStore>, DisabledReason> {
+        match self.shell_store().await {
+            Err(DisabledReason::FeatureOff | DisabledReason::Headless) => ShellSnapshotStore::open(
+                &crate::session::persistence::session_dir(&self.session_info),
+                self.tool_context.cwd.as_path(),
+            )
+            .await
+            .map(Arc::new),
+            other => other,
+        }
     }
 
     /// Prompt start (F3 §3.3): clear the flag and spawn the start pass, concurrent with prompt assembly and the first
@@ -2416,7 +2600,7 @@ impl SessionActor {
         if metas.iter().all(|m| m.num_shell_windows == 0) {
             return counts;
         }
-        let Ok(store) = self.shell_store().await else {
+        let Ok(store) = self.shell_read_store().await else {
             return counts;
         };
         for meta in metas.iter().filter(|m| m.num_shell_windows > 0) {
@@ -2465,7 +2649,7 @@ impl SessionActor {
             return Ok(plan);
         }
         windows.sort_by_key(|w| w.started_at);
-        let store = self.shell_store().await.map_err(|reason| {
+        let store = self.shell_read_store().await.map_err(|reason| {
             format!(
                 "its shell snapshots cannot be read here ({})",
                 shell_off_text(reason)
@@ -2475,9 +2659,20 @@ impl SessionActor {
 
         let mut earliest: HashMap<String, (chrono::DateTime<chrono::Utc>, Earliest)> =
             HashMap::new();
-        // Path -> (when, window end blob or `None` for a file tool's after-state).
-        let mut newest: HashMap<String, (chrono::DateTime<chrono::Utc>, Option<Option<String>>)> =
+        // Path -> (when, window end mode and blob or `None` for a file tool's after-state).
+        let mut newest: HashMap<String, (chrono::DateTime<chrono::Utc>, Option<TreeEntry>)> =
             HashMap::new();
+        // Path -> (when, what the latest undone window that changed it left there).
+        let mut left: HashMap<String, (chrono::DateTime<chrono::Utc>, TreeEntry)> = HashMap::new();
+        // When each file-tool write left its after-state, per session path.
+        let mut tool_writes: HashMap<String, Vec<chrono::DateTime<chrono::Utc>>> = HashMap::new();
+        for point in all_points {
+            for (path, snap) in &point.after_snapshots {
+                if let Some(key) = session_key(path, cwd) {
+                    tool_writes.entry(key).or_default().push(snap.captured_at);
+                }
+            }
+        }
         // Path -> its earliest skip or Unknown start in an undone window (`""` = a whole scope).
         let mut skipped: HashMap<String, (chrono::DateTime<chrono::Utc>, SkipReason)> =
             HashMap::new();
@@ -2526,7 +2721,15 @@ impl SessionActor {
                 });
                 if c.unknown.is_some() || skipped_here {
                     plan.unknown_seen.insert(c.path.clone());
+                } else if let Some((left_at, left_state)) = left.get(&c.path)
+                    && *left_state != c.before
+                    && !tool_writes
+                        .get(&c.path)
+                        .is_some_and(|at| at.iter().any(|t| *left_at <= *t && *t <= w.started_at))
+                {
+                    plan.discontinuous.insert(c.path.clone());
                 }
+                left.insert(c.path.clone(), (ended_at, c.after.clone()));
                 if let Some(reason) = c.unknown {
                     skipped
                         .entry(c.path.clone())
@@ -2536,7 +2739,7 @@ impl SessionActor {
                     w.started_at,
                     Earliest::Tree(w.start_tree.clone(), w.started_at),
                 ));
-                let after = c.after.map(|(_, id)| id);
+                let after = c.after;
                 match newest.get(&c.path) {
                     Some((at, _)) if *at > ended_at => {}
                     _ => {
@@ -2642,6 +2845,7 @@ impl SessionActor {
             }
         }
         // Writes and deletes run in separate phases around the file-tool reverts.
+        let mut blobs: Vec<(String, String)> = Vec::new();
         for (key, mut paths) in restores {
             paths.sort();
             let held = store
@@ -2649,13 +2853,25 @@ impl SessionActor {
                 .await
                 .map_err(|e| format!("a turn's shell snapshot cannot be read ({e:#})"))?;
             for (path, entry) in paths.into_iter().zip(held) {
-                let phase = if entry.is_some() {
+                let phase = if let Some((_, blob)) = entry {
+                    blobs.push((path.clone(), blob));
                     &mut plan.writes
                 } else {
                     &mut plan.deletes
                 };
                 phase.entry(key.clone()).or_default().push(path);
             }
+        }
+        // Every saved copy a write needs is checked before anything is deleted: a copy gone from the object store
+        // (pruned by git maintenance) would otherwise be found only after the deletes ran.
+        let missing = store
+            .missing_objects(blobs.iter().map(|(_, b)| b.as_str()))
+            .await
+            .map_err(|e| format!("a turn's shell snapshot cannot be read ({e:#})"))?;
+        if let Some((path, _)) = blobs.iter().find(|(_, b)| missing.contains(b)) {
+            return Err(format!(
+                "the saved copy of {path} from before those turns is gone from the snapshot store"
+            ));
         }
         let shell_keys: HashSet<&String> = plan
             .writes

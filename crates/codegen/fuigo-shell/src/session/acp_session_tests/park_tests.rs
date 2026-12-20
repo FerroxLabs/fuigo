@@ -947,6 +947,38 @@ async fn spawn_loop(
     cmd_tx
 }
 
+/// Waits (bounded) until the fire row is queued, asserting at every poll that no turn has started, then keeps
+/// watching for a short settle window so "never starts while Unparking" is still proved once the row is queued.
+async fn wait_queued_and_settle(actor: &SessionActor) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut settle_until = None;
+    loop {
+        {
+            let state = actor.state.lock().await;
+            assert!(
+                state.running_task.is_none(),
+                "a fire started a turn while its session or root was Unparking"
+            );
+            if state.pending_inputs.len() == 1 {
+                settle_until.get_or_insert(
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(200),
+                );
+            } else if settle_until.is_some() {
+                panic!("the fire row is kept queued");
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if settle_until.is_some_and(|t| now >= t) {
+            return;
+        }
+        assert!(
+            settle_until.is_some() || now < deadline,
+            "the fire row is kept queued"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// A scheduled fire reaching the actor while the session is `Unparking` is queued: it does not remove the entry
 /// and starts no turn. When the client prompt's unpark finishes (here by the guard path, as for a cancelled
 /// prompt) the queued fire starts.
@@ -966,20 +998,12 @@ async fn a_scheduled_fire_during_unparking_neither_finishes_the_unpark_nor_start
             assert!(quiesce::begin_implicit_unpark(&id, p.op).is_some());
             let (cmd, _rx) = fire_prompt("scheduler-fired-root-1");
             cmd_tx.send(cmd).expect("loop receiving");
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            wait_queued_and_settle(&actor).await;
             assert_eq!(
                 quiesce::entry(&id).map(|e| e.phase),
                 Some(quiesce::ParkPhase::Unparking),
                 "the fire finished the un-park"
             );
-            {
-                let state = actor.state.lock().await;
-                assert!(
-                    state.running_task.is_none(),
-                    "the fire's turn started while the session was Unparking"
-                );
-                assert_eq!(state.pending_inputs.len(), 1, "the fire row is kept queued");
-            }
             assert!(quiesce::finish_unpark(&id, p.op));
             assert!(
                 wait_running(&actor).await,
@@ -1009,15 +1033,7 @@ async fn a_scheduled_fire_on_a_child_of_an_unparking_root_waits_for_the_entry_to
             assert!(quiesce::begin_implicit_unpark(&root, p.op).is_some());
             let (cmd, _rx) = fire_prompt("scheduler-fired-child-1");
             cmd_tx.send(cmd).expect("loop receiving");
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-            {
-                let state = actor.state.lock().await;
-                assert!(
-                    state.running_task.is_none(),
-                    "a child fire started a turn under an Unparking root"
-                );
-                assert_eq!(state.pending_inputs.len(), 1, "the fire row is kept queued");
-            }
+            wait_queued_and_settle(&actor).await;
             assert!(quiesce::finish_unpark(&root, p.op));
             assert!(
                 wait_running(&actor).await,

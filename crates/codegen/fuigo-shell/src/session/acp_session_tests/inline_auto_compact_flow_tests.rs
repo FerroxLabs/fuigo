@@ -1644,3 +1644,54 @@ async fn r68_a_non_user_session_sharing_a_pair_with_a_user_row_takes_a_lower_hea
         })
         .await;
 }
+
+/// A live effort change to a tier with its own window (Flux Auto's reasoning tier) resizes the session, a later
+/// header keeps that tier's window, and a change back returns to the parent row's window.
+#[tokio::test(flavor = "current_thread")]
+async fn an_effort_change_to_a_tier_with_its_own_window_resizes_the_session() {
+    use crate::agent::config::{EndpointsConfig, ModelEntry, ModelVariant};
+    use fuigo_sampling_types::ReasoningEffort;
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let base = "https://gw.example.com/v1";
+            let actor = std::sync::Arc::new(r54_actor("flux-auto", base, None).await);
+            let mut entry = ModelEntry::fallback("flux-auto", &EndpointsConfig::default());
+            entry.info.base_url = base.into();
+            entry.info.context_window = nz(129_024);
+            entry.info.window_unknown = false;
+            entry.info.supports_reasoning_effort = true;
+            entry.info.variants = vec![
+                ModelVariant {
+                    effort: ReasoningEffort::Medium,
+                    model_id: "flux-standard".into(),
+                    context_window: None,
+                },
+                ModelVariant {
+                    effort: ReasoningEffort::High,
+                    model_id: "flux-reasoning".into(),
+                    context_window: Some(nz(500_000)),
+                },
+            ];
+            actor.models_manager.insert_test_entry("flux-auto", entry);
+            let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            cfg.context_window = nz(129_024);
+            actor.chat_state_handle.update_sampling_config(cfg);
+            let now = || async {
+                let cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+                (cfg.model, cfg.context_window.get())
+            };
+            actor
+                .handle_set_reasoning_effort(ReasoningEffort::High, false)
+                .await
+                .unwrap();
+            assert_eq!(now().await, ("flux-reasoning".to_owned(), 500_000));
+            assert_eq!(r54_after_header(&actor, 1_000_000).await, 500_000);
+            actor
+                .handle_set_reasoning_effort(ReasoningEffort::Medium, false)
+                .await
+                .unwrap();
+            assert_eq!(now().await, ("flux-standard".to_owned(), 129_024));
+        })
+        .await;
+}

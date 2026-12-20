@@ -289,6 +289,7 @@ pub(super) fn dispatch_rewind_conflict(app: &mut AppView, choice: ConflictChoice
     let Some(RewindPhase::Conflicts {
         target_prompt_index,
         scope,
+        conflicts,
         ..
     }) = agent.rewind_state.as_ref().map(|s| s.phase.clone())
     else {
@@ -303,7 +304,16 @@ pub(super) fn dispatch_rewind_conflict(app: &mut AppView, choice: ConflictChoice
         ConflictChoice::Cancel => dispatch_rewind_dismiss(app),
         ConflictChoice::Overwrite => {
             let draft = agent.rewind_state.take().and_then(|s| s.stashed_draft);
-            start_forced(agent, id, target_prompt_index, anchor, draft, scope)
+            let approved = conflicts.into_iter().map(|c| c.path).collect();
+            start_forced(
+                agent,
+                id,
+                target_prompt_index,
+                anchor,
+                draft,
+                scope,
+                approved,
+            )
         }
         ConflictChoice::KeepFiles => {
             let draft = agent.rewind_state.take().and_then(|s| s.stashed_draft);
@@ -314,6 +324,7 @@ pub(super) fn dispatch_rewind_conflict(app: &mut AppView, choice: ConflictChoice
                 anchor,
                 draft,
                 RewindScope::ConversationOnly,
+                vec![],
             )
         }
     }
@@ -368,7 +379,7 @@ fn enter_executing(
     // A conversation-only rewind touches no file, so there is nothing to preview. Anything that restores files
     // is a dry run first: the engine lists the files and any that were changed outside Fuigo (never overwritten unasked).
     if scope == RewindScope::ConversationOnly {
-        return start_forced(agent, agent_id, target, anchor, draft, scope);
+        return start_forced(agent, agent_id, target, anchor, draft, scope, vec![]);
     }
     let Some(session_id) = agent.session.session_id.clone() else {
         if let Some(d) = draft {
@@ -393,10 +404,12 @@ fn enter_executing(
         target_prompt_index: target,
         mode: scope,
         force: false,
+        approved: vec![],
     }]
 }
 
-/// Execute for real (`force: true`).
+/// Execute for real (`force: true`), overwriting only the conflicts in `approved` (the ones the user chose to overwrite;
+/// none after a clean preview), so a file changed since the preview stops the rewind.
 fn start_forced(
     agent: &mut crate::app::agent_view::AgentView,
     agent_id: AgentId,
@@ -404,6 +417,7 @@ fn start_forced(
     anchor: usize,
     draft: Option<StashedPrompt>,
     scope: RewindScope,
+    approved: Vec<String>,
 ) -> Vec<Effect> {
     let Some(session_id) = agent.session.session_id.clone() else {
         if let Some(d) = draft {
@@ -427,6 +441,7 @@ fn start_forced(
         target_prompt_index: target,
         mode: scope,
         force: true,
+        approved,
     }]
 }
 
@@ -575,7 +590,15 @@ pub(super) fn dispatch_rewind_success(
             });
             return vec![];
         }
-        return start_forced(agent, agent_id, target_prompt_index, anchor, draft, scope);
+        return start_forced(
+            agent,
+            agent_id,
+            target_prompt_index,
+            anchor,
+            draft,
+            scope,
+            vec![],
+        );
     }
 
     if !response.success {

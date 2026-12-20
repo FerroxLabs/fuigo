@@ -1,5 +1,7 @@
 # Remote Control from a Phone
 
+> **Not available in this release.** Phone remote control is not available in this release. It is built but not switched on yet, and it arrives in a later release once its service is live. The commands and settings below do not work yet.
+
 Remote control lets a phone signed in to your Murage account follow the sessions of this computer, answer a single
 permission request, send a prompt and start or stop a turn while you are away from the keyboard. It is off by
 default. If you never turn it on, Fuigo makes no connection, writes no file and shows nothing new apart from the

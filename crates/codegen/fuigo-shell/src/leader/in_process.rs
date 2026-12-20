@@ -30,7 +30,7 @@ pub fn spawn_agent(
         let agent = MvpAgent::new(GatewaySender::new(gateway_tx), &config, auth_manager, None)
             .expect("valid agent config");
         let park_hold = agent.park_hold.clone();
-        let (conn, handle_io) = crate::agent::credential_scrub::agent_side_connection(
+        let (conn, handle_io) = crate::agent::credential_scrub::leader_agent_side_connection(
             agent,
             agent_out_write.compat_write(),
             agent_in_read.compat(),

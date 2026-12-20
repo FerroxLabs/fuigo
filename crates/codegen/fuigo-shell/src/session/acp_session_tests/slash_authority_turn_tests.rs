@@ -1248,6 +1248,112 @@ async fn r3_cron_fire_with_an_issued_ticket_is_recorded_as_scheduler_fired() {
         .await;
 }
 
+/// A foreground file fire's paths and its run's end go to the scheduled turn its fire queued, never to a user prompt that
+/// was already queued ahead of it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_user_turn_queued_before_a_file_fire_leaves_the_fire_to_its_scheduled_turn() {
+    use fuigo_tools::implementations::fuigo_build::scheduler::types::{
+        SchedulerCommand, SchedulerHandle,
+    };
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let server = MockInferenceServer::start()
+                .await
+                .expect("mock inference server");
+            for _ in 0..3 {
+                server.enqueue_response(
+                    "/v1/responses",
+                    ScriptedResponse::sse(responses_api_script_exact("handled", "test")),
+                );
+            }
+            let (actor, _hook_rx, _user_chunk_rx, _policy_recorder) = actor_with_sampler(
+                &server,
+                Arc::new(RecordingTerminal {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                }),
+            )
+            .await;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            actor.scheduler_handle_live.set(Some(SchedulerHandle(tx)));
+            actor
+                .queue_changed_files_reminder(
+                    super::reminders::changed_files_reminder(&["src/a.rs".into()]),
+                    Some(("edits".into(), "check".into())),
+                )
+                .await;
+            // Another file task's fire, queued with it: its paths and its run belong to its own turn.
+            actor
+                .queue_changed_files_reminder(
+                    super::reminders::changed_files_reminder(&["src/b.rs".into()]),
+                    Some(("lint".into(), "run the linter".into())),
+                )
+                .await;
+            let changed_files = |actor: Arc<SessionActor>| async move {
+                actor
+                    .chat_state_handle
+                    .get_conversation()
+                    .await
+                    .iter()
+                    .filter(|item| item.text_content().contains("<changed_files>"))
+                    .count()
+            };
+            let ended = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<SchedulerCommand>| {
+                std::iter::from_fn(|| rx.try_recv().ok())
+                    .filter_map(|command| match command {
+                        SchedulerCommand::FileRunEnded { task_id } => Some(task_id),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut user = runtime_request("an unrelated question");
+            user.prompt_id = "user-prompt-before-the-fire".into();
+            user.input_origin = InputOrigin::new(PromptOrigin::User);
+            run_parent_turn(&actor, user).await.expect("user turn runs");
+            assert_eq!(
+                changed_files(actor.clone()).await,
+                0,
+                "the user's turn gets no paths"
+            );
+            assert!(
+                ended(&mut rx).is_empty(),
+                "the user's turn does not end the run"
+            );
+            let scheduled = |text: &str, id: &str| {
+                let fire_blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(text))];
+                let prompt_id = format!("scheduler-fired-{id}");
+                let origin = crate::session::cron_fire_tickets::client_prompt_origin(
+                    "file-fire-session",
+                    &prompt_id,
+                    &fire_blocks,
+                );
+                let mut request = runtime_request(text);
+                request.prompt_id = prompt_id;
+                request.input_origin = InputOrigin::new(origin);
+                request
+            };
+            run_parent_turn(&actor, scheduled("check", "file-fire"))
+                .await
+                .expect("scheduled turn runs");
+            assert_eq!(
+                changed_files(actor.clone()).await,
+                1,
+                "the scheduled turn gets its own task's paths only"
+            );
+            assert_eq!(
+                ended(&mut rx),
+                ["edits"],
+                "the scheduled turn ends its own task's run only"
+            );
+            run_parent_turn(&actor, scheduled("run the linter", "lint-fire"))
+                .await
+                .expect("the other task's turn runs");
+            assert_eq!(changed_files(actor.clone()).await, 2);
+            assert_eq!(ended(&mut rx), ["lint"]);
+        })
+        .await;
+}
+
 // ---- Subagent task prompt (written by the parent MODEL, delivered to the child as `PromptOrigin::SubagentTask`) ----
 //
 // `task_origin()` is the origin `agent/subagent/attempt_runner.rs` stamps on the child's initial prompt. Before the fix that

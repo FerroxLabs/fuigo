@@ -623,8 +623,8 @@ impl AgentView {
         let Some(selected) = items.get(state.selected) else {
             return false;
         };
-        let name = selected.match_text.clone();
-        let Some(route_items) =
+        let name = selected.insert_text.trim().to_owned();
+        let Some((query, route_items)) =
             crate::slash::commands::model::route_items_for(&self.session.models, &name)
         else {
             return false;
@@ -637,7 +637,7 @@ impl AgentView {
             ..
         }) = self.active_modal.as_mut()
         {
-            *args_query = format!("{name} via ");
+            *args_query = query;
             *items = route_items.clone();
             *original_items = route_items;
             *state = crate::views::picker::PickerState::input_active();
@@ -2021,6 +2021,7 @@ impl AgentView {
             {
                 // Arg picker: ModalWindow chrome and picker content
                 let title = match command.as_str() {
+                    "model" | "m" if args_query.contains(" via") => "Pick a route",
                     "model" | "m" if !args_query.is_empty() => "Pick reasoning effort",
                     "model" | "m" => "Pick model",
                     "theme" | "t" => "Pick theme",
@@ -2039,7 +2040,7 @@ impl AgentView {
                             fields: &[],
                             description_lines: &[],
                             summary_lines: &[],
-                            dimmed: false,
+                            dimmed: crate::slash::commands::model::is_unavailable_route(item),
                             indent: 0,
                             badge: "",
                             badge_color: None,
@@ -2050,16 +2051,18 @@ impl AgentView {
                 let compact = self.scrollback.appearance().prompt.compact;
                 // Surface `i search` in the footer when vim nav mode is active.
                 mw::push_vim_nav_search_hint(&mut picker_shortcuts, state.search_active);
+                // Model rows carry their routes beside the name: give them the width to show them.
+                let model_rows = matches!(command.as_str(), "model" | "m");
                 let modal_config = ModalWindowConfig {
                     title,
                     tabs: None,
                     shortcuts: &picker_shortcuts,
                     sizing: ModalSizing {
-                        width_pct: 0.50,
-                        max_width: 80,
+                        width_pct: if model_rows { 1.0 } else { 0.50 },
+                        max_width: if model_rows { 110 } else { 80 },
                         min_width: 44,
                         v_margin: 4,
-                        h_pad: 2,
+                        h_pad: if model_rows { 1 } else { 2 },
                         v_pad: 1,
                         footer_lines: 2,
                     }
@@ -3522,8 +3525,8 @@ mod model_routes_picker_tests {
         )
     }
 
-    fn route(key: &str, word: &str, badge: &str, reason: &str) -> serde_json::Value {
-        serde_json::json!({ "key": key, "label": word, "badge": badge, "reason": reason, "word": word, "ready": true })
+    fn route(key: &str, word: &str, label: &str, badge: &str, reason: &str) -> serde_json::Value {
+        serde_json::json!({ "key": key, "label": label, "badge": badge, "reason": reason, "word": word, "ready": true })
     }
 
     /// A model with three routes and one with one route.
@@ -3533,9 +3536,9 @@ mod model_routes_picker_tests {
                 "grok-4.7",
                 "Grok 4.7",
                 serde_json::json!({ "routes": [
-                    route("grok-4.7", "flux", "via Flux Router", "via Flux Router: $2.5 in / $10 out per 1M tokens"),
-                    route("xai/grok-4.7", "grok", "included in your Grok subscription", "included in your Grok subscription: no per-token charge"),
-                    route("xai-key/grok-4.7", "xai", "your xAI key", "billed to your xAI key"),
+                    route("grok-4.7", "flux", "Flux Router", "via Flux Router", "via Flux Router: $2.5 in / $10 out per 1M tokens"),
+                    route("xai/grok-4.7", "grok", "Grok subscription", "included in your Grok subscription", "included in your Grok subscription: no per-token charge"),
+                    route("xai-key/grok-4.7", "xai", "xAI key from XAI_API_KEY", "your xAI key", "billed to your xAI key"),
                 ]}),
             ),
             model(
@@ -3599,7 +3602,7 @@ mod model_routes_picker_tests {
     }
 
     #[test]
-    fn right_arrow_and_tab_open_the_routes_each_with_a_reason() {
+    fn right_arrow_and_tab_open_the_routes_each_saying_what_it_means() {
         for code in [KeyCode::Right, KeyCode::Tab] {
             let (mut agent, registry) = open_picker();
             let (query, list) = rows(&agent);
@@ -3612,15 +3615,18 @@ mod model_routes_picker_tests {
             assert_eq!(
                 list[0],
                 (
-                    "via Flux Router".into(),
-                    "via Flux Router: $2.5 in / $10 out per 1M tokens".into()
+                    "FluxRouter".into(),
+                    "$2.5 in / $10 out per 1M tokens".into()
                 )
             );
             assert_eq!(
-                list[1].1,
-                "included in your Grok subscription: no per-token charge"
+                list[1],
+                (
+                    "Grok subscription (no per-token charge)".into(),
+                    String::new()
+                )
             );
-            assert_eq!(list[2].0, "your xAI key");
+            assert_eq!(list[2].0, "xAI key (billed, from XAI_API_KEY)");
         }
     }
 
@@ -3669,14 +3675,8 @@ mod model_routes_picker_tests {
                 .map(|r| (r.display.clone(), r.description.clone()))
                 .collect();
             assert_eq!(rows.len(), 3, "{rows:?}");
-            assert_eq!(
-                rows[0].1,
-                "via Flux Router: $2.5 in / $10 out per 1M tokens"
-            );
-            assert_eq!(
-                rows[1].1,
-                "included in your Grok subscription: no per-token charge"
-            );
+            assert_eq!(rows[0].1, "$2.5 in / $10 out per 1M tokens");
+            assert_eq!(rows[1].0, "Grok subscription (no per-token charge)");
         }
     }
 
@@ -3688,5 +3688,235 @@ mod model_routes_picker_tests {
         let (query, list) = rows(&agent);
         assert_eq!(query, "", "still the model list");
         assert_eq!(list.len(), 2);
+    }
+
+    fn screen(buf: &ratatui::buffer::Buffer) -> Vec<String> {
+        let area = buf.area;
+        (area.y..area.bottom())
+            .map(|y| {
+                (area.x..area.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn owner_agent(flux_signed_in: bool) -> crate::app::agent_view::AgentView {
+        let mut agent = make_agent();
+        agent.session.models =
+            crate::slash::commands::model::fixtures::owner_models(flux_signed_in);
+        agent
+    }
+
+    /// The typed `/model 6.2` dropdown, drawn by its real renderer at 80 and 120 columns: the
+    /// gpt-6.2-astra row shows every route on the row itself.
+    #[test]
+    fn typed_dropdown_rows_show_every_route_at_80_and_120_columns() {
+        let _theme = crate::theme::cache::pin_theme();
+        for (cols, signed_in) in [(80u16, false), (120, false), (80, true), (120, true)] {
+            let mut agent = owner_agent(signed_in);
+            agent.active_pane = crate::views::agent::ActivePane::Prompt;
+            agent.prompt.set_text("/model 6.2");
+            agent.prompt.set_cursor("/model 6.2".len());
+            agent.prompt.refresh_slash(&agent.session.models);
+            let snap = agent.prompt.slash_snapshot();
+            let width = crate::app::agent_view::dropdown_items_width(ratatui::layout::Rect::new(
+                0, 0, cols, 1,
+            ));
+            let area = ratatui::layout::Rect::new(0, 0, width, 8);
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            crate::views::slash_dropdown::render_dropdown(
+                &mut buf,
+                area,
+                &snap,
+                None,
+                &crate::theme::Theme::current(),
+            );
+            let lines = screen(&buf);
+            let row = lines
+                .iter()
+                .find(|l| l.contains("gpt-6.2-astra (current)"))
+                .unwrap_or_else(|| panic!("{cols} cols: {lines:#?}"));
+            let routes: &[&str] = if signed_in {
+                &["Sub.", "OpenAI", "OpenRouter", "FluxRouter", "\u{2192}"]
+            } else {
+                &["Subscription", "OpenAI", "OpenRouter", "\u{2192} more"]
+            };
+            for route in routes {
+                assert!(row.contains(route), "{cols} cols, {route}: {row:?}");
+            }
+            assert!(!row.contains('\u{2026}'), "{cols} cols, cut off: {row:?}");
+            eprintln!(
+                "{cols} cols, flux signed in {signed_in}: {}",
+                row.trim_end()
+            );
+        }
+    }
+
+    /// Right on that row: the input names the model alone, and the routes say what each one is.
+    #[test]
+    fn typed_route_step_names_the_model_alone() {
+        let mut agent = owner_agent(false);
+        agent.active_pane = crate::views::agent::ActivePane::Prompt;
+        agent.prompt.set_text("/model gpt-6.2-astra");
+        agent.prompt.set_cursor("/model gpt-6.2-astra".len());
+        agent.prompt.refresh_slash(&agent.session.models);
+        let _ =
+            agent.handle_prompt_key_for_test(&KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(agent.prompt.text(), "/model gpt-6.2-astra via ");
+        let shown: Vec<String> = agent
+            .prompt
+            .slash_snapshot()
+            .matches
+            .iter()
+            .map(|r| r.display.clone())
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "ChatGPT subscription (no per-token charge)",
+                "OpenAI key (billed, from OPENAI_API_KEY)",
+                "OpenRouter key (billed, from OPENROUTER_API_KEY)",
+            ]
+        );
+    }
+
+    fn open_owner_modal() -> (crate::app::agent_view::AgentView, ActionRegistry) {
+        open_owner_modal_signed_in(false)
+    }
+
+    fn open_owner_modal_signed_in(
+        flux_signed_in: bool,
+    ) -> (crate::app::agent_view::AgentView, ActionRegistry) {
+        let registry = ActionRegistry::defaults();
+        let mut agent = owner_agent(flux_signed_in);
+        let items = {
+            let ctx = agent.prompt.slash_controller.app_ctx(&agent.session.models);
+            agent
+                .prompt
+                .slash_controller
+                .registry()
+                .get("model")
+                .unwrap()
+                .suggest_args(&ctx, "")
+                .unwrap()
+        };
+        agent.active_modal = Some(ActiveModal::ArgPicker {
+            command: "model".into(),
+            args_query: String::new(),
+            items: items.clone(),
+            original_items: items,
+            state: crate::views::picker::PickerState::input_active(),
+            previous_palette: None,
+            window: crate::views::modal_window::ModalWindowState::new(),
+        });
+        (agent, registry)
+    }
+
+    fn draw(agent: &mut crate::app::agent_view::AgentView, cols: u16) -> Vec<String> {
+        let area = ratatui::layout::Rect::new(0, 0, cols, 24);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        agent.draw_active_modal(area, &mut buf, crate::theme::Theme::current(), false);
+        screen(&buf)
+    }
+
+    /// The `/model` picker window, drawn at 80 and 120 columns: routes on the row, not cut off.
+    #[test]
+    fn picker_rows_show_every_route_at_80_and_120_columns() {
+        let _theme = crate::theme::cache::pin_theme();
+        for (cols, signed_in) in [(80u16, false), (120, false), (80, true), (120, true)] {
+            let (mut agent, _) = open_owner_modal_signed_in(signed_in);
+            let lines = draw(&mut agent, cols);
+            let row = lines
+                .iter()
+                .find(|l| l.contains("gpt-6.2-astra (current)"))
+                .unwrap_or_else(|| panic!("{cols} cols: {lines:#?}"));
+            let routes: &[&str] = if signed_in {
+                &["Sub.", "OpenAI", "OpenRouter", "FluxRouter", "\u{2192}"]
+            } else {
+                &["Subscription", "OpenAI", "OpenRouter", "\u{2192} more"]
+            };
+            for route in routes {
+                assert!(row.contains(route), "{cols} cols, {route}: {row:?}");
+            }
+            assert!(!row.contains('\u{2026}'), "{cols} cols, cut off: {row:?}");
+            let gpt5 = lines.iter().find(|l| l.contains("gpt-5 ")).unwrap();
+            let flux = if signed_in {
+                "FluxRouter"
+            } else {
+                "FluxRouter (not signed in)"
+            };
+            assert!(gpt5.contains(flux), "{gpt5:?}");
+            assert!(
+                !lines.iter().any(|l| l.contains("GPT-5")),
+                "FluxRouter's GPT-5 is a route on the gpt-5 row: {lines:#?}"
+            );
+            eprintln!(
+                "{cols} cols, flux signed in {signed_in}: {}",
+                row.trim_end()
+            );
+        }
+    }
+
+    /// Typing a route word in the picker keeps the models that route reaches.
+    #[test]
+    fn picker_filter_matches_route_words() {
+        for (word, want) in [
+            (
+                "openrouter",
+                vec!["gpt-6.2-astra (current)", "openai/gpt-6.2-astra-pro"],
+            ),
+            ("subscription", vec!["gpt-6.2-astra (current)"]),
+            ("flux", vec!["gpt-5", "Claude Opus 5"]),
+        ] {
+            let (mut agent, registry) = open_owner_modal();
+            for c in word.chars() {
+                let _ = agent.handle_input(&key(KeyCode::Char(c)), &registry);
+            }
+            let (_, list) = rows(&agent);
+            let shown: Vec<&str> = list.iter().map(|(d, _)| d.as_str()).collect();
+            assert_eq!(shown, want, "{word}");
+        }
+    }
+
+    /// The gpt-5 row's routes: FluxRouter dimmed with the sign-in instruction; choosing it sends the
+    /// `via flux` command, which shows the instruction instead of switching.
+    #[test]
+    fn signed_out_flux_route_is_dim_and_says_how_to_sign_in() {
+        let _theme = crate::theme::cache::pin_theme();
+        let (mut agent, registry) = open_owner_modal();
+        for _ in 0..3 {
+            let _ = agent.handle_input(&key(KeyCode::Down), &registry);
+        }
+        let _ = agent.handle_input(&key(KeyCode::Right), &registry);
+        let (query, list) = rows(&agent);
+        assert_eq!(query, "gpt-5 via ");
+        assert_eq!(
+            list[1].0,
+            "FluxRouter \u{2014} sign in with fuigo login (API key)"
+        );
+        let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        let theme = crate::theme::Theme::current();
+        agent.draw_active_modal(area, &mut buf, theme, false);
+        let lines = screen(&buf);
+        assert!(
+            lines.iter().any(|l| l.contains("Pick a route")),
+            "{lines:#?}"
+        );
+        let (y, line) = lines
+            .iter()
+            .enumerate()
+            .find(|(_, l)| l.contains("sign in with fuigo login (API key)"))
+            .expect("the signed-out route is drawn");
+        let x = line[..line.find("FluxRouter").unwrap()].chars().count() as u16;
+        assert_eq!(buf[(x, y as u16)].fg, theme.gray_dim, "dimmed: {line:?}");
+        let _ = agent.handle_input(&key(KeyCode::Down), &registry);
+        match agent.handle_input(&key(KeyCode::Enter), &registry) {
+            InputOutcome::Action(Action::SendSlashCommandPreservingDraft(cmd)) => {
+                assert_eq!(cmd, "/model gpt-5 via flux")
+            }
+            _ => panic!("Enter sends the via command"),
+        }
     }
 }

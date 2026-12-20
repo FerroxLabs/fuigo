@@ -58,10 +58,18 @@ fn tag_suffix_width(row: &SuggestionRow) -> usize {
 /// Clamped name+tag per row, then the 60% budget. A short sibling cannot collapse an overlong name,
 /// and a lone overlong name still gets a (`LABEL_CAP`-wide, ellipsized) column instead of a blank label.
 fn compute_label_column_w(items: &[SuggestionRow], content_w: usize) -> usize {
-    let budget = (content_w * 3 / 5).min(LABEL_CAP);
+    // Only command names are capped; an argument row (a route, a model) may use the whole 60% budget.
+    let budget = content_w * 3 / 5;
     items
         .iter()
-        .map(|r| (r.display.width() + r.argument_hint.width() + tag_suffix_width(r)).min(LABEL_CAP))
+        .map(|r| {
+            let w = r.display.width() + r.argument_hint.width() + tag_suffix_width(r);
+            if r.display.starts_with('/') {
+                w.min(LABEL_CAP)
+            } else {
+                w
+            }
+        })
         .max()
         .unwrap_or(0)
         .min(budget)
@@ -932,6 +940,45 @@ mod tests {
             !line0.contains(display),
             "full 42-col name must not render: {line0:?}"
         );
+    }
+
+    /// An argument row (a `/model` route) shows its full label when it fits, and is cut with an ellipsis, on one line, when not.
+    #[test]
+    fn long_argument_label_shows_in_full_when_it_fits() {
+        let _theme = crate::theme::cache::pin_theme();
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let theme = Theme::current();
+        let label = "OpenRouter key (billed, from OPENROUTER_API_KEY)";
+        let snap = SlashSnapshot {
+            open: true,
+            matches: vec![row(label, "$1.00 in / $2.00 out")],
+            selected: 0,
+            ..Default::default()
+        };
+        for (width, full) in [(120u16, true), (80, false)] {
+            let area = Rect::new(0, 0, width, 4);
+            let mut buf = Buffer::empty(area);
+            render_dropdown(&mut buf, area, &snap, None, &theme);
+            let rows: Vec<String> = (0..4)
+                .map(|y| {
+                    (0..width)
+                        .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol().to_string()))
+                        .collect()
+                })
+                .collect();
+            assert_eq!(rows[0].contains(label), full, "{width} cols: {rows:?}");
+            assert_eq!(
+                rows[0].contains('\u{2026}'),
+                !full,
+                "{width} cols: {rows:?}"
+            );
+            assert!(
+                rows[1..].iter().all(|r| r.trim().is_empty()),
+                "wrapped at {width}: {rows:?}"
+            );
+        }
     }
 
     #[test]

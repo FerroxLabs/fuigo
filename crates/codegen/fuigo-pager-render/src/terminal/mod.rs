@@ -748,6 +748,16 @@ pub fn detect_terminal_brand_from_env(env: &HashMap<String, String>) -> Terminal
         return TerminalName::Kitty;
     }
 
+    // Ghostty without TERM_PROGRAM (stripped by a launcher, or `sudo`/SSH where only TERM survives).
+    // Both markers leak into multiplexer panes (Zellij keeps the outer TERM, also after SSH), where the
+    // brand stays Unknown.
+    if (env_get(env, "TERM").is_some_and(|term| term.contains("ghostty"))
+        || env_get(env, "GHOSTTY_RESOURCES_DIR").is_some())
+        && detect_multiplexer_from_env(env) == MultiplexerKind::Undetected
+    {
+        return TerminalName::Ghostty;
+    }
+
     // Alacritty.
     if env_get(env, "ALACRITTY_SOCKET").is_some() {
         return TerminalName::Alacritty;

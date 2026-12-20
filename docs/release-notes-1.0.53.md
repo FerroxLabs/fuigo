@@ -1,7 +1,7 @@
 # Fuigo 1.0.53 release notes
 
-Fuigo by Murage 1.0.53 is the biggest release since 1.0.50. It adds remote control from your phone, voice, scheduled
-tasks, sharing of MCP servers between sessions, a rewind that also undoes what shell commands changed, new model and
+Fuigo by Murage 1.0.53 is the biggest release since 1.0.50. It adds voice, scheduled
+tasks, sharing of MCP servers between sessions, an opt-in rewind of what shell commands changed, new model and
 provider set-up commands, and a long list of fixes. A few defaults change; they are listed first.
 
 ## Changes to know about
@@ -20,7 +20,8 @@ provider set-up commands, and a long list of fixes. A few defaults change; they 
   per-format table in the headless guide.
 - **Protected files always ask.** No mode (always-approve, accept-edits, an allow rule, or the Auto mode fast path)
   changes a hook folder, `~/.ssh`, a shell start-up file, `/etc` or an agent settings file without asking first. A delete
-  aimed at `/`, your home folder or a folder directly in it asks even when the workspace holds it.
+  aimed at `/`, your home folder or a folder directly in it asks even when the workspace holds it. Subagent definitions
+  (`.fuigo/agents`, `.claude/agents`) and plugin folders now ask before a change too, also in always-approve.
 - **Bare `fuigo install` is a plain update; `fuigo install X` and `fuigo update X` mean `fuigo update --version X`.**
 - **Approvals need a deliberate key press.** An approval must be a fresh key press or click made after the card has been
   on screen for a moment and after you stopped typing; a held key, an earlier key press or a key with a modifier never
@@ -35,25 +36,10 @@ provider set-up commands, and a long list of fixes. A few defaults change; they 
 - **Messages from other sessions wait while a plan is reviewed or carried out.** A queued message does not join a plan
   that is running or one waiting for your approval; it runs after.
 
-## Remote control from your phone
+## Phone remote control
 
-- **Pair a phone with a computer and drive its Fuigo sessions from the phone.** `/remote` (or `/rc`) in the terminal
-  pairs a phone and lists, revokes, turns off and turns on devices; the phone follows your sessions and answers one
-  request at a time.
-- **It is off by default.** Turn it on with `remote_control = true` under `[features]`; a requirements policy can keep
-  it off. Only an interactive session with a Murage sign-in and a paired phone connects. `fuigo remote status`,
-  `fuigo remote devices`, `fuigo remote login` and `fuigo remote logout` manage it. See the Remote Control from a Phone
-  guide and the Phone remote control section of the configuration reference.
-- **Phone notifications.** Once you turn on notifications in Murage Remote on the phone, this computer notifies it when
-  a session asks for an approval, a plan review or MCP input, asks a question, or is paused by a usage limit, and, with
-  the default `push = "needs_input_and_done"`, when a turn that ran 2 minutes or longer ends. Nothing is sent while you
-  have typed in the terminal in the last minute or while Murage Remote is open on that phone; a request still waiting
-  is sent shortly after. Each request is notified once, and the notification goes away when you answer it.
-  Notifications are encrypted so that only the phone can read them, and never carry a prompt, a command, a diff or
-  transcript text. `push_preview = false` leaves the machine label and session title out of them, and `push = "off"`
-  sends none.
-- **After you sign this computer in again, turn notifications on once more on the phone.** A fresh opt-in is needed
-  there.
+- **Not switched on yet.** Phone remote control is built but not switched on yet; it arrives in a later release once its
+  service is live.
 
 ## Voice
 
@@ -73,11 +59,12 @@ provider set-up commands, and a long list of fixes. A few defaults change; they 
 
 ## Sessions, rewind and forks
 
-- **`/rewind` also undoes what shell commands changed.** In a trusted git folder Fuigo snapshots the current folder at
+- **`/rewind` can also undo what shell commands changed (opt-in).** With `features.rewind_shell_snapshots = true`, in a trusted git folder Fuigo snapshots the current folder at
   the start of each turn (and at the end when a command ran). The rewind offers conversation and files, conversation
   only, or files only; the picker shows `+N shell changes` and says when a turn's changes are unknown. A file it cannot
   safely restore is listed under **Not restored**, never overwritten. Ignored, secret-looking, very large and
-  nested-repository files are never snapshotted. Set `features.rewind_shell_snapshots = false` to turn it off.
+  nested-repository files are never snapshotted. It is off by default because a rewind also undoes what other programs,
+  such as your editor, changed in the folder while a command ran.
 - **Forks and resume.** `fuigo --resume=-1` picks the same session as `--continue`, `-r -2` the second most recent one in
   the folder, and `--fork-session` works on a copy (with `--session-id` to name it). Unreadable session summaries are
   reported instead of silently hiding sessions.
@@ -100,7 +87,7 @@ provider set-up commands, and a long list of fixes. A few defaults change; they 
 
 ## Models, providers and sign-in
 
-- **`/models` refreshes the model list live, `/presets` saves up to ten model, effort and permission-mode presets,** and
+- **`/models` refreshes the model list live (each `/model` row now shows every route to that model: subscription, provider key or FluxRouter), `/presets` saves up to ten model, effort and permission-mode presets,** and
   `/auto-mode-setup` guides Auto mode. Settings saves now update only the keys that changed and keep your comments and
   key order.
 - **`/provider` adds and edits providers, lists their models, and sets up gateways, Vertex AI and Amazon Bedrock.**
@@ -115,8 +102,10 @@ provider set-up commands, and a long list of fixes. A few defaults change; they 
 
 ## MCP
 
-- **MCP tool images show as thumbnails** under their tool call in Kitty, Ghostty and WezTerm, saved as PNG in the
-  session's `images/` folder. Other terminals show text.
+- **MCP tool images show as thumbnails** under their tool call in Kitty, Ghostty and WezTerm, up to five images of a
+  result side by side, saved as PNG in the session's `images/` folder, and so do images you paste, under your message,
+  also when you resume the session (a session recorded before 1.0.53 shows its earlier MCP results as text, since those
+  images were never saved; its pasted images still show). Other terminals show text.
 - **Share a local server between sessions.** With `share = true` on a server in your own config, sessions on one machine
   use one process of it. It is off by default and ignored in project and managed configs.
 - **A tool cache and start on first use.** `lazy = true` starts a local server on its first call from a cached tool list,

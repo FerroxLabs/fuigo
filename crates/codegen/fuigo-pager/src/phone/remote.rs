@@ -190,6 +190,19 @@ fn unix_now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
+/// `remote.device_ttl_days`: unpair the phones not seen for that many days. The file is written only when one is due.
+fn prune_stale_phones(home: &Path, now: u64, ttl_days: u32) {
+    let ttl = u64::from(ttl_days) * 86_400;
+    let mut store = DeviceStore::new(home);
+    let due = store
+        .devices()
+        .iter()
+        .any(|row| now.saturating_sub(row.last_seen_unix) >= ttl);
+    if due && let Err(error) = store.prune(now, ttl_days) {
+        tracing::warn!(%error, "Paired phones past remote.device_ttl_days could not be removed");
+    }
+}
+
 /// The label the offer and the relay see; the link falls back the same way.
 fn valid_label(label: String) -> String {
     if (1..=128).contains(&label.len()) && !label.chars().any(char::is_control) {
@@ -688,6 +701,12 @@ impl Remote {
                 self.backlog.clear();
                 let mut out = host.down();
                 out.extend(host.ready(me));
+                // Before the gate exists, so an expired phone cannot connect (and be marked as seen) first.
+                prune_stale_phones(
+                    &self.home,
+                    unix_now(),
+                    fuigo_shell::phone::RemoteConfig::load().device_ttl_days,
+                );
                 self.gate = self.new_gate();
                 self.apply(app, out);
                 if std::mem::take(&mut self.want_offer) {
@@ -764,6 +783,10 @@ impl Remote {
                 } => {
                     self.sessions.insert(from, session);
                     self.pushes.beat(device, None);
+                    let home = self.home.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = DeviceStore::new(&home).touch(&device, unix_now());
+                    });
                     // One tunnel per device: a newer one replaces the older (the phone connected again before the
                     // relay reported the old endpoint gone), so mirror output never goes to a dead tunnel.
                     let older: Vec<Peer> = self
@@ -794,7 +817,13 @@ impl Remote {
                     from,
                     bytes,
                 } => {
-                    let allowed = self.gate.as_mut().is_some_and(|gate| gate.allows(&device));
+                    // A phone session the relay removed is refused even when the link no longer maps it to this tunnel.
+                    let removed = self
+                        .sessions
+                        .get(&from)
+                        .is_some_and(|session| self.link.blocked.borrow().contains(session));
+                    let allowed =
+                        !removed && self.gate.as_mut().is_some_and(|gate| gate.allows(&device));
                     let (true, Some(gate)) = (allowed, self.gate.as_mut()) else {
                         self.backlog.retain(|frame| frame.to != from);
                         let denied = serde_json::json!({ "op": "err", "code": "denied" });
@@ -854,8 +883,13 @@ impl Remote {
         let tunnels: Vec<(Peer, DeviceId)> = self.open.iter().map(|(p, d)| (*p, *d)).collect();
         let mut allowed = Vec::new();
         let mut out = Vec::new();
+        let blocked = self.link.blocked.borrow().clone();
         for (from, device) in tunnels {
-            if self.gate.as_mut().is_some_and(|gate| gate.allows(&device)) {
+            let removed = self
+                .sessions
+                .get(&from)
+                .is_some_and(|session| blocked.contains(session));
+            if !removed && self.gate.as_mut().is_some_and(|gate| gate.allows(&device)) {
                 allowed.push((from, device));
             } else {
                 self.backlog.retain(|frame| frame.to != from);

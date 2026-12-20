@@ -390,17 +390,22 @@ impl acp::Agent for MvpAgent {
             .unwrap_or(None);
         tracing::info!(?buffering_settings, "Buffering settings from init");
         *self.buffering_settings.borrow_mut() = buffering_settings;
-        let displays_post_turn = [
-            arguments.meta.as_ref(),
-            arguments.client_capabilities.meta.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|m| {
-            m.get(crate::session::POST_TURN_DISPLAY_CAPABILITY)
-                .and_then(|v| v.as_bool())
-                == Some(true)
-        });
+        let declared = |value: bool| {
+            [
+                arguments.meta.as_ref(),
+                arguments.client_capabilities.meta.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|m| {
+                m.get(crate::session::POST_TURN_DISPLAY_CAPABILITY)
+                    .and_then(|v| v.as_bool())
+                    == Some(value)
+            })
+        };
+        // A client that says nothing is taken as clients were before the capability existed: it displays them.
+        // Only an explicit `false` opts out.
+        let displays_post_turn = declared(true) || !declared(false);
         self.display_clients.borrow_mut().initialized(
             super::session_setup::leader_connection_id(arguments.meta.as_ref()),
             displays_post_turn,

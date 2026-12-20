@@ -1893,3 +1893,40 @@ fn a_confined_child_is_asked_for_every_write_outside_its_copy() {
     assert!(edit(&outside).change.is_none());
     assert!(edit(&format!("{outside}2")).change.is_some());
 }
+
+#[test]
+fn rm_through_a_link_is_guarded_on_its_spelling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = dunce::canonicalize(tmp.path()).unwrap();
+    for d in ["a/b/docs", "proj/build"] {
+        std::fs::create_dir_all(home.join(d)).unwrap();
+    }
+    // A direct child of `$HOME` that links deeper into the workspace: the follow forms act on the target, which is
+    // not itself guarded, but the spelling is.
+    symlink(home.join("a/b/docs"), home.join("Documents")).unwrap();
+    let guard = guard_at(&home, &home);
+    assert!(guarded(&guard, &home, &home, "rm -rf Documents/"));
+    assert!(guarded(&guard, &home, &home, "rm -rf Documents/*"));
+    assert!(
+        !guarded(&guard, &home, &home, "rm -rf proj/build"),
+        "a deeper path is unchanged"
+    );
+}
+
+#[test]
+fn rm_under_a_home_reached_through_a_link_is_guarded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = dunce::canonicalize(tmp.path()).unwrap();
+    // `$HOME` itself reached through a link: the session runs in the resolved folder.
+    let real = home.join("real/u");
+    std::fs::create_dir_all(real.join("Documents/sub")).unwrap();
+    let linked = home.join("homelink");
+    symlink(&real, &linked).unwrap();
+    let guard = guard_at(&real, &linked);
+    assert!(guarded(&guard, &real, &linked, "rm -rf Documents"));
+    assert!(guarded(&guard, &real, &linked, "rm -rf *"));
+    assert!(
+        !guarded(&guard, &real, &linked, "rm -rf Documents/sub"),
+        "a deeper path is unchanged"
+    );
+}

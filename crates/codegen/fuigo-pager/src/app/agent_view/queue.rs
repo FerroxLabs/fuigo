@@ -46,6 +46,22 @@ impl AgentView {
         }
         self.queue.select_after_delete(id);
         let prompt = self.session.pending_prompts.remove(pos);
+        // A file fire whose prompt never runs must not keep its task ignoring changes: the shell ends its run now.
+        if let Some(fired) = &prompt
+            && fired.file_fire
+            && let (Some(task_id), Some(session_id)) = (&fired.task_id, &self.session.session_id)
+        {
+            self.pending_effects
+                .push(crate::app::actions::Effect::ControlScheduler {
+                    agent_id: self.session.id,
+                    request: fuigo_shell::extensions::task::SchedulerControlRequest {
+                        session_id: session_id.0.to_string(),
+                        control: fuigo_shell::extensions::task::SchedulerControl::ReleaseFileFire {
+                            id: task_id.clone(),
+                        },
+                    },
+                });
+        }
         if self.visible_queue_is_empty() {
             self.hide_queue_pane();
         }
@@ -971,6 +987,45 @@ mod queue_edit_routing_tests {
         assert!(agent.session.pending_prompts.is_empty());
         assert!(!agent.queue.overlay.visible);
         assert!(!agent.queue.overlay.focused);
+    }
+
+    /// Removing a file fire's queued prompt tells the shell to end that task's run; another scheduled row does not.
+    #[test]
+    fn removing_a_queued_file_fire_releases_its_run() {
+        use fuigo_shell::extensions::task::SchedulerControl;
+        let mut agent = make_running_agent();
+        agent.session.session_id = Some(agent_client_protocol::SessionId::new("sess-1"));
+        agent.pending_effects.clear();
+        let file_fire = agent.session.enqueue_cron_prompt_with_ticket(
+            "check".into(),
+            "file-task".into(),
+            "on file changes".into(),
+            None,
+            true,
+        );
+        let timed = agent.session.enqueue_cron_prompt_with_ticket(
+            "check".into(),
+            "timed-task".into(),
+            "every 5m".into(),
+            None,
+            false,
+        );
+        agent.sync_queue_pane();
+        assert!(agent.remove_local_queue_row(timed).is_some());
+        assert!(agent.pending_effects.is_empty(), "a timed row ends no run");
+        assert!(agent.remove_local_queue_row(file_fire).is_some());
+        match agent.pending_effects.as_slice() {
+            [crate::app::actions::Effect::ControlScheduler { request, .. }] => {
+                assert_eq!(request.session_id, "sess-1");
+                assert_eq!(
+                    request.control,
+                    SchedulerControl::ReleaseFileFire {
+                        id: "file-task".into()
+                    }
+                );
+            }
+            other => panic!("expected one release, got {other:?}"),
+        }
     }
 
     fn server_wire(id: &str, position: usize) -> QueueEntryWire {

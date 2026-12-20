@@ -295,7 +295,8 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "rewind_shell_snapshots",
         path: "features.rewind_shell_snapshots",
         env: "FUIGO_REWIND_SHELL_SNAPSHOTS",
-        default_enabled: true,
+        // Opt-in: a rewind also undoes what other programs changed in the folder while a command ran.
+        default_enabled: false,
         // Local-only feature: pin/env/config only, no remote tier.
         remote: None,
     },
