@@ -1034,7 +1034,8 @@ fn scan_rewind_point_metas(path: &Path) -> io::Result<Vec<RewindPointMeta>> {
         .collect())
 }
 
-/// Fold rewind points at indices `>= target_index` into the point at `target_index - 1`, drop the folded points, and return the survivors.
+/// Fold rewind points at indices `>= target_index` into the point at `target_index - 1` (the first folded point takes
+/// that index when that prompt saved none), drop the folded points, and return the survivors.
 /// Before-snapshots keep the earliest (via `or_insert`), after-snapshots the latest; shell windows concatenate in prompt
 /// order and `shell_ran` is ORed.
 /// `target_index == 0` clears everything (no predecessor).
@@ -1053,10 +1054,20 @@ pub fn merge_rewind_points_from(
     points.dedup_by_key(|p| p.prompt_index);
     let split = points.partition_point(|p| p.prompt_index < target_index);
     // Indices >= target_index, ascending (so after-snapshots keep the latest).
-    let to_merge = points.split_off(split);
+    let mut to_merge = points.split_off(split).into_iter();
+    // Prompt `target_index - 1` saved no point (a turn that ended before saving one, or an older session): the first
+    // merged point takes its index, so its file effects stay undoable by a later rewind instead of being dropped.
+    if points
+        .last()
+        .is_none_or(|p| p.prompt_index != target_index - 1)
+        && let Some(mut first) = to_merge.next()
+    {
+        first.prompt_index = target_index - 1;
+        points.push(first);
+    }
     if let Some(previous) = points
-        .iter_mut()
-        .find(|p| p.prompt_index == target_index - 1)
+        .last_mut()
+        .filter(|p| p.prompt_index == target_index - 1)
     {
         // Consume `to_merge` by value: the large file-content snapshots move into `previous` instead of being cloned
         for merged in to_merge {
@@ -2621,22 +2632,29 @@ mod tests {
     }
 
     #[test]
-    fn merge_pure_missing_predecessor_drops_merged_effects() {
-        // points [0, 3], target 3: predecessor index 2 is absent (gap), so the merged point 3's file effects are dropped
+    fn merge_pure_missing_predecessor_keeps_merged_effects() {
+        // points [0, 3, 4], target 3: prompt 2 saved no point, so points 3 and 4 fold into a point that takes index 2
+        // (a later rewind to 2 or earlier still undoes them) and point 0 is untouched.
         let merged = merge_rewind_points_from(
             vec![
                 point_with_files(0, &[("a.rs", "0")]),
                 point_with_files(3, &[("b.rs", "3")]),
+                point_with_files(4, &[("b.rs", "4"), ("c.rs", "4")]),
             ],
             3,
         );
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].prompt_index, 0);
-        assert!(
-            merged[0]
-                .get_snapshot_by_rel(&RelPathBuf::new("b.rs").unwrap())
-                .is_none()
+        assert_eq!(
+            merged.iter().map(|p| p.prompt_index).collect::<Vec<_>>(),
+            vec![0, 2]
         );
+        let content = |p: &RewindPoint, f: &str| {
+            p.get_snapshot_by_rel(&RelPathBuf::new(f).unwrap())
+                .map(|s| s.content.clone())
+        };
+        assert_eq!(content(&merged[0], "b.rs"), None);
+        assert_eq!(content(&merged[1], "a.rs"), None);
+        assert_eq!(content(&merged[1], "b.rs"), Some(Some("3".into())));
+        assert_eq!(content(&merged[1], "c.rs"), Some(Some("4".into())));
     }
 
     #[test]
@@ -3118,8 +3136,9 @@ mod tests {
         let merged =
             merge_rewind_points_lines(vec![line(1), damaged(), line(3), line(4), line(5)], 5);
         assert_eq!(shape(&merged), vec![Some(1), Some(3), Some(4), None]);
+        // Prompt 2's row is the damaged one: 3 and 4 fold into a point that takes index 2, and the damaged row stays.
         let merged = merge_rewind_points_lines(vec![line(1), damaged(), line(3), line(4)], 3);
-        assert_eq!(shape(&merged), vec![Some(1), None]);
+        assert_eq!(shape(&merged), vec![Some(1), Some(2), None]);
         let truncated = truncate_rewind_points_lines(vec![line(1), damaged(), line(3), line(4)], 2);
         assert_eq!(shape(&truncated), vec![Some(1), None]);
         let encoded = encode_rewind_points_lines(&truncated).unwrap();

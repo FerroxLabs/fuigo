@@ -105,7 +105,10 @@ Switch models. Accepts a model ID or display name (case-insensitive), and for re
 /model grok-4.6
 /model Grok 4.6
 /model Reasoning X high
+/model gpt-6.2-astra via openai
 ```
+
+Each model is one row, named by the model, with the ways you can reach it on the row: for example `gpt-6.2-astra   Subscription ✓ · OpenAI · OpenRouter  → more` (names are shortened only as far as needed to fit). The ✓ marks the route in use; on other rows it marks the route Enter picks. Press Right or Tab on the row (or type `/model <name> via `) to pick another route: `ChatGPT subscription (no per-token charge)`, `OpenAI key (billed, from OPENAI_API_KEY)`, `OpenRouter key (billed, from OPENROUTER_API_KEY)` or `FluxRouter`. Typing a route word such as `key`, `openai`, `openrouter`, `subscription` or `flux` shows the models that route reaches. FluxRouter's models join the same row (`flux-pinned-gpt-6-2-astra` is `gpt-6.2-astra`). When you are not signed in to FluxRouter, models in the bundled catalog still show their FluxRouter route, dimmed as `FluxRouter — sign in with fuigo login (API key)`; choosing it tells you to sign in and keeps your current model.
 
 ### `/effort <level>`
 
@@ -601,7 +604,7 @@ List and message named sessions on this machine. See [Named Sessions](28-named-s
 
 ### `/remote` (alias: `/rc`)
 
-Pair a phone and drive this session from it. `/remote` shows the status and starts pairing when no phone is paired; `/remote pair`, `/remote devices`, `/remote revoke <id>`, `/remote off` and `/remote on` do the rest. Available only when `remote_control = true` under `[features]` and a Murage sign-in is available. See [Remote Control from a Phone](30-remote-control.md).
+Not available in this release; it arrives in a later release. Pair a phone and drive this session from it. `/remote` shows the status and starts pairing when no phone is paired; `/remote pair`, `/remote devices`, `/remote revoke <id>`, `/remote off` and `/remote on` do the rest. Available only when `remote_control = true` under `[features]` and a Murage sign-in is available. See [Remote Control from a Phone](30-remote-control.md).
 
 ## Autocomplete
 

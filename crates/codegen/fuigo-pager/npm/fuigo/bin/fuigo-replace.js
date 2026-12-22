@@ -474,7 +474,15 @@ function canonicalVersion(canonicalPath, platform = process.platform) {
     }
 }
 
+// Fuigo's Linux binaries are built against glibc. Without the loader they name (musl systems such as
+// Alpine, unless a glibc compatibility layer provides it) they cannot start at all. `ctx` is for tests.
+const GLIBC_LOADERS = { x64: '/lib64/ld-linux-x86-64.so.2', arm64: '/lib/ld-linux-aarch64.so.1' };
+function missingGlibcLoader(ctx = { platform: process.platform, arch: process.arch, exists: fs.existsSync }) {
+    const loader = GLIBC_LOADERS[ctx.arch];
+    return ctx.platform === 'linux' && loader !== undefined && !ctx.exists(loader) ? loader : null;
+}
+
 module.exports = {
     installVendorBinary, ensureFuigoHome, installStamp, STAMP_NAME,
-    globalInstallKind, npmRootCacheHooks, classifyGlobal, globalPrefixes, npmrcPrefix, compareVersions, canonicalVersion,
+    globalInstallKind, npmRootCacheHooks, classifyGlobal, globalPrefixes, npmrcPrefix, parseVersion, compareVersions, canonicalVersion, missingGlibcLoader,
 };

@@ -279,6 +279,10 @@ pub struct RewindRequest {
     pub target_prompt_index: usize,
     /// Whether to force rewind even with conflicts
     pub force: bool,
+    /// With `force`: the conflict paths the user agreed to overwrite (empty after a clean preview). A conflict not
+    /// listed stops the rewind before anything changes. `None` = every conflict is overwritten (older clients).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_conflicts: Option<Vec<String>>,
     /// Clients must specify this explicitly.
     /// Defaults to `All` for backwards compatibility with older clients.
     #[serde(default = "default_rewind_mode")]
@@ -809,6 +813,7 @@ mod tests {
     #[test]
     fn rewind_request_roundtrip() {
         let original = RewindRequest {
+            approved_conflicts: None,
             target_prompt_index: 3,
             force: false,
             mode: RewindMode::ConversationOnly,

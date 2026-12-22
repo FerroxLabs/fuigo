@@ -114,13 +114,18 @@ enum SettingsFile {
 /// cleared it). A key absent from both -- not modeled, or skipped on
 /// serialize, like a security key -- is never touched, also when its whole
 /// section is cleared (W-CLI-08).
-fn render_settings_edit(file: SettingsFile, before: &Config, after: &Config) -> Result<Vec<u8>> {
+fn render_settings_edit(
+    file: SettingsFile,
+    before: &Config,
+    after: &Config,
+    pin: Option<&str>,
+) -> Result<Vec<u8>> {
     let serialized = |cfg| match render_settings(TomlValue::Table(TomlMap::new()), cfg) {
         TomlValue::Table(t) => t,
         _ => TomlMap::new(),
     };
     let (mut before, after) = (serialized(before), serialized(after));
-    pin_over_lower_tiers(&mut before, &after);
+    pin_over_lower_tiers(&mut before, &after, pin);
     let mut doc = match file {
         SettingsFile::Document(doc) => doc,
         SettingsFile::Table(mut root) => {
@@ -135,13 +140,19 @@ fn render_settings_edit(file: SettingsFile, before: &Config, after: &Config) -> 
 }
 
 /// `ui` keys that always serialize, so an explicit choice equal to the code
-/// default is indistinguishable from "untouched". When a managed tier sets one
-/// to a different value, drop it from `before` so the save writes the user's
-/// value and it keeps winning over that tier (layer order: managed < user).
+/// default is indistinguishable from "untouched". When the save sets `pin`, one
+/// of those keys, and a managed tier sets it to a different value, drop it from
+/// `before` so the save writes the user's value and it keeps winning over that
+/// tier (layer order: managed < user). A save of any other setting leaves the
+/// managed value in force.
 fn pin_over_lower_tiers(
     before: &mut TomlMap<String, TomlValue>,
     after: &TomlMap<String, TomlValue>,
+    pin: Option<&str>,
 ) {
+    let Some(key) = pin else {
+        return;
+    };
     let tiers = [
         crate::config::load_managed_config(),
         crate::config::load_system_managed_config(),
@@ -151,15 +162,13 @@ fn pin_over_lower_tiers(
     else {
         return;
     };
-    for key in ["compact_mode", "max_thoughts_width", "fork_secondary_model"] {
-        let differs = tiers.iter().flatten().any(|t| {
-            t.get("ui")
-                .and_then(|u| u.get(key))
-                .is_some_and(|v| Some(v) != a.get(key))
-        });
-        if differs {
-            b.remove(key);
-        }
+    let differs = tiers.iter().flatten().any(|t| {
+        t.get("ui")
+            .and_then(|u| u.get(key))
+            .is_some_and(|v| Some(v) != a.get(key))
+    });
+    if differs {
+        b.remove(key);
     }
 }
 
@@ -525,7 +534,16 @@ pub async fn update_config<F>(f: F) -> Result<()>
 where
     F: FnMut(&mut Config),
 {
-    update_config_inner(f, false).await
+    update_config_inner(f, false, None).await
+}
+
+/// [`update_config`] for the user's own choice of `[ui].<key>`, one of the keys that always serialize: the
+/// value is written even when it equals the built-in default, so it keeps winning over a managed tier.
+pub async fn update_ui_choice<F>(key: &'static str, f: F) -> Result<()>
+where
+    F: FnMut(&mut Config),
+{
+    update_config_inner(f, false, Some(key)).await
 }
 
 /// [`update_config`] for a change the USER made through Fuigo's own UI (the Shift+Tab mode switch): on success the hash of the
@@ -534,14 +552,14 @@ pub async fn update_config_as_user<F>(f: F) -> Result<()>
 where
     F: FnMut(&mut Config),
 {
-    update_config_inner(f, true).await
+    update_config_inner(f, true, None).await
 }
 
 #[allow(
     clippy::disallowed_methods,
     reason = "1.0.47 S2 by-path atomic write: a config file, outside the at-rest roots (sessions/, logs/)"
 )]
-async fn update_config_inner<F>(mut f: F, record: bool) -> Result<()>
+async fn update_config_inner<F>(mut f: F, record: bool, pin: Option<&'static str>) -> Result<()>
 where
     F: FnMut(&mut Config),
 {
@@ -583,7 +601,7 @@ where
         let (file, mut cfg) = settings_view(&path, snapshot.current())?;
         let before = cfg.clone();
         f(&mut cfg);
-        let contents = render_settings_edit(file, &before, &cfg)?;
+        let contents = render_settings_edit(file, &before, &cfg, pin)?;
         let own = record.then(|| super::self_writes::sha256_hex(&contents));
         let committed = {
             let (path, lock_path) = (path.clone(), lock_path.clone());
@@ -634,7 +652,7 @@ where
     let (file, mut cfg) = settings_view(&path, current)?;
     let before = cfg.clone();
     f(&mut cfg);
-    let contents = render_settings_edit(file, &before, &cfg)?;
+    let contents = render_settings_edit(file, &before, &cfg, pin)?;
     let own = record.then(|| super::self_writes::sha256_hex(&contents));
     tokio::task::spawn_blocking(move || {
         let _locks = (lock, guard);

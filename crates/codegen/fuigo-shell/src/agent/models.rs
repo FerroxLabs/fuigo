@@ -750,7 +750,10 @@ impl ModelsManager {
         if provider.is_empty() || target == model || self.task_model_error(&target).is_some() {
             return None;
         }
-        (self.catalog_provider(&target)? != provider).then_some(target)
+        // Two catalog rows can send the same wire name: hand back the one catalog key whose
+        // endpoint was checked, so the switch cannot land on a different row.
+        let key = self.catalog_key(&acp::ModelId::new(target))?.0.to_string();
+        (self.catalog_provider(&key)? != provider).then_some(key)
     }
 
     pub fn current_model_id(&self) -> acp::ModelId {
@@ -852,6 +855,31 @@ impl ModelsManager {
         effort: ReasoningEffort,
     ) -> Option<String> {
         self.with_catalog_entry(model_id, |e| e.info().model_at(effort).to_string())
+    }
+
+    /// The window a session on `model_id` uses at `effort` when the row sends a different model per effort: that
+    /// model's own window where its variant names one (capped like any pair), else the row's. `None` for a row without
+    /// per-effort models or whose window the user set; `declared_only` also answers `None` for a variant without one.
+    pub(crate) fn window_for_effort(
+        &self,
+        model_id: &str,
+        effort: ReasoningEffort,
+        declared_only: bool,
+    ) -> Option<std::num::NonZeroU64> {
+        self.with_catalog_entry(model_id, |e| {
+            let info = e.info();
+            if info.variants.is_empty() || info.window_user {
+                return None;
+            }
+            match info.variants.iter().find(|v| v.effort == effort) {
+                Some(v) if v.context_window.is_some() => {
+                    Some(config::window_for_pair(&v.model_id, &info.base_url, v.context_window).0)
+                }
+                _ if declared_only => None,
+                _ => Some(info.context_window),
+            }
+        })
+        .flatten()
     }
 
     pub(crate) fn model_default_reasoning_effort(&self, model_id: &str) -> Option<ReasoningEffort> {

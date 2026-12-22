@@ -288,6 +288,10 @@ impl BlockContent for ToolCallBlock {
         delegate_tool!(self, inline_media())
     }
 
+    fn inline_media_all(&self) -> Vec<crate::prompt_images::InlineMediaInfo> {
+        delegate_tool!(self, inline_media_all())
+    }
+
     fn estimate_extra_rows(&self) -> u16 {
         delegate_tool!(self, estimate_extra_rows())
     }

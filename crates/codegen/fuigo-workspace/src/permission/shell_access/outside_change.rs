@@ -2302,6 +2302,8 @@ pub struct GuardEnv {
     roots: Vec<PathBuf>,
     session_root: PathBuf,
     home: Option<PathBuf>,
+    /// `$HOME` resolved, which differs from `home` when the home folder is reached through a symlink.
+    home_canon: Option<PathBuf>,
     fuigo_home: Option<PathBuf>,
     /// Each authority root's resolved form and its spelling (`~/.claude`, `$FUIGO_HOME`), so a write through the
     /// physical path of a symlinked root still matches the authority files (Astra H5).
@@ -2364,6 +2366,7 @@ impl GuardEnv {
             session_root: session,
             aliases: authority_aliases(home.as_deref(), fuigo_home.as_deref()),
             home,
+            home_canon,
             fuigo_home,
         }
     }
@@ -2382,6 +2385,7 @@ impl GuardEnv {
             session_root: roots.first().cloned().unwrap_or_else(|| PathBuf::from("/")),
             roots,
             aliases: authority_aliases(home.as_deref(), fuigo_home.as_deref()),
+            home_canon: home.as_deref().and_then(|h| dunce::canonicalize(h).ok()),
             home,
             fuigo_home,
         }
@@ -2395,8 +2399,15 @@ impl GuardEnv {
         self.roots.iter().any(|root| reached.starts_with(root))
     }
 
+    /// `$HOME` as spelled or as resolved.
+    fn is_home(&self, path: Option<&Path>) -> bool {
+        path.is_some_and(|p| {
+            self.home.as_deref() == Some(p) || self.home_canon.as_deref() == Some(p)
+        })
+    }
+
     fn broad(&self, path: &Path) -> bool {
-        path.components().count() <= 2 || self.home.as_deref() == Some(path)
+        path.components().count() <= 2 || self.is_home(Some(path))
     }
 
     /// A user-tier file Fuigo reads as the user's authority, by spelling (r3 §1): under `~/.claude` or `$FUIGO_HOME`,
@@ -2825,12 +2836,16 @@ impl OutsideGuard {
                 // even inside the workspace (a workspace at `~` or `/` holds them).
                 // R-56(e): a working root itself too (a nested one included); a glob's parent or a `find` start stands
                 // for what lies under it, so it is not a removal of the root.
+                // Judged on the spelling as well as the target: `rm -rf /var/` removes what `/var` links to.
+                let guarded = |path: &Path| {
+                    env.broad(path)
+                        || path.parent().is_none()
+                        || env.is_home(path.parent())
+                        || (!effect.wide && env.roots.contains(&path.to_path_buf()))
+                };
                 let guarded_remove = effect.kind == EffectKind::Remove
                     && reached.exists
-                    && (env.broad(&reached.path)
-                        || reached.path.parent().is_none()
-                        || reached.path.parent() == env.home.as_deref()
-                        || (!effect.wide && env.roots.contains(&reached.path)));
+                    && (guarded(&reached.path) || guarded(&lexical));
                 let destructive = authority
                     || guarded_remove
                     || (reached.exists
@@ -2851,7 +2866,7 @@ impl OutsideGuard {
                 }
                 // `$HOME`, `/`, a first-level directory and anything that stood for what lies under it (a glob's
                 // parent, a `find` start) are never remembered.
-                if !effect.wide && !env.broad(&reached.path) {
+                if !effect.wide && !env.broad(&reached.path) && !env.broad(&lexical) {
                     let exact = Approved {
                         path: reached.path.clone(),
                     };

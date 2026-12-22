@@ -370,12 +370,16 @@ impl SessionActor {
     pub(super) async fn follow_folder_trust(self: &Arc<Self>) {
         self.reseed_mcp_output_cap().await;
         if self.startup_hints.is_subagent {
+            let own = std::path::Path::new(&self.session_info.cwd);
             let cwd = self
                 .startup_hints
                 .parent_cwd
                 .clone()
-                .unwrap_or_else(|| std::path::PathBuf::from(&self.session_info.cwd));
-            if !Self::session_hook_trust(&cwd, None) {
+                .unwrap_or_else(|| own.to_path_buf());
+            // A child working in a nested repository with a trust of its own follows that verdict too.
+            if !Self::session_hook_trust(&cwd, None)
+                || !crate::agent::folder_trust::project_scope_allowed(own)
+            {
                 self.reload_mcp_servers().await;
             }
             return;

@@ -196,7 +196,7 @@ pub static USER_GUIDE: &[Doc] = &[
     guide!(
         "30-remote-control.md",
         "Remote Control from a Phone",
-        "Pair a phone with /remote, follow sessions, answer one request at a time; off by default"
+        "Not available in this release; arrives in a later release"
     ),
 ];
 

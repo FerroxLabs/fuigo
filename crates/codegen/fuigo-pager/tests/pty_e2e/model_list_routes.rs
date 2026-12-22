@@ -3,8 +3,8 @@
 use super::common::*;
 
 /// A provider key in the environment plus its cached model list (the list a `/models` fetch leaves),
-/// next to the Flux key the harness already holds: `/model` shows ONE ranked list with the route badge
-/// on each row, and Right-arrow opens a model's other routes with a one-line reason each. The cache is
+/// next to the Flux key the harness already holds: `/model` shows ONE ranked list, each row named by the
+/// model with its routes on the row, and Right-arrow opens a model's routes, each saying what it means. The cache is
 /// fresh, so nothing is fetched; nothing leaves the machine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "PTY e2e; run the owning pty_e2e_* Cargo test with --ignored (see Cargo.toml)"]
@@ -42,13 +42,13 @@ async fn model_list_shows_route_badges_and_right_arrow_opens_the_alternate_route
 
     harness.inject_keys(b"/model\r").expect("open /model");
     harness
-        .wait_for_text("your OpenAI key", WELCOME_TIMEOUT)
-        .expect("the key's own model is listed with its route badge");
+        .wait_for_text("\u{2192} more", WELCOME_TIMEOUT)
+        .expect("the model with two routes lists both on its row");
     let list = harness.screen_contents();
     eprintln!("--- /model list (pty) ---\n{list}\n-------------------------");
-    assert!(list.contains("via Flux Router"), "{list}");
+    assert!(list.contains("FluxRouter"), "{list}");
     assert!(
-        list.contains("gpt-5") && list.contains("your OpenAI key"),
+        list.contains("gpt-5") && list.contains("OpenAI key"),
         "{list}"
     );
     assert!(
@@ -59,11 +59,11 @@ async fn model_list_shows_route_badges_and_right_arrow_opens_the_alternate_route
     // Right-arrow on the first row (test-model: Flux Router and the OpenAI key) opens its routes.
     harness.inject_keys(b"\x1b[C").expect("Right-arrow");
     harness
-        .wait_for_text("billed to your OpenAI key", WELCOME_TIMEOUT)
-        .expect("the alternate-routes panel shows the OpenAI key route with its reason");
+        .wait_for_text("OpenAI key (billed, from OPENAI_API_KEY)", WELCOME_TIMEOUT)
+        .expect("the routes panel shows the OpenAI key route and what it means");
     let panel = harness.screen_contents();
     eprintln!("--- alternate routes (pty) ---\n{panel}\n------------------------------");
-    assert!(panel.contains("via Flux Router"), "{panel}");
+    assert!(panel.contains("FluxRouter"), "{panel}");
 
     harness.inject_keys(b"\x1b").expect("Esc steps back");
     harness.quit().expect("clean quit");

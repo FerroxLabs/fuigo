@@ -370,6 +370,7 @@ async fn rewind_rearms_failed_server_announcements() {
 
             let resp = actor
                 .handle_rewind(RewindRequest {
+                    approved_conflicts: None,
                     target_prompt_index: 1,
                     force: true,
                     mode: RewindMode::ConversationOnly,

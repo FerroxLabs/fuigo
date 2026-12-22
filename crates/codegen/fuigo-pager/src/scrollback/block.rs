@@ -4,7 +4,7 @@ use ratatui::style::Style;
 use ratatui::text::{Span, Text};
 
 use crate::appearance::AppearanceConfig;
-use crate::inline_media_ffmpeg::inline_media_reserved_rows;
+use crate::inline_media_ffmpeg::inline_media_grid;
 use crate::prompt_images::{InlineMediaInfo, ScrollbackImageRef, ScrollbackVideoRef};
 use fuigo_pager_diff::DiffHunk;
 
@@ -35,6 +35,10 @@ pub struct AnchoredMedia {
     pub row_offset: u16,
     /// Height of the image area in rows (the crop region).
     pub rows: u16,
+    /// Column offset of the image's slot within the content area (several images share a row).
+    pub col: u16,
+    /// Width of the image's slot; `u16::MAX` when the image has the whole width.
+    pub cols: u16,
 }
 
 /// Each block type implements this trait. The RenderBlock enum delegates to the inner type via the `delegate_block!` macro below.
@@ -184,29 +188,43 @@ pub trait BlockContent {
         None
     }
 
-    /// The block's trailing inline media, if any (tool media).
+    /// Every inline image of the block in order (a prompt's pasted images, an MCP result's images); the first is
+    /// [`inline_media`](Self::inline_media). Default: that one image, if any.
+    fn inline_media_all(&self) -> Vec<InlineMediaInfo> {
+        self.inline_media().into_iter().collect()
+    }
+
+    /// The block's trailing inline media, if any (tool media, a prompt's pasted images).
     ///
-    /// Wraps a block's single [`inline_media`](Self::inline_media) into one trailing placement.
-    /// The image sits one padding row below the block's text, with `rows + 3` rows reserved beneath the text (padding + image + padding + button).
+    /// Wraps a block's [`inline_media_all`](Self::inline_media_all) into trailing placements laid out by
+    /// [`inline_media_grid`]: one image sits one padding row below the block's text, with `rows + 3` rows reserved
+    /// beneath the text (padding + image + padding + button); several share rows of slots.
     /// The second text line is exposed as the click-to-copy filepath. Blocks without `inline_media()` return empty.
     ///
     /// The `inline_media()`-is-`None` early return is the fast path.
     /// Every non-media block (all agent messages, all non-media tool calls) returns here without building `output()`.
     /// The `output()` rebuild below runs only for a media block (today only `OtherToolCallBlock`), whose `output()` is a cheap 2 or 3 line build.
     fn inline_media_placements(&self, ctx: &BlockContext) -> Vec<AnchoredMedia> {
-        let Some(info) = self.inline_media() else {
+        let infos = self.inline_media_all();
+        if infos.is_empty() {
             return Vec::new();
-        };
-        // Trailing geometry: the image starts one row below the block's text (`content_lines + 1`)
-        // It is fitted to the same cell budget `EntryRenderer::inline_media_rows` reserves
+        }
+        // Trailing geometry: the images start one row below the block's text (`content_lines + 1`)
+        // They are fitted to the same cell budget `EntryRenderer::inline_media_rows` reserves (one shared grid)
         // The line count needs the laid-out output; the generic wrapper can't know it otherwise
         let content_lines = self.output(ctx).lines.len() as u16;
-        let (rows, _total_rows) = inline_media_reserved_rows(&info, ctx.width);
-        vec![AnchoredMedia {
-            info,
-            row_offset: content_lines + 1,
-            rows,
-        }]
+        let (cells, _total_rows) = inline_media_grid(&infos, ctx.width);
+        infos
+            .into_iter()
+            .zip(cells)
+            .map(|(info, cell)| AnchoredMedia {
+                info,
+                row_offset: content_lines + 1 + cell.row,
+                rows: cell.rows,
+                col: cell.col,
+                cols: cell.cols,
+            })
+            .collect()
     }
 
     /// Clickable affordance rows for the diagrams in this block's `output()` (the `auto`/`on` Mermaid display).
@@ -516,6 +534,10 @@ impl BlockContent for RenderBlock {
 
     fn inline_media(&self) -> Option<InlineMediaInfo> {
         delegate_block!(self, inline_media())
+    }
+
+    fn inline_media_all(&self) -> Vec<InlineMediaInfo> {
+        delegate_block!(self, inline_media_all())
     }
 
     fn inline_media_placements(&self, ctx: &BlockContext) -> Vec<AnchoredMedia> {

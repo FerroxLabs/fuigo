@@ -13,6 +13,16 @@ pub(super) fn trusted(resources: &Resources) -> bool {
         .is_some_and(|(cwd, trust)| (trust.0)(&cwd.0))
 }
 
+/// The session's trust lookup says no. Timed runs are skipped then; a scheduler the session gave no lookup is not gated.
+pub(super) fn untrusted_for_timers(resources: &Resources) -> bool {
+    resources
+        .get::<super::types::SchedulerFolderTrust>()
+        .is_some()
+        && !trusted(resources)
+}
+
+pub(super) const TIMED_UNTRUSTED: &str = "Timed runs are skipped until this folder is trusted.";
+
 fn relative(path: &Path) -> bool {
     path.components().next().is_some()
         && path.components().all(|c| matches!(c, Component::Normal(_)))
@@ -83,7 +93,10 @@ pub(super) fn merge_changed(earlier: Vec<String>, later: Vec<String>) -> Vec<Str
 
 pub(super) fn warnings(resources: &Resources, globs: &[String]) -> Vec<String> {
     if globs.is_empty() {
-        return Vec::new();
+        return untrusted_for_timers(resources)
+            .then(|| TIMED_UNTRUSTED.to_owned())
+            .into_iter()
+            .collect();
     }
     let mut warnings = Vec::new();
     if !trusted(resources) {

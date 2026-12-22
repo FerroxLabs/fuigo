@@ -293,7 +293,7 @@ pub async fn truncate_tool_output(
                 MCPOutputDetails::OkayOutput(t) | MCPOutputDetails::Error(t) => std::mem::take(t),
             };
             let ExtractionResult { mut text, images } = extract_base64_images(raw);
-            save_preview_image(images.first(), trunc_ctx).await;
+            save_preview_images(&images, trunc_ctx).await;
             mcp.extracted_images = images;
             truncate_mcp_text(&mut text, trunc_ctx).await;
             match mcp.output_mut() {
@@ -334,13 +334,22 @@ async fn attach_preview_with(mcp: &crate::types::output::MCPOutput, ctx: &McpTru
     let Some(found) = crate::util::base64_images::try_extract_base64_images(text) else {
         return;
     };
-    save_preview_image(found.images.first(), ctx).await;
+    save_preview_images(&found.images, ctx).await;
 }
 
 /// File name of an MCP call's saved preview under `<session>/images/`. The pager derives the same name from the
 /// ACP tool call id, so no path ever rides on the tool output, the ACP update or the session's saved updates.
 pub fn mcp_preview_file_name(call_id: &str) -> String {
-    format!("{}.mcp.png", sanitized_stem(call_id))
+    mcp_preview_file_name_at(call_id, 0)
+}
+
+/// File name of the preview of an MCP call's image number `index` (from 0): the first keeps
+/// [`mcp_preview_file_name`], the next are `<call id>.mcp-2.png`, `<call id>.mcp-3.png` and on.
+pub fn mcp_preview_file_name_at(call_id: &str, index: usize) -> String {
+    match index {
+        0 => format!("{}.mcp.png", sanitized_stem(call_id)),
+        n => format!("{}.mcp-{}.png", sanitized_stem(call_id), n + 1),
+    }
 }
 
 /// Largest MCP preview, per side, before anything is decoded.
@@ -425,15 +434,38 @@ fn preview_writer(
         .clone()
 }
 
-/// Save an MCP result's first image as `<session>/images/<call id>.mcp.png` (through the session writer, owner-only,
+/// Save every image of an MCP result as its preview ([`mcp_preview_file_name_at`]), one after the other, the decodes
+/// all within one [`PREVIEW_DEADLINE`]: an image not saved by then stays text (the pager counts it as `+N more`).
+async fn save_preview_images(
+    images: &[crate::util::base64_images::ExtractedImage],
+    ctx: &McpTruncateContext,
+) {
+    if !ctx.inline_previews {
+        return;
+    }
+    // One deadline for the batch, checked between images: a write already started is never cut short
+    let deadline = tokio::time::Instant::now() + PREVIEW_DEADLINE;
+    for (index, image) in images.iter().enumerate() {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        save_preview_image(image, index, left, ctx).await;
+    }
+}
+
+/// Save an MCP result's image number `index` as `<session>/images/<call id>.mcp.png` (`.mcp-2.png` and on for the
+/// later ones; through the session writer, owner-only,
 /// within the session's shared `images/` byte budget), so a terminal that draws thumbnails shows it the way it shows a
 /// generated image. Nothing is saved unless the attached client draws thumbnails, without a session writer, when
-/// [`preview_png`] refuses the bytes or is not done within [`PREVIEW_DEADLINE`] (the tool result then goes out as
+/// [`preview_png`] refuses the bytes or is not done within `decode_deadline` (the tool result then goes out as
 /// text), or over [`PREVIEW_MAX_PNG_BYTES`]; the bytes are never logged. A use_tool call saves twice under its one
 /// call id (the inner MCP call, then its own pass): the same image, replaced, and counted twice against the budget
 /// (conservative). Returns the saved path.
 async fn save_preview_image(
-    image: Option<&crate::util::base64_images::ExtractedImage>,
+    image: &crate::util::base64_images::ExtractedImage,
+    index: usize,
+    decode_deadline: std::time::Duration,
     ctx: &McpTruncateContext,
 ) -> Option<PathBuf> {
     use crate::implementations::fuigo_build::storage::SessionFiles;
@@ -441,13 +473,12 @@ async fn save_preview_image(
     if !ctx.inline_previews {
         return None;
     }
-    let image = image?;
     let folder = ctx.session_folder.clone()?;
     let files = SessionFiles::new(folder.clone(), Some(ctx.session_writer.clone()?));
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&image.data)
         .ok()?;
-    let png = bounded_blocking(&PREVIEW_DECODES, PREVIEW_DEADLINE, move || {
+    let png = bounded_blocking(&PREVIEW_DECODES, decode_deadline, move || {
         preview_png(&bytes)
     })
     .await?;
@@ -455,7 +486,7 @@ async fn save_preview_image(
         return None;
     }
     match preview_writer(&folder)
-        .save_named(&files, &mcp_preview_file_name(&ctx.call_id), &png)
+        .save_named(&files, &mcp_preview_file_name_at(&ctx.call_id, index), &png)
         .await
     {
         Ok(path) => Some(path),
@@ -537,6 +568,38 @@ mod tests {
         let json = serde_json::to_string(out).unwrap();
         assert!(!json.contains("preview"), "{json:.200}");
         assert!(!json.contains(&dir.display().to_string()), "{json:.200}");
+    }
+
+    /// Every image of a result gets its own preview, in order: the first under the call's preview name, the next
+    /// under `.mcp-2.png`.
+    #[tokio::test]
+    async fn every_image_of_a_result_gets_its_own_preview() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with_folder(dir.path().to_path_buf(), 20_000);
+        let first = noise_image(64, 64, image::ImageFormat::Png);
+        let second = noise_image(48, 80, image::ImageFormat::Png);
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let output = ToolOutput::MCP(crate::types::output::MCPOutput::okay_output(
+            "browser_take_screenshot".into(),
+            "playwright".into(),
+            format!(
+                "Took two screenshots\ndata:image/png;base64,{}\ndata:image/png;base64,{}",
+                b64(&first),
+                b64(&second)
+            ),
+        ));
+        truncate_tool_output(output, &cfg).await;
+        let images = dir.path().join("images");
+        assert_same_pixels(&images.join(mcp_preview_file_name(&cfg.call_id)), &first);
+        assert_same_pixels(
+            &images.join(mcp_preview_file_name_at(&cfg.call_id, 1)),
+            &second,
+        );
+        assert_eq!(
+            mcp_preview_file_name_at(&cfg.call_id, 1),
+            format!("{}.mcp-2.png", sanitized_stem(&cfg.call_id))
+        );
     }
 
     /// R-449 note 2: a JPEG is decoded under limits off the draw thread and saved as a PNG, so the terminal

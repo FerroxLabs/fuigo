@@ -14,7 +14,8 @@ mod thinking;
 pub mod tool;
 mod user;
 pub(crate) use user::{
-    keep_latest_prompt_resumed_image, mark_entry_images_sent, mark_latest_prompt_images_sent,
+    add_latest_prompt_thumbnail, keep_latest_prompt_resumed_image, mark_entry_images_sent,
+    mark_latest_prompt_images_sent,
 };
 mod workflow;
 

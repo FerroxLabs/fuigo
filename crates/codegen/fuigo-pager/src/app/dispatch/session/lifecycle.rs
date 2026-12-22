@@ -1279,6 +1279,27 @@ pub(in crate::app::dispatch) fn handle_session_created(
             )));
         }
         agent.bind_session_id(session_id);
+        // A paste made before the session existed has no copy in its images/ folder: save it now, as a later paste is
+        // (the sent prompt's thumbnail is drawn from that copy)
+        let unsaved_images: Vec<Effect> = crate::prompt_images::session_images_dir(
+            agent.session.session_id.as_ref(),
+            &agent.session.cwd,
+        )
+        .map(|images_dir| {
+            agent
+                .prompt
+                .images
+                .iter()
+                .filter(|image| image.session_image_path.is_none())
+                .map(|image| Effect::PersistPromptImage {
+                    agent_id,
+                    image: image.clone(),
+                    images_dir: images_dir.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+        agent.paste_probe_in_flight += unsaved_images.len();
         agent.scheduler_background_loops = scheduler_background_loops;
         if let Some(m) = new_models {
             app.models = Some(m).into();
@@ -1304,6 +1325,7 @@ pub(in crate::app::dispatch) fn handle_session_created(
             maybe_drain_queue(agent, &mut app.pending_image_notices)
         };
         let mut effects = std::mem::take(&mut drain.effects);
+        effects.extend(unsaved_images);
         agent.session.prompt_history_loading = true;
         effects.push(Effect::FetchPromptHistory {
             agent_id,

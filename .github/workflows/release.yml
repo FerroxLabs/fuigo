@@ -142,6 +142,18 @@ jobs:
       # copy on PATH -- a slower build with the same outcome. If a future image
       # drops cmake, this fails in seconds with a legible message instead of
       # 40 minutes later inside aws-lc-sys's build script.
+      # The release-dist link (thin LTO, one codegen unit, debug info) can pass the 16 GB on the Linux runners, and
+      # the kernel then kills ld. Extra swap gives the linker headroom; it does not change the built bytes.
+      - name: Add swap for the link (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo fallocate -l 8G /swapfile-link
+          sudo chmod 600 /swapfile-link
+          sudo mkswap /swapfile-link
+          sudo swapon /swapfile-link
+          free -h
       - name: Assert cmake
         shell: bash
         run: |
@@ -1164,7 +1176,13 @@ jobs:
                 echo "::error::$name@$VERSION already exists. Trial promotion stopped."
                 exit 1
               fi
-              echo "--- $name@$VERSION already published, skipping"
+              # The meta package will pin this existing version exactly, so check it before skipping:
+              # name, version, os, cpu, architecture and this source's stamp in the binary.
+              echo "--- $name@$VERSION already published, checking it"
+              node fuigo/scripts/verify-published-platform.js "$p" --no-exec || {
+                echo "::error::the published $name@$VERSION is not this release's package; the meta package will not be published"
+                exit 1
+              }
               continue
             fi
             [ "$first" = 1 ] || sleep 20

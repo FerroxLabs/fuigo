@@ -385,13 +385,12 @@ impl<'a> EntryRenderer<'a> {
         if !scrollback_inline_overlay_active() {
             return 0;
         }
-        let Some(media) = self.entry.block.inline_media() else {
+        let media = self.entry.block.inline_media_all();
+        if media.is_empty() {
             return 0;
-        };
-        // Shared with `inline_media_placements` so the reserved rows match the painted placement exactly
-        let (_image_rows, total_rows) =
-            crate::inline_media_ffmpeg::inline_media_reserved_rows(&media, content_width);
-        total_rows
+        }
+        // Shared with `inline_media_placements` so the reserved rows match the painted placements exactly
+        crate::inline_media_ffmpeg::inline_media_grid(&media, content_width).1
     }
 
     /// Cheap height ESTIMATE that avoids a markdown render / word-wrap.

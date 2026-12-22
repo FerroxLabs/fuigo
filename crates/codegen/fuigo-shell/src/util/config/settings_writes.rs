@@ -1,4 +1,4 @@
-use super::persist::update_config;
+use super::persist::{update_config, update_ui_choice};
 use anyhow::Result;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
@@ -85,7 +85,7 @@ pub async fn follow_up_steer_enabled() -> bool {
 
 /// Persist `[ui].compact_mode` via `update_config`.
 pub async fn set_compact_mode(value: bool) -> Result<()> {
-    update_config(|cfg| cfg.ui.compact_mode = value).await
+    update_ui_choice("compact_mode", |cfg| cfg.ui.compact_mode = value).await
 }
 
 /// Persist `[ui].show_timestamps` via `update_config`.
@@ -252,7 +252,7 @@ pub async fn set_fork_secondary_model(value: String) -> Result<()> {
             MAX_DEFAULT_MODEL_LEN
         );
     }
-    update_config(|cfg| {
+    update_ui_choice("fork_secondary_model", |cfg| {
         cfg.ui.fork_secondary_model = if value.is_empty() {
             crate::models::default_model().to_string()
         } else {
@@ -271,7 +271,10 @@ const MAX_THOUGHTS_WIDTH_SHELL_MAX: i64 = 500;
 /// Defensively clamps to `[40, 500]` at the shell boundary.
 pub async fn set_max_thoughts_width(value: i64) -> Result<()> {
     let clamped = value.clamp(MAX_THOUGHTS_WIDTH_SHELL_MIN, MAX_THOUGHTS_WIDTH_SHELL_MAX) as u16;
-    update_config(|cfg| cfg.ui.max_thoughts_width = clamped).await
+    update_ui_choice("max_thoughts_width", |cfg| {
+        cfg.ui.max_thoughts_width = clamped
+    })
+    .await
 }
 
 /// Persist `[ui].scroll_speed` via `update_config`.

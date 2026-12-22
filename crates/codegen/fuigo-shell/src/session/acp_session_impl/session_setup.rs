@@ -694,8 +694,19 @@ impl SessionActor {
             return cfg.context_window;
         }
         rows()
-            .map(|e| e.info.context_window)
+            .map(|e| Self::row_window(e, &cfg.model))
             .fold(window, std::cmp::Ord::min)
+    }
+    /// The window `row` holds for `model`: a variant's own where it names one (a routed tier sized above its parent),
+    /// else the row's. A window the user set on the row holds for every variant.
+    fn row_window(row: &crate::agent::config::ModelEntry, model: &str) -> std::num::NonZeroU64 {
+        let info = &row.info;
+        info.variants
+            .iter()
+            .filter(|_| info.model != model && !info.window_user)
+            .find(|v| v.model_id == model)
+            .and_then(|v| v.context_window)
+            .unwrap_or(info.context_window)
     }
     /// Rows for the session's pair: the row of its own wire id, and the parents whose `variants` name it (R-64).
     fn pair_rows<'a>(

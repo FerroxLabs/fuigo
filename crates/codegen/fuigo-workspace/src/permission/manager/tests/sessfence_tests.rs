@@ -595,3 +595,55 @@ fn hubparity_r148_while_read_loop_over_the_fuigo_home_asks() {
         false,
     );
 }
+
+/// A variable assigned a path in the fuigo home, whole or in parts, is followed to the word that expands it.
+#[cfg(unix)]
+#[test]
+fn sessfence_assigned_fuigo_home_path_asks() {
+    let fence = Fence::new();
+    check(
+        &fence,
+        &[
+            "d=~/.fuigo/sessions; rm -rf \"$d\"",
+            "s=.fuigo/sessions; rm -rf \"$HOME/$s\"",
+            "export D=~/.fuigo/sessions/{other_name} && rm -rf \"$D\"",
+        ],
+        true,
+    );
+    check(
+        &fence,
+        &[
+            "d=build; rm -rf \"$d\"",
+            "out=app/sessions; rm -rf \"$out\"",
+        ],
+        false,
+    );
+}
+
+/// With no `HOME` in Fuigo's environment the shell still expands `~` to the user's home (Git Bash sets it from the
+/// profile directory), so `~/.fuigo/sessions/...` is the sessions root there too.
+#[cfg(unix)]
+#[test]
+fn sessfence_tilde_without_home_is_the_user_home() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    use crate::permission::shell_access::other_session_write_with_home;
+    let _lock = crate::ENV_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _home = crate::TestEnvGuard::unset("HOME");
+    let user = fuigo_dirs::home_dir().expect("a user home from the passwd entry");
+    let project = tempfile::tempdir().unwrap();
+    let cmd = "rm -rf ~/.fuigo/sessions/sessfence-other";
+    assert!(
+        other_session_write_with_home(
+            cmd,
+            project.path(),
+            project.path(),
+            Some(&user.join(".fuigo"))
+        )
+        .is_some(),
+        "{cmd}"
+    );
+}

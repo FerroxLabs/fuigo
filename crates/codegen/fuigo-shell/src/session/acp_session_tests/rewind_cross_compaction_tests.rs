@@ -147,6 +147,7 @@ async fn run_rewind_scenario() {
 
     let resp = actor
         .handle_rewind(RewindRequest {
+            approved_conflicts: None,
             target_prompt_index: 3,
             force: true,
             mode: RewindMode::ConversationOnly,
@@ -208,6 +209,7 @@ async fn run_files_only_bound_scenario() {
     // Out-of-range FilesOnly is exempt: it reverts nothing (no snapshots) but succeeds
     let oor = actor
         .handle_rewind(RewindRequest {
+            approved_conflicts: None,
             target_prompt_index: 5,
             force: true,
             mode: RewindMode::FilesOnly,
@@ -223,6 +225,7 @@ async fn run_files_only_bound_scenario() {
     // In-range FilesOnly also succeeds.
     let in_range = actor
         .handle_rewind(RewindRequest {
+            approved_conflicts: None,
             target_prompt_index: 1,
             force: true,
             mode: RewindMode::FilesOnly,
@@ -237,6 +240,7 @@ async fn run_files_only_bound_scenario() {
     // ConversationOnly is still bounded by the chat-state index.
     let convo = actor
         .handle_rewind(RewindRequest {
+            approved_conflicts: None,
             target_prompt_index: 5,
             force: true,
             mode: RewindMode::ConversationOnly,
@@ -331,6 +335,7 @@ async fn run_clears_marker_scenario() {
     // Rewind to prompt 3, before the compaction point (5), so the summary is dropped from the rebuilt conversation and the marker must be cleared
     let resp = actor
         .handle_rewind(RewindRequest {
+            approved_conflicts: None,
             target_prompt_index: 3,
             force: true,
             mode: RewindMode::ConversationOnly,
@@ -451,6 +456,7 @@ async fn run_forked_rewind_scenario() {
     // Rewind to a post-compaction target: replay must load the checkpoint file from the forked session dir
     let resp = actor
         .handle_rewind(RewindRequest {
+            approved_conflicts: None,
             target_prompt_index: 6,
             force: true,
             mode: RewindMode::ConversationOnly,
@@ -570,6 +576,7 @@ async fn run_failed_replay_scenario() {
 
     let resp = actor
         .handle_rewind(RewindRequest {
+            approved_conflicts: None,
             target_prompt_index: 6,
             force: true,
             mode: RewindMode::All,
@@ -661,6 +668,7 @@ async fn run_cross_compaction_rewind_all_scenario() {
 
     let resp = actor
         .handle_rewind(RewindRequest {
+            approved_conflicts: None,
             target_prompt_index: 3,
             force: true,
             mode: RewindMode::All,
@@ -737,6 +745,7 @@ async fn run_pre_compaction_checkpoint_gone_scenario() {
 
     let resp = actor
         .handle_rewind(RewindRequest {
+            approved_conflicts: None,
             target_prompt_index: 3,
             force: true,
             mode: RewindMode::All,
@@ -814,6 +823,7 @@ async fn run_older_checkpoint_gone_scenario() {
 
     let resp = actor
         .handle_rewind(RewindRequest {
+            approved_conflicts: None,
             target_prompt_index: 6,
             force: true,
             mode: RewindMode::All,
@@ -906,6 +916,7 @@ async fn run_partial_file_revert_scenario() {
     std::fs::create_dir_all(root.join("created/inner")).unwrap();
 
     let request = || RewindRequest {
+        approved_conflicts: None,
         target_prompt_index: 1,
         force: true,
         mode: RewindMode::All,
@@ -1029,6 +1040,7 @@ async fn run_unreadable_snapshots_scenario() {
 
     let resp = actor
         .handle_rewind(RewindRequest {
+            approved_conflicts: None,
             target_prompt_index: 1,
             force: true,
             mode: RewindMode::All,
@@ -1108,6 +1120,7 @@ async fn run_malformed_snapshot_row_scenario() {
     actor.chat_state_handle.restore_snapshot(snap);
 
     let request = || RewindRequest {
+        approved_conflicts: None,
         target_prompt_index: 1,
         force: true,
         mode: RewindMode::All,
@@ -1236,6 +1249,7 @@ async fn run_rewind_replacement_failure_scenario() {
         let _ = done.await;
     };
     let request = || RewindRequest {
+        approved_conflicts: None,
         target_prompt_index: 1,
         force: true,
         mode: RewindMode::All,
@@ -1408,6 +1422,7 @@ async fn run_torn_middle_row_scenario() {
     snap.prompt_texts = (0..6).map(|i| format!("P{i}")).collect();
     actor.chat_state_handle.restore_snapshot(snap);
     let request = |target_prompt_index, mode| RewindRequest {
+        approved_conflicts: None,
         target_prompt_index,
         force: true,
         mode,
@@ -1573,6 +1588,7 @@ async fn run_rewind_points_rewrite_failure_scenario() {
         .add_before_snapshot_for_prompt(1, &root.join("edited.txt"), root, Some("original".into()))
         .await;
     let request = |mode| RewindRequest {
+        approved_conflicts: None,
         target_prompt_index: 1,
         force: true,
         mode,
@@ -1706,6 +1722,7 @@ async fn run_leftover_pre_rewind_scenario() {
     let copy = session_dir.join("rewind_points.jsonl.pre-rewind");
     std::fs::write(&copy, b"{}\n").unwrap();
     let request = || RewindRequest {
+        approved_conflicts: None,
         target_prompt_index: 1,
         force: true,
         mode: RewindMode::All,
@@ -1816,6 +1833,7 @@ async fn run_abandoned_end_scenario() {
         .add_before_snapshot_for_prompt(1, &root.join("edited.txt"), root, Some("original".into()))
         .await;
     let request = |target| RewindRequest {
+        approved_conflicts: None,
         target_prompt_index: target,
         force: true,
         mode: RewindMode::All,
@@ -1878,6 +1896,7 @@ async fn a_leftover_copy_refusal_says_when_to_move_it_and_a_link_is_not_followed
             std::os::unix::fs::symlink(root.join("nowhere"), &copy).unwrap();
             let refused = actor
                 .handle_rewind(RewindRequest {
+                    approved_conflicts: None,
                     target_prompt_index: 0,
                     force: true,
                     mode: RewindMode::All,
@@ -1918,6 +1937,7 @@ async fn a_conversation_only_rewind_of_a_long_session_leaves_the_project_files_a
 
             let resp = actor
                 .handle_rewind(RewindRequest {
+                    approved_conflicts: None,
                     target_prompt_index: 3,
                     force: true,
                     mode: RewindMode::ConversationOnly,

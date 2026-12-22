@@ -1365,7 +1365,15 @@ impl SessionActor {
         } else {
             _file_runs_end = Some(super::reminders::FileRunsEnd {
                 scheduler: self.scheduler_handle_live.clone(),
-                task_ids: self.deliver_changed_files_reminders().await,
+                task_ids: self
+                    .deliver_changed_files_reminders(
+                        matches!(
+                            input_origin.as_prompt_origin(),
+                            super::super::PromptOrigin::UnverifiedScheduled
+                        )
+                        .then_some(original_prompt_text.as_str()),
+                    )
+                    .await,
             });
             // SessionStart context opens the conversation ahead of the first accepted prompt, as in Claude Code. The wait
             // ends at the parked deadline; a hook still running then stays parked and its context lands on a later turn.

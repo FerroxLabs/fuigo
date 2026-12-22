@@ -1,10 +1,12 @@
 use agent_client_protocol as acp;
+use fuigo_shell::models::canonical_model_id as canonical_model;
 use fuigo_shell::sampling::types::{
     ModelNotice, ReasoningEffort, ReasoningEffortOption, parse_context_window_meta,
     parse_context_windows_meta, parse_model_notice_meta, parse_reasoning_effort_meta,
     parse_reasoning_efforts_meta, supports_reasoning_effort_meta,
 };
 use indexmap::IndexMap;
+use std::collections::HashMap;
 
 use crate::slash::commands::effort_levels::legacy_effort_options;
 
@@ -81,6 +83,33 @@ pub(crate) fn badge_of(info: &acp::ModelInfo) -> String {
         .unwrap_or_else(|| FLUX_ROUTE_BADGE.to_owned())
 }
 
+/// How a route reaches its model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RouteKind {
+    Flux,
+    Subscription,
+    Key,
+}
+
+impl RouteKind {
+    /// From the badge the agent wrote ("via Flux Router", "included in your …", "your … key").
+    fn of_badge(badge: &str) -> Self {
+        if badge == FLUX_ROUTE_BADGE {
+            Self::Flux
+        } else if badge.starts_with("included in your ") {
+            Self::Subscription
+        } else {
+            Self::Key
+        }
+    }
+}
+
+/// FluxRouter's own entries by canonical model (see [`ModelState::flux_index`]).
+pub(crate) type FluxIndex = HashMap<String, acp::ModelId>;
+
+/// The route row text for FluxRouter when the user is not signed in to it.
+pub(crate) const FLUX_SIGNED_OUT: &str = "FluxRouter \u{2014} sign in with fuigo login (API key)";
+
 /// One way of reaching a model, as the agent ranked it (`meta.routes`, best first).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RouteMeta {
@@ -91,6 +120,90 @@ pub(crate) struct RouteMeta {
     /// What is typed after `via` to pick this route.
     pub word: String,
     pub ready: bool,
+    pub kind: RouteKind,
+}
+
+impl RouteMeta {
+    /// The route's name on a model row. `level` 0 is the full name; higher levels abbreviate to fit:
+    /// 1 shortens a subscription to "Subscription", 2 also drops "key" after a long provider name,
+    /// 3 after every provider name, 4 shortens the subscription to "Sub.", 5 FluxRouter to "Flux".
+    pub(crate) fn short_name(&self, level: u8) -> String {
+        match self.kind {
+            RouteKind::Flux if level >= 5 && self.ready => "Flux".to_owned(),
+            RouteKind::Flux if level >= 5 => "Flux (not signed in)".to_owned(),
+            RouteKind::Flux if self.ready => "FluxRouter".to_owned(),
+            RouteKind::Flux => "FluxRouter (not signed in)".to_owned(),
+            RouteKind::Subscription if level == 0 => self.label.clone(),
+            RouteKind::Subscription if level < 4 => "Subscription".to_owned(),
+            RouteKind::Subscription => "Sub.".to_owned(),
+            RouteKind::Key => {
+                let name = self.label.split(" from ").next().unwrap_or(&self.label);
+                match name.strip_suffix(" key") {
+                    Some(provider) if level >= 3 || (level == 2 && provider.len() > 6) => {
+                        provider.to_owned()
+                    }
+                    _ => name.to_owned(),
+                }
+            }
+        }
+    }
+
+    /// The row for this route when choosing one: what using it means, never another route's name.
+    pub(crate) fn choice_text(&self) -> String {
+        match self.kind {
+            RouteKind::Flux if self.ready => "FluxRouter".to_owned(),
+            RouteKind::Flux => FLUX_SIGNED_OUT.to_owned(),
+            RouteKind::Subscription => format!("{} (no per-token charge)", self.label),
+            RouteKind::Key => match self.label.split_once(" from ") {
+                Some((name, var)) => format!("{name} (billed, from {var})"),
+                None => format!("{} (billed)", self.label),
+            },
+        }
+    }
+}
+
+/// The bundled catalogue's FluxRouter models as `(entry id, canonical model)`: known without signing in
+/// and without a network call. Their entry ids (`gpt-5`, `claude-opus`) are not the model ids.
+fn bundled_flux_models() -> &'static [(String, String)] {
+    static BUNDLED: std::sync::LazyLock<Vec<(String, String)>> = std::sync::LazyLock::new(|| {
+        let root: serde_json::Value =
+            serde_json::from_str(fuigo_shell::models::DEFAULT_MODELS_JSON).unwrap_or_default();
+        root.get("models")
+            .and_then(|m| m.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let id = m.get("id")?.as_str()?;
+                let model = m.get("model")?.as_str()?;
+                model
+                    .starts_with("flux-pinned-")
+                    .then(|| (id.to_owned(), canonical_model(model)))
+            })
+            .collect()
+    });
+    &BUNDLED
+}
+
+/// The name a row shows: the entry's name without the route the agent appended to it
+/// ("gpt-6.2-astra (ChatGPT subscription)" is "gpt-6.2-astra"). Only a suffix naming the entry's own
+/// route is dropped.
+pub(crate) fn bare_name_of(info: &acp::ModelInfo) -> &str {
+    let name = info.name.as_str();
+    let Some(label) = route_label_of(info) else {
+        return name;
+    };
+    if let Some((base, inner)) = name
+        .strip_suffix(')')
+        .and_then(|stem| stem.rsplit_once(" ("))
+        && !base.trim().is_empty()
+        && !inner.is_empty()
+        && label
+            .to_ascii_lowercase()
+            .starts_with(&inner.to_ascii_lowercase())
+    {
+        return base;
+    }
+    name
 }
 
 /// The ranked routes in a model's `meta`. Empty for a model the agent did not rank.
@@ -107,10 +220,12 @@ pub(crate) fn routes_of(info: &acp::ModelInfo) -> Vec<RouteMeta> {
         |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
     list.iter()
         .filter_map(|r| {
+            let badge = text(r, "badge")?;
             Some(RouteMeta {
                 key: text(r, "key")?,
                 label: text(r, "label")?,
-                badge: text(r, "badge")?,
+                kind: RouteKind::of_badge(&badge),
+                badge,
                 reason: text(r, "reason").unwrap_or_default(),
                 word: text(r, "word")?,
                 ready: r.get("ready").and_then(|x| x.as_bool()).unwrap_or(true),
@@ -196,30 +311,151 @@ impl ModelState {
 
     /// The entry of `name` (a display name or id) that uses the route typed as `word` (`flux`, `grok`, ...).
     /// `Err` lists the route words the model has, so the error can say what is available.
-    pub(crate) fn resolve_route(
-        &self,
-        name: &str,
-        word: &str,
-    ) -> Result<acp::ModelId, Vec<String>> {
-        let Some(primary) = self.resolve_by_name_or_id(name) else {
+    pub(crate) fn resolve_route(&self, name: &str, word: &str) -> Result<RouteMeta, Vec<String>> {
+        let Some(id) = self.resolve_picker_name(name) else {
             return Err(Vec::new());
         };
         // `name` may match an alternate entry; the routes live on the primary one.
-        let primary = self
-            .available
-            .get(&primary)
-            .and_then(alt_route_of)
-            .map(acp::ModelId::new)
-            .unwrap_or(primary);
-        let routes = self
-            .available
-            .get(&primary)
-            .map(routes_of)
-            .unwrap_or_default();
+        let routes = self.routes_for(&self.primary_of(&id));
         let word = word.trim().to_ascii_lowercase();
         match routes.iter().find(|r| r.word == word) {
-            Some(r) => Ok(acp::ModelId::new(r.key.clone())),
+            Some(r) => Ok(r.clone()),
             None => Err(routes.into_iter().map(|r| r.word).collect()),
+        }
+    }
+
+    /// Every route to the model listed as `id`, best first: the agent's ranked routes (or the entry's
+    /// own single route), plus FluxRouter when it lists the same model as an entry of its own. That
+    /// entry is then shown on this row, not as a row of its own (see [`Self::flux_hosts`]).
+    pub(crate) fn routes_for(&self, id: &acp::ModelId) -> Vec<RouteMeta> {
+        self.routes_with(id, &self.flux_index())
+    }
+
+    /// [`Self::routes_for`] with the FluxRouter entries already indexed (one pass for a whole list).
+    pub(crate) fn routes_with(&self, id: &acp::ModelId, flux: &FluxIndex) -> Vec<RouteMeta> {
+        let Some(info) = self.available.get(id) else {
+            return Vec::new();
+        };
+        let mut routes = routes_of(info);
+        if routes.is_empty() {
+            let label = route_label_of(info).unwrap_or_else(|| FLUX_ROUTE_LABEL.to_owned());
+            let badge = badge_of(info);
+            let kind = RouteKind::of_badge(&badge);
+            let word = match kind {
+                RouteKind::Flux => "flux".to_owned(),
+                _ => label
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("route")
+                    .to_ascii_lowercase(),
+            };
+            routes.push(RouteMeta {
+                key: id.0.to_string(),
+                label,
+                badge,
+                reason: connect_hint(info).unwrap_or_default(),
+                word,
+                ready: connect_hint(info).is_none(),
+                kind,
+            });
+        }
+        let sibling = (!routes.iter().any(|r| r.kind == RouteKind::Flux))
+            .then(|| {
+                routes
+                    .iter()
+                    .find_map(|r| flux.get(&canonical_model(&r.key)).cloned())
+            })
+            .flatten();
+        if let Some(flux) = sibling {
+            let hint = self.available.get(&flux).and_then(connect_hint);
+            routes.push(RouteMeta {
+                key: flux.0.to_string(),
+                label: FLUX_ROUTE_LABEL.to_owned(),
+                badge: FLUX_ROUTE_BADGE.to_owned(),
+                ready: hint.is_none(),
+                reason: hint.unwrap_or_default(),
+                word: "flux".to_owned(),
+                kind: RouteKind::Flux,
+            });
+        }
+        routes
+    }
+
+    /// The entries FluxRouter lists as models of their own, by canonical model: FluxRouter names one
+    /// `flux-pinned-gpt-6-2-astra` where the keys say `gpt-6.2-astra`, so the agent does not group them.
+    /// Signed out, the bundled catalogue's entries (`gpt-5` for `flux-pinned-gpt-5`) are the FluxRouter
+    /// models known without a network call.
+    pub(crate) fn flux_index(&self) -> FluxIndex {
+        let bundled = bundled_flux_models();
+        let mut index = FluxIndex::new();
+        for (id, info) in &self.available {
+            let plain_flux = alt_route_of(info).is_none()
+                && routes_of(info).is_empty()
+                && route_label_of(info).is_none()
+                && !info
+                    .meta
+                    .as_ref()
+                    .is_some_and(|m| m.contains_key(OUTSIDE_CATALOG_META_KEY));
+            if !plain_flux {
+                continue;
+            }
+            let model = bundled
+                .iter()
+                .find(|(bundled_id, _)| bundled_id == id.0.as_ref())
+                .map_or_else(|| canonical_model(&id.0), |(_, model)| model.clone());
+            index.entry(model).or_insert_with(|| id.clone());
+        }
+        index
+    }
+
+    /// FluxRouter entries shown as a route on another model's row: flux entry -> that row.
+    pub(crate) fn flux_hosts(&self) -> HashMap<acp::ModelId, acp::ModelId> {
+        self.flux_hosts_with(&self.flux_index())
+    }
+
+    pub(crate) fn flux_hosts_with(&self, flux: &FluxIndex) -> HashMap<acp::ModelId, acp::ModelId> {
+        let mut hosts = HashMap::new();
+        for (id, info) in &self.available {
+            if alt_route_of(info).is_some() || route_label_of(info).is_none() {
+                continue;
+            }
+            let routes = self.routes_with(id, flux);
+            if let Some(flux) = routes.last().filter(|r| r.kind == RouteKind::Flux) {
+                hosts
+                    .entry(acp::ModelId::new(flux.key.as_str()))
+                    .or_insert_with(|| id.clone());
+            }
+        }
+        hosts
+    }
+
+    /// The row `id` is shown on: its primary entry for an alternate route, the host row for a bundled
+    /// FluxRouter entry shown as a route, else `id` itself.
+    pub(crate) fn primary_of(&self, id: &acp::ModelId) -> acp::ModelId {
+        if let Some(primary) = self.available.get(id).and_then(alt_route_of) {
+            return acp::ModelId::new(primary);
+        }
+        self.flux_hosts().remove(id).unwrap_or_else(|| id.clone())
+    }
+
+    /// The name typed for the row `id`: its bare name when that resolves to the row itself
+    /// (`exact`: to this very entry, as Enter needs; otherwise to any entry shown on the row, as the
+    /// route step needs), else the entry's full name.
+    pub(crate) fn row_name(&self, id: &acp::ModelId, exact: bool) -> String {
+        let Some(info) = self.available.get(id) else {
+            return id.0.to_string();
+        };
+        let bare = bare_name_of(info);
+        let resolved = self.resolve_picker_name(bare);
+        let ok = match resolved {
+            Some(r) if exact => &r == id,
+            Some(r) => &self.primary_of(&r) == id,
+            None => false,
+        };
+        if ok {
+            bare.to_owned()
+        } else {
+            info.name.clone()
         }
     }
 
@@ -470,6 +706,18 @@ impl ModelState {
             } else {
                 None
             }
+        })
+    }
+
+    /// What `/model` accepts: an exact name or id first, then the bare name a `/model` row shows
+    /// ("gpt-6.2-astra" for "gpt-6.2-astra (ChatGPT subscription)"), on primary entries only. Other
+    /// callers (headless, settings, the startup default) keep the exact match.
+    pub(crate) fn resolve_picker_name(&self, query: &str) -> Option<acp::ModelId> {
+        self.resolve_by_name_or_id(query).or_else(|| {
+            self.available.iter().find_map(|(id, info)| {
+                (alt_route_of(info).is_none() && bare_name_of(info).eq_ignore_ascii_case(query))
+                    .then(|| id.clone())
+            })
         })
     }
 

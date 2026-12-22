@@ -272,6 +272,18 @@ impl SessionActor {
                     "This reasoning effort uses a model your organization's policy (requirements.toml allowed_models) does not allow.",
                 ));
             }
+            // The window follows the tier the effort routes to, unless the user fixed it for this session.
+            // Re-sending the effort already in use keeps a window a later report lowered.
+            if routed != cfg.model
+                && let Some(window) = self
+                    .models_manager
+                    .window_for_effort(&cfg.model, effort, false)
+                && !self.is_context_window_fixed(cfg.context_window)
+            {
+                cfg.context_window = window;
+                let source = self.compaction.threshold_source.borrow().clone();
+                self.set_compaction_threshold(window.get(), source);
+            }
             cfg.model = routed;
         }
         cfg.reasoning_effort = Some(effort);

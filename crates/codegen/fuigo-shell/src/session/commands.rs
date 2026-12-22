@@ -828,9 +828,11 @@ pub enum SessionCommand {
         priority: NotificationPriority,
         source: NotificationSource,
     },
-    /// A foreground file fire of `task_id`: its changed paths go to the next turn, whose end ends the task's run.
+    /// A foreground file fire of `task_id`: its changed paths go to the scheduled turn carrying `prompt`, whose end ends
+    /// the task's run.
     QueueChangedFiles {
         task_id: String,
+        prompt: String,
         paths: Vec<String>,
     },
     /// Drop queued or mid-turn-buffered `MonitorEvent` notifications for a task.

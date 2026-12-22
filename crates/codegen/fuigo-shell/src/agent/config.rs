@@ -4484,25 +4484,38 @@ pub(crate) fn subscription_model_overrides(
 }
 
 /// The user's own `[model.*]` plus, with no setup, every signed-in subscription's models and every
-/// found provider key's listed models. The user's own tables win on a key clash.
-fn with_signed_in_subscription_models(cfg: &Config) -> IndexMap<String, ConfigModelOverride> {
+/// found provider key's listed models. The user's own tables win on a key clash. Also returns the
+/// input limit each added provider row's listing reported, by row key.
+fn with_signed_in_subscription_models(
+    cfg: &Config,
+) -> (
+    IndexMap<String, ConfigModelOverride>,
+    Vec<(String, std::num::NonZeroU64)>,
+) {
     let own = &cfg.config_models;
     let mut merged = own.clone();
+    let mut listed_windows = Vec::new();
     if let Some(home) = fuigo_dirs::resolve_fuigo_home() {
         let home = std::path::Path::new(&home);
         for (key, entry) in subscription_model_overrides(home) {
             merged.entry(key).or_insert(entry);
         }
-        for (key, entry) in crate::auth::key_models::model_overrides(
+        for (key, entry, window) in crate::auth::key_models::model_overrides_with_windows(
             home,
             |name| std::env::var(name).ok(),
             &cfg.model_providers,
             own,
         ) {
-            merged.entry(key).or_insert(entry);
+            if merged.contains_key(&key) {
+                continue;
+            }
+            if let Some(w) = window.and_then(std::num::NonZeroU64::new) {
+                listed_windows.push((key.clone(), w));
+            }
+            merged.insert(key, entry);
         }
     }
-    merged
+    (merged, listed_windows)
 }
 
 /// Assemble the final model map. Priority (highest wins):
@@ -4515,7 +4528,7 @@ pub(crate) fn resolve_model_list(
     // A signed-in subscription is a provider: its cached model list is routed exactly as if the
     // user had written the `[model.*]` tables by hand (same endpoint binding, same transport),
     // with no TOML step. The user's own tables win on a key clash.
-    let config_models = with_signed_in_subscription_models(cfg);
+    let (config_models, listed_windows) = with_signed_in_subscription_models(cfg);
     let mut explicit_agent_type: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     if cfg.endpoints.has_custom_endpoint() {
@@ -4575,6 +4588,24 @@ pub(crate) fn resolve_model_list(
                 if entry.info.api_backend == ApiBackend::default() {
                     entry.info.api_backend.clone_from(&donor.info.api_backend);
                 }
+                // A routed lane compacts where its pool cuts; a live row that omits the threshold keeps the bundled one.
+                if entry.info.auto_compact_threshold_percent.is_none()
+                    && ROUTER_FLOORS.contains_key(&entry.info.model)
+                {
+                    entry.info.auto_compact_threshold_percent =
+                        donor.info.auto_compact_threshold_percent;
+                }
+                // Likewise a tier's own window (Flux Auto's reasoning tier) where the live row names the tier only.
+                for v in entry.info.variants.iter_mut() {
+                    if v.context_window.is_none() {
+                        v.context_window = donor
+                            .info
+                            .variants
+                            .iter()
+                            .find(|d| d.model_id == v.model_id)
+                            .and_then(|d| d.context_window);
+                    }
+                }
             }
             if resolved.contains_key(key) {
                 tracing::debug!(model_key = %key, "prefetched model overriding default");
@@ -4590,7 +4621,7 @@ pub(crate) fn resolve_model_list(
         resolved = prefetched;
     }
     // R-48: what each destination reports for its own (wire model, endpoint) pair, before any user table moves a row.
-    let reported = catalog_reports.unwrap_or_else(|| reported_windows(resolved.values()));
+    let mut reported = catalog_reports.unwrap_or_else(|| reported_windows(resolved.values()));
     // Rows whose window the user set (on the table or its `[model_providers.<id>]`): user > provider.
     let mut user_window: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Config entries that neither extend a catalog/prefetched base nor set `context_window` carry the 200K fallback;
@@ -4603,7 +4634,8 @@ pub(crate) fn resolve_model_list(
     for (key, model_override) in &config_models {
         let had_base = resolved.contains_key(key);
         let base = resolved.shift_remove(key);
-        if !had_base && model_override.context_window.is_none() {
+        // A zero window is no window: it is dropped when the table applies, so it sets nothing here either.
+        if !had_base && model_override.context_window.is_none_or(|w| w == 0) {
             window_unset.insert(key.clone());
         }
         if !had_base {
@@ -4624,7 +4656,7 @@ pub(crate) fn resolve_model_list(
             }
         });
         let effective = with_provider.as_ref().unwrap_or(model_override);
-        if effective.context_window.is_some()
+        if effective.context_window.is_some_and(|w| w > 0)
             || effective
                 .context_windows
                 .as_ref()
@@ -4749,6 +4781,15 @@ pub(crate) fn resolve_model_list(
             }
         }
         user_window.extend(sized_by_user);
+    }
+    // A provider listing's input limit is that endpoint's own report for the model, as a catalog row's is.
+    for (key, w) in listed_windows {
+        if let Some(e) = resolved.get(&key) {
+            reported
+                .entry((e.info.model.clone(), pair_endpoint(&e.info.base_url)))
+                .and_modify(|v| *v = (*v).min(w))
+                .or_insert(w);
+        }
     }
     apply_known_window_limits(&mut resolved, &reported, &user_window);
     if let Some(ref global_agent_type) = cfg.models.agent_type {

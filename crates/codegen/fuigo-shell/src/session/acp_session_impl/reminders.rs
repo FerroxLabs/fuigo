@@ -594,36 +594,100 @@ impl SessionActor {
         }
         frame_user_turn(INTERRUPT_NOTE, &user_message)
     }
-    /// Queues a file fire's reminder for the next turn; `task_id` names a foreground fire whose run that turn ends.
+    /// Queues a file fire's reminder. With no `fire` (a startup fire) it goes to the next turn; `fire` names a
+    /// foreground fire (task id, task prompt) whose reminder and run wait for the scheduled turn carrying that prompt.
     pub(super) async fn queue_changed_files_reminder(
         &self,
         reminder: Option<ConversationItem>,
-        task_id: Option<String>,
+        fire: Option<(String, String)>,
     ) {
         let mut state = self.state.lock().await;
         let pending = &mut state.scheduled_file_reminders;
-        if let Some(reminder) = reminder {
-            if pending.reminders.len() == 50 {
-                pending.reminders.pop_front();
+        let Some((task_id, prompt)) = fire else {
+            if let Some(reminder) = reminder {
+                if pending.reminders.len() == 50 {
+                    pending.reminders.pop_front();
+                }
+                pending.reminders.push_back(reminder);
             }
-            pending.reminders.push_back(reminder);
-        }
-        if let Some(task_id) = task_id
-            && !pending.task_ids.contains(&task_id)
-            && pending.task_ids.len() < 50
+            return;
+        };
+        let index = match pending
+            .fires
+            .iter()
+            .position(|fire| fire.task_id == task_id)
         {
-            pending.task_ids.push(task_id);
+            Some(index) => index,
+            None if pending.fires.len() < 50 => {
+                pending
+                    .fires
+                    .push_back(crate::session::acp_session::QueuedFileFire {
+                        task_id,
+                        prompt: String::new(),
+                        reminders: Vec::new(),
+                    });
+                pending.fires.len() - 1
+            }
+            None => return,
+        };
+        let queued = &mut pending.fires[index];
+        queued.prompt = prompt;
+        if let Some(reminder) = reminder {
+            if queued.reminders.len() == 50 {
+                queued.reminders.remove(0);
+            }
+            queued.reminders.push(reminder);
         }
     }
 
-    /// Delivers the queued reminders into this turn and returns the foreground file tasks whose runs it ends.
-    pub(super) async fn deliver_changed_files_reminders(&self) -> Vec<String> {
+    /// Delivers the queued reminders into this turn and returns the foreground file tasks whose runs it ends. Only a
+    /// scheduled turn (`scheduled`, its prompt text) takes a foreground fire, and only the fire whose task prompt it
+    /// carries: a prompt queued before a fire, or another task's turn (an unredeemed timed fire too), must not end its
+    /// run.
+    pub(super) async fn deliver_changed_files_reminders(
+        &self,
+        scheduled: Option<&str>,
+    ) -> Vec<String> {
         // Appending while a tool call is in flight would trigger conversation repair.
-        let pending = std::mem::take(&mut self.state.lock().await.scheduled_file_reminders);
-        for reminder in pending.reminders {
+        let (reminders, task_ids) = {
+            let mut state = self.state.lock().await;
+            let pending = &mut state.scheduled_file_reminders;
+            let mut reminders: Vec<_> = std::mem::take(&mut pending.reminders).into();
+            let mut task_ids = Vec::new();
+            if let Some(text) = scheduled {
+                let index = pending.fires.iter().position(|fire| fire.prompt == text);
+                if let Some(fire) = index.and_then(|index| pending.fires.remove(index)) {
+                    reminders.extend(fire.reminders);
+                    task_ids.push(fire.task_id);
+                }
+            }
+            (reminders, task_ids)
+        };
+        for reminder in reminders {
             self.chat_state_handle.push_user_message(reminder);
         }
-        pending.task_ids
+        task_ids
+    }
+
+    /// The queued prompt of `task_id`'s file fire was removed before it ran: its reminders go and its run ends now, so
+    /// the task sees changes again at once. A fire a turn already took is left to that turn.
+    pub(super) async fn release_file_fire(&self, task_id: &str) {
+        {
+            let mut state = self.state.lock().await;
+            let fires = &mut state.scheduled_file_reminders.fires;
+            let queued = fires.len();
+            fires.retain(|fire| fire.task_id != task_id);
+            if fires.len() == queued {
+                return;
+            }
+        }
+        if let Some(scheduler) = self.scheduler_handle_live.get() {
+            let _ = scheduler.0.send(
+                fuigo_tools::implementations::fuigo_build::scheduler::types::SchedulerCommand::FileRunEnded {
+                    task_id: task_id.to_owned(),
+                },
+            );
+        }
     }
 
     pub(super) fn push_system_reminder(&self, content: &str) {
@@ -1170,8 +1234,8 @@ async fn changed_files_notification_waits_for_turn_start_and_is_drained_once() {
                 count(actor.chat_state_handle.get_conversation_for_model().await),
                 0
             );
-            actor.deliver_changed_files_reminders().await;
-            actor.deliver_changed_files_reminders().await;
+            actor.deliver_changed_files_reminders(None).await;
+            actor.deliver_changed_files_reminders(None).await;
             assert_eq!(
                 count(actor.chat_state_handle.get_conversation_for_model().await),
                 1
@@ -1197,20 +1261,53 @@ async fn the_turn_that_delivers_a_foreground_file_fire_ends_its_run() {
                 persistence,
             )
             .await;
+            let fire = |task: &str, prompt: &str| Some((task.to_owned(), prompt.to_owned()));
             let reminder = changed_files_reminder(&["src/code.rs".into()]);
             actor
-                .queue_changed_files_reminder(reminder, Some("edits".into()))
+                .queue_changed_files_reminder(reminder, fire("edits", "check edits"))
                 .await;
-            // "Run now" on a file task carries no paths, but its run still ends with the turn.
+            // "Run now" on a file task carries no paths, but its run still ends with its turn.
             actor
-                .queue_changed_files_reminder(None, Some("run-now".into()))
+                .queue_changed_files_reminder(None, fire("run-now", "check now"))
                 .await;
+            // A second fire of a task before its turn joins the first.
             actor
-                .queue_changed_files_reminder(None, Some("edits".into()))
+                .queue_changed_files_reminder(None, fire("edits", "check edits"))
                 .await;
-            let task_ids = actor.deliver_changed_files_reminders().await;
-            assert_eq!(task_ids, ["edits", "run-now"]);
-            assert!(actor.deliver_changed_files_reminders().await.is_empty());
+            // A turn queued before the fire (the user's) leaves the fire to its own scheduled turn.
+            assert!(actor.deliver_changed_files_reminders(None).await.is_empty());
+            let changed_files = || async {
+                actor
+                    .chat_state_handle
+                    .get_conversation_for_model()
+                    .await
+                    .into_iter()
+                    .filter(|item| item.text_content().starts_with("<changed_files>"))
+                    .count()
+            };
+            assert_eq!(changed_files().await, 0, "the user's turn gets no paths");
+            // Each scheduled turn takes only the fire whose task prompt it carries.
+            let task_ids = actor
+                .deliver_changed_files_reminders(Some("check edits"))
+                .await;
+            assert_eq!(task_ids, ["edits"], "another task's run is not ended");
+            assert_eq!(
+                changed_files().await,
+                1,
+                "the scheduled turn gets the paths"
+            );
+            assert!(
+                actor
+                    .deliver_changed_files_reminders(Some("check edits"))
+                    .await
+                    .is_empty()
+            );
+            assert_eq!(
+                actor
+                    .deliver_changed_files_reminders(Some("check now"))
+                    .await,
+                ["run-now"]
+            );
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let end = FileRunsEnd {
                 scheduler: crate::session::LiveSchedulerHandle::new(Some(SchedulerHandle(tx))),
@@ -1223,7 +1320,51 @@ async fn the_turn_that_delivers_a_foreground_file_fire_ends_its_run() {
                 _ => panic!("only run ends"),
             })
             .collect();
-            assert_eq!(ended, ["edits", "run-now"]);
+            assert_eq!(ended, ["edits"]);
+        })
+        .await;
+}
+
+/// A file fire whose queued prompt is removed before it runs ends its task's run at once, and its paths go with it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_removed_file_fire_prompt_ends_its_run_at_once() {
+    use fuigo_tools::implementations::fuigo_build::scheduler::types::{
+        SchedulerCommand, SchedulerHandle,
+    };
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (gateway, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (persistence, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+            let actor = crate::session::acp_session::support::create_test_actor(
+                0,
+                256_000,
+                85,
+                gateway,
+                persistence,
+            )
+            .await;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            actor.scheduler_handle_live.set(Some(SchedulerHandle(tx)));
+            actor
+                .queue_changed_files_reminder(
+                    changed_files_reminder(&["src/code.rs".into()]),
+                    Some(("edits".into(), "check edits".into())),
+                )
+                .await;
+            actor.release_file_fire("edits").await;
+            assert!(
+                matches!(rx.try_recv(), Ok(SchedulerCommand::FileRunEnded { task_id }) if task_id == "edits"),
+                "the run ends when its prompt is removed"
+            );
+            assert!(
+                actor
+                    .deliver_changed_files_reminders(Some("check edits"))
+                    .await
+                    .is_empty(),
+                "nothing is left for a later turn"
+            );
+            actor.release_file_fire("edits").await;
+            assert!(rx.try_recv().is_err(), "a fire no longer queued ends nothing");
         })
         .await;
 }

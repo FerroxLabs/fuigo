@@ -108,6 +108,9 @@ pub struct UserPromptBlock {
     /// Images of this prompt rebuilt from the stored session on resume (in memory only), so `/rewind` can re-attach them.
     /// Prompts sent in this run keep theirs in `AgentView::sent_prompt_attachments` instead.
     pub resumed_images: Vec<crate::prompt_images::PastedImage>,
+    /// The sent images, drawn as thumbnails under the prompt on a terminal with the inline overlay (the echoed
+    /// session copies under `<session>/images/`, live and on resume), in the order they were sent.
+    pub thumbnails: Vec<crate::prompt_images::ScrollbackImageRef>,
 }
 
 impl UserPromptBlock {
@@ -121,6 +124,7 @@ impl UserPromptBlock {
             skill_token_ranges: Vec::new(),
             sent_image_numbers: Vec::new(),
             resumed_images: Vec::new(),
+            thumbnails: Vec::new(),
         }
     }
 
@@ -162,6 +166,7 @@ impl UserPromptBlock {
             skill_token_ranges: Vec::new(),
             sent_image_numbers: Vec::new(),
             resumed_images: Vec::new(),
+            thumbnails: Vec::new(),
         }
     }
 
@@ -187,6 +192,7 @@ impl UserPromptBlock {
             skill_token_ranges,
             sent_image_numbers: Vec::new(),
             resumed_images: Vec::new(),
+            thumbnails: Vec::new(),
         }
     }
 
@@ -204,6 +210,7 @@ impl UserPromptBlock {
             skill_token_ranges,
             sent_image_numbers: Vec::new(),
             resumed_images: Vec::new(),
+            thumbnails: Vec::new(),
         }
     }
 
@@ -217,6 +224,7 @@ impl UserPromptBlock {
             skill_token_ranges: Vec::new(),
             sent_image_numbers: Vec::new(),
             resumed_images: Vec::new(),
+            thumbnails: Vec::new(),
         }
     }
 
@@ -230,6 +238,7 @@ impl UserPromptBlock {
             skill_token_ranges: Vec::new(),
             sent_image_numbers: Vec::new(),
             resumed_images: Vec::new(),
+            thumbnails: Vec::new(),
         }
     }
 
@@ -557,6 +566,36 @@ pub(crate) fn mark_latest_prompt_images_sent(
     latest.is_some_and(|id| mark_entry_images_sent(scrollback, id, numbers))
 }
 
+/// Add `image` to the newest user prompt's thumbnails (once per file).
+pub(crate) fn add_latest_prompt_thumbnail(
+    scrollback: &mut crate::scrollback::state::ScrollbackState,
+    image: crate::prompt_images::ScrollbackImageRef,
+) -> bool {
+    let latest = (0..scrollback.len()).rev().find(|idx| {
+        scrollback.get(*idx).is_some_and(|e| {
+            matches!(
+                e.block,
+                crate::scrollback::block::RenderBlock::UserPrompt(_)
+            )
+        })
+    });
+    let Some(entry) = latest.and_then(|idx| scrollback.entry_mut(idx)) else {
+        return false;
+    };
+    let crate::scrollback::block::RenderBlock::UserPrompt(block) = &mut entry.block else {
+        return false;
+    };
+    if block.thumbnails.iter().any(|t| t.path == image.path) {
+        return false;
+    }
+    block.thumbnails.push(image);
+    entry.invalidate_cache();
+    // The thumbnail adds rows: remeasure, or the cached height reserves none
+    let id = entry.id;
+    scrollback.mark_height_dirty(id);
+    true
+}
+
 /// Keep a replayed user-message image on the newest user prompt for `/rewind` (resume only).
 pub(crate) fn keep_latest_prompt_resumed_image(
     scrollback: &mut crate::scrollback::state::ScrollbackState,
@@ -617,6 +656,22 @@ impl BlockContent for UserPromptBlock {
 
     fn has_raw_mode(&self) -> bool {
         false
+    }
+
+    /// The same inline-media path as tool thumbnails; `None` without the overlay, so other terminals keep the text.
+    fn inline_media(&self) -> Option<crate::prompt_images::InlineMediaInfo> {
+        self.inline_media_all().into_iter().next()
+    }
+
+    /// Every sent image, a row of thumbnails under the prompt.
+    fn inline_media_all(&self) -> Vec<crate::prompt_images::InlineMediaInfo> {
+        if !crate::terminal::image::scrollback_inline_overlay_active() {
+            return Vec::new();
+        }
+        self.thumbnails
+            .iter()
+            .filter_map(crate::prompt_images::ScrollbackImageRef::inline_media_info)
+            .collect()
     }
 
     fn is_foldable(&self) -> bool {

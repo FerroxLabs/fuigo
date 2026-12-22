@@ -3,6 +3,12 @@
 // and record its digests.
 //
 //   node verify-published-platform.js <platform> [--digest-out <file>]
+//   node verify-published-platform.js <platform> --no-exec
+//
+// `--no-exec` is for the publish job, which runs on Linux x64 and must check platform packages an
+// earlier run already published BEFORE the meta package pins them. It cannot run five of the six
+// binaries, so instead of `--version` it requires the binary to contain the stamp literal
+// "<version> (<tree12>)" that build.rs compiles in. It skips the digests and the meta-package install.
 //
 // Every npm call goes through pinned-npm.js: the same isolation as `public_npm` in
 // scripts/release/registry-release-inputs.sh (empty environment, no npmrc, both registries
@@ -24,6 +30,8 @@ assert(['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64', 'win32-arm64',
 const digestFlag = args.indexOf('--digest-out');
 const digestOut = digestFlag === -1 ? null : args[digestFlag + 1];
 assert(digestFlag === -1 || digestOut, '--digest-out needs a file');
+const noExec = args.includes('--no-exec');
+assert(!(noExec && digestOut), '--no-exec records no digests');
 const version = require('../package.json').version;
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fuigo-published-check-'));
 const npmHome = makeHome();
@@ -45,9 +53,6 @@ try {
     fs.writeFileSync(binary, raw, {mode: 0o755});
     const description = execFileSync('file', ['-b', binary], {encoding: 'utf8'}).trim();
     assert.match(description, arch === 'arm64' ? /arm64|aarch64/i : /x86[-_]64/i);
-    const result = execFileSync(binary, ['--version'], {timeout: 60000, encoding: 'utf8',
-        env: {...process.env, HOME: dir, USERPROFILE: dir, FUIGO_HOME: path.join(dir, 'home')}}).trim();
-    assert(result.includes(` ${version} `), `Unexpected version: ${result}`);
     // `--version` stamps the first 12 hex of the source TREE id, not the commit id. FUIGO_EXPECTED_RELEASE_COMMIT
     // optionally overrides it and holds an expected source tree id (full or 12 hex); otherwise HEAD^{tree} of this checkout.
     let expectedTree = process.env.FUIGO_EXPECTED_RELEASE_COMMIT;
@@ -58,7 +63,17 @@ try {
         } catch (e) { throw new Error(`cannot read the source tree id with git: ${e.message}`); }
     }
     assert(/^[0-9a-f]{12,}$/i.test(expectedTree), `bad expected source tree id: ${expectedTree}`);
-    assert(result.includes(`(${expectedTree.slice(0, 12).toLowerCase()})`), `Wrong source stamp: ${result}`);
+    const stamp = `${version} (${expectedTree.slice(0, 12).toLowerCase()})`;
+    let result;
+    if (noExec) {
+        assert(raw.includes(stamp), `Wrong source stamp: ${name} does not contain "${stamp}"`);
+        result = `fuigo ${stamp} (stamp found, not executed)`;
+    } else {
+        result = execFileSync(binary, ['--version'], {timeout: 60000, encoding: 'utf8',
+            env: {...process.env, HOME: dir, USERPROFILE: dir, FUIGO_HOME: path.join(dir, 'home')}}).trim();
+        assert(result.includes(` ${version} `), `Unexpected version: ${result}`);
+        assert(result.includes(`(${expectedTree.slice(0, 12).toLowerCase()})`), `Wrong source stamp: ${result}`);
+    }
     // The github-release job lays out the raw binary from this same registry
     // tarball; logging its sha256 lets the release be matched to this run.
     const sha256 = crypto.createHash('sha256').update(raw).digest('hex');
@@ -68,7 +83,7 @@ try {
         fs.writeFileSync(digestOut, JSON.stringify({platform, name: manifest.name, version,
             integrity: packed.integrity, sha256}, null, 2) + '\n');
     }
-    if (platform === 'linux-x64' || platform === 'darwin-arm64') {
+    if (!noExec && (platform === 'linux-x64' || platform === 'darwin-arm64')) {
         const prefix = path.join(dir, 'installed');
         const env = {...process.env, HOME: dir, FUIGO_HOME: path.join(dir, 'installed-home')};
         // npm itself stays pinned; only its lifecycle scripts see the scratch HOME/FUIGO_HOME.

@@ -428,7 +428,7 @@ fn maybe_drain_queue_rows(agent: &mut AgentView, notices: &mut Vec<String>) -> Q
         PromptMode::EditingQueued { id, .. } => Some(*id),
         _ => None,
     };
-    let queued = match if combine_queued_prompts_enabled() {
+    let mut queued = match if combine_queued_prompts_enabled() {
         agent.session.dequeue_combined_prompt(editing_id)
     } else {
         agent.session.dequeue_prompt()
@@ -436,6 +436,18 @@ fn maybe_drain_queue_rows(agent: &mut AgentView, notices: &mut Vec<String>) -> Q
         Some(q) => q,
         None => return QueueDrain::blocked(),
     };
+    // A paste sent before this session existed (or saved under another session) gets its copy in this session's images/
+    // folder now, as a later paste has: the sent prompt names that copy, which its thumbnail is drawn from
+    // shortcut: this one write runs on the event loop (a normal paste's copy is already here, so it is skipped); move it
+    // to the persist effect if a send ever stalls on it
+    if !queued.images.is_empty()
+        && let Some(dir) =
+            crate::prompt_images::session_images_dir(Some(&session_id), &agent.session.cwd)
+    {
+        for image in &mut queued.images {
+            crate::prompt_images::ensure_in_session_images(image, &dir);
+        }
+    }
 
     // A new turn is starting: follow-up chips belong to the previous response and must not linger into it
     agent.clear_follow_ups();

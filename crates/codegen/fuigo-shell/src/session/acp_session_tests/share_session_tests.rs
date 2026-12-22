@@ -327,6 +327,44 @@ fn status_lists_the_shared_server_and_says_why_an_opted_in_one_is_private() {
     });
 }
 
+/// An opted-in server that cannot be shared tells the user so in one line, once, and keeps working privately; a shared
+/// one says nothing.
+#[test]
+fn an_opted_in_server_that_runs_privately_says_so_once() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let host = host("share = true");
+    run(async {
+        let share = crate::agent::share_host::HostShare::new();
+        let pool = share.pool();
+        let notices = |actor: &SessionActor| -> Vec<String> {
+            actor
+                .mcp_merge
+                .told
+                .borrow()
+                .iter()
+                .filter(|notice| notice.contains("runs privately"))
+                .cloned()
+                .collect()
+        };
+        let a = session(&host, Some(&pool), true).await;
+        assert!(shared(&a).await);
+        assert!(notices(&a).is_empty(), "a shared server says nothing");
+        let no_account = session(&host, Some(&pool), false).await;
+        let told = notices(&no_account);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains(SERVER) && told[0].contains("Unknown account"));
+        let no_pool = session(&host, None, true).await;
+        let told = notices(&no_pool);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("sharing is not available here"));
+        assert!(call(&no_account, "still-works").await.is_ok());
+        drop((a, no_account, no_pool));
+        share.close().await;
+    });
+}
+
 /// A disabled server or a withdrawn approval refuses every new call from a session that already holds the server;
 /// nothing reaches the child. Restoring it lets calls through again (a live check, not a latch). `/untrust` leaves the
 /// user's own server running, as it does a private one (R-442 (4)).
@@ -1009,7 +1047,12 @@ async fn session_start(
     {
         let mut st = actor.mcp_state.lock().await;
         st.configs = configs(&host.cwd);
-        assert_eq!(st.configs.len(), 1, "the fixture server is configured");
+        assert!(
+            st.configs
+                .iter()
+                .any(|c| crate::session::mcp_servers::mcp_server_name(c) == SERVER),
+            "the fixture server is configured"
+        );
     }
     actor.ensure_mcp_tools_initialized().await;
     actor
@@ -2183,6 +2226,86 @@ fn a_tool_list_change_during_a_call_leaves_no_stale_tool() {
             assert_eq!(count(&host, "label", label), 1, "{label} was sent once");
         }
         assert_eq!(count(&host, "event", "start"), 1);
+        drop((a, b));
+        share.close().await;
+    });
+}
+
+/// A server that announces new tools while it answers the session's first listing: the session ends up with the new
+/// tools, not the listing it was answering when the announcement came.
+#[test]
+fn a_tool_list_change_announced_during_the_first_listing_is_not_missed() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let host = host("share = true");
+    std::fs::write(host.root.join("change-in-list"), "").unwrap();
+    run(async {
+        let share = crate::agent::share_host::HostShare::new();
+        let pool = share.pool();
+        let a = session(&host, Some(&pool), true).await;
+        wait_for("the session listed the renamed tool", || async {
+            tool_names(&a).await == ["echo2"]
+        })
+        .await;
+        drop(a);
+        share.close().await;
+    });
+}
+
+/// A session whose start still waits for another server when its shared server announces new tools: the listing its
+/// start installs later must not replace the newer tools.
+#[test]
+fn a_tool_change_while_the_session_start_waits_for_another_server_is_kept() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let host = host("share = true");
+    run(async {
+        let share = crate::agent::share_host::HostShare::new();
+        let pool = share.pool();
+        let a = session(&host, Some(&pool), true).await;
+        // A second, private server whose handshake holds the next session's start.
+        let slow_root = host.root.join("slow");
+        std::fs::create_dir(&slow_root).unwrap();
+        std::fs::write(slow_root.join("hold-initialize"), "").unwrap();
+        let script = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../fuigo-mcp/tests/fixtures/share_stdio.py"
+        );
+        let mut config = std::fs::read_to_string(&host.config).unwrap();
+        config.push_str(&format!(
+            "[mcp_servers.slow]\ncommand = '/usr/bin/python3'\nargs = ['-I', '-S', '{script}', '{}']\n",
+            slow_root.display()
+        ));
+        std::fs::write(&host.config, config).unwrap();
+        let held =
+            crate::session::mcp_admission::admit_for_session("share-test", configs(&host.cwd));
+        for definition in &held.held {
+            ap::approve_mcp_definition(&definition.key, &definition.digest).unwrap();
+        }
+        let listings = count(&host, "method", "tools/list");
+        let b = session_start(&host, Some(&pool), true, |_| ()).await;
+        wait_for("B listed the shared server", || async {
+            count(&host, "method", "tools/list") > listings
+        })
+        .await;
+        assert!(
+            call(&a, "change-tools")
+                .await
+                .unwrap()
+                .contains("change-tools")
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        std::fs::remove_file(slow_root.join("hold-initialize")).unwrap();
+        wait_for("B's start settled", || async {
+            b.mcp_state.lock().await.listed_tools.contains_key("slow")
+        })
+        .await;
+        wait_for("B lists the renamed tool", || async {
+            tool_names(&b).await == ["echo2"]
+        })
+        .await;
         drop((a, b));
         share.close().await;
     });

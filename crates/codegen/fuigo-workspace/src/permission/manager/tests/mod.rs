@@ -24,6 +24,9 @@ mod w_sec_tests;
 #[path = "sessfence_tests.rs"]
 mod sessfence_tests;
 
+#[path = "read_only_mcp_tests.rs"]
+mod read_only_mcp_tests;
+
 async fn decide(
     handle: &PermissionHandle,
     access: AccessKind,

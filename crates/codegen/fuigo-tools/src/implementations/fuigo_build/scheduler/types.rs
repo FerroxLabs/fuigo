@@ -498,7 +498,17 @@ pub(crate) struct FileFires {
     pub(crate) runs: std::collections::HashMap<String, FileRun>,
     /// Changes made inside a run's end grace: they never fire by themselves, and ride along with the task's next fire.
     pub(crate) tail: std::collections::HashMap<String, Vec<String>>,
+    /// Background file tasks this scheduler fired or asked the coordinator about. A task that fired before this
+    /// scheduler existed (the toolset was rebuilt) may still have a child running whose run this scheduler never
+    /// recorded: its first change asks the coordinator.
+    pub(crate) known: std::collections::HashSet<String>,
 }
+
+/// Actor-private, never persisted: the timed tasks whose skip in a folder that is not trusted was already announced.
+/// Cleared once a timed fire runs in a trusted folder, so a later untrust is announced again. A one-off in it is held
+/// pending (not selected for a timed fire) until then.
+#[derive(Debug, Default)]
+pub(crate) struct UntrustedSkips(pub(crate) std::collections::HashSet<String>);
 
 /// One file fire still queued or running.
 #[derive(Debug, Clone, Copy)]

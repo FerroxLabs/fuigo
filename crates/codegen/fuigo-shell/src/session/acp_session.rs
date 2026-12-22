@@ -379,12 +379,20 @@ fn backdate_edit_hold(
 /// All chat state has been fully migrated to `ChatStateActor` via `chat_state_handle`.
 /// That covers conversation, tokens, timing, prompt_index, prompt_texts, agent_edited_paths, last_compaction_prompt_index, and sampling_config.
 /// Credentials (api_key, optional extra access key, client_version) live in the `credentials` sync mutex on `SessionActor`.
-/// Foreground file fires waiting for the next turn: their changed-files reminders, and the tasks whose runs end with
-/// that turn (`FileRunsEnd`).
+/// File fires waiting for their turn. A startup fire's reminders go to the next turn; each foreground fire waits for
+/// the scheduled turn its fire queued (the one carrying its task's prompt), whose end ends its run (`FileRunsEnd`).
 #[derive(Default)]
 pub(crate) struct ScheduledFileReminders {
     pub(crate) reminders: VecDeque<ConversationItem>,
-    pub(crate) task_ids: Vec<String>,
+    pub(crate) fires: VecDeque<QueuedFileFire>,
+}
+
+/// One foreground file task's queued fire: its prompt (the text its scheduled turn carries) and its changed-files
+/// reminders. A second fire of the task before its turn joins this one.
+pub(crate) struct QueuedFileFire {
+    pub(crate) task_id: String,
+    pub(crate) prompt: String,
+    pub(crate) reminders: Vec<ConversationItem>,
 }
 
 pub(crate) struct State {

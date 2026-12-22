@@ -2110,7 +2110,7 @@ async fn foreground_file_fire_queues_paths_without_minting_a_ticket() {
     )
     .await;
     assert!(
-        matches!(commands.try_recv().unwrap(), SessionCommand::QueueChangedFiles { task_id, paths } if paths == [path] && task_id == "file-task")
+        matches!(commands.try_recv().unwrap(), SessionCommand::QueueChangedFiles { task_id, paths, .. } if paths == [path] && task_id == "file-task")
     );
     let fuigo_acp_lib::AcpClientMessage::ExtNotification(inject) = gateway_rx.try_recv().unwrap()
     else {

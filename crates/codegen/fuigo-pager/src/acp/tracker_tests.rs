@@ -5840,7 +5840,7 @@ fn mcp_image_result_gets_an_inline_thumbnail() {
     assert!(!media.is_video);
     assert_eq!(block.more_images, 0);
 }
-/// R-449 caps: one thumbnail per call; the rest are counted for the `+N more` line.
+/// Only the first image has a saved preview: one thumbnail, and the rest are counted for the `+N more` line.
 #[test]
 fn mcp_result_with_many_images_shows_one_thumbnail_and_counts_the_rest() {
     use crate::scrollback::block::BlockContent;
@@ -5930,5 +5930,132 @@ fn mcp_image_result_without_a_preview_folder_stays_text_only() {
             .unwrap()
             .contains(fuigo_tools::util::base64_images::IMAGE_CONTENT_PLACEHOLDER),
         "the text fallback is unchanged"
+    );
+}
+/// A pasted image's echoed user-message block shows as the prompt's thumbnail on a terminal that draws them, looked up
+/// by file name in the session's own images/ folder only; without graphics the prompt keeps its text alone.
+#[test]
+fn a_sent_image_echo_becomes_the_prompt_thumbnail_only_where_thumbnails_are_drawn() {
+    use crate::scrollback::block::BlockContent;
+    use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+    let _modes = crate::theme::cache::pin_theme();
+    let images = tempfile::tempdir().unwrap();
+    let saved = images.path().join("image-1.png");
+    mcp_test_png(&saved);
+    let elsewhere = tempfile::tempdir().unwrap();
+    mcp_test_png(&elsewhere.path().join("outside.png"));
+    let echo = |uri: &str| {
+        let mut meta = acp::Meta::new();
+        meta.insert("fuigo.dev/imageDisplayNumber".into(), serde_json::json!(1));
+        acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Image(
+            acp::ImageContent::new("iVBORw0KGgo=", "image/png")
+                .uri(Some(uri.to_owned()))
+                .meta(Some(meta)),
+        )))
+    };
+    let thumbnail_after = |protocol, uri: String| {
+        let _g = set_protocol_for_test(protocol);
+        let mut sb = ScrollbackState::new();
+        sb.push_block(RenderBlock::UserPrompt(
+            crate::scrollback::blocks::UserPromptBlock::new("look [Image #1]"),
+        ));
+        let mut tracker = AcpUpdateTracker::new();
+        tracker.mcp_preview_dir = crate::terminal::image::scrollback_inline_overlay_active()
+            .then(|| images.path().to_path_buf());
+        tracker.handle_update(echo(&uri), &meta(), &mut sb);
+        let RenderBlock::UserPrompt(block) = &sb.get(0).unwrap().block else {
+            panic!("expected the user prompt");
+        };
+        assert_eq!(block.sent_image_numbers, vec![1], "still marked sent");
+        block.inline_media().map(|m| m.path)
+    };
+    let uri = format!("file://{}", saved.display());
+    assert_eq!(
+        thumbnail_after(GraphicsProtocol::Kitty, uri.clone()),
+        Some(saved.clone())
+    );
+    assert_eq!(thumbnail_after(GraphicsProtocol::None, uri), None);
+    // Only the name is used: a uri naming another folder never opens that file
+    let outside = format!("file://{}", elsewhere.path().join("outside.png").display());
+    assert_eq!(thumbnail_after(GraphicsProtocol::Kitty, outside), None);
+}
+/// Every saved image of an MCP result is shown, the first as the thumbnail and the next beside it, for use_tool and a
+/// direct call alike; only images without a saved preview are counted as `+N more`.
+#[test]
+fn every_saved_mcp_image_is_shown_and_only_the_rest_are_counted() {
+    use crate::scrollback::block::BlockContent;
+    let _modes = crate::theme::cache::pin_theme();
+    let _kitty = crate::terminal::image::set_protocol_for_test(
+        crate::terminal::image::GraphicsProtocol::Kitty,
+    );
+    let second_of = |tc: &acp::ToolCall, dir: &std::path::Path| {
+        let path = dir.join(fuigo_tools::util::mcp_truncate::mcp_preview_file_name_at(
+            &tc.tool_call_id.0,
+            1,
+        ));
+        mcp_test_png(&path);
+        path
+    };
+    let paths = |all: Vec<crate::prompt_images::InlineMediaInfo>| {
+        all.into_iter().map(|m| m.path).collect::<Vec<_>>()
+    };
+    let tc = mcp_image_tool_call(3);
+    let (dir, first) = saved_preview_for(&tc);
+    let second = second_of(&tc, dir.path());
+    let block = use_tool_block_in(&tc, Some(dir.path()));
+    assert_eq!(paths(block.inline_media_all()), vec![first, second]);
+    assert_eq!(block.more_images, 1);
+
+    let tc = direct_mcp_image_call(3);
+    let (dir, first) = saved_preview_for(&tc);
+    let second = second_of(&tc, dir.path());
+    let block = direct_block(&tc, Some(dir.path()));
+    assert_eq!(paths(block.inline_media_all()), vec![first, second]);
+    assert_eq!(block.summary, "+1 more image");
+}
+/// Each echoed image of a prompt becomes one of its thumbnails, in order; an echo seen again adds nothing.
+#[test]
+fn every_sent_image_echo_becomes_a_prompt_thumbnail_once() {
+    use crate::scrollback::block::BlockContent;
+    use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+    let _modes = crate::theme::cache::pin_theme();
+    let _g = set_protocol_for_test(GraphicsProtocol::Kitty);
+    let images = tempfile::tempdir().unwrap();
+    let saved: Vec<_> = (1..=2)
+        .map(|n| {
+            let path = images.path().join(format!("image-{n}.png"));
+            mcp_test_png(&path);
+            path
+        })
+        .collect();
+    let echo = |n: usize| {
+        let mut meta = acp::Meta::new();
+        meta.insert("fuigo.dev/imageDisplayNumber".into(), serde_json::json!(n));
+        acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Image(
+            acp::ImageContent::new("iVBORw0KGgo=", "image/png")
+                .uri(Some(format!("file://{}", saved[n - 1].display())))
+                .meta(Some(meta)),
+        )))
+    };
+    let mut sb = ScrollbackState::new();
+    sb.push_block(RenderBlock::UserPrompt(
+        crate::scrollback::blocks::UserPromptBlock::new("look [Image #1] [Image #2]"),
+    ));
+    let mut tracker = AcpUpdateTracker::new();
+    tracker.mcp_preview_dir = Some(images.path().to_path_buf());
+    for n in [1, 2, 2] {
+        tracker.handle_update(echo(n), &meta(), &mut sb);
+    }
+    let RenderBlock::UserPrompt(block) = &sb.get(0).unwrap().block else {
+        panic!("expected the user prompt");
+    };
+    assert_eq!(block.sent_image_numbers, vec![1, 2]);
+    assert_eq!(
+        block
+            .inline_media_all()
+            .into_iter()
+            .map(|m| m.path)
+            .collect::<Vec<_>>(),
+        saved
     );
 }

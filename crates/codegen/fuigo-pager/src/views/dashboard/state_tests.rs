@@ -6415,7 +6415,7 @@ mod dispatch_model_routes {
                 .map(|r| r.description.clone())
                 .collect();
             assert_eq!(rows.len(), 2, "{rows:?}");
-            assert_eq!(rows[0], "via Flux Router: $2.5 in / $10 out per 1M tokens");
+            assert_eq!(rows[0], "$2.5 in / $10 out per 1M tokens");
         }
     }
 

@@ -154,7 +154,7 @@ When **Confirm before rewind** is on (default in `/settings`), every pick asks f
 
 ### Shell changes
 
-In a trusted git folder, Fuigo takes a snapshot of the files in the current folder at the start of each turn, and another at its end when a command ran. `/rewind` with files puts back what commands changed, byte for byte (line endings, binary files, the executable bit and symbolic links included). Snapshots are kept inside the session folder; Fuigo never writes your `.git` folder, index, HEAD or refs.
+Shell snapshots are off by default; turn them on as described at the end of this section. With them on, in a trusted git folder, Fuigo takes a snapshot of the files in the current folder at the start of each turn, and another at its end when a command ran. `/rewind` with files puts back what commands changed, byte for byte (line endings, binary files, the executable bit and symbolic links included). Snapshots are kept inside the session folder; Fuigo never writes your `.git` folder, index, HEAD or refs.
 
 - The picker shows `+N shell changes` on a turn whose commands changed files, and **Shell changes unknown** on a turn that ran a command Fuigo could not snapshot.
 - When a turn you undo has unknown changes, the confirm step says so and why: those files stay as they are.
@@ -167,11 +167,11 @@ In a trusted git folder, Fuigo takes a snapshot of the files in the current fold
 - When a turn ends while a background task is still running, its changes are unknown. When a turn's snapshot cannot be read, the rewind does not start and nothing changes.
 - The result adds a **Not restored** list (with the reason for each file) and says when a command moved HEAD. Fuigo restores files only; it never moves HEAD or changes the index.
 
-Shell snapshots never cover: ignored files (for example `node_modules/`, build output, `.env*`), secret-looking files (`*.pem`, `*.key`, `id_rsa*`, `.netrc`, `credentials.json` and similar), files over 16 MiB, Git LFS or encrypted (`filter`) files, submodules and nested repositories, files outside the current folder, and side effects outside the files (network calls, databases, pushes). Edits made by Fuigo's file tools are restored as before, in ignored and secret-looking files too, while the file is still the one the tool left there. A folder that is not a git repository, a folder you have not trusted, and a session whose files are on another machine take no snapshots.
+Shell snapshots never cover: ignored files (for example `node_modules/`, build output, `.env*`), secret-looking files, in any letter case (`.env*`, `.envrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.kdbx`, `*.ppk`, `id_rsa*`, `id_dsa*`, `id_ecdsa*`, `id_ed25519*`, `.netrc`, `.npmrc`, `.pypirc`, `.pgpass`, `.git-credentials`, `credentials.json`, `auth.json`), files over 16 MiB, Git LFS or encrypted (`filter`) files, submodules and nested repositories, files outside the current folder, and side effects outside the files (network calls, databases, pushes). Edits made by Fuigo's file tools are restored as before, in ignored and secret-looking files too, while the file is still the one the tool left there. A folder that is not a git repository, a folder you have not trusted, and a session whose files are on another machine take no snapshots.
 
 Changes another program made in the same folder during the turn (an editor, another session) are undone with the turn. When a command moves a file Fuigo did not save (for example an ignored one) onto a name it did save, `/rewind` puts back the saved name's earlier content, but the moved file does not come back under its old name. When, in one turn, a command creates a file, a file tool edits it and a command deletes it, `/rewind` writes back the file as the command first wrote it; the confirm step lists it as deleted externally. If a snapshot takes longer than 3 seconds twice, snapshots turn off for the session.
 
-Shell snapshots are on in the TUI and for ACP clients, and off in headless `-p` mode unless you set them. To turn them off, set `features.rewind_shell_snapshots = false` in your config, or `FUIGO_REWIND_SHELL_SNAPSHOTS=0`.
+Shell snapshots are off by default, because a rewind also undoes what other programs changed in the folder while a command ran. To turn them on, set `features.rewind_shell_snapshots = true` in your config, or `FUIGO_REWIND_SHELL_SNAPSHOTS=1`. With them off, the picker marks a turn that ran a command **Shell changes unknown** (shell snapshots are off), and `/rewind` leaves what commands changed as it is.
 
 ---
 
@@ -385,7 +385,7 @@ The smaller state files -- `summary.json`, `plan.json`, and `signals.json` -- ar
 - `current_model_id` -- the model in use
 - `parent_session_id` -- the source session for a fork or restore
 - `agent_name` -- the agent definition active when the session was last saved
-- `last_turn_summary` -- an ultra-short summary of the most recent turn. The summary and the early title refresh are made only for a client that displays them (the TUI does; see `fuigo/postTurnDisplay` in [Agent mode](15-agent-mode.md)), unless `turn_summary` or `title_refresh` is set explicitly
+- `last_turn_summary` -- an ultra-short summary of the most recent turn. The summary and the early title refresh are made only for a client that displays them (any client that does not set `fuigo/postTurnDisplay` to `false`; see [Agent mode](15-agent-mode.md)), unless `turn_summary` or `title_refresh` is set explicitly
 - `last_recap` -- a bounded preview of the latest session recap
 
 ### Disk Usage

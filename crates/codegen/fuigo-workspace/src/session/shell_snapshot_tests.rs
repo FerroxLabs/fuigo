@@ -269,6 +269,21 @@ fn t5_secret_names_are_skipped_and_never_stored() {
             "node_modules/x.js",
             "id_rsa",
             "deep/cert.pem",
+            // Any case, and the other common key, certificate and keystore names.
+            "sub/.ENV",
+            ".Env.Production",
+            "Server.KEY",
+            "Credentials.JSON",
+            "id_ecdsa",
+            "id_dsa",
+            "cert.P12",
+            "store.pfx",
+            "app.jks",
+            "release.keystore",
+            "vault.kdbx",
+            "putty.ppk",
+            ".envrc",
+            ".pgpass",
         ];
         let w = window(&store, || {
             for s in secrets {
@@ -527,7 +542,7 @@ fn quoted_names_hash_and_restore() {
         want.sort();
         assert_eq!(paths(&store.changed(&w).await.unwrap()), want);
         let now = store.hash_current(&names.map(str::to_owned)).await.unwrap();
-        assert!(now.iter().all(|s| matches!(s, PathState::Present(_))));
+        assert!(now.iter().all(|s| matches!(s, PathState::Present(..))));
         all_ok(&restore_all(&store, &w).await);
         for n in names {
             assert!(!f.repo.join(n).exists(), "{n:?}");
@@ -551,7 +566,7 @@ fn hash_current_matches_the_window_end() {
             change
                 .after
                 .as_ref()
-                .map(|(_, id)| PathState::Present(id.clone()))
+                .map(|(mode, id)| PathState::Present(*mode, id.clone()))
                 .as_ref()
         );
         assert_eq!(now[1], PathState::Absent);
@@ -783,6 +798,32 @@ fn t10_windows_held_ancestor_cannot_be_renamed() {
             "a held ancestor was renamed"
         );
         assert_eq!(std::fs::read(f.repo.join("d/x")).unwrap(), b"inside");
+    });
+}
+
+/// A command that made a file and a directory link: rewind removes the link itself (Windows refuses to delete a
+/// directory link as a file) and both, and leaves the linked folder and its files alone.
+#[cfg(windows)]
+#[test]
+fn windows_directory_link_made_in_a_turn_is_removed_as_a_link() {
+    rt().block_on(async {
+        let f = fixture(&[("d/inner.txt", b"inner")]);
+        let store = ShellSnapshotStore::open(&f.session, &f.repo).await.unwrap();
+        let mut linked = true;
+        let w = window(&store, || {
+            write(&f.repo.join("a.txt"), b"made");
+            // Needs Developer Mode or the symlink privilege; without it there is nothing to test.
+            linked = std::os::windows::fs::symlink_dir("d", f.repo.join("lnk")).is_ok();
+        })
+        .await;
+        if !linked {
+            eprintln!("skipped: this account cannot create directory links");
+            return;
+        }
+        all_ok(&restore_all(&store, &w).await);
+        assert!(f.repo.join("lnk").symlink_metadata().is_err());
+        assert!(!f.repo.join("a.txt").exists());
+        assert_eq!(std::fs::read(f.repo.join("d/inner.txt")).unwrap(), b"inner");
     });
 }
 
@@ -1438,7 +1479,7 @@ fn r23_current_state_below_a_link_is_unknown() {
             .unwrap();
         assert_eq!(now[0], PathState::Unknown);
         assert_eq!(now[1], PathState::Absent);
-        assert!(matches!(now[2], PathState::Present(_)), "{now:?}");
+        assert!(matches!(now[2], PathState::Present(..)), "{now:?}");
     });
 }
 

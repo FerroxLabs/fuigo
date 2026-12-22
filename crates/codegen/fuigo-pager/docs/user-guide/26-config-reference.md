@@ -226,12 +226,12 @@ User-level configuration lives in `$FUIGO_HOME/config.toml` (default `~/.fuigo/c
 | `features.mcp_recursive_config_watch` | `boolean` | `yes` | `user` | Watch `<cwd>/` and `<cwd>/.fuigo/` for project MCP config edits. Name is a misnomer; watches are non-recursive. |
 | `features.non_git_warning` | `boolean` | `yes` | `user` | Show a blocking warning when Fuigo starts outside a Git repository. |
 | `features.peer_messaging` | `boolean` | `pin` | `user` | Named sessions that message each other, on one machine. Default true (since 1.0.53; set it to false for the earlier behaviour). Also `FUIGO_PEER_MESSAGING`. A repository's own config file and a server-delivered campaign cannot turn it on. See [Named Sessions](28-named-sessions.md). |
-| `features.remote_control` | `boolean` | `pin` | `user` | Phone remote control. Default false. Also `FUIGO_REMOTE`. See [Phone remote control](#phone-remote-control). |
+| `features.remote_control` | `boolean` | `pin` | `user` | Phone remote control. Not used in this release. Default false. Also `FUIGO_REMOTE`. See [Phone remote control](#phone-remote-control). |
 | `features.machine_peers` | `boolean` | `pin` | `user` | Messages between your own machines. Default false. Also `FUIGO_MACHINE_PEERS`. |
 | `features.remember_mode` | `boolean` | `—` | `—` | Remember the last permission mode across sessions. Read from user `config.toml` only. |
 | `features.remote_fetch` | `boolean` | `pin` | `fleet` | Pin remote model-catalog and asset fetch. Managed wins over the user file when both set. |
 | `features.repo_status_in_system_prompt` | `boolean` | `pin` | `user` | Enable or disable `repo_status_in_system_prompt`. Default true. Also `FUIGO_REPO_STATUS_IN_SYSTEM_PROMPT`. |
-| `features.rewind_shell_snapshots` | `boolean` | `pin` | `user` | Enable or disable `rewind_shell_snapshots`. Default true. Also `FUIGO_REWIND_SHELL_SNAPSHOTS`. |
+| `features.rewind_shell_snapshots` | `boolean` | `pin` | `user` | Enable or disable `rewind_shell_snapshots`. Default false. Also `FUIGO_REWIND_SHELL_SNAPSHOTS`. |
 | `features.session_recap` | `boolean` | `pin` | `user` | Enable or disable `session_recap`. Default true. Also `FUIGO_SESSION_RECAP`. |
 | `features.dashboard_registry` | `boolean` | `pin` | `user` | List this Fuigo's sessions on other same-user dashboards (`/dashboard`), which can also stop a turn here. Separate from peer messaging: with only this on, nothing is sent or delivered. Default true. Also `FUIGO_DASHBOARD_REGISTRY`. False hides this process from other dashboards. |
 | `features.session_search` | `boolean` | `pin` | `user` | Enable or disable `session_search`. Default true. Also `FUIGO_SESSION_SEARCH`. |
@@ -241,7 +241,7 @@ User-level configuration lives in `$FUIGO_HOME/config.toml` (default `~/.fuigo/c
 | `features.telemetry` | `boolean / session_metrics / off` | `pin` | `user` | Product telemetry mode. Enterprise default is off. |
 | `features.terminal_theme` | `boolean` | `pin` | `user` | Reveal the transparent `terminal` theme in `/theme` and the settings chooser. Default false. Also `FUIGO_TERMINAL_THEME`. |
 | `features.title_refresh` | `boolean` | `pin` | `user` | Early-session auto-title refresh. Unset, it follows `turn_summary`, including the client condition there. Pin this in requirements to beat FUIGO_TITLE_REFRESH. |
-| `features.turn_summary` | `boolean` | `pin` | `user` | A one-line summary after each turn. Default: only while an attached client displays it (the TUI, or a host that declares `fuigo/postTurnDisplay`). `true` makes it for every interactive client, `false` for none. Also `FUIGO_TURN_SUMMARY`. |
+| `features.turn_summary` | `boolean` | `pin` | `user` | A one-line summary after each turn. Default: only while an attached client displays it (any client that does not set `fuigo/postTurnDisplay` to `false`). `true` makes it for every interactive client, `false` for none. Also `FUIGO_TURN_SUMMARY`. |
 | `features.two_pass_compaction` | `boolean` | `pin` | `user` | Enable or disable `two_pass_compaction`. Default true. Also `FUIGO_TWO_PASS_COMPACTION`. |
 | `features.code_mode` | `boolean` | — | `user` | Enable the experimental `batch_tools` tool. Default `false`. `FUIGO_CODE_MODE` overrides the file setting. |
 | `features.video_gen` | `boolean` | `pin` | `user` | Enable video tools / `/imagine-video`. |
@@ -762,6 +762,8 @@ Use a model ID from your catalog. Omit `effort` for the model default or choose 
 Settings saves update changed keys and remove keys you clear. Fuigo keeps unrelated keys, comments and key order. If a file uses TOML 1.1 syntax the editor cannot parse, such as a trailing comma in an inline table, Fuigo rewrites the whole document. This can remove comments and change key order.
 
 ## Phone remote control
+
+> **Not used in this release.** Phone remote control is not available in this release. It is built but not switched on yet, and it arrives in a later release once its service is live. The settings below have no effect yet.
 
 Phone remote control is off by default. To enable it, set `remote_control = true` in
 `[features]`. A requirements policy can keep it disabled. Only an interactive pager

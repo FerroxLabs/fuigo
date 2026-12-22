@@ -18,7 +18,7 @@ const path = require('path');
 const zlib = require('zlib');
 const { spawnSync } = require('child_process');
 const os = require('os');
-const { installVendorBinary, ensureFuigoHome, STAMP_NAME, globalInstallKind } = require('./fuigo-replace.js');
+const { installVendorBinary, ensureFuigoHome, STAMP_NAME, globalInstallKind, parseVersion, compareVersions } = require('./fuigo-replace.js');
 
 const IS_WINDOWS = process.platform === 'win32';
 const EXE = IS_WINDOWS ? '.exe' : '';
@@ -61,16 +61,27 @@ function swapCanonical(canonicalPath, versionedName, versionedPath) {
         return;
     }
     const oldPath = canonicalPath + '.old';
+    // Sweep leftovers: `<exe>.old` and the `<exe>.old.<pid>-<n>.old` names the Rust updater also uses.
+    // One still running cannot be deleted and stays until a later install.
+    const dir = path.dirname(canonicalPath);
+    const oldPrefix = path.basename(oldPath) + '.';
     try { fs.unlinkSync(oldPath); } catch {}
+    try {
+        for (const e of fs.readdirSync(dir)) {
+            if (e.startsWith(oldPrefix) && e.endsWith('.old')) try { fs.unlinkSync(path.join(dir, e)); } catch {}
+        }
+    } catch {}
     try {
         try { fs.unlinkSync(canonicalPath); } catch {}
         fs.copyFileSync(versionedPath, canonicalPath);
     } catch {
-        fs.renameSync(canonicalPath, oldPath);
+        // A `.old` that survived the sweep is a running image: it cannot be replaced, so move aside to a free name.
+        const aside = fs.existsSync(oldPath) ? `${oldPath}.${process.pid}-${Date.now()}.old` : oldPath;
+        fs.renameSync(canonicalPath, aside);
         try {
             fs.copyFileSync(versionedPath, canonicalPath);
         } catch {
-            try { fs.renameSync(oldPath, canonicalPath); } catch {}
+            try { fs.renameSync(aside, canonicalPath); } catch {}
             throw new Error('locked');
         }
     }
@@ -144,7 +155,9 @@ function binariesInUse(files) {
 // the current version and the previous one (a process may still be running it), and
 // follows the Rust updater's rules (cleanup_downloads.rs): symlinks, files younger than
 // CLEANUP_FRESH_MS and binaries a live process executes are left alone.
-// Exact prefix + hyphen + digit, so fuigo-* never matches fuigo-pager-*.
+// Only regular files named exactly <binName>-<version>[.exe], where the version is X.Y.Z or a release
+// prerelease (X.Y.Z-alpha.N, -beta.N, -rc.N): fuigo-* never matches fuigo-pager-*, and a user's own
+// file such as fuigo-1.0.51.patch or fuigo-1.0.51-backup is never deleted.
 // `opts` is for tests: { isInUse(file), now }.
 function cleanupOldVersions(canonicalDir, binName, version, opts = {}) {
     try {
@@ -152,15 +165,19 @@ function cleanupOldVersions(canonicalDir, binName, version, opts = {}) {
         const now = opts.now === undefined ? Date.now() : opts.now;
         const prefix = `${binName}-`;
         const currentVersioned = `${binName}-${version}${EXE}`;
+        const versionOf = (e) => {
+            if (!e.startsWith(prefix) || !e.endsWith(EXE) || e === currentVersioned) return null;
+            const v = e.slice(prefix.length, e.length - EXE.length);
+            const parsed = parseVersion(v);
+            if (!parsed || /\+/.test(v)) return null;
+            return parsed.pre === null || /^(alpha|beta|rc)(\.\d+)*$/.test(parsed.pre) ? v : null;
+        };
         const old = fs.readdirSync(canonicalDir)
             .filter((e) => {
-                if (!e.startsWith(prefix)) return false;
-                if (e.includes('.tmp.') || e.includes('.link.')) return false;
-                if (e === currentVersioned) return false;
-                if (!/^\d/.test(e.slice(prefix.length))) return false;
-                try { return !fs.lstatSync(path.join(canonicalDir, e)).isSymbolicLink(); } catch { return false; }
+                if (versionOf(e) === null) return false;
+                try { return fs.lstatSync(path.join(canonicalDir, e)).isFile(); } catch { return false; }
             })
-            .sort(byVersionDescending(prefix));
+            .sort((a, b) => compareVersions(versionOf(b), versionOf(a)));
         const stale = [];
         for (const name of old.slice(1)) {
             const full = path.join(canonicalDir, name);
@@ -180,27 +197,16 @@ function cleanupOldVersions(canonicalDir, binName, version, opts = {}) {
 }
 
 // Record that npm installed this, and which registry `fuigo update` should use.
-// Rewrites the file only when a value changes, via a temp file + rename, owner-only (0600).
-// A config.toml that does not parse is left untouched (never replaced by a bare `[cli]`).
+// The user's file is edited as text, never re-serialized: only the `installer` and `npm_registry` lines
+// under [cli] change (added when missing), so comments, layout and every other setting stay as written.
+// The slow registry lookup runs before the file is read, and the file is read again just before the
+// temp file is renamed over it, so a setting another Fuigo session saves meanwhile is not lost.
+// Owner-only (0600) when created; an existing file keeps its mode. A config.toml that does not parse,
+// or whose [cli] cannot be edited line by line (an inline or dotted `cli`), is left untouched.
 function writeInstallerConfig(fuigoHome) {
     let TOML;
     try { TOML = require('@iarna/toml'); } catch { debug('@iarna/toml unavailable, config.toml not written'); return; }
     const configPath = path.join(fuigoHome, 'config.toml');
-    let obj = {};
-    let exists = false;
-    try {
-        const text = fs.readFileSync(configPath, 'utf8');
-        exists = true;
-        obj = TOML.parse(text);
-    } catch (e) {
-        if (exists || (e && e.code !== 'ENOENT')) {
-            debug(`config.toml unreadable or not valid TOML, left untouched: ${e.message}`);
-            return;
-        }
-    }
-    const before = JSON.stringify(obj);
-    obj.cli ??= {};
-    obj.cli.installer = 'npm';
     const registry = process.env.FUIGO_NPM_REGISTRY || (() => {
         try {
             // cwd is the user's home, never the launch directory: a project .npmrc there must not
@@ -217,19 +223,85 @@ function writeInstallerConfig(fuigoHome) {
         } catch {}
         return null;
     })();
-    if (registry) obj.cli.npm_registry = registry;
-    if (JSON.stringify(obj) === before && fs.existsSync(configPath)) return;
-    // 0600 for a new file; an existing file keeps the mode its owner gave it.
-    let mode = 0o600;
-    try { mode = fs.statSync(configPath).mode & 0o777; } catch {}
-    const tmp = `${configPath}.tmp.${process.pid}`;
-    try {
-        fs.writeFileSync(tmp, TOML.stringify(obj), { encoding: 'utf8', mode, flag: 'w' });
-        if (!IS_WINDOWS) fs.chmodSync(tmp, mode);
-        fs.renameSync(tmp, configPath);
-    } finally {
-        try { fs.unlinkSync(tmp); } catch {}
+    const want = { installer: 'npm' };
+    if (registry) want.npm_registry = registry;
+    const read = () => { try { return fs.readFileSync(configPath, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
+    for (let attempt = 0; attempt < 3; attempt++) {
+        let text;
+        let obj;
+        try {
+            text = read();
+            obj = text === null ? {} : TOML.parse(text);
+        } catch (e) {
+            debug(`config.toml unreadable or not valid TOML, left untouched: ${e.message}`);
+            return;
+        }
+        const cli = obj.cli;
+        if (cli && Object.keys(want).every((k) => cli[k] === want[k])) return;
+        const patched = patchCliKeys(text ?? '', want);
+        // The edit must parse to exactly the old settings plus ours; anything else is left alone.
+        let ok = false;
+        try {
+            const expected = JSON.parse(JSON.stringify(obj));
+            expected.cli = { ...(expected.cli ?? {}), ...want };
+            ok = canonicalJson(TOML.parse(patched)) === canonicalJson(expected);
+        } catch {}
+        if (!ok) { debug('config.toml [cli] is not editable line by line, left untouched'); return; }
+        if (text === null) {
+            try {
+                fs.writeFileSync(configPath, patched, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+                return;
+            } catch (e) {
+                if (e.code === 'EEXIST') continue; // created meanwhile: edit that file instead
+                throw e;
+            }
+        }
+        let mode = 0o600;
+        try { mode = fs.statSync(configPath).mode & 0o777; } catch {}
+        const tmp = `${configPath}.tmp.${process.pid}`;
+        try {
+            fs.writeFileSync(tmp, patched, { encoding: 'utf8', mode, flag: 'w' });
+            if (!IS_WINDOWS) fs.chmodSync(tmp, mode);
+            if (read() !== text) continue; // changed since it was read: start over from the new text
+            fs.renameSync(tmp, configPath);
+            return;
+        } finally {
+            try { fs.unlinkSync(tmp); } catch {}
+        }
     }
+    debug('config.toml kept changing, left untouched');
+}
+
+// Set `key = value` lines in the [cli] table of TOML text: replace an existing line, else insert right
+// after the [cli] header, else append a [cli] table. Keeps the file's line endings and final newline.
+function patchCliKeys(text, values) {
+    const eol = text.includes('\r\n') ? '\r\n' : '\n';
+    const trailing = text === '' || text.endsWith('\n');
+    const lines = text === '' ? [] : text.split(/\r?\n/);
+    if (trailing && lines.length) lines.pop();
+    const header = lines.findIndex((l) => /^\s*\[\s*cli\s*\]\s*(#.*)?$/.test(l));
+    const set = Object.entries(values).map(([k, v]) => [k, `${k} = ${JSON.stringify(v)}`]);
+    if (header === -1) {
+        return [...lines, ...(lines.length ? [''] : []), '[cli]', ...set.map(([, l]) => l), ''].join(eol);
+    }
+    let end = lines.findIndex((l, i) => i > header && /^\s*\[/.test(l));
+    if (end === -1) end = lines.length;
+    const insert = [];
+    for (const [k, line] of set) {
+        const at = lines.findIndex((l, i) => i > header && i < end && new RegExp(`^\\s*${k}\\s*=`).test(l));
+        // Keep a trailing `# comment` after the old value (the value itself may hold a quoted `#`).
+        const comment = at === -1 ? ''
+            : lines[at].match(/^[^=]*=\s*(?:"(?:[^"\\]|\\.)*"|'[^']*'|(?!["'])[^\s#]*)(\s*#.*)$/)?.[1] ?? '';
+        if (at === -1) insert.push(line); else lines[at] = line + comment;
+    }
+    lines.splice(header + 1, 0, ...insert);
+    return lines.join(eol) + (trailing ? eol : '');
+}
+
+// JSON with object keys sorted, so two parses compare equal whatever the key order.
+function canonicalJson(v) {
+    return JSON.stringify(v, (_, x) => (x && typeof x === 'object' && !Array.isArray(x)
+        ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, x[k]])) : x));
 }
 
 // Unix, launched through a symlink (npm's bin link): swap the package's bin/fuigo
@@ -315,4 +387,4 @@ function installCanonical({ fuigoHome, version, brotliPath, binaryPath, stamp, p
     }
 }
 
-module.exports = { installCanonical, writeVendorBinary, cleanupOldVersions, byVersionDescending, writeInstallerConfig };
+module.exports = { installCanonical, writeVendorBinary, cleanupOldVersions, byVersionDescending, writeInstallerConfig, patchCliKeys, swapCanonical };

@@ -315,6 +315,9 @@ pub struct PermissionRequest {
     /// W-SEC-01: the host declared `fuigo/permissionPrompts`, so a protected edit in bypass is asked there, as S1 asks.
     /// Set by the permission handle from the session's guard (any value given is overwritten).
     pub client_prompts: bool,
+    /// An MCP call from a read-only subagent (Explore, Plan). An MCP tool may write, so always-approve does not cover
+    /// it: it is judged as in the default mode (rules, grants, the prompt), and refused where no prompt can be shown.
+    pub read_only_mcp: bool,
 }
 /// What a `PermissionRequest` hook answered for a prompt about to be shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -396,6 +399,7 @@ impl PermissionRequest {
             prompt_hook: None,
             prompt_wait: None,
             client_prompts: false,
+            read_only_mcp: false,
         }
     }
 }

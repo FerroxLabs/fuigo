@@ -1632,10 +1632,42 @@ fn default_equal_choice_is_written_over_a_managed_value() {
         .enable_all()
         .build()
         .unwrap();
-    rt.block_on(update_config(|c| c.ui.compact_mode = false))
+    rt.block_on(crate::util::config::set_compact_mode(false))
         .unwrap();
     let saved: TomlValue = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(saved["ui"]["compact_mode"].as_bool(), Some(false));
+}
+
+/// Saving an unrelated setting writes no default for a key a managed tier sets, so the managed value stays in force.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: fixtures write test-owned files in a temp FUIGO_HOME"
+)]
+#[test]
+#[serial_test::serial]
+fn an_unrelated_save_leaves_managed_ui_choices_alone() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let _env = fuigo_test_support::EnvGuard::set("FUIGO_HOME", home.path());
+    std::fs::write(
+        home.path().join("managed_config.toml"),
+        "[ui]\ncompact_mode = true\nfork_secondary_model = \"corp-model\"\n",
+    )
+    .unwrap();
+    let path = home.path().join("config.toml");
+    std::fs::write(&path, "[ui]\nfuture_knob = 1\n").unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(crate::util::config::set_show_timestamps(true))
+        .unwrap();
+    let saved: TomlValue = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["ui"]["show_timestamps"].as_bool(), Some(true));
+    assert!(saved["ui"].get("compact_mode").is_none(), "{saved}");
+    assert!(saved["ui"].get("fork_secondary_model").is_none(), "{saved}");
 }
 
 /// The 1.1 fallback applies the diff: a cleared key goes, unknown keys and a

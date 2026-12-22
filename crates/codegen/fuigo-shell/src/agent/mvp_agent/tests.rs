@@ -1846,6 +1846,67 @@ async fn an_effort_that_names_its_own_model_switches_the_id() {
     );
     assert_eq!(plain_cfg.reasoning_effort, Some(ReasoningEffort::Low));
 }
+/// An effort whose tier names its own window (Flux Auto's reasoning tier) sizes the session by it; a tier without
+/// one, or a row whose window the user set, keeps the row's window.
+#[tokio::test]
+async fn an_effort_tier_with_its_own_window_sizes_the_session() {
+    use crate::agent::config::{EndpointsConfig, ModelEntry, ModelVariant};
+    use crate::agent::mvp_agent::reasoning_effort::EffortTarget;
+    use fuigo_sampling_types::{ReasoningEffort, ReasoningEffortOption};
+    let agent = build_minimal_agent_for_tests();
+    let option = |value: ReasoningEffort| ReasoningEffortOption {
+        id: value.as_str().to_string(),
+        value,
+        label: value.as_str().to_string(),
+        description: None,
+        default: false,
+    };
+    let mut routed = ModelEntry::fallback("tiered", &EndpointsConfig::default());
+    routed.info.supports_reasoning_effort = true;
+    routed.info.reasoning_efforts = vec![option(ReasoningEffort::Medium), option(ReasoningEffort::High)];
+    routed.info.context_window = std::num::NonZeroU64::new(129_024).unwrap();
+    routed.info.variants = vec![
+        ModelVariant {
+            effort: ReasoningEffort::Medium,
+            model_id: "tiered-standard".into(),
+            context_window: None,
+        },
+        ModelVariant {
+            effort: ReasoningEffort::High,
+            model_id: "tiered-reasoning".into(),
+            context_window: std::num::NonZeroU64::new(500_000),
+        },
+    ];
+    agent.models_manager.insert_test_entry("tiered", routed.clone());
+    let sid = acp::SessionId::new("effort-window-sess");
+    let at = |effort| {
+        let mut cfg = agent.prepare_sampling_config_for_model(&routed, None);
+        agent.models_manager.apply_supported_effort(
+            &mut cfg,
+            Some(effort),
+            &sid,
+            EffortTarget::ModelSwitch,
+        );
+        (cfg.model, cfg.context_window)
+    };
+    assert_eq!(at(ReasoningEffort::High), ("tiered-reasoning".into(), 500_000));
+    assert_eq!(at(ReasoningEffort::Medium), ("tiered-standard".into(), 129_024));
+    // A live effort change back to a tier without its own window returns to the row's window.
+    let window = |effort| {
+        agent
+            .models_manager
+            .window_for_effort("tiered-reasoning", effort, false)
+            .map(std::num::NonZeroU64::get)
+    };
+    assert_eq!(window(ReasoningEffort::Medium), Some(129_024));
+    assert_eq!(window(ReasoningEffort::High), Some(500_000));
+    // The user's own window for the row stands at every effort.
+    let mut pinned = routed.clone();
+    pinned.info.window_user = true;
+    agent.models_manager.insert_test_entry("tiered", pinned);
+    assert_eq!(window(ReasoningEffort::High), None);
+    assert_eq!(at(ReasoningEffort::High), ("tiered-reasoning".into(), 129_024));
+}
 /// A session persists whichever id the effort picked, and the catalog has to find the entry from it.
 /// Otherwise it resumes on an unrelated model, with its retry, timeout and compaction settings back at the defaults.
 #[tokio::test]

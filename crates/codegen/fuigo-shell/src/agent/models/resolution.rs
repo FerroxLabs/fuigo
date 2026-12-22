@@ -31,10 +31,23 @@ pub(crate) fn selectable_catalog_key_for_persisted(
         return Some(id.clone());
     }
     let id_str = id.0.as_ref();
-    if let Some((key, _)) = models.iter().rev().find(|(key, entry)| {
+    let selectable_match = |(key, entry): &(&String, &ModelEntry)| {
         available.contains_key(&acp::ModelId::new((*key).clone()))
             && entry.info.has_model_id(id_str)
-    }) {
+    };
+    // A subscription row beats a same-slug API-key row: a resumed subscription session never moves to a metered key.
+    if let Some((key, _)) = models
+        .iter()
+        .rev()
+        .filter(selectable_match)
+        .find(|(_, entry)| {
+            entry
+                .auth_provider
+                .as_ref()
+                .is_some_and(|p| p.subscription_provider().is_some())
+        })
+        .or_else(|| models.iter().rev().find(selectable_match))
+    {
         return Some(acp::ModelId::new(key.clone()));
     }
     resolve_catalog_key(models, id).filter(|key| available.contains_key(key))

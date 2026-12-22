@@ -10,9 +10,16 @@ use super::mcp::drop_server_tools;
 use super::*;
 use crate::session::mcp_servers::{AdmittedMcpLaunch, McpToolRegistration};
 use fuigo_mcp::share_pool::{Reservation, SharePool};
-use fuigo_mcp::share_types::{SessionIncarnation, ShareAccount, ShareSandbox, ShareStatus};
+use fuigo_mcp::share_types::{
+    SessionIncarnation, ShareAccount, ShareChange, ShareSandbox, ShareStatus,
+};
 
 pub(super) type SharedListing = (Vec<fuigo_mcp::tool_cache::Tool>, Vec<McpToolRegistration>);
+/// The lease's changes, subscribed before its first listing, and the state that listing reflects: a change announced
+/// between the listing and the watch is still seen.
+pub(super) type ShareWatch = (tokio::sync::watch::Receiver<ShareChange>, ShareChange);
+/// How often a listing is taken again because the server announced new tools while it was being listed.
+const LIST_AGAIN_LIMIT: u32 = 3;
 
 /// A reservation and the session's live check for every later call through it.
 pub(super) struct Reserved {
@@ -38,6 +45,12 @@ fn private_note(reason: &str) -> String {
         true => reason.to_owned(),
         false => format!("Private — {reason}"),
     }
+}
+
+/// The one line the user sees when a server asked to be shared runs as this session's own process instead.
+fn private_notice(name: &str, note: &str) -> String {
+    let reason = note.strip_prefix("Private — ").unwrap_or(note);
+    format!("MCP server \"{name}\" is set to share but runs privately in this session ({reason}).")
 }
 
 /// The least time one shared `tools/list` walk gets.
@@ -136,6 +149,10 @@ impl SessionActor {
             let mut st = self.mcp_state.lock().await;
             for launch in &candidates {
                 st.set_share_note(launch.name(), PRIVATE_NO_POOL.to_string());
+                // A subagent never shares: its parent already said so.
+                if !self.startup_hints.is_subagent {
+                    self.tell_config_notice(private_notice(launch.name(), PRIVATE_NO_POOL));
+                }
             }
             return Vec::new();
         };
@@ -162,6 +179,7 @@ impl SessionActor {
         if !private.is_empty() {
             let mut st = self.mcp_state.lock().await;
             for (name, note) in private {
+                self.tell_config_notice(private_notice(&name, &note));
                 st.set_share_note(&name, note);
             }
         }
@@ -270,13 +288,17 @@ pub(super) async fn publish_reserved(
     generation: u64,
     name: &str,
     reserved: Reserved,
-) -> Result<SharedListing, String> {
+) -> Result<(SharedListing, ShareWatch), String> {
     let published = publish_and_list(me, mcp_state, generation, name, reserved).await;
     if let Err(reason) = &published {
         let mut st = mcp_state.lock().await;
         // An outdated init says nothing: the current config's init owns the server's text.
         if st.generation() == generation {
-            st.set_share_note(name, private_note(reason));
+            let note = private_note(reason);
+            if let Some(actor) = me.upgrade() {
+                actor.tell_config_notice(private_notice(name, &note));
+            }
+            st.set_share_note(name, note);
         }
     }
     published
@@ -288,7 +310,7 @@ async fn publish_and_list(
     generation: u64,
     name: &str,
     reserved: Reserved,
-) -> Result<SharedListing, String> {
+) -> Result<(SharedListing, ShareWatch), String> {
     let Reserved {
         reservation,
         gate,
@@ -296,7 +318,7 @@ async fn publish_and_list(
         note,
     } = reserved;
     let view = reservation.ready().await.map_err(|e| e.to_string())?;
-    let (listed, member) = {
+    let (mut listed, member, mut watch) = {
         let mut st = mcp_state.lock().await;
         st.publish_shared(generation, name.to_string(), reservation, &view, gate)
             .map_err(|e| e.to_string())?;
@@ -307,23 +329,42 @@ async fn publish_and_list(
         );
         st.set_share_settings(name, settings);
         let member = st.shared_lease(name).map(|lease| lease.id());
-        (list_through_lease(&st, name), member)
+        let watch = st.shared_lease(name).map(|lease| {
+            let changes = lease.changes();
+            let seen = *changes.borrow();
+            (changes, seen)
+        });
+        (list_through_lease(&st, name), member, watch)
     };
-    let failed = match listed {
-        Ok((client, call, deadline)) => {
-            let tools = call.list_tools(deadline).await.map_err(|e| e.to_string());
-            drop(call);
-            match tools {
-                Ok(tools) => {
-                    let regs = client
-                        .registrations_from_tools(tools.clone(), Arc::clone(mcp_state))
-                        .await;
-                    return Ok((tools, regs));
-                }
-                Err(e) => e,
+    let mut again = 0;
+    let failed = loop {
+        let (client, call, deadline) = match listed {
+            Ok(listed) => listed,
+            Err(e) => break e,
+        };
+        let tools = call.list_tools(deadline).await.map_err(|e| e.to_string());
+        drop(call);
+        let tools = match tools {
+            Ok(tools) => tools,
+            Err(e) => break e,
+        };
+        if let Some((changes, seen)) = watch.as_mut() {
+            let now = changes.borrow().tools_revision;
+            // The server announced new tools while they were being listed: list again.
+            if now != seen.tools_revision && again < LIST_AGAIN_LIMIT {
+                again += 1;
+                seen.tools_revision = now;
+                listed = list_through_lease(&*mcp_state.lock().await, name);
+                continue;
             }
         }
-        Err(e) => e,
+        let Some(watch) = watch else {
+            break "Sharing has closed".to_string();
+        };
+        let regs = client
+            .registrations_from_tools(tools.clone(), Arc::clone(mcp_state))
+            .await;
+        return Ok(((tools, regs), watch));
     };
     let current = {
         let mut st = mcp_state.lock().await;
@@ -372,18 +413,17 @@ impl SessionActor {
     /// and its tools, then reserves again with fresh consent or starts privately. Ends with the session or once this
     /// membership left the session's map; a config change that keeps the server keeps its lease and this watch
     /// (R-442 (2)).
-    pub(super) async fn watch_shared(&self, name: String) {
-        let Some((mut changes, member)) = self
+    pub(super) async fn watch_shared(&self, name: String, (mut changes, mut seen): ShareWatch) {
+        let Some(member) = self
             .mcp_state
             .lock()
             .await
             .shared_lease(&name)
-            .map(|lease| (lease.changes(), lease.id()))
+            .map(|lease| lease.id())
         else {
             return;
         };
         let me = self.me.clone();
-        let mut seen = *changes.borrow_and_update();
         tokio::task::spawn_local(async move {
             loop {
                 // A dropped sender means the generation is gone: treat it as retired.
@@ -506,10 +546,10 @@ impl SessionActor {
         }
         if let Some((_, reservation)) = self.reserve_shared(&mut launches).await.pop() {
             match publish_reserved(&self.me, &self.mcp_state, generation, name, reservation).await {
-                Ok((tools, regs)) => {
+                Ok(((tools, regs), watch)) => {
                     self.install_shared_tools(name, generation, tools, regs)
                         .await;
-                    Box::pin(self.watch_shared(name.to_string())).await;
+                    Box::pin(self.watch_shared(name.to_string(), watch)).await;
                     return;
                 }
                 Err(reason) => {

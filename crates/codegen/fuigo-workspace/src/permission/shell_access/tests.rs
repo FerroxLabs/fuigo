@@ -2444,3 +2444,148 @@ fn macos_spellings_of_the_fuigo_home_are_protected() {
         );
     }
 }
+
+/// Git reads `config` in every submodule's git directory and `config.worktree` under `extensions.worktreeConfig`, and
+/// `core.hooksPath` or `core.fsmonitor` there runs code: a file-tool edit asks. The shell floor is unchanged, so
+/// `git config` keeps working under always-approve.
+#[test]
+fn file_edits_of_submodule_and_worktree_git_config_are_protected() {
+    for path in [
+        "/work/repo/.git/modules/sub/config",
+        "/work/repo/.git/modules/a/modules/b/config",
+        "/work/repo/.git/config.worktree",
+        "/work/repo/.git/modules/sub/config.worktree",
+        "/work/repo/.GIT/Modules/sub/CONFIG",
+    ] {
+        assert_eq!(
+            file_edit_protection(Path::new(path)),
+            Some(ProtectedEditReason::GitHooks),
+            "{path}"
+        );
+        assert_eq!(edit_target_protection(Path::new(path)), None, "{path}");
+    }
+    for path in [
+        "/work/repo/src/config",
+        "/work/repo/modules/sub/config",
+        "/work/repo/config.worktree",
+        "/work/repo/.git/modules/sub/configs",
+    ] {
+        assert_eq!(file_edit_protection(Path::new(path)), None, "{path}");
+    }
+}
+
+/// Plugin trees: Fuigo loads hooks, MCP servers and agents from every plugin in them.
+#[test]
+fn plugin_trees_are_protected() {
+    for path in [
+        "/work/repo/.fuigo/plugins/p/hooks/hooks.json",
+        "/work/repo/.claude/plugins/p/plugin.json",
+        "/home/user/.claude/plugins/cache/p/hooks/hooks.json",
+        "/home/user/.fuigo/plugins/p/scripts/run.sh",
+        "/home/user/.fuigo/installed-plugins/p/plugin.json",
+    ] {
+        assert_eq!(
+            edit_target_protection(Path::new(path)),
+            Some(ProtectedEditReason::HookRoot),
+            "{path}"
+        );
+    }
+    for path in [
+        "/work/repo/plugins/p/plugin.json",
+        "/work/repo/src/plugins/mod.rs",
+        "/work/repo/.cursor/plugins/p/plugin.json",
+        "/work/repo/.fuigo/plugin-data/p/state.json",
+    ] {
+        assert_eq!(edit_target_protection(Path::new(path)), None, "{path}");
+    }
+    let home = tempfile::tempdir().unwrap();
+    let home_path = home.path();
+    for dir in ["plugins", "installed-plugins"] {
+        let file = home_path.join(dir).join("p").join("plugin.json");
+        assert_eq!(
+            protected_plugin_tree(&file, &[], Some(home_path)),
+            Some(ProtectedEditReason::HookRoot),
+            "{dir} under a custom $FUIGO_HOME"
+        );
+    }
+    assert_eq!(
+        protected_plugin_tree(&home_path.join("plugin-data/p/x"), &[], Some(home_path)),
+        None
+    );
+}
+
+/// The files that hold which hooks are off, which MCP definitions are approved and the sandbox grants: a silent edit
+/// turns a hook back on, approves a server or widens what sandboxed commands may do.
+#[test]
+fn hook_mcp_and_sandbox_state_files_are_protected() {
+    let home = tempfile::tempdir().unwrap();
+    let home_path = home.path();
+    for (file, reason) in [
+        ("disabled-hooks", ProtectedEditReason::HookRoot),
+        (
+            "mcp_approved_definitions.json",
+            ProtectedEditReason::McpConfig,
+        ),
+        ("sandbox_grants.toml", ProtectedEditReason::FuigoSandbox),
+    ] {
+        assert_eq!(
+            protected_fuigo_config_file_with_home(&home_path.join(file), &[file], Some(home_path)),
+            Some(reason),
+            "{file} under a custom $FUIGO_HOME"
+        );
+        let dotted = Path::new("/home/user/.fuigo").join(file);
+        assert_eq!(edit_target_protection(&dotted), Some(reason), "{file}");
+        let elsewhere = Path::new("/work/repo/config").join(file);
+        assert_eq!(edit_target_protection(&elsewhere), None, "{file}");
+    }
+    let grants = home_path
+        .join("sessions")
+        .join("ws")
+        .join("sandbox_grants.toml");
+    assert_eq!(
+        protected_fuigo_config_file_with_home(
+            &grants,
+            &["sessions", "ws", "sandbox_grants.toml"],
+            Some(home_path)
+        ),
+        Some(ProtectedEditReason::FuigoSandbox)
+    );
+    assert_eq!(
+        edit_target_protection(Path::new(
+            "/home/user/.fuigo/sessions/ws/sandbox_grants.toml"
+        )),
+        Some(ProtectedEditReason::FuigoSandbox)
+    );
+    assert_eq!(
+        edit_target_protection(Path::new("/work/repo/sessions/ws/sandbox_grants.toml")),
+        None
+    );
+}
+
+/// A folder named in `<fuigo home>/hooks-paths` is a hook source: its hook files run on the next session start, so an
+/// edit there asks.
+#[test]
+fn an_edit_in_a_folder_registered_in_hooks_paths_is_protected() {
+    if fuigo_test_support::env::rerun_in_own_process() {
+        return;
+    }
+    let _lock = crate::ENV_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let hooks = tempfile::tempdir().unwrap();
+    let hooks_dir = dunce::canonicalize(hooks.path()).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let other_dir = dunce::canonicalize(other.path()).unwrap();
+    std::fs::write(
+        home.path().join("hooks-paths"),
+        format!("{}\n", hooks_dir.display()),
+    )
+    .unwrap();
+    let _home = crate::TestEnvGuard::set("FUIGO_HOME", home.path());
+    assert_eq!(
+        edit_target_protection(&hooks_dir.join("gate.json")),
+        Some(ProtectedEditReason::HookRoot)
+    );
+    assert_eq!(edit_target_protection(&other_dir.join("gate.json")), None);
+}

@@ -410,8 +410,8 @@ pub struct AcpUpdateTracker {
     session_cwd: Option<PathBuf>,
     /// The session's MCP preview folder (`<session>/images`), only while this pager draws thumbnails (R-449).
     mcp_preview_dir: Option<PathBuf>,
-    /// The session [`Self::mcp_preview_dir`] was computed for.
-    mcp_preview_session: Option<acp::SessionId>,
+    /// The session and cwd [`Self::mcp_preview_dir`] was computed for.
+    mcp_preview_session: Option<(acp::SessionId, PathBuf)>,
     /// Compaction-related activity override.
     /// Set by `set_compaction_activity()` from ExtNotification events, cleared by `finish_turn()`.
     compaction_activity: Option<TurnActivity>,
@@ -597,12 +597,16 @@ impl AcpUpdateTracker {
         }
     }
     /// Record the session whose MCP previews this pager may show (R-449). Only on a terminal that draws thumbnails;
-    /// recomputed when the session changes.
+    /// recomputed when the session or its cwd (the session folder is keyed by both) changes.
     pub fn set_mcp_preview_session(&mut self, id: &acp::SessionId, cwd: &Path) {
-        if self.mcp_preview_session.as_ref() == Some(id) {
+        if self
+            .mcp_preview_session
+            .as_ref()
+            .is_some_and(|(known, known_cwd)| known == id && known_cwd == cwd)
+        {
             return;
         }
-        self.mcp_preview_session = Some(id.clone());
+        self.mcp_preview_session = Some((id.clone(), cwd.to_path_buf()));
         self.mcp_preview_dir = crate::terminal::image::scrollback_inline_overlay_active().then(|| {
             let info = fuigo_shell::session::info::Info {
                 id: id.clone(),
@@ -1681,10 +1685,22 @@ impl AcpUpdateTracker {
             {
                 crate::scrollback::blocks::keep_latest_prompt_resumed_image(scrollback, image);
             }
+            // The echoed session copy shows as the prompt's thumbnail (on a terminal that draws them): only the uri's file
+            // name is used, looked up in this session's own images/ folder, so a stored session never names a file
+            let thumbnail = self
+                .mcp_preview_dir
+                .as_deref()
+                .zip(img.uri.as_deref())
+                .and_then(|(dir, uri)| Some(dir.join(Path::new(uri).file_name()?)))
+                .and_then(crate::prompt_images::ScrollbackImageRef::from_path);
+            let shown = thumbnail.is_some_and(|image| {
+                crate::scrollback::blocks::add_latest_prompt_thumbnail(scrollback, image)
+            });
             let numbers = crate::prompt_images::sent_image_display_numbers(std::slice::from_ref(
                 &chunk.content,
             ));
-            return crate::scrollback::blocks::mark_latest_prompt_images_sent(scrollback, &numbers);
+            return crate::scrollback::blocks::mark_latest_prompt_images_sent(scrollback, &numbers)
+                || shown;
         }
         let text = extract_text_from_content(&chunk.content);
         if self.skip_next_skill_body {
@@ -2435,9 +2451,15 @@ fn tool_call_to_block_with(
             } else if let Some(extracted) = extract_use_tool_output(&tc.raw_output) {
                 block.output = Some(extracted);
             }
-            let (preview, more) = mcp_preview_image(tc, mcp_previews);
-            block.image_ref = preview.and_then(crate::prompt_images::ScrollbackImageRef::from_path);
-            block.more_images = if block.image_ref.is_some() { more } else { 0 };
+            let (shown, total) = mcp_preview_images(tc, mcp_previews);
+            let mut shown = shown.into_iter();
+            block.image_ref = shown.next();
+            block.extra_image_refs = shown.collect();
+            block.more_images = if block.image_ref.is_some() {
+                total - 1 - block.extra_image_refs.len()
+            } else {
+                0
+            };
             if !success {
                 block.error = Some(
                     block
@@ -2540,10 +2562,12 @@ fn tool_call_to_block_with(
             let mut block = OtherToolCallBlock::new(label, summary);
             // A direct MCP call (`server__tool`) keeps its own text row and adds its saved screenshot as a thumbnail,
             // as use_tool does. Only with the inline overlay: a terminal without graphics keeps today's row
-            if crate::terminal::image::scrollback_inline_overlay_active()
-                && let (Some(path), more) = mcp_preview_image(tc, mcp_previews)
-            {
-                block.mcp_preview = crate::prompt_images::ScrollbackImageRef::from_path(path);
+            if crate::terminal::image::scrollback_inline_overlay_active() {
+                let (shown, total) = mcp_preview_images(tc, mcp_previews);
+                let more = total - shown.len();
+                let mut shown = shown.into_iter();
+                block.mcp_preview = shown.next();
+                block.mcp_extra_previews = shown.collect();
                 if block.mcp_preview.is_some() && more > 0 {
                     let noun = if more == 1 { "image" } else { "images" };
                     block.summary = format!("+{more} more {noun}");
@@ -3161,17 +3185,17 @@ fn extract_use_tool_output(raw: &Option<serde_json::Value>) -> Option<String> {
     }
     val.as_str().map(maybe_pretty_json)
 }
-/// Where an MCP result's first image is saved (`<session>/images/<call id>.mcp.png`, the name the tool layer gives
-/// it), and how many more images the result carried: extracted placeholders (use_tool) or data URIs still in the
-/// text (direct call). No path rides on the update: the caller validates the file the way a generated image's is
-/// checked, so a session saved by a client that does not draw thumbnails just stays text. `(None, 0)` without
-/// `previews` or without images.
-fn mcp_preview_image(
+/// The saved previews of an MCP result's images that exist (`<session>/images/<call id>.mcp.png`, then
+/// `.mcp-2.png` and on, the names the tool layer gives them), in order, and how many images the result carried:
+/// extracted placeholders (use_tool) or data URIs still in the text (direct call). No path rides on the update: each
+/// file is validated the way a generated image's is, so a session saved by a client that does not draw thumbnails
+/// just stays text. Empty and `0` without `previews` or without images.
+fn mcp_preview_images(
     tc: &acp::ToolCall,
     previews: Option<&Path>,
-) -> (Option<std::path::PathBuf>, usize) {
+) -> (Vec<crate::prompt_images::ScrollbackImageRef>, usize) {
     let (Some(dir), Some(text)) = (previews, mcp_output_text(tc)) else {
-        return (None, 0);
+        return (Vec::new(), 0);
     };
     // Only images the extractor takes: a data URI under its size floor, over its size cap or past its image cap is
     // never saved or sent, so it is not counted either.
@@ -3185,11 +3209,17 @@ fn mcp_preview_image(
         .matches(fuigo_tools::util::base64_images::IMAGE_CONTENT_PLACEHOLDER)
         .count()
         + extracted;
-    if total == 0 {
-        return (None, 0);
-    }
-    let name = fuigo_tools::util::mcp_truncate::mcp_preview_file_name(&tc.tool_call_id.0);
-    (Some(dir.join(name)), total - 1)
+    // The agent saves each image under its index; a missing one (refused, too large, not done in time) is skipped
+    let shown = (0..total)
+        .filter_map(|index| {
+            let name = fuigo_tools::util::mcp_truncate::mcp_preview_file_name_at(
+                &tc.tool_call_id.0,
+                index,
+            );
+            crate::prompt_images::ScrollbackImageRef::from_path(dir.join(name))
+        })
+        .collect();
+    (shown, total)
 }
 /// The text of an MCP tool result (`MCPOutput`'s `OkayOutput` or `Error`) from `raw_output`.
 fn mcp_output_text(tc: &acp::ToolCall) -> Option<&str> {

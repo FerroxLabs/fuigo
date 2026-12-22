@@ -787,6 +787,7 @@ async fn handle_notification(
                         .session_cmd_tx
                         .send(SessionCommand::QueueChangedFiles {
                             task_id: fired.task_id.clone(),
+                            prompt: fired.prompt.clone(),
                             paths: fired.changed_paths,
                         });
                 } else {

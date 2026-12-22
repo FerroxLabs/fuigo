@@ -407,10 +407,24 @@ struct DeleteScheduledTaskResponse {
 #[serde(tag = "action", rename_all = "camelCase")]
 pub enum SchedulerControl {
     List,
-    Pause { id: String },
-    Resume { id: String },
-    Run { id: String },
-    Cron { expression: String, prompt: String },
+    Pause {
+        id: String,
+    },
+    Resume {
+        id: String,
+    },
+    Run {
+        id: String,
+    },
+    Cron {
+        expression: String,
+        prompt: String,
+    },
+    /// The client removed the queued prompt of this file task's fire before it ran: the task's run ends now. Sent by
+    /// the client, never parsed from `/loop`.
+    ReleaseFileFire {
+        id: String,
+    },
 }
 
 impl SchedulerControl {
@@ -453,7 +467,7 @@ impl SchedulerControl {
     pub fn task_id(&self) -> Option<&str> {
         match self {
             Self::Pause { id } | Self::Resume { id } | Self::Run { id } => Some(id),
-            Self::List | Self::Cron { .. } => None,
+            Self::List | Self::Cron { .. } | Self::ReleaseFileFire { .. } => None,
         }
     }
 
@@ -562,6 +576,11 @@ impl SchedulerControl {
             Self::Run { id } => {
                 send(SchedulerCommand::RunNow { id, reply })?;
                 "Scheduled task run requested."
+            }
+            // The session handles it (its queued fire goes with it); here only the run ends.
+            Self::ReleaseFileFire { id } => {
+                send(SchedulerCommand::FileRunEnded { task_id: id })?;
+                return Ok(String::new());
             }
         };
         result

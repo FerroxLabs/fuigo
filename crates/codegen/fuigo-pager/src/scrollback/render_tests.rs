@@ -3810,3 +3810,221 @@ fn mcp_image_thumbnail_is_placed_on_kitty_and_absent_without_graphics() {
         assert!(!screen_text(&buf).contains("more image"));
     }
 }
+
+/// A pasted image's thumbnail sits under the prompt text through the same placement as tool media: below every text
+/// row, no click-to-copy path row (the prompt's second line is text), cropped when scrolled, and absent without graphics.
+#[test]
+fn prompt_thumbnail_is_placed_below_the_prompt_text_and_absent_without_graphics() {
+    let _modes = crate::theme::cache::pin_theme();
+    use crate::scrollback::blocks::UserPromptBlock;
+    use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+
+    let dir = tempfile::tempdir().unwrap();
+    let image_path = dir.path().join("image-1.png");
+    std::fs::write(&image_path, make_test_png(120, 80)).unwrap();
+    let new_entry = || {
+        let mut block = UserPromptBlock::new("first line [Image #1]\nsecond line");
+        block.mark_images_sent(&[1]);
+        block.thumbnails = crate::prompt_images::ScrollbackImageRef::from_path(&image_path)
+            .into_iter()
+            .collect();
+        ScrollbackEntry::new(RenderBlock::UserPrompt(block))
+    };
+    let viewport = Rect::new(0, 0, 80, 30);
+
+    {
+        let _guard = set_protocol_for_test(GraphicsProtocol::Kitty);
+        let (result, buf) = render_with_scratch_and_buffer(&[new_entry()], viewport, 0, None);
+        assert_eq!(result.inline_media.len(), 1, "one thumbnail placement");
+        let media = &result.inline_media[0];
+        assert_eq!(media.info.path, image_path);
+        assert!(media.filepath_screen_rect.is_none(), "no path click row");
+        let last_text_row = (0..viewport.height)
+            .filter(|y| buffer_row_text(&buf, *y).contains("second line"))
+            .max()
+            .expect("prompt text on screen");
+        assert!(
+            media.screen_rect.y > last_text_row && media.screen_rect.height >= 1,
+            "image below the text: {media:?} last text row {last_text_row}"
+        );
+        // Scrolled by one row: the same image, cropped at the top, never duplicated
+        let (scrolled, _) = render_with_scratch_and_buffer(
+            &[new_entry()],
+            Rect::new(0, 0, 80, media.screen_rect.y + 2),
+            usize::from(media.screen_rect.y) + 1,
+            None,
+        );
+        assert_eq!(
+            scrolled.inline_media.len(),
+            1,
+            "{:?}",
+            scrolled.inline_media
+        );
+        assert!(scrolled.inline_media[0].top_crop_rows >= 1);
+    }
+    {
+        let _guard = set_protocol_for_test(GraphicsProtocol::None);
+        let (result, buf) = render_with_scratch_and_buffer(&[new_entry()], viewport, 0, None);
+        assert!(result.inline_media.is_empty(), "no graphics, no placement");
+        assert!(
+            (0..viewport.height).any(|y| buffer_row_text(&buf, y).contains("[Image #1]")),
+            "the text placeholder stays"
+        );
+    }
+}
+
+/// Every image of a block is placed: a prompt's two pasted images and an MCP result's two images each sit side by
+/// side in their own slot below the block's text (no overlap, inside the content width), and the rows reserved for
+/// them push the next entry below the images.
+#[test]
+fn every_image_of_a_prompt_and_an_mcp_result_is_placed_side_by_side() {
+    let _modes = crate::theme::cache::pin_theme();
+    use crate::scrollback::blocks::UserPromptBlock;
+    use crate::scrollback::blocks::tool::{ToolCallBlock, UseToolCallBlock};
+    use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = (0..4)
+        .map(|n| {
+            let path = dir.path().join(format!("image-{n}.png"));
+            std::fs::write(&path, make_test_png(120, 80)).unwrap();
+            path
+        })
+        .collect();
+    let image = |n: usize| crate::prompt_images::ScrollbackImageRef::from_path(&paths[n]).unwrap();
+    let viewport = Rect::new(0, 0, 100, 80);
+    let _guard = set_protocol_for_test(GraphicsProtocol::Kitty);
+    let mut prompt = UserPromptBlock::new("look [Image #1] [Image #2]");
+    prompt.mark_images_sent(&[1, 2]);
+    prompt.thumbnails = vec![image(0), image(1)];
+    let mut tool = UseToolCallBlock::new("playwright__browser_take_screenshot");
+    tool.image_ref = Some(image(2));
+    tool.extra_image_refs = vec![image(3)];
+    let entries = [
+        ScrollbackEntry::new(RenderBlock::UserPrompt(prompt)),
+        ScrollbackEntry::new(RenderBlock::ToolCall(ToolCallBlock::UseTool(tool))),
+        make_markdown_entry("AFTER THE IMAGES"),
+    ];
+    let (result, buf) = render_with_scratch_and_buffer(&entries, viewport, 0, None);
+    let placed: Vec<_> = result.inline_media.iter().map(|m| &m.info.path).collect();
+    assert_eq!(
+        placed,
+        paths.iter().collect::<Vec<_>>(),
+        "each image once, in order"
+    );
+    for pair in [&result.inline_media[0..2], &result.inline_media[2..4]] {
+        let (a, b) = (&pair[0].screen_rect, &pair[1].screen_rect);
+        assert_eq!(a.y, b.y, "side by side: {a:?} {b:?}");
+        assert!(a.x + a.width <= b.x, "no overlap: {a:?} {b:?}");
+        assert!(b.x + b.width <= viewport.width, "inside the width: {b:?}");
+    }
+    assert!(
+        result.inline_media[1].filepath_screen_rect.is_none()
+            && result.inline_media[3].filepath_screen_rect.is_none(),
+        "only a tool's first image takes its path row"
+    );
+    let after_row = (0..viewport.height)
+        .find(|y| buffer_row_text(&buf, *y).contains("AFTER THE IMAGES"))
+        .expect("next entry on screen");
+    let lowest_button_row = result
+        .inline_media
+        .iter()
+        .map(|m| m.screen_rect.y + m.screen_rect.height + 1)
+        .max()
+        .unwrap();
+    assert!(
+        after_row > lowest_button_row,
+        "the next entry starts below every image and its buttons: {after_row} vs {lowest_button_row}"
+    );
+}
+
+/// At every window width the rows reserved for a block's images hold them: whether two images share a row or stack
+/// (narrow), no image or button row overlaps another, the tool's images start below the prompt's buttons, and the next
+/// entry starts below the last buttons. Reservation and placement use one grid at one width, so they cannot disagree.
+#[test]
+fn image_rows_and_stacks_fit_their_reserved_rows_at_every_width() {
+    let _modes = crate::theme::cache::pin_theme();
+    use crate::scrollback::blocks::UserPromptBlock;
+    use crate::scrollback::blocks::tool::{ToolCallBlock, UseToolCallBlock};
+    use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+
+    let dir = tempfile::tempdir().unwrap();
+    let image = |n: usize, w: u32, h: u32| {
+        let path = dir.path().join(format!("image-{n}.png"));
+        std::fs::write(&path, make_test_png(w, h)).unwrap();
+        crate::prompt_images::ScrollbackImageRef::from_path(&path).unwrap()
+    };
+    // Mixed shapes: a row is as tall as its tallest image
+    let images = [
+        image(0, 120, 80),
+        image(1, 60, 120),
+        image(2, 200, 50),
+        image(3, 80, 80),
+    ];
+    let _guard = set_protocol_for_test(GraphicsProtocol::Kitty);
+    let mut stacked_seen = false;
+    let mut side_by_side_seen = false;
+    for width in (30..=140).step_by(7) {
+        let mut prompt = UserPromptBlock::new("look [Image #1] [Image #2]");
+        prompt.mark_images_sent(&[1, 2]);
+        prompt.thumbnails = vec![images[0].clone(), images[1].clone()];
+        let mut tool = UseToolCallBlock::new("playwright__browser_take_screenshot");
+        tool.image_ref = Some(images[2].clone());
+        tool.extra_image_refs = vec![images[3].clone()];
+        let entries = [
+            ScrollbackEntry::new(RenderBlock::UserPrompt(prompt)),
+            ScrollbackEntry::new(RenderBlock::ToolCall(ToolCallBlock::UseTool(tool))),
+            make_markdown_entry("NEXT"),
+        ];
+        let viewport = Rect::new(0, 0, width, 220);
+        let (result, buf) = render_with_scratch_and_buffer(&entries, viewport, 0, None);
+        let media = &result.inline_media;
+        assert_eq!(media.len(), 4, "width {width}: {media:?}");
+        // Each image with its padding and button rows below it
+        let footprint = |m: &crate::scrollback::render::InlineMediaPlacement| Rect {
+            height: m.screen_rect.height + 2,
+            ..m.screen_rect
+        };
+        for (i, a) in media.iter().enumerate() {
+            assert!(
+                a.screen_rect.x + a.screen_rect.width <= width,
+                "width {width}: {a:?}"
+            );
+            for b in &media[i + 1..] {
+                assert!(
+                    !footprint(a).intersects(footprint(b)),
+                    "width {width}: overlap {a:?} {b:?}"
+                );
+            }
+        }
+        let bottom = |m: &[crate::scrollback::render::InlineMediaPlacement]| {
+            m.iter()
+                .map(|m| m.screen_rect.y + m.screen_rect.height + 1)
+                .max()
+                .unwrap()
+        };
+        let top = |m: &[crate::scrollback::render::InlineMediaPlacement]| {
+            m.iter().map(|m| m.screen_rect.y).min().unwrap()
+        };
+        assert!(
+            top(&media[2..]) > bottom(&media[..2]),
+            "width {width}: the tool's images start below the prompt's buttons"
+        );
+        let after_row = (0..viewport.height)
+            .find(|y| buffer_row_text(&buf, *y).contains("NEXT"))
+            .unwrap_or_else(|| panic!("width {width}: next entry on screen"));
+        assert!(
+            after_row > bottom(media),
+            "width {width}: next entry at {after_row}"
+        );
+        if media[0].screen_rect.y == media[1].screen_rect.y {
+            side_by_side_seen = true;
+        } else {
+            stacked_seen = true;
+        }
+    }
+    assert!(
+        stacked_seen && side_by_side_seen,
+        "both layouts were exercised"
+    );
+}

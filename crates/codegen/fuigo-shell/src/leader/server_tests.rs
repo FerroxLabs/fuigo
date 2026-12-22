@@ -8446,3 +8446,229 @@ async fn owner_and_server_differ_over_real_leader_ipc() {
     assert!(gate.interactive());
     assert!(!gate.remote_eligible());
 }
+
+// Over-cap facts in error data (`fuigo/overCapData`): the agent behind the leader adds them for every client, and the
+// leader keeps them only in the error responses of a client whose own `initialize` asked for them.
+
+/// One client registers, sends a real `initialize` with `client_capabilities` (none when `None`), then `session/new`;
+/// the agent fails that request with the over-cap 402 error. Returns the error `data` the client receives, and the
+/// client's connection, which the caller keeps open so every client stays on the leader together.
+async fn over_cap_error_data_for(
+    sock_path: &std::path::Path,
+    acp_rx: &mut mpsc::UnboundedReceiver<String>,
+    response_tx: &mpsc::UnboundedSender<String>,
+    name: &str,
+    client_capabilities: Option<serde_json::Value>,
+) -> (
+    serde_json::Value,
+    (
+        tokio::io::ReadHalf<LeaderStream>,
+        tokio::io::WriteHalf<LeaderStream>,
+    ),
+) {
+    let (mut reader, mut writer) = connect_and_register(sock_path, name).await;
+    let mut params = serde_json::json!({"protocolVersion": 1});
+    if let Some(caps) = client_capabilities {
+        params["clientCapabilities"] = caps;
+    }
+    let initialize =
+        serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": params});
+    let new = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "session/new",
+        "params": {"cwd": "/tmp", "mcpServers": []}});
+    for payload in [initialize, new] {
+        write_message(
+            &mut writer,
+            &ClientMessage::Acp {
+                payload: payload.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let error =
+        serde_json::to_value(crate::sampling::error::over_cap_data_tests::over_cap_acp_error())
+            .unwrap();
+    loop {
+        let forwarded = tokio::time::timeout(Duration::from_secs(2), acp_rx.recv())
+            .await
+            .expect("timed out waiting for the forwarded session/new")
+            .expect("agent channel closed");
+        let json: serde_json::Value = serde_json::from_str(&forwarded).unwrap();
+        if json["method"] == "session/new" {
+            let response =
+                serde_json::json!({"jsonrpc": "2.0", "id": json["id"].clone(), "error": error});
+            response_tx.send(response.to_string()).unwrap();
+            break;
+        }
+    }
+    while let Some(frame) = next_acp_payload(&mut reader).await {
+        let json = pv(&frame);
+        if json["id"] == 1 && json.get("error").is_some() {
+            return (json["error"]["data"].clone(), (reader, writer));
+        }
+    }
+    panic!("{name} never received its error response");
+}
+
+/// One more `session/new` (JSON-RPC id `id`) on a client already on the leader, failed by the agent with the over-cap
+/// 402 error. Returns the error `data` that client receives.
+async fn over_cap_error_on(
+    conn: &mut (
+        tokio::io::ReadHalf<LeaderStream>,
+        tokio::io::WriteHalf<LeaderStream>,
+    ),
+    acp_rx: &mut mpsc::UnboundedReceiver<String>,
+    response_tx: &mpsc::UnboundedSender<String>,
+    id: u64,
+) -> serde_json::Value {
+    let new = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "session/new",
+        "params": {"cwd": "/tmp", "mcpServers": []}});
+    write_message(
+        &mut conn.1,
+        &ClientMessage::Acp {
+            payload: new.to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let error =
+        serde_json::to_value(crate::sampling::error::over_cap_data_tests::over_cap_acp_error())
+            .unwrap();
+    loop {
+        let forwarded = tokio::time::timeout(Duration::from_secs(2), acp_rx.recv())
+            .await
+            .expect("timed out waiting for the forwarded session/new")
+            .expect("agent channel closed");
+        let json: serde_json::Value = serde_json::from_str(&forwarded).unwrap();
+        if json["method"] == "session/new" {
+            let response =
+                serde_json::json!({"jsonrpc": "2.0", "id": json["id"].clone(), "error": error});
+            response_tx.send(response.to_string()).unwrap();
+            break;
+        }
+    }
+    while let Some(frame) = next_acp_payload(&mut conn.0).await {
+        let json = pv(&frame);
+        if json["id"] == id && json.get("error").is_some() {
+            return json["error"]["data"].clone();
+        }
+    }
+    panic!("no error response for request {id}");
+}
+
+#[tokio::test]
+async fn client_without_over_cap_opt_in_never_sees_new_keys_on_a_shared_leader() {
+    let temp = TempDir::new().unwrap();
+    let (sock_path, cancel, response_tx, mut acp_rx, _board) =
+        spawn_reopen_leader(&temp, Duration::from_secs(30)).await;
+    let (opted, mut opted_conn) = over_cap_error_data_for(
+        &sock_path,
+        &mut acp_rx,
+        &response_tx,
+        "client-opted",
+        Some(serde_json::json!({"_meta": {"fuigo/overCapData": true}})),
+    )
+    .await;
+    let (no_meta, mut no_meta_conn) = over_cap_error_data_for(
+        &sock_path,
+        &mut acp_rx,
+        &response_tx,
+        "client-no-meta",
+        Some(serde_json::json!({})),
+    )
+    .await;
+    let (flag_false, _flag_false_conn) = over_cap_error_data_for(
+        &sock_path,
+        &mut acp_rx,
+        &response_tx,
+        "client-flag-false",
+        Some(serde_json::json!({"_meta": {"fuigo/overCapData": false}})),
+    )
+    .await;
+    // The opted-in client still sees them after the others initialized.
+    let (opted_again, _opted_again_conn) = over_cap_error_data_for(
+        &sock_path,
+        &mut acp_rx,
+        &response_tx,
+        "client-opted-again",
+        Some(serde_json::json!({"_meta": {"fuigo/overCapData": true}})),
+    )
+    .await;
+    // After every client has initialized, a later request on each still follows that client's own initialize (no
+    // last-initialize-wins flag).
+    let opted_late = over_cap_error_on(&mut opted_conn, &mut acp_rx, &response_tx, 2).await;
+    let no_meta_late = over_cap_error_on(&mut no_meta_conn, &mut acp_rx, &response_tx, 2).await;
+    cancel.cancel();
+
+    assert_eq!(
+        opted["response_headers"]["x-flux-hold-reason"],
+        "monthly_cap_reached"
+    );
+    assert_eq!(
+        opted["body"]["provider_specific_fields"]["code"],
+        "monthly_cap"
+    );
+    assert_eq!(opted_again, opted);
+    let mut expected = opted.as_object().unwrap().clone();
+    expected.remove("response_headers");
+    expected.remove("body");
+    let expected = serde_json::Value::Object(expected);
+    assert!(expected["upstream"].is_object(), "{expected}");
+    assert_eq!(no_meta, expected, "a client whose initialize has no _meta");
+    assert_eq!(
+        flag_false, expected,
+        "a client whose initialize sets the flag false"
+    );
+    assert_eq!(
+        opted_late, opted,
+        "the first opted-in client, after the others initialized"
+    );
+    assert_eq!(
+        no_meta_late, expected,
+        "the no-_meta client, after opted-in clients initialized"
+    );
+}
+
+#[test]
+fn initialize_over_cap_data_reads_only_an_explicit_true_on_initialize() {
+    let init = |caps: serde_json::Value| {
+        serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": caps}})
+    };
+    assert_eq!(
+        initialize_over_cap_data(&init(
+            serde_json::json!({"_meta": {"fuigo/overCapData": true}})
+        )),
+        Some(true)
+    );
+    assert_eq!(
+        initialize_over_cap_data(&init(serde_json::json!({}))),
+        Some(false)
+    );
+    assert_eq!(
+        initialize_over_cap_data(&init(
+            serde_json::json!({"_meta": {"fuigo/overCapData": false}})
+        )),
+        Some(false)
+    );
+    let new = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}});
+    assert_eq!(initialize_over_cap_data(&new), None);
+}
+
+#[test]
+fn relay_lines_never_carry_over_cap_data() {
+    let error =
+        serde_json::to_value(crate::sampling::error::over_cap_data_tests::over_cap_acp_error())
+            .unwrap();
+    let line = serde_json::json!({"jsonrpc": "2.0", "id": 4, "error": error}).to_string();
+    let fitted: serde_json::Value =
+        serde_json::from_str(&strip_over_cap_line_for_relay(line)).unwrap();
+    let data = &fitted["error"]["data"];
+    assert!(
+        data.get("response_headers").is_none() && data.get("body").is_none(),
+        "{data}"
+    );
+    assert!(data["upstream"].is_object(), "{data}");
+    let plain = r#"{"jsonrpc":"2.0","id":5,"result":{"body":"kept"}}"#.to_string();
+    assert_eq!(strip_over_cap_line_for_relay(plain.clone()), plain);
+}

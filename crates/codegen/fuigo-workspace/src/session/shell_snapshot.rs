@@ -75,15 +75,28 @@ yarn-debug.log*
 yarn-error.log*
 ";
 
-/// Basenames that are never read, whether or not git ignores them.
+/// Basenames that are never read, whether or not git ignores them. Matched ignoring case: `.ENV` or `KEY.PEM` on a
+/// case-insensitive disk is the same secret.
 const SECRET_NAMES: &[&str] = &[
+    ".env",
+    ".env.*",
+    ".envrc",
     "*.pem",
     "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "*.keystore",
+    "*.kdbx",
+    "*.ppk",
     "id_rsa*",
+    "id_dsa*",
+    "id_ecdsa*",
     "id_ed25519*",
     ".netrc",
     ".npmrc",
     ".pypirc",
+    ".pgpass",
     ".git-credentials",
     "credentials.json",
     "auth.json",
@@ -142,11 +155,11 @@ pub struct Change {
     pub unknown: Option<SkipReason>,
 }
 
-/// A path's state now (R-23): its raw blob id, positively absent (ENOENT on the no-follow walk from the repo root), or
+/// A path's state now (R-23): its git mode and raw blob id, positively absent (ENOENT on the no-follow walk from the repo root), or
 /// unknown (a link or non-folder on the way, a folder or special file at the path, or any error).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathState {
-    Present(String),
+    Present(u32, String),
     Absent,
     Unknown,
 }
@@ -230,6 +243,11 @@ pub const BEFORE_WINDOW: &str = "it was there before the turn, so Fuigo cannot t
 /// Why restore left a file it was asked to write: a folder that holds files is at its path now (a file that became a
 /// folder). Unknown (R-23): a not-restored line, never a failure.
 pub const NOW_A_FOLDER: &str = "it is now a folder that holds files";
+
+/// Why restore left a file that matched what the turn left there when the rewind checked it, and changed before the
+/// rewind reached it: something else is writing it, so it is left as it is.
+pub const CHANGED_DURING_REWIND: &str =
+    "it changed while the rewind was running, so Fuigo left it as it is";
 
 /// For `w`, why a session path is Unknown at its start: a skipped path at or above it, at any level (`""` is the whole
 /// scope). `None` = the window vouches for it.
@@ -486,7 +504,15 @@ fn is_secret_or_excluded(repo_path: &str) -> bool {
     excludes
         .iter()
         .any(|(p, dir_only)| dirs.iter().any(|d| p.matches(d)) || (!dir_only && p.matches(base)))
-        || secrets.iter().any(|(p, _)| p.matches(base))
+        || secrets.iter().any(|(p, _)| {
+            p.matches_with(
+                base,
+                glob::MatchOptions {
+                    case_sensitive: false,
+                    ..Default::default()
+                },
+            )
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1325,7 +1351,7 @@ impl ShellSnapshotStore {
     }
 
     /// The ids among `ids` that neither the private store nor the user's holds.
-    async fn missing_objects<'a>(
+    pub async fn missing_objects<'a>(
         &self,
         ids: impl Iterator<Item = &'a str>,
     ) -> Result<HashSet<String>> {
@@ -1452,7 +1478,7 @@ impl ShellSnapshotStore {
     }
 
     /// Each session path's state now (R-23), by the no-follow walk from the repo root: a file or link (by its
-    /// target) is `Present` with its raw-form blob id; ENOENT is `Absent`; a folder, a special file, a link or
+    /// target) is `Present` with its git mode and raw-form blob id; ENOENT is `Absent`; a folder, a special file, a link or
     /// non-folder on the way, or any error is `Unknown`.
     pub async fn hash_current(&self, paths: &[String]) -> Result<Vec<PathState>> {
         let mut st = self.state.lock().await;
@@ -1467,13 +1493,13 @@ impl ShellSnapshotStore {
         for (p, stat) in repo_paths.iter().zip(stats) {
             let abs = self.repo_root.join(p);
             match stat {
-                Ok(Some((Kind::File { .. }, _))) => {
-                    slots.push(Ok(files.len()));
+                Ok(Some((kind @ Kind::File { .. }, _))) => {
+                    slots.push(Ok((git_mode(kind), files.len())));
                     files.push(abs);
                 }
                 Ok(Some((Kind::Link, _))) => {
                     let tmp = self.stage(&mut st, &link_target_bytes(&abs)?)?;
-                    slots.push(Ok(files.len()));
+                    slots.push(Ok((git_mode(Kind::Link), files.len())));
                     files.push(tmp.clone());
                     temps.push(tmp);
                 }
@@ -1489,7 +1515,12 @@ impl ShellSnapshotStore {
         let ids = ids?;
         Ok(slots
             .into_iter()
-            .map(|s| s.map_or_else(|state| state, |i| PathState::Present(ids[i].clone())))
+            .map(|s| {
+                s.map_or_else(
+                    |state| state,
+                    |(mode, i)| PathState::Present(mode, ids[i].clone()),
+                )
+            })
             .collect())
     }
 
@@ -1653,6 +1684,17 @@ impl StagedRestore {
             .iter()
             .filter_map(|(i, s)| s.identity().map(|id| (self.paths[*i].clone(), id)))
             .collect()
+    }
+
+    /// Leave the staged write of session path `path` out: its temp is removed and the path fails with `why`.
+    pub fn refuse(&mut self, path: &str, why: &'static str) {
+        let Some(i) = self.paths.iter().position(|p| p == path) else {
+            return;
+        };
+        if let Some(at) = self.staged.iter().position(|(j, _)| *j == i) {
+            drop(self.staged.remove(at));
+            self.results[i] = Some(Err(anyhow!(why)));
+        }
     }
 
     /// Rename every staged file into place; with `refused`, remove every temp instead and fail its path with that
@@ -2068,7 +2110,7 @@ mod confined {
         use std::ffi::OsStr;
         use std::fs::{File, OpenOptions};
         use std::io::Write as _;
-        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        use std::os::windows::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
         use std::path::{Path, PathBuf};
 
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -2136,8 +2178,9 @@ mod confined {
                     bail!(BEFORE_WINDOW);
                 }
             }
-            // A directory link is removed as a directory entry, never followed.
-            if meta.file_type().is_symlink() && meta.is_dir() {
+            // A directory link or junction is removed as a directory entry, never followed (`is_dir` is false for any
+            // link, so it cannot tell one apart).
+            if meta.file_type().is_symlink_dir() {
                 std::fs::remove_dir(&path).context("delete")
             } else {
                 std::fs::remove_file(&path).context("delete")
@@ -2165,6 +2208,10 @@ mod confined {
                     super::next_temp()
                 ));
                 let made = match &link_target {
+                    // Git stores no link kind; like Git for Windows, a target that is a folder gets a directory link.
+                    Some(t) if dir.path.join(t).is_dir() => {
+                        std::os::windows::fs::symlink_dir(t, &tmp).map(|()| None)
+                    }
                     Some(t) => std::os::windows::fs::symlink_file(t, &tmp).map(|()| None),
                     None => OpenOptions::new()
                         .write(true)
@@ -2181,12 +2228,12 @@ mod confined {
                     Err(e) => return Err(e).context("create the temp file"),
                 }
             };
-            if let Some(mut f) = file {
-                if let Err(e) = f.write_all(bytes) {
-                    drop(f);
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(e).context("write the file");
-                }
+            if let Some(mut f) = file
+                && let Err(e) = f.write_all(bytes)
+            {
+                drop(f);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e).context("write the file");
             }
             Ok(Temp {
                 path: tmp,
@@ -2196,7 +2243,11 @@ mod confined {
 
         /// Remove a staged temp that is not placed.
         pub(super) fn discard(_dir: &Dir, temp: &Temp) {
-            let _ = std::fs::remove_file(&temp.path);
+            if std::fs::symlink_metadata(&temp.path).is_ok_and(|m| m.file_type().is_symlink_dir()) {
+                let _ = std::fs::remove_dir(&temp.path);
+            } else {
+                let _ = std::fs::remove_file(&temp.path);
+            }
         }
 
         /// A temp left by a failure is removed by its `Staged`.
@@ -2209,7 +2260,11 @@ mod confined {
             {
                 bail!(NOW_A_FOLDER);
             }
-            // MoveFileExW(REPLACE_EXISTING): replaces a link instead of following it.
+            // MoveFileExW cannot replace a directory link or junction: remove the link itself (never its target) first.
+            if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink_dir()) {
+                std::fs::remove_dir(&dest).context("put the file in place")?;
+            }
+            // MoveFileExW(REPLACE_EXISTING): replaces a file link instead of following it.
             std::fs::rename(&temp.path, dest)
                 .map(|()| temp.identity)
                 .map_err(|e| anyhow!(e).context("put the file in place"))

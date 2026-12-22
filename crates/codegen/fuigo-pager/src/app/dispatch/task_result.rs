@@ -932,8 +932,10 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             session_id,
             message,
         } => {
+            // A control with nothing to say (a released file fire) prints nothing.
             if let Some(agent) = app.agents.get_mut(&agent_id)
                 && agent.session.session_id.as_ref() == Some(&session_id)
+                && !message.is_empty()
             {
                 agent.scrollback.push_block(RenderBlock::system(message));
             }

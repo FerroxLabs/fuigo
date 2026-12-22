@@ -79,11 +79,16 @@ Detection has these limitations:
 - tmux's global environment reflects the first client attached to the server,
   not necessarily the current terminal.
 
-Inline images (generated images, and the first image an MCP tool returns, such
-as a browser screenshot, with `+N more` for the rest) show under their tool call
-in Kitty, Ghostty and WezTerm. There the MCP image is saved as a PNG in the
-session's `images/` folder like generated ones. Other terminals (Warp included)
-and IDE clients show the text result only and save no image file.
+Inline images (generated images, and the images an MCP tool returns, such as a
+browser screenshot, up to five per result) show under their tool call in Kitty,
+Ghostty and WezTerm, several side by side. There MCP images are saved as PNG in the session's
+`images/` folder like generated ones. Images you paste into the prompt show the
+same way under your sent message, next to their `[Image #N]`, and a resumed
+session shows them again.
+Other terminals (Warp included) and IDE clients show the text result only and
+save no MCP image file. Ghostty is recognized by `TERM_PROGRAM`, a `TERM` of
+`xterm-ghostty`, or `GHOSTTY_RESOURCES_DIR` outside tmux; inside tmux images stay
+off.
 
 ---
 

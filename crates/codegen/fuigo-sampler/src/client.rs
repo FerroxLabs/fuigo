@@ -1036,6 +1036,13 @@ pub(crate) fn upstream_headers(headers: &HeaderMap) -> fuigo_sampling_types::err
             .and_then(|v| v.to_str().ok())
             .filter(|s| fuigo_sampling_types::error::is_upstream_slug(s))
             .map(str::to_owned),
+        client_hold: fuigo_sampling_types::error::ClientHold {
+            hold_reason: headers
+                .get("x-flux-hold-reason")
+                .and_then(|v| v.to_str().ok())
+                .and_then(fuigo_sampling_types::error::ClientHold::bounded),
+            ..Default::default()
+        },
         limit_retry_after_s: headers
             .get("retry-after")
             .and_then(|v| v.to_str().ok())

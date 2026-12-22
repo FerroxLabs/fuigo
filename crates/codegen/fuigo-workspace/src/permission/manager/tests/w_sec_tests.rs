@@ -236,6 +236,46 @@ fn yolo_edit_of_claude_settings_prompts() {
 }
 
 #[test]
+fn accept_edits_write_of_agent_definition_prompts() {
+    run(async {
+        let (_t, cwd) = workspace();
+        let client = IdSelectingClient::new("allow-once");
+        let prompts = client.prompts.clone();
+        use crate::permission::types::{
+            PatternMode, PermissionRule, ResolvedBaseMode, RuleAction, ToolFilter,
+        };
+        // acceptEdits as settings resolve it (`resolution.rs`): the base mode plus a synthetic Allow Edit rule.
+        let mut config = PermissionConfig::new(vec![PermissionRule {
+            action: RuleAction::Allow,
+            tool: ToolFilter::Edit,
+            pattern: None,
+            pattern_mode: PatternMode::Glob,
+        }]);
+        config.resolved_base = ResolvedBaseMode::AcceptEdits;
+        let (mgr, _e) = manager_with_recording_client_remember(
+            &cwd,
+            Some(config),
+            client,
+            ClientType::FuigoTUI,
+            true,
+        );
+        // Control: acceptEdits approves an ordinary edit without asking.
+        let d = decide(&mgr, at(&cwd, AccessKind::Edit("src/main.rs".into()))).await;
+        assert_eq!(d, Decision::Allow);
+        assert!(prompts.borrow().is_empty(), "the edge is unchanged");
+        // A definition can set `permissionMode: bypassPermissions`, so writing one asks.
+        for (i, file) in [".fuigo/agents/x.md", ".claude/agents/x.md"]
+            .into_iter()
+            .enumerate()
+        {
+            let d = decide(&mgr, at(&cwd, AccessKind::Edit(file.into()))).await;
+            assert_eq!(d, Decision::Allow, "the user allowed {file} at the prompt");
+            assert_eq!(prompts.borrow().len(), i + 1, "{file} is asked");
+        }
+    });
+}
+
+#[test]
 fn yolo_edit_of_ordinary_file_still_auto_approves() {
     run(async {
         let (_t, cwd) = workspace();

@@ -1220,6 +1220,33 @@ mod tests {
             }
         }
     }
+    /// The session folder is keyed by id and cwd: a session whose cwd changes under the same id (a worktree session
+    /// bound before its cwd is set) gets the folder of its new cwd.
+    #[test]
+    fn a_cwd_change_moves_the_preview_folder() {
+        use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+        let _modes = crate::theme::cache::pin_theme();
+        let _g = set_protocol_for_test(GraphicsProtocol::Kitty);
+        let mut s = test_session();
+        s.session_id = Some(acp::SessionId::new("s-moved"));
+        let mut folder_at = |cwd: &str| {
+            s.cwd = PathBuf::from(cwd);
+            s.handle_update(
+                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new("hi")),
+                )),
+                &NotificationMeta::default(),
+                &mut ScrollbackState::new(),
+            );
+            s.tracker
+                .mcp_preview_dir()
+                .map(std::path::Path::to_path_buf)
+        };
+        let before = folder_at("/tmp/preview-main");
+        let after = folder_at("/tmp/preview-worktree");
+        assert!(before.is_some() && after.is_some());
+        assert_ne!(before, after, "the new cwd's session folder");
+    }
     fn test_session() -> AgentSession {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         AgentSession {

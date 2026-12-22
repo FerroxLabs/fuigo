@@ -436,6 +436,7 @@ pub fn fuigo_upstream(status: u16, headers: &Value, body: &Value) -> UpstreamErr
     UpstreamError {
         flux_routed: true,
         classification: None,
+        client_hold: Default::default(),
         codes: all_codes,
         http_status: Some(status),
         error_type: slug(&e["type"]).or_else(|| {

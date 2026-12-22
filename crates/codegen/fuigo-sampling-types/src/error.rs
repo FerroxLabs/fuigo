@@ -958,6 +958,60 @@ pub struct UpstreamError {
         skip_serializing_if = "Option::is_none"
     )]
     pub resets_at: Option<String>,
+    /// Over-cap facts handed to the client as `data.response_headers` / `data.body`; kept out of `data.upstream`.
+    #[serde(skip)]
+    pub client_hold: ClientHold,
+}
+
+/// The only router facts a client gets besides the typed `upstream` object: the `X-Flux-Hold-Reason` header value and the body's
+/// `provider_specific_fields.code` / `.resets_at`. Each is short, control-character free and copied as is (no vocabulary projection).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientHold {
+    pub hold_reason: Option<String>,
+    pub code: Option<String>,
+    pub resets_at: Option<serde_json::Value>,
+}
+
+impl ClientHold {
+    const MAX_CHARS: usize = 128;
+
+    /// `s` without control characters; `None` when empty or longer than [`Self::MAX_CHARS`].
+    pub fn bounded(s: &str) -> Option<String> {
+        let s: String = s.chars().filter(|c| !c.is_control()).collect();
+        (!s.is_empty() && s.chars().count() <= Self::MAX_CHARS).then_some(s)
+    }
+
+    pub fn from_body(mut self, body: &serde_json::Value) -> Self {
+        let p = if body["error"]["provider_specific_fields"].is_object() {
+            &body["error"]["provider_specific_fields"]
+        } else {
+            &body["provider_specific_fields"]
+        };
+        self.code = p["code"].as_str().and_then(Self::bounded);
+        self.resets_at = match &p["resets_at"] {
+            serde_json::Value::String(s) => Self::bounded(s).map(serde_json::Value::String),
+            n @ serde_json::Value::Number(_) => Some(n.clone()),
+            _ => None,
+        };
+        self
+    }
+
+    /// `{"x-flux-hold-reason": ..}` when the header was present.
+    pub fn response_headers(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({"x-flux-hold-reason": self.hold_reason.as_ref()?}))
+    }
+
+    /// `{"provider_specific_fields": {"code"?, "resets_at"?}}` when either was present.
+    pub fn body(&self) -> Option<serde_json::Value> {
+        let mut p = serde_json::Map::new();
+        if let Some(c) = &self.code {
+            p.insert("code".into(), c.clone().into());
+        }
+        if let Some(r) = &self.resets_at {
+            p.insert("resets_at".into(), r.clone());
+        }
+        (!p.is_empty()).then(|| serde_json::json!({"provider_specific_fields": p}))
+    }
 }
 
 fn deserialize_upstream_codes<'de, D: serde::Deserializer<'de>>(
@@ -1029,10 +1083,12 @@ impl UpstreamError {
         let headers = serde_json::Value::Object(headers);
         let u = crate::refusal::fuigo_upstream(status, &headers, &body);
         let flux_routed = self.flux_routed;
+        let client_hold = self.client_hold.clone().from_body(&body);
         let long_wait = self.limit_retry_after_s;
         self = u;
         self.limit_retry_after_s = long_wait.or(self.limit_retry_after_s);
         self.flux_routed = flux_routed;
+        self.client_hold = client_hold;
         self.state = self.state.or_else(|| parse_error_state(bytes));
         self.error_type = self.error_type.or_else(|| parse_error_type(bytes));
         // Present strings outside the slug grammar are still projected, never

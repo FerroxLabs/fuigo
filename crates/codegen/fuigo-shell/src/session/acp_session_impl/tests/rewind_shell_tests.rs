@@ -101,6 +101,11 @@ impl Fixture {
         snap.prompt_texts = (0..prompts).map(|i| format!("P{i}")).collect();
         snap.last_compaction_prompt_index = None;
         actor.chat_state_handle.restore_snapshot(snap);
+        // Shell snapshots are opt-in: these tests turn them on for their own session only.
+        super::SNAPSHOTS_ON
+            .lock()
+            .unwrap()
+            .push(actor.session_info.id.0.to_string());
         actor
     }
 
@@ -231,6 +236,7 @@ async fn rewind(
 ) -> RewindResponse {
     actor
         .handle_rewind(RewindRequest {
+            approved_conflicts: None,
             target_prompt_index: target,
             force,
             mode,
@@ -256,6 +262,60 @@ fn r1_a_file_a_command_created_is_removed_by_rewind_all() {
             "{resp:?}"
         );
         assert_eq!(std::fs::read(fx.path("a.txt")).unwrap(), b"a");
+    })
+}
+
+/// Turning the feature off only stops new snapshots: snapshots the session took while it was on still rewind its
+/// command and file-tool changes, and a later command turn shows as "shell changes unknown".
+#[test]
+fn turning_snapshots_off_still_rewinds_snapshots_taken_while_on() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"start")]);
+        let actor = fx.actor(2).await;
+        turn(&actor, 0, true, async || {
+            write(&fx.path("gen.txt"), b"generated");
+            file_tool_write(&actor, &fx, "a.txt", b"by the file tool").await;
+        })
+        .await;
+        // Off from here, as after a restart with the config key off: nothing is cached.
+        let id = actor.session_info.id.0.to_string();
+        super::SNAPSHOTS_ON.lock().unwrap().retain(|s| *s != id);
+        actor
+            .file_state_tracker
+            .shell_snapshots()
+            .lock()
+            .await
+            .store = None;
+        turn(&actor, 1, true, async || {
+            write(&fx.path("later.txt"), b"later")
+        })
+        .await;
+        let points = actor.get_rewind_points().await.rewind_points;
+        assert!(!points[0].shell_unknown, "{points:?}");
+        assert!(points[1].shell_unknown, "{points:?}");
+        assert_eq!(
+            points[1].shell_note.as_deref(),
+            Some("shell snapshots are off")
+        );
+        let resp = rewind(&actor, 0, RewindMode::All, true).await;
+        assert!(resp.success, "{resp:?}");
+        assert!(!fx.path("gen.txt").exists(), "the command's file is gone");
+        assert_eq!(std::fs::read(fx.path("a.txt")).unwrap(), b"start");
+        assert!(
+            fx.path("later.txt").exists(),
+            "never snapshotted, so it stays"
+        );
+        assert!(
+            actor
+                .file_state_tracker
+                .shell_snapshots()
+                .lock()
+                .await
+                .store
+                .as_ref()
+                .is_some_and(|s| s.is_err()),
+            "reading old snapshots never turns capture back on"
+        );
     })
 }
 
@@ -327,6 +387,31 @@ fn r4_feature_off_marks_the_prompt_unknown() {
             fx.path("gen.txt").exists(),
             "nothing was saved, so it stays"
         );
+    })
+}
+
+/// With no config, a session takes no shell snapshots: a command turn shows as "shell changes unknown" and the rewind
+/// leaves what the command changed as it is.
+#[test]
+fn by_default_a_command_turn_takes_no_snapshot_and_shows_unknown() {
+    local(async {
+        let fx = Fixture::new(&[]);
+        let actor = fx.actor(1).await;
+        let id = actor.session_info.id.0.to_string();
+        super::SNAPSHOTS_ON.lock().unwrap().retain(|s| *s != id);
+        turn(&actor, 0, true, async || {
+            write(&fx.path("gen.txt"), b"generated")
+        })
+        .await;
+        let points = actor.get_rewind_points().await.rewind_points;
+        assert!(points[0].shell_unknown, "{points:?}");
+        assert_eq!(
+            points[0].shell_note.as_deref(),
+            Some("shell snapshots are off")
+        );
+        let resp = rewind(&actor, 0, RewindMode::All, true).await;
+        assert!(resp.success, "{resp:?}");
+        assert!(fx.path("gen.txt").exists());
     })
 }
 
@@ -1778,6 +1863,11 @@ async fn saved_actor(
         Box::new(crate::session::chat_persistence::ChannelChatPersistence::new(tx)),
     );
     actor.chat_state_handle.restore_snapshot(snap);
+    // The session id changed above: snapshots are turned on for the one it has now.
+    super::SNAPSHOTS_ON
+        .lock()
+        .unwrap()
+        .push(actor.session_info.id.0.to_string());
     actor
 }
 
@@ -2444,5 +2534,277 @@ fn r84_an_editor_replace_between_approval_and_rename_is_kept_and_listed() {
                 .is_some_and(|e| e.contains(&format!("{name} (could not restore it: {REPLACED})"))),
             "{resp:?}"
         );
+    })
+}
+
+// ── What a rewind may overwrite ─────────────────────────────────────────────────────────────────────────────────────
+
+/// An execute that names the conflicts the user agreed to overwrite (none after a clean preview), as the pager sends.
+async fn rewind_approved(
+    actor: &SessionActor,
+    target: usize,
+    mode: RewindMode,
+    approved: &[&str],
+) -> RewindResponse {
+    actor
+        .handle_rewind(RewindRequest {
+            approved_conflicts: Some(approved.iter().map(|p| (*p).to_owned()).collect()),
+            target_prompt_index: target,
+            force: true,
+            mode,
+        })
+        .await
+        .expect("handle_rewind")
+}
+
+/// A command creates draft.txt; the preview is clean; an editor saves draft.txt before the execute. The execute after
+/// a clean preview approved no conflict, so it stops with nothing changed instead of deleting the edit.
+#[test]
+fn a_file_saved_after_a_clean_preview_stops_the_execute() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a")]);
+        let actor = fx.actor(1).await;
+        turn(&actor, 0, true, async || {
+            write(&fx.path("draft.txt"), b"generated")
+        })
+        .await;
+        let preview = rewind(&actor, 0, RewindMode::All, false).await;
+        assert!(preview.conflicts.is_empty(), "{preview:?}");
+        write(&fx.path("draft.txt"), b"the user's new text");
+        let resp = rewind_approved(&actor, 0, RewindMode::All, &[]).await;
+        assert!(!resp.success, "{resp:?}");
+        assert!(
+            resp.conflicts.iter().any(|c| c.path == "draft.txt"),
+            "{resp:?}"
+        );
+        assert!(
+            resp.error
+                .as_deref()
+                .is_some_and(|e| e.contains("Nothing was changed")),
+            "{resp:?}"
+        );
+        assert_eq!(
+            std::fs::read(fx.path("draft.txt")).unwrap(),
+            b"the user's new text"
+        );
+        assert_eq!(actor.chat_state_handle.get_prompt_index().await, 1);
+        // Approving that conflict is what lets it be overwritten.
+        let resp = rewind_approved(&actor, 0, RewindMode::All, &["draft.txt"]).await;
+        assert!(resp.success, "{resp:?}");
+        assert!(!fx.path("draft.txt").exists());
+    })
+}
+
+/// A shell write target that was clean when the rewind checked it and is saved by an editor while the rewind runs
+/// (here, right after a file-tool restore, before the shell renames) is left as it is and listed, never renamed over.
+#[test]
+fn a_shell_target_saved_while_the_rewind_runs_is_kept_and_listed() {
+    fn editor(path: &Path) {
+        write(
+            &path.with_file_name("s.txt"),
+            b"saved by the editor meanwhile\n",
+        );
+    }
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0\n"), ("s.txt", b"s0\n")]);
+        let actor = fx.actor(2).await;
+        turn(&actor, 0, false, async || {
+            file_tool_write(&actor, &fx, "a.txt", b"a1\n").await
+        })
+        .await;
+        turn(&actor, 1, true, async || {
+            write(&fx.path("s.txt"), b"by the command\n")
+        })
+        .await;
+        let id = actor.session_info.id.0.to_string();
+        super::AFTER_RESTORE_WRITE
+            .lock()
+            .unwrap()
+            .push((id.clone(), editor as fn(&Path)));
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        super::AFTER_RESTORE_WRITE
+            .lock()
+            .unwrap()
+            .retain(|(s, _)| *s != id);
+        assert_eq!(
+            std::fs::read(fx.path("a.txt")).unwrap(),
+            b"a0\n",
+            "{resp:?}"
+        );
+        assert_eq!(
+            std::fs::read(fx.path("s.txt")).unwrap(),
+            b"saved by the editor meanwhile\n",
+            "{resp:?}"
+        );
+        assert!(
+            resp.not_restored.iter().any(|n| n.path == "s.txt"
+                && n.reason == fuigo_workspace::session::shell_snapshot::CHANGED_DURING_REWIND),
+            "{resp:?}"
+        );
+    })
+}
+
+/// Turn 0's command changes a.txt; the user adds to it; turn 1's command (a formatter) rewrites it. The current bytes
+/// match turn 1's end, but turn 1 started from bytes turn 0 did not leave: the user's change is a conflict, not lost.
+#[test]
+fn a_user_edit_between_two_command_turns_is_a_conflict() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.actor(2).await;
+        turn(&actor, 0, true, async || {
+            write(&fx.path("a.txt"), b"by turn 0")
+        })
+        .await;
+        write(
+            &fx.path("a.txt"),
+            b"by turn 0, then the user's valuable text",
+        );
+        turn(&actor, 1, true, async || {
+            write(&fx.path("a.txt"), b"formatted")
+        })
+        .await;
+        let preview = rewind(&actor, 0, RewindMode::FilesOnly, false).await;
+        assert!(
+            preview
+                .conflicts
+                .iter()
+                .any(|c| c.path == "a.txt" && c.conflict_type == "modified_externally"),
+            "{preview:?}"
+        );
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(!resp.success, "{resp:?}");
+        assert_eq!(std::fs::read(fx.path("a.txt")).unwrap(), b"formatted");
+    })
+}
+
+/// A command edits t.txt; a file tool deletes it in the next turn; the user recreates it with bytes that are not UTF-8.
+/// That file is there, not absent: a conflict, and the execute leaves it.
+#[cfg(unix)]
+#[test]
+fn a_recreated_binary_file_is_not_taken_for_absent() {
+    local(async {
+        let fx = Fixture::new(&[("t.txt", b"t0")]);
+        let actor = fx.actor(2).await;
+        turn(&actor, 0, true, async || write(&fx.path("t.txt"), b"t1")).await;
+        turn(&actor, 1, false, async || {
+            std::fs::remove_file(fx.path("t.txt")).unwrap();
+            actor
+                .file_state_tracker
+                .add_written_snapshot_for_prompt(
+                    1,
+                    &fx.path("t.txt"),
+                    &fx.repo,
+                    Some("t1".into()),
+                    Some(FileIdentity::deleted()),
+                )
+                .await;
+        })
+        .await;
+        let binary: &[u8] = &[0xff, 0xfe, 0x00, 0x01];
+        write(&fx.path("t.txt"), binary);
+        let preview = rewind(&actor, 0, RewindMode::FilesOnly, false).await;
+        assert!(
+            preview.conflicts.iter().any(|c| c.path == "t.txt"),
+            "{preview:?}"
+        );
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(!resp.success, "{resp:?}");
+        assert_eq!(std::fs::read(fx.path("t.txt")).unwrap(), binary);
+    })
+}
+
+/// A command copies orig.txt to copy.txt and removes orig.txt; then the saved copy of orig.txt is pruned from the object
+/// store. The rewind would delete copy.txt and could not bring orig.txt back: it stops before deleting anything.
+#[test]
+fn a_saved_copy_gone_from_the_store_stops_the_rewind_before_any_delete() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a")]);
+        let content: &[u8] = b"uncommitted work that exists nowhere else\n";
+        write(&fx.path("orig.txt"), content);
+        let actor = fx.actor(1).await;
+        turn(&actor, 0, true, async || {
+            std::fs::copy(fx.path("orig.txt"), fx.path("copy.txt")).unwrap();
+            std::fs::remove_file(fx.path("orig.txt")).unwrap();
+        })
+        .await;
+        write(&fx.path("blob.tmp"), content);
+        let id = git(&fx.repo, &["hash-object", "blob.tmp"]);
+        std::fs::remove_file(fx.path("blob.tmp")).unwrap();
+        let store = crate::session::persistence::session_dir(&actor.session_info)
+            .join(fuigo_workspace::session::shell_snapshot::STORE_DIR);
+        let mut removed = 0;
+        for objects in [store.join("objects"), fx.path(".git/objects")] {
+            let loose = objects.join(&id[..2]).join(&id[2..]);
+            if std::fs::remove_file(&loose).is_ok() {
+                removed += 1;
+            }
+        }
+        assert!(
+            removed > 0,
+            "the saved copy of orig.txt was not a loose object"
+        );
+        let resp = rewind(&actor, 0, RewindMode::All, true).await;
+        assert!(!resp.success, "{resp:?}");
+        assert!(
+            resp.error
+                .as_deref()
+                .is_some_and(|e| e.contains("orig.txt") && e.contains("Nothing was changed")),
+            "{resp:?}"
+        );
+        assert_eq!(std::fs::read(fx.path("copy.txt")).unwrap(), content);
+        assert_eq!(actor.chat_state_handle.get_prompt_index().await, 1);
+    })
+}
+
+/// A command edits a script; the user then makes it executable without changing its bytes. That is a change the
+/// rewind would undo: a conflict, not clean.
+#[cfg(unix)]
+#[test]
+fn an_executable_bit_set_after_the_turn_is_a_conflict() {
+    use std::os::unix::fs::PermissionsExt;
+    local(async {
+        let fx = Fixture::new(&[("run.sh", b"echo 0\n")]);
+        let actor = fx.actor(1).await;
+        turn(&actor, 0, true, async || {
+            write(&fx.path("run.sh"), b"echo 1\n")
+        })
+        .await;
+        std::fs::set_permissions(fx.path("run.sh"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let preview = rewind(&actor, 0, RewindMode::FilesOnly, false).await;
+        assert!(
+            preview
+                .conflicts
+                .iter()
+                .any(|c| c.path == "run.sh" && c.conflict_type == "modified_externally"),
+            "{preview:?}"
+        );
+    })
+}
+
+/// The normal path stays quiet: command turn, file-tool turn, command turn on one file. The last turn starts from the
+/// file tool's bytes, not the first turn's, and that is no outside change.
+#[test]
+fn a_file_tool_turn_between_two_command_turns_is_not_a_conflict() {
+    local(async {
+        let fx = Fixture::new(&[("a.txt", b"a0")]);
+        let actor = fx.actor(3).await;
+        turn(&actor, 0, true, async || {
+            write(&fx.path("a.txt"), b"by the first command")
+        })
+        .await;
+        turn(&actor, 1, false, async || {
+            file_tool_write(&actor, &fx, "a.txt", b"by the file tool").await
+        })
+        .await;
+        turn(&actor, 2, true, async || {
+            write(&fx.path("a.txt"), b"by the second command")
+        })
+        .await;
+        let preview = rewind(&actor, 0, RewindMode::FilesOnly, false).await;
+        assert!(preview.conflicts.is_empty(), "{preview:?}");
+        let resp = rewind_approved(&actor, 0, RewindMode::FilesOnly, &[]).await;
+        assert!(resp.success, "{resp:?}");
+        assert_eq!(std::fs::read(fx.path("a.txt")).unwrap(), b"a0");
     })
 }

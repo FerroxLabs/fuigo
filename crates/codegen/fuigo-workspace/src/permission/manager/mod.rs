@@ -2105,6 +2105,10 @@ pub(crate) const LAUNCH_POLICY_EDIT_REFUSAL: &str =
 
 /// W-SEC-01 (G-17) / R-145(2): THE refusal rule for a protected write, local and hub: refused under dontAsk and
 /// `alwaysAllow`, and where no prompt can be shown; asked everywhere else.
+/// Why a read-only agent's MCP call was refused under always-approve: it needs the user's answer and none can be asked.
+pub const READ_ONLY_MCP_REFUSED: &str = "A read-only agent may call an MCP tool only with your approval, and no \
+     approval prompt can be shown here. Run the tool from the main session instead.";
+
 pub(crate) fn protected_write_refused(prompt_policy: PromptPolicy, prompt_possible: bool) -> bool {
     matches!(prompt_policy, PromptPolicy::Deny | PromptPolicy::Allow) || !prompt_possible
 }
@@ -2873,6 +2877,12 @@ impl PermissionHandle {
                 if let Some(change) = &request.outside_change {
                     return PermissionResolution {
                         decision: Decision::PolicyDeny(change.deny_text()),
+                        event: None,
+                    };
+                }
+                if request.read_only_mcp {
+                    return PermissionResolution {
+                        decision: Decision::PolicyDeny(READ_ONLY_MCP_REFUSED.to_owned()),
                         event: None,
                     };
                 }
@@ -3799,6 +3809,7 @@ fn spawn_permission_manager_with_pin(
                                 prompt_hook,
                                 prompt_wait: _,
                                 client_prompts,
+                                read_only_mcp,
                             },
                             respond_to,
                         )) = pending.take()
@@ -4367,7 +4378,13 @@ fn spawn_permission_manager_with_pin(
                             continue;
                         }
 
-                        if yolo_mode && !shell_forced_prompt && !hook_forced_prompt {
+                        // A read-only agent's MCP call is not covered by always-approve (the tool may write): it is
+                        // judged below as in the default mode, and refused where the prompt cannot be shown.
+                        if yolo_mode
+                            && !shell_forced_prompt
+                            && !hook_forced_prompt
+                            && !read_only_mcp
+                        {
                             tracing::debug!("YOLO mode: auto-approving permission request");
                             let decision = Decision::Allow;
                             let event =
@@ -5100,6 +5117,27 @@ fn spawn_permission_manager_with_pin(
                                 false,
                                 None,
                                 Some(reasons::PROMPT_ALLOW),
+                            );
+                            let _ = respond_to.send(PermissionResolution {
+                                decision,
+                                event: Some(event),
+                            });
+                            continue;
+                        }
+
+                        // No rule or grant approved the read-only agent's MCP call, and this host cannot show the prompt.
+                        if read_only_mcp
+                            && yolo_mode
+                            && !(client_type.can_present_permission_prompt() || client_prompts)
+                        {
+                            tracing::info!(tool = %tool_name, "read-only agent MCP call refused: no prompt can be shown");
+                            let decision = Decision::PolicyDeny(READ_ONLY_MCP_REFUSED.to_owned());
+                            let event = emit_event(
+                                &decision,
+                                false,
+                                false,
+                                None,
+                                Some(reasons::POLICY_DENY),
                             );
                             let _ = respond_to.send(PermissionResolution {
                                 decision,

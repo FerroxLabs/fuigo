@@ -1755,14 +1755,16 @@ fn the_relay_gets_every_agent_line_on_its_own_path() {
         flat.contains(
             "let maybe_tx = agent_to_ws_tx_clone.lock(); // P1 (1.0.40): the reopen notice is for one opted-in local connection, never the relay. \
              // F5-N: nor is `folder_trust_reload`, and the relay opts in to no F5-N field. \
+             // The relay sees every client's responses, so it is never sent the over-cap facts. \
              if let Some(ref tx) = *maybe_tx && !crate::leader::server::is_folder_trust_reopen_notice_line(&msg) \
              && !crate::leader::server::is_folder_trust_reload_line(&msg) \
-             { let _ = tx.send(crate::leader::server::fit_folder_trust_line_for_relay(msg.clone())); } \
+             { let _ = tx.send(crate::leader::server::strip_over_cap_line_for_relay( \
+             crate::leader::server::fit_folder_trust_line_for_relay(msg.clone()), )); } \
              drop(maybe_tx); let _ = agent_to_ipc_tx_clone.send(msg);"
         ),
         "every agent line is copied to the relay (no session or method filter; the only exemptions are the per-connection \
          folder-trust reopen notice and the F5-N folder_trust_reload, transient notifications, never requests; F5-N fields \
-         are fitted for the relay, which opts in to none) before the IPC hand-off"
+         are fitted for the relay, which opts in to none, and the over-cap facts are stripped) before the IPC hand-off"
     );
     assert!(
         flat.contains("let msg = crate::leader::server::stamp_relay_connection_identity_with(&msg, &relay_driver_board);"),
@@ -2134,4 +2136,61 @@ fn a_non_owners_prompt_cannot_declare_the_sessions_mode() {
         let direct = build_minimal_agent_for_tests();
         assert_eq!(prompt_mode_for(&direct, "solo", json!({ "sendNow": true, "mode": "plan" })).await, PromptMode::Plan);
     });
+}
+
+/// A client that does not mention `fuigo/postTurnDisplay` (every client before 1.0.53) still gets the turn summary and
+/// title; only an explicit `false` turns them off.
+#[tokio::test(flavor = "current_thread")]
+async fn a_client_silent_on_post_turn_display_still_gets_it_and_false_opts_out() {
+    use crate::session::post_turn_display::PostTurnGate;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let agent = leader_agent();
+            for (connection, meta) in [
+                (4, json!({ LEADER_CONNECTION_ID_KEY: 4 })),
+                (5, json!({ "fuigo/postTurnDisplay": false, LEADER_CONNECTION_ID_KEY: 5 })),
+            ] {
+                let sid = uuid::Uuid::new_v4().to_string();
+                agent
+                    .initialize(acp::InitializeRequest::new(acp::ProtocolVersion::V1).meta(meta.as_object().cloned()))
+                    .await
+                    .expect("initialize");
+                agent.display_clients.borrow_mut().attached(Some(connection), &sid);
+                assert_eq!(PostTurnGate::WhenDisplayed.open(&sid), connection == 4, "connection {connection}");
+            }
+        })
+        .await;
+}
+
+/// Peer message admin (opt in or out, list the held messages, release one) for a session another client owns is refused,
+/// as the other session admin is; the owner and, when nobody owns the session, anybody reach the handler, and the
+/// leader's stamp does not trip the strict request parsing.
+#[tokio::test]
+async fn peer_admin_methods_are_owner_or_unowned_only() {
+    let _peer = crate::session::peer_message::force_peer_messaging_for_test(true);
+    let agent = leader_agent();
+    // No actor answers: the handler's session calls return at once.
+    drop(resident(&agent, "admin").1);
+    let board = OwnerBoard::default();
+    board.claim("admin", Claimer::Client(ClientId(5)));
+    for (method, params) in [
+        ("fuigo/peer/configure", json!({ "sessionId": "admin", "optIn": false })),
+        ("fuigo/peer/list_held", json!({ "sessionId": "admin" })),
+        ("fuigo/peer/release", json!({ "sessionId": "admin", "heldId": "m", "token": "t", "action": "release" })),
+    ] {
+        for (who, forged) in [(cl(6), None), (cl(6), Some("self")), (None, None), (Some(Claimer::Relay), None)] {
+            let wire = wire_from(&format!("_{method}"), params.clone(), who, &board, forged);
+            let err = agent.ext_method(ext(method, &wire["params"])).await.expect_err(method);
+            assert!(format!("{err:?}").contains(REFUSED), "{method} by {who:?} must be refused, got {err:?}");
+        }
+        let nobody = OwnerBoard::default();
+        for (who, board) in [(cl(5), &board), (cl(6), &nobody)] {
+            let wire = wire_from(&format!("_{method}"), params.clone(), who, board, None);
+            let reply = agent.ext_method(ext(method, &wire["params"])).await;
+            if let Err(err) = reply {
+                let err = format!("{err:?}");
+                assert!(!err.contains(REFUSED) && !err.contains("unknown field"), "{method} by {who:?}: {err}");
+            }
+        }
+    }
 }

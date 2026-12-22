@@ -16,7 +16,7 @@ const TITLE_REFRESH_MODEL_TIMEOUT: std::time::Duration = std::time::Duration::fr
 impl SessionActor {
     /// Spawn a title refresh after a successful turn, unless the title is frozen or one is already running.
     /// No-op for subagents, for non-interactive attachments (`fuigo -p`, SDK), and when post-turn side-calls are disabled (title refresh shares the `turn_summary_enabled` gate).
-    /// By default it also needs an attached client that declared `fuigo/postTurnDisplay` (R-158).
+    /// By default it also needs an attached client that displays it (one that did not set `fuigo/postTurnDisplay` to `false`).
     /// At most one refresh runs at a time and it is left to finish; the checkpoint decision and freeze happen in [`Self::refresh_title`].
     pub(crate) fn maybe_refresh_title(self: &Arc<Self>) {
         if !self

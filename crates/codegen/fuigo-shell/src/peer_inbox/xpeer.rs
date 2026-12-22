@@ -868,9 +868,14 @@ impl Drop for LeaderService {
         // R-464 (2): closed first, so a Send arriving during shutdown is refused at the send, not dropped unanswered
         // (which reads as uncertain). Inbound still queued here never reached the leader.
         self.forwards.close();
-        while let Ok(forward) = self.forwards.try_recv() {
-            if let Forward::Inbound(_, op, answer) = forward {
-                refuse_unsent(&op, answer);
+        // `try_recv` reports Empty (not Disconnected) while a send that already holds a permit is still writing;
+        // stopping there would drop that Send unanswered, so drain until the channel reports Disconnected.
+        loop {
+            match self.forwards.try_recv() {
+                Ok(Forward::Inbound(_, op, answer)) => refuse_unsent(&op, answer),
+                Ok(_) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => std::thread::yield_now(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
             }
         }
         let mut forward = self

@@ -2634,6 +2634,53 @@ fn selectable_prefers_exact_key_over_later_slug_match() {
     assert_eq!(key.0.as_ref(), "fuigo-build");
 }
 
+fn chatgpt_subscription_entry(wire: &str) -> ModelEntry {
+    let mut e = make_model_entry(wire);
+    let mut binding = crate::auth::AuthProviderRef::unresolved("chatgpt binding".to_string());
+    binding.attach_trusted_config(Some(&crate::auth::AuthProviderConfig {
+        subscription: Some(crate::auth::subscription::SubscriptionProvider::Chatgpt),
+        ..Default::default()
+    }));
+    e.auth_provider = Some(binding);
+    e
+}
+
+#[test]
+fn persisted_slug_prefers_subscription_row_over_later_key_row() {
+    let mut models = IndexMap::new();
+    models.insert(
+        "chatgpt/gpt-6.2-astra".to_string(),
+        chatgpt_subscription_entry("gpt-6.2-astra"),
+    );
+    models.insert(
+        "openai-key/gpt-6.2-astra".to_string(),
+        make_model_entry("gpt-6.2-astra"),
+    );
+    let available = test_available_keys(&["chatgpt/gpt-6.2-astra", "openai-key/gpt-6.2-astra"]);
+
+    let persisted = acp::ModelId::new("gpt-6.2-astra");
+    assert_eq!(
+        fallback_for_unavailable(&persisted, &models, &available),
+        Fallback::Keep(acp::ModelId::new("chatgpt/gpt-6.2-astra"))
+    );
+}
+
+#[test]
+fn persisted_slug_keeps_key_row_without_subscription_row() {
+    let mut models = IndexMap::new();
+    models.insert(
+        "openai-key/gpt-6.2-astra".to_string(),
+        make_model_entry("gpt-6.2-astra"),
+    );
+    let available = test_available_keys(&["openai-key/gpt-6.2-astra"]);
+
+    let persisted = acp::ModelId::new("gpt-6.2-astra");
+    assert_eq!(
+        fallback_for_unavailable(&persisted, &models, &available),
+        Fallback::Keep(acp::ModelId::new("openai-key/gpt-6.2-astra"))
+    );
+}
+
 fn test_available_keys(keys: &[&str]) -> IndexMap<acp::ModelId, acp::ModelInfo> {
     keys.iter()
         .map(|k| {
@@ -3981,4 +4028,41 @@ fn a_refused_reload_does_not_change_the_prompt_cache_key_option() {
     let auth = Arc::new(AuthManager::new(home.path(), FuigoComConfig::default()));
     ModelsManager::from_config(&with_option, None, auth).unwrap();
     assert!(chat_prompt_cache_key(), "start");
+}
+
+#[test]
+fn failover_to_a_shared_wire_name_returns_the_catalog_key_it_checked() {
+    let models = ModelsManager::default();
+    let mut cfg = config::Config::default();
+    cfg.limits.failover_model = Some("shared".into());
+    let template = config::default_model_entries(&cfg.endpoints)
+        .into_values()
+        .next()
+        .unwrap();
+    models.apply_config(cfg);
+    for (key, base) in [
+        ("alias-a", "https://a.invalid"),
+        ("alias-b", "https://b.invalid"),
+    ] {
+        let mut entry = template.clone();
+        entry.info.model = "shared".into();
+        entry.info.base_url = base.into();
+        entry.info.hidden = false;
+        entry.info.user_selectable = true;
+        entry.info.supported_in_api = true;
+        entry.api_base_url = None;
+        models.insert_test_entry(key, entry);
+    }
+    let provider_a = models.catalog_provider("alias-a").unwrap();
+    let target = models
+        .failover_model("other", &provider_a)
+        .expect("a different endpoint is eligible");
+    assert_eq!(target, "alias-b");
+    // The child resolves the returned id to the same row the eligibility check used.
+    let catalog = models.catalog_entry(&target).unwrap();
+    let child = config::find_model_by_id(&models.inner.catalog.read().models, &target)
+        .unwrap()
+        .clone();
+    assert_eq!(child.info.base_url, catalog.info.base_url);
+    assert_eq!(child.info.base_url, "https://b.invalid");
 }

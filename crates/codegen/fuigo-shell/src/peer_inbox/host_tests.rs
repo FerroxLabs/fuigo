@@ -447,3 +447,18 @@ async fn status_of_a_group_writable_home_yields_the_message_with_the_armed_home(
     );
     h.shutdown().await;
 }
+
+/// A config that cannot be read or parsed leaves the dashboard registry off; a readable one without the key keeps the
+/// default (on), and the key itself is honoured.
+#[test]
+fn an_unreadable_config_leaves_the_dashboard_registry_off() {
+    use super::host::resolve_dashboard_registry;
+    assert!(!resolve_dashboard_registry(Err(std::io::Error::other(
+        "expected `=`, found newline"
+    ))));
+    let off: toml::Value = toml::from_str("[features]\ndashboard_registry = false\n").unwrap();
+    assert!(!resolve_dashboard_registry(Ok(off)));
+    assert!(resolve_dashboard_registry(Ok(toml::Value::Table(
+        Default::default()
+    ))));
+}

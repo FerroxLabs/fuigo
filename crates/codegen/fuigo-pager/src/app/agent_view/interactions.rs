@@ -85,11 +85,17 @@ fn unfocus_broad_grant(perm: &mut crate::views::permission_view::PermissionViewS
         perm.active_idx = idx;
     }
 }
+/// The keys that move a card's cursor up or down a row and end a typing burst: Up, Down, Ctrl+J and Ctrl+K.
+fn moves_row(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Up | KeyCode::Down)
+        || (key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('j' | 'k')))
+}
 impl AgentView {
     /// P152 (e2e lane M #4): text typed straight through an open permission prompt (the user was writing their next
     /// message when it appeared) must not answer it. Letters are not selector keys, but a digit, `e`, `j`/`k` and the
     /// Enter that ends the burst are. So every plain text key on the option rows starts or extends a typing burst, and
-    /// inside a burst those answering keys are held. Arrow keys, Tab and Ctrl chords are never typing.
+    /// inside a burst those answering keys are held. Up, Down and Ctrl+J/K end a burst; inside one, the other keys that
+    /// edit a message (Tab, Left/Right, Home/End, Ctrl and Alt chords) extend it.
     /// Returns `Some(outcome)` when the key was consumed here.
     fn permission_typing_guard(&mut self, key: &KeyEvent) -> Option<InputOutcome> {
         use crate::views::permission_view::PermissionFocus;
@@ -159,6 +165,11 @@ impl AgentView {
                 None
             }
             KeyCode::Enter => None,
+            // Inside a burst, a key that edits a message (Tab, Left/Right, Home/End, Ctrl+W, Alt+B, ...) is more of it.
+            _ if typing && !moves_row(key) => {
+                self.permission_typed_at = Some((front_id, now));
+                None
+            }
             _ => {
                 // Arrow keys, Tab, PageUp/PageDown and Ctrl chords (Ctrl+J/K move rows too) are deliberate
                 // navigation: they end a burst, so the Enter the held-key notice asks for is honoured (Astra r1/r2 #5).
